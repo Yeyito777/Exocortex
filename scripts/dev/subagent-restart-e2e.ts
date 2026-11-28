@@ -6,14 +6,16 @@
  *
  * One isolated daemon from this checkout plays against a mock OpenAI upstream.
  * A parent spawns a child whose first turn is slow; the parent messages the
- * child meanwhile (queued after that turn). The first turn reports "replied
- * (still working)", the parent then sleeps on `chrono wait` for the child, and
- * the daemon is restarted (SIGTERM, as systemd does) while the child's second
- * turn is in flight. The replayed turn then answers.
+ * child meanwhile (queued after that turn) and then sleeps on `chrono wait`
+ * for the child. The first turn ends with the parent's message still queued,
+ * so its notice is held (the parent did not ask that turn anything), and the
+ * child stays in the parent's Tasks. The daemon is restarted (SIGTERM, as
+ * systemd does) while the child's second turn, the one answering the
+ * parent's message, is in flight. The replayed turn then answers.
  *
- * Asserts: the parent gets exactly two notices, the second "completed" with
- * the replayed turn's reply (never the first turn's again), and the parent's
- * wait does not finish before that reply exists.
+ * Asserts: the parent gets exactly one notice, "completed" with the replayed
+ * turn's reply (never the first turn's), and the parent's wait does not
+ * finish before that reply exists.
  *
  * Usage: bun scripts/dev/subagent-restart-e2e.ts [--keep]
  */
@@ -80,7 +82,7 @@ function respond(input: Item[], session: Session = { child: false, followUp: fal
   if (output) return { item: message(`tool said: ${String(output.output).trim()}`) };
   if (last.includes("SPAWN")) return { item: call("exo", { subagent: CHILD_PROMPT }) };
   if (last.includes("MESSAGE")) return { item: call("exo", { message: { conversation: childId, text: FOLLOW_UP, delivery: "after_turn" } }) };
-  if (last.includes("[notification]") && last.includes(REPLY_A)) {
+  if (last.includes("WAIT")) {
     chronoWaitIssued = true;
     return { item: call("chrono", { action: "wait", task_id: childId, max_wait: "10m" }) };
   }
@@ -256,12 +258,13 @@ try {
   const sent = await parentTurn(ipc, parentId, "MESSAGE");
   assert.match(sent, /"queued"/, sent);
   log("✓ parent's message queued behind the child's first turn");
+  ipc.send({ type: "send_message", convId: parentId, text: "WAIT", startedAt: Date.now() });
+  await until(() => chronoWaitIssued, "the parent's chrono wait");
 
   await followUpInFlight;
-  await until(() => chronoWaitIssued, "the parent's chrono wait");
   await Bun.sleep(1000);
-  assert.equal(notices(history(parentId)).length, 1);
-  log("✓ first turn reported; child's follow-up turn in flight; parent waiting on the child");
+  assert.equal(notices(history(parentId)).length, 0);
+  log("✓ first turn held (the parent's message was still queued); follow-up turn in flight; parent still waiting on the child");
 
   ipc.close();
   const exited = daemon!.exited;
@@ -272,7 +275,7 @@ try {
   ipc = await Ipc.connect(socket);
 
   await until(() => replyBSentAt > 0, "the replayed follow-up turn");
-  await until(() => notices(history(parentId)).length >= 2, "the follow-up turn's notice", 30_000);
+  await until(() => notices(history(parentId)).length >= 1, "the follow-up turn's notice", 30_000);
   // Let any duplicate or late notice land before judging.
   await until(() => {
     const summary = history(parentId).at(-1);
@@ -282,14 +285,12 @@ try {
 
   const rows = history(parentId);
   const got = notices(rows).map(row => JSON.parse(row.content) as string);
-  assert.equal(got.length, 2, `expected 2 notices, got ${got.length}:\n${got.join("\n---\n")}`);
-  assert.match(got[0], /Subagent replied \(still working\)/);
-  assert.match(got[0], new RegExp(REPLY_A));
-  assert.match(got[1], /Subagent completed/);
-  assert.match(got[1], /Woken by: your message/);
-  assert.match(got[1], new RegExp(REPLY_B));
-  assert.doesNotMatch(got[1], new RegExp(REPLY_A));
-  log("✓ exactly two notices: first turn (still working), replayed turn (completed, its own reply)");
+  assert.equal(got.length, 1, `expected 1 notice, got ${got.length}:\n${got.join("\n---\n")}`);
+  assert.match(got[0], /Subagent completed/);
+  assert.match(got[0], /Woken by: your message/);
+  assert.match(got[0], new RegExp(REPLY_B));
+  assert.doesNotMatch(got[0], new RegExp(REPLY_A));
+  log("✓ exactly one notice: the replayed turn (completed, its own reply); the held first turn was replaced, never sent");
 
   // The parent's long wait is suspended across the restart; the replayed
   // turn's notice is what wakes it, with no earlier wake in between.
@@ -302,7 +303,7 @@ try {
   assert(replyB?.endedAt, "the child's replayed reply is in its history");
   assert(afterWait.startedAt! >= replyB.endedAt, "the parent woke only after the child's replayed reply");
   log(`✓ parent's chrono wait (suspended across the restart) was woken by the replayed turn's notice`);
-  console.log("PASS: a restart-interrupted subagent follow-up turn reports once, with its own reply.");
+  console.log("PASS: a held first turn is replaced; a restart-interrupted follow-up turn reports once, with its own reply.");
 } catch (error) {
   failed = true;
   console.error("FAIL:", error instanceof Error ? error.stack ?? error.message : error);

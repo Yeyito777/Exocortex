@@ -6,13 +6,15 @@
  * model as a notice before its next message instead, once per change: the
  * machines client_bash and remote_bash reach (and which one the user last
  * wrote from), the conversation goal and the other agents working in its folder
- * (folder-agents.ts). A compaction can summarize a notice
+ * (folder-agents.ts), and a subagent's new parent after exo reparent. A
+ * compaction can summarize a notice
  * away, so one still in effect is repeated after it. Clients do not show these
  * notices (MODEL_ONLY_NOTICE_KINDS); the folder agents one only under Ctrl+O.
  */
 
 import {
   CLIENT_HOST_NOTICE_KIND, CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, GOAL_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND,
+  SUBAGENT_PARENT_NOTICE_KIND,
   createModelVisibleSystemNotice, isModelVisibleSystemNotice, type ConversationGoal, type FolderAgentRef, type MessageMetadata, type ModelId,
   type StoredMessage, type SubagentPolicy,
 } from "./messages";
@@ -181,9 +183,18 @@ function toldFolderAgents(messages: readonly StoredMessage[]): FolderAgentRef[] 
   return latest ? latest.metadata?.folderAgents ?? [] : null;
 }
 
+/** Told once per move to a subagent moved under another parent (its Delegation section says the same). */
+function parentNotice(conv: TurnNoticeState): TurnNotice | null {
+  const parentId = conv.subagentPolicy?.parentConversationId;
+  if (!conv.subagentPolicy?.reparented || !parentId) return null;
+  const text = `You were moved under another parent: your parent conversation is now ${parentId}. Your replies report to it, and exo message to it reaches it; your previous parent no longer hears from you.`;
+  return noticeText(latestNotice(conv.messages, SUBAGENT_PARENT_NOTICE_KIND)) === text ? null : { kind: SUBAGENT_PARENT_NOTICE_KIND, text };
+}
+
 /** Notices to add before a conversation's next message, in order. */
 export function pendingTurnNotices(conv: TurnNoticeState): TurnNotice[] {
   const notices = [
+    parentNotice(conv),
     // Subagents get client_bash and remote_bash like their parents.
     changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE),
     changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remoteNotice(conv.provider), REMOTE_HOST_DETACHED_NOTICE),

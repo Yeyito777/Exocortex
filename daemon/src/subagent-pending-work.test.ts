@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { create, pushQueuedMessage, getQueuedMessages, removeQueuedMessagesById, remove } from "./conversations";
+import { create, pushQueuedMessage, getQueuedMessages, removeQueuedMessagesById, remove, setSubagentPolicy } from "./conversations";
 import { chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
 import { resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
-import { describeSubagentPendingWork } from "./subagent-pending-work";
+import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 
 const ids: string[] = [];
 
@@ -54,5 +54,25 @@ describe("subagent pending work", () => {
       ownerConversationId: child, afterSeconds: 60, command: "false", hardWake: { when: "failure", message: "it failed" },
     }).error).toBeUndefined();
     expect(describeSubagentPendingWork(child)).toEqual(["1 scheduled wake (next in 1 min)"]);
+  });
+
+  test("subagents, wakes and queued input will wake it; background work and detached subagents need not", () => {
+    const child = conversation("wakers");
+    expect(subagentAwaitsWake(child)).toBe(false);
+    setBackgroundTaskActive(child, "server", true, { title: "dev server", startedAt: 1 });
+    expect(subagentAwaitsWake(child)).toBe(false);
+    const detached = conversation("detached");
+    setSubagentPolicy(detached, { parentConversationId: child, allowEdits: true, parentSystemInstructions: "", depth: 2, detached: true });
+    setSubagentActive(child, detached, true, { title: "fire and forget", startedAt: 1 });
+    expect(subagentAwaitsWake(child)).toBe(false);
+    expect(describeSubagentPendingWork(child)).toEqual(["1 background task (dev server)"]);
+    setSubagentActive(child, "lane", true, { title: "lane", startedAt: 1 });
+    expect(subagentAwaitsWake(child)).toBe(true);
+    setSubagentActive(child, "lane", false);
+    const entry = pushQueuedMessage(child, "next", "next-turn");
+    expect(subagentAwaitsWake(child)).toBe(true);
+    removeQueuedMessagesById([entry.id]);
+    expect(createChronoSchedule({ ownerConversationId: child, afterSeconds: 60, message: "check" }).error).toBeUndefined();
+    expect(subagentAwaitsWake(child)).toBe(true);
   });
 });

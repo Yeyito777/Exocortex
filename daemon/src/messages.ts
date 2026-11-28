@@ -158,6 +158,8 @@ export interface SubagentPolicy {
   detached?: boolean;
   /** Its initial prompt, whitespace collapsed and clipped: what its entry in the parent's Tasks panel shows. */
   taskLabel?: string;
+  /** Moved under another parent with exo reparent: its next turn is told who the parent is now. */
+  reparented?: boolean;
 }
 
 export interface Conversation {

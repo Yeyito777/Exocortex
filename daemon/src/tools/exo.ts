@@ -26,7 +26,7 @@ export const exo: Tool = {
       message: {
         type: "object",
         properties: {
-          conversation: { type: "string", description: "Exact conversation ID: your child, or your parent if you are a subagent; never the current conversation." },
+          conversation: { type: "string", description: "Exact conversation ID; never the current conversation. A subagent may message its parent, its children, its siblings and agents in its project folder." },
           text: { type: "string", description: "Message, delivered as a prompt from you." },
           delivery: { type: "string", enum: ["now", "after_turn"], description: "now (default): join an active turn at its next tool boundary. after_turn: start a new turn once the active one ends. Either starts a turn on an idle conversation." },
         },
@@ -35,6 +35,15 @@ export const exo: Tool = {
       },
       status: { type: "string", description: "Exact conversation ID to inspect, read-only." },
       abort: { type: "string", description: "Exact conversation ID to abort; never the current conversation." },
+      reparent: {
+        type: "object",
+        properties: {
+          conversations: { type: "array", items: { type: "string" }, description: "Exact IDs of the subagents to move (a subagent may move only its own children)." },
+          parent: { type: "string", description: "Exact ID of their new parent." },
+        },
+        required: ["conversations", "parent"],
+        additionalProperties: false,
+      },
       restart: { type: "string", description: "Restart the daemon after this turn ends. Value: short reason (may be empty)." },
     },
     additionalProperties: false,

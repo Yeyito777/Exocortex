@@ -16,6 +16,16 @@ import { FOLDER_AGENTS_NOTICE_KIND, type FolderAgentRef } from "@exocortex/share
 /** "Working": streaming now, or active within this long. */
 export const FOLDER_AGENT_WORKING_WINDOW_MS = 30 * 60_000;
 
+/**
+ * Whether two conversations share a project folder: the same folder, which
+ * is neither the top level nor the default subagents folder. Agents there may
+ * message each other (exo message), as the [info] notice invites.
+ */
+export function sharesProjectFolder(a: string | null | undefined, b: string | null | undefined, subagentsFolderId: string | null): boolean {
+  const folderId = a ?? null;
+  return folderId !== null && folderId !== subagentsFolderId && folderId === (b ?? null);
+}
+
 export interface FolderAgentCandidate {
   id: string;
   title: string;
@@ -46,7 +56,7 @@ export function workingFolderAgents(
   now: number,
 ): FolderAgentRef[] | null {
   const folderId = self.folderId ?? null;
-  if (folderId === null || folderId === subagentsFolderId) return null;
+  if (!sharesProjectFolder(folderId, folderId, subagentsFolderId)) return null;
   const selfCwd = self.cwd ?? null;
   const agents: FolderAgentRef[] = [];
   for (const candidate of candidates) {

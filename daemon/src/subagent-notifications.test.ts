@@ -11,9 +11,12 @@ import {
   followUpTrigger,
   hasSubagentNotificationBeenDelivered,
   listPendingSubagentNotifications,
+  markSubagentNotificationsAsked,
   pendingSubagentNotificationsPath,
+  releaseHeldSubagentNotifications,
   reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest,
+  retargetSubagentNotifications,
   settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -202,8 +205,101 @@ describe("durable subagent notifications", () => {
 
     expect(ready[0].text).toStartWith(`[notification] Subagent replied (still working): exo:${childConvId}`);
     expect(ready[0].text).toContain("Woken by: one of its background tasks finishing");
-    expect(ready[0].text).toContain("Still waiting on: 1 background task (bun test), 1 subagent (fix lint). You get another notice when it next stops.");
+    expect(ready[0].text).toContain("Still waiting on: 1 background task (bun test), 1 subagent (fix lint). You get another notice when it finishes.");
     expect(ready[0].text).toContain("Result:\nTests started; waiting on the build.");
+  });
+
+  describe("quiet progress turns", () => {
+    const working = { ok: true, blocks: [{ type: "text" as const, text: "Lanes started." }], pendingWork: ["2 subagents (a; b)"], awaitsWake: true };
+
+    test("a turn the parent did not ask for that ends while something will wake the child is held, not sent", () => {
+      const parentConvId = conversation("held-parent");
+      const childConvId = conversation("held-child");
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      const { ready } = settlePendingSubagentNotifications(childConvId, working);
+      expect(ready).toEqual([]);
+      const [held] = listPendingSubagentNotifications({ childConvId, state: "held" });
+      expect(held.text).toStartWith(`[notification] Subagent replied: exo:${childConvId}`);
+      expect(held.text).toContain("sent late: that turn ended while it still waited on 2 subagents (a; b), and nothing has woken it since.");
+      expect(held.text).toContain("Result:\nLanes started.");
+      // Durable: a restart keeps it held, with its text.
+      expect(reloadPendingSubagentNotifications()).toEqual([expect.objectContaining({ id: held.id, state: "held", text: held.text })]);
+    });
+
+    test("asked turns, failures, stops and finished children report at once", () => {
+      const parentConvId = conversation("asked-parent");
+      const childConvId = conversation("asked-child");
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "status?", 1, 0, true, "your message", true);
+      expect(settlePendingSubagentNotifications(childConvId, working).ready[0].text).toStartWith("[notification] Subagent replied (still working)");
+      // Joined by the parent's message mid-turn.
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 2, 0);
+      markSubagentNotificationsAsked(childConvId, "someone-else");
+      expect(listPendingSubagentNotifications({ childConvId, state: "running" })[0].asked).toBeUndefined();
+      markSubagentNotificationsAsked(childConvId, parentConvId);
+      expect(settlePendingSubagentNotifications(childConvId, working).ready).toHaveLength(1);
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 3, 0);
+      expect(settlePendingSubagentNotifications(childConvId, { ...working, ok: false, error: "boom" }).ready[0].text).toContain("Subagent failed");
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 4, 0);
+      expect(settlePendingSubagentNotifications(childConvId, { ...working, aborted: true }).ready[0].text).toContain("Subagent stopped");
+      // Only background work pending (it may be a server that never ends): still working, sent now.
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 5, 0);
+      expect(settlePendingSubagentNotifications(childConvId, { ...working, awaitsWake: false, pendingWork: ["1 background task (dev server)"] })
+        .ready[0].text).toContain("Still waiting on: 1 background task (dev server)");
+      expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([]);
+    });
+
+    test("the next turn replaces a held notice; release sends it once", () => {
+      const parentConvId = conversation("supersede-parent");
+      const otherParentId = conversation("supersede-other");
+      const childConvId = conversation("supersede-child");
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      settlePendingSubagentNotifications(childConvId, working);
+      const first = listPendingSubagentNotifications({ childConvId, state: "held" })[0];
+      // A turn reporting to someone else (a top-level caller's message) leaves it held.
+      beginPendingSubagentNotification({ convId: otherParentId }, childConvId, "hi", 2, 0, false, undefined, true);
+      expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([first]);
+      settlePendingSubagentNotifications(childConvId, { ok: true, blocks: [] });
+      // Its next turn for the same parent replaces it.
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "[report from lane a]", 3, 0);
+      expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([]);
+      settlePendingSubagentNotifications(childConvId, { ...working, blocks: [{ type: "text", text: "Lane a merged." }] });
+      const second = listPendingSubagentNotifications({ childConvId, state: "held" });
+      expect(second).toHaveLength(1);
+      expect(second[0].text).toContain("Lane a merged.");
+      const released = releaseHeldSubagentNotifications(childConvId);
+      expect(released).toEqual([expect.objectContaining({ id: second[0].id, state: "ready", text: second[0].text })]);
+      expect(releaseHeldSubagentNotifications(childConvId)).toEqual([]);
+      acknowledgeSubagentNotification(second[0].id);
+      expect(listPendingSubagentNotifications({ childConvId }).filter(record => record.parentConvId === parentConvId)).toEqual([]);
+    });
+
+    test("a parent's abort drops held notices; a daemon stop keeps them", () => {
+      const parentConvId = conversation("cancel-parent");
+      const childConvId = conversation("cancel-child");
+      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      settlePendingSubagentNotifications(childConvId, working);
+      expect(cancelRunningSubagentNotifications(childConvId, { keepHeld: true })).toEqual([]);
+      expect(cancelRunningSubagentNotifications(childConvId)).toEqual([expect.objectContaining({ state: "held" })]);
+      expect(listPendingSubagentNotifications({ childConvId })).toEqual([]);
+    });
+
+    test("retargeting moves a child's unsent notices to its new parent, except one being delivered", () => {
+      const oldParentId = conversation("retarget-old");
+      const newParentId = conversation("retarget-new");
+      const childConvId = conversation("retarget-child");
+      const other = conversation("retarget-other");
+      beginPendingSubagentNotification({ convId: oldParentId }, childConvId, "task", 1, 1);
+      settlePendingSubagentNotifications(childConvId, working);
+      const running = beginPendingSubagentNotification({ convId: oldParentId }, other, "mid-turn", 2, 1);
+      expect(retargetSubagentNotifications(childConvId, oldParentId, newParentId, 0).map(record => [record.state, record.parentConvId, record.subagentMaxDepth]))
+        .toEqual([["held", newParentId, 0]]);
+      expect(retargetSubagentNotifications(other, oldParentId, newParentId, 0)).toEqual([expect.objectContaining({ id: running.id, state: "running", parentConvId: newParentId })]);
+      retargetSubagentNotifications(other, newParentId, oldParentId, 1);
+      const sending = running;
+      settlePendingSubagentNotifications(other, { ok: true, blocks: [] });
+      expect(retargetSubagentNotifications(other, oldParentId, newParentId, 0, new Set([sending.id]))).toEqual([]);
+      expect(listPendingSubagentNotifications({ childConvId: other })[0].parentConvId).toBe(oldParentId);
+    });
   });
 
   test("follow-up triggers read from the parent's point of view", () => {

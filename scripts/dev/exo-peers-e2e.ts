@@ -1,0 +1,348 @@
+#!/usr/bin/env bun
+/**
+ * End-to-end test of peer messages, quiet parent notices and reparenting,
+ * on one isolated daemon from this checkout against a mock OpenAI upstream
+ * (no real model requests).
+ *
+ * A top-level parent P spawns, in one project folder:
+ * - lanes B and A. A messages its sibling B and finishes; B answers the note.
+ *   P hears each finish; A hears nothing back from B (no ping-pong).
+ * - H, which schedules a one-hour wake and ends its turn. Its notice is held:
+ *   P hears nothing and still lists H as running, also after a daemon restart.
+ *   Cancelling the wake leaves nothing to wake H, so the held notice reaches
+ *   P exactly once.
+ * - manager M. P reparents A under M; M is told and messages A, whose next
+ *   turn is told its new parent and reports to M, not to P.
+ *
+ * Usage: bun scripts/dev/exo-peers-e2e.ts [--keep]
+ */
+
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { ServerWebSocket } from "bun";
+
+const ROOT = resolve(import.meta.dir, "../..");
+const KEEP = process.argv.includes("--keep");
+const work = mkdtempSync(join(tmpdir(), "exo-peers-e2e-"));
+const OPENAI_TOKEN = "e2e-openai-token";
+const MODEL = "gpt-6-astra";
+const FOLDER = "projects/peers-e2e";
+const log = (message: string) => console.log(`  ${message}`);
+
+// ── Mock upstream ────────────────────────────────────────────────────
+// Each conversation is told apart by a marker in its first prompt (titles are
+// set explicitly, so no marker shows in [info] notices or parent notices).
+
+type Role = "P" | "A" | "B" | "H" | "M";
+const MARKERS: [string, Role][] = [["P_START", "P"], ["LANEA_MARK", "A"], ["LANEB_MARK", "B"], ["HOLD_MARK", "H"], ["MANAGER_MARK", "M"]];
+type Item = Record<string, unknown>;
+const ids: Partial<Record<Role, string>> = {};
+/** Every request body each role sent, for checking what its model was told. */
+const requests: Record<Role, string[]> = { P: [], A: [], B: [], H: [], M: [] };
+let serial = 0;
+
+const userTexts = (input: Item[]) => input.filter(item => item.role === "user").map(item => JSON.stringify(item.content));
+function message(text: string): Item {
+  return { type: "message", id: `msg_${++serial}`, role: "assistant", content: [{ type: "output_text", text }] };
+}
+function call(name: string, args: unknown): Item {
+  return { type: "function_call", id: `fc_${++serial}`, call_id: `call_e2e_${serial}`, name, arguments: JSON.stringify(args) };
+}
+
+function roleOf(input: Item[]): Role | null {
+  const texts = userTexts(input).join("\n");
+  return MARKERS.find(([marker]) => texts.includes(marker))?.[1] ?? null;
+}
+
+function respond(body: Record<string, unknown>, session: { role: Role | null }): Item {
+  const input = (body.input ?? []) as Item[];
+  session.role ??= roleOf(input);
+  const role = session.role;
+  if (role) requests[role].push(JSON.stringify(body));
+  const lastUser = input.findLastIndex(item => item.role === "user");
+  const last = userTexts(input).at(-1) ?? "";
+  const output = input.slice(lastUser + 1).findLast(item => item.type === "function_call_output");
+  switch (role) {
+    case "P": {
+      if (output) return message(`tool said: ${String(output.output)}`);
+      const spawn = (marker: string, title: string, task: string) =>
+        call("exo", { subagent: `${task} ${marker}`, args: { folder: FOLDER, title } });
+      if (last.includes("SPAWN_B")) return spawn("LANEB_MARK", "lane b", "Wait for notes from your sibling.");
+      if (last.includes("SPAWN_A")) return spawn("LANEA_MARK", "lane a", `Tell ${ids.B} PEER, then finish.`);
+      if (last.includes("SPAWN_H")) return spawn("HOLD_MARK", "holder", "Schedule a wake and wait for it.");
+      if (last.includes("SPAWN_M")) return spawn("MANAGER_MARK", "manager", "Manage the lanes you are given.");
+      if (last.includes("REPARENT")) return call("exo", { reparent: { conversations: [ids.A], parent: ids.M } });
+      return message("ack");
+    }
+    case "A":
+      if (last.includes("PINGFROMM")) return message("A answers M");
+      if (output) return message("A done");
+      return call("exo", { message: { conversation: /Tell (\S+) PEER/.exec(userTexts(input).join("\n"))?.[1], text: "PEERNOTE hello from a" } });
+    case "B":
+      return message(last.includes("PEERNOTE") ? "B got the note" : "B started");
+    case "H":
+      if (output) return message("H waiting for wake");
+      if (last.includes("HWAKE")) return message("H woke");
+      return call("chrono", { action: "wake", after_seconds: 3600, message: "HWAKE" });
+    case "M":
+      if (output) return message("M pinged");
+      if (last.includes("moved these subagents under you")) return call("exo", { message: { conversation: ids.A, text: "PINGFROMM" } });
+      if (last.includes("A answers M")) return message("M got the answer");
+      return message("M ready");
+    default:
+      return message("ack");
+  }
+}
+
+function events(item: Item): Item[] {
+  const id = `resp_${++serial}`;
+  return [
+    { type: "response.created", response: { id } },
+    { type: "response.output_item.done", output_index: 0, item },
+    { type: "response.completed", response: { id, usage: { input_tokens: 10, output_tokens: 3 }, output: [item] } },
+  ];
+}
+
+const mock = Bun.serve<{ session: { role: Role | null } }>({
+  hostname: "127.0.0.1",
+  port: 0,
+  async fetch(request, server) {
+    const url = new URL(request.url);
+    if (url.pathname === "/backend-api/codex/responses") {
+      if (request.headers.get("authorization") !== `Bearer ${OPENAI_TOKEN}`) return new Response("bad token", { status: 401 });
+      if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return server.upgrade(request, { data: { session: { role: null } } }) ? undefined : new Response("upgrade failed", { status: 400 });
+      }
+      const item = respond(JSON.parse(await request.text()), { role: null });
+      return new Response(events(item).map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    }
+    if (url.pathname === "/backend-api/codex/models") return Response.json({ models: [] });
+    return new Response("not mocked", { status: 404 });
+  },
+  websocket: {
+    message(socket: ServerWebSocket<{ session: { role: Role | null } }>, raw) {
+      const request = JSON.parse(String(raw)) as Record<string, unknown>;
+      if (request.type !== "response.create") return;
+      for (const event of events(respond(request, socket.data.session))) socket.send(JSON.stringify(event));
+    },
+  },
+});
+const MOCK = `http://127.0.0.1:${mock.port}`;
+
+// ── Instance ─────────────────────────────────────────────────────────
+
+const configDir = join(work, "config");
+mkdirSync(join(configDir, "secrets"), { recursive: true });
+writeFileSync(join(configDir, "secrets", "credentials.json"), JSON.stringify({
+  version: 2,
+  providers: {
+    openai: {
+      tokens: { accessToken: OPENAI_TOKEN, refreshToken: null, expiresAt: Date.now() + 24 * 3600_000, scopes: [], subscriptionType: "pro", rateLimitTier: null },
+      profile: { accountUuid: "acct-e2e", email: "e2e@example.com", displayName: null, organizationUuid: null, organizationName: null, organizationType: null, organizationRole: null, workspaceRole: null },
+      updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct-e2e", idToken: null,
+    },
+  },
+}), { mode: 0o600 });
+
+const env = { ...process.env, EXOCORTEX_CONFIG_DIR: configDir, EXOCORTEX_TEST: "1", EXOCORTEX_CLAUDE_RELAY: "0", OPENAI_CHATGPT_BASE_URL: MOCK };
+const INSTANCE = Bun.spawnSync(["bun", "-e", `import { worktreeName } from "./shared/src/paths"; process.stdout.write(worktreeName() ?? "main")`], { cwd: ROOT, env }).stdout.toString();
+const socket = Bun.spawnSync(["bun", "-e", `import { socketPath } from "./shared/src/paths"; process.stdout.write(socketPath())`], { cwd: ROOT, env }).stdout.toString();
+let daemon: Bun.Subprocess | null = null;
+let starts = 0;
+
+async function startDaemon(): Promise<void> {
+  const logFile = Bun.file(join(work, `daemon-${++starts}.log`));
+  daemon = Bun.spawn(["bun", "run", "src/main.ts"], { cwd: join(ROOT, "daemon"), env, stdout: logFile, stderr: logFile });
+  for (let i = 0; i < 150; i++) {
+    if (existsSync(socket)) {
+      try { (await Ipc.connect(socket)).close(); break; } catch { /* stale socket */ }
+    }
+    await Bun.sleep(100);
+  }
+  await Bun.sleep(300);
+}
+
+async function stopDaemon(): Promise<void> {
+  const exited = daemon!.exited;
+  daemon!.kill("SIGTERM");
+  await exited;
+}
+
+// ── IPC ──────────────────────────────────────────────────────────────
+
+class Ipc {
+  private buffer = "";
+  private serial = 0;
+  private waiters: Array<{ match: (event: Record<string, any>) => boolean; resolve: (event: Record<string, any>) => void }> = [];
+  private constructor(private readonly socket: net.Socket) {
+    socket.on("data", chunk => {
+      this.buffer += String(chunk);
+      let newline: number;
+      while ((newline = this.buffer.indexOf("\n")) >= 0) {
+        const event = JSON.parse(this.buffer.slice(0, newline));
+        this.buffer = this.buffer.slice(newline + 1);
+        for (const waiter of [...this.waiters]) {
+          if (waiter.match(event)) {
+            this.waiters.splice(this.waiters.indexOf(waiter), 1);
+            waiter.resolve(event);
+          }
+        }
+      }
+    });
+    socket.on("error", () => { /* the daemon restarts under it */ });
+  }
+  static async connect(path: string): Promise<Ipc> {
+    const socket = net.connect(path);
+    await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+    return new Ipc(socket);
+  }
+  send(command: Record<string, unknown>): void { this.socket.write(`${JSON.stringify(command)}\n`); }
+  wait(match: (event: Record<string, any>) => boolean, timeoutMs = 60_000, label = "event"): Promise<Record<string, any>> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), timeoutMs);
+      this.waiters.push({ match, resolve: event => { clearTimeout(timer); resolve(event); } });
+    });
+  }
+  async request(command: Record<string, unknown>, timeoutMs = 60_000): Promise<Record<string, any>> {
+    const reqId = `e2e-${++this.serial}`;
+    const reply = this.wait(event => event.reqId === reqId && event.type !== "ack", timeoutMs, `${String(command.type)} reply`);
+    this.send({ ...command, reqId });
+    return reply;
+  }
+  close(): void { this.socket.destroy(); }
+}
+
+/** The conversation's last stored message is its reply: no turn in flight (notices start turns too). */
+function settled(convId: string): boolean {
+  const file = join(configDir, "data", "instances", INSTANCE, "conversations", `${convId}.json`);
+  if (!existsSync(file)) return false;
+  const conv = JSON.parse(readFileSync(file, "utf-8")) as { messages: Array<{ role: string }> };
+  return conv.messages.filter(message => message.role !== "system").at(-1)?.role === "assistant";
+}
+
+async function parentTurn(ipc: Ipc, convId: string, text: string): Promise<string> {
+  await until(() => settled(convId), `${convId} to be idle before ${text}`);
+  await Bun.sleep(300);
+  ipc.send({ type: "subscribe", convId });
+  const done = ipc.wait(event => event.convId === convId && event.type === "message_complete", 60_000, `parent turn ${text}`);
+  ipc.send({ type: "send_message", convId, text, startedAt: Date.now() });
+  const outcome = await done;
+  return (outcome.blocks as Array<Record<string, any>>).map(block => block.text ?? "").join("\n");
+}
+
+async function until(condition: () => boolean, label: string, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await Bun.sleep(100);
+  }
+}
+
+/** A conversation's stored user texts (test instances keep JSON files, flushed at each turn's end). */
+function userMessages(convId: string): string[] {
+  const file = join(configDir, "data", "instances", INSTANCE, "conversations", `${convId}.json`);
+  if (!existsSync(file)) return [];
+  const conv = JSON.parse(readFileSync(file, "utf-8")) as { messages: Array<{ role: string; content: unknown }> };
+  return conv.messages.filter(message => message.role === "user" && typeof message.content === "string").map(message => message.content as string);
+}
+const noticesFrom = (parent: string, child: string) =>
+  userMessages(parent).filter(text => text.startsWith("[notification] Subagent") && text.includes(`exo:${child}\n`));
+async function runningTasks(ipc: Ipc, convId: string): Promise<string[]> {
+  const reply = await ipc.request({ type: "list_tasks", convId });
+  return ((reply.tasks ?? []) as Array<{ id: string }>).map(task => task.id);
+}
+const spawnedId = (reply: string) => reply.match(/"conversation_id":\s*"([^"]+)"/)?.[1] ?? "";
+
+// ── Run ──────────────────────────────────────────────────────────────
+
+let failed = false;
+try {
+  log(`work dir ${work}; mock upstream ${MOCK}`);
+  await startDaemon();
+  let ipc = await Ipc.connect(socket);
+  const created = await ipc.request({ type: "new_conversation", provider: "openai", model: MODEL, title: "e2e parent" });
+  assert.equal(created.type, "conversation_created", JSON.stringify(created));
+  const P = ids.P = created.convId as string;
+  ipc.send({ type: "subscribe", convId: P });
+  const first = ipc.wait(event => event.convId === P && event.type === "message_complete", 60_000, "P's first turn");
+  ipc.send({ type: "send_message", convId: P, text: "P_START hello", startedAt: Date.now() });
+  await first;
+
+  // Peers: A messages its sibling B, which answers the note; nothing reports back to A.
+  const B = ids.B = spawnedId(await parentTurn(ipc, P, "SPAWN_B"));
+  await until(() => noticesFrom(P, B).length === 1, "B's first notice");
+  const A = ids.A = spawnedId(await parentTurn(ipc, P, "SPAWN_A"));
+  await until(() => noticesFrom(P, A).length === 1 && noticesFrom(P, B).length === 2, "A's notice and B's answer to the note");
+  const peerNote = userMessages(B).find(text => text.includes("PEERNOTE"));
+  assert(peerNote?.startsWith(`[message from exo:${A} (lane a), your sibling subagent; answer with exo message if it needs a reply]`), peerNote);
+  assert.match(noticesFrom(P, B)[1], /Subagent completed/);
+  assert.match(noticesFrom(P, B)[1], new RegExp(`Woken by: a message from exo:${A}`));
+  assert.match(noticesFrom(P, B)[1], /B got the note/);
+  await Bun.sleep(1500);
+  assert.deepEqual(userMessages(A).filter(text => text.includes("[notification]")), [], "B's turn reported back to A");
+  log("✓ A messaged its sibling B; B's answer went to their parent, never back to A");
+
+  // Hold: H ends its turn waiting on a wake; P hears nothing and lists it as running.
+  const H = ids.H = spawnedId(await parentTurn(ipc, P, "SPAWN_H"));
+  await until(() => requests.H.some(body => body.includes("function_call_output")), "H's wake scheduled");
+  await Bun.sleep(2000);
+  assert.equal(noticesFrom(P, H).length, 0, "H's progress turn was reported");
+  assert((await runningTasks(ipc, P)).includes(H), "H left P's Tasks while it still waits");
+  log("✓ H's progress turn (waiting on a wake) was held: no notice, still running in P's Tasks");
+
+  // Reparent: A moves under the manager M, which is told and follows up; A reports to M now.
+  const M = ids.M = spawnedId(await parentTurn(ipc, P, "SPAWN_M"));
+  await until(() => noticesFrom(P, M).length === 1, "M's first notice");
+  const moved = await parentTurn(ipc, P, "REPARENT");
+  assert.match(moved, /"status": "moved"/, moved);
+  await until(() => noticesFrom(M, A).length === 1, "A's answer to M");
+  assert.match(noticesFrom(M, A)[0], /Woken by: your message/);
+  assert.match(noticesFrom(M, A)[0], /A answers M/);
+  assert(userMessages(M).some(text => text.includes("moved these subagents under you") && text.includes(`exo:${A} (lane a)`)), "M was not told");
+  const pinged = requests.A.find(body => body.includes("PINGFROMM"))!;
+  assert(pinged.includes(`your parent conversation is now ${M}`), "A's turn was not told its new parent");
+  assert(pinged.includes(`(parent conversation ${M})`), "A's Delegation section does not name M");
+  assert.equal(noticesFrom(P, A).length, 1, "A still reported to P after the move");
+  log("✓ reparented A under M: M was told and followed up; A's turn knew its new parent and reported to M only");
+
+  // Restart while H's notice is held: still running, still quiet.
+  ipc.close();
+  await stopDaemon();
+  await startDaemon();
+  ipc = await Ipc.connect(socket);
+  assert((await runningTasks(ipc, P)).includes(H), "H left P's Tasks across the restart");
+  await Bun.sleep(1500);
+  assert.equal(noticesFrom(P, H).length, 0);
+  log("✓ daemon restarted (SIGTERM): H still listed as running, its notice still held");
+
+  // Nothing left to wake H: the held notice reaches P exactly once.
+  const cancelled = await ipc.request({ type: "chrono", convId: H, action: "cancel", scheduleId: "all" });
+  assert.equal(cancelled.type, "chrono_result", JSON.stringify(cancelled));
+  await until(() => noticesFrom(P, H).length >= 1, "H's held notice after its wake was cancelled", 45_000);
+  const [late] = noticesFrom(P, H);
+  assert.match(late, /^\[notification\] Subagent replied: exo:/);
+  assert.match(late, /sent late/);
+  assert.match(late, /H waiting for wake/);
+  assert(!(await runningTasks(ipc, P)).includes(H), "H still listed as running after its notice was sent");
+  // Another sweep (every 30 s) must not send it again.
+  await Bun.sleep(32_000);
+  assert.equal(noticesFrom(P, H).length, 1, "the held notice was sent twice");
+  log("✓ wake cancelled: H's held notice reached P exactly once, after the restart, and H left P's Tasks");
+  console.log("PASS: peer messages, held notices across a restart, and reparenting work end to end.");
+} catch (error) {
+  failed = true;
+  console.error("FAIL:", error instanceof Error ? error.stack ?? error.message : error);
+  console.error(`  logs in ${work}`);
+} finally {
+  if (daemon) {
+    const child = daemon as Bun.Subprocess;
+    child.kill();
+    await child.exited;
+  }
+  mock.stop(true);
+  if (!KEEP && !failed) rmSync(work, { recursive: true, force: true });
+  process.exit(failed ? 1 : 0);
+}

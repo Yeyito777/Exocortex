@@ -225,6 +225,17 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     }
   }
 
+  // A held notice's child is idle but still working (its subagents, a wake or
+  // queued input will wake it): it stays in its parent's Tasks. The handler's
+  // sweep sends the notice if nothing is left to wake it.
+  for (const record of listPendingSubagentNotifications({ state: "held" })) {
+    if (!record.trackAsSubagent || !convStore.hasConversation(record.childConvId)) continue;
+    if (setSubagentActive(record.parentConvId, record.childConvId, true, {
+      title: convStore.subagentTaskTitle(record.childConvId) || subagentTaskLabel(record.task) || "Subagent task",
+      startedAt: record.childStartedAt,
+    })) broadcastConversationUpdated(server, record.parentConvId);
+  }
+
   if (convIds.length === 0) {
     clearInterruptedStreamIds();
     return [];

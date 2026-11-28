@@ -99,6 +99,15 @@ const backgroundTasksByConversation = new Map<string, TaskMap>();
 const chronoTasksByConversation = new Map<string, TaskMap>();
 const taskCompletionWaiters = new Map<string, Set<() => void>>();
 
+export type ConversationTaskEndedListener = (ownerConversationId: string, taskId: string, kind: ConversationTaskSummary["kind"]) => void;
+const taskEndedListeners = new Set<ConversationTaskEndedListener>();
+
+/** Any task (background, subagent, chrono) leaving its owner's Tasks. */
+export function onConversationTaskEnded(listener: ConversationTaskEndedListener): () => void {
+  taskEndedListeners.add(listener);
+  return () => { taskEndedListeners.delete(listener); };
+}
+
 export type BackgroundTaskEndedListener = (ownerConversationId: string, task: CompletedConversationTask) => void;
 const backgroundTaskEndedListeners = new Set<BackgroundTaskEndedListener>();
 
@@ -181,6 +190,13 @@ function setEntry(
     taskCompletionWaiters.delete(taskId);
     for (const resolve of waiters) resolve();
   }
+  for (const listener of [...taskEndedListeners]) {
+    try {
+      listener(ownerId, taskId, kind);
+    } catch (err) {
+      log("warn", `task ${taskId} end listener failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   if (kind === "background" && backgroundTaskEndedListeners.size > 0) {
     const completed = getCompletedConversationTask(taskId);
     if (completed) {
@@ -204,6 +220,30 @@ export function setSubagentActive(
 ): boolean {
   if (active) subagentParentByChild.set(childConvId, parentConvId);
   return setEntry(subagentsByParent, parentConvId, childConvId, "subagent", active, details);
+}
+
+/**
+ * Move a subagent's Tasks entry to another parent (reparenting). It keeps its
+ * start time, and whoever waits on it keeps waiting: the task has not ended.
+ * False when it has no entry under `fromParentId`.
+ */
+export function moveSubagentTask(childConvId: string, fromParentId: string, toParentId: string): boolean {
+  const from = subagentsByParent.get(fromParentId);
+  const task = from?.get(childConvId);
+  if (!from || !task) {
+    if (subagentParentByChild.get(childConvId) === fromParentId) subagentParentByChild.set(childConvId, toParentId);
+    return false;
+  }
+  from.delete(childConvId);
+  if (from.size === 0) subagentsByParent.delete(fromParentId);
+  let to = subagentsByParent.get(toParentId);
+  if (!to) {
+    to = new Map();
+    subagentsByParent.set(toParentId, to);
+  }
+  to.set(childConvId, task);
+  subagentParentByChild.set(childConvId, toParentId);
+  return true;
 }
 
 /**

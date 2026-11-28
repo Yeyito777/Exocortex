@@ -8,7 +8,8 @@ import { setLoadedExternalToolsForTest } from "../external-tools";
 import { latestClaudeModel, latestSizeModel } from "../delegation-models";
 import { getProvider } from "../providers/registry";
 import { MAX_ACTIVE_EXO_SUBAGENTS_GLOBAL, MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT, MAX_EXO_SUBAGENT_DEPTH } from "../messages";
-import { maxSubagentDepth, SUBAGENT_TASK_LABEL_MAX_CHARS, subagentDepth, subagentTaskLabel } from "../subagent-policy";
+import { maxSubagentDepth, SUBAGENT_TASK_LABEL_MAX_CHARS, subagentDelegationNote, subagentDepth, subagentTaskLabel } from "../subagent-policy";
+import { pendingTurnNotices, turnNoticeMessages } from "../turn-notices";
 import { readRequestedRestart, resetRequestedRestartForTest, RESTART_MIN_UPTIME_MS } from "../requested-restart";
 import { exo } from "./exo";
 import { summarizeClaudeCodeTool } from "./claude-code";
@@ -50,9 +51,12 @@ afterEach(async () => {
 });
 
 describe("minimal native exo", () => {
-  test("schema exposes only subagent/args/message/status/abort/restart with model and effort choices", () => {
+  test("schema exposes only subagent/args/message/status/abort/reparent/restart with model and effort choices", () => {
     const properties = exo.inputSchema.properties as Record<string, any>;
-    expect(Object.keys(properties)).toEqual(["subagent", "args", "message", "status", "abort", "restart"]);
+    expect(Object.keys(properties)).toEqual(["subagent", "args", "message", "status", "abort", "reparent", "restart"]);
+    expect(Object.keys(properties.reparent.properties)).toEqual(["conversations", "parent"]);
+    expect(properties.reparent.required).toEqual(["conversations", "parent"]);
+    expect(exo.summarize!({ reparent: { conversations: ["c1", "c2"], parent: "m" } }).detail).toBe("reparent: c1, c2 → m");
     expect(Object.keys(properties.message.properties)).toEqual(["conversation", "text", "delivery"]);
     expect(properties.message.required).toEqual(["conversation", "text"]);
     expect(properties.message.properties.delivery.enum).toEqual(["now", "after_turn"]);
@@ -348,12 +352,14 @@ describe("minimal native exo", () => {
       expect(system(grandchild)).not.toContain("You may start subagents");
       // Every subagent learns its replies reach its parent and how to message it mid-task.
       for (const [conv, parentId] of [[child, p.id], [grandchild, child.id]] as const) {
-        expect(system(conv)).toContain("Whenever your turn ends, whatever woke you, your final reply reaches your parent as a notice.");
+        expect(system(conv)).toContain("Your final reply reaches your parent as a notice when you finish, fail or are stopped, and when a turn answers its message;");
+        expect(system(conv)).toContain("You may also message your siblings and agents in your project folder.");
         expect(system(conv)).toContain(`use exo message with conversation ${parentId}; that requests no reply`);
       }
       expect(system(p)).not.toContain("your final reply reaches your parent");
-      expect(exo.systemHint).toContain("every turn a child ends notifies you with its reply, whatever woke it");
-      expect(exo.systemHint).toContain("A subagent may also message its parent");
+      expect(exo.systemHint).toContain("a child notifies you when it finishes, fails or is stopped, and when a turn answers your message");
+      expect(exo.systemHint).toContain("A subagent may also message its parent, its siblings and agents in its project folder");
+      expect(exo.systemHint).toContain("reparent moves subagents");
       setMaxDepth(3);
       expect(system(child)).toContain("up to 2 more levels deep");
       expect(exo.systemHint).toContain("Nesting is bounded");
@@ -387,17 +393,20 @@ describe("minimal native exo", () => {
       await spawn(h.runtime, p.id);
     });
 
-    test("message and abort stay limited to direct children at every depth", async () => {
+    test("abort stays limited to direct children at every depth; message reaches only parent, children and peers", async () => {
       const h = harness({ runTurn: () => new Promise(() => {}) });
       const p = parent();
       const child = await spawn(h.runtime, p.id);
       const sibling = await spawn(h.runtime, p.id);
       const grandchild = await spawn(h.runtime, child.id);
       const message = (target: string, caller: string) => h.runtime.execute({ message: { conversation: target, text: "hi" } }, caller);
-      // Up to its own parent is allowed (see "a subagent can message its parent"); past it, or sideways, is not.
-      expect(await error(message(p.id, grandchild.id))).toBe("Subagents can only message their parent or their own direct children.");
-      expect(await error(message(grandchild.id, sibling.id))).toBe("Subagents can only message their parent or their own direct children.");
-      expect(await error(message(sibling.id, child.id))).toBe("Subagents can only message their parent or their own direct children.");
+      const refused = (parentId: string) => `Subagents can message only their parent (exo:${parentId}), their own children, their siblings, and agents in their project folder.`;
+      // Up to its own parent is allowed (see "a subagent can message its parent"); past it, or to a nephew, is not.
+      expect(await error(message(p.id, grandchild.id))).toBe(refused(child.id));
+      expect(await error(message(grandchild.id, sibling.id))).toBe(refused(p.id));
+      // Siblings are peers (see "peers").
+      expect((await message(sibling.id, child.id)).isError).toBe(false);
+      for (const entry of conversations.getQueuedMessages(sibling.id)) conversations.removeQueuedMessageById(entry.id);
       expect(await error(h.runtime.execute({ abort: child.id }, grandchild.id))).toBe("Subagents can only abort their own direct children.");
       expect(await error(h.runtime.execute({ abort: grandchild.id }, sibling.id))).toBe("Subagents can only abort their own direct children.");
       expect((await message(grandchild.id, child.id)).isError).toBe(false);
@@ -474,6 +483,187 @@ describe("minimal native exo", () => {
       expect(schedule).not.toHaveBeenCalled();
     });
   });
+  describe("peers", () => {
+    const queued = (convId: string) => conversations.getQueuedMessages(convId);
+    afterEach(() => { for (const id of ids) for (const entry of queued(id)) conversations.removeQueuedMessageById(entry.id); });
+
+    test("a subagent messages a sibling: queued with a sender line, nothing reports back", async () => {
+      const runTurn = mock(() => new Promise<never>(() => {}));
+      const h = harness({ runTurn });
+      const p = parent();
+      const a = await spawn(h.runtime, p.id, { title: "lane a" });
+      const b = await spawn(h.runtime, p.id, { title: "lane b" });
+      h.beginParentNotification.mockClear();
+      const response = JSON.parse((await h.runtime.execute({ message: { conversation: b.id, text: " rebased on main " } }, a.id)).output);
+      expect(response).toMatchObject({ conversation_id: b.id, status: "queued", target_status: "idle" });
+      expect(response.note).toContain("No reply is requested");
+      expect(queued(b.id)).toMatchObject([{
+        text: `[message from exo:${a.id} (lane a), your sibling subagent; answer with exo message if it needs a reply]\n\nrebased on main`,
+        timing: "next-turn", automation: { kind: "exo_send", sourceId: a.id },
+      }]);
+      // No record reports b's turn to a, and the turn is not started directly.
+      expect(h.beginParentNotification).not.toHaveBeenCalled();
+      await settle();
+      expect(runTurn).toHaveBeenCalledTimes(2);
+      // Busy: joins at its next tool boundary, or waits for the turn's end.
+      conversations.setActiveJob(b.id, new AbortController(), Date.now());
+      const steer = mock(() => {});
+      conversations.setActiveSteerHandler(b.id, steer);
+      try {
+        const later = JSON.parse((await h.runtime.execute({ message: { conversation: b.id, text: "later", delivery: "after_turn" } }, a.id)).output);
+        expect(later.delivers).toBe("as a new turn after its active one ends");
+        expect(JSON.parse((await h.runtime.execute({ message: { conversation: b.id, text: "now" } }, a.id)).output).delivers).toBe("at its next tool boundary");
+        expect(steer).toHaveBeenCalledTimes(1);
+      } finally {
+        conversations.clearActiveSteerHandler(b.id, steer);
+        conversations.clearActiveJob(b.id);
+      }
+      // Abort is still for direct children only.
+      expect(JSON.parse((await h.runtime.execute({ abort: b.id }, a.id)).output).error).toBe("Subagents can only abort their own direct children.");
+    });
+
+    test("a subagent messages any conversation in its project folder, never across the top level or the subagents folder", async () => {
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const lead = parent();
+      const other = parent();
+      const folderName = `peers-${Math.random().toString(36).slice(2)}`;
+      const lane = await spawn(h.runtime, lead.id, { folder: `projects/${folderName}`, title: "lane" });
+      const manager = await spawn(h.runtime, other.id, { folder: `projects/${folderName}`, title: "manager" });
+      const elsewhere = await spawn(h.runtime, other.id, { folder: "/", title: "top" });
+      const inSubagents = await spawn(h.runtime, other.id);
+      const laneInSubagents = await spawn(h.runtime, lead.id);
+      const send = (target: string, caller: string) => h.runtime.execute({ message: { conversation: target, text: "plan?" } }, caller);
+      expect((await send(manager.id, lane.id)).isError).toBe(false);
+      expect(queued(manager.id)[0].text).toStartWith(`[message from exo:${lane.id} (lane), an agent in this project folder;`);
+      // A top-level conversation in that folder is a peer too; one elsewhere is not.
+      expect(conversations.moveConversationToFolder(other.id, conversations.getIndexedSummary(lane.id)!.folderId!)).toBe(true);
+      expect((await send(other.id, lane.id)).isError).toBe(false);
+      expect(JSON.parse((await send(elsewhere.id, lane.id)).output).error).toContain("Subagents can message only their parent");
+      expect(JSON.parse((await send(inSubagents.id, laneInSubagents.id)).output).error).toContain("Subagents can message only their parent");
+    });
+  });
+
+  describe("reparent", () => {
+    afterEach(() => updateExocortexConfig(config => { if (config.agent) delete config.agent.maxSubagentDepth; }));
+    const setMaxDepth = (depth: number) => updateExocortexConfig(config => { config.agent = { ...config.agent, maxSubagentDepth: depth }; });
+    const queued = (convId: string) => conversations.getQueuedMessages(convId);
+    afterEach(() => { for (const id of ids) for (const entry of queued(id)) conversations.removeQueuedMessageById(entry.id); });
+    const reparent = (runtime: ReturnType<typeof harness>["runtime"], caller: string, moved: string[], to: string) =>
+      runtime.execute({ reparent: { conversations: moved, parent: to } }, caller);
+    const error = async (response: Promise<{ output: string; isError: boolean }>) => {
+      const value = await response;
+      expect(value.isError).toBe(true);
+      return JSON.parse(value.output).error as string;
+    };
+
+    test("refuses unknown ids, itself, its ancestors, non-subagents, others' children, cycles, depth and cap overflows; all or nothing", async () => {
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const top = parent();
+      const lead = await spawn(h.runtime, top.id);
+      const lane = await spawn(h.runtime, lead.id);
+      const manager = await spawn(h.runtime, top.id);
+      const solo = await spawn(h.runtime, top.id);
+      expect(await error(reparent(h.runtime, top.id, ["missing"], manager.id))).toBe("Conversation missing not found");
+      expect(await error(reparent(h.runtime, top.id, [solo.id], "missing"))).toBe("Conversation missing not found");
+      expect(await error(reparent(h.runtime, top.id, [], manager.id))).toBe("reparent.conversations must list exact conversation IDs.");
+      expect(await error(reparent(h.runtime, lead.id, [lead.id], manager.id))).toBe("Cannot reparent the conversation currently executing this tool.");
+      expect(await error(reparent(h.runtime, top.id, [top.id], manager.id))).toBe("Cannot reparent the conversation currently executing this tool.");
+      expect(await error(reparent(h.runtime, top.id, [parent().id], manager.id))).toContain("is not a subagent; only subagents can be reparented.");
+      expect(await error(reparent(h.runtime, lead.id, [solo.id], lead.id))).toBe("Subagents can only reparent their own direct children.");
+      expect(await error(reparent(h.runtime, lane.id, [lead.id], manager.id))).toBe(`Cannot reparent ${lead.id}: it is above you.`);
+      expect(await error(reparent(h.runtime, top.id, [lead.id], lane.id))).toBe(`Cannot move ${lead.id} under ${lane.id}: ${lane.id} is one of its own subagents.`);
+      expect(await error(reparent(h.runtime, top.id, [lead.id], lead.id))).toBe(`Cannot move ${lead.id} under ${lead.id}: that is the same conversation.`);
+      expect(await error(reparent(h.runtime, top.id, [lane.id], lead.id))).toBe(`${lane.id} is already a child of ${lead.id}.`);
+      // Depth 2 is the default limit: lead (with lane under it) cannot go under manager.
+      expect(await error(reparent(h.runtime, top.id, [lead.id], manager.id)))
+        .toBe(`Moving ${lead.id} under ${manager.id} would put its deepest subagent at depth 3, past the limit of 2.`);
+      // One bad target moves nothing.
+      expect(await error(reparent(h.runtime, top.id, [solo.id, lead.id], manager.id))).toContain("past the limit of 2");
+      expect(conversations.get(solo.id)!.subagentPolicy!.parentConversationId).toBe(top.id);
+      // The new parent's running cap counts the running children it would take.
+      for (let i = getConversationActivityCounts(manager.id).subagentCount; i < MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT; i++) {
+        setSubagentActive(manager.id, `filler-${i}`, true, { title: "filler", startedAt: 1 });
+      }
+      expect(await error(reparent(h.runtime, top.id, [solo.id], manager.id)))
+        .toBe(`Moving them would put ${manager.id} past the ${MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT}-subagent parent limit.`);
+      expect(conversations.get(solo.id)!.subagentPolicy!.parentConversationId).toBe(top.id);
+    });
+
+    test("moves the subtree: parent link, depths, Tasks entry and notices follow; new parent, old parent and a mid-turn child are told", async () => {
+      setMaxDepth(3);
+      const retargetNotifications = mock((_child: string, _from: string, _to: string, _depth: number | null) => 0);
+      const h = harness({ runTurn: () => new Promise(() => {}), retargetNotifications });
+      const top = parent();
+      const roundLead = await spawn(h.runtime, top.id, { title: "round lead" });
+      const manager = await spawn(h.runtime, top.id, { title: "manager" });
+      const lane = await spawn(h.runtime, roundLead.id, { title: "lane", detach: true });
+      const helper = await spawn(h.runtime, lane.id, { title: "helper" });
+      const idleLane = await spawn(h.runtime, roundLead.id, { title: "idle lane" });
+      setSubagentActive(roundLead.id, idleLane.id, false);
+      expect(subagentDepth(helper)).toBe(3);
+      conversations.setActiveJob(lane.id, new AbortController(), Date.now());
+      const steer = mock(() => {});
+      conversations.setActiveSteerHandler(lane.id, steer);
+      try {
+        // The top-level conversation hands the round lead's lanes to the manager.
+        const response = await reparent(h.runtime, top.id, [lane.id, idleLane.id, lane.id], manager.id);
+        expect(response.isError).toBe(false);
+        expect(JSON.parse(response.output)).toMatchObject({
+          status: "moved", parent: manager.id,
+          conversations: [
+            { conversation_id: lane.id, from: roundLead.id, depth: 2, state: "working now" },
+            { conversation_id: idleLane.id, from: roundLead.id, depth: 2, state: "idle" },
+          ],
+        });
+        const moved = conversations.get(lane.id)!;
+        expect(moved.subagentPolicy).toMatchObject({ parentConversationId: manager.id, depth: 2, reparented: true });
+        expect(moved.subagentPolicy!.detached).toBeUndefined();
+        expect(moved.subagentMaxDepth).toBe(1);
+        expect(conversations.get(helper.id)!.subagentPolicy).toMatchObject({ parentConversationId: lane.id, depth: 3 });
+        expect(conversations.get(helper.id)!.subagentMaxDepth).toBe(0);
+        expect(conversations.getIndexedSummary(lane.id)!.parentConversationId).toBe(manager.id);
+        // The running lane's Tasks entry moved, keeping its start; the idle one had none.
+        expect(listActiveConversationTasks(manager.id).map(task => task.id)).toEqual([lane.id]);
+        expect(listActiveConversationTasks(roundLead.id).map(task => task.id)).toEqual([]);
+        expect(retargetNotifications.mock.calls).toEqual([[lane.id, roundLead.id, manager.id, 1], [idleLane.id, roundLead.id, manager.id, 1]]);
+        // The mid-turn lane hears now, the new and old parents get a note; all from the caller.
+        expect(queued(lane.id)).toMatchObject([{ timing: "next-turn", automation: { kind: "exo_send", sourceId: top.id } }]);
+        expect(queued(lane.id)[0].text).toContain(`your parent is now exo:${manager.id} (manager), no longer exo:${roundLead.id}`);
+        expect(steer).toHaveBeenCalledTimes(1);
+        expect(queued(idleLane.id)).toEqual([]);
+        expect(queued(manager.id)[0].text).toContain("moved these subagents under you");
+        expect(queued(manager.id)[0].text).toContain(`- exo:${lane.id} (lane): working now`);
+        expect(queued(roundLead.id)[0].text).toContain(`moved your subagents under exo:${manager.id} (manager); they no longer report to you.`);
+        expect(queued(top.id)).toEqual([]);
+      } finally {
+        conversations.clearActiveSteerHandler(lane.id, steer);
+        conversations.clearActiveJob(lane.id);
+      }
+      // A subagent may move its own children, here back under itself from a peer: refused (not its child now).
+      expect(await error(reparent(h.runtime, roundLead.id, [lane.id], roundLead.id))).toBe("Subagents can only reparent their own direct children.");
+      // The manager hands its lane to the round lead; the caller needs no note of its own.
+      expect((await reparent(h.runtime, manager.id, [idleLane.id], roundLead.id)).isError).toBe(false);
+      expect(queued(manager.id)).toHaveLength(1);
+      expect(conversations.get(idleLane.id)!.subagentPolicy!.parentConversationId).toBe(roundLead.id);
+    });
+
+    test("a moved child's prompt and turn notice name its new parent", async () => {
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const top = parent();
+      const a = await spawn(h.runtime, top.id);
+      const b = await spawn(h.runtime, top.id);
+      const child = await spawn(h.runtime, a.id);
+      expect(pendingTurnNotices({ ...conversations.get(child.id)!, folderAgents: null }).map(notice => notice.kind)).not.toContain("subagent_parent");
+      await reparent(h.runtime, top.id, [child.id], b.id);
+      const moved = conversations.get(child.id)!;
+      expect(subagentDelegationNote(moved)).toContain(`(parent conversation ${b.id})`);
+      const [notice] = pendingTurnNotices({ ...moved, folderAgents: null }).filter(entry => entry.kind === "subagent_parent");
+      expect(notice.text).toContain(`your parent conversation is now ${b.id}`);
+      conversations.appendMessages(child.id, turnNoticeMessages([notice], moved.model, Date.now()));
+      expect(pendingTurnNotices({ ...conversations.get(child.id)!, folderAgents: null }).filter(entry => entry.kind === "subagent_parent")).toEqual([]);
+    });
+  });
+
   test("abort targets exactly one conversation and rejects self/missing targets", async () => {
     const h = harness();
     const p = parent();
@@ -585,7 +775,7 @@ describe("minimal native exo", () => {
       expect(h.runTurn).toHaveBeenCalledTimes(2);
       expect((h.runTurn.mock.calls[1] as unknown[]).slice(0, 3)).toEqual([child.id, "follow up", 1]);
       expect((h.runTurn.mock.calls[1] as unknown[])[4]).toEqual({ kind: "exo_send", sourceId: p.id });
-      expect(h.beginParentNotification.mock.calls[1] as unknown[]).toEqual([{ convId: p.id }, child.id, "follow up", expect.any(Number), 1, true, "your message"]);
+      expect(h.beginParentNotification.mock.calls[1] as unknown[]).toEqual([{ convId: p.id }, child.id, "follow up", expect.any(Number), 1, true, "your message", true]);
       expect(getConversationActivityCounts(p.id).subagentCount).toBe(1);
       expect(queued(child.id)).toEqual([]);
       resolve(outcome);

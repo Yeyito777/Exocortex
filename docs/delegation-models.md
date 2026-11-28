@@ -12,9 +12,11 @@ Claude Code's own Agent tool is disabled for these conversations (`disallowedToo
 in `agentTurnOptions`) and their MCP server instructions forbid it: all subagent
 work, including search and exploration fan-out, goes through `exo`.
 
-The native `exo` accepts only `{subagent: prompt, args?: {detach?: boolean,
+The native `exo` accepts exactly one of `{subagent: prompt, args?: {detach?: boolean,
 model?: string, effort?: EffortLevel, folder?: string, title?: string}}`,
-`{abort: conversation_id}` or `{restart: reason}`. `model` is one of:
+`{message: {conversation, text, delivery?}}`, `{status: conversation_id}`,
+`{abort: conversation_id}`, `{reparent: {conversations: [ids], parent: id}}`
+or `{restart: reason}`. `model` is one of:
 
 - `sol fast`: the latest Sol in fast mode;
 - `astra`: the latest Astra, without fast mode;
@@ -73,40 +75,91 @@ whole daemon at any depth. Finished subagents stop counting.
   multi-hour work, never its whole task, never back to its parent or above,
   and to wait for its children (`chrono wait` on their conversation ids)
   before reporting. The shared `exo` hint says only that nesting is bounded.
-- **Caps.** The per-parent cap (8) counts a conversation's own running
-  children; the daemon cap (32) counts every running subagent at any depth.
-- **Ownership.** A subagent may abort only its direct children, and message
-  only its direct children and its own parent, at every depth (never a
-  sibling or anyone further up). `chrono wait` from any subagent is limited to
-  its own tasks. No subagent can restart the daemon.
-- **Messaging the parent.** `exo message` with the caller's parent id (which
-  its prompt states) queues an automated `exo_send` prompt tagged with the
-  child as sender, the same as a child's `exo queue` report: a busy parent
-  takes it at its next tool boundary (or after its turn, with `after_turn`),
-  an idle one starts a turn from the queue. It requests no reply: no record
-  reports the parent's turn back down, so parent and child cannot ping-pong.
-  The child's prompt says its final reply already reaches the parent, so the
-  message is for mid-task questions and handoffs.
+- **Caps.** The per-parent cap (32) counts a conversation's own running
+  children; the daemon cap (64) counts every running subagent at any depth.
+- **Ownership.** A subagent may abort and reparent only its direct children.
+  It may message its parent, its direct children, its siblings (same parent)
+  and any conversation in its project folder (the folder rule of
+  `folder-agents.ts`: the same folder, not the top level and not the default
+  `subagents` folder); never anyone else further up. `chrono wait` from any
+  subagent is limited to its own tasks. No subagent can restart the daemon.
+- **Messaging the parent and peers.** `exo message` to the caller's parent
+  (whose id its prompt states), a sibling or a folder peer queues an
+  automated `exo_send` prompt tagged with the sender, the same as a child's
+  `exo queue` report: a busy receiver takes it at its next tool boundary (or
+  after its turn, with `after_turn`), an idle one starts a turn from the
+  queue. It requests no reply: no record reports the receiver's turn back to
+  the sender, so the two cannot ping-pong. A peer's message starts with
+  `[message from exo:<id> (<title>), your sibling subagent | an agent in this
+  project folder; answer with exo message if it needs a reply]`, so the
+  receiver knows whom to answer; clients label it like other agent messages
+  (`⚙ Exo delegation · from <title>`). A receiver that is itself a subagent
+  reports that turn to its own parent under the rules below (it is not the
+  parent asking). The child's prompt says when its final reply reaches the
+  parent, so messages are for news the parent needs before then: questions,
+  handoffs, progress.
 - **Notifications.** A grandchild reports to its own parent, never past it.
-  Every turn a non-detached subagent ends is reported to its parent, whatever
-  woke it: its task, a parent message to an idle child, and any automated
-  input reaching a child whose task already reported (a parent's or
-  sibling's message, its own subagent's result, a finished background task, a
-  wake, an external notification, a goal continuation), whether that input
-  starts the turn or joins a running one at a tool boundary. One record
-  reports each turn: input joining a turn that already has one adds none, and
-  a turn whose sender awaits the reply itself (a foreground `exo send`) is not
-  reported. Restart notices carry on a turn already accounted for. Turns the
-  owner starts by typing into the child are theirs: no notice, but the child
-  shows as running in its parent's Tasks while they run. A notice's `Result`
-  (or a stopped turn's `Partial output`) is the turn's final message, its text
-  after the last tool call, falling back to its last non-empty text block; the
-  progress lines before it stay in the child's conversation. A notice whose
-  child still has running background tasks or subagents, one-shot wakes
-  (repeating wakes never end, so they don't count) or queued input reads
-  `Subagent replied (still working)` and lists them; another notice follows
-  when it next stops. A follow-up notice names what woke the child. A child
-  started with `detach: true` never reports.
+  A non-detached subagent's turn is reported to its parent when it
+  finishes (nothing of its own left that will wake it), when it fails or is
+  stopped, and when the turn answers the parent: the parent's own message
+  started it or joined it at a tool boundary (also a top-level caller's
+  message to an idle non-child, whose reply goes to that caller). A turn the
+  parent did not ask for that ends while the child still waits on its own
+  non-detached subagents, a one-shot wake, queued input or a report to it not
+  yet delivered is **held**: its notice is kept, not sent, and the child stays
+  listed as running in its parent's Tasks (so the parent's `chrono wait` on it
+  keeps waiting and it counts against the caps). Background tasks alone never
+  hold a notice, since one may be a server that never ends: that turn reports
+  as `Subagent replied (still working)` and lists them, as does an asked turn
+  with work pending. A detached subagent never wakes its parent, so it does
+  not count as pending.
+  The invariant: a child that stops working never ends silently, and its
+  latest result reaches the parent exactly once. The child's next turn for
+  the same parent replaces the held notice (the newer reply supersedes it,
+  so it is never sent too). If instead what it waited on ends without waking
+  it (a wake cancelled, its subagent aborted by someone else, queued input
+  withdrawn), the held notice is sent as
+  `Subagent replied`, saying it was sent late, and its Tasks entry ends. The
+  handler checks a child shortly after any of its tasks ends and sweeps all
+  held notices every 30 s; it never releases one while the child has a turn
+  in flight or anything above still pending. Held notices are durable
+  (`subagent-notifications.json`, state `held`): after a restart the child is
+  listed as running again and the sweep applies; only `running` records are
+  replayed. A parent's `exo abort` drops a held notice with the rest;
+  `exocortexd stop` drops all records, as before.
+  Input joining a turn that already has a record adds none, and a turn whose
+  sender awaits the reply itself (a foreground `exo send`) is not reported.
+  Restart notices carry on a turn already accounted for. Turns the owner
+  starts by typing into the child are theirs: no notice, but the child shows
+  as running in its parent's Tasks while they run (and a held child stays
+  listed). A notice's `Result` (or a stopped turn's `Partial output`) is the
+  turn's final message, its text after the last tool call, falling back to
+  its last non-empty text block; the progress lines before it stay in the
+  child's conversation. A follow-up notice names what woke the child. A child
+  started with `detach: true` never reports. `exo status` on an idle child
+  lists what it still waits on (`waiting_on`).
+- **Reparent.** `exo reparent {conversations: [ids], parent: id}` moves
+  subagents, with everything under them, under another parent in one call.
+  A top-level conversation may move any subagent; a subagent only its own
+  direct children. Every target is checked before any moves (all or
+  nothing); refused are unknown ids, non-subagents, the caller itself or its
+  ancestors, a target already under that parent, a cycle (the new parent
+  inside a moved subtree), a subtree whose deepest member would pass
+  `agent.maxSubagentDepth`, and a move that would put the new parent past the
+  per-parent running cap (the daemon cap cannot change). Each target gets the
+  new `parentConversationId`, depth (its subtree shifts with it) and
+  delegation budget, the new parent's instructions as its
+  `parentSystemInstructions`, and `reparented: true`; `detached` is cleared,
+  since it was adopted to report. Its Tasks entry moves without ending (a
+  `chrono wait` on it keeps waiting), and its unsent notices follow: a turn
+  in flight and a held notice report to the new parent, and a ready notice
+  waiting in the old parent's queue moves to the new one (one already being
+  delivered stays). A child mid-turn gets an `exo_send` note from the caller
+  at its next tool boundary; every moved child's next turn sees the new
+  parent in its Delegation section and a model-only `subagent_parent` turn
+  notice. The new parent, unless it is the caller, gets a note listing what
+  it adopted and where each stands; an old parent that is not the caller is
+  told its subagents moved.
 - **Abort.** `exo abort` cascades: the target's running subagents at every
   depth are aborted first and listed as `aborted_subagents`. Automated input
   already queued for an aborted conversation (its parent's messages, its own
@@ -140,7 +193,8 @@ whole daemon at any depth. Finished subagents stop counting.
   provider gets it as text before the message. Clients fold it like an
   informational notice; the TUI's `Ctrl+O`/`Ctrl+I` show it as an automated
   bubble labelled `⚙ Agents in this folder`. The exo hint asks agents to
-  coordinate with them before shared-state actions.
+  coordinate with them before shared-state actions; subagents may message
+  them too (see Ownership).
 
 Administration goes through the external `exo` CLI where it has a command,
 otherwise directly through [daemon IPC](daemon-ipc.md).

@@ -41,7 +41,7 @@ import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } fr
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
 import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isQueuedObligation, type Block, type UserMessageAutomation } from "./messages";
-import { describeSubagentPendingWork } from "./subagent-pending-work";
+import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
 import { generateImage } from "./providers/openai/image-generation";
@@ -76,7 +76,7 @@ import { remoteAccountsSource } from "./provider-proxy/remote-accounts";
 import { createProxiedClaudeRouter } from "./provider-proxy/claude-routing";
 import type { ProviderProxyLinkCommand } from "@exocortex/shared/provider-proxy";
 import type { BackgroundTaskCompletion, ExocortexToolRuntime } from "./tools/types";
-import { getSubagentParentConversationId, isSubagentActive, listActiveConversationTasks, setSubagentActive, stopBackgroundTask } from "./conversation-activity";
+import { getSubagentParentConversationId, isSubagentActive, listActiveConversationTasks, onConversationTaskEnded, setSubagentActive, stopBackgroundTask } from "./conversation-activity";
 import {
   acknowledgeSubagentNotification,
   beginPendingSubagentNotification,
@@ -85,7 +85,10 @@ import {
   hasSubagentNotificationBeenDelivered,
   hasSubagentTaskStarted,
   listPendingSubagentNotifications,
+  markSubagentNotificationsAsked,
   registerSubagentNotificationRuntime,
+  releaseHeldSubagentNotifications,
+  retargetSubagentNotifications,
   settlePendingSubagentNotifications,
   type PendingSubagentNotification,
 } from "./subagent-notifications";
@@ -182,6 +185,19 @@ const QUEUE_PUMP_DELAY_MS = 120;
 let queuePumpDelayMs = QUEUE_PUMP_DELAY_MS;
 /** Shorten the queue readiness poll; null restores the default. */
 export function setQueuePumpDelayForTest(ms: number | null): void { queuePumpDelayMs = ms ?? QUEUE_PUMP_DELAY_MS; }
+
+/** How often held subagent notices are checked for a child nothing will wake again. */
+const HELD_SWEEP_MS = 30_000;
+let heldSweepMs = HELD_SWEEP_MS;
+/** After a task ends, how long to let what it wakes start before checking held notices. */
+let heldReleaseDelayMs = 250;
+/** Takes effect for handlers created afterwards; null restores the defaults. */
+export function setHeldNoticeTimingForTest(timing: { sweepMs: number; releaseDelayMs: number } | null): void {
+  heldSweepMs = timing?.sweepMs ?? HELD_SWEEP_MS;
+  heldReleaseDelayMs = timing?.releaseDelayMs ?? 250;
+}
+
+let stopHeldNoticeWatch: (() => void) | null = null;
 
 /** Revision changes within this window go out as one history_revisions push. */
 let historyRevPushDelayMs = 250;
@@ -933,11 +949,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (!policy || !upstreamId || upstreamId === convId || policy.subagentPolicy?.detached) return;
     if (!isQueuedObligation(automation) && automation.kind !== "goal_continuation") return;
     if (!convStore.getPolicyMetadata(upstreamId)) return;
+    // The parent's own message asks for this turn's answer.
+    const asked = automation.kind === "exo_send" && automation.sourceId === upstreamId;
     // A running record (its task, or an exo message's own record) already reports this turn.
-    if (listPendingSubagentNotifications({ childConvId: convId, state: "running" }).length > 0) return;
+    if (listPendingSubagentNotifications({ childConvId: convId, state: "running" }).length > 0) {
+      // A later message from the parent joined the turn; the task's own prompt
+      // (admitted with the record's start time) is not the parent asking.
+      if (asked) markSubagentNotificationsAsked(convId, upstreamId, startedAt);
+      return;
+    }
     try {
       beginPendingSubagentNotification({ convId: upstreamId }, convId, text, startedAt, policy.subagentMaxDepth ?? null, true,
-        followUpTrigger(automation, upstreamId));
+        followUpTrigger(automation, upstreamId), asked);
     } catch (err) {
       log("warn", `handler: could not relay follow-up of subagent ${convId} to ${upstreamId}: ${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -1040,11 +1063,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // A daemon stop ends every turn on purpose and schedules nothing for later:
     // no "stopped" notices (a restart's aborts stay running for replay instead).
     if (outcome.aborted && !outcome.watchdog && !outcome.daemonRestart && getDaemonShutdownMode() === "stop") {
-      cancelRunningSubagentNotifications(childConvId);
+      cancelRunningSubagentNotifications(childConvId, { keepHeld: true });
     }
     const reporting = related.some((record) => record.state === "running");
     settlePendingSubagentNotifications(childConvId, reporting && !outcome.aborted
-      ? { ...outcome, pendingWork: describeSubagentPendingWork(childConvId) }
+      ? { ...outcome, pendingWork: describeSubagentPendingWork(childConvId), awaitsWake: childAwaitsWake(childConvId) }
       : outcome);
     if (!(outcome.aborted && outcome.daemonRestart)) {
       const parentIds = new Set(
@@ -1052,13 +1075,82 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       );
       const knownParent = getSubagentParentConversationId(childConvId);
       if (knownParent) parentIds.add(knownParent);
+      // A held notice means the child is still working: it stays in its parent's Tasks.
+      const holding = new Set(listPendingSubagentNotifications({ childConvId, state: "held" }).map((record) => record.parentConvId));
       for (const parentConvId of parentIds) {
+        if (holding.has(parentConvId)) continue;
         if (setSubagentActive(parentConvId, childConvId, false)) {
           broadcastConversationUpdated(server, parentConvId);
         }
       }
     }
     deliverReadyParentNotifications(childConvId);
+    // A turn nothing reported (the owner's) can end the wait a held notice is on.
+    if (!reporting) scheduleHeldRelease(childConvId);
+  };
+
+  /**
+   * Whether something will surely wake the child again: its own subagents, a
+   * one-shot wake, queued input, or a report to it that is ready but not yet
+   * delivered (its subagent's, a background task's).
+   */
+  const childAwaitsWake = (convId: string): boolean => subagentAwaitsWake(convId)
+    || listPendingSubagentNotifications({ state: "ready" }).some((record) => record.parentConvId === convId)
+    || [...pendingBackgroundNotifications.values()].some((pending) => pending.convId === convId);
+
+  /**
+   * Send the held notices of children that stopped working without a new
+   * turn: idle, with nothing left that will wake them (a wake or subagent
+   * cancelled or aborted, queued input withdrawn). Never sends one twice: the
+   * record leaves "held" before delivery, and a newer turn replaces it.
+   */
+  const releaseHeldNotifications = (childConvId?: string): void => {
+    if (getDaemonShutdownMode()) return;
+    const held = listPendingSubagentNotifications({ childConvId, state: "held" });
+    for (const convId of new Set(held.map((record) => record.childConvId))) {
+      if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
+      if (childAwaitsWake(convId)) continue;
+      const released = releaseHeldSubagentNotifications(convId);
+      log("info", `handler: releasing ${released.length} held subagent notice(s) for ${convId}; nothing is left to wake it`);
+      for (const record of released) {
+        if (record.trackAsSubagent && setSubagentActive(record.parentConvId, convId, false)) {
+          broadcastConversationUpdated(server, record.parentConvId);
+        }
+      }
+      deliverReadyParentNotifications(convId);
+    }
+  };
+
+  // Deferred, so the event that ended a wait (a subagent's completion) has
+  // queued or started what it wakes before the check runs.
+  const scheduledHeldReleases = new Set<string>();
+  const scheduleHeldRelease = (convId: string): void => {
+    if (scheduledHeldReleases.has(convId)) return;
+    if (listPendingSubagentNotifications({ childConvId: convId, state: "held" }).length === 0) return;
+    scheduledHeldReleases.add(convId);
+    const timer = setTimeout(() => {
+      scheduledHeldReleases.delete(convId);
+      releaseHeldNotifications(convId);
+    }, heldReleaseDelayMs);
+    timer.unref?.();
+  };
+  // Waits that end without any event here (a wake cancelled, queued input
+  // withdrawn) and held notices restored at boot are found by a sweep. One
+  // handler runs per daemon; a newer one (tests) takes these over.
+  stopHeldNoticeWatch?.();
+  const stopTaskWatch = onConversationTaskEnded((ownerId) => scheduleHeldRelease(ownerId));
+  const heldSweep = setInterval(() => releaseHeldNotifications(), heldSweepMs);
+  heldSweep.unref?.();
+  stopHeldNoticeWatch = () => { stopTaskWatch(); clearInterval(heldSweep); };
+
+  const retargetParentNotifications = (childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number => {
+    const moved = retargetSubagentNotifications(childConvId, fromParentId, toParentId, subagentMaxDepth, deliveringNotificationIds);
+    const movedIds = new Set(moved.map((record) => record.id));
+    // A ready notice already waiting in the old parent's queue goes to the new one instead.
+    const queuedInOld = queuedEntriesFor(fromParentId).filter((entry) => entry.subagentNotificationId && movedIds.has(entry.subagentNotificationId));
+    if (queuedInOld.length > 0) convStore.removeQueuedMessagesById(queuedInOld.map((entry) => entry.id));
+    deliverReadyParentNotifications(childConvId);
+    return moved.length;
   };
 
   const notificationRuntime = {
@@ -1067,6 +1159,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     deliverReady: deliverReadyParentNotifications,
     relayFollowUp: relaySubagentFollowUp,
     trackOwnerTurn: trackOwnerSubagentTurn,
+    releaseHeld: releaseHeldNotifications,
+    retarget: retargetParentNotifications,
   };
   registerSubagentNotificationRuntime(server, notificationRuntime);
 
@@ -1089,6 +1183,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     },
     beginParentNotification: notificationRuntime.begin,
     completeParentNotification: notificationRuntime.complete,
+    retargetNotifications: notificationRuntime.retarget,
     cannotStart: (provider) => {
       const shutdownMode = getDaemonShutdownMode();
       if (shutdownMode) return `Cannot start a subagent while the daemon is shutting down (${shutdownMode}).`;
@@ -3034,7 +3129,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const trackAsSubagent = Boolean(target?.subagentPolicy);
           if (cmd.notifyParent) {
             try {
-              notificationRuntime.begin(cmd.notifyParent, cmd.convId, cmd.text, cmd.startedAt, null, trackAsSubagent);
+              // The sender asked to hear this turn's reply, so it reports even while the target still works.
+              notificationRuntime.begin(cmd.notifyParent, cmd.convId, cmd.text, cmd.startedAt, null, trackAsSubagent, undefined, true);
             } catch (err) {
               dropAwait();
               server.sendTo(client, {

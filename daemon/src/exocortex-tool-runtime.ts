@@ -4,16 +4,18 @@ import { hasConfiguredCredentials } from "./auth";
 import { listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import { acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications } from "./subagent-notifications";
+import { describeSubagentPendingWork } from "./subagent-pending-work";
+import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
 import {
-  activeSubagentDescendants, getActiveSubagentCount, getConversationActivityCounts, setSubagentActive,
+  activeSubagentDescendants, getActiveSubagentCount, getConversationActivityCounts, isSubagentActive, moveSubagentTask, setSubagentActive,
 } from "./conversation-activity";
 import { broadcastConversationHistoryUpdated, broadcastConversationUpdated, broadcastFolderUpserts } from "./conversation-events";
 import { log } from "./log";
 import { requestDaemonRestart, type RestartRequestOptions } from "./requested-restart";
 import {
   MAX_ACTIVE_EXO_SUBAGENTS_GLOBAL, MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT, SUBAGENTS_FOLDER_NAME,
-  type EffortLevel, type ProviderId,
+  type Conversation, type EffortLevel, type ProviderId,
 } from "./messages";
 import type { UserMessageAutomation } from "@exocortex/shared/protocol";
 import type { AssistantTurnOutcome } from "./orchestrator";
@@ -36,7 +38,10 @@ export interface ExocortexToolRuntimeDependencies {
   runTurn(convId: string, text: string, maxDepth: number | null, startedAt: number,
     automation: UserMessageAutomation): Promise<AssistantTurnOutcome>;
   beginParentNotification?(parent: { convId: string; maxChars?: number }, childConvId: string,
-    task: string, childStartedAt: number, subagentMaxDepth: number | null, trackAsSubagent: boolean, trigger?: string): unknown;
+    task: string, childStartedAt: number, subagentMaxDepth: number | null, trackAsSubagent: boolean, trigger?: string,
+    asked?: boolean): unknown;
+  /** Point a reparented child's unsent notices at its new parent (subagent-notifications retarget). */
+  retargetNotifications?(childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number;
   completeParentNotification?(childConvId: string, outcome: AssistantTurnOutcome): void;
   notifyParent?(parentConvId: string, childConvId: string, task: string, outcome: AssistantTurnOutcome): void;
   cannotStart?(provider: ProviderId): string | null;
@@ -113,6 +118,28 @@ export function resolveSubagentModel(parentProvider: ProviderId, requested?: str
   return { ...selection, effort: normalizeEffort(selection.provider, selection.model, effort ?? fallback) };
 }
 
+type PeerRelation = "sibling" | "folder";
+
+/** How a subagent's message target is its peer: a sibling, or an agent in its project folder. Null when neither. */
+function peerRelation(caller: Pick<Conversation, "id" | "subagentPolicy">, targetId: string,
+  target: Pick<Conversation, "subagentPolicy">): PeerRelation | null {
+  const callerParent = caller.subagentPolicy?.parentConversationId ?? null;
+  if (callerParent && target.subagentPolicy?.parentConversationId === callerParent) return "sibling";
+  const subagentsFolderId = convStore.findTopLevelFolderByName(SUBAGENTS_FOLDER_NAME)?.id ?? null;
+  return sharesProjectFolder(convStore.getIndexedSummary(caller.id)?.folderId, convStore.getIndexedSummary(targetId)?.folderId,
+    subagentsFolderId) ? "folder" : null;
+}
+
+function conversationLabel(id: string): string {
+  const title = convStore.getIndexedSummary(id)?.title?.replace(/\s+/g, " ").trim();
+  return title ? `exo:${id} (${title.slice(0, 80)})` : `exo:${id}`;
+}
+
+/** The first line of a peer's message: who sent it, so the receiver can answer. */
+function peerMessageHeader(senderId: string, relation: PeerRelation): string {
+  return `[message from ${conversationLabel(senderId)}, ${relation === "sibling" ? "your sibling subagent" : "an agent in this project folder"}; answer with exo message if it needs a reply]`;
+}
+
 export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencies): ExocortexToolRuntime {
   const { server } = deps;
   const track = (parentId: string, childId: string, active: boolean, details?: { title: string; startedAt: number }) => {
@@ -127,7 +154,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
    * it and gets this result, so no "stopped" notice follows.
    */
   const abortConversation = (convId: string): "aborted" | "paused" | "idle" => {
-    cancelRunningSubagentNotifications(convId);
+    // A held notice's child is idle but listed as working; it is no longer.
+    for (const record of cancelRunningSubagentNotifications(convId)) {
+      if (record.state === "held" && record.trackAsSubagent) track(record.parentConvId, convId, false);
+    }
     const automated = convStore.getQueuedMessages(convId).filter(entry => entry.automation).map(entry => entry.id);
     if (automated.length > 0) convStore.removeQueuedMessagesById(automated);
     // Results of its own subagents that were ready but not yet delivered.
@@ -149,14 +179,143 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     controller?.abort();
     return controller || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
   };
+  /** Queue an automated note from `senderId`; a busy receiver takes it at its next tool boundary. */
+  const queueNote = (convId: string, text: string, senderId: string) => {
+    convStore.pushQueuedMessage(convId, text, "next-turn", undefined, convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null,
+      undefined, undefined, undefined, { kind: "exo_send", sourceId: senderId });
+    if (convStore.isStreaming(convId)) convStore.steerActiveTurn(convId);
+  };
+
+  /**
+   * Move subagents (and everything under them) under another parent. All
+   * targets are checked before any moves. Their parent link, depth, Tasks
+   * entries and unsent notices follow the new parent; the new parent, each
+   * moved child that is mid-turn, and an old parent that did not ask are told.
+   */
+  const reparent = (callerId: string, caller: Conversation, ids: string[], newParentId: string) => {
+    const toId = newParentId.trim();
+    const targets = [...new Set(ids.map(id => id.trim()))];
+    if (targets.length === 0 || targets.some(id => !id)) throw new Error("reparent.conversations must list exact conversation IDs.");
+    if (!toId) throw new Error("reparent.parent must be an exact conversation ID.");
+    const newParent = convStore.getPolicyMetadata(toId);
+    if (!newParent) throw new Error(`Conversation ${toId} not found`);
+    const parentOf = (id: string) => convStore.getPolicyMetadata(id)?.subagentPolicy?.parentConversationId ?? null;
+    const childrenOf = new Map<string, string[]>();
+    for (const summary of convStore.listAllSummaries()) {
+      const parentLink = summary.parentConversationId;
+      if (!parentLink) continue;
+      const list = childrenOf.get(parentLink) ?? [];
+      list.push(summary.id);
+      childrenOf.set(parentLink, list);
+    }
+    /** Every conversation below `id`, by level (level 0: its children). */
+    const levelsBelow = (id: string): string[][] => {
+      const levels: string[][] = [];
+      const seen = new Set([id]);
+      for (let level = childrenOf.get(id) ?? []; level.length > 0;) {
+        const fresh = level.filter(child => !seen.has(child));
+        if (fresh.length === 0) break;
+        for (const child of fresh) seen.add(child);
+        levels.push(fresh);
+        level = fresh.flatMap(child => childrenOf.get(child) ?? []);
+      }
+      return levels;
+    };
+    const callerAncestors = new Set<string>();
+    for (let id = parentOf(callerId); id && !callerAncestors.has(id); id = parentOf(id)) callerAncestors.add(id);
+    const depthLimit = maxSubagentDepth();
+    const newDepth = subagentDepth(newParent) + 1;
+    const plans: { id: string; from: string }[] = [];
+    for (const id of targets) {
+      const target = convStore.getPolicyMetadata(id);
+      if (!target) throw new Error(`Conversation ${id} not found`);
+      if (id === callerId) throw new Error("Cannot reparent the conversation currently executing this tool.");
+      if (callerAncestors.has(id)) throw new Error(`Cannot reparent ${id}: it is above you.`);
+      const from = target.subagentPolicy?.parentConversationId;
+      if (!from) throw new Error(`${id} is not a subagent; only subagents can be reparented.`);
+      if (caller.subagentPolicy && from !== callerId) throw new Error("Subagents can only reparent their own direct children.");
+      if (from === toId) throw new Error(`${id} is already a child of ${toId}.`);
+      const below = levelsBelow(id);
+      if (toId === id || below.some(level => level.includes(toId))) {
+        throw new Error(`Cannot move ${id} under ${toId}: ${toId === id ? "that is the same conversation" : `${toId} is one of its own subagents`}.`);
+      }
+      const deepest = newDepth + below.length;
+      if (deepest > depthLimit) {
+        throw new Error(`Moving ${id} under ${toId} would put ${below.length > 0 ? "its deepest subagent" : "it"} at depth ${deepest}, past the limit of ${depthLimit}.`);
+      }
+      plans.push({ id, from });
+    }
+    const running = plans.filter(plan => isSubagentActive(plan.from, plan.id)).length;
+    if (running > 0 && getConversationActivityCounts(toId).subagentCount + running > MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT) {
+      throw new Error(`Moving them would put ${toId} past the ${MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT}-subagent parent limit.`);
+    }
+
+    const instructions = convStore.getEffectiveSystemInstructions(toId) ?? "";
+    const setPlace = (id: string, depth: number, moved?: { parentId: string }) => {
+      const conv = convStore.get(id);
+      const policy = conv?.subagentPolicy;
+      if (!conv || !policy) return;
+      conv.subagentMaxDepth = Math.max(0, depthLimit - depth);
+      const { detached: _detached, ...kept } = policy;
+      convStore.setSubagentPolicy(id, moved
+        // Adopted to report: a detached child reports to its new parent.
+        ? { ...kept, parentConversationId: moved.parentId, depth, parentSystemInstructions: instructions, reparented: true }
+        : { ...policy, depth });
+    };
+    const touched = new Set<string>([toId]);
+    for (const { id, from } of plans) {
+      setPlace(id, newDepth, { parentId: toId });
+      levelsBelow(id).forEach((level, index) => { for (const below of level) setPlace(below, newDepth + 1 + index); });
+      if (moveSubagentTask(id, from, toId)) touched.add(from);
+      deps.retargetNotifications?.(id, from, toId, Math.max(0, depthLimit - newDepth));
+      touched.add(id);
+    }
+    for (const id of touched) broadcastConversationUpdated(server, id);
+
+    const stateOf = (id: string) => {
+      if (convStore.isStreaming(id)) return "working now";
+      const pending = describeSubagentPendingWork(id);
+      return pending.length > 0 ? `idle, waiting on ${pending.join(", ")}` : "idle";
+    };
+    const moved = plans.map(plan => ({ ...plan, state: stateOf(plan.id) }));
+    const list = (items: typeof moved, withState: boolean) =>
+      items.map(item => `- ${conversationLabel(item.id)}${withState ? `: ${item.state}` : ""}`).join("\n");
+    const by = conversationLabel(callerId);
+    for (const item of moved) {
+      // One mid-turn hears now; an idle one is told at its next turn (turn notice and Delegation section).
+      if (convStore.isStreaming(item.id)) {
+        queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Your final reply reports to it, and exo message to it reaches it.`, callerId);
+      }
+    }
+    if (toId !== callerId) {
+      queueNote(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`, callerId);
+    }
+    const byOldParent = new Map<string, typeof moved>();
+    for (const item of moved) {
+      if (item.from === callerId || item.from === toId || !convStore.getPolicyMetadata(item.from)) continue;
+      byOldParent.set(item.from, [...(byOldParent.get(item.from) ?? []), item]);
+    }
+    for (const [oldParentId, items] of byOldParent) {
+      queueNote(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`, callerId);
+    }
+    return {
+      status: "moved",
+      parent: toId,
+      conversations: moved.map(item => ({ conversation_id: item.id, from: item.from, depth: newDepth, state: item.state })),
+      note: toId === callerId
+        ? "Their replies and reports now come to you."
+        : "Their replies and reports now go to the new parent, which has been told.",
+    };
+  };
+
   const runtime: ExocortexToolRuntime = {
     async execute(input, parentId, signal, callerMaxDepth) {
       try {
         validateCommandArgs(exo.inputSchema, input, "exo");
         const spawning = input.subagent !== undefined;
-        const actions = [input.subagent, input.message, input.status, input.abort, input.restart]
+        const actions = [input.subagent, input.message, input.status, input.abort, input.restart, input.reparent]
           .filter(value => value !== undefined).length;
-        if (actions !== 1) throw new Error("Specify exactly one of subagent, message, status, abort, or restart.");
+        if (actions !== 1) throw new Error("Specify exactly one of subagent, message, status, abort, reparent, or restart.");
         if (!spawning && input.args !== undefined) throw new Error("args is only available with subagent.");
         if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const parent = parentId ? await convStore.getAsync(parentId) : undefined;
@@ -193,7 +352,14 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             ...(summary.goal ? { goal: summary.goal.status } : {}),
             queued_messages: convStore.getQueuedMessages(convId).length,
             running_tasks: summary.tasks?.length ?? 0,
+            ...(!summary.streaming && describeSubagentPendingWork(convId).length > 0 ? { waiting_on: describeSubagentPendingWork(convId) } : {}),
           });
+        }
+
+        if (input.reparent !== undefined) {
+          if (!parentId || !parent) throw new Error("reparent requires an active conversation.");
+          const request = input.reparent as { conversations: string[]; parent: string };
+          return result(reparent(parentId, parent, request.conversations, request.parent));
         }
 
         if (input.message !== undefined) {
@@ -206,28 +372,38 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           if (convId === parentId) throw new Error("Cannot message the conversation currently executing this tool.");
           const target = convStore.getPolicyMetadata(convId);
           if (!target) throw new Error(`Conversation ${convId} not found`);
-          const toOwnParent = parent.subagentPolicy?.parentConversationId === convId;
-          if (parent.subagentPolicy && !toOwnParent && target.subagentPolicy?.parentConversationId !== parentId) {
-            throw new Error("Subagents can only message their parent or their own direct children.");
+          const ownParentId = parent.subagentPolicy?.parentConversationId ?? null;
+          const toOwnParent = parent.subagentPolicy != null && ownParentId === convId;
+          const toOwnChild = target.subagentPolicy?.parentConversationId === parentId;
+          // A subagent's peers: its siblings, and anyone in its project folder.
+          const peer = parent.subagentPolicy && !toOwnParent && !toOwnChild
+            ? peerRelation(parent, convId, target) : null;
+          if (parent.subagentPolicy && !toOwnParent && !toOwnChild && !peer) {
+            throw new Error(`Subagents can message only their parent${ownParentId ? ` (exo:${ownParentId})` : ""}, their own children, their siblings, and agents in their project folder.`);
           }
           const delivery = message.delivery ?? "now";
           const automation: UserMessageAutomation = { kind: "exo_send", sourceId: parentId };
-          if (toOwnParent) {
-            // A report up, labelled with its sender. It asks for no reply: nothing
-            // reports the parent's turn back down, so the two cannot ping-pong.
-            // An idle parent starts a turn from the queue; a busy one takes it at
-            // its next tool boundary (or after its turn, for after_turn).
+          if (toOwnParent || peer) {
+            // A report up or a note to a peer, labelled with its sender. It asks
+            // for no reply: nothing reports the receiver's turn back to the
+            // sender, so the two cannot ping-pong. An idle receiver starts a turn
+            // from the queue; a busy one takes it at its next tool boundary (or
+            // after its turn, for after_turn).
             const streaming = convStore.isStreaming(convId);
             const timing = streaming && delivery === "after_turn" && convStore.getActiveBackgroundableToolName(convId) !== "chrono"
               ? "message-end" : "next-turn";
-            const entry = convStore.pushQueuedMessage(convId, text, timing, undefined, target.subagentMaxDepth ?? null,
+            const body = peer ? `${peerMessageHeader(parentId, peer)}\n\n${text}` : text;
+            const entry = convStore.pushQueuedMessage(convId, body, timing, undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
             if (streaming && timing === "next-turn") convStore.steerActiveTurn(convId);
+            const whom = peer ? "it" : "your parent";
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: streaming ? "streaming" : "idle",
-              delivers: !streaming ? "starts a turn in your parent now"
-                : timing === "next-turn" ? "at your parent's next tool boundary" : "as a new turn after your parent's active one ends",
-              note: "No reply is requested. Your final reply still reports to your parent when your turn ends; don't repeat it here.",
+              delivers: !streaming ? `starts a turn in ${whom} now`
+                : timing === "next-turn" ? `at ${peer ? "its" : "your parent's"} next tool boundary` : `as a new turn after ${peer ? "its" : "your parent's"} active one ends`,
+              note: peer
+                ? "No reply is requested, and none comes back automatically; it can answer with exo message."
+                : "No reply is requested. Your final reply still reports to your parent when your turn ends; don't repeat it here.",
             });
           }
           if (convStore.isStreaming(convId)) {
@@ -258,8 +434,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             && listPendingSubagentNotifications({ childConvId: convId, state: "running" })
               .some(record => record.parentConvId === parentId);
           // A follow-up notice names what woke the child, as a queued message's does.
+          // Its reply answers this caller, so it reports even if the child is still working.
           if (!continuesSleepingTask) deps.beginParentNotification?.({ convId: parentId }, convId, text, startedAt, maxDepth, ownChild,
-            ownChild ? "your message" : undefined);
+            ownChild ? "your message" : undefined, true);
           const title = convStore.subagentTaskTitle(convId) || "Subagent task";
           if (ownChild) track(parentId, convId, true, { title, startedAt });
           let finished = false;

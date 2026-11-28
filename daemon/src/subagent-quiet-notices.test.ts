@@ -1,0 +1,271 @@
+/**
+ * Quiet parent notices: a subagent's parent hears when the child finishes,
+ * fails or is stopped, and when a turn answers its message. A turn the parent
+ * did not ask for that ends while the child still waits on its subagents, a
+ * wake or queued input is held, not sent. The invariant: a child that stops
+ * working never ends silently; its latest result reaches the parent exactly
+ * once, also when what it waited on ends without waking it, and across a
+ * daemon restart.
+ */
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
+import { create, getQueuedMessages, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
+import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
+import { clearActiveJob, setActiveJob } from "./streaming";
+import { invalidateCredentialsCache } from "./auth";
+import { clearProviderAuth, saveProviderAuth } from "./store";
+import {
+  acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications,
+  reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest,
+} from "./subagent-notifications";
+
+/** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
+const orchestrateSendMessage = mock(async (...args: unknown[]) => {
+  const options = args[8] as { queueEntryId?: string; subagentNotificationId?: string } | undefined;
+  if (options?.queueEntryId) removeQueuedMessageById(options.queueEntryId);
+  if (options?.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
+  return { ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() };
+});
+const idleTurn = mock(async () => ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
+mock.module("./orchestrator", () => ({
+  orchestrateSendMessage,
+  orchestrateReplayConversation: idleTurn,
+  orchestrateCompactConversation: idleTurn,
+  orchestrateGoalCycle: mock(async () => {}),
+}));
+const { createHandler, setHeldNoticeTimingForTest } = await import("./handler");
+const { recoverInterruptedStreams } = await import("./restart-recovery");
+
+const IDS: string[] = [];
+const mkId = (prefix: string) => {
+  const id = `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  IDS.push(id);
+  return id;
+};
+const server = () => ({
+  sendTo: mock(() => {}), broadcast: mock(() => {}), sendToSubscribers: mock(() => {}),
+  sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
+});
+const text = (value: string) => ({ ok: true, blocks: [{ type: "text" as const, text: value }], tokens: 1, durationMs: 1, endedAt: Date.now() });
+/** The notices a parent was sent, by text. */
+const noticesTo = (convId: string) => (orchestrateSendMessage.mock.calls as unknown[][])
+  .filter(call => call[3] === convId && String(call[4]).startsWith("[notification] Subagent"))
+  .map(call => String(call[4]));
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 500 && !done(); i++) await Bun.sleep(2);
+  expect(done()).toBe(true);
+}
+
+/** top → child → grandchild, the child running as its parent's task. */
+function family() {
+  const top = mkId("quiet-top");
+  const child = mkId("quiet-child");
+  const grandchild = mkId("quiet-grandchild");
+  for (const id of [top, child, grandchild]) create(id, "openai", "gpt-5.4", id);
+  setSubagentPolicy(child, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+  setSubagentPolicy(grandchild, { parentConversationId: child, allowEdits: true, parentSystemInstructions: "", depth: 2 });
+  const s = server();
+  createHandler(s as never);
+  const runtime = getSubagentNotificationRuntime(s)!;
+  runtime.begin({ convId: top }, child, "run the round", 1, 1, true);
+  setSubagentActive(top, child, true, { title: "round", startedAt: 1 });
+  return { top, child, grandchild, runtime, server: s };
+}
+const held = (child: string) => listPendingSubagentNotifications({ childConvId: child, state: "held" });
+
+beforeEach(() => {
+  saveProviderAuth("openai", {
+    tokens: { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000, scopes: [], subscriptionType: "pro", rateLimitTier: null },
+    profile: {
+      accountUuid: "acct", email: "quiet@example.com", displayName: null, organizationUuid: null, organizationName: null,
+      organizationType: null, organizationRole: null, workspaceRole: null,
+    },
+    updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct", idToken: null,
+  });
+  invalidateCredentialsCache("openai");
+  orchestrateSendMessage.mockClear();
+  resetPendingSubagentNotificationsForTest();
+  resetConversationActivityForTest();
+  setHeldNoticeTimingForTest({ sweepMs: 20, releaseDelayMs: 5 });
+});
+afterEach(() => {
+  clearProviderAuth("openai");
+  invalidateCredentialsCache("openai");
+  setHeldNoticeTimingForTest(null);
+  chronoInternalsForTest.reset();
+  for (const id of IDS.splice(0)) {
+    clearActiveJob(id);
+    for (const entry of getQueuedMessages(id)) removeQueuedMessageById(entry.id);
+    remove(id);
+  }
+  resetPendingSubagentNotificationsForTest();
+  resetConversationActivityForTest();
+});
+
+describe("quiet subagent notices", () => {
+  test("a progress turn is held; the next turn replaces it; the parent hears once, with the final result", async () => {
+    const { top, child, grandchild, runtime } = family();
+    // The task's own prompt (an exo_send from the parent, admitted at the record's start) is not the parent asking.
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "run the round", 1);
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Lane started."));
+    expect(noticesTo(top)).toEqual([]);
+    expect(held(child)).toHaveLength(1);
+    // Still working: it stays in its parent's Tasks.
+    expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+
+    // The lane's report wakes it; that turn replaces the held notice.
+    setSubagentActive(child, grandchild, false);
+    runtime.relayFollowUp!(child, { kind: "subagent_completion", sourceId: grandchild }, "[lane done]", 3);
+    expect(held(child)).toEqual([]);
+    runtime.complete(child, text("Round merged."));
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent completed: exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("Round merged.");
+    expect(noticesTo(top)[0]).not.toContain("Lane started.");
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    // Nothing is left to send later.
+    runtime.releaseHeld!();
+    await Bun.sleep(30);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("a turn the parent's message started or joined answers it even while the child still works", () => {
+    const { top, child, grandchild, runtime } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    // Joined: the parent's message reached the running task turn at a tool boundary.
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 2);
+    runtime.complete(child, text("Two lanes left."));
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied (still working): exo:${child}`);
+    // Started: the parent's message woke the idle child.
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "and now?", 3);
+    runtime.complete(child, text("One lane left."));
+    expect(noticesTo(top)).toHaveLength(2);
+    // A sibling's message is not the parent asking.
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: "sibling" }, "fyi", 4);
+    runtime.complete(child, text("Noted."));
+    expect(noticesTo(top)).toHaveLength(2);
+    expect(held(child)).toHaveLength(1);
+  });
+
+  test("background work alone, or a detached subagent, does not hold a notice", () => {
+    const { top, child, grandchild, runtime } = family();
+    setBackgroundTaskActive(child, "server", true, { title: "dev server", startedAt: 2 });
+    runtime.complete(child, text("Server up."));
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toContain("Still waiting on: 1 background task (dev server).");
+    setBackgroundTaskActive(child, "server", false);
+
+    setSubagentPolicy(grandchild, { parentConversationId: child, allowEdits: true, parentSystemInstructions: "", depth: 2, detached: true });
+    setSubagentActive(child, grandchild, true, { title: "detached", startedAt: 3 });
+    runtime.relayFollowUp!(child, { kind: "chrono_wake", sourceId: "w" }, "[wake]", 3);
+    runtime.complete(child, text("Handed off."));
+    expect(noticesTo(top)).toHaveLength(2);
+    expect(noticesTo(top)[1]).toStartWith(`[notification] Subagent completed: exo:${child}`);
+  });
+
+  test("a held notice is sent once when its subagent ends without waking it (aborted by someone else)", async () => {
+    const { top, child, grandchild, runtime } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Waiting on the lane."));
+    expect(noticesTo(top)).toEqual([]);
+    // Another conversation aborts the grandchild: its entry ends, no notice reaches the child.
+    setSubagentActive(child, grandchild, false);
+    await until(() => noticesTo(top).length === 1);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied: exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("Waiting on the lane.");
+    expect(noticesTo(top)[0]).toContain("sent late");
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    runtime.releaseHeld!();
+    await Bun.sleep(40);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("a cancelled wake releases it on the sweep, not while a turn is in flight", async () => {
+    const { top, child, runtime } = family();
+    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 3600, message: "check the replay" }).schedule!;
+    runtime.complete(child, text("Checking back in an hour."));
+    expect(held(child)).toHaveLength(1);
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toEqual([]);
+    // Nothing tells the handler a wake was cancelled; the sweep finds it. A turn in flight keeps it held.
+    setActiveJob(child, new AbortController(), Date.now());
+    expect(cancelChronoSchedule(wake.id).cancelled).toBeTruthy();
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toEqual([]);
+    clearActiveJob(child);
+    await until(() => noticesTo(top).length === 1);
+    expect(noticesTo(top)[0]).toContain("Checking back in an hour.");
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("the owner's own turn on a held child does not end it; one that leaves nothing pending sends it", async () => {
+    const { top, child, grandchild, runtime } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Lane running."));
+    runtime.trackOwnerTurn!(child, 3);
+    runtime.complete(child, text("Answered the owner."));
+    expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+    expect(held(child)).toHaveLength(1);
+    await Bun.sleep(40);
+    expect(noticesTo(top)).toEqual([]);
+    setSubagentActive(child, grandchild, false);
+    await until(() => noticesTo(top).length === 1);
+  });
+
+  test("the parent's abort drops a held notice and the child's Tasks entry, with no notice", async () => {
+    const { top, child, grandchild, runtime } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Lane running."));
+    const { createExocortexToolRuntime } = await import("./exocortex-tool-runtime");
+    const exo = createExocortexToolRuntime({ server: server() as never, runTurn: async () => text(""), hasCredentials: () => true });
+    expect(JSON.parse((await exo.execute({ abort: child }, top)).output)).toMatchObject({ status: "idle" });
+    expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    await Bun.sleep(40);
+    expect(noticesTo(top)).toEqual([]);
+  });
+
+  test("a held notice survives a daemon restart: still listed as working, then sent once", async () => {
+    const { top, child, runtime, server: s } = family();
+    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 3600, message: "next step" }).schedule!;
+    runtime.complete(child, text("Next step in an hour."));
+    expect(held(child)).toHaveLength(1);
+
+    // A new daemon: in-memory Tasks are gone, the sidecar is read back.
+    resetConversationActivityForTest();
+    reloadPendingSubagentNotifications();
+    createHandler(s as never);
+    recoverInterruptedStreams(s as never);
+    expect(getConversationActivityCounts(top).subagentCount).toBe(1);
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toEqual([]);
+    cancelChronoSchedule(wake.id);
+    await until(() => noticesTo(top).length === 1);
+    expect(noticesTo(top)[0]).toContain("Next step in an hour.");
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("a reparented child's held and ready notices go to its new parent", async () => {
+    const { top, child, grandchild, runtime } = family();
+    const manager = mkId("quiet-manager");
+    create(manager, "openai", "gpt-5.4", manager);
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Lane running."));
+    // A ready notice waiting in the old parent's queue (it is busy) moves too.
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 3);
+    runtime.complete(child, text("Still one lane."));
+    expect(getQueuedMessages(top).filter(message => message.subagentNotificationId)).toHaveLength(1);
+    setSubagentPolicy(child, { parentConversationId: manager, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+    expect(runtime.retarget!(child, top, manager, 1)).toBe(1);
+    expect(getQueuedMessages(top).filter(message => message.subagentNotificationId)).toEqual([]);
+    expect(noticesTo(manager)).toHaveLength(1);
+    expect(noticesTo(manager)[0]).toContain("Still one lane.");
+    clearActiveJob(top);
+  });
+});

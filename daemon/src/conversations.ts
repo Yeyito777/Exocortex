@@ -738,6 +738,7 @@ export function setSubagentPolicy(id: string, policy: SubagentPolicy): boolean {
     ...(policy.depth !== undefined ? { depth: policy.depth } : {}),
     ...(policy.detached ? { detached: true } : {}),
     ...(policy.taskLabel?.trim() ? { taskLabel: policy.taskLabel.trim() } : {}),
+    ...(policy.reparented ? { reparented: true } : {}),
   };
   markDirty(id);
   flush(id);

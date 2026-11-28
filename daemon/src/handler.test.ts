@@ -10,7 +10,7 @@ import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } fr
 import { appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
 import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
 import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedMessageCount } from "./streaming";
-import { beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
+import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { clearActiveGoalRestartMarker, clearInterruptedStreamIds, hasActiveGoalRestartMarker, readInterruptedStreamIds } from "./restart-markers";
 import { invalidateCredentialsCache } from "./auth";
@@ -2782,6 +2782,8 @@ describe("handler subagent completion delivery", () => {
       expect(sendsTo(topId)).toHaveLength(0);
       // The orchestrator relays at admission, once the child's turn has committed its input.
       runtime.relayFollowUp!(childId, { kind: "subagent_completion", sourceId: grandchildId }, sendsTo(childId)[0][4] as string, sendsTo(childId)[0][5] as number);
+      // Admitting that turn acknowledges the grandchild's notice (the mock orchestrator does not).
+      for (const record of listPendingSubagentNotifications({ childConvId: grandchildId })) acknowledgeSubagentNotification(record.id);
       const relay = listPendingSubagentNotifications({ childConvId: childId, state: "running" });
       expect(relay).toEqual([expect.objectContaining({ parentConvId: topId, childStartedAt: sendsTo(childId)[0][5], trackAsSubagent: true })]);
       expect(getConversationActivityCounts(topId).subagentCount).toBe(1);

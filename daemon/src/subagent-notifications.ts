@@ -32,8 +32,20 @@ export interface PendingSubagentNotification {
   trackAsSubagent: boolean;
   /** What woke a subagent whose task already reported (a follow-up turn), for the notice. */
   trigger?: string;
-  state: "running" | "ready";
-  /** Complete model-visible parent prompt. Present only when state=ready. */
+  /**
+   * The parent asked for this turn: its own message started or joined it, so
+   * the turn reports even when the child is still waiting on more work.
+   */
+  asked?: boolean;
+  /**
+   * running: the turn is in flight. held: it ended while the child still waits
+   * on something that will wake it (its subagents, a wake, queued input) and
+   * the parent did not ask; the notice is kept, not sent, until the next turn
+   * replaces it or nothing is left to wake the child (then it is sent).
+   * ready: the notice is being delivered.
+   */
+  state: "running" | "held" | "ready";
+  /** Complete model-visible parent prompt. Present when state is held or ready. */
   text?: string;
   createdAt: number;
   updatedAt: number;
@@ -55,6 +67,8 @@ export interface SubagentNotificationOutcome {
   daemonRestart?: boolean;
   /** What the child still waits on when the turn ends (see subagent-pending-work). */
   pendingWork?: string[];
+  /** Something pending will wake the child again (its subagents, a wake, queued input). */
+  awaitsWake?: boolean;
   /** The turn's finalizer already settled its records (see AssistantTurnOutcome). */
   notificationsSettled?: boolean;
 }
@@ -68,6 +82,7 @@ export interface SubagentNotificationRuntime {
     subagentMaxDepth: number | null,
     trackAsSubagent?: boolean,
     trigger?: string,
+    asked?: boolean,
   ): PendingSubagentNotification;
   complete(childConvId: string, outcome: SubagentNotificationOutcome): void;
   deliverReady(childConvId?: string): void;
@@ -80,6 +95,16 @@ export interface SubagentNotificationRuntime {
   relayFollowUp?(convId: string, automation: UserMessageAutomation, text: string, startedAt: number): void;
   /** The owner's own prompt started or joined a subagent's turn: show it under its parent, unreported. */
   trackOwnerTurn?(convId: string, startedAt: number): void;
+  /**
+   * Send held notices whose child is idle with nothing left to wake it (all
+   * children when omitted). Runs on a timer, when a task ends and at boot.
+   */
+  releaseHeld?(childConvId?: string): void;
+  /**
+   * A child moved to another parent: its unsent notices (running, held, and
+   * ready ones not yet being delivered) follow it. Returns how many moved.
+   */
+  retarget?(childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number;
 }
 
 const notifications = new Map<string, PendingSubagentNotification>();
@@ -97,9 +122,9 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
   if (typeof record.childConvId !== "string" || !record.childConvId.trim()) return null;
   if (typeof record.parentConvId !== "string" || !record.parentConvId.trim()) return null;
   if (typeof record.task !== "string") return null;
-  if (record.state !== "running" && record.state !== "ready") return null;
+  if (record.state !== "running" && record.state !== "held" && record.state !== "ready") return null;
   if (!Number.isFinite(record.childStartedAt) || !Number.isFinite(record.createdAt) || !Number.isFinite(record.updatedAt)) return null;
-  if (record.state === "ready" && typeof record.text !== "string") return null;
+  if (record.state !== "running" && typeof record.text !== "string") return null;
 
   const maxChars = typeof record.maxChars === "number" && Number.isFinite(record.maxChars) && record.maxChars > 0
     ? Math.floor(record.maxChars)
@@ -122,8 +147,9 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     // projected as subagent activity, so retain that behavior when reloading.
     trackAsSubagent: record.trackAsSubagent !== false,
     ...(typeof record.trigger === "string" && record.trigger ? { trigger: record.trigger } : {}),
+    ...(record.asked === true ? { asked: true } : {}),
     state: record.state,
-    ...(record.state === "ready" ? { text: record.text! } : {}),
+    ...(record.state !== "running" ? { text: record.text! } : {}),
     createdAt: Number(record.createdAt),
     updatedAt: Number(record.updatedAt),
   };
@@ -190,8 +216,16 @@ export function beginPendingSubagentNotification(
   subagentMaxDepth: number | null,
   trackAsSubagent = true,
   trigger?: string,
+  asked = false,
 ): PendingSubagentNotification {
   ensureLoaded();
+  // A held notice is superseded by the child's next turn for the same parent:
+  // that turn's reply is the newer result, so the held one is never sent.
+  const superseded = [...notifications.values()].filter((record) =>
+    record.childConvId === childConvId && record.state === "held" && record.parentConvId === parent.convId
+  );
+  for (const record of superseded) notifications.delete(record.id);
+  if (superseded.length > 0) save();
   const alreadyRunning = [...notifications.values()].find((record) =>
     record.childConvId === childConvId && record.state === "running"
   );
@@ -213,6 +247,7 @@ export function beginPendingSubagentNotification(
     subagentMaxDepth,
     trackAsSubagent,
     ...(trigger ? { trigger } : {}),
+    ...(asked ? { asked: true } : {}),
     state: "running",
     createdAt: now,
     updatedAt: now,
@@ -268,12 +303,21 @@ function capText(text: string, maxChars: number): string {
   return text.slice(0, Math.max(0, maxChars - 1)).trimEnd() + "…";
 }
 
+/**
+ * Whether a turn's notice is held rather than sent: it ended normally while
+ * something pending will wake the child again, and the parent did not ask.
+ */
+export function holdsSubagentNotification(record: Pick<PendingSubagentNotification, "asked">, outcome: SubagentNotificationOutcome): boolean {
+  return outcome.ok && !outcome.aborted && outcome.awaitsWake === true && record.asked !== true;
+}
+
 export function buildSubagentNotificationText(
   record: PendingSubagentNotification,
   outcome: SubagentNotificationOutcome,
 ): string {
   const title = (convStore.getIndexedSummary(record.childConvId)?.title || record.task.split("\n")[0] || "subagent task").trim();
   const stopped = outcome.aborted === true && !outcome.watchdog;
+  const held = holdsSubagentNotification(record, outcome);
   const pending = stopped ? [] : outcome.pendingWork ?? [];
   const text = finalTextFromBlocks(outcome.blocks);
   const body = stopped
@@ -281,14 +325,18 @@ export function buildSubagentNotificationText(
     : outcome.ok
       ? (text || "(subagent completed without text output)")
       : (outcome.error || "Subagent did not complete successfully.");
-  const status = stopped ? "stopped" : !outcome.ok ? "failed" : pending.length > 0 ? "replied (still working)" : "completed";
+  // A held notice is sent only once what it waited on is gone without waking it.
+  const status = stopped ? "stopped" : !outcome.ok ? "failed" : held ? "replied"
+    : pending.length > 0 ? "replied (still working)" : "completed";
   const section = stopped ? "Partial output" : outcome.ok ? "Result" : "Error";
   return [
     `[notification] Subagent ${status}: exo:${record.childConvId}`,
     `Task: ${capText(title, 160)}`,
     ...(record.trigger ? [`Woken by: ${record.trigger}`] : []),
     ...(stopped ? ["", "Its turn was stopped before it finished (from the TUI, or cancelled). It reports again only if something wakes it."] : []),
-    ...(pending.length > 0 ? ["", `Still waiting on: ${pending.join(", ")}. You get another notice when it next stops.`] : []),
+    ...(held
+      ? ["", `Its latest reply, sent late: that turn ended while it still waited on ${pending.join(", ")}, and nothing has woken it since. It reports again only if something wakes it.`]
+      : pending.length > 0 ? ["", `Still waiting on: ${pending.join(", ")}. You get another notice when it finishes.`] : []),
     ...(body ? ["", `${section}:`, capText(body, record.maxChars ?? 6000)] : []),
     "",
     "Full details:",
@@ -303,7 +351,9 @@ export function buildSubagentNotificationText(
  * process, and an outcome its turn already settled is not applied again (it
  * would land on a queued successor's record); every other outcome becomes
  * ready, a stop as a "stopped" notice so the child does not silently vanish
- * from its parent. A parent's own
+ * from its parent, except a turn the parent did not ask for that ends while
+ * something will wake the child again: that one is held (see the state
+ * field), replacing any older held notice for the same parent. A parent's own
  * `exo abort` cancels the records first (cancelRunningSubagentNotifications).
  */
 export function settlePendingSubagentNotifications(
@@ -319,22 +369,88 @@ export function settlePendingSubagentNotifications(
   }
 
   const now = Date.now();
-  const ready = running.map((record): PendingSubagentNotification => ({
+  const settled = running.map((record): PendingSubagentNotification => ({
     ...record,
-    state: "ready",
+    state: holdsSubagentNotification(record, outcome) ? "held" : "ready",
     text: buildSubagentNotificationText(record, outcome),
     updatedAt: now,
   }));
-  for (const record of ready) notifications.set(record.id, record);
+  for (const record of settled) notifications.set(record.id, record);
+  // One held notice per child and parent: the newest replaces an older one.
+  for (const record of settled.filter((candidate) => candidate.state === "held")) {
+    for (const older of [...notifications.values()]) {
+      if (older.id !== record.id && older.state === "held" && older.childConvId === record.childConvId
+        && older.parentConvId === record.parentConvId) notifications.delete(older.id);
+    }
+  }
   save();
-  return { ready: ready.map((record) => ({ ...record })), removed: [] };
+  return {
+    ready: settled.filter((record) => record.state === "ready").map((record) => ({ ...record })),
+    removed: [],
+  };
 }
 
-/** Drop a child's running records: its parent stopped it and needs no notice. */
-export function cancelRunningSubagentNotifications(childConvId: string): PendingSubagentNotification[] {
+/** Send a child's held notices: nothing it waited on is left to wake it. */
+export function releaseHeldSubagentNotifications(childConvId: string): PendingSubagentNotification[] {
+  ensureLoaded();
+  const held = [...notifications.values()].filter((record) => record.childConvId === childConvId && record.state === "held");
+  if (held.length === 0) return [];
+  const now = Date.now();
+  const ready = held.map((record): PendingSubagentNotification => ({ ...record, state: "ready", updatedAt: now }));
+  for (const record of ready) notifications.set(record.id, record);
+  save();
+  return ready.map((record) => ({ ...record }));
+}
+
+/**
+ * Mark a child's running records for this parent as asked: the parent's
+ * message joined the turn. A record whose own task was admitted at
+ * `messageStartedAt` is that message, not a question about it.
+ */
+export function markSubagentNotificationsAsked(childConvId: string, parentConvId: string, messageStartedAt?: number): void {
+  ensureLoaded();
+  let changed = false;
+  for (const record of notifications.values()) {
+    if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running" || record.asked) continue;
+    if (messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
+    notifications.set(record.id, { ...record, asked: true, updatedAt: Date.now() });
+    changed = true;
+  }
+  if (changed) save();
+}
+
+/**
+ * Point a child's unsent records at a new parent (reparenting). Ready ones in
+ * `skipIds` (already being delivered) stay with the old parent. Returns the
+ * moved records.
+ */
+export function retargetSubagentNotifications(
+  childConvId: string,
+  fromParentId: string,
+  toParentId: string,
+  subagentMaxDepth: number | null,
+  skipIds: ReadonlySet<string> = new Set(),
+): PendingSubagentNotification[] {
+  ensureLoaded();
+  const moved: PendingSubagentNotification[] = [];
+  for (const record of [...notifications.values()]) {
+    if (record.childConvId !== childConvId || record.parentConvId !== fromParentId || skipIds.has(record.id)) continue;
+    const next = { ...record, parentConvId: toParentId, subagentMaxDepth, updatedAt: Date.now() };
+    notifications.set(record.id, next);
+    moved.push({ ...next });
+  }
+  if (moved.length > 0) save();
+  return moved;
+}
+
+/**
+ * Drop a child's unsent records: its parent stopped it and needs no notice.
+ * Held ones go too unless `keepHeld` (a daemon stop leaves them for later).
+ */
+export function cancelRunningSubagentNotifications(childConvId: string, options: { keepHeld?: boolean } = {}): PendingSubagentNotification[] {
   ensureLoaded();
   const running = [...notifications.values()].filter((record) =>
-    record.childConvId === childConvId && record.state === "running"
+    record.childConvId === childConvId && (record.state === "running" || (record.state === "held" && !options.keepHeld))
   );
   for (const record of running) notifications.delete(record.id);
   if (running.length > 0) save();

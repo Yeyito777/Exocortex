@@ -313,7 +313,9 @@ export const PROVIDER_NOTICE_KIND = "provider_notice";
 export const CLIENT_HOST_NOTICE_KIND = "client_host";
 export const REMOTE_HOST_NOTICE_KIND = "remote_host";
 export const GOAL_NOTICE_KIND = "conversation_goal";
-export const MODEL_ONLY_NOTICE_KINDS: readonly string[] = [CLIENT_HOST_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, GOAL_NOTICE_KIND];
+/** Tells a subagent moved with exo reparent who its parent is now. */
+export const SUBAGENT_PARENT_NOTICE_KIND = "subagent_parent";
+export const MODEL_ONLY_NOTICE_KINDS: readonly string[] = [CLIENT_HOST_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, GOAL_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND];
 /**
  * The other agents working in a conversation's folder (daemon/src/folder-agents.ts),
  * told to the model before a turn-starting message. Clients fold it away like an
@@ -953,10 +955,15 @@ export const EXO_INLINE_TEXT_MAX = 100;
  * clients to show as the call's body.
  */
 export function exoCallDetail(input: Record<string, unknown>): string {
-  const action = (["subagent", "message", "status", "restart"] as const).find(key => input[key] !== undefined) ?? "abort";
+  const action = (["subagent", "message", "status", "restart", "reparent"] as const).find(key => input[key] !== undefined) ?? "abort";
   const str = (value: unknown) => typeof value === "string" ? value : "";
   let header: string = action;
   let text = str(input[action]);
+  if (action === "reparent") {
+    const reparent = input.reparent as { conversations?: unknown; parent?: unknown } | undefined;
+    const moved = Array.isArray(reparent?.conversations) ? reparent.conversations.map(str).filter(Boolean) : [];
+    return `reparent: ${moved.join(", ")} → ${str(reparent?.parent)}`;
+  }
   if (action === "message") {
     const message = input.message as { conversation?: unknown; text?: unknown } | undefined;
     header = `message: ${str(message?.conversation)}`;
