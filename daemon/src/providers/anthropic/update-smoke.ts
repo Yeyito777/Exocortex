@@ -11,6 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listClaudeAccounts } from "./accounts";
+import { loadClaudeToken } from "./account-token";
 import { claudeProcessOptions, getClaudeBinary } from "./cli";
 
 const TURN_TIMEOUT_MS = 120_000;
@@ -84,6 +85,9 @@ try {
   const failures: string[] = [];
   let allLimited = true;
   for (const { id } of listClaudeAccounts()) {
+    // Read the account's long-lived token first, as the daemon has it in memory;
+    // without it the turn falls back to the account's own (possibly ended) login.
+    await loadClaudeToken(id);
     const outcome = await tryAccount(id, cwd);
     if (outcome.ok) {
       console.log(`ok on account ${id}`);
