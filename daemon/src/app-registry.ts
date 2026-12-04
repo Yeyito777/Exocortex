@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
-import type { AppLifetime, AppRouteSpec, AppSystemBase, AppToolDef } from "@exocortex/shared/app-api";
+import type { AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemBase, AppToolDef } from "@exocortex/shared/app-api";
 import type { TurnResultEvent } from "@exocortex/shared/protocol";
 import { log } from "./log";
 
@@ -39,6 +39,8 @@ export interface AppConversationRecord {
   lastTurnResult?: TurnResultEvent;
   /** How its Claude turns may be billed; absent: as an ordinary conversation. */
   route?: AppRouteSpec;
+  /** Its tool sandbox (app-sandbox.ts); absent: tools run unconfined. */
+  sandbox?: AppSandboxSpec;
   /** An app_run's ephemeral conversation (without `keep`): ends when its turn does. */
   endAfterTurn?: boolean;
 }
@@ -188,6 +190,16 @@ export function isHiddenConversation(convId: string): boolean {
 /** Memory only: never written to the conversation store or any journal. */
 export function isEphemeralConversation(convId: string): boolean {
   return records.get(convId)?.lifetime === "ephemeral";
+}
+
+/**
+ * Whether a conversation has the tools that reach the user's machines
+ * (client_bash, remote_bash): every ordinary one, and an app one only when it
+ * asked for "all" built-in tools. The others are not told about the machines.
+ */
+export function conversationReachesUserMachines(convId: string): boolean {
+  const record = records.get(convId);
+  return !record || record.builtin === "all";
 }
 
 /** The working directory an app conversation's tools run in, when it is not the usual workspace. */

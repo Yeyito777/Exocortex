@@ -149,6 +149,10 @@ describe("creating app conversations", () => {
       [{ tools: { builtin: ["bash", "warp"] } }, /warp/],
       [{ tools: { app: [{ name: "read", description: "x", inputSchema: { type: "object" } }] } }, /built-in/],
       [{ subagent: true }, /subagent/],
+      [{ sandbox: { writable: "x" } }, /sandbox.writable/],
+      [{ sandbox: { network: ["bad host"] } }, /sandbox.network/],
+      [{ sandbox: { nope: 1 } }, /sandbox.nope/],
+      [{ sandbox: {}, tools: { builtin: ["bash"] } }, /only available on Claude/],
       [{ app: "other" }, /This connection is app demo/],
     ] as const) {
       const [answer] = await run(client, { type: "new_conversation", reqId: "bad", provider: "openai", model: "gpt-5.4", ...fields });
@@ -235,6 +239,25 @@ describe("creating app conversations", () => {
     expect(convStore.getCached(convId)).toBeDefined();
     convStore.conversationCacheInternalsForTest.resetLimits();
     convStore.clearQueuedMessages(convId);
+  });
+
+  test("a sandbox needs Claude Code and tools that stay inside it; it is kept and reported", async () => {
+    const client = await asApp();
+    const claude = { provider: "anthropic", model: "claude-haiku-5-5" };
+    for (const [fields, pattern] of [
+      [{ ...claude, sandbox: {}, tools: { builtin: "all" } }, /explicit tools.builtin/],
+      [{ ...claude, sandbox: {}, tools: { builtin: ["bash", "exo"] } }, /exo is not available in a sandbox/],
+    ] as const) {
+      const [answer] = await run(client, { type: "new_conversation", reqId: "bad", ...fields });
+      expect(answer).toMatchObject({ type: "error", reqId: "bad", message: expect.stringMatching(pattern) });
+    }
+    const sandbox = { readOnly: ["reference"], hidden: ["/srv/secret"], network: false };
+    const convId = await createApp(client, { ...claude, lifetime: "temporary", sandbox, tools: { builtin: ["bash", "read", "write"] } });
+    expect(registry.getAppRecord(convId)?.sandbox).toEqual(sandbox);
+    const created = client.events.find(event => event.type === "conversation_created" && event.convId === convId) as Extract<Event, { type: "conversation_created" }>;
+    expect(created.app?.sandbox).toEqual(sandbox);
+    const file = JSON.parse(readFileSync(registry.appRegistryPath(), "utf8")) as { conversations: Record<string, { sandbox?: unknown }> };
+    expect(file.conversations[convId]?.sandbox).toEqual(sandbox);
   });
 
   test("saved and temporary records persist; ephemeral ones do not", async () => {

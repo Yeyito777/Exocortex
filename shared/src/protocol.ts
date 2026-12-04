@@ -24,8 +24,8 @@ import type { ProviderProxiesEvent, ProviderProxyCommand, ProviderProxyInfo, Pro
 import type { UserMacro } from "./user-macros";
 import type { VideoControlAction, VideoPlaybackLink } from "./video";
 export type { UserMacro };
-import type { AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSystemSpec, AppToolsSpec, TurnStopReason } from "./app-api";
-export type { AppBuiltinTool, AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSystemBase, AppSystemSpec, AppToolDef, AppToolsSpec, TurnStopReason } from "./app-api";
+import type { AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemSpec, AppToolsSpec, TurnStopReason } from "./app-api";
+export type { AppBuiltinTool, AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemBase, AppSystemSpec, AppToolDef, AppToolsSpec, TurnStopReason } from "./app-api";
 export type * from "./provider-proxy";
 export type { ProviderId, ProviderInfo, ModelId, EffortLevel, Block, MessageMetadata, UsageData, ConversationSummary, FolderSummary, SidebarItemRef, ToolDisplayInfo, ExternalToolStyle, ToolCallPresentation, ImageAttachment, ImageRef, TokenStatsSnapshot, TokenUsageSource, ConversationGoal, ConversationGoalStatus, ConversationBtw, UserMessageContextCheckpoint, ExternalNotificationDelivery, UserMessageAutomation };
 
@@ -196,6 +196,8 @@ export interface NewConversationCommand {
   tools?: AppToolsSpec;
   /** App conversations only: how its Claude turns may be billed (default: as an ordinary conversation). */
   route?: AppRouteSpec;
+  /** App conversations only: confine its tools to its working directory (docs/app-api.md "Sandbox"). */
+  sandbox?: AppSandboxSpec;
 }
 
 export interface ParentNotificationTarget {
@@ -1608,6 +1610,7 @@ export interface AppRunCommand {
   effort?: EffortLevel;
   cwd?: string;
   route?: AppRouteSpec;
+  sandbox?: AppSandboxSpec;
   prompt: string;
   images?: ImageAttachment[];
   /** The prompt's time in ms (the daemon's clock when absent); the turn_result's turnId is it as a string. */

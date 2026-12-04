@@ -30,7 +30,14 @@ conversations:
   `CronList`) are disabled in favor of chrono, and the `Agent` (legacy `Task`)
   tool is disabled in favor of `exo`.
 - Tools run unattended (`bypassPermissions`); `AskUserQuestion` is disabled
-  because Exocortex has no way to answer it mid-turn.
+  because Exocortex has no way to answer it mid-turn. A PreToolUse hook
+  applies the safety denylist (and an app conversation's
+  [sandbox](app-api.md#sandbox)) to Claude Code's own tools; a PostToolUse
+  hook takes terminal control strings (OSC, `ESC ] … BEL`) out of Bash
+  output before the model sees it. Claude Code's Bash keeps the user's shell
+  functions, so a shell profile that reports the directory to the terminal on
+  every `cd` (e.g. a `chpwd` printing `ESC ]779;<cwd> BEL`) would otherwise
+  put that in front of every such result. Colors are left as they are.
 - Each Claude Code tool round is committed to Exocortex's store as soon as its
   last result arrives, exactly like Exocortex's own tool rounds: persisted
   mid-turn, displayed from canonical entries (so opening a busy conversation

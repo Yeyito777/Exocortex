@@ -165,6 +165,43 @@ describe("Claude Code options for app conversations", () => {
   });
 });
 
+describe("sandboxed app conversations under Claude Code", () => {
+  const options = (claudeCodeApp: StreamOptions["claudeCodeApp"]) => agentTurnOptions(
+    "claude-haiku-5-5" as never,
+    { system: "APP_TEXT", claudeCodeApp, tools: [], toolExecutor: async () => [] } as unknown as StreamOptions,
+    "/work",
+    { pending: [], resume: null } as never,
+    () => {},
+    async () => ({ execute: async () => [] }),
+    "main",
+    "conv-x",
+  );
+
+  test("the surface resolves the sandbox for the turn's working directory", () => {
+    app("conv-sbx", { builtin: ["bash", "read", "write"], sandbox: { readOnly: ["reference"], hidden: ["/secret"], network: ["*.example.com"] } });
+    const built = surface("conv-sbx", "anthropic");
+    expect(built.claudeCodeApp?.sandbox).toEqual({ writable: ["/work"], readOnly: ["/work/reference"], hidden: ["/secret"], network: ["*.example.com"] });
+    app("conv-open", { builtin: ["bash"] });
+    expect(surface("conv-open", "anthropic").claudeCodeApp?.sandbox).toBeUndefined();
+  });
+
+  test("Bash runs in Claude Code's sandbox with no way out; others run as before", () => {
+    const sandbox = { writable: ["/work", "/cache"], readOnly: ["/work/reference"], hidden: ["/secret"], network: [] };
+    const boxed = options({ base: "agent", tools: ["Bash"], appTools: [], ephemeral: false, sandbox });
+    expect(boxed.sandbox).toEqual({
+      enabled: true,
+      failIfUnavailable: true,
+      autoAllowBashIfSandboxed: true,
+      allowUnsandboxedCommands: false,
+      filesystem: { allowWrite: ["/cache"], denyWrite: ["/work/reference"], denyRead: ["/secret"] },
+      network: { allowedDomains: [], strictAllowlist: true },
+    });
+    expect(Object.keys(boxed.hooks ?? {})).toEqual(["PreToolUse", "PostToolUse"]);
+    expect(options({ base: "agent", tools: ["Bash"], appTools: [], ephemeral: false }).sandbox).toBeUndefined();
+    expect(options(undefined).sandbox).toBeUndefined();
+  });
+});
+
 describe("Claude Code app tool calls in history", () => {
   test("mcp__app__ tools take their bare name only in app conversations", () => {
     expect(exocortexToolName("mcp__app__lookup", true)).toBe("lookup");

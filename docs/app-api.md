@@ -129,6 +129,12 @@ any system prompt ("You are a Claude agent, built on Anthropic's Claude Agent
 SDK.") and adds a reminder naming the signed-in account's email to the first
 message; neither can be turned off from outside Claude Code.
 
+Notices: an app conversation is told about the user's machines (the
+`client_bash` and `remote_bash` notices: which of them is connected, which one
+the user last wrote from) only when it has those tools, i.e. with
+`tools.builtin: "all"`. It never gets the `[info]` notice of other agents in
+its folder. A goal notice comes only with a goal, which apps cannot set.
+
 ## Working directory
 
 `cwd`: an existing absolute directory. Tools run there instead of a
@@ -137,6 +143,46 @@ whose `cwd` has gone answers an error. Without it, a saved or temporary
 conversation gets the usual per-conversation workspace, and an ephemeral one a
 temporary directory. `conversation_created.app` reports `cwd` or the
 daemon's `workspace`.
+
+## Sandbox
+
+By default tools run as the user, unconfined: a `bash` or `write` call can
+change any file the user can. `sandbox` confines them to the working
+directory:
+
+```json
+"sandbox": {"writable":["/home/me/.cache/myapp"],"readOnly":["reference","existing"],"hidden":["/home/me/.ssh"],"network":false}
+```
+
+| field | default | meaning |
+|---|---|---|
+| `writable` | `[]` | More directories the tools may write besides the working directory, which always is. Everything else is read-only. |
+| `readOnly` | `[]` | Paths inside writable ones that stay read-only (e.g. a reference tree in the working directory). |
+| `hidden` | `[]` | Paths the tools may not read either. |
+| `network` | `false` | For shell commands: `false` no network, `true` any host, or a list of domains (`"api.example.com"`, `"*.example.com"`). |
+
+Paths are absolute or relative to the working directory; symlinks are
+resolved (each list holds at most 64 entries). `"sandbox": true` is the
+defaults: write only in the working directory, no network.
+
+- **Enforcement (Claude models).** `bash` runs in Claude Code's OS sandbox
+  (bubblewrap on Linux, Seatbelt on macOS) built from these paths, with
+  `allowUnsandboxedCommands: false`, so the model cannot ask its way out;
+  where the sandbox cannot start (no `bwrap`), the turn fails rather than run
+  unconfined. Its temporary directory (`$TMPDIR`) stays writable; the
+  daemon's socket and other Unix sockets are not reachable; network goes only
+  through Claude Code's proxy to the allowed domains. `read`, `write`,
+  `edit`, `glob` and `grep` are checked against the same paths before they
+  run and refused with a message the model sees (a `grep` whose search
+  covers a hidden path is refused too; search a narrower directory).
+- **What it does not cover.** `web_fetch` and `web_search` are not network
+  sandboxed (leave them out for no network). Your own app tools run in your
+  program and are yours to confine.
+- **Refused at create:** other providers (their tools have no sandbox yet),
+  `tools.builtin: "all"`, and `exo` (its subagents would run unconfined).
+- The sandbox is kept with the conversation and reported in
+  `AppConversationInfo.sandbox`. It is applied when a Claude Code process
+  starts, so it holds for the conversation's whole life.
 
 ## Tools
 
@@ -407,7 +453,8 @@ Answered with `conversation_created` (`convId`, `provider`, `model`, `effort`,
 `fastMode`, and `app`: the conversation as recorded, an `AppConversationInfo`).
 `provider`, `model` and `effort` default as for an ordinary conversation (the
 user's default model). `convId` may be given (`^\d+-[a-z0-9]{6}$`, unused).
-`route` (see "Accounts and API credits") is kept with the conversation.
+`route` (see "Accounts and API credits") and `sandbox` (see "Sandbox") are
+kept with the conversation.
 `folderId`, `subagent`, `delegation`, `goalObjective`, `titleContext` and
 `initialMessage` are refused for app conversations. Give your own `convId` if
 you may send the create again after a reconnect: a second one answers an error
@@ -446,7 +493,7 @@ its turn and never runs twice (see "Sessions, reconnecting and restarts").
 
 Create, send and await in one request. Takes the create fields (`app`,
 `convId`, `lifetime` default `ephemeral`, `idleTtlMs`, `title`, `system`,
-`tools`, `provider`, `model`, `effort`, `cwd`, `route`) plus `prompt`,
+`tools`, `provider`, `model`, `effort`, `cwd`, `route`, `sandbox`) plus `prompt`,
 `images`, `startedAt` and `keep`. Give your own `convId` and `startedAt` so
 the same request can be sent again after a reconnect: it then carries on with
 that conversation and turn.

@@ -97,6 +97,26 @@ export interface AppRouteSpec {
 export const APP_ROUTE_CREDITS = ["allow", "never"] as const;
 export const APP_ROUTE_WHEN_LIMITED = ["wait", "error"] as const;
 
+/**
+ * A workspace-confined tool sandbox (docs/app-api.md "Sandbox"). Shell
+ * commands run in the OS sandbox (bubblewrap on Linux, Seatbelt on macOS) and
+ * file tools are checked against the same paths. Paths are absolute or
+ * relative to the conversation's working directory, which is always writable.
+ * - `writable`: more directories the tools may write; everything else is read-only.
+ * - `readOnly`: paths inside writable ones that stay read-only (e.g. `reference/`).
+ * - `hidden`: paths the tools may not read either.
+ * - `network`: for shell commands, `false` (default) none, `true` any host,
+ *   or the domains allowed (`*.example.com` wildcards).
+ */
+export interface AppSandboxSpec {
+  writable?: string[];
+  readOnly?: string[];
+  hidden?: string[];
+  network?: boolean | string[];
+}
+/** At most this many entries in each sandbox path or domain list. */
+export const APP_SANDBOX_MAX_ENTRIES = 64;
+
 export const APP_DEFAULT_IDLE_TTL_MS = 60 * 60_000;
 export const APP_MAX_IDLE_TTL_MS = 30 * 24 * 60 * 60_000;
 export const APP_TOOL_DEFAULT_TIMEOUT_MS = 10 * 60_000;
@@ -135,6 +155,8 @@ export interface AppConversationInfo {
   appTools: string[];
   /** Its route preferences, when it set any. */
   route?: AppRouteSpec;
+  /** Its tool sandbox, when it has one. */
+  sandbox?: AppSandboxSpec;
   /** The Claude account its turns last ran on (Anthropic, several accounts), if any. */
   account?: string;
   /** Its turns run on Claude API credits now (every subscription account is at a limit). */

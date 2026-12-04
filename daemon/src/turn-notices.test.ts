@@ -6,6 +6,7 @@ import { CLIENT_HOST_NOTICE_KIND, CONTEXT_COMPACTION_FINISHED_KIND, GOAL_NOTICE_
 import type { ConnectedClient } from "./server";
 import { loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages, type TurnNotice, type TurnNoticeState } from "./turn-notices";
 import { LineSplitter } from "./line-splitter";
+import { registerAppConversation, resetAppRegistryForTests } from "./app-registry";
 
 const laptop: ClientHostInfo = { hostname: "toronto", user: "yeyito", platform: "linux", home: "/home/yeyito" };
 
@@ -101,6 +102,26 @@ describe("client host notices", () => {
     attach();
     const subagentPolicy = { parentConversationId: "parent", allowEdits: false, parentSystemInstructions: "" };
     expect(pendingTurnNotices(conversation([], { subagentPolicy })).map(notice => notice.kind)).toEqual([CLIENT_HOST_NOTICE_KIND]);
+  });
+
+  test("are not given to an app conversation without client_bash, only to one with every built-in tool", () => {
+    attach();
+    const app = (convId: string, builtin: string[] | "all") => registerAppConversation({
+      convId, app: "demo", lifetime: "temporary", createdAt: 1, lastActivityAt: 1,
+      system: { text: "", base: "agent" }, builtin, appTools: [],
+    });
+    try {
+      app("app-tools", ["bash", "read", "write"]);
+      app("app-all", "all");
+      expect(pendingTurnNotices(conversation([], { id: "app-tools" }))).toEqual([]);
+      // Told before this change: no "disconnected" notice either.
+      const [attached] = pendingTurnNotices(conversation());
+      expect(pendingTurnNotices(conversation(told(attached), { id: "app-tools" }))).toEqual([]);
+      expect(pendingTurnNotices(conversation([], { id: "app-all" })).map(notice => notice.kind)).toEqual([CLIENT_HOST_NOTICE_KIND]);
+      expect(pendingTurnNotices(conversation()).map(notice => notice.kind)).toEqual([CLIENT_HOST_NOTICE_KIND]);
+    } finally {
+      resetAppRegistryForTests();
+    }
   });
 
   test("are repeated after a compaction only while a client is attached", () => {

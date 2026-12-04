@@ -2,6 +2,7 @@ import type { ModelId, EffortLevel, ApiMessage, ProviderId, ModelInfo, UsageData
 import type { OAuthProfile, StoredTokens } from "../store";
 import type { AssistantProviderData } from "./provider-data";
 import type { ToolExecutor } from "../agent";
+import type { ResolvedAppSandbox } from "../app-sandbox";
 import type { OpenAICompactionItem } from "./openai/types";
 import type { DeviceCodeAuthPrompt, OpenAILoginMethod, UsageResetOutcome } from "@exocortex/shared/protocol";
 
@@ -243,6 +244,8 @@ export interface ClaudeCodeAppSurface {
   appTools: { name: string; description: string; input_schema: Record<string, unknown> }[];
   /** Ephemeral: no session files and no relay; the process stays until the conversation ends. */
   ephemeral: boolean;
+  /** Its tool sandbox, resolved for the turn's working directory (app-sandbox.ts). */
+  sandbox?: ResolvedAppSandbox;
 }
 
 export interface StreamOptions {

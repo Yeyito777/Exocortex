@@ -5,7 +5,7 @@
  * Code a new process, so state that changes during a conversation reaches the
  * model as a notice before its next message instead, once per change: the
  * machines client_bash and remote_bash reach (and which one the user last
- * wrote from), the conversation goal and the other agents working in its folder
+ * wrote from; not to an app conversation without those tools), the conversation goal and the other agents working in its folder
  * (folder-agents.ts), and a subagent's new parent after exo reparent. A
  * compaction can summarize a notice
  * away, so one still in effect is repeated after it. Clients do not show these
@@ -21,6 +21,7 @@ import {
 import { folderAgentsNotice } from "./folder-agents";
 import { CLIENT_HOST_DETACHED_NOTICE, clientHostNotice, userWroteFrom, type ClientOrigin } from "./client-hosts";
 import { log } from "./log";
+import { conversationReachesUserMachines } from "./app-registry";
 import { activeProviderProxyManager } from "./provider-proxy/manager";
 
 /** Told to a conversation whose provider stopped going through /proxy. */
@@ -193,11 +194,13 @@ function parentNotice(conv: TurnNoticeState): TurnNotice | null {
 
 /** Notices to add before a conversation's next message, in order. */
 export function pendingTurnNotices(conv: TurnNoticeState): TurnNotice[] {
+  // Subagents get client_bash and remote_bash like their parents; an app
+  // conversation without them is told nothing of the user's machines.
+  const machines = conversationReachesUserMachines(conv.id);
   const notices = [
     parentNotice(conv),
-    // Subagents get client_bash and remote_bash like their parents.
-    changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE),
-    changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remoteNotice(conv.provider), REMOTE_HOST_DETACHED_NOTICE),
+    machines ? changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE) : null,
+    machines ? changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remoteNotice(conv.provider), REMOTE_HOST_DETACHED_NOTICE) : null,
     changedNotice(conv.messages, GOAL_NOTICE_KIND, conv.goal ? { text: goalNoticeText(conv.goal) } : null, GOAL_CLEARED_NOTICE),
     folderAgentsNotice(toldFolderAgents(conv.messages), conv.folderAgents ?? null),
   ];

@@ -22,6 +22,7 @@ import { existsSync } from "fs";
 import { join } from "path";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCodeSafetyHooks } from "./safety-hooks";
+import { claudeCodeSandboxSettings } from "../../app-sandbox";
 import { claudeSdks, loadClaudeSdks } from "./sdk";
 import { classifyNetworkFailure } from "../errors";
 import { createAbortError } from "../../abort";
@@ -102,7 +103,11 @@ function isAgentTurn(options: StreamOptions): boolean {
 function claudeCodeSurfaceOptions(system: string | undefined, app: ClaudeCodeAppSurface | undefined, env: ClaudeQueryOptions["env"]): Partial<ClaudeQueryOptions> {
   if (!app) return { systemPrompt: systemPromptOption(system), settingSources: ["user", "project", "local"] };
   // A session title of its own spares Claude Code a title-generating model call.
-  const common = { title: APP_SESSION_TITLE, ...(app.tools ? { tools: app.tools } : {}) };
+  const common = {
+    title: APP_SESSION_TITLE,
+    ...(app.tools ? { tools: app.tools } : {}),
+    ...(app.sandbox ? { sandbox: claudeCodeSandboxSettings(app.sandbox) } : {}),
+  };
   if (app.base === "full") {
     return { systemPrompt: systemPromptOption(system), settingSources: ["user", "project", "local"], ...common };
   }
@@ -133,11 +138,16 @@ function mcpServerOptions(
   return { mcpServers: { ...(hostTools ? { [hostTools.name]: hostTools } : {}), ...(appTools ? { [appTools.name]: appTools } : {}) } };
 }
 
+/** An app surface's part of a process fingerprint; a sandbox is added only when there is one, so others keep theirs. */
+function appFingerprint(app: Pick<ClaudeCodeAppSurface, "base" | "tools" | "appTools" | "sandbox">): string {
+  return JSON.stringify([app.base, app.tools ?? null, app.appTools, ...(app.sandbox ? [app.sandbox] : [])]);
+}
+
 /** What a process is started with that a later turn may need changed; compared by fingerprint, never sent. */
 function processPrompt(options: StreamOptions): string {
   const prompt = claudeProcessPrompt(options.system ?? "", hostToolDefs(options.tools));
   const app = options.claudeCodeApp;
-  return app ? `${prompt}\u0000${JSON.stringify([app.base, app.tools ?? null, app.appTools])}` : prompt;
+  return app ? `${prompt}\u0000${appFingerprint(app)}` : prompt;
 }
 
 /** Behave like the `claude` CLI started in the workspace, plus Exocortex's additions (see buildClaudeCodeSystemAppend). */
@@ -180,7 +190,7 @@ export function agentTurnOptions(
     allowDangerouslySkipPermissions: true,
     disallowedTools: [...INTERACTIVE_ONLY_TOOLS, ...SCHEDULER_TOOLS, ...SUBAGENT_TOOLS],
     // Permissions are bypassed, so the user's safety denylist is a hook.
-    hooks: claudeCodeSafetyHooks(cwd),
+    hooks: claudeCodeSafetyHooks(cwd, app?.sandbox),
     // Exocortex can stop each background task (its Tasks UI), so an interrupt
     // stops only the turn and spares them, as in Claude Code itself.
     perTaskStopAffordance: true,
@@ -486,7 +496,7 @@ async function runStreamMessage(
       cwd,
       hostTools: hostToolDefs(options.tools),
       ...(options.system ? { systemAppend: options.system } : {}),
-      ...(app ? { app: { base: app.base, ...(app.tools ? { tools: app.tools } : {}), appTools: app.appTools } } : {}),
+      ...(app ? { app: { base: app.base, ...(app.tools ? { tools: app.tools } : {}), appTools: app.appTools, ...(app.sandbox ? { sandbox: app.sandbox } : {}) } } : {}),
       resume: resumePlan.resume ? { sessionId: resumePlan.resume.sessionId, resumeAt: resumePlan.resume.resumeAt } : null,
       history,
       ...(account !== MAIN_ACCOUNT_ID ? { account } : {}),
@@ -564,7 +574,7 @@ export async function adoptClaudeCodeProcesses(hasConversation: (convId: string)
           ...(app ? claudeCodeSurfaceOptions(meta.systemAppend, app, processOptions.env) : { systemPrompt: systemPromptOption(meta.systemAppend) }),
           perTaskStopAffordance: true,
           // Same hooks as at start, so the process's registered callback ids still resolve.
-          hooks: claudeCodeSafetyHooks(meta.cwd),
+          hooks: claudeCodeSafetyHooks(meta.cwd, meta.app?.sandbox),
           ...mcpServerOptions(meta.hostTools, app, binding),
           spawnClaudeCodeProcess: () => relay,
         },
@@ -574,7 +584,7 @@ export async function adoptClaudeCodeProcesses(hasConversation: (convId: string)
       // An ephemeral app conversation's process holds its only copy of the session.
       ...(isEphemeralConversation(meta.convId) ? { keepAlive: true } : {}),
       system: meta.app
-        ? `${claudeProcessPrompt(meta.systemAppend ?? "", meta.hostTools)}\u0000${JSON.stringify([meta.app.base, meta.app.tools ?? null, meta.app.appTools])}`
+        ? `${claudeProcessPrompt(meta.systemAppend ?? "", meta.hostTools)}\u0000${appFingerprint(meta.app)}`
         : claudeProcessPrompt(meta.systemAppend ?? "", meta.hostTools),
       ...(meta.account ? { account: meta.account } : {}),
       ...(meta.apiCredit ? { apiCredit: meta.apiCredit } : {}),

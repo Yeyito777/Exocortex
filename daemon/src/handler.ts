@@ -4867,6 +4867,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(cmd.effort !== undefined ? { effort: cmd.effort } : {}),
           ...(cmd.cwd !== undefined ? { cwd: cmd.cwd } : {}),
           ...(cmd.route !== undefined ? { route: cmd.route } : {}),
+          ...(cmd.sandbox !== undefined ? { sandbox: cmd.sandbox } : {}),
         });
         if (!isAppConversation(id) || !convStore.hasConversation(id)) break;
         // Ends with its turn, also one the next daemon replays after a restart.

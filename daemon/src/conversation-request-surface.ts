@@ -7,6 +7,7 @@ import { getModelInfo } from "./providers/registry";
 import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { appToolSurfaceDefs, resolveAppBuiltinTools } from "./app-tools";
 import type { ClaudeCodeAppSurface } from "./providers/types";
+import { resolveAppSandbox } from "./app-sandbox";
 
 interface RequestSurfaceOptions {
   conversationId: string;
@@ -101,6 +102,7 @@ function buildAppRequestSurface(conversation: Conversation, app: AppConversation
     ...(builtin.claudeCodeTools ? { tools: builtin.claudeCodeTools } : {}),
     appTools: appDefs,
     ephemeral: app.lifetime === "ephemeral",
+    ...(app.sandbox ? { sandbox: resolveAppSandbox(app.sandbox, options.workingDirectory) } : {}),
   } : undefined;
   return { system, tools, toolNames, claudeCodeApp };
 }

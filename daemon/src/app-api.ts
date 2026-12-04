@@ -31,6 +31,7 @@ import {
   type AppConversationInfo,
   type AppLifetime,
   type AppRouteSpec,
+  type AppSandboxSpec,
   type AppSystemBase,
   type AppToolDef,
 } from "@exocortex/shared/app-api";
@@ -58,6 +59,7 @@ import {
   type AppConversationRecord,
 } from "./app-registry";
 import { appToolBroker, appToolFor, resolveAppBuiltinTools, validateAppToolDefs } from "./app-tools";
+import { checkAppSandboxSurface, parseAppSandbox } from "./app-sandbox";
 import { createEphemeralWorkspace, daemonCreatedAppWorkspace, ephemeralWorkspaceRoot, removeAppWorkspace, removeClaudeProjectDir, removeClaudeSessionFiles, sweepEphemeralLeftovers } from "./app-workspaces";
 import { onAssistantTurnEnded, onLiveTurnRebased, type AssistantTurnEnd } from "./conversation-lifecycle";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
@@ -80,6 +82,7 @@ export interface AppCreateSpec {
   builtin: string[] | "all";
   appTools: AppToolDef[];
   route?: AppRouteSpec;
+  sandbox?: AppSandboxSpec;
 }
 
 interface AppCreateFields {
@@ -90,9 +93,10 @@ interface AppCreateFields {
   cwd?: unknown;
   tools?: unknown;
   route?: unknown;
+  sandbox?: unknown;
 }
 
-const APP_ONLY_FIELDS = ["lifetime", "idleTtlMs", "system", "cwd", "tools", "route"] as const;
+const APP_ONLY_FIELDS = ["lifetime", "idleTtlMs", "system", "cwd", "tools", "route", "sandbox"] as const;
 
 /** An app conversation's `route` preferences, validated; undefined when it asks for nothing but the defaults. */
 export function parseAppRoute(value: unknown): AppRouteSpec | undefined {
@@ -153,6 +157,7 @@ export function parseAppCreate(cmd: AppCreateFields, client: Pick<ConnectedClien
   }
 
   const route = parseAppRoute(cmd.route);
+  const sandbox = parseAppSandbox(cmd.sandbox);
   const tools = cmd.tools ?? {};
   if (typeof tools !== "object" || tools === null || Array.isArray(tools)) throw new Error("tools must be an object");
   const { builtin = [], app: appTools } = tools as { builtin?: unknown; app?: unknown };
@@ -168,12 +173,14 @@ export function parseAppCreate(cmd: AppCreateFields, client: Pick<ConnectedClien
     builtin: builtin === "all" ? "all" : [...new Set(builtin as string[])],
     appTools: validateAppToolDefs(appTools),
     ...(route ? { route } : {}),
+    ...(sandbox ? { sandbox } : {}),
   };
 }
 
 /** Check the tools against the provider and model the conversation will use. */
 export function checkAppToolsForModel(spec: AppCreateSpec, provider: ProviderId, model: ModelId): void {
   const builtin = resolveAppBuiltinTools(spec.builtin, provider, { ephemeral: spec.lifetime === "ephemeral" });
+  if (spec.sandbox) checkAppSandboxSurface(spec.builtin, provider);
   const anyTools = builtin.exocortexTools.length > 0 || (builtin.claudeCodeTools?.length ?? 0) > 0 || spec.builtin === "all" || spec.appTools.length > 0;
   if (anyTools && getModelInfo(provider, model)?.supportsTools === false) {
     throw new Error(`${provider}/${model} cannot use tools; choose another model or no tools`);
@@ -195,6 +202,7 @@ export function registerAppCreate(convId: string, spec: AppCreateSpec, now = Dat
     builtin: spec.builtin,
     appTools: spec.appTools,
     ...(spec.route ? { route: spec.route } : {}),
+    ...(spec.sandbox ? { sandbox: spec.sandbox } : {}),
   };
   registerAppConversation(record);
   return record;
@@ -572,6 +580,7 @@ export function appConversationInfo(record: AppConversationRecord): AppConversat
     builtinTools: record.builtin === "all" ? "all" : [...record.builtin],
     appTools: record.appTools.map(tool => tool.name),
     ...(record.route ? { route: { ...record.route } } : {}),
+    ...(record.sandbox ? { sandbox: structuredClone(record.sandbox) } : {}),
     ...(account ? { account } : {}),
     ...(conversationOnApiCredits(record.convId) ? { billing: "api-credits" as const } : {}),
   };

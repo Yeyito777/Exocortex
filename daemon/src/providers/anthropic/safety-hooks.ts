@@ -1,12 +1,17 @@
 /**
- * The Exocortex safety denylist for Claude Code's own tools.
+ * Exocortex's hooks on Claude Code's own tools.
  *
  * Claude Code runs Read, Grep, Bash and the rest itself, never through the
- * Exocortex tool executor, so the denylist is applied by a PreToolUse hook.
- * Exocortex's MCP host tools already go through the executor and are skipped.
+ * Exocortex tool executor, so:
+ * - PreToolUse applies the safety denylist, and an app conversation's sandbox
+ *   to its file tools (app-sandbox.ts; Bash is in Claude Code's OS sandbox).
+ *   Exocortex's MCP host tools already go through the executor and are skipped.
+ * - PostToolUse takes terminal control strings out of Bash output (see
+ *   stripTerminalStrings) before the model sees it.
  */
 import type { HookCallbackMatcher, HookInput, HookJSONOutput } from "@anthropic-ai/claude-agent-sdk";
 import { evaluatePathSafety, evaluateToolCallSafety, formatSafetyBlock } from "../../safety";
+import { appSandboxDenial, type ResolvedAppSandbox } from "../../app-sandbox";
 
 type Mapped = { name: string; input: Record<string, unknown> };
 
@@ -42,15 +47,87 @@ export function claudeCodeToolDenial(toolName: string, toolInput: unknown, cwd: 
   return resolved.allowed ? null : formatSafetyBlock(resolved);
 }
 
-/** PreToolUse hooks for a Claude Code process. Stable shape: adoption re-registers the same callback ids. */
-export function claudeCodeSafetyHooks(fallbackCwd: string): Partial<Record<"PreToolUse", HookCallbackMatcher[]>> {
+/** The paths a Claude Code file tool call touches, and how; empty for other tools. */
+function sandboxedAccesses(toolName: string, rawInput: unknown): { access: "read" | "search" | "list" | "write"; path: string }[] {
+  const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : {};
+  const path = (key: string) => str(input, key);
+  const at = (access: "read" | "search" | "list" | "write", value: string | undefined, fallback?: string) => {
+    const target = value ?? fallback;
+    return target ? [{ access, path: target }] : [];
+  };
+  switch (toolName) {
+    case "Read": return at("read", path("file_path"));
+    case "Write": case "Edit": case "MultiEdit": return at("write", path("file_path"));
+    case "NotebookEdit": return at("write", path("notebook_path"));
+    case "Grep": return at("search", path("path"), ".");
+    case "Glob": return at("list", path("path"), ".");
+    default: return [];
+  }
+}
+
+/** Why an app conversation's sandbox refuses a Claude Code file tool call, or null. */
+export function claudeCodeSandboxDenial(toolName: string, toolInput: unknown, cwd: string, sandbox: ResolvedAppSandbox): string | null {
+  for (const { access, path } of sandboxedAccesses(toolName, toolInput)) {
+    const denial = appSandboxDenial(sandbox, access, path, cwd);
+    if (denial) return denial;
+  }
+  return null;
+}
+
+/**
+ * Terminal control strings (OSC: ESC ] … BEL or ESC \\) taken out of text.
+ * They are for a terminal, never for the model: e.g. a shell profile's chpwd
+ * hook reporting the directory to the terminal (`ESC ]779;<cwd> BEL`) lands
+ * in Claude Code's Bash output on every `cd`, since its shell snapshot keeps
+ * the user's functions. Colors and other CSI sequences are left alone.
+ */
+const OSC_STRING = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+export function stripTerminalStrings(text: string): string {
+  return text.includes("\x1b]") ? text.replace(OSC_STRING, "") : text;
+}
+
+/** Bash's tool_response without terminal control strings; null when it has none. */
+export function cleanedBashResponse(response: unknown): Record<string, unknown> | null {
+  if (!response || typeof response !== "object" || Array.isArray(response)) return null;
+  const record = response as Record<string, unknown>;
+  let changed = false;
+  const cleaned: Record<string, unknown> = { ...record };
+  for (const key of ["stdout", "stderr"]) {
+    const value = record[key];
+    if (typeof value !== "string") continue;
+    const stripped = stripTerminalStrings(value);
+    if (stripped !== value) {
+      cleaned[key] = stripped;
+      changed = true;
+    }
+  }
+  return changed ? cleaned : null;
+}
+
+/**
+ * The hooks for a Claude Code process. Stable shape: the SDK numbers callbacks
+ * in order (PreToolUse first), and adoption re-registers them, so a process
+ * started by an older daemon (PreToolUse only) still resolves its ids.
+ */
+export function claudeCodeSafetyHooks(fallbackCwd: string, sandbox?: ResolvedAppSandbox): Partial<Record<"PreToolUse" | "PostToolUse", HookCallbackMatcher[]>> {
   return {
     PreToolUse: [{
       hooks: [async (input: HookInput): Promise<HookJSONOutput> => {
         if (input.hook_event_name !== "PreToolUse") return {};
-        const reason = claudeCodeToolDenial(input.tool_name, input.tool_input, input.cwd || fallbackCwd);
+        const cwd = input.cwd || fallbackCwd;
+        const reason = claudeCodeToolDenial(input.tool_name, input.tool_input, cwd)
+          ?? (sandbox ? claudeCodeSandboxDenial(input.tool_name, input.tool_input, cwd, sandbox) : null);
         if (!reason) return {};
         return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
+      }],
+    }],
+    PostToolUse: [{
+      matcher: "Bash",
+      hooks: [async (input: HookInput): Promise<HookJSONOutput> => {
+        if (input.hook_event_name !== "PostToolUse" || input.tool_name !== "Bash") return {};
+        const cleaned = cleanedBashResponse(input.tool_response);
+        return cleaned ? { hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: cleaned } } : {};
       }],
     }],
   };
