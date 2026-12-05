@@ -151,30 +151,61 @@ change any file the user can. `sandbox` confines them to the working
 directory:
 
 ```json
-"sandbox": {"writable":["/home/me/.cache/myapp"],"readOnly":["reference","existing"],"hidden":["/home/me/.ssh"],"network":false}
+"sandbox": {"writable":["/home/me/.cache/myapp"],"readOnly":["reference","existing"],"readable":["/home/me/sdk"],"hidden":["/srv/keys"],"network":false}
 ```
 
 | field | default | meaning |
 |---|---|---|
 | `writable` | `[]` | More directories the tools may write besides the working directory, which always is. Everything else is read-only. |
 | `readOnly` | `[]` | Paths inside writable ones that stay read-only (e.g. a reference tree in the working directory). |
-| `hidden` | `[]` | Paths the tools may not read either. |
+| `readable` | `[]` | More paths the tools may read inside the user's private directories (below). |
+| `hidden` | `[]` | Paths the tools may not read at all, wherever they are. |
 | `network` | `false` | For shell commands: `false` no network, `true` any host, or a list of domains (`"api.example.com"`, `"*.example.com"`). |
 
 Paths are absolute or relative to the working directory; symlinks are
 resolved (each list holds at most 64 entries). `"sandbox": true` is the
 defaults: write only in the working directory, no network.
 
+**Private directories.** The tools cannot read the user's private
+directories either: the home directory (and other users' homes), the system
+temp directories (`/tmp`, `/var/tmp`, `$TMPDIR`), the runtime directory
+(`$XDG_RUNTIME_DIR`) and other drives' mount points (`/mnt`, `/media`,
+`/run/media`, `/srv`). In them they read only:
+
+- the working directory and the `writable`, `readOnly` and `readable` paths;
+- toolchains: `~/.gradle/caches`, `~/.gradle/wrapper/dists`,
+  `~/.gradle/jdks`, `~/.m2/repository`, `~/.jdks`, `~/.sdkman/candidates`,
+  `~/.local/lib` (Python packages) and `~/Library/Java/JavaVirtualMachines`,
+  where they exist;
+- Claude Code's project directory for the working directory (long tool
+  output it saves for the model to read);
+- the conversation's own temporary directory.
+
+The most specific path decides (a `hidden` path inside the working directory
+stays unreadable; a `readable` path inside a `hidden` one is ignored). System
+directories (`/usr`, `/etc`, `/opt`…) stay readable, so compilers and
+interpreters installed there run as usual.
+
+**Temporary directory.** Each sandboxed conversation has a private
+temporary directory of its own (mode 0700, in the system temp directory,
+named after the conversation), never the one every Claude Code process of
+the user shares: Claude Code's `CLAUDE_CODE_TMPDIR`, so shell commands'
+`$TMPDIR` and background tasks' output files are in it, and nothing another
+conversation writes or reads. It is removed when the conversation is
+deleted (and at startup, for conversations that are gone). `/tmp` itself is
+an empty scratch space for each command.
+
 - **Enforcement (Claude models).** `bash` runs in Claude Code's OS sandbox
   (bubblewrap on Linux, Seatbelt on macOS) built from these paths, with
   `allowUnsandboxedCommands: false`, so the model cannot ask its way out;
   where the sandbox cannot start (no `bwrap`), the turn fails rather than run
-  unconfined. Its temporary directory (`$TMPDIR`) stays writable; the
+  unconfined. Its own temporary directory (`$TMPDIR`) stays writable; the
   daemon's socket and other Unix sockets are not reachable; network goes only
   through Claude Code's proxy to the allowed domains. `read`, `write`,
   `edit`, `glob` and `grep` are checked against the same paths before they
-  run and refused with a message the model sees (a `grep` whose search
-  covers a hidden path is refused too; search a narrower directory).
+  run and refused with a message the model sees (a `grep` or `glob` whose
+  search covers a path it cannot read is refused too; search a narrower
+  directory).
 - **What it does not cover.** `web_fetch` and `web_search` are not network
   sandboxed (leave them out for no network). Your own app tools run in your
   program and are yours to confine.
@@ -182,7 +213,9 @@ defaults: write only in the working directory, no network.
   `tools.builtin: "all"`, and `exo` (its subagents would run unconfined).
 - The sandbox is kept with the conversation and reported in
   `AppConversationInfo.sandbox`. It is applied when a Claude Code process
-  starts, so it holds for the conversation's whole life.
+  starts, so it holds for the conversation's whole life; a process started
+  by an older daemon (before private directories and the private temporary
+  directory) is replaced at the conversation's next turn.
 
 ## Tools
 

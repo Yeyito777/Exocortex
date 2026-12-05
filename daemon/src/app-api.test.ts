@@ -89,7 +89,7 @@ async function createApp(client: FakeClient, fields: Record<string, unknown>): P
 beforeAll(() => {
   scratch = mkdtempSync(join(tmpdir(), "exocortex-app-api-test-"));
   registry.setAppRegistryPathForTests(join(scratch, "app-conversations.json"));
-  workspaces.setAppWorkspaceRootsForTests({ ephemeral: join(scratch, "ephemeral"), claudeConfig: join(scratch, "claude") });
+  workspaces.setAppWorkspaceRootsForTests({ ephemeral: join(scratch, "ephemeral"), sandboxTemp: join(scratch, "sbx"), claudeConfig: join(scratch, "claude") });
   accountPool.setAssignmentsFileForTests(join(scratch, "accounts.json"));
   handle = createHandler(server as never);
 });
@@ -97,7 +97,7 @@ beforeAll(() => {
 afterAll(async () => {
   await handle.stop();
   registry.setAppRegistryPathForTests(null);
-  workspaces.setAppWorkspaceRootsForTests({ ephemeral: null, claudeConfig: null });
+  workspaces.setAppWorkspaceRootsForTests({ ephemeral: null, sandboxTemp: null, claudeConfig: null });
   accountPool.setAssignmentsFileForTests(null);
   rmSync(scratch, { recursive: true, force: true });
 });
@@ -258,6 +258,11 @@ describe("creating app conversations", () => {
     expect(created.app?.sandbox).toEqual(sandbox);
     const file = JSON.parse(readFileSync(registry.appRegistryPath(), "utf8")) as { conversations: Record<string, { sandbox?: unknown }> };
     expect(file.conversations[convId]?.sandbox).toEqual(sandbox);
+    // Its private temp directory (made by its first turn) goes with it.
+    const temp = workspaces.ensureAppSandboxTempDir(workspaces.appSandboxTempDir(convId));
+    writeFileSync(join(temp, "scratch.py"), "x");
+    await run(client, { type: "delete_conversation", reqId: "del", convId });
+    expect(existsSync(temp)).toBe(false);
   });
 
   test("saved and temporary records persist; ephemeral ones do not", async () => {

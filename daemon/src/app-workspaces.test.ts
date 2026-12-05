@@ -1,0 +1,58 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { appSandboxTempDir, ensureAppSandboxTempDir, removeAppSandboxTempDir, setAppWorkspaceRootsForTests, sweepSandboxTempLeftovers } from "./app-workspaces";
+
+let scratch: string;
+let root: string;
+
+beforeEach(() => {
+  scratch = realpathSync(mkdtempSync(join(tmpdir(), "exo-app-ws-")));
+  root = join(scratch, "sbx");
+  setAppWorkspaceRootsForTests({ sandboxTemp: root });
+});
+afterEach(() => {
+  setAppWorkspaceRootsForTests({ sandboxTemp: null });
+  rmSync(scratch, { recursive: true, force: true });
+});
+
+describe("sandbox temporary directories", () => {
+  test("one private directory per conversation, removed with it", () => {
+    const path = appSandboxTempDir("1796462514234-fzx6xl");
+    expect(path).toBe(join(root, "1796462514234-fzx6xl"));
+    expect(existsSync(path)).toBe(false);
+    ensureAppSandboxTempDir(path);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+    expect(statSync(path).mode & 0o777).toBe(0o700);
+    writeFileSync(join(path, "x"), "x");
+    expect(ensureAppSandboxTempDir(path)).toBe(path);
+    expect(removeAppSandboxTempDir("1796462514234-fzx6xl")).toBe(true);
+    expect(existsSync(path)).toBe(false);
+    expect(removeAppSandboxTempDir("1796462514234-fzx6xl")).toBe(false);
+  });
+
+  test("refuses ids that leave the root, and directories it does not own privately", () => {
+    expect(() => appSandboxTempDir("../x")).toThrow(/Invalid conversation id/);
+    expect(() => ensureAppSandboxTempDir(join(scratch, "elsewhere"))).toThrow(/Not a sandbox temporary directory/);
+    // Someone else's symlink, or an open directory, where the directory should be.
+    mkdirSync(root, { mode: 0o700 });
+    mkdirSync(join(scratch, "target"));
+    symlinkSync(join(scratch, "target"), join(root, "conv-link"));
+    expect(() => ensureAppSandboxTempDir(join(root, "conv-link"))).toThrow(/not a private directory/);
+    mkdirSync(join(root, "conv-open"));
+    chmodSync(join(root, "conv-open"), 0o777);
+    expect(() => ensureAppSandboxTempDir(join(root, "conv-open"))).toThrow(/not a private directory/);
+    chmodSync(root, 0o755);
+    expect(() => ensureAppSandboxTempDir(join(root, "conv-new"))).toThrow(/not a private directory/);
+  });
+
+  test("startup removes those of conversations that are gone", () => {
+    for (const id of ["conv-live", "conv-gone"]) ensureAppSandboxTempDir(appSandboxTempDir(id));
+    expect(sweepSandboxTempLeftovers(new Set(["conv-live"]))).toBe(1);
+    expect(existsSync(appSandboxTempDir("conv-live"))).toBe(true);
+    expect(existsSync(appSandboxTempDir("conv-gone"))).toBe(false);
+    rmSync(root, { recursive: true, force: true });
+    expect(sweepSandboxTempLeftovers(new Set())).toBe(0);
+  });
+});

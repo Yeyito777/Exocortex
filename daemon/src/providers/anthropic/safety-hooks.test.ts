@@ -110,10 +110,14 @@ describe("an app conversation's sandbox confines Claude Code's file tools", () =
       expect(await call("Read", { file_path: "reference/notes.md" })).toEqual({});
       expect(await call("Read", { file_path: "/etc/hostname" })).toEqual({});
       expect(await call("Read", { file_path: "private/key" })).toEqual(denied("is hidden"));
-      expect(await call("Grep", { pattern: "x" })).toEqual(denied("would read the hidden"));
+      expect(await call("Grep", { pattern: "x" })).toEqual(denied("would read"));
       expect(await call("Grep", { pattern: "x", path: "reference" })).toEqual({});
-      expect(await call("Glob", { pattern: "**/*" })).toEqual({});
+      expect(await call("Glob", { pattern: "**/*" })).toEqual(denied("would read"));
+      expect(await call("Glob", { pattern: "**/*", path: "reference" })).toEqual({});
       expect(await call("Glob", { pattern: "*", path: "private" })).toEqual(denied("is hidden"));
+      // The user's private directories (here the temp directory the workspace is in) are not read.
+      expect(await call("Read", { file_path: join(root, "elsewhere.txt") })).toEqual(denied("private files"));
+      expect(await call("Read", { file_path: join(root, "cache", "x") })).toEqual({});
       // A symlink out of the workspace is followed.
       symlinkSync(root, join(workspace, "up"));
       expect(await call("Write", { file_path: "up/elsewhere.txt", content: "x" })).toEqual(denied("outside"));

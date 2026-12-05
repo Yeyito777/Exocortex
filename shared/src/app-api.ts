@@ -104,13 +104,16 @@ export const APP_ROUTE_WHEN_LIMITED = ["wait", "error"] as const;
  * relative to the conversation's working directory, which is always writable.
  * - `writable`: more directories the tools may write; everything else is read-only.
  * - `readOnly`: paths inside writable ones that stay read-only (e.g. `reference/`).
- * - `hidden`: paths the tools may not read either.
+ * - `readable`: more paths the tools may read inside the user's private
+ *   directories (home, temp…), which are otherwise unreadable.
+ * - `hidden`: paths the tools may not read at all.
  * - `network`: for shell commands, `false` (default) none, `true` any host,
  *   or the domains allowed (`*.example.com` wildcards).
  */
 export interface AppSandboxSpec {
   writable?: string[];
   readOnly?: string[];
+  readable?: string[];
   hidden?: string[];
   network?: boolean | string[];
 }

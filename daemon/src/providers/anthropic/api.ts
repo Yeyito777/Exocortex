@@ -23,6 +23,7 @@ import { join } from "path";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCodeSafetyHooks } from "./safety-hooks";
 import { claudeCodeSandboxSettings } from "../../app-sandbox";
+import { ensureAppSandboxTempDir } from "../../app-workspaces";
 import { claudeSdks, loadClaudeSdks } from "./sdk";
 import { classifyNetworkFailure } from "../errors";
 import { createAbortError } from "../../abort";
@@ -100,8 +101,12 @@ function isAgentTurn(options: StreamOptions): boolean {
  * but Exocortex's own, and only the selected built-in tools. Ordinary
  * conversations get exactly what they always did.
  */
-function claudeCodeSurfaceOptions(system: string | undefined, app: ClaudeCodeAppSurface | undefined, env: ClaudeQueryOptions["env"]): Partial<ClaudeQueryOptions> {
+function claudeCodeSurfaceOptions(system: string | undefined, app: ClaudeCodeAppSurface | undefined, baseEnv: ClaudeQueryOptions["env"]): Partial<ClaudeQueryOptions> {
   if (!app) return { systemPrompt: systemPromptOption(system), settingSources: ["user", "project", "local"] };
+  // A sandboxed conversation's temporary files (its shell's $TMPDIR, background
+  // task output) stay in its own directory, not the one every Claude Code shares.
+  const tempDir = app.sandbox?.tempDir;
+  const env = tempDir ? { ...baseEnv, CLAUDE_CODE_TMPDIR: tempDir, TMPDIR: tempDir } : baseEnv;
   // A session title of its own spares Claude Code a title-generating model call.
   const common = {
     title: APP_SESSION_TITLE,
@@ -109,7 +114,7 @@ function claudeCodeSurfaceOptions(system: string | undefined, app: ClaudeCodeApp
     ...(app.sandbox ? { sandbox: claudeCodeSandboxSettings(app.sandbox) } : {}),
   };
   if (app.base === "full") {
-    return { systemPrompt: systemPromptOption(system), settingSources: ["user", "project", "local"], ...common };
+    return { systemPrompt: systemPromptOption(system), settingSources: ["user", "project", "local"], ...common, ...(tempDir ? { env } : {}) };
   }
   return {
     ...common,
@@ -182,6 +187,8 @@ export function agentTurnOptions(
 ): ClaudeQueryOptions {
   const app = options.claudeCodeApp;
   const base = baseOptions(model, options, cwd, stderr, account, convId, apiCredit);
+  // Made (or checked private) before the process starts; a turn fails rather than run with a shared one.
+  if (app?.sandbox?.tempDir) ensureAppSandboxTempDir(app.sandbox.tempDir);
   return {
     ...base,
     ...claudeCodeSurfaceOptions(options.system, app, base.env),

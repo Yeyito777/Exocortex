@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configDir } from "@exocortex/shared/paths";
 import { buildConversationRequestSurface } from "./conversation-request-surface";
@@ -8,6 +9,7 @@ import { createConversation } from "./messages";
 import { getConversationToolNames, getToolDefs } from "./tools/registry";
 import { registerAppConversation, resetAppRegistryForTests, type AppConversationRecord } from "./app-registry";
 import { agentTurnOptions } from "./providers/anthropic/api";
+import { setAppWorkspaceRootsForTests } from "./app-workspaces";
 import { loadClaudeSdks } from "./providers/anthropic/sdk";
 import { createClaudeStreamState, pushClaudeMessage } from "./providers/anthropic/stream";
 import { exocortexToolName } from "./tools/claude-code";
@@ -37,12 +39,19 @@ const surface = (convId: string, provider: "anthropic" | "openai" | "deepseek") 
   { conversationId: convId, workingDirectory: "/work" },
 );
 
+const scratch = realpathSync(mkdtempSync(join(tmpdir(), "exo-app-surface-")));
+const sandboxTemp = join(scratch, "sbx");
+const claudeConfig = join(scratch, "claude");
+
 beforeAll(async () => {
   writeFileSync(join(configDir(), "system.md"), `${GLOBAL}\n`);
+  setAppWorkspaceRootsForTests({ sandboxTemp, claudeConfig });
   await loadClaudeSdks();
 });
 afterAll(() => {
   rmSync(join(configDir(), "system.md"), { force: true });
+  setAppWorkspaceRootsForTests({ sandboxTemp: null, claudeConfig: null });
+  rmSync(scratch, { recursive: true, force: true });
   resetAppRegistryForTests();
 });
 beforeEach(() => resetAppRegistryForTests());
@@ -180,24 +189,45 @@ describe("sandboxed app conversations under Claude Code", () => {
   test("the surface resolves the sandbox for the turn's working directory", () => {
     app("conv-sbx", { builtin: ["bash", "read", "write"], sandbox: { readOnly: ["reference"], hidden: ["/secret"], network: ["*.example.com"] } });
     const built = surface("conv-sbx", "anthropic");
-    expect(built.claudeCodeApp?.sandbox).toEqual({ writable: ["/work"], readOnly: ["/work/reference"], hidden: ["/secret"], network: ["*.example.com"] });
+    const sandbox = built.claudeCodeApp?.sandbox;
+    expect(sandbox).toMatchObject({ writable: ["/work"], readOnly: ["/work/reference"], hidden: ["/secret"], network: ["*.example.com"] });
+    // Its own temp directory, and Claude Code's files for the working directory, readable among the private ones.
+    expect(sandbox?.tempDir).toBe(join(sandboxTemp, "conv-sbx"));
+    expect(sandbox?.readable).toEqual(expect.arrayContaining(["/work", "/work/reference", join(claudeConfig, "projects", "-work"), join(sandboxTemp, "conv-sbx", `claude-${process.getuid!()}`)]));
+    expect(sandbox?.privateRoots).toEqual(expect.arrayContaining([realpathSync(tmpdir())]));
     app("conv-open", { builtin: ["bash"] });
     expect(surface("conv-open", "anthropic").claudeCodeApp?.sandbox).toBeUndefined();
   });
 
   test("Bash runs in Claude Code's sandbox with no way out; others run as before", () => {
-    const sandbox = { writable: ["/work", "/cache"], readOnly: ["/work/reference"], hidden: ["/secret"], network: [] };
+    const tempDir = join(sandboxTemp, "conv-x");
+    const sandbox = {
+      writable: ["/work", "/cache"], readOnly: ["/work/reference"], hidden: ["/secret"], network: [],
+      privateRoots: ["/home", "/tmp"], readable: ["/work", "/cache", "/work/reference"], tempDir,
+    };
     const boxed = options({ base: "agent", tools: ["Bash"], appTools: [], ephemeral: false, sandbox });
     expect(boxed.sandbox).toEqual({
       enabled: true,
       failIfUnavailable: true,
       autoAllowBashIfSandboxed: true,
       allowUnsandboxedCommands: false,
-      filesystem: { allowWrite: ["/cache"], denyWrite: ["/work/reference"], denyRead: ["/secret"] },
+      filesystem: {
+        allowWrite: ["/cache"],
+        denyWrite: ["/work/reference"],
+        denyRead: ["/home", "/tmp", "/secret"],
+        allowRead: ["/work", "/cache", "/work/reference"],
+      },
       network: { allowedDomains: [], strictAllowlist: true },
     });
+    // Claude Code's temp directory (its shell's $TMPDIR, background task output) is the conversation's own, made private.
+    expect(boxed.env).toMatchObject({ CLAUDE_CODE_TMPDIR: tempDir, TMPDIR: tempDir });
+    expect(statSync(tempDir).mode & 0o777).toBe(0o700);
+    const full = options({ base: "full", tools: ["Bash"], appTools: [], ephemeral: false, sandbox });
+    expect(full.env).toMatchObject({ CLAUDE_CODE_TMPDIR: tempDir, TMPDIR: tempDir });
     expect(Object.keys(boxed.hooks ?? {})).toEqual(["PreToolUse", "PostToolUse"]);
-    expect(options({ base: "agent", tools: ["Bash"], appTools: [], ephemeral: false }).sandbox).toBeUndefined();
+    const open = options({ base: "agent", tools: ["Bash"], appTools: [], ephemeral: false });
+    expect(open.sandbox).toBeUndefined();
+    expect(open.env).not.toHaveProperty("CLAUDE_CODE_TMPDIR");
     expect(options(undefined).sandbox).toBeUndefined();
   });
 });

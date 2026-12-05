@@ -9,10 +9,14 @@
  * app conversation removes only these daemon-created directories, after
  * checking each is where the daemon puts them, and the Claude Code session
  * files of its turns.
+ *
+ * A sandboxed app conversation (app-sandbox.ts) also gets a private temporary
+ * directory of its own, never the temp directory every Claude Code process of
+ * the user shares; it is removed with the conversation.
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { conversationWorkspaceDir, conversationWorkspacesDir, dataDir } from "@exocortex/shared/paths";
@@ -20,20 +24,93 @@ import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { log } from "./log";
 
 let ephemeralRootOverride: string | null = null;
+let sandboxTempRootOverride: string | null = null;
 let claudeConfigDirOverride: string | null = null;
 
 /** Tests use scratch directories. */
-export function setAppWorkspaceRootsForTests(roots: { ephemeral?: string | null; claudeConfig?: string | null }): void {
+export function setAppWorkspaceRootsForTests(roots: { ephemeral?: string | null; sandboxTemp?: string | null; claudeConfig?: string | null }): void {
   if (roots.ephemeral !== undefined) ephemeralRootOverride = roots.ephemeral;
+  if (roots.sandboxTemp !== undefined) sandboxTempRootOverride = roots.sandboxTemp;
   if (roots.claudeConfig !== undefined) claudeConfigDirOverride = roots.claudeConfig;
 }
+
+const uid = () => typeof process.getuid === "function" ? process.getuid() : "user";
+const instanceId = (length: number) => createHash("sha256").update(resolve(dataDir())).digest("hex").slice(0, length);
 
 /** This daemon instance's root for ephemeral working directories. */
 export function ephemeralWorkspaceRoot(): string {
   if (ephemeralRootOverride) return ephemeralRootOverride;
-  const uid = typeof process.getuid === "function" ? process.getuid() : "user";
-  const instance = createHash("sha256").update(resolve(dataDir())).digest("hex").slice(0, 12);
-  return join(tmpdir(), `exocortex-apps-${uid}-${instance}`);
+  return join(tmpdir(), `exocortex-apps-${uid()}-${instanceId(12)}`);
+}
+
+// ── Sandbox temporary directories ───────────────────────────────────
+
+/**
+ * This daemon instance's root for sandboxed conversations' temporary
+ * directories. Kept short: Claude Code makes Unix sockets under it, whose
+ * paths may not exceed ~104 bytes (on macOS /tmp, as Claude Code itself
+ * uses, rather than the long per-user $TMPDIR).
+ */
+export function sandboxTempRoot(): string {
+  if (sandboxTempRootOverride) return sandboxTempRootOverride;
+  return join(process.platform === "darwin" ? "/tmp" : tmpdir(), `exo-sbx-${uid()}-${instanceId(8)}`);
+}
+
+/** A sandboxed conversation's private temporary directory (Claude Code's CLAUDE_CODE_TMPDIR); not created. */
+export function appSandboxTempDir(convId: string): string {
+  const root = resolve(sandboxTempRoot());
+  const path = resolve(root, convId);
+  if (dirname(path) !== root || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(convId)) throw new Error(`Invalid conversation id: ${convId}`);
+  return path;
+}
+
+/**
+ * Create `path` (mode 0700) if missing, and make sure it is a real directory
+ * of this user that nobody else can enter: in a shared temp directory
+ * another user could have made it first, or left a symlink there.
+ */
+function ensurePrivateDir(path: string): void {
+  try {
+    mkdirSync(path, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  }
+  const stat = lstatSync(path);
+  const owner = typeof process.getuid === "function" ? process.getuid() : stat.uid;
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== owner || (stat.mode & 0o077) !== 0) {
+    throw new Error(`Refusing ${path} as a sandbox temporary directory: not a private directory of this user`);
+  }
+}
+
+/** Create (or check) a sandboxed conversation's private temporary directory; throws when it is not safe to use. */
+export function ensureAppSandboxTempDir(path: string): string {
+  const root = resolve(sandboxTempRoot());
+  if (dirname(resolve(path)) !== root) throw new Error(`Not a sandbox temporary directory: ${path}`);
+  mkdirSync(dirname(root), { recursive: true });
+  ensurePrivateDir(root);
+  ensurePrivateDir(path);
+  return path;
+}
+
+/** Remove a conversation's sandbox temporary directory, if it has one. */
+export function removeAppSandboxTempDir(convId: string): boolean {
+  let path: string;
+  try {
+    path = appSandboxTempDir(convId);
+  } catch {
+    return false;
+  }
+  return removePath(path);
+}
+
+/** Startup: remove the sandbox temporary directories of conversations that no longer exist. */
+export function sweepSandboxTempLeftovers(live: ReadonlySet<string>): number {
+  let removed = 0;
+  for (const dir of listDirs(sandboxTempRoot())) {
+    if (live.has(dir.slice(dir.lastIndexOf("/") + 1))) continue;
+    if (removePath(dir)) removed++;
+  }
+  return removed;
 }
 
 function ephemeralWorkspacePath(convId: string): string {
@@ -100,6 +177,11 @@ export function removeAppWorkspace(record: AppConversationRecord): void {
 
 function claudeConfigDir(): string {
   return claudeConfigDirOverride ?? (process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude"));
+}
+
+/** Claude Code's project directory (transcripts, saved tool output) of a working directory. */
+export function claudeProjectDir(cwd: string): string {
+  return join(claudeConfigDir(), "projects", claudeProjectDirName(cwd));
 }
 
 /** Claude Code's project directory name for a working directory. */

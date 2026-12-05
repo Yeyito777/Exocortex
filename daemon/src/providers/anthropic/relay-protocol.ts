@@ -56,6 +56,10 @@ export interface RelaySandbox {
   readOnly: string[];
   hidden: string[];
   network: string[];
+  /** Absent from processes a daemon before Dec 5 2026 started. */
+  privateRoots?: string[];
+  readable?: string[];
+  tempDir?: string;
 }
 
 /** The first `count` messages of a conversation, by their combined key (see historyKey). */

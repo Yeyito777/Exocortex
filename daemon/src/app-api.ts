@@ -60,7 +60,7 @@ import {
 } from "./app-registry";
 import { appToolBroker, appToolFor, resolveAppBuiltinTools, validateAppToolDefs } from "./app-tools";
 import { checkAppSandboxSurface, parseAppSandbox } from "./app-sandbox";
-import { createEphemeralWorkspace, daemonCreatedAppWorkspace, ephemeralWorkspaceRoot, removeAppWorkspace, removeClaudeProjectDir, removeClaudeSessionFiles, sweepEphemeralLeftovers } from "./app-workspaces";
+import { createEphemeralWorkspace, daemonCreatedAppWorkspace, ephemeralWorkspaceRoot, removeAppSandboxTempDir, removeAppWorkspace, removeClaudeProjectDir, removeClaudeSessionFiles, sweepEphemeralLeftovers, sweepSandboxTempLeftovers } from "./app-workspaces";
 import { onAssistantTurnEnded, onLiveTurnRebased, type AssistantTurnEnd } from "./conversation-lifecycle";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { setConversationToolResolver } from "./tools/registry";
@@ -214,6 +214,7 @@ export function abandonAppCreate(convId: string): void {
   if (!record) return;
   removeAppConversationRecord(convId);
   removeAppWorkspace(record);
+  removeAppSandboxTempDir(convId);
 }
 
 /** The sidebar folder of a saved app conversation: `apps/<app>/`, created (apps muted) when missing. */
@@ -782,6 +783,7 @@ export async function endAppConversation(convId: string, reason: AppConversation
   removeClaudeSessionFiles(claude);
   if (workspace) removeClaudeProjectDir(workspace);
   removeAppWorkspace(record);
+  removeAppSandboxTempDir(convId);
   const event = { type: "conversation_deleted" as const, convId, reason };
   // An owner away (reconnecting) hears of it when it is back.
   if (!appConversationOwner(convId)) sendToOwnerSession(convId, event);
@@ -1001,6 +1003,8 @@ export async function recoverAppConversations(): Promise<void> {
   if (swept.workspaces > 0 || swept.claudeProjects > 0) {
     log("info", `app-api: removed ${swept.workspaces} ephemeral working director(ies) and ${swept.claudeProjects} Claude Code project(s) an earlier daemon left`);
   }
+  const sandboxTemps = sweepSandboxTempLeftovers(new Set(listAppRecords().map(record => record.convId)));
+  if (sandboxTemps > 0) log("info", `app-api: removed ${sandboxTemps} sandbox temporary director(ies) of conversations that are gone`);
   const expired = await sweepExpiredAppConversations();
   log("info", `app-api: ${loaded} saved/temporary app conversation(s)${expired.length ? `, ${expired.length} expired and deleted` : ""}`);
 }
