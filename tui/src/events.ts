@@ -383,6 +383,8 @@ export function handleEvent(
       break;
 
     case "queue_notice":
+      // Every client gets every notice; show it only in the conversation it is about.
+      if (event.convId && event.convId !== state.convId) break;
       pushSystemMessage(state, `✗ ${event.message}`, event.level === "error" ? theme.error : theme.warning);
       break;
 

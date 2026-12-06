@@ -107,6 +107,7 @@ import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
 import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, holdAppCommandUntilReady, listAppConversations, markAppApiReady, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
+import { appWorkingDirectoryGone } from "./app-workspaces";
 import { appToolBroker } from "./app-tools";
 import { addClaudeAccount, claudeLoginCommand, removeClaudeAccount } from "./providers/anthropic/accounts";
 import { claudeAccountReports } from "./providers/anthropic/account-pool";
@@ -1837,6 +1838,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // accepted intent or hot-looping while no client is connected.
           queueRetryAfter.set(entry.id, Date.now() + 5_000);
           log("info", `handler: preserving queued message ${entry.id} after retryable preflight: ${error}`);
+        } else if (entry.automation && appWorkingDirectoryGone(entry.convId)) {
+          // An automatic wake (e.g. a background task ending) of an app
+          // conversation whose app has removed its working directory: the app
+          // is done with it, so drop the wake without an error to every client.
+          queueRetryAfter.delete(entry.id);
+          convStore.removeQueuedMessageById(entry.id);
+          log("info", `handler: dropped queued ${entry.automation.kind} ${entry.id} for ${entry.convId}: its app working directory is gone`);
         } else {
           queueRetryAfter.delete(entry.id);
           convStore.removeQueuedMessageById(entry.id);

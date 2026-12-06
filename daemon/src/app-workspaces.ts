@@ -147,6 +147,21 @@ export function appTurnWorkingDirectory(convId: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Whether an app conversation's app-supplied working directory is gone: the
+ * app has finished with the conversation (e.g. removed a job directory), so
+ * no turn can run there again.
+ */
+export function appWorkingDirectoryGone(convId: string): boolean {
+  const cwd = getAppRecord(convId)?.cwd;
+  if (!cwd) return false;
+  try {
+    return !statSync(cwd).isDirectory();
+  } catch {
+    return true;
+  }
+}
+
 /** The daemon-created working directory of an app conversation, if it has one (never an app cwd). */
 export function daemonCreatedAppWorkspace(record: AppConversationRecord): string | undefined {
   if (record.cwd) return undefined;

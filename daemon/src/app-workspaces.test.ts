@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appSandboxTempDir, ensureAppSandboxTempDir, removeAppSandboxTempDir, setAppWorkspaceRootsForTests, sweepSandboxTempLeftovers } from "./app-workspaces";
+import { appSandboxTempDir, appWorkingDirectoryGone, ensureAppSandboxTempDir, removeAppSandboxTempDir, setAppWorkspaceRootsForTests, sweepSandboxTempLeftovers } from "./app-workspaces";
+import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 
 let scratch: string;
 let root: string;
@@ -54,5 +55,23 @@ describe("sandbox temporary directories", () => {
     expect(existsSync(appSandboxTempDir("conv-gone"))).toBe(false);
     rmSync(root, { recursive: true, force: true });
     expect(sweepSandboxTempLeftovers(new Set())).toBe(0);
+  });
+});
+
+describe("appWorkingDirectoryGone", () => {
+  const base = { app: "t", lifetime: "saved" as const, createdAt: 1, lastActivityAt: 1, system: { text: "", base: "none" as never }, builtin: [] as string[], appTools: [] };
+  beforeEach(() => setAppRegistryPathForTests(join(scratch, "app-conversations.json")));
+  afterEach(() => { resetAppRegistryForTests(); setAppRegistryPathForTests(null); });
+
+  test("true only for an app conversation whose own cwd has been removed", () => {
+    const job = join(scratch, "job");
+    mkdirSync(job);
+    registerAppConversation({ ...base, convId: "1796544288894-j7vg4h", cwd: job });
+    registerAppConversation({ ...base, convId: "1796544288894-nocwd1" });
+    expect(appWorkingDirectoryGone("1796544288894-j7vg4h")).toBe(false);
+    rmSync(job, { recursive: true });
+    expect(appWorkingDirectoryGone("1796544288894-j7vg4h")).toBe(true);
+    expect(appWorkingDirectoryGone("1796544288894-nocwd1")).toBe(false);
+    expect(appWorkingDirectoryGone("not-an-app-conversation")).toBe(false);
   });
 });
