@@ -1,4 +1,6 @@
 import { log } from "./log";
+import { appWorkingDirectoryGone } from "./app-workspaces";
+import { getClaudeCodeSession } from "./providers/anthropic/session";
 import { listDeferredChronoSleeps } from "./chrono-service";
 import {
   clearActiveGoalRestartMarker,
@@ -267,6 +269,14 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       // pending subagent notification still completes when that turn ends: the
       // orchestrator hands every turn's outcome to the notification runtime.
       log("warn", `restart-recovery: interrupted conversation ${convId} is already streaming; skipping`);
+      continue;
+    }
+    if (appWorkingDirectoryGone(convId)) {
+      // An app conversation whose app has removed its working directory (a
+      // finished job): no turn can run there, so nothing to replay, and its
+      // adopted Claude Code process waits for nothing.
+      getClaudeCodeSession(convId)?.close("its app working directory is gone");
+      log("info", `restart-recovery: not replaying ${convId}: its app working directory is gone`);
       continue;
     }
 

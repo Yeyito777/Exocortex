@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { existsSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
 import { DEFAULT_EFFORT } from "./messages";
 import { beginStreamHandoff, clearStreamHandoff } from "./streaming";
@@ -122,6 +125,27 @@ describe("restart recovery file", () => {
       { resumesInterruptedRun: true },
     ]);
     expect(orchestrateGoalCycle).not.toHaveBeenCalled();
+  });
+
+  test("an app conversation whose app removed its working directory is not replayed", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "exo-rr-app-"));
+    setAppRegistryPathForTests(join(scratch, "app-conversations.json"));
+    try {
+      const jobConvId = makeConversation("finished-job");
+      const liveJobConvId = makeConversation("live-job");
+      const base = { app: "t", lifetime: "saved" as const, createdAt: 1, lastActivityAt: 1, system: { text: "", base: "none" as never }, builtin: [] as string[], appTools: [] };
+      mkdirSync(join(scratch, "live"));
+      registerAppConversation({ ...base, convId: jobConvId, cwd: join(scratch, "removed") });
+      registerAppConversation({ ...base, convId: liveJobConvId, cwd: join(scratch, "live") });
+      writeInterruptedStreamIds([jobConvId, liveJobConvId]);
+
+      expect(recoverInterruptedStreams(makeServer())).toEqual([liveJobConvId]);
+      expect(orchestrateReplayConversation.mock.calls.map(call => (call as unknown[])[3])).toEqual([liveJobConvId]);
+    } finally {
+      resetAppRegistryForTests();
+      setAppRegistryPathForTests(null);
+      rmSync(scratch, { recursive: true, force: true });
+    }
   });
 
   test("catchable shutdown records and aborts active streams for replay", async () => {

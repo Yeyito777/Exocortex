@@ -1844,6 +1844,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // is done with it, so drop the wake without an error to every client.
           queueRetryAfter.delete(entry.id);
           convStore.removeQueuedMessageById(entry.id);
+          // Its Claude Code process would otherwise wait for this wake's turn forever.
+          getClaudeCodeSession(entry.convId)?.close("its app working directory is gone");
           log("info", `handler: dropped queued ${entry.automation.kind} ${entry.id} for ${entry.convId}: its app working directory is gone`);
         } else {
           queueRetryAfter.delete(entry.id);
