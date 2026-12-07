@@ -22,6 +22,7 @@ import {
   imageCaption,
   inlineVideoPlayable,
   kittyPreview,
+  fetchWhenResting,
   kittyThumbnail,
   renderHalfBlockRows,
   rgbaPreview,
@@ -65,6 +66,20 @@ export function handleImageModalKey(key: Readonly<KeyEvent>, state?: ImageModalS
       : 0;
   if (state && step) state.index = Math.max(0, Math.min(state.images.length - 1, state.index + step));
   return "handled";
+}
+
+/**
+ * The image the history cursor rests on: fetch its viewer-size preview in the
+ * background, so Enter opens it sharp at once instead of stretching the
+ * thumbnail while it crosses the link (over /ssh, a second or more). Only
+ * after the cursor stays a moment, so passing over images fetches nothing.
+ */
+export function prefetchViewerImage(source: InlineImageSource | null, totalRows: number, totalCols: number, cell: CellSize, mode: TerminalImageMode): void {
+  const key = source && mode === "kitty" ? `viewer:${source.imageId}:${totalRows}x${totalCols}:${cell.width}x${cell.height}` : null;
+  fetchWhenResting(key, () => {
+    const layout = source ? imageModalLayout(source, totalRows, totalCols, cell, mode) : null;
+    if (source && layout) kittyPreview(source, layout.box);
+  });
 }
 
 export interface ImageModalLayout {

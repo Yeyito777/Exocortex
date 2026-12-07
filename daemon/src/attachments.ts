@@ -238,10 +238,16 @@ export interface ImagePreviewRequest {
    * without it and gets exact colours.
    */
   purpose?: "thumbnail";
+  /**
+   * The client turns a JPEG into PNG itself: a JPEG source's full-size
+   * preview stays JPEG (the original when it nearly fits), a fifth of a PNG's
+   * bytes on a slow link.
+   */
+  jpeg?: boolean;
 }
 
 export interface ImagePreview {
-  format: "png" | "rgba";
+  format: "png" | "rgba" | "jpeg";
   width: number;
   height: number;
   data: Buffer;
@@ -253,7 +259,22 @@ let previewDiskWrites = 0;
 
 function previewKey(id: string, request: ImagePreviewRequest): string {
   // "-thumb2": thumbnails cached before were transparent for grey images (PaletteAlpha).
-  return `${id}-${request.format}-${request.width}x${request.height}${request.purpose === "thumbnail" ? "-thumb2" : ""}`;
+  return `${id}-${request.format}-${request.width}x${request.height}${request.purpose === "thumbnail" ? "-thumb2" : wantsJpeg(request) ? "-jpeg" : ""}`;
+}
+
+function wantsJpeg(request: ImagePreviewRequest): boolean {
+  return request.format === "png" && request.purpose !== "thumbnail" && request.jpeg === true;
+}
+
+/**
+ * A source this close to the box goes as it is: the terminal scales it the
+ * last few pixels. Shrinking a 1920 px screenshot to a 1918 px box only blurs
+ * its text and re-encodes it bigger.
+ */
+const NEAR_FIT = 1.25;
+
+function nearlyFits(source: { width: number; height: number }, request: ImagePreviewRequest): boolean {
+  return source.width <= request.width * NEAR_FIT && source.height <= request.height * NEAR_FIT;
 }
 
 /**
@@ -297,6 +318,7 @@ function readPreviewFromDisk(key: string, request: ImagePreviewRequest): ImagePr
       : null;
   }
   const sniffed = sniffImage(data);
+  if (sniffed?.mediaType === "image/jpeg" && wantsJpeg(request)) return { format: "jpeg", width: sniffed.width, height: sniffed.height, data };
   return sniffed?.mediaType === "image/png" ? { format: "png", width: sniffed.width, height: sniffed.height, data } : null;
 }
 
@@ -359,6 +381,7 @@ export function validatePreviewRequest(request: ImagePreviewRequest): string | n
   if (width > MAX_PREVIEW_DIMENSION || height > MAX_PREVIEW_DIMENSION) return `width and height must be at most ${MAX_PREVIEW_DIMENSION}`;
   if (request.format === "rgba" && width * height > MAX_RGBA_PREVIEW_PIXELS) return "rgba previews are limited to 512×512 pixels";
   if (request.purpose !== undefined && request.purpose !== "thumbnail") return "purpose must be thumbnail";
+  if (request.jpeg !== undefined && typeof request.jpeg !== "boolean") return "jpeg must be a boolean";
   return null;
 }
 
@@ -377,10 +400,24 @@ export async function renderImagePreview(
 
   const sniffed = sniffImage(source.bytes);
   let preview: ImagePreview;
-  if (request.format === "png") {
+  if (wantsJpeg(request) && source.mediaType === "image/jpeg" && sniffed) {
+    if (nearlyFits(sniffed, request)) {
+      preview = { format: "jpeg", width: sniffed.width, height: sniffed.height, data: source.bytes };
+    } else {
+      const data = await runMagick([
+        magickInput(source.mediaType), "-auto-orient",
+        "-resize", `${request.width}x${request.height}>`,
+        // Full colour resolution: chroma subsampling smears coloured text.
+        "-quality", "95", "-sampling-factor", "4:4:4", "-strip", "jpeg:-",
+      ], source.bytes);
+      const out = sniffImage(data);
+      if (!out || out.mediaType !== "image/jpeg") throw new Error("preview conversion produced no JPEG");
+      preview = { format: "jpeg", width: out.width, height: out.height, data };
+    }
+  } else if (request.format === "png") {
     const fits = sniffed && sniffed.width <= request.width && sniffed.height <= request.height;
     const thumbnail = request.purpose === "thumbnail";
-    if (fits && source.mediaType === "image/png" && !thumbnail) {
+    if (sniffed && nearlyFits(sniffed, request) && source.mediaType === "image/png" && !thumbnail) {
       preview = { format: "png", width: sniffed.width, height: sniffed.height, data: source.bytes };
     } else {
       const data = await runMagick([

@@ -4073,7 +4073,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "get_image": {
-        const request = { format: cmd.format, width: cmd.width, height: cmd.height, ...(cmd.purpose ? { purpose: cmd.purpose } : {}) };
+        const request = { format: cmd.format, width: cmd.width, height: cmd.height, ...(cmd.purpose ? { purpose: cmd.purpose } : {}), ...(cmd.jpeg !== undefined ? { jpeg: cmd.jpeg } : {}) };
         const invalid = !isImageId(cmd.imageId) ? "Invalid image id" : validatePreviewRequest(request);
         if (invalid) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `get_image: ${invalid}` });

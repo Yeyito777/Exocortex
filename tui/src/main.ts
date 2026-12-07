@@ -21,6 +21,7 @@ import { imagePreviewDiskFor } from "./imagecache";
 import { configureInlineImages, inlineImageCellSize, setInlineImageCellSize, setInlineImageMode, setInlineVideoSupport } from "./inlineimages";
 import { activeVideo, configureVideoPlayer, handleVideoEvent, handleVideoTerminalReply, resetVideoPlayer, stopVideo } from "./videoplayer";
 import { LocalVideo } from "./localvideo";
+import { createPreviewFetcher } from "./imagefetch";
 import { setVideoPrefetcher } from "./videoview";
 import { handleVideoHistoryKey, handleVideoModalKey } from "./videoview";
 import { isAnyHistoryFocused } from "./historysurface";
@@ -2728,7 +2729,7 @@ async function main(): Promise<void> {
     changed: () => scheduleRender(),
   });
   configureInlineImages({
-    fetch: request => daemon.getImage(request),
+    fetch: createPreviewFetcher({ getImage: request => daemon.getImage(request), remote: () => Boolean(daemon.remoteAlias) }),
     renderLocal: (base64, mediaType, request) => renderLocalPreview(base64, mediaType, request),
     // Over /ssh, previews drawn before are kept on disk: a restart draws them without the remote.
     disk: () => daemon.remoteAlias ? imagePreviewDiskFor(daemon.remoteAlias) : null,

@@ -85,7 +85,8 @@ import { durableSleepMetadataFrame } from "./durable-sleep-metadata";
 import { liveChronoFrame } from "./chronocalls";
 import { inlineImageCellSize, inlineImageGeneration, inlineImageMode, inlineImagesActive } from "./inlineimages";
 import { renderAccountsScreen } from "./accountsscreen";
-import { renderImageModal } from "./imagemodal";
+import { prefetchViewerImage, renderImageModal } from "./imagemodal";
+import { imageHitAt } from "./inlineimages";
 import { inlineVideoImage, reconcileVideoPlayback, videoCaptionWrites } from "./videoview";
 import {
   collectHistoryImages,
@@ -2129,6 +2130,11 @@ export function render(state: RenderState): boolean {
   // Attached videos: play where the screen says (the viewer, or inline while
   // the thumbnail is on screen), and show live status in the caption row.
   reconcileVideoPlayback(state, { modalPixels: modal?.pixels ?? null, visible: collectedImages.visible, cell: inlineImageCellSize() });
+  // The image under the history cursor is the one Enter opens: fetch the viewer's copy ahead.
+  const cursorImage = kittyHistory && historyFocused && !state.imageModal
+    ? imageHitAt(lineAnchors[state.historyCursor.row]?.openImages, state.historyCursor.col)?.layout?.source ?? null
+    : null;
+  prefetchViewerImage(cursorImage, rows, cols, inlineImageCellSize(), inlineImageMode());
   for (const write of videoCaptionWrites(collectedImages.videoCaptions, theme)) {
     const right = write.col + Math.max(0, chatCol + chatW - write.col) - 1;
     if (covers.some(rect => write.row >= rect.top && write.row <= rect.bottom && write.col <= rect.right && right >= rect.left)) continue;

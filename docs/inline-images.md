@@ -88,7 +88,14 @@ History never carries image bytes for attachments. Clients request
 `image_data`: a PNG fitted to the box (never upscaled) or exact-size RGBA for
 character cells. `purpose: "thumbnail"` (history thumbnails) quantizes the PNG
 to a 256-colour palette, which keeps screenshots looking the same at about a
-quarter of the bytes; the viewer asks without it. A pasted image is found in
+quarter of the bytes; the viewer asks without it. A PNG within 1.25× the box
+(each side) goes as its own bytes, unshrunk: a 1920 px screenshot in a 1918 px
+viewer would otherwise be resampled (blurring its text) into a bigger PNG. A
+client that turns JPEG into PNG itself asks with `jpeg: true` (the TUI over
+/ssh with ImageMagick, `tui/src/imagefetch.ts`): a JPEG source's viewer
+preview then comes as `format: "jpeg"`, its own bytes within 1.25× the box,
+else resized at quality 95 with full-resolution colour, about a fifth of the
+PNG. A pasted image is found in
 its conversation on first request and then copied into the store. Previews are
 rendered by ImageMagick and cached in memory and on disk
 (`attachments/previews/`, 256 MB, least recently used first), so a restarted
@@ -98,7 +105,10 @@ The TUI fetches a thumbnail at the largest box it can be drawn at for the
 current cell size (56 × 12 cells, fitted), so resizing never fetches again;
 smaller boxes let the terminal scale it down. It fetches only thumbnails on
 screen, then those within a screen's height above and below, nearest first;
-opening a long conversation does not download every image in it.
+opening a long conversation does not download every image in it. When the
+history cursor rests on a thumbnail for 300 ms, the viewer's preview of it is
+fetched too (`prefetchViewerImage`), so Enter opens it sharp instead of
+stretching the thumbnail while a megabyte crosses the link.
 
 Over `/ssh` the TUI also keeps the previews it has drawn on disk
 (`tui/src/imagecache.ts`, `config/runtime/ssh-image-cache/<alias>/`, 256 MB,

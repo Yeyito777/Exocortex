@@ -224,6 +224,42 @@ describe("previews", () => {
     expect(cachedImagePreview(ref.id, { format: "rgba", width: 8, height: 4 })!.data.equals(rgba.data)).toBe(true);
   });
 
+  test("a PNG that nearly fits the box goes as it is, not shrunk a few pixels", async () => {
+    attachmentsInternalsForTest.clearPreviewCache();
+    const ref = await storeImageFile(join(dir, "chart.png"));
+    const stored = findStoredImage(ref.id)!;
+    const source = { bytes: readFileSync(stored.path), mediaType: stored.mediaType };
+    // 64x32 into 62x30 (a 1920 px screenshot in a 1918 px viewer).
+    const near = await renderImagePreview(ref.id, source, { format: "png", width: 62, height: 30 });
+    expect(near.data.equals(source.bytes)).toBe(true);
+    // Thumbnails are still quantized; a real shrink still shrinks.
+    expect((await renderImagePreview(ref.id, source, { format: "png", width: 62, height: 30, purpose: "thumbnail" })).width).toBe(60);
+    expect((await renderImagePreview(ref.id, source, { format: "png", width: 40, height: 40 })).width).toBe(40);
+  });
+
+  test("a client that converts JPEG itself gets JPEG sources as JPEG", async () => {
+    attachmentsInternalsForTest.clearPreviewCache();
+    const ref = await storeImageFile(join(dir, "photo.jpg"));
+    const stored = findStoredImage(ref.id)!;
+    const source = { bytes: readFileSync(stored.path), mediaType: stored.mediaType };
+    const original = await renderImagePreview(ref.id, source, { format: "png", width: 38, height: 19, jpeg: true });
+    expect(original.format).toBe("jpeg");
+    expect(original.data.equals(source.bytes)).toBe(true);
+    const resized = await renderImagePreview(ref.id, source, { format: "png", width: 20, height: 20, jpeg: true });
+    expect(resized.format).toBe("jpeg");
+    expect(sniffImage(resized.data)).toEqual({ mediaType: "image/jpeg", width: 20, height: 10 });
+    // Kept apart from the PNG of the same box, also on disk after a restart.
+    expect((await renderImagePreview(ref.id, source, { format: "png", width: 20, height: 20 })).format).toBe("png");
+    attachmentsInternalsForTest.forgetPreviewMemory();
+    expect(cachedImagePreview(ref.id, { format: "png", width: 20, height: 20, jpeg: true })?.format).toBe("jpeg");
+    expect(cachedImagePreview(ref.id, { format: "png", width: 20, height: 20 })?.format).toBe("png");
+    // Thumbnails and PNG sources ignore it.
+    expect((await renderImagePreview(ref.id, source, { format: "png", width: 20, height: 20, purpose: "thumbnail", jpeg: true })).format).toBe("png");
+    const png = await storeImageFile(join(dir, "chart.png"));
+    const pngStored = findStoredImage(png.id)!;
+    expect((await renderImagePreview(png.id, { bytes: readFileSync(pngStored.path), mediaType: pngStored.mediaType }, { format: "png", width: 20, height: 20, jpeg: true })).format).toBe("png");
+  });
+
   test("converts JPEG and WebP sources to PNG", async () => {
     for (const name of ["photo.jpg", "art.webp", "anim.gif"]) {
       const ref = await storeImageFile(join(dir, name));

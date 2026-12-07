@@ -595,6 +595,12 @@ export interface GetImageCommand {
   height: number;
   /** png: a history thumbnail, which the daemon may quantize to 256 colours. Older daemons ignore it. */
   purpose?: "thumbnail";
+  /**
+   * png, not a thumbnail: this client converts JPEG itself, so a JPEG
+   * source may come back as `format: "jpeg"` (its own bytes when it nearly
+   * fits, else resized at quality 95). Older daemons ignore it.
+   */
+  jpeg?: boolean;
 }
 
 /**
@@ -2744,7 +2750,8 @@ export interface ImageDataEvent {
   type: "image_data";
   reqId: string;
   imageId: string;
-  format: "png" | "rgba";
+  /** "jpeg" only when the request said `jpeg: true`. */
+  format: "png" | "rgba" | "jpeg";
   width: number;
   height: number;
   base64: string;

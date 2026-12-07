@@ -166,6 +166,25 @@ const environment: InlineImageEnvironment = {
 };
 let generation = 0;
 let onChange: () => void = () => {};
+let restingOn: string | null = null;
+let restTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Run `fetch` once `key` has stayed the same for `ms` (null cancels): a
+ * fetch ahead for what the cursor rests on, never for what it passes over.
+ */
+export function fetchWhenResting(key: string | null, fetch: () => void, ms = 300): void {
+  if (key === restingOn) return;
+  restingOn = key;
+  if (restTimer) clearTimeout(restTimer);
+  restTimer = null;
+  if (key === null) return;
+  restTimer = setTimeout(() => {
+    restTimer = null;
+    if (restingOn === key) fetch();
+  }, ms);
+  restTimer.unref?.();
+}
 
 export function inlineImageMode(): TerminalImageMode {
   return environment.mode;
@@ -938,6 +957,9 @@ export const inlineImagesInternalsForTest = {
   reset(): void {
     for (const timer of retryTimers) clearTimeout(timer);
     retryTimers.clear();
+    if (restTimer) clearTimeout(restTimer);
+    restTimer = null;
+    restingOn = null;
     previews.clear();
     cachedChars = 0;
     inFlight = 0;
