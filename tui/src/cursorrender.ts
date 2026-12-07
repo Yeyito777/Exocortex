@@ -9,11 +9,13 @@
  * - renderLineWithCursor: single character block cursor
  * - renderLineWithSelection: highlight a column range
  * - renderLineWithSearch: highlight one or more search-match ranges
+ * - applyLineBgOutside: a line background that skips some column ranges
  */
 
 import { hexToAnsi, theme } from "./theme";
 import { stripAnsi } from "./historycursor";
 import { nextGraphemeEnd } from "./graphemes";
+import { erase_to_eol, RESET } from "./terminal";
 
 const CURSOR_FG = hexToAnsi("#000000"); // black text on cursor
 const ANSI_OR_HYPERLINK = /^\x1b(?:\[[0-9;]*[A-Za-z]|\]8;[^;]*;[^\x1b]*\x1b\\)/;
@@ -203,5 +205,48 @@ export function renderLineWithSearch(
   }
 
   if (inSearch) parts.push(theme.reset);
+  return parts.join("");
+}
+
+/**
+ * applyLineBg (terminal.ts) except on the visible columns of `gaps`, which
+ * get `base`, the background the row has without it. Kitty thumbnails sit on
+ * such columns: st shows a cell under an image above the image once it differs
+ * from what it held when the image was placed, so a cursor-line tint across
+ * them would cut a band through every thumbnail but the selected one.
+ */
+export function applyLineBgOutside(
+  line: string,
+  bg: string,
+  base: string,
+  gaps: readonly { start: number; end: number }[],
+): string {
+  const inGap = (col: number) => gaps.some(gap => col >= gap.start && col <= gap.end);
+  let current = inGap(0) ? base : bg;
+  const parts: string[] = [bg, erase_to_eol, current];
+  let visIdx = 0;
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "\x1b") {
+      const match = line.slice(i).match(ANSI_OR_HYPERLINK);
+      if (match) {
+        const esc = match[0];
+        parts.push(esc === RESET ? `${RESET}${current}` : esc);
+        i += esc.length;
+        continue;
+      }
+    }
+    const end = nextGraphemeEnd(line, i);
+    parts.push(line.slice(i, end));
+    visIdx += end - i;
+    i = end;
+    // Switch before the next cell's own escapes, so a cursor's background still wins.
+    const want = inGap(visIdx) ? base : bg;
+    if (want !== current) {
+      current = want;
+      parts.push(want);
+    }
+  }
+  parts.push(RESET);
   return parts.join("");
 }

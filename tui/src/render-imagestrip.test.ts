@@ -19,6 +19,7 @@ import { stripAnsi } from "./historycursor";
 import type { ImageRef } from "./messages";
 import { termWidth } from "./textwidth";
 import { invalidateFrame } from "./frame";
+import { theme } from "./theme";
 
 function capture(state: RenderState): string {
   let out = "";
@@ -350,6 +351,46 @@ describe("strip in history", () => {
     const tinted = placements(capture(state));
     expect(tinted.filter(placement => placement.controls.includes("V=1")).map(placement => placement.col)).toEqual([second.col]);
     disposeHistoryImages(state);
+  });
+
+  test("the cursor-line tint leaves thumbnail cells alone, so st never shows them over the unselected images", async () => {
+    kitty();
+    const state = stripState(refs(3));
+    showStrip(state);
+    const shown = placements(await readyFrame(state));
+    const imageRow = state.historyLineAnchors.findIndex(anchor => anchor.images) + 3;
+    const saved = theme.historyLineBg;
+    theme.historyLineBg = "\x1b[48;2;1;2;3m";
+    try {
+      focusHistoryAt(state, imageRow, 0);
+      const out = invalidated(state);
+      const screenRow = shown[0].row + 3;
+      const start = out.lastIndexOf(`\x1b[${screenRow};${state.layout.chatCol}H`);
+      const rest = out.slice(start).replace(/^\x1b\[\d+;\d+H/, "");
+      const payload = rest.slice(0, rest.search(/\x1b\[\d+;\d+H/));
+      // Each cell's background, by column.
+      const tinted: boolean[] = [];
+      let bg = "";
+      for (const token of payload.match(/\x1b\[[0-9;]*[A-Za-z]|[^\x1b]/gu) ?? []) {
+        if (token.startsWith("\x1b[")) {
+          if (token === "\x1b[0m") bg = "";
+          else if (token === theme.historyLineBg || /^\x1b\[(4\d|48;[0-9;]*)m$/.test(token)) bg = token;
+        } else {
+          tinted.push(bg === theme.historyLineBg);
+        }
+      }
+      for (const placement of shown) {
+        const first = placement.col - state.layout.chatCol;
+        const cols = Number(/c=(\d+)/.exec(placement.controls)![1]);
+        expect(tinted.slice(first, first + cols).some(Boolean)).toBe(false);
+      }
+      // Between thumbnails the row is still the cursor's line.
+      const gap = shown[1].col - state.layout.chatCol - 1;
+      expect(tinted[gap]).toBe(true);
+    } finally {
+      theme.historyLineBg = saved;
+      disposeHistoryImages(state);
+    }
   });
 
   test("scrolled partly out of view, every thumbnail in the strip is cropped alike", async () => {

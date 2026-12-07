@@ -35,7 +35,7 @@ import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, a
 import { hexToAnsi, theme } from "./theme";
 import { clampCursor, stripAnsi, contentBounds, logicalLineRange } from "./historycursor";
 import { userTextCanonicalCells, type UserTextSpan } from "./usertextcells";
-import { renderLineWithCursor, renderLineWithSearch, renderLineWithSelection } from "./cursorrender";
+import { applyLineBgOutside, renderLineWithCursor, renderLineWithSearch, renderLineWithSelection } from "./cursorrender";
 import { getPromptHighlightRanges, highlightPromptInput } from "./prompthighlight";
 import { macroDisplayContext } from "./commands";
 import { macroGhostText, macroGuide, macroPopupRow } from "./usermacros/guide";
@@ -1302,8 +1302,17 @@ function renderMessageArea(
       }
       if (cursorCol !== null) rendered = renderLineWithCursor(rendered, cursorCol);
 
+      // Kitty thumbnails keep their cells untinted (applyLineBgOutside).
+      const thumbnails = tinted && inlineImageMode() === "kitty"
+        ? (lineAnchors[lineIdx]?.images ?? []).filter(image => !("kitty" in image.layout)).map(image => {
+          const start = image.layout.col - viewportRow.startCol + displayPrefixWidth;
+          return { start, end: start + image.layout.cols - 1 };
+        })
+        : [];
       const finalLine = historyFocused && !inVisual && tinted
-        ? applyLineBg(rendered, theme.historyLineBg)
+        ? thumbnails.length > 0
+          ? applyLineBgOutside(rendered, theme.historyLineBg, theme.appBg || "\x1b[49m", thumbnails)
+          : applyLineBg(rendered, theme.historyLineBg)
         : bgLine(rendered);
       appendRowWrite(ctx, row, chatCol, finalLine);
     }
