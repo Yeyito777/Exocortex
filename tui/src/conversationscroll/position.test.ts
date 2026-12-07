@@ -115,6 +115,7 @@ describe("conversation scroll percentages", () => {
       convId: "deleted",
       owner: {},
       mode: "anchored",
+      fromPrompt: false,
       lastScrollOffset: 4,
     };
 

@@ -11,6 +11,14 @@ export interface RenderedTextRows {
 
 interface RenderedTextBlockRows extends RenderedTextRows {
   owner: object;
+  /** First row of the prompt that started this reply's turn, when it has rows. */
+  promptStart: number | null;
+}
+
+/** Rows a placement covers; `start` is the row it keeps at the top when anchored. */
+interface PlacedRows extends RenderedTextRows {
+  owner: object;
+  fromPrompt: boolean;
 }
 
 export interface ChatConversationScrollUpdate {
@@ -56,6 +64,21 @@ function pendingTextRowsForOwner(
   return null;
 }
 
+/**
+ * First row of the user message right before the assistant message at
+ * `assistantIndex`, or null when that prompt shows no rows of its own (a
+ * notification folded away or merged into the Working row).
+ */
+function promptStartBefore(messageBounds: MessageBound[], assistantIndex: number): number | null {
+  for (let boundIndex = assistantIndex - 1; boundIndex >= 0; boundIndex--) {
+    const bound = messageBounds[boundIndex];
+    if (bound.role === "assistant") return null;
+    if (bound.role !== "user") continue;
+    return bound.contentEnd > bound.contentStart ? bound.contentStart : null;
+  }
+  return null;
+}
+
 /** Locate the final rendered text block of the latest assistant message. */
 function latestAssistantFinalTextBlockRows(
   lineAnchors: RenderLineAnchor[],
@@ -76,7 +99,7 @@ function latestAssistantFinalTextBlockRows(
     }
     if (finalOwner) {
       const rows = textRowsForOwner(lineAnchors, finalOwner, bound.contentStart, bound.contentEnd);
-      if (rows) return { ...rows, owner: finalOwner };
+      if (rows) return { ...rows, owner: finalOwner, promptStart: promptStartBefore(messageBounds, boundIndex) };
     }
   }
   return null;
@@ -90,9 +113,26 @@ export function latestAssistantFinalTextRows(
   return response ? { start: response.start, end: response.end } : null;
 }
 
+/**
+ * An opened reply is read from the prompt that asked for it: when the turn
+ * overflows, the prompt's first row is the top row.
+ */
+function openedTurnRows(response: RenderedTextBlockRows): PlacedRows {
+  return {
+    start: response.promptStart ?? response.start,
+    end: response.end,
+    owner: response.owner,
+    fromPrompt: response.promptStart !== null,
+  };
+}
+
+function replyRows(response: RenderedTextBlockRows): PlacedRows {
+  return { start: response.start, end: response.end, owner: response.owner, fromPrompt: false };
+}
+
 interface PendingOpenRestoreResult {
   handled: boolean;
-  response: RenderedTextBlockRows | null;
+  response: PlacedRows | null;
   mode: FinalResponseViewportMode | null;
 }
 
@@ -119,10 +159,11 @@ function applyPendingOpenRestore(
     return { handled: false, response: null, mode: null };
   }
 
-  let response: RenderedTextBlockRows | null = null;
+  let response: PlacedRows | null = null;
   let mode: FinalResponseViewportMode | null = null;
   if (pending.mode === "unread-response") {
-    response = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
+    const latest = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
+    response = latest ? openedTurnRows(latest) : null;
     if (response) {
       mode = responseViewportMode(response, viewportHeight, measureResponseHeight);
       state.scrollOffset = mode === "anchored"
@@ -206,14 +247,14 @@ export function applyChatConversationScroll(
   state.conversationScroll.streamingResponse = update.state;
   state.scrollOffset = update.scrollOffset;
 
-  let placedResponse: RenderedTextBlockRows | null = null;
+  let placedResponse: PlacedRows | null = null;
   let placementMode: FinalResponseViewportMode | null = null;
 
   if (pending) {
     // Any in-flight turn supersedes the completed response placement. It earns a
     // retained viewport only while its final text is still being followed.
     if (response && (update.state?.mode === "following" || update.state?.mode === "anchored")) {
-      placedResponse = { ...response, owner: block! };
+      placedResponse = { ...response, owner: block!, fromPrompt: false };
       placementMode = update.state.mode;
     }
   } else if (restore.handled) {
@@ -222,7 +263,7 @@ export function applyChatConversationScroll(
   } else {
     const latestResponse = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
     if (retainedViewport && latestResponse?.owner === retainedViewport.owner) {
-      placedResponse = latestResponse;
+      placedResponse = retainedViewport.fromPrompt ? openedTurnRows(latestResponse) : replyRows(latestResponse);
       placementMode = retainedViewport.mode === "following"
         ? responseViewportMode(latestResponse, viewportHeight, measureResponseHeight)
         : "anchored";
@@ -232,7 +273,7 @@ export function applyChatConversationScroll(
       && previousScrollOffset === previousStreamingState.lastScrollOffset) {
       // message_complete can replace every block object immediately before
       // clearing pendingAI. Transfer the stream placement to canonical history.
-      placedResponse = latestResponse;
+      placedResponse = replyRows(latestResponse);
       placementMode = previousStreamingState.mode === "following"
         ? responseViewportMode(latestResponse, viewportHeight, measureResponseHeight)
         : "anchored";
@@ -255,6 +296,7 @@ export function applyChatConversationScroll(
       convId: state.convId,
       owner: placedResponse.owner,
       mode: placementMode,
+      fromPrompt: placedResponse.fromPrompt,
       lastScrollOffset: state.scrollOffset,
     };
   } else {

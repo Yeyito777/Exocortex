@@ -30,7 +30,112 @@ function assistantDocument(options: {
   };
 }
 
+/** A prompt (rows promptStart..promptEnd) followed by its reply message. */
+function turnDocument(options: {
+  totalLines: number;
+  promptStart: number;
+  promptEnd: number;
+  responseStart: number;
+  responseEnd: number;
+  response?: object;
+  /** The prompt shows no rows (a folded notification). */
+  promptHidden?: boolean;
+}): { anchors: RenderLineAnchor[]; bounds: MessageBound[] } {
+  const document = assistantDocument(options);
+  const replyStart = options.promptEnd + 1;
+  document.bounds = [
+    {
+      role: "user",
+      start: options.promptStart - 1,
+      end: replyStart,
+      contentStart: options.promptStart,
+      contentEnd: options.promptHidden ? options.promptStart : options.promptEnd,
+    },
+    {
+      role: "assistant",
+      start: replyStart,
+      end: options.totalLines,
+      contentStart: replyStart,
+      contentEnd: options.totalLines,
+    },
+  ];
+  return document;
+}
+
 describe("conversation open placement", () => {
+  test("opens an overflowing turn at the first row of its prompt", () => {
+    const state = createInitialState();
+    state.convId = "unread";
+    state.conversationScroll.pendingRestore = {
+      convId: "unread",
+      mode: "unread-response",
+      waitForInitialBackfill: false,
+    };
+    const response = { type: "text" };
+    const document = turnDocument({
+      totalLines: 50, promptStart: 21, promptEnd: 24, responseStart: 30, responseEnd: 49, response,
+    });
+
+    const update = applyChatConversationScroll(state, document.anchors, document.bounds, 50, 10, 0);
+
+    expect(update.topAnchorRow).toBe(21);
+    expect(50 - 10 - state.scrollOffset).toBe(21);
+    expect(state.conversationScroll.finalResponseViewport).toMatchObject({ mode: "anchored", fromPrompt: true });
+
+    // Layout settling on later frames keeps the prompt on top.
+    const reflowed = turnDocument({
+      totalLines: 55, promptStart: 21, promptEnd: 24, responseStart: 30, responseEnd: 54, response,
+    });
+    expect(applyChatConversationScroll(state, reflowed.anchors, reflowed.bounds, 55, 10, state.scrollOffset).topAnchorRow)
+      .toBe(21);
+  });
+
+  test("anchors the prompt even when the reply alone fits", () => {
+    const state = createInitialState();
+    state.convId = "unread";
+    state.conversationScroll.pendingRestore = {
+      convId: "unread",
+      mode: "unread-response",
+      waitForInitialBackfill: false,
+    };
+    const document = turnDocument({
+      totalLines: 50, promptStart: 36, promptEnd: 40, responseStart: 44, responseEnd: 49,
+    });
+
+    expect(applyChatConversationScroll(state, document.anchors, document.bounds, 50, 10, 0).topAnchorRow).toBe(36);
+  });
+
+  test("follows the bottom when the whole turn fits", () => {
+    const state = createInitialState();
+    state.convId = "unread";
+    state.conversationScroll.pendingRestore = {
+      convId: "unread",
+      mode: "unread-response",
+      waitForInitialBackfill: false,
+    };
+    const document = turnDocument({
+      totalLines: 50, promptStart: 41, promptEnd: 43, responseStart: 45, responseEnd: 49,
+    });
+
+    expect(applyChatConversationScroll(state, document.anchors, document.bounds, 50, 10, 0).topAnchorRow).toBeNull();
+    expect(state.scrollOffset).toBe(0);
+  });
+
+  test("falls back to the reply's first row when its prompt shows no rows", () => {
+    const state = createInitialState();
+    state.convId = "unread";
+    state.conversationScroll.pendingRestore = {
+      convId: "unread",
+      mode: "unread-response",
+      waitForInitialBackfill: false,
+    };
+    const document = turnDocument({
+      totalLines: 50, promptStart: 21, promptEnd: 24, responseStart: 30, responseEnd: 49, promptHidden: true,
+    });
+
+    expect(applyChatConversationScroll(state, document.anchors, document.bounds, 50, 10, 0).topAnchorRow).toBe(30);
+  });
+
   test("opens an unread overflowing final response at its first row", () => {
     const state = createInitialState();
     state.convId = "unread";

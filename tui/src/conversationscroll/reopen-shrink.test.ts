@@ -116,9 +116,9 @@ describe("reopening a finished reply that gets shorter once shown", () => {
     const state = openUnreadFinishedConversation();
     silently(state);
 
-    // Taller than the pane while its equations are still text: opened at its first line.
+    // Taller than the pane while its equations are still text: opened at its prompt.
     const height = state.layout.messageAreaHeight;
-    expect(screen(state)[0]).toBe("reply first line");
+    expect(screen(state)[0]).toBe("work it out");
     expect(screen(state)).not.toContain(null);
     expect(screen(state)).not.toContain(`equation ${EQUATIONS} above`);
 

@@ -101,9 +101,10 @@ describe("a table beside the Tasks/Scratchpad cards", () => {
     expect(heading).toBeLessThan(cardBottom);
     // One blank row separates the paragraph from its table, as everywhere else.
     expect(tableTop).toBe(heading + 2);
-    // Every row from the reply's start to the cards' bottom has the reply's
-    // text; the only blank ones are the two paragraph breaks.
-    expect(rows.slice(0, cardBottom + 1).filter(row => row.trim() === "").length).toBe(2);
+    // The prompt opens the screen. Every row from it to the cards' bottom has
+    // text; the only blank ones are the prompt's margin and the two paragraph breaks.
+    expect(rows[0]).toContain("why is everything so laggy today?");
+    expect(rows.slice(0, cardBottom + 1).filter(row => row.trim() === "").length).toBe(3);
   });
 
   test("lays the reply out the same from the top of a short conversation", () => {

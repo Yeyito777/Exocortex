@@ -730,7 +730,7 @@ describe("render caching and frame diffing", () => {
     expect(state.conversationScroll.streamingResponse).toBeNull();
   });
 
-  test("opens a completed unread conversation at its overflowing final response", () => {
+  test("opens a completed unread conversation with an overflowing final response at its prompt", () => {
     const state = createInitialState();
     state.convId = "background-complete";
     state.cols = 80;
@@ -758,10 +758,10 @@ describe("render caching and frame diffing", () => {
 
     renderSilently(state);
 
-    const responseStart = state.historyLineAnchors.findIndex(anchor => anchor.owner === finalResponse);
+    const promptStart = state.historyLineAnchors.findIndex(anchor => anchor.segment === "user_content");
     const viewStart = state.layout.totalLines - state.layout.messageAreaHeight - state.scrollOffset;
-    expect(responseStart).toBeGreaterThanOrEqual(0);
-    expect(viewStart).toBe(responseStart);
+    expect(promptStart).toBeGreaterThanOrEqual(0);
+    expect(viewStart).toBe(promptStart);
     expect(state.pendingAI).toBeNull();
     expect(state.conversationScroll.pendingRestore).toBeNull();
   });

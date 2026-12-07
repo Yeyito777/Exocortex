@@ -14,6 +14,8 @@ export interface FinalResponseViewportState {
   owner: object;
   /** Follow the bottom while it fits; preserve its exact visual top on overflow. */
   mode: "following" | "anchored";
+  /** Placed from the prompt of its turn (an opened reply) rather than the reply's own top. */
+  fromPrompt: boolean;
   /** Offset applied by the policy on its previous rendered frame. */
   lastScrollOffset: number;
 }
