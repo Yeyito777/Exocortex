@@ -353,6 +353,33 @@ describe("strip in history", () => {
     disposeHistoryImages(state);
   });
 
+  test("h/l on a strip row step a whole thumbnail, and the selection follows", async () => {
+    kitty();
+    const state = stripState(refs(3));
+    showStrip(state);
+    const shown = placements(await readyFrame(state));
+    const imageRow = state.historyLineAnchors.findIndex(anchor => anchor.images) + 3;
+    const cols = shown.map(placement => placement.col - state.layout.chatCol);
+    focusHistoryAt(state, imageRow, cols[0] + 5);
+    const press = (char: string) => handleFocusedKey({ type: "char", char }, state);
+    const selected = () => placements(invalidated(state)).filter(placement => placement.controls.includes("V=1")).map(placement => placement.col);
+    press("l");
+    expect(state.historyCursor).toEqual({ row: imageRow, col: cols[1] });
+    expect(selected()).toEqual([shown[1].col]);
+    press("l");
+    expect(state.historyCursor.col).toBe(cols[2]);
+    press("l");
+    expect(state.historyCursor.col).toBe(cols[2]);
+    expect(selected()).toEqual([shown[2].col]);
+    press("h");
+    press("h");
+    expect(state.historyCursor.col).toBe(cols[0]);
+    press("h");
+    expect(state.historyCursor.col).toBe(cols[0]);
+    expect(selected()).toEqual([shown[0].col]);
+    disposeHistoryImages(state);
+  });
+
   test("the cursor-line tint leaves thumbnail cells alone, so st never shows them over the unselected images", async () => {
     kitty();
     const state = stripState(refs(3));

@@ -30,6 +30,7 @@ import { appendPromptQuoteBlock } from "./promptstate";
 import { nextGraphemeEnd } from "./graphemes";
 import { findFinalAssistantTextRows } from "./historymessage";
 import { activeHistorySurface, historySurfaceViewStart, type HistorySurface } from "./historysurface";
+import { imageHitAt } from "./inlineimages";
 import {
   stripAnsi, contentBounds, clampCol, clampCursor,
   logicalLineRange,
@@ -126,6 +127,26 @@ function resetHistoryCurswant(surface: HistorySurface): void {
   surface.setCurswant(null);
 }
 
+/**
+ * h/l on a row of a strip of thumbnails: the cursor steps a whole thumbnail
+ * (or onto the `› +N` label), landing on its left edge, so each press selects
+ * the next image instead of crawling cell by cell across it. Null when the row
+ * holds no strip; at either end it stays put.
+ */
+export function stripStep(surface: Pick<HistorySurface, "cursor" | "lines" | "lineAnchors">, direction: -1 | 1): HistoryCursor | null {
+  const cur = surface.cursor;
+  const hits = surface.lineAnchors[cur.row]?.openImages;
+  if (!hits || hits.length < 2) return null;
+  const { end } = contentBounds(stripAnsi(surface.lines[cur.row] ?? ""));
+  // The `› +N` label sits on one row only; elsewhere its columns are trimmed away.
+  const starts = hits.map(hit => hit.start).filter(start => start <= end).sort((a, b) => a - b);
+  const current = imageHitAt(hits, cur.col)?.start ?? cur.col;
+  const target = direction > 0
+    ? starts.find(start => start > current)
+    : [...starts].reverse().find(start => start < current) ?? starts[0];
+  return { row: cur.row, col: target ?? cur.col };
+}
+
 function moveHistoryLine(surface: HistorySurface, direction: -1 | 1): void {
   const desiredCol = surface.curswant ?? surface.cursor.col;
   surface.setCursor(direction < 0
@@ -199,8 +220,8 @@ export function applyHistoryAction(action: Action, state: RenderState): boolean 
   const navigationRow = messageNavigationOriginRow(action, state, surface, cur.row);
 
   switch (action) {
-    case "history_left":    surface.setCursor(charLeft(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
-    case "history_right":   surface.setCursor(charRight(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
+    case "history_left":    surface.setCursor(stripStep(surface, -1) ?? charLeft(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
+    case "history_right":   surface.setCursor(stripStep(surface, 1) ?? charRight(cur, lines, wrapCont)); resetHistoryCurswant(surface); break;
     case "history_up":      moveHistoryLine(surface, -1); break;
     case "history_down":    moveHistoryLine(surface, 1); break;
     case "history_half_up":   moveHistoryShiftJk(surface, 1); break;

@@ -41,7 +41,8 @@ Several images in one message form a strip: side by side with a 2-column gap,
 each fitted to those limits on its own so images of one shape share a height,
 bottom-aligned. When they don't all fit the chat width, as many as fit are
 shown, followed by `› +N` beside them. Kitty strip rows are filled with
-no-break spaces, so the history cursor can cross them like text. While an
+no-break spaces, so the history cursor can cross them like text; on a strip
+row h/l step a whole thumbnail (or onto `› +N`) instead of one cell. While an
 image has no pixels its first visible row says "loading image…" or why it is
 unavailable, cut to the image's width (beside an image alone on its row, to
 the pane), so nothing wraps into the sidebar. In Kitty mode the frame draws
