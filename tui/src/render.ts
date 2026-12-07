@@ -2119,9 +2119,12 @@ export function render(state: RenderState): boolean {
       videoImage: inlineVideoImage,
     })
     : { placements: [], notices: [], visible: [], videoCaptions: [] };
-  // Thumbnails without pixels yet say so on their first visible row.
+  // Thumbnails without pixels yet say so on their first visible row. Only
+  // the notice's own cells: erasing to the end of the row would change the
+  // cells under thumbnails already placed to its right, and st draws a cell
+  // that differs from what it held at placement above the image.
   for (const notice of collectedImages.notices) {
-    appendRowWrite(ctx, notice.row, notice.col, bgLine(`${theme.dim}${notice.text}${theme.reset}`));
+    appendRowWrite(ctx, notice.row, notice.col, `${theme.reset}${theme.appBg ?? ""}${theme.dim}${notice.text}${theme.reset}`);
   }
   // Attached videos: play where the screen says (the viewer, or inline while
   // the thumbnail is on screen), and show live status in the caption row.

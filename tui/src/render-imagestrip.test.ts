@@ -242,6 +242,28 @@ describe("strip in history", () => {
     }
   });
 
+  test("a strip's loading notice writes only its own cells, never under thumbnails already placed beside it", async () => {
+    // The first image arrives last: the others are placed while its notice shows.
+    configureInlineImages({
+      fetch: request => request.width > request.height ? new Promise(() => {}) : fetchPreview(request),
+      onChange: () => {},
+    });
+    setInlineImageMode("kitty");
+    setInlineImageCellSize(cell);
+    const state = stripState([refs(1, { width: 1600, height: 900 })[0], ...refs(3).slice(1)]);
+    showStrip(state);
+    const out = await readyFrame(state) + invalidated(state);
+    expect(placements(out).length).toBeGreaterThanOrEqual(2);
+    const notices = [...out.matchAll(/\x1b\[\d+;\d+H((?:(?!\x1b\[\d+;\d+H)[\s\S])*)/g)]
+      .map(write => write[1])
+      .filter(text => stripAnsi(text).includes("loading image…"));
+    expect(notices.length).toBeGreaterThan(0);
+    // st draws a cell that changed since an image was placed above it: an
+    // erase to the end of the row would cut that row out of the thumbnails to the right.
+    for (const text of notices) expect(text).not.toContain("\x1b[K");
+    disposeHistoryImages(state);
+  });
+
   test("an attached image missing from the store shows unavailable at once and stays so", async () => {
     let fetches = 0;
     configureInlineImages({ fetch: async () => { fetches++; throw new Error("get_image: image not found"); }, onChange: () => {} });
