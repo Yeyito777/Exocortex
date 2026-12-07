@@ -19,7 +19,9 @@ import { TerminalClipboardClient, TerminalControlBuffer } from "./terminalclipbo
 import { CELL_SIZE_QUERY, TerminalGraphicsDetector, parseCellSizeResponse } from "./terminalgraphics";
 import { imagePreviewDiskFor } from "./imagecache";
 import { configureInlineImages, inlineImageCellSize, setInlineImageCellSize, setInlineImageMode, setInlineVideoSupport } from "./inlineimages";
-import { configureVideoPlayer, handleVideoEvent, handleVideoTerminalReply, resetVideoPlayer, stopVideo } from "./videoplayer";
+import { activeVideo, configureVideoPlayer, handleVideoEvent, handleVideoTerminalReply, resetVideoPlayer, stopVideo } from "./videoplayer";
+import { LocalVideo } from "./localvideo";
+import { setVideoPrefetcher } from "./videoview";
 import { handleVideoHistoryKey, handleVideoModalKey } from "./videoview";
 import { isAnyHistoryFocused } from "./historysurface";
 import { renderLocalPreview } from "./localpreview";
@@ -223,6 +225,7 @@ let terminalGraphicsDetector: TerminalGraphicsDetector | null = null;
 let voiceInput: VoiceInputController | null = null;
 let remotePathCompletion: RemotePathCompletionController | null = null;
 let remoteFileLinks: RemoteFileLinkController | null = null;
+let localVideo: LocalVideo | null = null;
 let pendingVoiceQueuePrompt = false;
 let pendingNewConversationConvId: string | null = null;
 let pendingLocalInterruptConvId: string | null = null;
@@ -712,6 +715,7 @@ function onDaemonEvent(event: Event): void {
   // The switched status is the final frame from the old endpoint. Ignore any
   // already-in-flight old-route events until a fresh local socket reconnects.
   if (daemonRouteSwitchPending && event.type !== "ssh_status") return;
+  localVideo?.observe(event);
   if (handleVideoEvent(event)) return;
   if (remoteFileLinks?.handleEvent(event)) return;
   if (event.type === "ssh_status") {
@@ -2434,6 +2438,7 @@ async function reconnectToDaemon(): Promise<void> {
 function handleDaemonConnectionLost(shutdownMode: DaemonShutdownMode | null): void {
   remoteFileLinks?.cancel();
   // The daemon's senders went with the connection.
+  localVideo?.stopAll();
   resetVideoPlayer();
   updateMonitor?.disconnected(daemon.remoteAlias);
   // SSH outages do not interrupt local capture/ASR. Keep prompt jobs and
@@ -2702,9 +2707,23 @@ async function main(): Promise<void> {
     },
     onVideoChanged: support => setInlineVideoSupport(support),
   });
-  // Attached videos stream through the daemon; commands never wait for a reconnect.
+  // Attached videos stream through the daemon; commands never wait for a
+  // reconnect. Over /ssh, ones already copied here play here (localvideo.ts).
+  localVideo = new LocalVideo({
+    deliver: event => { handleVideoEvent(event); },
+    sendDaemon: command => { if (daemon.connected) daemon.send(command); },
+    alias: () => daemon.remoteAlias ?? null,
+    refFor: videoId => {
+      const video = activeVideo();
+      return video?.videoId === videoId ? video.source.video ?? null : null;
+    },
+  });
+  setVideoPrefetcher(refs => localVideo?.prefetch(refs));
   configureVideoPlayer({
-    send: command => { if (daemon.connected) daemon.send(command); },
+    send: command => {
+      if (localVideo?.handle(command)) return;
+      if (daemon.connected) daemon.send(command);
+    },
     write: data => { process.stdout.write(data); },
     changed: () => scheduleRender(),
   });

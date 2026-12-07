@@ -32,6 +32,7 @@ import {
   type ActiveVideo,
 } from "./videoplayer";
 import type { VideoPlaybackLink } from "@exocortex/shared/video";
+import type { VideoRef } from "@exocortex/shared/messages";
 import { activeHistorySurface } from "./historysurface";
 import { imageHitAt } from "./inlineimages";
 import { termWidth } from "./textwidth";
@@ -72,8 +73,22 @@ export interface VideoFrame {
   cell: CellSize;
 }
 
+let prefetcher: ((refs: VideoRef[]) => void) | null = null;
+
+/** Told which videos the screen shows, so it can copy them here ahead of a play (localvideo.ts). */
+export function setVideoPrefetcher(fn: ((refs: VideoRef[]) => void) | null): void {
+  prefetcher = fn;
+}
+
 /** Start, move or stop playback to match what the screen shows. */
 export function reconcileVideoPlayback(state: RenderState, frame: VideoFrame): void {
+  if (prefetcher && inlineVideoPlayable()) {
+    const refs = frame.visible.flatMap(layout => layout.source.video ? [layout.source.video] : []);
+    const modal = state.imageModal;
+    const viewing = modal?.images[modal.index]?.video;
+    if (viewing) refs.unshift(viewing);
+    if (refs.length > 0) prefetcher(refs);
+  }
   const video = activeVideo();
   const modal = state.imageModal;
   const source = modal ? modal.images[modal.index] : null;

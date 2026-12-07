@@ -266,15 +266,18 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
   const notices: HistoryImageNotice[] = [];
   const covers = [...options.obstructions, ...(options.covers ?? [])];
   for (const [layout, rows] of visible) {
-    let image: KittyImageData;
+    // A playing video goes over its poster (z 2 over 1), which shows until
+    // the first frame is decoded instead of an empty box.
+    const layers: { image: KittyImageData; z?: number }[] = [];
     const video = "kitty" in layout ? null : options.videoImage?.(layout) ?? null;
     if ("kitty" in layout) {
-      image = layout.kitty;
-    } else if (video) {
-      image = video;
+      layers.push({ image: layout.kitty, z: MATH_IMAGE_Z });
     } else {
       const preview = kittyThumbnail(layout.source, { urgent: true });
-      if (preview.phase !== "ready") {
+      if (preview.phase === "ready") layers.push({ image: preview.value });
+      if (video) {
+        layers.push({ image: video, z: 2 });
+      } else if (preview.phase !== "ready") {
         const [first] = rows;
         const text = imageStatus(preview, Math.max(layout.cols, noticeWidths.get(layout) ?? 0));
         if (!covered(covers, first.screenRow, first.screenCol, first.screenCol + termWidth(text) - 1)) {
@@ -282,7 +285,6 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
         }
         continue;
       }
-      image = preview.value;
     }
     const run = longestRun(rows);
     if (run.length === 0) continue;
@@ -300,7 +302,7 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
       (remaining, cover) => remaining.flatMap(piece => uncovered(piece, cover)),
       [visibleRect],
     );
-    pieces.forEach((piece, pieceIndex) => {
+    for (const { image, z } of layers) pieces.forEach((piece, pieceIndex) => {
       const firstRow = run[0].imageRow + piece.top - visibleRect.top;
       const pieceRows = piece.bottom - piece.top + 1;
       const firstCol = piece.left - visibleRect.left;
@@ -322,9 +324,9 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
         rows: pieceRows,
         ...(wholeHeight ? {} : { sourceY, sourceHeight: Math.max(1, sourceBottom - sourceY) }),
         ...(wholeWidth ? {} : { sourceX, sourceWidth: Math.max(1, sourceRight - sourceX) }),
-        ...("kitty" in layout ? { z: MATH_IMAGE_Z } : {}),
-        // A playing video keeps its colours under the cursor.
-        ...(cursorImage === layout && !image.external ? { selected: true } : {}),
+        ...(z !== undefined ? { z } : {}),
+        // A playing video keeps its colours under the cursor (its poster under it too).
+        ...(cursorImage === layout && !video ? { selected: true } : {}),
       });
     });
   }

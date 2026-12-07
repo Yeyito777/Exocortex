@@ -68,7 +68,7 @@ const previousStPlay = process.env.EXOCORTEX_ST_PLAY;
 /** Plays the pipe protocol: query, open, a chunked packet, status; echoes commands as APCs. */
 const FAKE = String.raw`
 const args = process.argv.slice(2);
-if (args.includes("--help")) { console.log("usage: st-play [--pipe]"); process.exit(0); }
+if (args.includes("--help")) { console.log("usage: st-play [--pipe]" + (process.env.FAKE_LINK_RATE ? " [--link-rate KBPS]" : "")); process.exit(0); }
 require("node:fs").writeFileSync(require("node:path").join(__dirname, "args.json"), JSON.stringify(args));
 const id = args[args.indexOf("--id") + 1];
 const out = (s) => process.stdout.write(s);
@@ -131,6 +131,8 @@ beforeAll(() => {
   writeFileSync(join(dir, "fake.js"), FAKE);
   writeFileSync(join(dir, "st-play"), `#!/bin/sh\nexec "${process.execPath}" "${join(dir, "fake.js")}" "$@"\n`);
   chmodSync(join(dir, "st-play"), 0o755);
+  writeFileSync(join(dir, "st-play-rate"), `#!/bin/sh\nFAKE_LINK_RATE=1 exec "${process.execPath}" "${join(dir, "fake.js")}" "$@"\n`);
+  chmodSync(join(dir, "st-play-rate"), 0o755);
   process.env.EXOCORTEX_ST_PLAY = join(dir, "st-play");
   videoPlaybackInternalsForTest.resetStPlay();
   const bytes = Buffer.from("not really a video, the fake never reads it");
@@ -187,6 +189,40 @@ describe("VideoPlayback", () => {
     await waitFor(() => events.some(item => item.event.type === "video_ended"), "the end");
     expect(events.find(item => item.event.type === "video_ended")!.event).toEqual({ type: "video_ended", playbackId: "p1", reason: "stopped" });
     expect(playback.activeCount()).toBe(0);
+  });
+
+  test("a remote playback starts from the link rate the last one measured", async () => {
+    const { events, playback, output, waitFor } = harness();
+    live.push(playback);
+    process.env.EXOCORTEX_ST_PLAY = join(dir, "st-play-rate");
+    videoPlaybackInternalsForTest.resetStPlay();
+    videoPlaybackInternalsForTest.resetLinkRate();
+    const args = () => JSON.parse(readFileSync(join(dir, "args.json"), "utf8")) as string[];
+    try {
+      const client = fakeClient("c9");
+      playback.play(client, play("r1"));
+      await waitFor(() => output("r1").includes("k=c"), "the first query");
+      expect(args()).not.toContain("--link-rate");
+      playback.input(client, "r1", apc("Gi=4242;OK video=h264"));
+      await waitFor(() => events.some(item => item.event.type === "video_status"), "a status");
+      playback.stop(client, "r1");
+      await waitFor(() => playback.activeCount() === 0, "the first to stop");
+
+      playback.play(client, play("r2"));
+      await waitFor(() => output("r2").includes("k=c"), "the second query");
+      // 80% of the 3000 kbit/s it measured.
+      expect(args().slice(args().indexOf("--link-rate"), args().indexOf("--link-rate") + 2)).toEqual(["--link-rate", "2400"]);
+      playback.stop(client, "r2");
+      await waitFor(() => playback.activeCount() === 0, "the second to stop");
+
+      playback.play(client, play("r3", { link: "local" }));
+      await waitFor(() => output("r3").includes("k=c"), "the local query");
+      expect(args()).not.toContain("--link-rate");
+    } finally {
+      process.env.EXOCORTEX_ST_PLAY = join(dir, "st-play");
+      videoPlaybackInternalsForTest.resetStPlay();
+      videoPlaybackInternalsForTest.resetLinkRate();
+    }
   });
 
   test("reports a failure with st-play's reason", async () => {

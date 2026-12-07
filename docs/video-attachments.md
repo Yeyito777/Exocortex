@@ -50,7 +50,8 @@ Keys (history cursor on the thumbnail or its caption, normal mode):
 | `x` | stop (the poster comes back) |
 | Enter, click | open the viewer, which carries on from where inline playback was |
 
-Inline playback lasts while the thumbnail has a row on screen, in the
+Inline playback goes over the poster (z 2 over 1), so the poster stays
+until the first frame instead of an empty box. Inline playback lasts while the thumbnail has a row on screen, in the
 conversation it started in, with no viewer open; an inline video that played
 to the end gives its sender back after 60 s. One video plays at a time. While
 it plays the caption row shows `▶ 0:03 / 0:12 ━━━──── space pause … 1.2 Mb/s
@@ -101,6 +102,33 @@ client and 8 per daemon.
 The daemon uses `$EXOCORTEX_ST_PLAY` or the `st-play` on its PATH (also
 `/usr/local/bin`, `/opt/homebrew/bin`), and only one with `--pipe` (st after
 Oct 29 2026); otherwise playback ends with "update st".
+
+A remote playback starts from 80% of the link rate the previous one
+measured (`--link-rate`, from st-play's status lines, kept 6 h in memory;
+st after Dec 7 2026). Without it st-play assumes 2 Mbit/s, and a short clip
+is sent whole at the quality that affords before the link is measured; with
+it a small H.264 file usually goes through untouched from the first frame.
+
+## Over /ssh
+
+The daemon's host is usually across a home uplink of a few Mbit/s (whale's
+measured ~7 Mbit/s up), and every play, replay and seek of a streamed video
+crosses it again: the first frame waits for the source's keyframe (a 1080p
+screen recording's is 200-400 KB), and a seek re-sends a whole GOP. So a TUI
+on `/ssh` with its own `st-play` (with `--pipe`, on its PATH or in
+`/usr/local/bin`, `/opt/homebrew/bin`, `~/.local/bin`) keeps local copies
+(`tui/src/localvideo.ts`):
+
+- Videos up to 32 MB that the history or the viewer shows are downloaded
+  one at a time over SFTP through the /ssh link's own SSH master (no
+  handshake), never while a stream from the daemon plays, checked against
+  their sha256 id, into `<runtime>/video-cache` (2 GB, least recently played
+  go first).
+- A play of a copied video runs the local `st-play --pipe --link local
+  --copy` on it, with the same events as the daemon's playback: original
+  quality, instant start, seeks and replays. A play of one being downloaded
+  (up to 8 MB) waits for it; anything else streams from the daemon as
+  before, and is copied once that stream is over.
 
 ## The phone app
 

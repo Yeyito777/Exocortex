@@ -5,6 +5,7 @@
  */
 
 import type { VideoRef } from "./messages";
+import type { VideoControlCommand, VideoStatusEvent } from "./protocol";
 
 /** `0:07`, `12:34`, `1:02:03`; under a second, `0.4 s`. */
 export function formatVideoDuration(ms: number): string {
@@ -46,3 +47,101 @@ export type VideoPlaybackLink = "local" | "remote";
 
 /** What a client may ask of a playing video (video_control). */
 export type VideoControlAction = "pause" | "resume" | "toggle" | "seek" | "skip" | "size" | "volume" | "mute";
+
+// ── st-play --pipe (st's docs/video.md): the daemon and an /ssh TUI's local cache both run it ──
+
+const ESC = "\x1b";
+const APC_START = `${ESC}_`;
+const ST = `${ESC}\\`;
+
+/**
+ * Split st-play's output into whole APCs and the unfinished rest. A chunked
+ * transfer (`m=1` until the last chunk) counts as one: nothing may come
+ * between its chunks in the terminal. Bytes outside an APC (there should be
+ * none) are dropped rather than passed to someone's terminal.
+ */
+export function takeCompleteApcs(buffer: string): { complete: string; rest: string } {
+  let complete = "";
+  let group = "";
+  let groupStart = -1;
+  let restStart = -1;
+  let position = 0;
+  for (;;) {
+    const start = buffer.indexOf(APC_START, position);
+    if (start === -1) break;
+    const end = buffer.indexOf(ST, start + 2);
+    if (end === -1) {
+      restStart = start;
+      break;
+    }
+    const apc = buffer.slice(start, end + 2);
+    const body = apc.slice(2, -2);
+    const separator = body.indexOf(";");
+    const controls = (separator === -1 ? body : body.slice(0, separator)).replace(/^G/, "");
+    if (groupStart === -1) groupStart = start;
+    group += apc;
+    position = end + 2;
+    if (!controls.split(",").includes("m=1")) {
+      complete += group;
+      group = "";
+      groupStart = -1;
+    }
+  }
+  // An unfinished chunked transfer is sent again whole once it ends.
+  if (groupStart !== -1) restStart = groupStart;
+  // A trailing ESC may begin the next APC.
+  else if (restStart === -1) restStart = buffer.endsWith(ESC) ? buffer.length - 1 : buffer.length;
+  return { complete, rest: buffer.slice(restStart) };
+}
+
+/** The status line st-play --pipe prints once a second, as a video_status event. */
+export function parseStatusLine(line: string, playbackId: string): VideoStatusEvent | null {
+  const match = /^status kbps=(\d+) size=(\d+)x(\d+) copy=([01]) rate=(\d+) rtt=([\d.]+)$/.exec(line.trim());
+  if (!match) return null;
+  return {
+    type: "video_status",
+    playbackId,
+    kbps: Number(match[1]),
+    width: Number(match[2]),
+    height: Number(match[3]),
+    copy: match[4] === "1",
+    rateKbps: Number(match[5]),
+    rttMs: Math.round(Number(match[6]) * 1000),
+  };
+}
+
+/** The pipe command a video_control asks for, or null when it is malformed. */
+export function controlCommand(command: Pick<VideoControlCommand, "action" | "value" | "width" | "height">): string | null {
+  const value = command.value;
+  const finite = typeof value === "number" && Number.isFinite(value);
+  switch (command.action) {
+    case "pause":
+    case "resume":
+    case "toggle":
+      return command.action;
+    case "seek":
+      return finite && value >= 0 ? `seek ${value.toFixed(3)}` : null;
+    case "skip":
+      return finite && Math.abs(value) <= 86_400 ? `skip ${value.toFixed(3)}` : null;
+    case "volume":
+      return finite && value >= 0 && value <= 1 ? `volume ${value.toFixed(3)}` : null;
+    case "mute":
+      return value === 0 || value === 1 ? `mute ${value}` : null;
+    case "size": {
+      const { width, height } = command;
+      return validVideoSize(width) && validVideoSize(height) ? `size ${width}x${height}` : null;
+    }
+    default:
+      return null;
+  }
+}
+
+export function validVideoSize(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 && value <= 16_384;
+}
+
+/** A command for st-play --pipe on its stdin. */
+export function pipeCommand(text: string): string {
+  return `${APC_START}!${text}${ST}`;
+}
+

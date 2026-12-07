@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { collectHistoryImagePlacements, disposeHistoryImages, handleHistoryImageResponse, historyImagesPlaced, placementIdFor, syncHistoryImages } from "./historyimages";
+import { collectHistoryImagePlacements, collectHistoryImages, disposeHistoryImages, handleHistoryImageResponse, historyImagesPlaced, placementIdFor, syncHistoryImages } from "./historyimages";
 import { configureInlineImages, inlineImagesInternalsForTest, kittyThumbnail, setInlineImageMode, type InlineImageLayout } from "./inlineimages";
 import type { RenderLineAnchor } from "./conversation";
 import { buildMessageLines } from "./conversation";
@@ -130,6 +130,21 @@ describe("collectHistoryImagePlacements", () => {
         expect(overlaps).toBe(false);
       }
     }
+  });
+
+  test("a playing video goes over its poster, which shows until the first frame", async () => {
+    const video = { kittyId: 0x10000001, base64: "", pixelWidth: 200, pixelHeight: 100, external: true };
+    const { anchors, layout } = history(2);
+    // Poster not loaded yet: the video alone, no loading notice.
+    const alone = collectHistoryImages({ ...base, viewportRows: viewport(0, 20), lineAnchors: anchors, videoImage: () => video });
+    expect(alone.placements.map(placement => [placement.image.kittyId, placement.z])).toEqual([[video.kittyId, 2]]);
+    expect(alone.notices).toEqual([]);
+    await readyImage();
+    const both = collectHistoryImages({ ...base, viewportRows: viewport(0, 20), lineAnchors: anchors, videoImage: () => video });
+    expect(both.placements).toHaveLength(2);
+    expect(both.placements[0].image.kittyId).not.toBe(video.kittyId);
+    expect(both.placements[0].z).toBeUndefined();
+    expect(both.placements[1]).toMatchObject({ image: video, z: 2, row: 5, col: 3, columns: 20, rows: 10, placementId: placementIdFor(layout.owner, 0) });
   });
 
   test("off-screen or not-yet-loaded images are not placed", async () => {
