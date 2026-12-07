@@ -302,7 +302,16 @@ describe("ping config helpers", () => {
     })).toBe(false);
   });
 
-  test("sound playback uses a single deterministic ffmpeg-to-aplay command", async () => {
+  test("macOS plays the sound with afplay, Linux with ffmpeg piped to aplay", () => {
+    expect(streamFinishedSoundCommand("/tmp/done.wav", "darwin")).toEqual(["afplay", "/tmp/done.wav"]);
+    const linux = streamFinishedSoundCommand("/tmp/done.wav", "linux");
+    expect(linux[0]).toBe("bash");
+    expect(linux[2]).toContain("ffmpeg");
+    expect(linux[2]).toContain("aplay");
+    expect(linux.at(-1)).toBe("/tmp/done.wav");
+  });
+
+  test("sound playback spawns the platform's sound command, detached", async () => {
     const dir = mkdtempSync(join(tmpdir(), "exo-ping-test-"));
     const soundPath = join(dir, "done.wav");
     writeFileSync(soundPath, "not really a wav, but enough for path validation");
@@ -318,9 +327,6 @@ describe("ping config helpers", () => {
 
       expect(commands).toEqual([streamFinishedSoundCommand(soundPath)]);
       expect(options).toEqual([{ detached: true }]);
-      expect(commands[0][0]).toBe("bash");
-      expect(commands[0][2]).toContain("ffmpeg");
-      expect(commands[0][2]).toContain("aplay");
       expect(commands[0].at(-1)).toBe(soundPath);
     } finally {
       rmSync(dir, { recursive: true, force: true });

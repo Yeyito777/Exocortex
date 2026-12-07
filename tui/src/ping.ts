@@ -18,7 +18,9 @@ const DEFAULT_SPAWN: SpawnFn = (command, options) => Bun.spawn(command, {
   detached: options?.detached,
 });
 
-export function streamFinishedSoundCommand(path: string): string[] {
+export function streamFinishedSoundCommand(path: string, platform: NodeJS.Platform = process.platform): string[] {
+  // macOS has no aplay; afplay ships with the OS and decodes the common formats itself.
+  if (platform === "darwin") return ["afplay", path];
   return [
     "bash",
     "-lc",
