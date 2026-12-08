@@ -26,12 +26,22 @@ export const SIGNED_IN_STATUS_TTL_MS = 10 * 60_000;
 export const SIGNED_OUT_STATUS_TTL_MS = 60_000;
 /** An account whose requests fail authentication sits out this long before it is checked again. */
 export const AUTH_FAILURE_BLOCK_MS = 15 * 60_000;
+/**
+ * An account whose organization refuses its subscription (paused after a
+ * declined renewal, or switched off) sits out this long; then a turn tries it
+ * again. Its sign-in check cannot tell: the login itself still works.
+ */
+export const SUBSCRIPTION_BLOCK_MS = 20 * 60_000;
+
+/** Why an account is kept out of routing: its login fails, or its subscription is refused. */
+export type ClaudeAccountBlockKind = "auth" | "subscription";
 
 interface Entry {
   status: ClaudeAuthStatus | null;
   checkedAt: number;
   blockedUntil: number | null;
   blockReason: string | null;
+  blockKind: ClaudeAccountBlockKind;
   pending: Promise<ClaudeAuthStatus> | null;
   /** Bumped by invalidation so a probe started before it does not overwrite it. */
   generation: number;
@@ -91,7 +101,7 @@ export function claudeAuthProbeCount(): number {
 function entryFor(account: string): Entry {
   let entry = entries.get(account);
   if (!entry) {
-    entry = { status: null, checkedAt: 0, blockedUntil: null, blockReason: null, pending: null, generation: 0 };
+    entry = { status: null, checkedAt: 0, blockedUntil: null, blockReason: null, blockKind: "auth", pending: null, generation: 0 };
     entries.set(account, entry);
   }
   return entry;
@@ -133,8 +143,9 @@ export async function cachedClaudeAuthStatus(
     if (entry.generation === generation) {
       entry.status = status;
       entry.checkedAt = now();
-      // A fresh signed-in check ends an authentication block.
-      if (isSubscriptionAuth(status)) {
+      // A fresh signed-in check ends an authentication block; not a refused
+      // subscription's, whose login still works while its requests are refused.
+      if (isSubscriptionAuth(status) && entry.blockKind === "auth") {
         entry.blockedUntil = null;
         entry.blockReason = null;
       }
@@ -168,13 +179,28 @@ export function noteClaudeAccountAuthFailure(account: string, reason: string, no
   entry.pending = null;
   entry.blockedUntil = now + AUTH_FAILURE_BLOCK_MS;
   entry.blockReason = reason;
+  entry.blockKind = "auth";
   emitClaudeAccountsChanged();
 }
 
-export function claudeAccountBlock(account: string, now = Date.now()): { until: number; reason: string } | null {
+/**
+ * Requests on this account are refused because its organization refuses the
+ * subscription (paused, lapsed or switched off): keep it out of routing for
+ * SUBSCRIPTION_BLOCK_MS. Its sign-in stays as checked; a turn after the block
+ * ends, or any request that goes through before then, shows whether access is back.
+ */
+export function noteClaudeAccountSubscriptionBlock(account: string, reason: string, now = Date.now()): void {
+  const entry = entryFor(account);
+  entry.blockedUntil = now + SUBSCRIPTION_BLOCK_MS;
+  entry.blockReason = reason;
+  entry.blockKind = "subscription";
+  emitClaudeAccountsChanged();
+}
+
+export function claudeAccountBlock(account: string, now = Date.now()): { until: number; reason: string; kind: ClaudeAccountBlockKind } | null {
   const entry = entries.get(account);
   if (!entry || entry.blockedUntil === null || entry.blockedUntil <= now) return null;
-  return { until: entry.blockedUntil, reason: entry.blockReason ?? "authentication failed" };
+  return { until: entry.blockedUntil, reason: entry.blockReason ?? "authentication failed", kind: entry.blockKind };
 }
 
 /** Forget cached statuses; one account's, or all. */

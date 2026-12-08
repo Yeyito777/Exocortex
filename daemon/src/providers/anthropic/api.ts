@@ -36,7 +36,7 @@ import { AuthError, ClaudeAccountFailoverError } from "../errors";
 import { getClaudeAccount, MAIN_ACCOUNT_ID, mainClaudeConfigDir } from "./accounts";
 import { CLAUDE_SESSION_ALIASES_FILE, claudeProjectDirName, claudeSessionAlias } from "./session-prune";
 import { dataDir } from "@exocortex/shared/paths";
-import { apiCreditSwitchNotice, fableFallbackNotice, beginAccountTurn, beginApiCreditTurn, multipleClaudeAccounts, noteAccountAuthFailure, routeClaudeTurn, touchConversationAccount, touchConversationCredit, type ClaudeTurnRoute } from "./account-pool";
+import { apiCreditFallbackReason, apiCreditSwitchNotice, fableFallbackNotice, beginAccountTurn, beginApiCreditTurn, multipleClaudeAccounts, noteAccountAuthFailure, noteAccountSubscriptionBlock, routeClaudeTurn, subscriptionBlockedMessage, touchConversationAccount, touchConversationCredit, type ClaudeTurnRoute } from "./account-pool";
 import { ApiCreditExhaustedError, ApiCreditUsageMeter, classifyApiCreditError, noteApiCreditFailure, type ApiCreditKey } from "./api-credits";
 import { isUsageLimitError } from "../../usage-limit-wait";
 import { noteAccountFableRefusal, noteAccountUsageRefusal, PROXIED_FABLE_HOLD_MS } from "./usage";
@@ -54,7 +54,7 @@ import { buildClaudeHelperPrompt, buildClaudeUserContent, planClaudePrompt, trai
 import { ClaudeRelay, reconnectRelays, relaysEnabled } from "./relay-client";
 import type { RelayMeta } from "./relay-protocol";
 import { claudeSessionKey, getClaudeCodeSession, HEARTBEAT_INTERVAL_MS, historyMark, openClaudeCodeSession } from "./session";
-import { ClaudeFableLimitError, createClaudeStreamState, finalizeClaudeStream, pushClaudeMessage, type ClaudeStreamState } from "./stream";
+import { ClaudeFableLimitError, ClaudeSubscriptionBlockedError, createClaudeStreamState, finalizeClaudeStream, pushClaudeMessage, type ClaudeStreamState } from "./stream";
 
 /** Claude Code tools that need an interactive answer Exocortex cannot give. */
 const INTERACTIVE_ONLY_TOOLS = ["AskUserQuestion"];
@@ -381,7 +381,7 @@ export async function streamMessage(
   await loadClaudeSdks();
   if (apiCredit) {
     const moved = route.apiCreditMovedFrom ? ` moves from API-credit key "${route.apiCreditMovedFrom.label}" and` : "";
-    log("info", `anthropic: ${convId ?? "a helper request"}${moved} runs on API credits "${apiCredit.label}" (${route.proxyDownAlias ? `/proxy ${route.proxyDownAlias} is down` : "every Claude subscription account is at a usage limit"}; key: ${route.apiCreditDetail ?? "?"}; configuration from account ${account})`);
+    log("info", `anthropic: ${convId ?? "a helper request"}${moved} runs on API credits "${apiCredit.label}" (${route.proxyDownAlias ? `/proxy ${route.proxyDownAlias} is down` : apiCreditFallbackReason()}; key: ${route.apiCreditDetail ?? "?"}; configuration from account ${account})`);
   } else if (route.movedFrom) {
     log("info", `anthropic: conversation ${convId ?? "?"} moves from Claude account ${route.movedFrom} to ${account} (${route.reason}: ${route.detail})`);
     callbacks.onProviderNotice?.(accountSwitchNotice(route), { kind: "account", account, movedFrom: route.movedFrom });
@@ -416,6 +416,14 @@ export async function streamMessage(
       // account takes the turn at once instead of the turn ending in an error. Under /proxy the
       // remote moves accounts itself.
       if (noteAccountAuthFailure(account, error.message) && !proxied) throw new ClaudeAccountFailoverError(error.message);
+    }
+    if (error instanceof ClaudeSubscriptionBlockedError && !signal?.aborted && !proxied) {
+      // Its organization refuses the subscription (paused after a declined renewal, or switched
+      // off): the login works but every request is refused. The account sits out for a while and
+      // the turn runs again at once on another account or API credits; with neither, it ends
+      // with an error that names the account and why.
+      if (noteAccountSubscriptionBlock(account, error.message, options.tracking?.conversationId)) throw new ClaudeAccountFailoverError(error.message);
+      throw new ClaudeSubscriptionBlockedError(subscriptionBlockedMessage(account, error.message), error.kind);
     }
     if (error instanceof ClaudeFableLimitError) {
       // Fable's allowance only: the account's other models go on, and the retry is routed by it.
@@ -533,7 +541,7 @@ async function runStreamMessage(
     // A missing/unforkable session (deleted, moved, or rejected) should not
     // strand the conversation: replay the whole history into a new session.
     // A network failure is not that: the same session resumes once the network is back.
-    if (!startPlan.resume || signal?.aborted || hasOutput(state) || classifyNetworkFailure(error) || isUsageLimitError(error)) throw error;
+    if (!startPlan.resume || signal?.aborted || hasOutput(state) || classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof ClaudeSubscriptionBlockedError) throw error;
     if (apiCredit && classifyApiCreditError(error)) throw error;
     log("warn", `anthropic: resuming Claude Code session ${startPlan.resume.sessionId} failed (${error instanceof Error ? error.message : error}); starting a new session`);
     session.close("resuming its session failed");

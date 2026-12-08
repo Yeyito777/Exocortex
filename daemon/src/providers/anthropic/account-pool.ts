@@ -28,6 +28,7 @@ import {
   invalidateClaudeAuthStatus,
   lastClaudeAuthStatus,
   noteClaudeAccountAuthFailure,
+  noteClaudeAccountSubscriptionBlock,
 } from "./auth-cache";
 import { isSubscriptionAuth } from "./cli";
 import {
@@ -343,6 +344,42 @@ export function noteAccountAuthFailure(account: string, reason: string): boolean
   return claudeAccountStates().some(state => state.id !== account && state.available);
 }
 
+/** Whether the account is kept out because its organization refuses its subscription (paused, lapsed, switched off). */
+function subscriptionBlocked(account: string, now: number): boolean {
+  return claudeAccountBlock(account, now)?.kind === "subscription";
+}
+
+/**
+ * A turn on this account was refused because its organization refuses the
+ * subscription (paused after a declined renewal, or switched off): keep it
+ * out of routing for a while (SUBSCRIPTION_BLOCK_MS, auth-cache.ts), with one
+ * account too, since API credits may take its turns. Returns whether the turn
+ * can run again at once elsewhere: another account that is signed in and not
+ * at a limit, or, where `convId` may use them, API credits.
+ */
+export function noteAccountSubscriptionBlock(account: string, reason: string, convId?: string, now = Date.now()): boolean {
+  noteClaudeAccountSubscriptionBlock(account, reason, now);
+  log("warn", `anthropic: Claude account ${account} is out of routing for now: its organization refuses its Claude subscription (${reason})`);
+  const { states } = applyDevRoutingOverrides(claudeAccountStates(now), now);
+  if (states.some(state => state.id !== account && state.available && !isAccountLimited(state, now))) return true;
+  return apiCreditFallbackEnabled() && conversationAllowsApiCredits(convId) && usableApiCreditKey(now) !== null;
+}
+
+/** The error a turn ends with when its account's subscription is refused and nothing else can take it. */
+export function subscriptionBlockedMessage(account: string, detail: string, now = Date.now()): string {
+  const block = claudeAccountBlock(account, now);
+  const again = block ? ` Exocortex tries it again in about ${Math.max(1, Math.round((block.until - now) / 60_000))} minutes.` : "";
+  const elsewhere = multipleClaudeAccounts() ? "no other Claude account is free and no API credits are available for it" : "no API credits are available for it";
+  return `Claude account "${account}" cannot run turns: its Claude subscription access is paused or disabled (a declined renewal pauses it), and ${elsewhere}.${again} (${detail})`;
+}
+
+/** Why turns run on API credits now, for notices and the log. */
+export function apiCreditFallbackReason(now = Date.now()): string {
+  const paused = listClaudeAccounts().filter(account => subscriptionBlocked(account.id, now)).map(account => `"${account.id}"`);
+  if (paused.length === 0) return "every Claude subscription account is at a usage limit";
+  return `no Claude subscription account can take turns (subscription access paused on ${paused.join(", ")})`;
+}
+
 export function multipleClaudeAccounts(): boolean {
   return listClaudeAccounts().length > 1;
 }
@@ -377,12 +414,14 @@ type CreditChoice = Pick<ClaudeTurnRoute, "apiCredit" | "apiCreditDetail" | "api
 const NO_CREDIT: CreditChoice = { apiCredit: null };
 
 /**
- * Whether no subscription account can take a turn because of usage limits:
- * none is usable, and at least one is signed in (otherwise it is a sign-in
- * problem, which credits must not hide).
+ * Whether no subscription account can take a turn because of its plan: none
+ * is usable, and at least one is signed in but at a usage limit, or has its
+ * subscription refused by its organization (paused or switched off).
+ * Otherwise it is a sign-in problem, which credits must not hide.
  */
 function subscriptionsExhausted(states: AccountRouteState[], now: number): boolean {
-  return states.some(state => state.available) && !states.some(state => state.available && !isAccountLimited(state, now));
+  if (states.some(state => state.available && !isAccountLimited(state, now))) return false;
+  return states.some(state => state.available || subscriptionBlocked(state.id, now));
 }
 
 /** The API-credit key a turn routed as `decision` runs on instead of the subscription, if it should, and why. */
@@ -460,7 +499,7 @@ export function apiCreditSwitchNotice(convId: string | undefined, route: ClaudeT
     const from = apiCreditConfig().keys.find(key => key.id === previous)?.label ?? previous;
     return `Claude API credits: now on "${route.apiCredit.label}" instead of "${from}"${route.apiCreditDetail ? ` (${route.apiCreditDetail})` : ""}.`;
   }
-  if (route.apiCredit) return `Running on Claude API credits ("${route.apiCredit.label}"): ${route.proxyDownAlias ? `/proxy ${route.proxyDownAlias} is down` : "every Claude subscription account is at a usage limit"}.`;
+  if (route.apiCredit) return `Running on Claude API credits ("${route.apiCredit.label}"): ${route.proxyDownAlias ? `/proxy ${route.proxyDownAlias} is down` : apiCreditFallbackReason()}.`;
   const alias = last?.proxyDown ? providerProxyRoute("anthropic")?.alias : null;
   if (alias) return `Back on /proxy ${alias}: it is up again.`;
   return `Back on the Claude subscription (account "${route.account}"): it has usage again.`;

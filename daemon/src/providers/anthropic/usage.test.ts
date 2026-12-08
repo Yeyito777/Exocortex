@@ -555,6 +555,8 @@ describe("Claude's free limit resets (cedar_ember) and the combined Fable allowa
 
   test("kept with the account's usage through its turns' events, and gone when a full report lists none", () => {
     const account = "test-reset-grants";
+    // Grants past their end drop out by the clock: read them at NOW, not today.
+    setSystemTime(NOW);
     try {
       applyPlanRateLimits(account, { ...FABLE_REPORT, cedar_ember: GRANTS }, NOW);
       expect(getAccountUsage(account)?.resetCredits).toEqual({ availableCount: 3, nextExpiresAt: Date.parse("2026-12-01T00:00:00Z") });
@@ -565,6 +567,7 @@ describe("Claude's free limit resets (cedar_ember) and the combined Fable allowa
       applyPlanRateLimits(account, FABLE_REPORT, NOW);
       expect(getAccountUsage(account)).not.toHaveProperty("resetCredits");
     } finally {
+      setSystemTime();
       clearUsage(account);
     }
   });

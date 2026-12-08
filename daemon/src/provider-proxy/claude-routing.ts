@@ -21,7 +21,8 @@
 
 import { CLAUDE_RATE_LIMIT_HEADER, CLAUDE_ACCOUNT_HEADER, CLAUDE_FABLE_TURN_HEADER, applyUsageHeaders, rateLimitInfoFromHeaders } from "../providers/anthropic/usage";
 import { isFableModel } from "../providers/anthropic/models";
-import { beginAccountTurn, beginApiCreditTurn, getConversationAccount, multipleClaudeAccounts, noteAccountAuthFailure, routeClaudeTurn, touchConversationAccount, touchConversationCredit } from "../providers/anthropic/account-pool";
+import { isSubscriptionBlockedText } from "../providers/anthropic/stream";
+import { beginAccountTurn, beginApiCreditTurn, getConversationAccount, multipleClaudeAccounts, noteAccountAuthFailure, noteAccountSubscriptionBlock, routeClaudeTurn, touchConversationAccount, touchConversationCredit } from "../providers/anthropic/account-pool";
 import type { RouteDecision } from "../providers/anthropic/routing";
 import { MAIN_ACCOUNT_ID } from "../providers/anthropic/accounts";
 import {
@@ -52,9 +53,10 @@ export interface ProxiedClaudeLease {
   moved: { from: string; detail: string } | null;
   /**
    * The upstream answered: record its rate-limit headers on this account.
-   * Returns true when it refused the request at a usage limit, or (API
-   * credits) for lack of credits or a rate limit; `errorText` is an error
-   * response's body, read only for API-credit leases.
+   * Returns true when it refused the request at a usage limit or because the
+   * account's subscription is refused (a 403 saying so), or (API credits) for
+   * lack of credits or a rate limit; `errorText` is an error response's body,
+   * read for API-credit leases and for a subscription lease's 403.
    */
   observe(status: number, headers: Headers, errorText?: string): boolean;
   /** API-credit leases: counts what the response stream spends. */
@@ -145,7 +147,12 @@ export function createProxiedClaudeRouter(deps: ProxiedClaudeRouterDeps = {}): P
         apiCredit: null,
         meter: null,
         moved: decision.movedFrom ? { from: decision.movedFrom, detail: decision.detail } : null,
-        observe(status, headers) {
+        observe(status, headers, errorText = "") {
+          // Its organization refuses the subscription (paused, or switched off): out of routing for a while.
+          if (status === 403 && isSubscriptionBlockedText(errorText)) {
+            noteAccountSubscriptionBlock(account, `HTTP 403: ${errorText}`.replace(/\s+/g, " ").slice(0, 300), key);
+            return true;
+          }
           const info = rateLimitInfoFromHeaders(headers);
           if (info) {
             applyUsageHeaders(new Headers({

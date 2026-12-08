@@ -170,6 +170,24 @@ still keeps them in place.
   checked again. If another account is signed in, the failed turn runs again
   on it at once instead of ending in an error. Signed-out accounts take no
   turns.
+- An account whose organization refuses its Claude subscription (paused after
+  a declined renewal, lapsed, or Claude Code access switched off; Claude Code
+  says "Your organization has disabled Claude subscription access for Claude
+  Code", a 403 `permission_error` / `oauth_not_allowed_for_organization` that
+  it tags `oauth_org_not_allowed`; `account_on_hold` is treated alike) is
+  blocked for 20 minutes (`SUBSCRIPTION_BLOCK_MS`, `auth-cache.ts`), with one
+  account too. Its login still works, so a sign-in check does not end the
+  block; its end does, or any request on the account that goes through. A
+  blocked account counts as unable to serve the turn (rule 1's exception), so
+  its conversations move even while their cache is warm or their process is
+  open; background tasks still pin. The failed turn runs again at once on
+  another account that is signed in and not at a limit, else on API credits
+  where the conversation may use them (it counts as a plan limit for the
+  fallback below, unlike a sign-in problem). With neither, the turn ends with
+  an error that names the account, says its subscription access is paused,
+  and when it is tried again. After the block a turn tries the account again;
+  still refused, it is blocked again. Under /proxy the remote reads a
+  subscription lease's 403 body and retries the request once elsewhere.
 - An account's usage comes from its turns' `rate_limit_event`s and from the
   `/usage` poll, which reads about a point higher for the same moment. Within
   one window (same reset time) a report up to 5 points lower keeps the higher
@@ -242,7 +260,9 @@ the Claude API and the Agent SDK, not interactive Claude Code. While every
 subscription account is at a usage limit (5-hour or weekly, as routing sees
 it; not when they are only signed out), turns run on those credits instead:
 the same Claude Code path, model and settings, only authenticated with an API
-key. They go back to the subscriptions as soon as one can take work. Helper
+key. An account whose subscription access is paused counts as at a limit here
+(see [Limits and blocked accounts](#limits-and-blocked-accounts)). They go back
+to the subscriptions as soon as one can take work. Helper
 requests (titles, summaries, compaction) fall back too. Code:
 `daemon/src/providers/anthropic/api-credits.ts`.
 

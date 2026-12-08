@@ -362,9 +362,10 @@ export class ProviderProxyEndpoint {
           redirect: "manual",
         });
         this.auth.observeResponse?.(provider, url, response.headers);
-        // An API-credit refusal is told apart by its body (credit balance too low): read the (short) error body.
+        // An API-credit refusal is told apart by its body (credit balance too low), and a subscription
+        // its organization refuses by its 403's: read the (short) error body.
         let errorText: string | undefined;
-        if (lease?.apiCredit && response.status >= 400) {
+        if (lease && (lease.apiCredit ? response.status >= 400 : response.status === 403)) {
           errorText = await response.text().catch(() => "");
           response = new Response(errorText, { status: response.status, statusText: response.statusText, headers: response.headers });
         }

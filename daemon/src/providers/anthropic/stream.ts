@@ -47,6 +47,38 @@ export class ClaudeFableLimitError extends Error {
   }
 }
 
+/**
+ * The account's organization refuses its Claude subscription altogether: the
+ * subscription is paused or lapsed (a declined renewal), or access to Claude
+ * Code is switched off. Not a usage limit and not a failed login: the login
+ * still works, every request is refused. Routing keeps the account out for a
+ * while and the turn is retried on another account or API credits
+ * (account-pool.ts). `kind`: Claude Code's error kind, when it said one.
+ */
+export class ClaudeSubscriptionBlockedError extends Error {
+  override readonly name = "ClaudeSubscriptionBlockedError";
+  constructor(message: string, readonly kind: string | null = null) {
+    super(message);
+  }
+}
+
+/**
+ * Claude Code's error kinds (an assistant message's `error`) for an account
+ * whose subscription its organization refuses. Claude Code 2.1.339 tags the
+ * 403 `permission_error` / `oauth_not_allowed_for_organization` ("Your
+ * organization has disabled Claude subscription access for Claude Code") as
+ * `oauth_org_not_allowed`, seen live on 2026-12-08 after a declined renewal
+ * paused the subscription; `account_on_hold` is its kind for an account put on hold.
+ */
+const SUBSCRIPTION_BLOCK_ERROR_KINDS = new Set(["oauth_org_not_allowed", "account_on_hold"]);
+/** The same refusals by their text, for a result that carries no kind. */
+const SUBSCRIPTION_BLOCK_TEXT = /disabled Claude subscription access|oauth_not_allowed_for_organization|\bsubscription (?:access )?(?:has been |is |was )?(?:paused|suspended|disabled|on hold)\b|\baccount (?:is |has been )?on hold\b/i;
+
+/** Whether an error's text (Claude Code's, or an API error body) says the account's subscription is refused. */
+export function isSubscriptionBlockedText(text: string): boolean {
+  return SUBSCRIPTION_BLOCK_TEXT.test(text);
+}
+
 /** Claude Code's error kinds (an assistant message's `api_error`) for a model that needs usage credits the account does not give it. */
 const USAGE_CREDIT_ERROR_KINDS = new Set(["model_requires_usage_credits", "consent_unanswered", "no_allowed_fallback", "model_substitution_disabled"]);
 /**
@@ -85,6 +117,8 @@ export interface ClaudeStreamState {
   fableLimit: { resetAt: number | null } | null;
   /** A plan limit refused the turn: its error is the account's, whatever its wording says of usage credits. */
   planLimited: boolean;
+  /** The account's subscription was refused outright (ClaudeSubscriptionBlockedError), seen before the result. */
+  subscriptionBlock?: { kind: string | null; text: string } | null;
   /** uuid of the prompt Exocortex sent; only the result answering it ends the turn. Null ends on any result. */
   promptUuid: string | null;
   /** uuids of queued input Claude Code took into the turn; a result answering one ends it too. */
@@ -191,6 +225,7 @@ export function createClaudeStreamState(
     fableTurn: false,
     fableLimit: null,
     planLimited: false,
+    subscriptionBlock: null,
     promptUuid,
     inputUuids: [],
     blocks: [],
@@ -589,7 +624,25 @@ function noteFableApiError(state: ClaudeStreamState, message: SdkRecord): boolea
   return true;
 }
 
-function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCredit" | "fableTurn" | "fableLimit" | "planLimited">): Error {
+/**
+ * An assistant message that wraps an API error saying the account's
+ * subscription is refused (SUBSCRIPTION_BLOCK_ERROR_KINDS, or the text).
+ * Noted for the result that follows and left out of the transcript, as the
+ * message is Claude Code's, not the model's. Not on API credits: there the
+ * subscription is not what pays.
+ */
+function noteSubscriptionBlock(state: ClaudeStreamState, message: SdkRecord): boolean {
+  if (state.apiCredit) return false;
+  const kind = str(message.error);
+  if (message.is_api_error_message !== true && !kind) return false;
+  const content = asRecord(message.message)?.content;
+  const text = (Array.isArray(content) ? content : []).map(block => str(asRecord(block)?.text) ?? "").join("\n");
+  if (!(kind && SUBSCRIPTION_BLOCK_ERROR_KINDS.has(kind)) && !SUBSCRIPTION_BLOCK_TEXT.test(text)) return false;
+  state.subscriptionBlock = { kind: kind && SUBSCRIPTION_BLOCK_ERROR_KINDS.has(kind) ? kind : null, text };
+  return true;
+}
+
+function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCredit" | "fableTurn" | "fableLimit" | "planLimited" | "subscriptionBlock">): Error {
   const { apiCredit } = state;
   const errors = Array.isArray(message.errors) ? message.errors.filter((e): e is string => typeof e === "string") : [];
   const text = errors.join("\n") || str(message.result) || `Claude Code ended with ${str(message.subtype) ?? "an error"}`;
@@ -600,6 +653,11 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
   }
   // Out of API credits (or refused by billing): waits for another key or a subscription, like a usage limit.
   if (apiCredit && isApiCreditRefusalText(text)) return new ApiCreditExhaustedError(`Claude Code: ${text}`);
+  // The account's subscription is paused or switched off: another account or API credits take the turn.
+  if (!apiCredit && (state.subscriptionBlock || SUBSCRIPTION_BLOCK_TEXT.test(text))) {
+    const said = text || state.subscriptionBlock?.text || "";
+    return new ClaudeSubscriptionBlockedError(`Claude Code: ${said}`, state.subscriptionBlock?.kind ?? null);
+  }
   if (/auth|login|401|oauth|credential/i.test(text)) {
     return new AuthError(`${text} Run \`claude auth login\` and try again.`);
   }
@@ -634,6 +692,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
     }
     case "assistant": {
       if (message.uuid) state.lastChainUuid = String(message.uuid);
+      if (noteSubscriptionBlock(state, message)) return;
       if (noteFableApiError(state, message)) return;
       handleAssistantMessage(state, message);
       return;
