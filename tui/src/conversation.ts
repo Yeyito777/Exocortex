@@ -250,11 +250,11 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working${work}${theme.reset}`;
 }
 
-/** The chat view's working row for a reply on its way: `⠋ working · 16s` (this turn's time), all dim. */
+/** The chat view's working row for a reply on its way: `⠋ Working · 16s` (this turn's time), styled like the messages view's. */
 function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now()): string {
   const startedAt = metadata?.startedAt ?? now;
   const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
-  return `  ${theme.dim}${frame} working · ${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
+  return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
 }
 
 /** Chrome rows (the Working row): yanks and copies skip them. */

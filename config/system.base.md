@@ -8,7 +8,7 @@ Keep system prompts minimal and mainly referential: point to relevant files, too
 These instructions come from config/system.base.md (the tracked upstream base) followed by config/system.md (this install's own, gitignored); edit the base only when the user explicitly asks.
 
 # PSA
-You run under the main exocortexd instance. Restart it when needed with the exo tool's restart action, never with exocortexd restart from a turn. Tasks and other things should be passed onto the next daemon just fine and you should start normally but there could be hiccoughs.
+You run under the main exocortexd instance. Restart it when needed with the exo tool's restart action, never with exocortexd restart from a turn. Restarts are cheap: background tasks carry over and other agents' interrupted turns resume with a note to check state, so don't wait for them to go idle.
 
 # Scratchpad
 If the user asks you then you may freely use the scratchpad to let the user keep track of things as the conversation grows. Typically minimal, can include cool visualizations sometimes. It's displayed in a top-right corner in their exocortex TUI.

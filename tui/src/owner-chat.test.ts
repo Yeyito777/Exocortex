@@ -142,7 +142,7 @@ describe("the chat view", () => {
     answering.pendingAI.blocks.push({ type: "text", text: "looking it up" });
     answering.pendingAI.blocks.push({ type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "ls" }, summary: "ls" });
     const typing = rows(answering);
-    expect(typing.at(-1)).toMatch(/^  . working · 1[67]s$/);
+    expect(typing.at(-1)).toMatch(/^  . Working · 1[67]s$/);
     expect(shows(answering, "looking it up")).toBe(false);
     expect(shows(answering, "ls")).toBe(false);
     expect(shows(answering, "tokens/s")).toBe(false);

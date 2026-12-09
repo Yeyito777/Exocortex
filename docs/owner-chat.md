@@ -180,7 +180,7 @@ Four depths, each a superset of the one before:
   start to the send. A reply's time is its own turn's, not the run's work
   timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
 - Chat view, live turn: a turn answering him shows one dim row,
-  `⠋ working · 16s` (its own time), and none of its work or streaming text: the
+  `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
   marker covers it.
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
