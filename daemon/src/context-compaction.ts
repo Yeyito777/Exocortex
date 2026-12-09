@@ -201,6 +201,11 @@ function asApiMessage(
   };
 }
 
+/** OpenAI turns run on the Codex harness, which takes history as items it re-ids: plaintext checkpoints only. */
+function codexReadsOpenAIContext(provider: ProviderId): boolean {
+  return provider === "openai" && runsOwnAgentLoop("openai");
+}
+
 export function isActiveContextCompatible(
   active: ActiveContext,
   provider: ProviderId,
@@ -219,6 +224,8 @@ export function isActiveContextCompatible(
     && active.accountScope === accountScope
     && (accountScope != null || openAIWireModel(active.model) === openAIWireModel(model));
   if (active.kind === "openai_native" && !sameOpenAIAccount) return false;
+  // Codex re-ids items given to its threads, so an opaque checkpoint never verifies there (docs/codex-harness.md).
+  if (active.kind === "openai_native" && codexReadsOpenAIContext(provider)) return false;
   if (!hasProviderScopedReplayData(active.messages)) return true;
   return active.messages.every((message) => isMessageProviderDataCompatible(
     message,
@@ -770,7 +777,7 @@ export async function compactContextMessages(
       + Math.ceil(((options.system?.length ?? 0) + JSON.stringify(options.tools ?? []).length) / 4),
     options.contextLimit,
   );
-  if (options.provider === "openai") {
+  if (options.provider === "openai" && !codexReadsOpenAIContext(options.provider)) {
     const requestBudget: StreamRequestBudget = {
       maxAttempts: NATIVE_REQUEST_MAX_ATTEMPTS,
       attempts: 0,

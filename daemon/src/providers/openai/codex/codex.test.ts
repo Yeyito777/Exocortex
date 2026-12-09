@@ -6,7 +6,8 @@ import type { SafetyConfig } from "@exocortex/shared/config";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
 import type { ToolExecutor } from "../../../agent";
-import type { ApiMessage } from "../../../messages";
+import type { ActiveContext, ApiMessage } from "../../../messages";
+import { isActiveContextCompatible, needsPortableCheckpoint } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
@@ -209,6 +210,20 @@ describe("Codex request routing and settings", () => {
     expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, compaction: true })).toBe(false);
     expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, preferHttp: true })).toBe(false);
     expect(codexHandlesRequest("gpt-6.2-astra", { tools: toolDefs, tracking: { source: "title" as never, conversationId: "c1" } })).toBe(false);
+  });
+
+  test("an OpenAI-native checkpoint is never replayed into Codex, which re-ids what it is given", () => {
+    const active: ActiveContext = {
+      version: 1, kind: "openai_native", provider: "openai", model: "gpt-6.2-astra", accountScope: "acct",
+      messages: [], transcriptHistoryCount: 0, transcriptPrefixHash: "", windowId: "w", windowNumber: 1, compactedAt: 0, compactionCount: 1,
+    };
+    setCodexHarnessForTest(false);
+    expect(isActiveContextCompatible(active, "openai", "gpt-6.2-astra", "acct")).toBe(true);
+    expect(needsPortableCheckpoint(active, "openai", "gpt-6.2-astra", "acct")).toBe(false);
+    setCodexHarnessForTest(true);
+    expect(isActiveContextCompatible(active, "openai", "gpt-6.2-astra", "acct")).toBe(false);
+    expect(needsPortableCheckpoint(active, "openai", "gpt-6.2-astra", "acct")).toBe(true);
+    expect(isActiveContextCompatible({ ...active, kind: "plaintext" }, "openai", "gpt-6.2-astra", "acct")).toBe(true);
   });
 
   test("Ultra is plain max; fast is priority; errors map to what Exocortex acts on", () => {

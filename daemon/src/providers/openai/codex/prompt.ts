@@ -112,10 +112,8 @@ export function codexHistoryItems(history: ApiMessage[], options: { keepCompacti
   const keepCompaction = options.keepCompaction ?? true;
   return buildOpenAIInput(history).flatMap((item): OpenAIInputItem[] => {
     if (item.type === "reasoning" || item.type === "compaction_trigger" || item.type === "additional_tools") return [];
-    if (item.type === "compaction") {
-      if (!keepCompaction) return [];
-      return [{ type: "compaction", encrypted_content: item.encrypted_content }];
-    }
+    // The checkpoint as it came (its id and lineage are part of what the API verifies).
+    if (item.type === "compaction") return keepCompaction ? [item] : [];
     if (item.type === "message" && item.role === "assistant") {
       const { id: _id, ...rest } = item;
       return [rest];
