@@ -194,7 +194,10 @@ Four depths, each a superset of the one before:
   Ctrl+O's view keeps the queue rows, their timing and the choice.
 - Only conversations whose summary has `ownerChat: true` (top-level, not an
   app's, owner chat on) open as a chat. Elsewhere Ctrl+O only folds the work
-  and detailed views back.
+  and detailed views back. A conversation he starts is a chat from its first
+  frame: the sidebar row the TUI adds before the daemon's summary arrives
+  carries `ownerChat` when any listed conversation does, so its first turn
+  never shows the messages view's Working and metadata rows.
 - Pings, chat view: only a message to him, that is a turn ending as his reply
   (`conversation_updated` with `ownerReply: true`, sent even while queued turns
   carry the chain on) or a sent message (`ownerMessage: true`). Before, the

@@ -24,6 +24,8 @@ import json, sys
 cfg, port = sys.argv[1], sys.argv[2]
 c = json.load(open(f"{cfg}/config.json"))
 c.setdefault("providers", {})["deepseek"] = {"baseUrl": f"http://127.0.0.1:{port}"}
+# New conversations (Ctrl+P) start on the fake model too.
+c.setdefault("defaults", {})["conversation"] = {"provider": "deepseek", "model": "deepseek-v4-pro", "effort": "high", "fastMode": False}
 json.dump(c, open(f"{cfg}/config.json", "w"), indent=2)
 PY
 
@@ -39,11 +41,21 @@ HOOKS="$CFG/hooks"; mkdir -p "$HOOKS"
 printf '#!/bin/sh\nexec bun %q %q owner %q %q\n' "$HERE/ipc.ts" "$SOCK" "$FOCUS" "anything else for today?" > "$HOOKS/owner"
 printf '#!/bin/sh\nexec bun %q %q quiet %q %q\n' "$HERE/ipc.ts" "$SOCK" "$FOCUS" "[mail sweep] 2 new messages in the inbox" > "$HOOKS/quiet"
 printf '#!/bin/sh\nsleep 6\n' > "$HOOKS/later"
+printf '#!/bin/sh\nsleep 1.5\n' > "$HOOKS/soon"
 printf '#!/bin/sh\nsleep %s\n' "$((HOLD + 4))" > "$HOOKS/finish"
 chmod +x "$HOOKS"/*
 # His message typed while the turn runs (key bytes only, into the prompt; the fake model gets it).
 # CONFIRM: keys after Enter, e.g. 0d to take the queue prompt's default where it still asks.
 TYPED="$(python3 -I -c 'print("also book the Copa flight".encode().hex())')"
 SEND="${TYPED}+0d${CONFIRM:++$CONFIRM}"
-HOOKS="$HOOKS" SETTLE=1 "$HERE/png.sh" "$WT" "$CFG" "$FOCUS" "$OUT/png" "$LABEL" \
-  "idle=${VIEWKEYS};owner-live=@owner+@later;sent-while-working=${SEND}+@later;owner-done=@finish;second-done=@finish;quiet-live=@quiet+@later;quiet-done=@finish" | grep -v '^launched'
+ASK="$(python3 -I -c 'print("what time is the tutorial?".encode().hex())')"
+# VIEWS: a different shot list (live.sh's own: owner/quiet turns over IPC);
+# typed: his own message typed and sent from an idle chat, shot at once, 1.5 s, 7.5 s and done;
+# new: the same in a new conversation (Ctrl+P); newopen: only the new draft, to check its model first.
+case "${VIEWS:-}" in
+  new) VIEWS="new-open=10;new-0=${ASK}+0d;new-1=@soon;new-live=@later;new-done=@finish" ;;
+  newopen) VIEWS="new-open=10" ;;
+  typed) VIEWS="typed-0=${ASK}+0d;typed-1=@soon;typed-live=@later;typed-done=@finish" ;;
+  "") VIEWS="idle=${VIEWKEYS};owner-live=@owner+@later;sent-while-working=${SEND}+@later;owner-done=@finish;second-done=@finish;quiet-live=@quiet+@later;quiet-done=@finish" ;;
+esac
+HOOKS="$HOOKS" SETTLE="${SETTLE:-1}" "$HERE/png.sh" "$WT" "$CFG" "$FOCUS" "$OUT/png" "$LABEL" "$VIEWS" | grep -v '^launched'

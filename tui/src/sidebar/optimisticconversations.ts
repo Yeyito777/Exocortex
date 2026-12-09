@@ -34,6 +34,9 @@ export function addOptimisticConversation(sidebar: SidebarState, conversation: O
     ? conversation.folderId
     : null;
   const now = Date.now();
+  // A conversation the owner starts is top-level: it has a chat when the daemon
+  // gives them one (docs/owner-chat.md), so it reads as one from the first frame.
+  const ownerChat = sidebar.conversations.some(conv => conv.ownerChat === true);
   const summary: ConversationSummary = {
     id: conversation.convId,
     provider: conversation.provider,
@@ -52,6 +55,7 @@ export function addOptimisticConversation(sidebar: SidebarState, conversation: O
     unread: false,
     sortOrder: topUnpinnedOrderInFolder(sidebar, folderId),
     folderId,
+    ...(ownerChat ? { ownerChat: true as const } : {}),
   };
   sidebar.optimisticConversationIds.add(summary.id);
   insertConversation(sidebar, 0, summary);

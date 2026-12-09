@@ -28,7 +28,7 @@ EOF
 cat > "$RUN/tui.sh" <<EOF
 #!/bin/sh
 cd "$WT/tui" && exec env -i HOME="$HOME" USER="$USER" LANG=C.UTF-8 TERM="\$TERM" COLORTERM=truecolor \\
-  PATH="$CFG/fake-ssh-bin:$PATH" EXOCORTEX_CONFIG_DIR="$CFG" WAN_ONE_WAY_MS=50 \\
+  PATH="$CFG/fake-ssh-bin:$PATH" EXOCORTEX_CONFIG_DIR="$CFG" WAN_ONE_WAY_MS=${WAN_ONE_WAY_MS:-50} \\
   bun run src/launch.ts --ssh fakehost 2>"$RUN/tui.stderr"
 EOF
 chmod +x "$RUN/tui.sh"
@@ -37,7 +37,7 @@ mkfifo "$RUN/keys"
 dwm start "$ENVNAME" >/dev/null
 # Only one TUI window, so the tiled st gets the whole screen.
 if dwm -e "$ENVNAME" windows | awk '$4 == "ocdemo-tui"' | grep -q .; then echo "an ocdemo-tui st is already open in $ENVNAME" >&2; exit 1; fi
-LAUNCH="$(dwm -e "$ENVNAME" run -- /usr/local/bin/st -t ocdemo-tui -e python3 -I "$HERE/inject-relay.py" "$RUN/keys" "$COLS" "$ROWS" "$RUN/cell" -- "$RUN/tui.sh")"
+LAUNCH="$(dwm -e "$ENVNAME" run -- /usr/local/bin/st -t ocdemo-tui -e env RELAY_SAVE="$RUN/relay" python3 -I "$HERE/inject-relay.py" "$RUN/keys" "$COLS" "$ROWS" "$RUN/cell" -- "$RUN/tui.sh")"
 ST_PID="$(sed -n 's/.*(PID \([0-9]*\))$/\1/p' <<< "$LAUNCH")"
 [[ -n "$ST_PID" ]] || { echo "no st pid in: $LAUNCH" >&2; exit 1; }
 cleanup() { kill "$ST_PID" 2>/dev/null || true; }

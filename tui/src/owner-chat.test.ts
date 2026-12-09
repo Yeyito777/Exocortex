@@ -4,6 +4,7 @@ import { chatModelName, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata } from "./messages";
 import { handleFocusedKey } from "./focus";
+import { beginOptimisticConversation } from "./events/conversations";
 import { parseInput } from "./input";
 import { stripAnsi } from "./historycursor";
 import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
@@ -152,6 +153,79 @@ describe("the chat view", () => {
     handleFocusedKey({ type: "ctrl-o" }, answering);
     expect(shows(answering, "Working")).toBe(true);
     expect(shows(answering, "tokens/s")).toBe(true);
+  });
+
+  test("a new conversation is a chat from the first frame: no messages-view row before the daemon's summary", () => {
+    // handleSubmit from a draft: the echo, the pending reply and the sidebar row the TUI adds before the daemon answers.
+    const newChat = (daemonHasChat: boolean) => {
+      const state = chatState(daemonHasChat);
+      state.convId = null;
+      state.messages = [user("what time is the tutorial?")];
+      state.pendingAI = createPendingAI(Date.now(), MODEL);
+      beginOptimisticConversation(state, {
+        convId: "conv-new", provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
+        folderId: null, title: "pending",
+      });
+      return state;
+    };
+    const state = newChat(true);
+    expect(chatViewActive(state)).toBe(true);
+    expect(rows(state).at(-1)).toMatch(/^  . Working · 0s$/);
+    expect(shows(state, "tokens/s")).toBe(false);
+    // Ctrl+O keeps today's optimism.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    expect(shows(state, "tokens/s")).toBe(true);
+
+    // A daemon without owner chat: the new conversation keeps the old view.
+    const old = newChat(false);
+    expect(chatViewActive(old)).toBe(false);
+    expect(shows(old, "tokens/s")).toBe(true);
+  });
+
+  test("his turn shows only the working row at every step until the reply lands", () => {
+    const now = Date.now();
+    const tools = (id: string, text: string, startedAt: number): Message => ({
+      role: "assistant",
+      blocks: [
+        { type: "text", text },
+        { type: "tool_call", toolCallId: id, toolName: "bash", input: { command: "ls -la" }, summary: "ls -la" },
+        { type: "tool_result", toolCallId: id, toolName: "bash", output: "total 0", isError: false },
+      ],
+      metadata: meta(startedAt),
+    });
+    const live = (history: Message[], setup: (state: RenderState) => void = () => {}) => {
+      const state = chatState();
+      state.messages.push(user("hi"), reply("hello", true), ...history);
+      state.pendingAI = createPendingAI(now - 3_000, MODEL);
+      setup(state);
+      return state;
+    };
+    const states: Record<string, RenderState> = {
+      "sent, before streaming_started": live([user("q")]),
+      "streaming, no blocks yet": live([user("q")], state => { state.sidebar.conversations[0]!.streaming = true; }),
+      "streaming thinking and text": live([user("q")], state => {
+        state.pendingAI!.blocks.push({ type: "thinking", text: "pondering" }, { type: "text", text: "Half an answer" });
+      }),
+      "a tool round committed, the next one starting": live([user("q"), tools("t1", "checking the calendar", now - 3_000)]),
+      "steered into a quiet turn": live([wake("mail sweep"), tools("t1", "sweeping mail", now - 3_000), user("q")]),
+      "chained after his previous reply": live([user("q1"), reply("a1", true), user("q2")]),
+      "replay of his interrupted turn": live([user("q"), reply("Half an answer", undefined, now - 9_000)]),
+    };
+    for (const [name, state] of Object.entries(states)) {
+      const shown = rows(state);
+      expect([name, shown.at(-1)]).toEqual([name, expect.stringMatching(/^  . Working · \ds$/)]);
+      for (const text of ["tokens/s", "pondering", "Half an answer", "checking the calendar", "sweeping mail", "ls -la", "GPT-6 Astra | 3s"]) {
+        expect([name, text, shown.some(row => row.includes(text))]).toEqual([name, text, false]);
+      }
+    }
+
+    // Aborted: no working or metadata row is left under his message.
+    const aborted = live([user("q"), { role: "system", text: "✗ Interrupted", color: "muted", metadata: null } as Message], state => {
+      state.suppressPendingAIMetadataStartedAt = state.pendingAI!.metadata!.startedAt;
+    });
+    expect(rows(aborted).at(-1)).toEndWith(" q");
+    expect(shows(aborted, "Working")).toBe(false);
+    expect(shows(aborted, "tokens/s")).toBe(false);
   });
 
   test("replies and sent messages carry the same one row under them; other views keep theirs", () => {
