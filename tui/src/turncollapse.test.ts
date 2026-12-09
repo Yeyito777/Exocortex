@@ -15,7 +15,7 @@ import { termWidth } from "./textwidth";
 import { handleSearchBarKey, jumpToSearchMatch, openSearchBar } from "./search";
 import { loadTurnWorkPreference, saveTurnWorkPreference } from "./diagnostics";
 
-// Folded history reads like a plain chat; Ctrl+O and Ctrl+I are the only ways to see the rest.
+// Folded history reads like a plain chat; Ctrl+I and Ctrl+Shift+I are the only ways to see the rest.
 
 const MODEL = "gpt-6-astra";
 
@@ -69,7 +69,7 @@ function freshMatchesIncremental(state: RenderState, width = 100): void {
   }
 }
 
-/** Ctrl+O is saved: tests that turn it on put it back. */
+/** Ctrl+I is saved: tests that turn it on put it back. */
 afterEach(() => saveTurnWorkPreference(false));
 
 describe("folded history", () => {
@@ -235,12 +235,12 @@ describe("folded history", () => {
   });
 });
 
-describe("Ctrl+O and Ctrl+I", () => {
-  test("Ctrl+O shows every turn's work and every notification, left-aligned; Ctrl+I adds tool output; Ctrl+O from there folds everything", () => {
+describe("Ctrl+I and Ctrl+Shift+I", () => {
+  test("Ctrl+I shows every turn's work and every notification, left-aligned; Ctrl+Shift+I adds tool output; Ctrl+I from there folds everything", () => {
     const state = createInitialState();
     state.cols = 100;
     state.messages.push(...workTurn(), note(1), silent("s1"));
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(state.showTurnWork).toBe(true);
     const open = rows(state);
     expect(open).toContain("  Checking the log first.");
@@ -249,46 +249,64 @@ describe("Ctrl+O and Ctrl+I", () => {
     expect(open.some(row => row.trim() === "⚙ Subagent completion")).toBe(true);
     expect(open.some(row => row.includes("git log -1 output"))).toBe(false);
 
-    handleFocusedKey({ type: "ctrl-i" }, state);
+    handleFocusedKey({ type: "ctrl-shift-i" }, state);
     expect(state.showToolOutput).toBe(true);
     expect(rows(state).some(row => row.includes("git log -1 output"))).toBe(true);
 
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(state.showToolOutput).toBe(false);
     expect(state.showTurnWork).toBe(false);
     expect(rows(state).some(row => row.includes("git diff --stat"))).toBe(false);
   });
 
-  test("Ctrl+O is saved and survives switching conversations; Ctrl+I does not", () => {
+  test("Ctrl+O from the work or the detailed view folds everything back", () => {
     const state = createInitialState();
+    state.cols = 100;
+    state.messages.push(...workTurn());
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    handleFocusedKey({ type: "ctrl-shift-i" }, state);
+    expect(state.showToolOutput).toBe(true);
     handleFocusedKey({ type: "ctrl-o" }, state);
+    expect(state.showToolOutput).toBe(false);
+    expect(state.showTurnWork).toBe(false);
+    expect(loadTurnWorkPreference()).toBe(false);
+    expect(rows(state).some(row => row.includes("git diff --stat"))).toBe(false);
+  });
+
+  test("Ctrl+I is saved and survives switching conversations; Ctrl+Shift+I does not", () => {
+    const state = createInitialState();
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(loadTurnWorkPreference()).toBe(true);
     state.showToolOutput = true;
     resetToolOutputState(state);
     expect(state.showTurnWork).toBe(true);
     expect(state.showToolOutput).toBe(false);
     expect(createInitialState().showTurnWork).toBe(true);
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(loadTurnWorkPreference()).toBe(false);
   });
 
-  test("Ctrl+I parses from the kitty keyboard protocol, apart from Tab", () => {
+  test("Ctrl+I and Ctrl+Shift+I parse from the kitty keyboard protocol, apart from Tab", () => {
     expect(parseInput("\x1b[105;5u")).toEqual([{ type: "ctrl-i" }]);
     expect(parseInput("\x1b[105;5:1u")).toMatchObject([{ type: "ctrl-i" }]);
+    expect(parseInput("\x1b[105;6u")).toEqual([{ type: "ctrl-shift-i" }]);
+    expect(parseInput("\x1b[105;6:1u")).toMatchObject([{ type: "ctrl-shift-i" }]);
     expect(parseInput("\t")).toEqual([{ type: "tab" }]);
   });
 
-  test("Ctrl+I falls back to Tab in the history, which has no Tab of its own, but not in the prompt", () => {
+  test("Tab and Shift+Tab stand in for them in the history, which has no Tab of its own, but not in the prompt", () => {
     const state = createInitialState();
     state.messages.push(...workTurn());
     handleFocusedKey({ type: "tab" }, state);
-    expect(state.showToolOutput).toBe(false);
+    expect(state.showTurnWork).toBe(false);
     focusHistory(state);
     handleFocusedKey({ type: "tab" }, state);
+    expect(state.showTurnWork).toBe(true);
+    handleFocusedKey({ type: "backtab" }, state);
     expect(state.showToolOutput).toBe(true);
   });
 
-  test("the queue shows only the owner's own messages until Ctrl+O, which shows notifications left-aligned", () => {
+  test("the queue shows only the owner's own messages until Ctrl+I, which shows notifications left-aligned", () => {
     const state = createInitialState();
     state.convId = "conv-1";
     state.messages.push(user("start"), assistant([{ type: "text", text: "ok" }]), note(1), silent("s1"));
@@ -504,7 +522,7 @@ describe("a message delivered into the running turn", () => {
 });
 
 describe("informational notices fold with the turn's work", () => {
-  test("a daemon restart mid-turn: no notice and no lone metadata line; Ctrl+O shows it in order", () => {
+  test("a daemon restart mid-turn: no notice and no lone metadata line; Ctrl+I shows it in order", () => {
     const state = createInitialState();
     state.messages.push(
       user("check the VM"), assistant([{ type: "text", text: "On it." }, ...call("a", "ssh zurich uptime")]),
@@ -589,8 +607,8 @@ function bubbleBackgrounds(built: BuildMessageLinesResult, owner: object): strin
 
 const VIEWS = [
   ["folded", (_state: RenderState) => {}],
-  ["Ctrl+O", (state: RenderState) => { state.showTurnWork = true; }],
-  ["Ctrl+I", (state: RenderState) => { state.showToolOutput = true; }],
+  ["Ctrl+I", (state: RenderState) => { state.showTurnWork = true; }],
+  ["Ctrl+Shift+I", (state: RenderState) => { state.showToolOutput = true; }],
 ] as const;
 
 describe("a parent conversation's prompts", () => {
@@ -723,7 +741,7 @@ describe("a top-level conversation's subagents", () => {
     }
   });
 
-  test("Ctrl+O and Ctrl+I show them in the automated bubble, from the subagent", () => {
+  test("Ctrl+I and Ctrl+Shift+I show them in the automated bubble, from the subagent", () => {
     for (const [view, open] of VIEWS.slice(1)) {
       const state = createInitialState();
       sidebar(state);
@@ -780,7 +798,7 @@ describe("a top-level conversation's subagents", () => {
     expect(shown.some(row => /^\S Working · Exo delegation · 1 tool call$/.test(row))).toBe(true);
   });
 
-  test("queued, they wait out of sight until Ctrl+O", () => {
+  test("queued, they wait out of sight until Ctrl+I", () => {
     for (const [view, open] of VIEWS) {
       const state = createInitialState();
       sidebar(state);
@@ -861,7 +879,7 @@ describe("other notifications", () => {
     }
   });
 
-  test("Ctrl+O and Ctrl+I show each in the automated bubble with why it is there below", () => {
+  test("Ctrl+I and Ctrl+Shift+I show each in the automated bubble with why it is there below", () => {
     for (const [view, open] of VIEWS.slice(1)) {
       for (const [name, note, label] of SOURCES) {
         const state = createInitialState();
@@ -925,7 +943,7 @@ describe("the owner's own relayed messages", () => {
   });
 });
 
-describe("search reaches folded work by switching to Ctrl+O", () => {
+describe("search reaches folded work by switching to Ctrl+I", () => {
   function searchable(messages: Message[]): RenderState {
     const state = createInitialState();
     state.cols = 100;
@@ -950,7 +968,7 @@ describe("search reaches folded work by switching to Ctrl+O", () => {
   };
   const cursorLine = (state: RenderState) => stripAnsi(state.historyLines[state.historyCursor.row]);
 
-  test("a match inside a folded turn turns Ctrl+O on (and saves it) and lands on the match", () => {
+  test("a match inside a folded turn turns Ctrl+I on (and saves it) and lands on the match", () => {
     const state = searchable([...workTurn(), ...workTurn()]);
     search(state, "diff --stat");
     expect(state.showTurnWork).toBe(true);
@@ -1023,7 +1041,7 @@ describe("the gap between consecutive user messages", () => {
     expect(gapRows(state)).toEqual(["first", "", "second", "", "third", ""]);
   });
 
-  test("hold under Ctrl+O and Ctrl+I as well", () => {
+  test("hold under Ctrl+I and Ctrl+Shift+I as well", () => {
     for (const [view, open] of VIEWS) {
       const state = createInitialState();
       state.messages.push(user("first"), user("second"));
@@ -1102,7 +1120,7 @@ describe("the gap around a notification shown in full", () => {
     freshMatchesIncremental(state);
   });
 
-  test("a notification at the top, and under Ctrl+I, read the same", () => {
+  test("a notification at the top, and under Ctrl+Shift+I, read the same", () => {
     for (const open of [(state: RenderState) => { state.showTurnWork = true; }, (state: RenderState) => { state.showToolOutput = true; }]) {
       const state = createInitialState();
       open(state);
@@ -1195,7 +1213,7 @@ describe("images the attach tool added", () => {
   }
   const images = (state: RenderState) => buildMessageLines(state, 100).lineAnchors.filter(anchor => anchor.segment === "assistant_image");
 
-  test("stay in view when the owner's message went into the turn after them, where Ctrl+O shows them", () => {
+  test("stay in view when the owner's message went into the turn after them, where Ctrl+I shows them", () => {
     const state = createInitialState();
     state.messages.push(
       user("compare the two"),
@@ -1205,7 +1223,7 @@ describe("images the attach tool added", () => {
     );
     expect(layout(state)).toEqual(["user_content", "assistant_image", "user_content", "assistant_block", "assistant_metadata"]);
     expect(images(state).length).toBeGreaterThan(0);
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     const expanded = layout(state);
     expect(expanded.indexOf("assistant_image")).toBeLessThan(expanded.lastIndexOf("user_content"));
     freshMatchesIncremental(state);
@@ -1280,7 +1298,7 @@ describe("a tool call in the folded view takes one row", () => {
   const built = (state: RenderState, width = 100) => buildMessageLines(state, width);
   /** Rows under the Working row. */
   const working = (shown: string[]) => shown.slice(shown.findIndex(row => /Working/.test(row)) + 1).filter(Boolean);
-  /** Rows the call takes rendered in full (Ctrl+O) at a history width. */
+  /** Rows the call takes rendered in full (Ctrl+I) at a history width. */
   const fullRows = (block: Extract<Message, { role: "assistant" }>["blocks"][number], width: number) =>
     renderBlockCached(block, width - 4, registry, styles, false, false, true).lines.length;
 
@@ -1347,7 +1365,7 @@ describe("a tool call in the folded view takes one row", () => {
     }
   });
 
-  test("Ctrl+O and Ctrl+I keep the full rendering", () => {
+  test("Ctrl+I and Ctrl+Shift+I keep the full rendering", () => {
     for (const calls of [call("c1", piped), call("c1", long), exoCall("c1", prompt.join("\n"))]) {
       const block = calls[0]!;
       for (const [turnWork, toolOutput] of [[true, false], [false, true]]) {

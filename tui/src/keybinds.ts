@@ -66,6 +66,7 @@ export type Action =
   | "new_conversation"
   | "edit_message"
   // Display toggles
+  | "toggle_all_messages"
   | "toggle_turn_work"
   | "toggle_tool_output"
   // Model ladder (Shift+Up/Down)
@@ -141,10 +142,13 @@ const BINDS: Record<string, Action> = {
   // Clipboard image paste
   "ctrl-v":       "paste_image",
 
-  // Display toggles. Ctrl+I needs the kitty keyboard protocol to differ from
-  // Tab; without it, Tab in the history (which has no Tab of its own) stands in.
-  "ctrl-o":       "toggle_turn_work",
-  "ctrl-i":       "toggle_tool_output",
+  // Views, each showing more (docs/owner-chat.md): Ctrl+O the chat or every
+  // message, Ctrl+I every turn's work, Ctrl+Shift+I tool output too. Ctrl+I
+  // and Ctrl+Shift+I need the kitty keyboard protocol to differ from Tab and
+  // Shift+Tab; without it, those in the history (which has no Tab of its own) stand in.
+  "ctrl-o":       "toggle_all_messages",
+  "ctrl-i":       "toggle_turn_work",
+  "ctrl-shift-i": "toggle_tool_output",
 
   // Sidebar quick nav (normal mode for character bindings). In the sidebar J/K
   // move the selection an eighth of the visible list, as they move the history

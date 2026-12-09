@@ -176,7 +176,7 @@ export function buildDisplayData(
             .filter((c) => c.type === "text")
             .map((c) => (c as { type: "text"; text: string }).text)
             .join("\n") || JSON.stringify(msg.content);
-      // The folder agents notice is shown only under Ctrl+O; clients fold it by its kind.
+      // The folder agents notice is shown only under Ctrl+I; clients fold it by its kind.
       const folderAgents = msg.metadata?.kind === FOLDER_AGENTS_NOTICE_KIND;
       entries.push({
         type: "system",

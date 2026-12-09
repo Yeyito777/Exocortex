@@ -1,6 +1,10 @@
 # Owner chat: the agent chooses when to message the owner
 
-Branch `owner-chat`. Status: design + implementation, not merged.
+Code: `daemon/src/owner-chat.ts` (stamp, presence, push),
+`daemon/src/tools/send-user-message.ts` (the tool), `tui/src/turncollapse.ts`
+`planChat` (the chat view), `tui/src/presence.ts`. Tests:
+`daemon/src/owner-chat.test.ts` (+ `owner-chat-integration.cases.ts`),
+`tui/src/owner-chat.test.ts`.
 
 ## The problem
 
@@ -102,16 +106,28 @@ Tool description (the only prompt text added):
 Parameters: `message` "Markdown, as a short chat message: the point first."
 `attachments` "Image or video file paths to show with it."
 
-Results: `Sent. They are at the terminal.` / `Sent; they are away, so it also
-went to their phone.` / `Sent. No phone route is configured.` / refusals.
+Results the model sees:
+
+- `Sent. The user is at the terminal.`
+- `Sent; the user is away, so it also went to their phone.`
+- `Sent to their chat; the user is away and the push to their phone failed (<reason>).`
+- `Sent to their chat. The user is away and no phone route is configured; they see it when they return.`
+- In a subagent: `Nothing was sent: this conversation doesn't talk to the user
+  directly. As a subagent, your final response is your report to your parent
+  conversation; use exo message to reach it sooner.`
+- Bad input: `Nothing was sent.` with one `- <problem>` line per problem
+  (empty message, over 20,000 characters, unreadable or too many attachments).
 
 ## Presence and push
 
 - The TUI enables focus reporting (`CSI ?1004h`; his st sends `CSI I`/`CSI O`
   on the Mac and X11) and reports `{focused, lastInputAt}` to the daemon on
   change (`client_presence`). Terminals without focus events report only input.
-- The owner is **present** when a connected TUI is focused and had input in the
-  last 10 minutes (`ownerMessages.awayAfterMs`).
+- The owner is **present** when a connected TUI is focused (or its terminal
+  never reported focus) and had input in the last 10 minutes
+  (`ownerMessages.awayAfterMs`). The TUI sends presence on connect, on a focus
+  change and on input at most once a minute, and only to daemons that offer
+  `send_user_message`; a client that disconnects is forgotten.
 - Away: the daemon runs `ownerMessages.push.command` (argv array, no shell) with
   the message on stdin and `EXOCORTEX_CONVERSATION_ID`, `…_TITLE`,
   `EXOCORTEX_ATTACHMENTS` (newline-separated paths) in the environment, with a
@@ -145,8 +161,13 @@ Four depths, each a superset of the one before:
   for suggestions).
 - `tui.showAllMessages` saves Chat vs Messages like `tui.showTurnWork`.
 - Chat view, live turn: an owner turn shows today's Working row with its latest
-  step; a quiet turn shows only a one-row working indicator (what woke it, how
-  much work), the chat's "typing…".
+  step; a quiet turn shows only the Working row (`⠋ Working · 7 tool calls`),
+  the chat's "typing…".
+- Only conversations whose summary has `ownerChat: true` (top-level, not an
+  app's, owner chat on) open as a chat. Elsewhere Ctrl+O only folds the work
+  and detailed views back.
+- Sent messages ping like a finished owner turn (`conversation_updated` with
+  `ownerMessage: true`); quiet turns never ping.
 - Sent messages render as the agent's text with one dim line under them:
   `↗ 3:41pm` and, when pushed, `· phone`.
 
@@ -158,13 +179,16 @@ Four depths, each a superset of the one before:
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.
-- Config `ownerMessages { push?: { command: string[], timeoutMs? }, awayAfterMs? }`.
-- History paging: folded row estimates count `ownerReply: false` turns as zero
-  rows when the client asks for the chat view, so a page fills the screen.
+- `ConversationSummary.ownerChat?: true` (live, not persisted).
+- `conversation_updated.ownerMessage?: true` when a message was sent.
+- Config `ownerMessages { enabled?, push?: { command: string[], timeoutMs? }, awayAfterMs? }`;
+  `enabled: false` turns it all off (no stamps, no tool, no chat view).
+- History paging is unchanged: a page sized for the messages view can come in
+  short in the chat view, and the TUI pages older history in as it scrolls.
 
 All additive: old TUIs show sent entries as a muted notice and quiet replies as
-today (only unread changes); new TUIs on an old daemon see no stamps, so Chat
-equals Messages.
+today (only unread changes); new TUIs on an old daemon get no `ownerChat` flag
+and keep today's view.
 
 ## Migration
 

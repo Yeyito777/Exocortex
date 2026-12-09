@@ -35,8 +35,12 @@ export function ownerChatEnabled(): boolean {
  */
 export function qualifiesForOwnerChat(convId: string, conv: Pick<Conversation, "subagentPolicy"> | null | undefined): boolean {
   if (!conv || !ownerChatEnabled()) return false;
-  if (conv.subagentPolicy?.parentConversationId) return false;
-  return !isAppConversation(convId);
+  return ownerChatShape(convId, conv.subagentPolicy?.parentConversationId);
+}
+
+/** qualifiesForOwnerChat without the config read, for callers that hold it. */
+export function ownerChatShape(convId: string, parentConversationId: string | null | undefined): boolean {
+  return !parentConversationId && !isAppConversation(convId);
 }
 
 function storedText(message: StoredMessage): string {

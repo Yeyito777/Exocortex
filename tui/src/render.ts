@@ -11,7 +11,7 @@
  * functions can use them between render passes.
  */
 
-import { isActiveConversationLoading, type RenderState } from "./state";
+import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
 import type { ImageAttachment, UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
@@ -117,6 +117,7 @@ interface HistoryRenderCacheEntry {
   liveChronoFrame: string;
   showToolOutput: boolean;
   showTurnWork: boolean;
+  chatView: boolean;
   showDiagnostics: boolean;
   clock: RenderState["clock"];
   /** Finish times say "yesterday"/dates relative to the local day. */
@@ -171,6 +172,7 @@ function canReuseHistoryRender(
     && cached.liveChronoFrame === liveChronoFrame(state)
     && cached.showToolOutput === state.showToolOutput
     && cached.showTurnWork === state.showTurnWork
+    && cached.chatView === chatViewActive(state)
     && cached.showDiagnostics === state.showDiagnostics
     && cached.clock === state.clock
     && cached.metadataDay === localDayKey(Date.now())
@@ -320,6 +322,7 @@ function getHistoryRender(
     liveChronoFrame: liveChronoFrame(state),
     showToolOutput: state.showToolOutput,
     showTurnWork: state.showTurnWork,
+    chatView: chatViewActive(state),
     showDiagnostics: state.showDiagnostics,
     clock: state.clock,
     metadataDay: localDayKey(Date.now()),
@@ -1869,13 +1872,13 @@ export function render(state: RenderState): boolean {
     const maxOffset = Math.max(0, totalLines - messageAreaHeight);
     const logical = Math.min(state.scrollOffset, maxOffset);
     // A different conversation, terminal size, pane height, history width
-    // (the sidebar, the Tasks panel) or view (Ctrl+O, Ctrl+I) re-lays
+    // (the sidebar, the Tasks panel) or view (Ctrl+I, Ctrl+Shift+I) re-lays
     // everything out: no glide, and none still in flight carries on over the
     // new rows. So does the load replacing a remote open's placeholder: rows
     // it shares with the loaded history (queued messages under the spinner)
     // would otherwise glide down to where the history puts them.
     const opening = isActiveConversationLoading(state) ? "|opening" : "";
-    const view = state.showToolOutput ? "detail" : state.showTurnWork ? "work" : "folded";
+    const view = state.showToolOutput ? "detail" : state.showTurnWork ? "work" : chatViewActive(state) ? "chat" : "folded";
     const context = `${state.convId ?? ""}${opening}|${view}|${state.cols}x${state.rows}|${messageAreaHeight}|${chatW}|${historyWidth}`;
     if (scrollUpdate.topAnchorRow !== null) smooth.snap(logical);
     else viewStart = getViewStartFor(totalLines, messageAreaHeight, smooth.layout(logical, maxOffset, scrollPinDelta, messageAreaHeight, context));

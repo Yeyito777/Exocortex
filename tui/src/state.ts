@@ -16,7 +16,7 @@ import type { Message, AIMessage, SystemMessage, Block, ConversationSummary } fr
 import { conversationById, replaceConversationAt } from "./sidebar/state";
 import { loadHideSensitiveInfoPreference } from "./privacy";
 import { loadClockPreference, type ClockFormat } from "./clock";
-import { loadDiagnosticsPreference, loadTurnWorkPreference } from "./diagnostics";
+import { loadAllMessagesPreference, loadDiagnosticsPreference, loadTurnWorkPreference } from "./diagnostics";
 import { theme } from "./theme";
 import type { MessageBound, RenderLineAnchor } from "./conversation";
 import type { ModelLadderState } from "./modelladder";
@@ -205,7 +205,7 @@ export interface RenderState {
   /** Whether another page exists before historyStartIndex. */
   historyHasOlder: boolean;
   /**
-   * The folded history Ctrl+O or Ctrl+I's unfold dropped above the view
+   * The folded history Ctrl+I or Ctrl+Shift+I's unfold dropped above the view
    * (events/history-trim.ts), put back when the view folds again.
    */
   historyTrimmedAboveView: import("./events/history-trim").TrimmedHistory | null;
@@ -374,10 +374,16 @@ export interface RenderState {
   modelLadder: ModelLadderState | null;
   /** External tool styles for bash sub-command matching (from daemon). */
   externalToolStyles: ExternalToolStyle[];
-  /** Detailed view: tool result output and every turn's work are visible. Toggled with Ctrl+I. */
+  /** Detailed view: tool result output and every turn's work are visible. Toggled with Ctrl+Shift+I. */
   showToolOutput: boolean;
-  /** Every turn's work and every notification are visible (otherwise they fold). Ctrl+O; saved in config.tui.showTurnWork. */
+  /** Every turn's work and every notification are visible (otherwise they fold). Ctrl+I; saved in config.tui.showTurnWork. */
   showTurnWork: boolean;
+  /**
+   * Folded, every turn's final response shows (Ctrl+O, the messages view);
+   * otherwise only the chat with the owner: his messages, the replies to them
+   * and what the agent sent him. Saved in config.tui.showAllMessages.
+   */
+  showAllMessages: boolean;
   /** Whether user-identifying auth/account labels should be censored in the UI. */
   hideSensitiveInfo: boolean;
   /** Whether output-token counts are shown in AI metadata. TUI-only /diagnostics. */
@@ -390,14 +396,14 @@ export interface RenderState {
   toolOutputsRequestId: string | null;
   /** Tool results already requested for this transcript; automatic fetches never repeat them. */
   requestedToolOutputIds: Set<string>;
-  /** Whether Ctrl+O should auto-expand once the in-flight tool-output fetch completes. */
+  /** Whether Ctrl+Shift+I should auto-expand once the in-flight tool-output fetch completes. */
   showToolOutputAfterLoad: boolean;
   /** Daemon reqId of the in-flight elided-block fetch (events/elided-blocks.ts), and what it asked for. */
   elidedBlocksRequestId: string | null;
   elidedBlocksRequestRanges: Array<{ entry: number; start: number; end: number }>;
   /** Elided blocks (`entry:block`) the daemon could not supply; they are not asked for again. */
   elidedBlocksUnavailable: Set<string>;
-  /** Ctrl+O or Ctrl+I pressed while folded work was still elided: applied once it arrives. */
+  /** Ctrl+I or Ctrl+Shift+I pressed while folded work was still elided: applied once it arrives. */
   unfoldAfterElidedLoad: "turn_work" | "tool_output" | null;
   /** A search that may land in folded work, run once its elided blocks arrive. */
   searchAfterElidedLoad: SearchDirection | null;
@@ -503,6 +509,19 @@ export interface RenderState {
 /** The open conversation's sidebar summary (conversationById: no scan). */
 export function focusedConversation(state: { convId: string | null; sidebar?: { conversations: ConversationSummary[] } }): ConversationSummary | undefined {
   return conversationById(state.sidebar, state.convId);
+}
+
+/**
+ * The open conversation can show as a chat: the daemon splits its turns into
+ * replies and quiet work (top-level conversations, not subagents or apps).
+ */
+export function offersChatView(state: { convId: string | null; sidebar?: { conversations: ConversationSummary[] } }): boolean {
+  return focusedConversation(state)?.ownerChat === true;
+}
+
+/** The chat view is showing: folded history without the quiet work. */
+export function chatViewActive(state: RenderState): boolean {
+  return !state.showTurnWork && !state.showToolOutput && !state.showAllMessages && offersChatView(state);
 }
 
 /** The daemon's streaming bit also covers handoffs between ordinary turns. */
@@ -651,7 +670,7 @@ export function resetHistoryPagination(state: RenderState): void {
 
 /** Fully reset historical tool-output state (used when clearing/switching chats). */
 export function resetToolOutputState(state: RenderState): void {
-  // Ctrl+I is per view; Ctrl+O (showTurnWork) is a saved preference and stays.
+  // Ctrl+Shift+I is per view; Ctrl+I (showTurnWork) is a saved preference and stays.
   state.showToolOutput = false;
   clearToolOutputRequests(state);
   state.unfoldAfterElidedLoad = null;
@@ -930,6 +949,7 @@ export function createInitialState(): RenderState {
 	    externalToolStyles: [],
 	    showToolOutput: false,
 	    showTurnWork: loadTurnWorkPreference(),
+	    showAllMessages: loadAllMessagesPreference(),
 	    hideSensitiveInfo,
 	    showDiagnostics: loadDiagnosticsPreference(),
 	    clock: loadClockPreference(),

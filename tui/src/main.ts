@@ -15,6 +15,7 @@ import { randomUUID } from "node:crypto";
 import { queryLocalUpdateStatus, UpdateStatusMonitor } from "./update-status";
 import { setWireTrace, DaemonClient } from "./client";
 import { parseInput, PasteBuffer, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
+import { PresenceTracker, daemonTakesPresence } from "./presence";
 import { TerminalClipboardClient, TerminalControlBuffer } from "./terminalclipboard";
 import { CELL_SIZE_QUERY, TerminalGraphicsDetector, parseCellSizeResponse } from "./terminalgraphics";
 import { imagePreviewDiskFor } from "./imagecache";
@@ -61,7 +62,7 @@ import {
   SmoothScroller, parseSmoothScrollReport, setSmoothScroller, smoothScrollerFor,
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
-import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, set_cursor_color, reset_cursor_color } from "./terminal";
+import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
 import { createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, isStaleCopyMarked, STALE_COPY_MARK_DELAY_MS, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
@@ -207,6 +208,8 @@ let running = true;
 /** st reported image clip regions (DECRQM ? 2033); applies to the smooth scroller once it exists. */
 let imageClipSupported = false;
 let daemon: DaemonClient;
+/** Whether the owner is at this terminal, for the daemon's phone push (presence.ts). */
+const presence = new PresenceTracker(command => daemon?.send(command), () => daemonTakesPresence(state.toolRegistry));
 let renderTimer: ReturnType<typeof setTimeout> | null = null;
 let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -966,6 +969,18 @@ function onDaemonEvent(event: Event): void {
     });
   }
 
+  // A message the agent sent the owner pings like a finished owner turn (docs/owner-chat.md).
+  if (event.type === "conversation_updated" && event.ownerMessage === true) {
+    renderImmediately();
+    runStreamFinishedPing({
+      completedConvId: event.summary.id,
+      activeConvId: activeConvIdBeforeEvent,
+      notificationsMuted: event.summary.notificationsMuted === true,
+    });
+  }
+
+  if (event.type === "tools_available") presence.connected();
+
   if (maybeFlushPendingAuthQueue()) {
     return;
   }
@@ -999,7 +1014,7 @@ function onDaemonEvent(event: Event): void {
     // A daemon that follows the page with its backfill names it; older ones are asked.
     const pushedBackfill = event.convId === state.convId ? event.initialBackfillReqId : undefined;
     const initialBackfillRequested = requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", pushedBackfill);
-    // After the first paint and the backfill: Ctrl+O at the bottom then needs no round trip.
+    // After the first paint and the backfill: Ctrl+I at the bottom then needs no round trip.
     if (event.convId === state.convId) prefetchBottomScreen(state, daemon);
     if (initialBackfillRequested) {
       if (!restoreWaitingForBackfill) scheduleRender(0);
@@ -2505,7 +2520,7 @@ function setupTerminal(): void {
   const smoothScroller = smoothScrollerFor(state);
   smoothScroller?.terminalReset();
   const smoothQuery = smoothScroller ? SMOOTH_SCROLL_ON : scrollRegionsEnabled() ? SMOOTH_SCROLL_QUERY + IMAGE_CLIP_QUERY : "";
-  process.stdout.write(enter_alt + hide_cursor + CELL_SIZE_QUERY + smoothQuery + enable_bracketed_paste + query_clipboard_paste_events + enable_clipboard_paste_events + enable_kitty_kbd + enable_mouse + cursorColorSeq);
+  process.stdout.write(enter_alt + hide_cursor + CELL_SIZE_QUERY + smoothQuery + enable_bracketed_paste + query_clipboard_paste_events + enable_clipboard_paste_events + enable_kitty_kbd + enable_mouse + enable_focus_events + cursorColorSeq);
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.resume();
   terminalSetUp = true;
@@ -2541,7 +2556,7 @@ function restoreTerminal(): void {
   stopVideo();
   process.stdout.write(disposeHistoryImages(state));
   const smoothOff = smoothScrollerFor(state) ? SMOOTH_SCROLL_OFF : "";
-  process.stdout.write(smoothOff + disable_mouse + disable_kitty_kbd + disable_clipboard_paste_events + disable_bracketed_paste + show_cursor + cursorResetSeq + leave_alt);
+  process.stdout.write(smoothOff + disable_focus_events + disable_mouse + disable_kitty_kbd + disable_clipboard_paste_events + disable_bracketed_paste + show_cursor + cursorResetSeq + leave_alt);
   terminalSetUp = false;
 }
 
@@ -2775,6 +2790,11 @@ async function main(): Promise<void> {
     if (!running) return;
     const events = parseInput(str);
     for (const ev of events) {
+      if (ev.type === "focus-in" || ev.type === "focus-out") {
+        presence.focus(ev.type === "focus-in");
+        continue;
+      }
+      if (ev.type !== "modifiers") presence.input();
       if (ev.type === "mouse") {
         handleMouse(ev);
       } else if (ev.type === "modifiers") {

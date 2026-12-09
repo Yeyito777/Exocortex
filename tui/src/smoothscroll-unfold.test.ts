@@ -13,7 +13,7 @@ import type { DisplayEntry } from "./protocol";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { captureRender, glides } from "./testhelpers/smoothframes";
 
-// Showing folded work (Ctrl+O, Ctrl+I) drops the loaded history above the
+// Showing folded work (Ctrl+I, Ctrl+Shift+I) drops the loaded history above the
 // view; folding it again must land where it was, at once: no history missing
 // above the live turn (which then sat at the top of the pane), no older pages
 // gliding in under it a round trip later (st mode 2032).
@@ -128,7 +128,7 @@ function answer(owner: Owner, request: Owner["requests"][number]): void {
 }
 
 /** A key, then what main.ts does after it: the fetches it needs, older history if due. */
-function press(owner: Owner, key: "ctrl-o" | "ctrl-i"): void {
+function press(owner: Owner, key: "ctrl-i" | "ctrl-shift-i"): void {
   handleFocusedKey({ type: key }, owner.state);
   requestElidedBlocksIfNeeded(owner.state, owner.daemon);
   if (olderHistoryDue(owner.state)) beginOlderHistoryLoad(owner.state, 15);
@@ -146,8 +146,8 @@ afterEach(() => {
 });
 
 describe("folding shown work back", () => {
-  for (const key of ["ctrl-o", "ctrl-i"] as const) {
-    test(`${key === "ctrl-o" ? "Ctrl+O" : "Ctrl+I"} closed at the bottom of a live turn lands at the bottom at once`, () => {
+  for (const key of ["ctrl-i", "ctrl-shift-i"] as const) {
+    test(`${key === "ctrl-i" ? "Ctrl+I" : "Ctrl+Shift+I"} closed at the bottom of a live turn lands at the bottom at once`, () => {
       const owner = ownerConversation();
       const { state } = owner;
       frames(state);
@@ -180,7 +180,7 @@ describe("folding shown work back", () => {
     const before = pane(state);
     const loaded = state.messages.length;
 
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(owner.requests).toHaveLength(1);
     expect(state.showTurnWork).toBe(false);
     expect(state.messages).toHaveLength(loaded);
@@ -189,7 +189,7 @@ describe("folding shown work back", () => {
     expect(pane(state)).toEqual(before);
 
     // A second press cancels: the reply fills the work in, the view stays folded.
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     answer(owner, owner.requests[0]!);
     expect(state.showTurnWork).toBe(false);
     expect(state.messages).toHaveLength(loaded);
@@ -202,17 +202,17 @@ describe("folding shown work back", () => {
     const { state } = owner;
     frames(state);
     const before = pane(state);
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     answer(owner, owner.requests[0]!);
     expect(state.showTurnWork).toBe(true);
     expect(glides(frames(state))).toEqual([]);
     expect(pane(state).at(-1)).toBe(before.at(-1));
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(glides(frames(state))).toEqual([]);
     expect(pane(state)).toEqual(before);
   });
 
-  test("scrolled up, Ctrl+O on and off keeps the first row in view and the history above it", () => {
+  test("scrolled up, Ctrl+I on and off keeps the first row in view and the history above it", () => {
     const owner = ownerConversation(false);
     const { state } = owner;
     frames(state);
@@ -221,7 +221,7 @@ describe("folding shown work back", () => {
     const before = pane(state);
     const loaded = state.messages.length;
 
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     for (let i = 0; i < 4 && owner.requests.length > 0 && !state.showTurnWork; i++) answer(owner, owner.requests.at(-1)!);
     expect(state.showTurnWork).toBe(true);
     expect(glides(frames(state))).toEqual([]);
@@ -231,7 +231,7 @@ describe("folding shown work back", () => {
     frames(state);
     expect(pane(state)[0]).toBe(before[0]);
 
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(state.messages).toHaveLength(loaded);
     expect(glides(frames(state))).toEqual([]);
     expect(pane(state)).toEqual(before);
@@ -244,14 +244,14 @@ describe("folding shown work back", () => {
     state.scrollOffset = 30;
     frames(state);
     const before = pane(state);
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     for (let i = 0; i < 4 && !state.showTurnWork; i++) answer(owner, owner.requests.at(-1)!);
     expect(state.showTurnWork).toBe(true);
     frames(state);
-    // The work below the view is still being fetched when Ctrl+O folds it.
+    // The work below the view is still being fetched when Ctrl+I folds it.
     const late = owner.requests.at(-1)!;
     expect(state.elidedBlocksRequestId).toBe(late.reqId);
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(glides(frames(state))).toEqual([]);
     expect(pane(state)).toEqual(before);
     answer(owner, late);
@@ -264,7 +264,7 @@ describe("folding shown work back", () => {
     const owner = ownerConversation();
     const { state } = owner;
     frames(state);
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(state.historyTrimmedAboveView).not.toBeNull();
     // Scrolling up while unfolded paged older history back in, in full.
     const page: Message[] = [
@@ -275,7 +275,7 @@ describe("folding shown work back", () => {
     state.historyStartIndex -= 2;
     state.historyStartBlockIndex = 0;
     const loaded = state.messages.length;
-    press(owner, "ctrl-o");
+    press(owner, "ctrl-i");
     expect(state.showTurnWork).toBe(false);
     expect(state.historyTrimmedAboveView).toBeNull();
     expect(state.messages).toHaveLength(loaded);
@@ -287,7 +287,7 @@ describe("folding shown work back", () => {
       const owner = ownerConversation();
       const { state } = owner;
       frames(state);
-      press(owner, "ctrl-o");
+      press(owner, "ctrl-i");
       state.scrollOffset = offset;
       frames(state);
       const top = pane(state)[0];

@@ -235,6 +235,7 @@ export function handleMessageComplete(event: Extract<Event, { type: "message_com
     state.pendingAI.metadata!.tokens = event.tokens;
     if (event.generationThroughput !== undefined) state.pendingAI.metadata!.generationThroughput = event.generationThroughput;
     if (event.billing) state.pendingAI.metadata!.billing = event.billing;
+    if (event.ownerReply !== undefined) state.pendingAI.metadata!.ownerReply = event.ownerReply;
     state.messages.push(state.pendingAI);
     clearPendingAI(state);
   }
@@ -418,5 +419,5 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
 }
 
 export function handleSystemMessage(event: Extract<Event, { type: "system_message" }>, state: RenderState): void {
-  pushInlineSystemNotice(state, event.text, event.color, shouldReconcileInlineSystemNoticeOnStop(event));
+  pushInlineSystemNotice(state, event.text, event.color, shouldReconcileInlineSystemNoticeOnStop(event), event.metadata ?? null);
 }

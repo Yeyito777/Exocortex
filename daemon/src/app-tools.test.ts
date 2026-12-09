@@ -38,9 +38,11 @@ describe("app built-in tool vocabulary", () => {
     expect(resolveAppBuiltinTools("all", "openai", { ephemeral: true }).exocortexTools).not.toContain("chrono");
   });
 
-  test('"all" is what an ordinary conversation gets, with Claude Code keeping its full set', () => {
-    expect(resolveAppBuiltinTools("all", "openai")).toEqual({ exocortexTools: getConversationToolNames("openai") });
-    expect(resolveAppBuiltinTools("all", "anthropic")).toEqual({ exocortexTools: getConversationToolNames("anthropic") });
+  test('"all" is what an ordinary conversation gets, with Claude Code keeping its full set, but no message to the owner', () => {
+    const ordinary = (provider: "openai" | "anthropic") => getConversationToolNames(provider).filter(name => name !== "send_user_message");
+    expect(getConversationToolNames("openai")).toContain("send_user_message");
+    expect(resolveAppBuiltinTools("all", "openai")).toEqual({ exocortexTools: ordinary("openai") });
+    expect(resolveAppBuiltinTools("all", "anthropic")).toEqual({ exocortexTools: ordinary("anthropic") });
     expect(resolveAppBuiltinTools([], "anthropic")).toEqual({ exocortexTools: [], claudeCodeTools: [] });
   });
 });

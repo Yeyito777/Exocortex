@@ -173,3 +173,23 @@ test("present at a terminal: shown only; away with a push command: pushed to the
   expect(pushes).toEqual([expect.objectContaining({ convId: id, message: "two", attachmentPaths: [] })]);
   expect(conversations.get(id)!.messages.findLast(message => message.metadata?.kind === SENT_MESSAGE_KIND)?.metadata?.sent?.route).toBe("phone");
 });
+
+test("summaries say which conversations show as a chat: top-level ones, while owner chat is on", () => {
+  const parent = newConversation("summary-parent");
+  const child = newConversation("summary-child");
+  conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
+  expect(conversations.getSummary(parent)?.ownerChat).toBe(true);
+  expect(conversations.getSummary(child)?.ownerChat).toBeUndefined();
+  const listed = new Map(conversations.listSummaries().map(summary => [summary.id, summary]));
+  expect(listed.get(parent)?.ownerChat).toBe(true);
+  expect(listed.get(child)?.ownerChat).toBeUndefined();
+
+  mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
+  writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { enabled: false } }));
+  try {
+    expect(conversations.getSummary(parent)?.ownerChat).toBeUndefined();
+    expect(conversations.listSummaries().find(summary => summary.id === parent)?.ownerChat).toBeUndefined();
+  } finally {
+    rmSync(exocortexConfigPath(), { force: true });
+  }
+});

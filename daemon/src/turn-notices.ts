@@ -9,7 +9,7 @@
  * (folder-agents.ts), and a subagent's new parent after exo reparent. A
  * compaction can summarize a notice
  * away, so one still in effect is repeated after it. Clients do not show these
- * notices (MODEL_ONLY_NOTICE_KINDS); the folder agents one only under Ctrl+O.
+ * notices (MODEL_ONLY_NOTICE_KINDS); the folder agents one only under Ctrl+I.
  */
 
 import {

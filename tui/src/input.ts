@@ -16,7 +16,9 @@ export interface KeyEvent {
       | "ctrl-a" | "ctrl-b" | "ctrl-c" | "ctrl-d" | "ctrl-e" | "ctrl-f"
       | "ctrl-i" | "ctrl-j" | "ctrl-k" | "ctrl-l" | "ctrl-m" | "ctrl-n"
       | "ctrl-o" | "ctrl-p" | "ctrl-q" | "ctrl-r" | "ctrl-s" | "ctrl-u" | "ctrl-v" | "ctrl-w" | "ctrl-y"
-      | "ctrl-shift-e" | "ctrl-shift-o" | "ctrl-shift-r"
+      | "ctrl-shift-e" | "ctrl-shift-i" | "ctrl-shift-o" | "ctrl-shift-r"
+      /** Focus reporting (CSI ?1004h): the terminal window gained or lost focus. */
+      | "focus-in" | "focus-out"
       | "shift-enter"
       | "f14" | "f15" | "f16" | "f17" | "f18" | "f19"
       | "f20" | "f21" | "f22" | "f23" | "f24"
@@ -105,6 +107,7 @@ const CSI_U_MAP: Record<string, KeyEvent["type"]> = {
 
   // Modified keys — only distinguishable via CSI u
   "101;6": "ctrl-shift-e",   // Ctrl+Shift+E (e=101)
+  "105;6": "ctrl-shift-i",   // Ctrl+Shift+I (i=105)
   "111;6": "ctrl-shift-o",   // Ctrl+Shift+O (o=111)
   "114;6": "ctrl-shift-r",   // Ctrl+Shift+R (r=114)
   "13;2":  "shift-enter",    // Shift+Enter (CR=13, shift=2)
@@ -164,6 +167,7 @@ function csiUKeyType(keyCode: number, modifiers: number): KeyEvent["type"] | nul
     }
   }
   if (keyCode === 101 && modifiers === 6) return "ctrl-shift-e";
+  if (keyCode === 105 && modifiers === 6) return "ctrl-shift-i";
   if (keyCode === 111 && modifiers === 6) return "ctrl-shift-o";
   if (keyCode === 114 && modifiers === 6) return "ctrl-shift-r";
   return null;
@@ -267,6 +271,8 @@ function csiKeyType(number: number, modifiers: number, final: string): KeyEvent[
       case "H": return "home";
       case "F": return "end";
       case "Z": return "backtab";
+      case "I": return "focus-in";
+      case "O": return "focus-out";
     }
   }
   // Function keys F14-F16: CSI 1;2Q/R/S (Shift+F1/F2/F3 — st maps Ctrl+1/2/3).

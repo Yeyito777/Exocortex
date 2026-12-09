@@ -3185,7 +3185,7 @@ export class SqliteConversationStore implements ConversationRepository {
       const idFilter = ids ? ` AND t.tool_call_id IN (${sqlPlaceholders(ids.length)})` : "";
       // Do not join the resolved_message_blobs UNION view here. SQLite
       // materializes that compound view before applying this conversation's
-      // predicates, which turns an unwarmed Ctrl+O into a scan of every blob in
+      // predicates, which turns an unwarmed Ctrl+I into a scan of every blob in
       // the database. Point-join the local row/alias and its owner instead.
       return this.db.query<ToolOutputRow, string[]>(`
         SELECT t.tool_call_id,t.message_sequence,t.ordinal

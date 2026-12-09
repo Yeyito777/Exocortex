@@ -220,10 +220,10 @@ export function cliDelegationAutomation(
 
 export function createHandler(server: DaemonServer, options: HandlerOptions = {}): DaemonCommandHandler {
   const lifecycle = options;
+  // A client gone is a terminal the owner is no longer at (owner-chat.ts).
+  const stopPresence = typeof server.onClientClosed === "function" ? server.onClientClosed(client => forgetClientPresence(client.id)) : () => {};
   // App clients' commands wait for startup recovery like queued messages do (startQueueDelivery).
   const stopAppApi = configureAppApi(server, { holdUntilReady: options.holdQueueDeliveryUntilReady === true });
-  // A client gone is a terminal the owner is no longer at (owner-chat.ts).
-  if (typeof server.onClientClosed === "function") server.onClientClosed(client => forgetClientPresence(client.id));
   let videoPlayback: VideoPlayback | null = null;
   const videos = () => videoPlayback ??= new VideoPlayback({
     sendTo: (client, event) => server.sendTo(client, event),
@@ -4950,6 +4950,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     stop: async () => {
       await shutdownAppConversations();
       stopAppApi();
+      stopPresence();
       videoPlayback?.dispose();
       machineResources.dispose();
       resourcesBreakdown.dispose();
