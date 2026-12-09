@@ -185,10 +185,11 @@ Four depths, each a superset of the one before:
   marker covers it.
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
   message shows at once as an ordinary bubble and is queued with
-  `CHAT_SEND_TIMING` (`tui/src/queue.ts`), "message-end": it starts the next
-  turn when the running one ends. Flip that one constant to "next-turn" to
-  steer it into the running turn instead. A turn asleep in a long Chrono call
-  is woken either way, as before. If the daemon refuses it, the bubble stays,
+  `CHAT_SEND_TIMING` (`tui/src/queue.ts`), "next-turn" (the queue's "next
+  turn"): it steers into the running turn at its next boundary, so a quiet
+  turn it joins becomes his reply. Flip that one constant to "message-end" to
+  have it wait and start the next turn instead. A turn asleep in a long Chrono
+  call is woken either way, as before. If the daemon refuses it, the bubble stays,
   marked `✗ not delivered: <reason>`, and the text returns to an empty prompt.
   Ctrl+O's view keeps the queue rows, their timing and the choice.
 - Only conversations whose summary has `ownerChat: true` (top-level, not an

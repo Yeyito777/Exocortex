@@ -1590,6 +1590,11 @@ function handleSubmit(): void {
   sendDirectly(messageText, images);
 }
 
+/** A message sent without a queue prompt while a turn runs: the chat view's timing, else message end. */
+function streamingSendTiming(): QueueTiming {
+  return chatViewActive(state) ? CHAT_SEND_TIMING : "message-end";
+}
+
 function openPendingVoiceQueuePrompt(previewText: string): void {
   pendingVoiceQueuePrompt = true;
   openQueuePrompt(state, previewText);
@@ -1799,7 +1804,7 @@ function submitPendingVoiceTranscription(
     images,
     metadata: createMessageMetadata(startedAt, state.model),
   };
-  const queueTiming = options.queueTiming ?? (state.convId && isStreaming(state) ? "message-end" : undefined);
+  const queueTiming = options.queueTiming ?? (state.convId && isStreaming(state) ? streamingSendTiming() : undefined);
   const queuedMessage = queueTiming && state.convId
     ? { convId: state.convId, text: placeholderText, timing: queueTiming, images }
     : undefined;
@@ -1896,9 +1901,9 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
     removePendingVoiceEcho(submission);
     const queueId = randomUUID();
     if (visible) {
-      state.queuedMessages.push({ id: queueId, optimistic: true, convId: submission.convId, text: messageText, timing: "message-end", images: submission.images, source: "daemon", createdAt: Date.now() });
+      state.queuedMessages.push({ id: queueId, optimistic: true, convId: submission.convId, text: messageText, timing: streamingSendTiming(), images: submission.images, source: "daemon", createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}) });
     }
-    daemon.queueMessage(submission.convId, messageText, "message-end", submission.images, { queueId });
+    daemon.queueMessage(submission.convId, messageText, streamingSendTiming(), submission.images, { queueId });
     scheduleRender();
     return;
   }

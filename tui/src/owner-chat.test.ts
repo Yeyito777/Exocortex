@@ -302,7 +302,7 @@ describe("sending while a turn runs", () => {
     state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const result = confirmQueueMessage(state);
-    expect(result).toMatchObject({ action: "queue", timing: "message-end" });
+    expect(result).toMatchObject({ action: "queue", timing: "next-turn" });
     state.queuedMessages.push({ id: "auto", convId: state.convId!, text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
     const chat = rows(state);
     expect(chat.at(-1)).toContain("book the Copa one");
@@ -311,7 +311,7 @@ describe("sending while a turn runs", () => {
 
     // Ctrl+O: the queue as it was, with its timing.
     handleFocusedKey({ type: "ctrl-o" }, state);
-    expect(rows(state).some(row => row.includes("queued: message end"))).toBe(true);
+    expect(rows(state).some(row => /queued: (steer|next turn)/.test(row))).toBe(true);
   });
 
   test("a refused message stays on its bubble, marked, and goes back to an empty prompt", () => {

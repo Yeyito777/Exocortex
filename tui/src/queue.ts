@@ -217,12 +217,13 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
 
 /**
  * How the chat view sends while a turn runs (docs/owner-chat.md): as in a
- * messaging app, at once and without a choice. "message-end": his message
- * waits for the running turn to end and starts the next one. Flip to
- * "next-turn" to steer it into the running turn instead. (A turn asleep in a
- * long Chrono call is woken either way.) Ctrl+O's view still asks.
+ * messaging app, at once and without a choice. "next-turn" (the queue's
+ * "next turn"): his message steers into the running turn at its next
+ * boundary, and that turn's end becomes his reply. Flip to "message-end" to
+ * wait for the turn to end and start the next one instead. (A turn asleep in
+ * a long Chrono call is woken either way.) Ctrl+O's view still asks.
  */
-export const CHAT_SEND_TIMING: QueueTiming = "message-end";
+export const CHAT_SEND_TIMING: QueueTiming = "next-turn";
 
 export function removeQueuedMessageByReference(state: RenderState, message: QueuedMessage): boolean {
   const idx = state.queuedMessages.indexOf(message);
