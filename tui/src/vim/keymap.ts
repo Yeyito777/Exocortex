@@ -34,6 +34,7 @@ const KEYMAP: KeymapEntry[] = [
   { mode: "normal", context: "prompt", key: "G",  command: { type: "action", action: "scroll_bottom" } },
   { mode: "normal", context: "prompt", key: "ga", command: { type: "action", action: "open_accounts" } },
   { mode: "normal", context: "prompt", key: "gi", command: { type: "action", action: "open_instructions" } },
+  { mode: "normal", context: "prompt", key: "gp", command: { type: "action", action: "toggle_resources" } },
 
   // Chat message navigation (focuses history from the prompt)
   { mode: "normal", context: "prompt", key: "{",  command: { type: "action", action: "history_prev_message" } },
@@ -94,6 +95,7 @@ const KEYMAP: KeymapEntry[] = [
   { mode: "normal", context: "history", key: "G",  command: { type: "action", action: "history_G" } },
   { mode: "normal", context: "history", key: "ga", command: { type: "action", action: "open_accounts" } },
   { mode: "normal", context: "history", key: "gi", command: { type: "action", action: "open_instructions" } },
+  { mode: "normal", context: "history", key: "gp", command: { type: "action", action: "toggle_resources" } },
 
   // Message navigation
   { mode: "normal", context: "history", key: "{",  command: { type: "action", action: "history_prev_message" } },
@@ -117,6 +119,7 @@ const KEYMAP: KeymapEntry[] = [
   { mode: "normal", context: "sidebar", key: "G",  command: { type: "action", action: "scroll_bottom" } },
   { mode: "normal", context: "sidebar", key: "ga", command: { type: "action", action: "open_accounts" } },
   { mode: "normal", context: "sidebar", key: "gi", command: { type: "action", action: "open_instructions" } },
+  { mode: "normal", context: "sidebar", key: "gp", command: { type: "action", action: "toggle_resources" } },
   { mode: "normal", context: "sidebar", key: "d",  command: { type: "action", action: "delete" } },
   { mode: "normal", context: "sidebar", key: "m",  command: { type: "action", action: "mark" } },
   { mode: "normal", context: "sidebar", key: "M",  command: { type: "action", action: "toggle_unread" } },

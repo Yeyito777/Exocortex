@@ -2128,6 +2128,9 @@ function handleKey(key: KeyEvent): void {
     case "open_instructions":
       openInstructionsPicker(state, daemon);
       break;
+    case "toggle_resources":
+      toggleResourcesPanel(state, daemon);
+      break;
     case "quit":
       running = false;
       break;

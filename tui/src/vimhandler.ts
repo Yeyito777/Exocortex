@@ -276,6 +276,8 @@ function handleVimAction(action: string, state: RenderState): KeyResult {
       return { type: "open_accounts" };
     case "open_instructions":
       return { type: "open_instructions" };
+    case "toggle_resources":
+      return { type: "toggle_resources" };
     default:
       return { type: "handled" };
   }

@@ -1,9 +1,9 @@
 /**
- * Resources breakdown: clicking the status line's resources block opens a
- * card centred on the screen, like the Accounts screen, listing what uses the connected
- * daemon's machine (over /ssh, the remote's): conversations, units, apps and
- * processes, with their CPU share of the whole machine and resident memory,
- * heaviest first. It updates live from `resources_breakdown` events, which the
+ * Resources breakdown: clicking the status line's resources block (or g p in
+ * normal mode) opens a card centred on the screen, like the Accounts screen,
+ * listing what uses the connected daemon's machine (over /ssh, the remote's):
+ * conversations, units, apps and processes, with their CPU share of the whole
+ * machine and resident memory, heaviest first. It updates live from `resources_breakdown` events, which the
  * daemon sends only while the card is open.
  *
  * It opens at once at its full size with the last breakdown the TUI saw from
@@ -15,7 +15,7 @@
  *
  * A group with several processes opens to its heaviest (click, Enter, l/h).
  * The CPU and RAM headings choose the order (click, or Tab). The card owns
- * the keyboard: j/k move, Esc or q close. A click on the block or anywhere
+ * the keyboard: j/k move, Esc, q or g p close. A click on the block or anywhere
  * outside the card closes it too.
  */
 
@@ -54,6 +54,8 @@ export interface ResourcesPanelState {
   /** First content row shown. */
   scroll: number;
   layout: ResourcesPanelLayout | null;
+  /** The last key was g: a p next closes the card, as g p opened it. */
+  pendingG: boolean;
 }
 
 export interface ResourcesRequester {
@@ -119,6 +121,7 @@ export function openResourcesPanel(state: RenderState, daemon: ResourcesRequeste
     expanded: new Set(),
     scroll: 0,
     layout: null,
+    pendingG: false,
   };
 }
 
@@ -293,7 +296,8 @@ function revealSelected(panel: ResourcesPanelState): void {
 export function handleResourcesPanelKey(key: Readonly<KeyEvent>, panel: ResourcesPanelState): ResourcesPanelResult {
   if (key.type === "escape") return { type: "close" };
   const char = key.type === "char" ? key.char : undefined;
-  if (char === "q") return { type: "close" };
+  if (char === "q" || (char === "p" && panel.pendingG)) return { type: "close" };
+  panel.pendingG = char === "g";
   if (key.type === "tab") {
     panel.sort = panel.sort === "cpu" ? "memory" : "cpu";
     panel.scroll = 0;

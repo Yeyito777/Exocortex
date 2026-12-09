@@ -74,6 +74,7 @@ export type Action =
   // Screens
   | "open_accounts"
   | "open_instructions"
+  | "toggle_resources"
   // Sidebar navigation (from any panel)
   | "sidebar_next"
   | "sidebar_prev"

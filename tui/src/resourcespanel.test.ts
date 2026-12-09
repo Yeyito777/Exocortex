@@ -5,6 +5,8 @@ import { cursorZone, handleMouseEvent } from "./mouse";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { handleEvent } from "./events";
 import { centeredCard } from "./cardgeometry";
+import { handleFocusedKey } from "./focus";
+import type { KeyEvent } from "./input";
 import {
   closeResourcesPanel,
   formatBytes,
@@ -115,7 +117,53 @@ describe("resources block click", () => {
     expect(state.resourcesPanel).toBeNull();
     expect(daemon.calls).toEqual([true, true, false]);
   });
+});
 
+describe("g p", () => {
+  const key = (char: string): KeyEvent => ({ type: "char", char } as KeyEvent);
+
+  test("toggles the breakdown from prompt, history and sidebar normal mode; insert mode types it", () => {
+    const prompt = createInitialState();
+    handleFocusedKey({ type: "escape" }, prompt);
+    expect(handleFocusedKey(key("g"), prompt)).toEqual({ type: "handled" });
+    expect(handleFocusedKey(key("p"), prompt)).toEqual({ type: "toggle_resources" });
+    expect(prompt.vim.pendingKeys).toBe("");
+
+    const history = createInitialState();
+    history.chatFocus = "history";
+    history.vim.mode = "normal";
+    handleFocusedKey(key("g"), history);
+    expect(handleFocusedKey(key("p"), history)).toEqual({ type: "toggle_resources" });
+
+    const sidebar = createInitialState();
+    sidebar.sidebar.open = true;
+    sidebar.panelFocus = "sidebar";
+    sidebar.vim.mode = "normal";
+    handleFocusedKey(key("g"), sidebar);
+    expect(handleFocusedKey(key("p"), sidebar)).toEqual({ type: "toggle_resources" });
+
+    const typing = createInitialState();
+    handleFocusedKey(key("g"), typing);
+    expect(handleFocusedKey(key("p"), typing)).toEqual({ type: "handled" });
+    expect(typing.inputBuffer).toBe("gp");
+  });
+
+  test("closes the open card; g alone still goes to the top and a lone p does nothing", () => {
+    const state = baseState();
+    openResourcesPanel(state, fakeDaemon());
+    feed(state);
+    frame(state);
+    const panel = state.resourcesPanel!;
+    handleResourcesPanelKey(key("G"), panel);
+    expect(panel.selected).toBe("proc:Xorg");
+    expect(handleResourcesPanelKey(key("p"), panel)).toEqual({ type: "handled" });
+    expect(handleResourcesPanelKey(key("g"), panel)).toEqual({ type: "handled" });
+    expect(panel.selected).toBe("unit:rf-k1695");
+    expect(handleResourcesPanelKey(key("j"), panel)).toEqual({ type: "handled" });
+    expect(handleResourcesPanelKey(key("p"), panel)).toEqual({ type: "handled" });
+    handleResourcesPanelKey(key("g"), panel);
+    expect(handleResourcesPanelKey(key("p"), panel)).toEqual({ type: "close" });
+  });
 });
 
 describe("breakdown card", () => {
