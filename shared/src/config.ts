@@ -63,6 +63,15 @@ export interface OpenersConfig {
 
 export interface OpenAIProviderConfig {
   /**
+   * What runs OpenAI conversation turns. `native` (default): Exocortex's own
+   * Responses client and tools. `codex`: OpenAI's Codex CLI (app-server), its
+   * own agent loop and tools, pinned and in Exocortex's own Codex home
+   * (docs/codex-harness.md). Codex needs an API-key login.
+   */
+  harness?: "native" | "codex";
+  /** Path of the Codex CLI for the Codex harness; default the version pinned in daemon/package.json. */
+  codexBinary?: string;
+  /**
    * If true, an OpenAI usage_limit_reached 429 with a reset timestamp keeps the
    * stream open and retries when the usage window resets. Defaults to false.
    */

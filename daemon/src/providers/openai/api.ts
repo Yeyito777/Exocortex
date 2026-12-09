@@ -20,6 +20,7 @@ import { createOpenAIEventAccumulator, readOpenAIEventsForTest } from "./stream"
 import { connectOpenAIWebSocket, OpenAIWebSocketHttpError, type OpenAIWebSocketConnection } from "./websocket";
 import { OPENAI_USAGE_ACCOUNT_KEY_HEADER } from "./usage";
 import { recordApiKeyUsage } from "./api-key-usage";
+import { codexHandlesRequest, streamCodexMessage } from "./codex/api";
 import type { ProviderTurnSession, StreamCallbacks, StreamOptions, StreamResult } from "../types";
 
 /** The Responses endpoints, through the /proxy forwarder when OpenAI is proxied. */
@@ -1427,6 +1428,8 @@ export async function streamMessage(
   callbacks: StreamCallbacks,
   options: StreamOptions = {},
 ): Promise<StreamResult> {
+  // Conversation turns on Codex's own harness (docs/codex-harness.md).
+  if (codexHandlesRequest(model, options)) return streamCodexMessage(messages, model, callbacks, options);
   ({ model, options } = resolveOpenAIRequestSelection(model, options));
   const { signal } = options;
   const turnSession = isOpenAITurnSession(options.turnSession) ? options.turnSession : null;

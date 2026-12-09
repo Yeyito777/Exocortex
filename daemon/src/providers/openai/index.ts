@@ -4,6 +4,11 @@ import { ensureAuthenticated, hasConfiguredCredentials, login, logout, refreshTo
 import { FALLBACK_OPENAI_MODELS, fetchOpenAIModels } from "./models";
 import { clearUsage, consumeUsageReset, getLastUsage, handleUsageHeaders, refreshRemoteUsage, refreshUsage } from "./usage";
 import type { ProviderAdapter } from "../types";
+import { setOpenAIRunsOwnAgentLoop } from "@exocortex/shared/messages";
+import { usesCodexHarness } from "./codex/binary";
+
+// On the Codex harness, Codex runs OpenAI conversations' agent loop (docs/codex-harness.md).
+setOpenAIRunsOwnAgentLoop(usesCodexHarness);
 
 export const openaiProvider: ProviderAdapter = {
   id: "openai",

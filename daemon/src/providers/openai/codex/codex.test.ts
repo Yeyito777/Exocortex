@@ -1,0 +1,357 @@
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { SafetyConfig } from "@exocortex/shared/config";
+import { runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
+import type { ToolExecutor } from "../../../agent";
+import type { ApiMessage } from "../../../messages";
+import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
+import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
+import "../../catalog";
+import { codexHandlesRequest } from "./api";
+import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
+import { codexFingerprint, codexHistoryItems, planCodexPrompt, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
+import { codexHookOutput, codexToolDenial } from "./safety";
+import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
+import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
+import { codexEffort, codexServiceTier, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
+
+const FIXTURES = join(import.meta.dir, "test-fixtures");
+let dir: string;
+let wrapper: string;
+let requestLog: string;
+
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), "codex-test-"));
+  wrapper = join(dir, "codex");
+  writeFileSync(wrapper, `#!/bin/sh\nexec "${process.execPath}" "${join(FIXTURES, "fake-codex.ts")}" "$@"\n`);
+  chmodSync(wrapper, 0o755);
+});
+
+afterEach(() => {
+  setCodexServerFactoryForTest(null);
+  setCodexTurnWatchForTest(null);
+  setCodexHarnessForTest(null);
+  resetThreadHeadsForTest();
+  delete process.env.FAKE_CODEX_SCENARIO;
+  delete process.env.FAKE_CODEX_RESUME_FAIL;
+});
+
+function useFakeServer(scenario = "tools"): void {
+  requestLog = join(dir, `requests-${Math.random().toString(36).slice(2)}.jsonl`);
+  process.env.FAKE_CODEX_SCENARIO = scenario;
+  setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } }));
+}
+
+function requests(): { method: string; params: Record<string, unknown> }[] {
+  if (!existsSync(requestLog)) return [];
+  return readFileSync(requestLog, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
+}
+
+function replay(file: string, cb: Partial<StreamCallbacks> = {}) {
+  const rounds: ProviderRound[] = [];
+  const text: string[] = [];
+  const rates: number[] = [];
+  let now = 0;
+  const state = createCodexStreamState({
+    onText: chunk => { text.push(chunk); },
+    onThinking: () => {},
+    onProviderRound: round => { rounds.push(round); },
+    onGenerationRate: rate => { rates.push(rate); },
+    ...cb,
+  }, { cwd: "/work", threadId: "thread-x", fingerprint: "fp", model: "gpt-6.2-astra", accountKey: "api-key:test", now: () => now });
+  for (const line of readFileSync(join(FIXTURES, file), "utf8").trim().split("\n")) {
+    const message = JSON.parse(line) as { method: string; params: Record<string, unknown> & { emittedAtMs?: number } };
+    const item = message.params.item as { startedAtMs?: number; completedAtMs?: number } | undefined;
+    now = item?.completedAtMs ?? item?.startedAtMs ?? now + 1;
+    pushCodexNotification(state, message.method, message.params);
+  }
+  return { state, rounds, text, rates, result: finishCodexTurn(state) };
+}
+
+const toolDefs = [{ name: "chrono", description: "Scheduler.", input_schema: { type: "object", properties: {} } }];
+
+describe("Codex turn translation", () => {
+  test("a recorded turn becomes exec_command/host-tool rounds with resume marks, usage and rates", () => {
+    resetApiKeyUsageForTest();
+    const { rounds, text, rates, result } = replay("turn-tools.jsonl");
+    expect(rounds).toHaveLength(3);
+    expect(rounds[0].messages[0].content).toMatchObject([
+      { type: "text", text: "I’ll run the steps in order." },
+      { type: "tool_use", name: "exec_command", input: { cmd: "wc -l hello.txt", workdir: "/work" } },
+    ]);
+    expect(rounds[0].messages[1].content).toMatchObject([{ type: "tool_result", content: "2 hello.txt\n", is_error: false }]);
+    expect(rounds[2].messages[0].content).toMatchObject([{ type: "tool_use", name: "probe_tool" }]);
+    expect(rounds[2].messages[1].content).toMatchObject([{ type: "tool_result", content: "probe_tool says: PEACH-9" }]);
+    for (const round of rounds) expect(round.messages.at(-1)?.providerData?.codex).toMatchObject({ threadId: "thread-x", cwd: "/work", fingerprint: "fp" });
+    expect(text.join("")).toContain("PEACH-9");
+    expect(result.transcriptMessages).toHaveLength(1);
+    expect(result.assistantProviderData?.codex?.mark).toBeTruthy();
+    expect(result.accountedUsage).toEqual({ inputTokens: 55_965, cachedInputTokens: 41_852, cacheMissInputTokens: 14_101, outputTokens: 141, requests: 4 });
+    expect(result.inputTokens).toBe(14_104);
+    expect(rates.length).toBeGreaterThan(0);
+    for (const rate of rates) expect(rate).toBeLessThan(1000);
+    const spend = apiKeyUsage("api-key:test", "test").today;
+    expect(spend.requests).toBe(4);
+    expect(spend.unpricedRequests).toBe(0);
+    expect(spend.estimatedCostUsd).toBeGreaterThan(0);
+  });
+
+  test("a command left running holds its round open; a patch and the command close it together", () => {
+    const { rounds, result } = replay("turn-background.jsonl");
+    expect(rounds).toHaveLength(1);
+    const [assistant, user] = rounds[0].messages;
+    expect((assistant.content as { type: string; name?: string }[]).filter(block => block.type === "tool_use").map(block => block.name)).toEqual(["exec_command", "apply_patch"]);
+    expect(user.content).toMatchObject([
+      { type: "tool_result", content: "Success. Updated the following files:\nA /work/notes.md" },
+      { type: "tool_result", content: "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\ntick 6\n" },
+    ]);
+    expect(result.text).toContain("notes.md");
+  });
+
+  test("tool items map to Exocortex's OpenAI tool names", () => {
+    expect(unwrapShellCommand("/usr/bin/zsh -lc 'echo '\\''hi'\\'''")).toBe("echo 'hi'");
+    expect(unwrapShellCommand(`/bin/bash -lc "sed -i 's/a/b/' \\"x\\""`)).toBe(`sed -i 's/a/b/' "x"`);
+    expect(unwrapShellCommand("ls -la")).toBe("ls -la");
+    expect(codexToolCall({ type: "commandExecution", command: "/bin/zsh -lc 'a | b'", commandActions: [{ command: "a" }, { command: "b" }], cwd: "/w" })).toEqual({ name: "exec_command", input: { cmd: "a | b", workdir: "/w" } });
+    expect(patchText([
+      { path: "/w/new.txt", kind: { type: "add" }, diff: "one\ntwo\n" },
+      { path: "/w/old.txt", kind: { type: "update", move_path: null }, diff: "--- a/old.txt\n+++ b/old.txt\n@@ -1 +1 @@\n-x\n+y\n" },
+      { path: "/w/gone.txt", kind: { type: "delete" }, diff: "" },
+    ])).toBe("*** Begin Patch\n*** Add File: /w/new.txt\n+one\n+two\n*** Update File: /w/old.txt\n@@ -1 +1 @@\n-x\n+y\n*** Delete File: /w/gone.txt\n*** End Patch");
+    expect(codexToolResult({ type: "commandExecution", status: "completed", aggregatedOutput: "boom", exitCode: 2 })).toEqual({ output: "boom\n[exit code 2]", isError: true });
+    expect(codexToolResult({ type: "commandExecution", status: "declined", aggregatedOutput: "" }).isError).toBe(true);
+    expect(codexToolCall({ type: "webSearch", query: "codex" })).toEqual({ name: "WebSearch", input: { query: "codex" } });
+    expect(codexToolCall({ type: "agentMessage" })).toBeNull();
+  });
+});
+
+describe("Codex prompt planning", () => {
+  const cwd = "/work";
+  const mark = (threadId: string, value: string, fingerprint = "fp") => ({ codex: { threadId, mark: value, cwd, fingerprint } });
+
+  test("continues a thread from its head; anything else starts a new one with the whole history", () => {
+    const messages: ApiMessage[] = [
+      { role: "user", content: "one" },
+      { role: "assistant", content: [{ type: "text", text: "ok" }], providerData: mark("t1", "m1") },
+      { role: "user", content: "two" },
+    ];
+    setThreadHead("t1", "m1");
+    expect(planCodexPrompt(messages, cwd, "fp")).toEqual({ resume: mark("t1", "m1").codex, pending: [messages[2]] });
+    expect(planCodexPrompt(messages, "/elsewhere", "fp").resume).toBeNull();
+    expect(planCodexPrompt(messages, cwd, "other-instructions").resume).toBeNull();
+    setThreadHead("t1", "m2");
+    expect(planCodexPrompt(messages, cwd, "fp")).toEqual({ resume: null, pending: messages });
+  });
+
+  test("history goes in as Responses items without reasoning; trailing user messages are the turn's input", () => {
+    const pending: ApiMessage[] = [
+      { role: "user", content: "earlier" },
+      { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "exec_command", input: { cmd: "ls" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "a.txt" }] },
+      { role: "assistant", content: [{ type: "text", text: "There is a.txt." }], providerData: { openai: { reasoningItems: [{ id: "rs_1", encryptedContent: "x", summaries: [] }] } } },
+      { role: "user", content: [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==" } }] },
+    ];
+    const { history, input } = splitCodexPending(pending);
+    expect(history).toHaveLength(4);
+    expect(input).toEqual([
+      { type: "text", text: "look", text_elements: [] },
+      { type: "image", url: expect.stringMatching(/^data:image\/png;base64,/) },
+    ]);
+    const items = codexHistoryItems(history);
+    expect(items.map(item => item.type)).toEqual(["message", "function_call", "function_call_output", "message"]);
+    expect(splitCodexPending(pending.slice(0, 4)).input[0]).toMatchObject({ type: "text", text: expect.stringContaining("interrupted") });
+  });
+
+  test("instructions and host tools fingerprint the thread", () => {
+    expect(codexFingerprint("a", toolDefs)).toBe(codexFingerprint("a", toolDefs));
+    expect(codexFingerprint("a", toolDefs)).not.toBe(codexFingerprint("b", toolDefs));
+    expect(codexFingerprint("a", toolDefs)).not.toBe(codexFingerprint("a", []));
+  });
+});
+
+describe("Codex safety hook", () => {
+  const safety: SafetyConfig = { enabled: true, bash: [{ reason: "Not that repo.", patterns: ["*gh repo delete*exocortex*"] }], write: ["*/do-not-write/*"] };
+
+  test("refuses denied commands and patches, leaves host tools and the rest alone", () => {
+    expect(codexToolDenial({ tool_name: "Bash", tool_input: { command: "gh repo delete me/exocortex --yes" } }, safety)).toContain("Not that repo.");
+    expect(codexToolDenial({ tool_name: "Bash", tool_input: { command: "ls" } }, safety)).toBeNull();
+    expect(codexToolDenial({ tool_name: "apply_patch", tool_input: { command: "*** Begin Patch\n*** Add File: /x/do-not-write/a\n+1\n*** End Patch" }, cwd: "/x" }, safety)).not.toBeNull();
+    expect(codexToolDenial({ tool_name: "chrono", tool_input: {} }, safety)).toBeNull();
+    expect(JSON.parse(codexHookOutput("no"))).toEqual({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: "no" } });
+    expect(codexHookOutput(null)).toBe("");
+  });
+
+  test("the Codex home config keeps the key in memory, turns the replaced features off and installs the hook", () => {
+    const path = writeCodexConfig(join(dir, "config-home"));
+    const text = readFileSync(path, "utf8");
+    expect(text).toContain(`cli_auth_credentials_store = "ephemeral"`);
+    for (const feature of DISABLED_CODEX_FEATURES) expect(text).toContain(`${feature} = false`);
+    expect(text).toMatch(/\[agents\]\nenabled = false/);
+    expect(text).toContain("[[hooks.PreToolUse]]");
+    expect(text).toContain("hook.ts");
+  });
+});
+
+describe("Codex request routing and settings", () => {
+  test("only conversation turns with tools run on Codex, and only when the harness is on", () => {
+    const turn = { tools: toolDefs, tracking: { source: "conversation" as const, conversationId: "c1" } };
+    setCodexHarnessForTest(false);
+    expect(codexHandlesRequest("gpt-6.2-astra", turn)).toBe(false);
+    expect(runsOwnAgentLoop("openai")).toBe(false);
+    setCodexHarnessForTest(true);
+    expect(usesCodexHarness()).toBe(true);
+    expect(runsOwnAgentLoop("openai")).toBe(true);
+    expect(codexHandlesRequest("gpt-6.2-astra", turn)).toBe(true);
+    expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, tools: [] })).toBe(false);
+    expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, compaction: true })).toBe(false);
+    expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, preferHttp: true })).toBe(false);
+    expect(codexHandlesRequest("gpt-6.2-astra", { tools: toolDefs, tracking: { source: "title" as never, conversationId: "c1" } })).toBe(false);
+  });
+
+  test("Ultra is plain max; fast is priority; errors map to what Exocortex acts on", () => {
+    expect(codexEffort("ultra", "gpt-6.2-astra")).toBe("max");
+    expect(codexEffort("max", "gpt-6.2-astra")).toBe("max");
+    expect(codexEffort("low", "gpt-6.2-astra")).toBe("low");
+    expect(codexEffort(undefined, "gpt-6.2-astra")).toBeUndefined();
+    expect(codexServiceTier("fast", "gpt-6.2-astra")).toEqual({ wire: "priority", billing: "fast" });
+    expect(codexServiceTier(undefined, "gpt-6.2-astra")).toEqual({ wire: null, billing: "standard" });
+    expect(translateCodexError({ message: "bad key", codexErrorInfo: "unauthorized" })).toBeInstanceOf(AuthError);
+    expect(translateCodexError({ message: "spent", codexErrorInfo: "apiKeySpendLimitExceeded" })).toBeInstanceOf(NonRetryableProviderError);
+    expect(translateCodexError({ message: "long", codexErrorInfo: "contextWindowExceeded" })).toBeInstanceOf(ContextWindowProviderError);
+    expect(classifyNetworkFailure(translateCodexError({ message: "dropped", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }))).toBe("maybe_network");
+    expect(classifyNetworkFailure(translateCodexError({ message: "503", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } }))).toBeNull();
+  });
+
+  test("GPT-6.2 Astra and GPT-6.1 Terra are priced", () => {
+    expect(estimateApiKeyRequestCostUsd({ model: "gpt-6.2-astra", inputTokens: 100_000, cachedInputTokens: 0, cacheMissInputTokens: 0, outputTokens: 100_000, serviceTier: "standard" })).toBeCloseTo(4.8, 5);
+    expect(estimateApiKeyRequestCostUsd({ model: "gpt-6.1-terra", inputTokens: 100_000, cachedInputTokens: 0, cacheMissInputTokens: 0, outputTokens: 100_000, serviceTier: "standard" })).toBeCloseTo(0.6, 5);
+  });
+});
+
+describe("Codex turns on the app-server", () => {
+  const cwd = "/work";
+  function turnCallbacks(rounds: ProviderRound[], extra: Partial<StreamCallbacks> = {}): StreamCallbacks {
+    return { onText: () => {}, onThinking: () => {}, onProviderRound: round => { rounds.push(round); }, ...extra };
+  }
+  const executor: ToolExecutor = async calls => calls.map(call => ({ toolCallId: call.id, toolName: call.name, output: `ran ${call.name}`, isError: false }));
+
+  test("signs in with the key, trusts the hook, starts a thread and runs host tools through the executor", async () => {
+    useFakeServer();
+    const rounds: ProviderRound[] = [];
+    const result = await runCodexTurn("conv-1", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds), {
+      system: "Be brief.", tools: toolDefs, workingDirectory: cwd, toolExecutor: executor, effort: "ultra", serviceTier: "fast",
+    }, { apiKey: "sk-test", accountKey: null });
+    expect(result.text).toContain("Done: hi.");
+    expect(result.thinking).toBe("Wrapping up");
+    expect(rounds).toHaveLength(2);
+    expect(rounds[1].messages[1].content).toMatchObject([{ type: "tool_result", tool_use_id: "d1", content: "ran chrono" }]);
+    const sent = requests();
+    const methods = sent.map(r => r.method);
+    expect(methods.slice(0, 5)).toEqual(["initialize", "initialized", "hooks/list", "config/value/write", "account/login/start"]);
+    expect(sent.find(r => r.method === "account/login/start")?.params).toEqual({ type: "apiKey", apiKey: "sk-test" });
+    expect(sent.find(r => r.method === "config/value/write")?.params).toMatchObject({ keyPath: `hooks.state."hook-key".trusted_hash`, value: "hash-1" });
+    const start = sent.find(r => r.method === "thread/start")!.params;
+    expect(start).toMatchObject({ model: "gpt-6.2-astra", cwd, approvalPolicy: "never", sandbox: "danger-full-access", dynamicTools: [{ type: "function", name: "chrono" }] });
+    expect(String(start.developerInstructions)).toContain("Be brief.");
+    expect(sent.find(r => r.method === "turn/start")?.params).toMatchObject({ effort: "max", serviceTierForTurn: "priority", summary: "auto", input: [{ type: "text", text: "go" }] });
+    expect(methods).not.toContain("thread/inject_items");
+
+    // The next turn continues the same thread with only the new message.
+    const history: ApiMessage[] = [
+      { role: "user", content: "go" },
+      ...rounds.flatMap(round => round.messages),
+      ...result.transcriptMessages!,
+      { role: "user", content: "again" },
+    ];
+    const next = await runCodexTurn("conv-1", history, "gpt-6.2-astra", turnCallbacks([]), {
+      system: "Be brief.", tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+    }, { apiKey: "sk-test", accountKey: null });
+    expect(next.text).toContain("Done: hi.");
+    const after = requests();
+    expect(after.filter(r => r.method === "thread/start")).toHaveLength(1);
+    expect(after.filter(r => r.method === "account/login/start")).toHaveLength(1);
+    expect(after.filter(r => r.method === "turn/start").at(-1)?.params.input).toEqual([{ type: "text", text: "again", text_elements: [] }]);
+  }, 10_000);
+
+  test("a new thread gets earlier history injected, and a failed resume falls back to a new thread", async () => {
+    useFakeServer();
+    process.env.FAKE_CODEX_RESUME_FAIL = "1";
+    setThreadHead("lost-thread", "m1");
+    const messages: ApiMessage[] = [
+      { role: "user", content: "remember 7319" },
+      { role: "assistant", content: [{ type: "text", text: "noted" }], providerData: { codex: { threadId: "lost-thread", mark: "m1", cwd, fingerprint: codexFingerprint("", toolDefs) } } },
+      { role: "user", content: "what number?" },
+    ];
+    setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: "tools", FAKE_CODEX_RESUME_FAIL: "1" } }));
+    await runCodexTurn("conv-2", messages, "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { apiKey: "sk-test", accountKey: null });
+    const sent = requests();
+    expect(sent.map(r => r.method)).toContain("thread/resume");
+    const inject = sent.find(r => r.method === "thread/inject_items")!.params;
+    expect((inject.items as { type: string; role?: string }[]).map(item => `${item.type}:${item.role}`)).toEqual(["message:user", "message:assistant"]);
+    expect(sent.find(r => r.method === "turn/start")?.params.input).toEqual([{ type: "text", text: "what number?", text_elements: [] }]);
+  }, 10_000);
+
+  test("a queued message is steered in and joins after the round it arrived in", async () => {
+    useFakeServer("steer");
+    const queue: QueuedInput[] = [];
+    const listeners = new Set<() => void>();
+    const taken: QueuedInput[][] = [];
+    const order: string[] = [];
+    const rounds: ProviderRound[] = [];
+    const turn = runCodexTurn("conv-3", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds, {
+      onProviderRound: round => { rounds.push(round); order.push("round"); },
+      onQueuedInput: async inputs => { taken.push(inputs); order.push("queued"); return inputs.map(input => ({ role: "user", content: input.text })); },
+    }), {
+      tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+      queuedInput: { pending: () => queue, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); } },
+    }, { apiKey: "sk-test", accountKey: null });
+    const deadline = Date.now() + 3000;
+    while (!requests().some(r => r.method === "turn/start")) {
+      if (Date.now() > deadline) throw new Error("turn never started");
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(20);
+    queue.push({ id: "q1", text: "also say BANANA" });
+    for (const listener of listeners) listener();
+    const result = await turn;
+    expect(requests().find(r => r.method === "turn/steer")?.params).toMatchObject({ clientUserMessageId: "q1", input: [{ type: "text", text: "also say BANANA" }] });
+    expect(taken).toEqual([[{ id: "q1", text: "also say BANANA" }]]);
+    expect(order).toEqual(["round", "queued"]);
+    expect(result.text).toContain("BANANA");
+  }, 10_000);
+
+  test("aborting interrupts the turn, stops its commands and keeps what it did", async () => {
+    useFakeServer("hang");
+    const rounds: ProviderRound[] = [];
+    const controller = new AbortController();
+    const turn = runCodexTurn("conv-4", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds), {
+      tools: toolDefs, workingDirectory: cwd, toolExecutor: executor, signal: controller.signal,
+    }, { apiKey: "sk-test", accountKey: null });
+    const deadline = Date.now() + 3000;
+    while (!requests().some(r => r.method === "turn/start")) {
+      if (Date.now() > deadline) throw new Error("turn never started");
+      await Bun.sleep(5);
+    }
+    await Bun.sleep(30);
+    controller.abort();
+    await expect(turn).rejects.toThrow();
+    const methods = requests().map(r => r.method);
+    expect(methods).toContain("turn/interrupt");
+    expect(methods).toContain("thread/backgroundTerminals/clean");
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages.at(-1)?.providerData?.codex).toBeTruthy();
+    expect(rounds[0].messages[1].content).toMatchObject([{ type: "tool_result", is_error: true }]);
+  }, 10_000);
+
+  test("a failed turn reports retries and fails with the error Exocortex acts on", async () => {
+    useFakeServer("fail");
+    const retries: string[] = [];
+    await expect(runCodexTurn("conv-5", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks([], {
+      onRetry: (_attempt, _max, message) => { retries.push(message); },
+    }), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { apiKey: "sk-test", accountKey: null })).rejects.toBeInstanceOf(AuthError);
+    expect(retries).toEqual(["stream disconnected, retrying 1/5"]);
+  }, 10_000);
+});

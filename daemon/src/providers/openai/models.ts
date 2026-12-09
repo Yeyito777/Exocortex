@@ -19,6 +19,9 @@ const GPT_6_ASTRA_CONTEXT_TOKENS = 272_000;
 // context window. The public OpenAI API exposes a separate 1.05M window.
 const GPT_5_6_CODEX_CONTEXT_TOKENS = 372_000;
 const CODEX_SPARK_CONTEXT_TOKENS = 128_000;
+// Codex 0.175.0 catalog: GPT-6.2 Sol and GPT-6.1 Sol/Terra default to 500K
+// (GPT-6.2 Astra stays at 272K).
+const GPT_6_2_CODEX_CONTEXT_TOKENS = 500_000;
 
 const FALLBACK_OPENAI_EFFORTS: ReasoningEffortInfo[] = [
   { effort: "low", description: "Fast responses with lighter reasoning" },
@@ -62,6 +65,10 @@ function fallbackOpenAIModel(
 }
 
 export const FALLBACK_OPENAI_MODELS: ModelInfo[] = [
+  // Codex catalog 0.175.0 (2026-12-09): GPT-6.2 (Nov 17) and GPT-6.1 Terra.
+  fallbackOpenAIModel("gpt-6.2-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
+  fallbackOpenAIModel("gpt-6.2-sol", GPT_6_2_CODEX_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
+  fallbackOpenAIModel("gpt-6.1-terra", GPT_6_2_CODEX_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
   fallbackOpenAIModel("gpt-6-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
   // Codex 2026-09-29: Sol 6.1 shares Astra's effort menu, not Sol 6's "none" fallback.
   fallbackOpenAIModel("gpt-6.1-sol", DEFAULT_OPENAI_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
@@ -78,8 +85,11 @@ export const FALLBACK_OPENAI_MODELS: ModelInfo[] = [
   fallbackOpenAIModel("gpt-5.3-codex-spark", CODEX_SPARK_CONTEXT_TOKENS),
 ];
 
-const PRIMARY_OPENAI_MODEL_FAMILIES = ["gpt-6.1", "gpt-6", "gpt-5.6", "gpt-5.5", "gpt-5.4"] as const;
+const PRIMARY_OPENAI_MODEL_FAMILIES = ["gpt-6.2", "gpt-6.1", "gpt-6", "gpt-5.6", "gpt-5.5", "gpt-5.4"] as const;
 const PREFERRED_OPENAI_MODEL_ORDER = [
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
   "gpt-6-astra",
   "gpt-6.1-sol",
   "gpt-6-sol",
@@ -151,7 +161,13 @@ function isPreferredOpenAIModel(model: OpenAICodexModel, preferredFamily: Primar
   );
 }
 
+/** GPT-6.2 and GPT-6.1 Terra share GPT-6 Astra's effort menu and low default. */
+function isAstraLikeOpenAIModel(modelSlug: string): boolean {
+  return modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.1-sol" || modelSlug === "gpt-6.1-terra" || /^gpt-6\.2-/.test(modelSlug);
+}
+
 function preferredDefaultEffort(modelSlug: string, apiDefaultEffort: EffortLevel | undefined): EffortLevel {
+  if (isAstraLikeOpenAIModel(modelSlug)) return apiDefaultEffort ?? "low";
   if (modelSlug === "gpt-6.1-sol") return apiDefaultEffort ?? "low";
   if (modelSlug === "gpt-6-astra") return apiDefaultEffort ?? "low";
   if (modelSlug === "gpt-6-sol" || modelSlug === "gpt-6-luna") return "medium";
@@ -165,6 +181,7 @@ function preferredDefaultEffort(modelSlug: string, apiDefaultEffort: EffortLevel
 }
 
 function fallbackEffortsForModel(modelSlug: string): ReasoningEffortInfo[] {
+  if (isAstraLikeOpenAIModel(modelSlug)) return GPT_6_ASTRA_OPENAI_EFFORTS;
   if (modelSlug === "gpt-6.1-sol") return GPT_6_ASTRA_OPENAI_EFFORTS;
   if (modelSlug === "gpt-6-astra") return GPT_6_ASTRA_OPENAI_EFFORTS;
   if (modelSlug === "gpt-6-sol") return GPT_5_6_ULTRA_OPENAI_EFFORTS;
@@ -191,7 +208,8 @@ function supportedEffortsForModel(modelSlug: string, apiEfforts: ReasoningEffort
 }
 
 function fallbackContextWindow(modelSlug: string): number {
-  if (modelSlug === "gpt-6-astra") return GPT_6_ASTRA_CONTEXT_TOKENS;
+  if (modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.2-astra") return GPT_6_ASTRA_CONTEXT_TOKENS;
+  if (modelSlug === "gpt-6.2-sol" || modelSlug === "gpt-6.1-terra") return GPT_6_2_CODEX_CONTEXT_TOKENS;
   if (isOpenAIModelInFamily(modelSlug, "gpt-5.6")) return GPT_5_6_CODEX_CONTEXT_TOKENS;
   if (modelSlug === "gpt-5.3-codex-spark") return CODEX_SPARK_CONTEXT_TOKENS;
   return DEFAULT_OPENAI_CONTEXT_TOKENS;

@@ -213,6 +213,13 @@ function resumesGeminiSession(conv: Conversation): boolean {
   return conv.provider === "gemini" && conv.messages.some((message) => message.providerData?.gemini);
 }
 
+/** The same for an OpenAI conversation's Codex thread. */
+export const CODEX_TRIM_NOTE = "Codex resumes its own thread, which still holds the trimmed content. Use /compact to shrink its context.";
+
+function resumesCodexThread(conv: Conversation): boolean {
+  return conv.provider === "openai" && conv.messages.some((message) => message.providerData?.codex);
+}
+
 function trimInPlace(conv: Conversation, mode: TrimMode, count: number): TrimConversationResult {
   switch (mode) {
     case "messages":
@@ -234,5 +241,6 @@ export function trimConversationInPlace(conv: Conversation, mode: TrimMode, coun
   const result = trimInPlace(conv, mode, count);
   if (result.changed && resumesClaudeCodeSession(conv)) return { ...result, message: `${result.message}\n${CLAUDE_CODE_TRIM_NOTE}` };
   if (result.changed && resumesGeminiSession(conv)) return { ...result, message: `${result.message}\n${GEMINI_TRIM_NOTE}` };
+  if (result.changed && resumesCodexThread(conv)) return { ...result, message: `${result.message}\n${CODEX_TRIM_NOTE}` };
   return result;
 }

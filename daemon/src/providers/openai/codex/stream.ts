@@ -1,0 +1,593 @@
+/**
+ * Translate a Codex turn's app-server notifications into Exocortex stream
+ * callbacks, rounds and a StreamResult.
+ *
+ * Codex runs the whole agent loop, its own tools included, so one Exocortex
+ * provider request spans many model calls. Text and reasoning summaries
+ * stream live; each Codex tool item becomes a tool_use → tool_result pair
+ * under the name Exocortex's own OpenAI tools use (a command is exec_command,
+ * a file change apply_patch), so history reads and replays like the native
+ * provider's. A round is handed to the agent loop (onProviderRound) once its
+ * last open item finishes, carrying the thread's resume mark (prompt.ts).
+ *
+ * A command Codex leaves running while the model goes on (a yielded
+ * exec_command) keeps its round open; results of items that finish meanwhile
+ * are held, so the round's tool results follow its tool calls in one message.
+ *
+ * Every model request reports its usage (thread/tokenUsage/updated `last`):
+ * each is counted against the API key as the native provider counts its own
+ * requests, and the sum is the turn's accountedUsage.
+ */
+
+import { randomUUID } from "node:crypto";
+import type { ApiContentBlock, ApiMessage, ImageRef } from "../../../messages";
+import { chronoCallPresentation } from "../../../tools/chrono";
+import { summarizeTool } from "../../../tools/registry";
+import { resolveToolCallPresentationFromCache } from "../../../helper-tool-manifest";
+import { takeHostToolAttachments } from "../../anthropic/host-tool-attachments";
+import type { ContentBlock, ProviderRound, StreamCallbacks, StreamResult } from "../../types";
+import { recordApiKeyUsage } from "../api-key-usage";
+import { setThreadHead } from "./prompt";
+import type { CodexAssistantProviderData } from "./types";
+
+type Json = Record<string, unknown>;
+
+export type CodexBillingTier = "standard" | "fast" | "ultrafast";
+
+export interface CodexStreamState {
+  callbacks: StreamCallbacks;
+  cwd: string;
+  threadId: string;
+  fingerprint: string;
+  model: string;
+  /** API-key ledger account (api-key-usage.ts); null counts nothing. */
+  accountKey: string | null;
+  billingTier: CodexBillingTier;
+  conversationId?: string;
+  blocks: ContentBlock[];
+  messages: ApiMessage[];
+  /** Results of finished items held until the round's last open item finishes. */
+  heldResults: ApiContentBlock[];
+  pendingText: string;
+  pendingThinking: string;
+  /** Item the streaming text/thinking block belongs to. */
+  textItem: string | null;
+  thinkingItem: string | null;
+  /** What each agentMessage/reasoning item streamed, to complete it from item/completed. */
+  streamed: Map<string, string>;
+  openToolUses: Set<string>;
+  toolNames: Map<string, string>;
+  /** Partial command output, by item. */
+  commandOutput: Map<string, string>;
+  /** Host tool results Exocortex produced, by call id, for the item that closes them. */
+  hostResults: Map<string, { output: string; isError: boolean }>;
+  usage: { inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens: number; outputTokens: number; requests: number };
+  committedOutputTokens: number;
+  /** Prompt size of the latest model request. */
+  contextTokens?: number;
+  lastMark: string | null;
+  done: boolean;
+  now: () => number;
+  lastUpdateAt: number;
+  /** When the model request now running started (generation rate). */
+  requestStartedAt: number | null;
+  lastUsageAt: number;
+  lastToolDoneAt: number;
+  /** A cancel is in flight: items it stops read as interrupted. */
+  cancelling: boolean;
+  /** Called after each committed round. */
+  onRoundCommitted?: () => void;
+}
+
+export interface CodexStreamStateOptions {
+  cwd: string;
+  threadId: string;
+  fingerprint: string;
+  model: string;
+  accountKey: string | null;
+  billingTier?: CodexBillingTier;
+  conversationId?: string;
+  now?: () => number;
+}
+
+export function createCodexStreamState(callbacks: StreamCallbacks, options: CodexStreamStateOptions): CodexStreamState {
+  const now = options.now ?? Date.now;
+  const start = now();
+  return {
+    callbacks,
+    cwd: options.cwd,
+    threadId: options.threadId,
+    fingerprint: options.fingerprint,
+    model: options.model,
+    accountKey: options.accountKey,
+    billingTier: options.billingTier ?? "standard",
+    ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+    blocks: [],
+    messages: [],
+    heldResults: [],
+    pendingText: "",
+    pendingThinking: "",
+    textItem: null,
+    thinkingItem: null,
+    streamed: new Map(),
+    openToolUses: new Set(),
+    toolNames: new Map(),
+    commandOutput: new Map(),
+    hostResults: new Map(),
+    usage: { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, requests: 0 },
+    committedOutputTokens: 0,
+    lastMark: null,
+    done: false,
+    now,
+    lastUpdateAt: start,
+    requestStartedAt: start,
+    lastUsageAt: start,
+    lastToolDoneAt: 0,
+    cancelling: false,
+  };
+}
+
+function asRecord(value: unknown): Json | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value as Json : null;
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function num(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+}
+
+function pushMessageContent(state: CodexStreamState, role: ApiMessage["role"], block: ApiContentBlock): void {
+  const last = state.messages.at(-1);
+  if (last && last.role === role && Array.isArray(last.content)) last.content.push(block);
+  else state.messages.push({ role, content: [block] });
+}
+
+/** Close the streaming text/thinking block into the record. */
+function flushPending(state: CodexStreamState): void {
+  if (state.pendingThinking) {
+    const text = state.pendingThinking;
+    state.pendingThinking = "";
+    state.blocks.push({ type: "thinking", text, signature: "" });
+    pushMessageContent(state, "assistant", { type: "thinking", thinking: text, signature: "" });
+  }
+  state.thinkingItem = null;
+  if (state.pendingText) {
+    const text = state.pendingText;
+    state.pendingText = "";
+    state.blocks.push({ type: "text", text });
+    pushMessageContent(state, "assistant", { type: "text", text });
+  }
+  state.textItem = null;
+}
+
+function streamText(state: CodexStreamState, itemId: string, text: string): void {
+  if (!text) return;
+  if (state.pendingThinking || (state.textItem !== null && state.textItem !== itemId)) flushPending(state);
+  if (!state.pendingText) state.callbacks.onBlockStart?.("text");
+  state.textItem = itemId;
+  state.pendingText += text;
+  state.streamed.set(itemId, (state.streamed.get(itemId) ?? "") + text);
+  state.callbacks.onText(text);
+}
+
+function streamThinking(state: CodexStreamState, itemId: string, text: string): void {
+  if (!text) return;
+  if (state.pendingText || (state.thinkingItem !== null && state.thinkingItem !== itemId)) flushPending(state);
+  if (!state.pendingThinking) state.callbacks.onBlockStart?.("thinking");
+  state.thinkingItem = itemId;
+  state.pendingThinking += text;
+  state.streamed.set(itemId, (state.streamed.get(itemId) ?? "") + text);
+  state.callbacks.onThinking(text);
+}
+
+/** Complete an item's text from its final copy: what the deltas did not carry. */
+function completeStreamed(state: CodexStreamState, itemId: string, full: string, stream: (text: string) => void): void {
+  const sent = state.streamed.get(itemId) ?? "";
+  if (full.startsWith(sent)) stream(full.slice(sent.length));
+  else if (!sent) stream(full);
+  state.streamed.delete(itemId);
+}
+
+function resumePoint(state: CodexStreamState): CodexAssistantProviderData {
+  const mark = randomUUID();
+  state.lastMark = mark;
+  setThreadHead(state.threadId, mark);
+  return { codex: { threadId: state.threadId, mark, cwd: state.cwd, fingerprint: state.fingerprint } };
+}
+
+/** Hand the finished tool round to the agent loop. */
+export function commitRound(state: CodexStreamState): void {
+  const onProviderRound = state.callbacks.onProviderRound;
+  releaseHeldResults(state);
+  if (!onProviderRound || state.messages.length === 0) return;
+  state.messages[state.messages.length - 1].providerData = resumePoint(state);
+  const round: ProviderRound = {
+    blocks: state.blocks,
+    messages: state.messages,
+    outputTokens: state.usage.outputTokens - state.committedOutputTokens,
+    ...(state.contextTokens ? { inputTokens: state.contextTokens } : {}),
+  };
+  state.blocks = [];
+  state.messages = [];
+  state.committedOutputTokens = state.usage.outputTokens;
+  onProviderRound(round);
+  state.onRoundCommitted?.();
+}
+
+function releaseHeldResults(state: CodexStreamState): void {
+  if (state.heldResults.length === 0) return;
+  const held = state.heldResults;
+  state.heldResults = [];
+  for (const block of held) pushMessageContent(state, "user", block);
+}
+
+// ── Tool items ──────────────────────────────────────────────────────
+
+/** `zsh -lc '<command>'` (Codex runs commands through the user's login shell) as `<command>`. */
+export function unwrapShellCommand(command: string): string {
+  const match = /^(?:\S*\/)?(?:ba|z|da|k|fi)?sh\s+-l?c\s+([\s\S]+)$/.exec(command.trim());
+  if (!match) return command;
+  const quoted = match[1];
+  if (quoted.startsWith("'") && quoted.endsWith("'") && quoted.length >= 2) {
+    return quoted.slice(1, -1).replace(/'\\''/g, "'").replace(/'"'"'/g, "'");
+  }
+  if (quoted.startsWith("\"") && quoted.endsWith("\"") && quoted.length >= 2) {
+    return quoted.slice(1, -1).replace(/\\(["\\$`])/g, "$1");
+  }
+  return quoted;
+}
+
+function commandOf(item: Json): string {
+  const actions = Array.isArray(item.commandActions) ? item.commandActions as Json[] : [];
+  if (actions.length === 1 && typeof actions[0].command === "string") return actions[0].command;
+  return unwrapShellCommand(str(item.command) ?? "");
+}
+
+/** A file change as apply_patch text: what Exocortex's own apply_patch calls record. */
+export function patchText(changes: unknown): string {
+  const lines = ["*** Begin Patch"];
+  for (const raw of Array.isArray(changes) ? changes : []) {
+    const change = asRecord(raw);
+    if (!change) continue;
+    const path = str(change.path) ?? "";
+    const kind = asRecord(change.kind);
+    const diff = str(change.diff) ?? "";
+    const type = str(kind?.type) ?? str(change.kind) ?? "update";
+    if (type === "add") {
+      lines.push(`*** Add File: ${path}`);
+      const body = diff.endsWith("\n") ? diff.slice(0, -1) : diff;
+      if (body) lines.push(...body.split("\n").map(line => `+${line}`));
+    } else if (type === "delete") {
+      lines.push(`*** Delete File: ${path}`);
+    } else {
+      lines.push(`*** Update File: ${path}`);
+      const movedTo = str(kind?.move_path);
+      if (movedTo) lines.push(`*** Move to: ${movedTo}`);
+      // Codex gives a unified diff; its hunks are what apply_patch's own read like.
+      const hunks = diff.split("\n").filter(line => !line.startsWith("--- ") && !line.startsWith("+++ ") && !line.startsWith("diff --git") && !line.startsWith("index "));
+      while (hunks.length > 0 && hunks.at(-1) === "") hunks.pop();
+      lines.push(...hunks);
+    }
+  }
+  lines.push("*** End Patch");
+  return lines.join("\n");
+}
+
+function patchSummary(changes: unknown): string {
+  const lines: string[] = [];
+  for (const raw of Array.isArray(changes) ? changes : []) {
+    const change = asRecord(raw);
+    if (!change) continue;
+    const type = str(asRecord(change.kind)?.type) ?? "update";
+    lines.push(`${type === "add" ? "A" : type === "delete" ? "D" : "M"} ${str(change.path) ?? ""}`);
+  }
+  return lines.length > 0 ? `Success. Updated the following files:\n${lines.join("\n")}` : "Success.";
+}
+
+/** A Codex tool item as the tool call Exocortex records, or null for items that are not tool calls. */
+export function codexToolCall(item: Json): { name: string; input: Json } | null {
+  switch (item.type) {
+    case "commandExecution": {
+      const cwd = str(item.cwd);
+      return { name: "exec_command", input: { cmd: commandOf(item), ...(cwd ? { workdir: cwd } : {}) } };
+    }
+    case "fileChange":
+      return { name: "apply_patch", input: { input: patchText(item.changes) } };
+    case "dynamicToolCall":
+      return { name: str(item.tool) ?? "tool", input: asRecord(item.arguments) ?? {} };
+    case "mcpToolCall":
+      return { name: `${str(item.server) ?? "mcp"}__${str(item.tool) ?? "tool"}`, input: asRecord(item.arguments) ?? {} };
+    case "webSearch":
+      return { name: "WebSearch", input: { query: str(item.query) ?? "" } };
+    case "imageView":
+      return { name: "view_image", input: { path: str(item.path) ?? "" } };
+    default:
+      return null;
+  }
+}
+
+const INTERRUPTED_TOOL_OUTPUT = "Interrupted before this tool call finished.";
+const STILL_RUNNING_NOTE = "[Still running when the turn ended.]";
+
+function contentText(items: unknown): string {
+  const parts: string[] = [];
+  for (const raw of Array.isArray(items) ? items : []) {
+    const item = asRecord(raw);
+    if (item?.type === "inputText" && typeof item.text === "string") parts.push(item.text);
+    else if (item?.type === "inputImage") parts.push("[image]");
+  }
+  return parts.join("\n");
+}
+
+/** A finished tool item's result as Exocortex records it. */
+export function codexToolResult(item: Json, state?: Pick<CodexStreamState, "cancelling" | "commandOutput">): { output: string; isError: boolean } {
+  const status = str(item.status) ?? "completed";
+  const failed = status === "failed" || status === "declined";
+  switch (item.type) {
+    case "commandExecution": {
+      const id = str(item.id) ?? "";
+      const output = str(item.aggregatedOutput) ?? state?.commandOutput.get(id) ?? "";
+      const exitCode = typeof item.exitCode === "number" ? item.exitCode : null;
+      if (status === "declined") return { output: output || "Exocortex refused this command.", isError: true };
+      if (failed && state?.cancelling && exitCode === null) return { output: output ? `${output}\n${INTERRUPTED_TOOL_OUTPUT}` : INTERRUPTED_TOOL_OUTPUT, isError: true };
+      const code = exitCode !== null && exitCode !== 0 ? `${output && !output.endsWith("\n") ? "\n" : ""}[exit code ${exitCode}]` : "";
+      return { output: `${output}${code}` || (failed ? "The command failed." : ""), isError: failed || (exitCode !== null && exitCode !== 0) };
+    }
+    case "fileChange":
+      if (status === "declined") return { output: "Exocortex refused this change.", isError: true };
+      return failed ? { output: "The patch could not be applied.", isError: true } : { output: patchSummary(item.changes), isError: false };
+    case "dynamicToolCall":
+      return { output: contentText(item.contentItems) || (failed || item.success === false ? "The tool failed." : ""), isError: failed || item.success === false };
+    case "mcpToolCall": {
+      const error = asRecord(item.error);
+      if (error) return { output: str(error.message) ?? "The tool failed.", isError: true };
+      const result = asRecord(item.result);
+      const text = contentText((result?.content as unknown[] | undefined)?.map(part => {
+        const record = asRecord(part);
+        return record?.type === "text" ? { type: "inputText", text: record.text } : record;
+      }));
+      return { output: text || JSON.stringify(result ?? {}), isError: failed };
+    }
+    case "webSearch":
+      return { output: `Searched the web for: ${str(item.query) ?? ""}`, isError: failed };
+    case "imageView":
+      return { output: failed ? "The image could not be viewed." : "Viewed the image.", isError: failed };
+    default:
+      return { output: "", isError: failed };
+  }
+}
+
+function openTool(state: CodexStreamState, id: string, name: string, input: Json): void {
+  if (state.toolNames.has(id)) return;
+  flushPending(state);
+  const { label, detail } = summarizeTool(name, input, state.conversationId);
+  const summary = detail || label;
+  // Commands that run a tool by path render as that tool.
+  const bashStyles = resolveToolCallPresentationFromCache(name, input, state.cwd);
+  const presentation = { ...bashStyles, ...(name === "chrono" ? chronoCallPresentation(input) : undefined) };
+  const named = Object.keys(presentation).length > 0 ? { presentation } : {};
+  const shown = presentation.detail || summary;
+  state.toolNames.set(id, name);
+  state.openToolUses.add(id);
+  state.blocks.push({ type: "tool_call", id, name, input, summary: shown, ...named });
+  pushMessageContent(state, "assistant", { type: "tool_use", id, name, input, ...named });
+  state.callbacks.onToolCall?.({ type: "tool_call", toolCallId: id, toolName: name, input, summary: shown, ...named });
+}
+
+function closeTool(state: CodexStreamState, id: string, output: string, isError: boolean): void {
+  if (!state.openToolUses.delete(id)) return;
+  state.commandOutput.delete(id);
+  // Text written while the call ran comes before its result.
+  flushPending(state);
+  const toolName = state.toolNames.get(id) ?? "";
+  const images: ImageRef[] | undefined = takeHostToolAttachments(id);
+  const shown = images?.length ? { images } : {};
+  state.blocks.push({ type: "tool_result", toolUseId: id, toolName, output, isError, ...shown });
+  state.heldResults.push({ type: "tool_result", tool_use_id: id, content: output, is_error: isError, ...(images?.length ? { attachments: images } : {}) });
+  state.callbacks.onToolResult?.({ type: "tool_result", toolCallId: id, toolName, output, isError, ...shown });
+  if (state.openToolUses.size === 0) {
+    state.lastToolDoneAt = state.now();
+    commitRound(state);
+  }
+}
+
+// ── Notifications ───────────────────────────────────────────────────
+
+function noteRequestOutput(state: CodexStreamState): void {
+  // The first output of a model request: it started once the previous request
+  // ended and the tools that request ran had finished.
+  if (state.requestStartedAt === null) state.requestStartedAt = Math.max(state.lastUsageAt, state.lastToolDoneAt);
+}
+
+function handleItemStarted(state: CodexStreamState, item: Json): void {
+  const id = str(item.id) ?? "";
+  if (item.type === "agentMessage" || item.type === "reasoning") {
+    noteRequestOutput(state);
+    state.callbacks.onActivity?.();
+    return;
+  }
+  const call = codexToolCall(item);
+  if (!call) {
+    state.callbacks.onActivity?.();
+    return;
+  }
+  noteRequestOutput(state);
+  openTool(state, id, call.name, call.input);
+}
+
+function handleItemCompleted(state: CodexStreamState, item: Json): void {
+  const id = str(item.id) ?? "";
+  switch (item.type) {
+    case "agentMessage":
+      completeStreamed(state, id, str(item.text) ?? "", text => streamText(state, id, text));
+      if (state.textItem === id) flushPending(state);
+      return;
+    case "reasoning": {
+      const summary = Array.isArray(item.summary) ? (item.summary as unknown[]).filter((part): part is string => typeof part === "string").join("\n\n") : "";
+      completeStreamed(state, id, summary, text => streamThinking(state, id, text));
+      if (state.thinkingItem === id) flushPending(state);
+      return;
+    }
+    case "contextCompaction":
+      state.callbacks.onProviderCompaction?.({ trigger: "auto" });
+      return;
+  }
+  const call = codexToolCall(item);
+  if (!call) {
+    state.callbacks.onActivity?.();
+    return;
+  }
+  if (!state.toolNames.has(id)) openTool(state, id, call.name, call.input);
+  const host = state.hostResults.get(id);
+  state.hostResults.delete(id);
+  const result = host ?? codexToolResult(item, state);
+  closeTool(state, id, result.output, result.isError);
+}
+
+function handleUsage(state: CodexStreamState, params: Json): void {
+  const last = asRecord(asRecord(params.tokenUsage)?.last);
+  if (!last) return;
+  const inputTokens = num(last.inputTokens);
+  const cachedInputTokens = num(last.cachedInputTokens);
+  const cacheWriteInputTokens = num(last.cacheWriteInputTokens);
+  const outputTokens = num(last.outputTokens);
+  state.usage.inputTokens += inputTokens;
+  state.usage.cachedInputTokens += cachedInputTokens;
+  state.usage.cacheWriteInputTokens += cacheWriteInputTokens;
+  state.usage.outputTokens += outputTokens;
+  state.usage.requests += 1;
+  if (inputTokens > 0) state.contextTokens = inputTokens;
+  recordApiKeyUsage(state.accountKey, {
+    model: state.model,
+    inputTokens,
+    cachedInputTokens,
+    cacheMissInputTokens: cacheWriteInputTokens,
+    outputTokens,
+    serviceTier: state.billingTier,
+  });
+  const now = state.now();
+  const startedAt = state.requestStartedAt ?? Math.max(state.lastUsageAt, state.lastToolDoneAt);
+  if (outputTokens > 0 && now - startedAt >= 250) state.callbacks.onGenerationRate?.(outputTokens / ((now - startedAt) / 1000));
+  state.lastUsageAt = now;
+  state.requestStartedAt = null;
+}
+
+/** Feed one app-server notification for this turn's thread into the turn. */
+export function pushCodexNotification(state: CodexStreamState, method: string, params: Json): void {
+  if (state.done) return;
+  state.lastUpdateAt = state.now();
+  switch (method) {
+    case "item/agentMessage/delta":
+      noteRequestOutput(state);
+      streamText(state, str(params.itemId) ?? "", str(params.delta) ?? "");
+      return;
+    case "item/reasoning/summaryTextDelta":
+      noteRequestOutput(state);
+      streamThinking(state, str(params.itemId) ?? "", str(params.delta) ?? "");
+      return;
+    case "item/reasoning/summaryPartAdded": {
+      const itemId = str(params.itemId) ?? "";
+      if (state.thinkingItem === itemId && state.pendingThinking) streamThinking(state, itemId, "\n\n");
+      return;
+    }
+    case "item/commandExecution/outputDelta": {
+      const itemId = str(params.itemId) ?? "";
+      const delta = str(params.delta) ?? "";
+      if (delta) state.commandOutput.set(itemId, ((state.commandOutput.get(itemId) ?? "") + delta).slice(-200_000));
+      state.callbacks.onActivity?.();
+      return;
+    }
+    case "item/started": {
+      const item = asRecord(params.item);
+      if (item) handleItemStarted(state, item);
+      return;
+    }
+    case "item/completed": {
+      const item = asRecord(params.item);
+      if (item) handleItemCompleted(state, item);
+      return;
+    }
+    case "thread/tokenUsage/updated":
+      handleUsage(state, params);
+      state.callbacks.onActivity?.();
+      return;
+    default:
+      state.callbacks.onActivity?.();
+  }
+}
+
+/**
+ * Close the turn's still-open items: an interrupted turn's as interrupted,
+ * a finished turn's (a command left running) with its output so far.
+ */
+export function closeOpenTools(state: CodexStreamState, reason: "interrupted" | "ended"): void {
+  flushPending(state);
+  for (const id of [...state.openToolUses]) {
+    const partial = state.commandOutput.get(id) ?? "";
+    const host = state.hostResults.get(id);
+    const output = host?.output ?? (reason === "interrupted"
+      ? (partial ? `${partial}\n${INTERRUPTED_TOOL_OUTPUT}` : INTERRUPTED_TOOL_OUTPUT)
+      : (partial ? `${partial}\n${STILL_RUNNING_NOTE}` : STILL_RUNNING_NOTE));
+    closeTool(state, id, output, host?.isError ?? reason === "interrupted");
+  }
+}
+
+/**
+ * Keep what an interrupted or failed turn did. The thread holds it too, so
+ * the round gets a resume mark and the next turn continues the thread.
+ */
+export function commitInterruptedTurn(state: CodexStreamState): void {
+  if (state.done) return;
+  closeOpenTools(state, "interrupted");
+  flushPending(state);
+  if (state.messages.length > 0 && state.messages.at(-1)!.role === "assistant") commitRound(state);
+  state.done = true;
+}
+
+/**
+ * Take a steered message in: flush what streamed before it and commit a
+ * finished round, so the message joins the conversation after it.
+ */
+export function noteQueuedInputTaken(state: CodexStreamState): void {
+  flushPending(state);
+  if (state.openToolUses.size === 0 && state.messages.length > 0) commitRound(state);
+}
+
+/** turn/completed with status completed: close the turn. */
+export function finishCodexTurn(state: CodexStreamState): StreamResult {
+  closeOpenTools(state, "ended");
+  flushPending(state);
+  releaseHeldResults(state);
+  state.done = true;
+  if (state.messages.at(-1)?.role !== "assistant") state.messages.push({ role: "assistant", content: [] });
+  const final = state.messages[state.messages.length - 1];
+  final.providerData = resumePoint(state);
+  const text = state.blocks.filter(b => b.type === "text").map(b => (b as { text: string }).text).join("\n\n");
+  const thinking = state.blocks.filter(b => b.type === "thinking").map(b => (b as { text: string }).text).join("\n\n");
+  const usage = state.usage;
+  return {
+    text,
+    thinking,
+    stopReason: "stop",
+    blocks: state.blocks,
+    toolCalls: [],
+    transcriptMessages: state.messages,
+    ...(state.contextTokens ? { inputTokens: state.contextTokens } : {}),
+    ...(usage.requests > 0 ? { cachedInputTokens: usage.cachedInputTokens } : {}),
+    outputTokens: usage.outputTokens,
+    billingServiceTier: state.billingTier,
+    ...(usage.requests > 0 ? {
+      accountedUsage: {
+        inputTokens: usage.inputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        cacheMissInputTokens: usage.cacheWriteInputTokens,
+        outputTokens: usage.outputTokens,
+        requests: usage.requests,
+      },
+    } : {}),
+    assistantProviderData: final.providerData,
+  };
+}

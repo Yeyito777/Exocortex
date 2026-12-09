@@ -1,4 +1,4 @@
-import { fastModeServiceTier, isFastMode, type FastMode } from "@exocortex/shared/messages";
+import { fastModeServiceTier, isFastMode, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
 import { daybreakSelectionError } from "./providers/registry";
 /**
  * Command handler for exocortexd.
@@ -4471,18 +4471,20 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const scopedPromptOptions = conversation
           ? scopedSubagentPromptOptions(conversation, subagentMaxDepth)
           : null;
-        if (conversation?.provider === "anthropic" || conversation?.provider === "gemini") {
+        if (conversation && (conversation.provider === "anthropic" || conversation.provider === "gemini"
+            || (conversation.provider === "openai" && runsOwnAgentLoop("openai") && !getAppRecord(conversation.id)))) {
           const append = buildClaudeCodeSystemAppend({
             conversationInstructions: instructions ?? undefined,
             ...(scopedPromptOptions ?? {}),
           });
-          const agent = conversation.provider === "gemini" ? "The Antigravity CLI's" : "Claude Code's";
+          const agent = conversation.provider === "gemini" ? "The Antigravity CLI's" : conversation.provider === "openai" ? "Codex's" : "Claude Code's";
+          const appends = conversation.provider === "openai" ? "adding as developer instructions" : "appending";
           server.sendTo(client, {
             type: "system_prompt",
             reqId: cmd.reqId,
             systemPrompt: append
-              ? `${agent} own system prompt, with Exocortex appending:\n\n${append}`
-              : `${agent} own system prompt (Exocortex appends nothing).`,
+              ? `${agent} own system prompt, with Exocortex ${appends}:\n\n${append}`
+              : `${agent} own system prompt (Exocortex adds nothing).`,
           });
           break;
         }

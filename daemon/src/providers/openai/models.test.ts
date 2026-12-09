@@ -101,6 +101,9 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6-sol",
@@ -114,6 +117,17 @@ describe("OpenAI model selection", () => {
       "gpt-5.3-codex-spark",
     ]);
     expect(models[0]).toMatchObject({
+      id: "gpt-6.2-astra",
+      label: "GPT-6.2-Astra",
+      maxContext: 272_000,
+      defaultEffort: "low",
+      supportsImages: true,
+      supportsFastMode: true,
+    });
+    expect(models[0]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[1]).toMatchObject({ id: "gpt-6.2-sol", maxContext: 500_000, defaultEffort: "low" });
+    expect(models[2]).toMatchObject({ id: "gpt-6.1-terra", maxContext: 500_000, defaultEffort: "low" });
+    expect(models[3]).toMatchObject({
       id: "gpt-6-astra",
       label: "GPT-6-Astra",
       maxContext: 272_000,
@@ -121,19 +135,19 @@ describe("OpenAI model selection", () => {
       supportsImages: true,
       supportsFastMode: true,
     });
-    expect(models[0]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[4]).toMatchObject({
+    expect(models[3]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[7]).toMatchObject({
       id: "gpt-5.6-sol",
       maxContext: 372_000,
       defaultEffort: "medium",
       supportsImages: true,
     });
-    expect(models[4]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[5]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[6]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+    expect(models[7]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[8]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[9]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     expect(models.every(model => !model.id.startsWith("gpt-daybreak-"))).toBe(true);
-    expect(models[10]?.maxContext).toBe(128_000);
-    expect(models[10]?.supportsImages).toBe(false);
+    expect(models[13]?.maxContext).toBe(128_000);
+    expect(models[13]?.supportsImages).toBe(false);
   });
 
   test("does not re-add gpt-5.3-codex-spark when the Codex endpoint explicitly hides it", () => {
@@ -148,6 +162,9 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6-sol",
@@ -189,7 +206,7 @@ describe("OpenAI model selection", () => {
       },
     ]);
 
-    expect(models[0]).toEqual({
+    expect(models.find((model) => model.id === "gpt-6-astra")).toEqual({
       id: "gpt-6-astra",
       label: "GPT-6-Astra",
       maxContext: 272_000,
@@ -308,7 +325,10 @@ describe("OpenAI model selection", () => {
 
     expect(models.map((model) => model.id)).not.toContain("gpt-6");
     expect(models.map((model) => model.id)).not.toContain("gpt-5.6");
-    expect(models.map((model) => model.id).slice(0, 7)).toEqual([
+    expect(models.map((model) => model.id).slice(0, 10)).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6-sol",
@@ -375,6 +395,9 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.2-astra",
+      "gpt-6.2-sol",
+      "gpt-6.1-terra",
       "gpt-6-astra",
       "gpt-6.1-sol",
       "gpt-6-sol",

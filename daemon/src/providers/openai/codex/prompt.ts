@@ -1,0 +1,160 @@
+/**
+ * Map Exocortex history onto Codex app-server threads.
+ *
+ * Codex keeps each conversation as a thread it can resume, from its newest
+ * point only. Each committed tool round and finished turn records the thread
+ * and a fresh mark on its last message; `heads` remembers each thread's
+ * newest mark. A turn whose latest recorded mark is still its thread's head
+ * (same workspace, same instructions and host tools) continues that thread
+ * and sends only what came after. Anything else (an edit or rewind, another
+ * provider's turns before any Codex one, a new workspace, changed
+ * instructions) starts a new thread: the earlier history goes in as native
+ * Responses items (thread/inject_items), the trailing user messages as the
+ * turn's input.
+ */
+
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { dataDir } from "@exocortex/shared/paths";
+import type { ApiContentBlock, ApiMessage } from "../../../messages";
+import { log } from "../../../log";
+import { isValidImagePayload } from "../../../image-validation";
+import { trailingUserMessages } from "../../anthropic/prompt";
+import type { ToolDef } from "../../anthropic/host-tools";
+import { buildOpenAIInput, type OpenAIInputItem } from "../request";
+import type { CodexAssistantProviderData } from "./types";
+
+export type CodexResumePoint = CodexAssistantProviderData["codex"];
+
+export interface CodexPromptPlan {
+  resume: CodexResumePoint | null;
+  /** Messages the thread has not seen. */
+  pending: ApiMessage[];
+}
+
+/** Codex turn input (UserInput). */
+export type CodexUserInput =
+  | { type: "text"; text: string; text_elements: [] }
+  | { type: "image"; url: string };
+
+const HEADS_FILE = "codex-thread-heads.json";
+const MAX_HEADS = 2000;
+
+let heads: Map<string, string> | null = null;
+
+function headsPath(): string {
+  return join(dataDir(), HEADS_FILE);
+}
+
+function loadHeads(): Map<string, string> {
+  if (heads) return heads;
+  heads = new Map();
+  try {
+    if (existsSync(headsPath())) {
+      const parsed = JSON.parse(readFileSync(headsPath(), "utf8")) as Record<string, string>;
+      for (const [thread, mark] of Object.entries(parsed)) if (typeof mark === "string") heads.set(thread, mark);
+    }
+  } catch (error) {
+    log("warn", `codex: could not read ${headsPath()} (${error instanceof Error ? error.message : error}); threads start fresh`);
+  }
+  return heads;
+}
+
+/** Record `mark` as the newest point of `threadId`. */
+export function setThreadHead(threadId: string, mark: string): void {
+  const map = loadHeads();
+  map.delete(threadId);
+  map.set(threadId, mark);
+  while (map.size > MAX_HEADS) map.delete(map.keys().next().value!);
+  try {
+    mkdirSync(dirname(headsPath()), { recursive: true });
+    const tmp = `${headsPath()}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(map)));
+    renameSync(tmp, headsPath());
+  } catch (error) {
+    log("warn", `codex: could not save thread heads: ${error instanceof Error ? error.message : error}`);
+  }
+}
+
+export function threadHead(threadId: string): string | undefined {
+  return loadHeads().get(threadId);
+}
+
+/** For tests. */
+export function resetThreadHeadsForTest(): void {
+  heads = new Map();
+}
+
+/** What a thread is started with and keeps: its instructions and host tools. */
+export function codexFingerprint(system: string, tools: readonly ToolDef[]): string {
+  return createHash("sha256").update(system).update("\u0000").update(JSON.stringify(tools.map(t => [t.name, t.description, t.input_schema]))).digest("hex");
+}
+
+export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint?: string): CodexPromptPlan {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const data = messages[i].providerData?.codex;
+    if (!data) continue;
+    if (data.cwd !== cwd || (fingerprint !== undefined && data.fingerprint !== fingerprint) || threadHead(data.threadId) !== data.mark) break;
+    return { resume: data, pending: messages.slice(i + 1) };
+  }
+  return { resume: null, pending: messages };
+}
+
+/**
+ * History a new thread has not seen, as Responses items. Reasoning items are
+ * dropped (encrypted for the request that made them, and only a cache aid);
+ * OpenAI-native compaction checkpoints stay, since the thread runs on the
+ * same API key that wrote them.
+ */
+export function codexHistoryItems(history: ApiMessage[], options: { keepCompaction?: boolean } = {}): OpenAIInputItem[] {
+  if (history.length === 0) return [];
+  const keepCompaction = options.keepCompaction ?? true;
+  return buildOpenAIInput(history).flatMap((item): OpenAIInputItem[] => {
+    if (item.type === "reasoning" || item.type === "compaction_trigger" || item.type === "additional_tools") return [];
+    if (item.type === "compaction") {
+      if (!keepCompaction) return [];
+      return [{ type: "compaction", encrypted_content: item.encrypted_content }];
+    }
+    if (item.type === "message" && item.role === "assistant") {
+      const { id: _id, ...rest } = item;
+      return [rest];
+    }
+    if (item.type === "function_call") {
+      const { id: _id, ...rest } = item;
+      return [rest];
+    }
+    return [item];
+  });
+}
+
+const INTERRUPTED_TURN_PROMPT = "Your previous turn was interrupted before it finished, and anything it still had running was stopped. Continue where you left off.";
+
+function toInput(content: ApiMessage["content"]): CodexUserInput[] {
+  if (typeof content === "string") return content ? [{ type: "text", text: content, text_elements: [] }] : [];
+  const out: CodexUserInput[] = [];
+  for (const block of content as ApiContentBlock[]) {
+    if (block.type === "text" && block.text) out.push({ type: "text", text: block.text, text_elements: [] });
+    else if (block.type === "image" && block.source?.type === "base64" && isValidImagePayload(block.source.media_type, block.source.data)) {
+      out.push({ type: "image", url: `data:${block.source.media_type};base64,${block.source.data}` });
+    }
+  }
+  return out;
+}
+
+/** The pending history split into what goes in as history and the turn's own input. */
+export function splitCodexPending(pending: ApiMessage[]): { history: ApiMessage[]; input: CodexUserInput[] } {
+  const tail = trailingUserMessages(pending);
+  const history = pending.slice(0, pending.length - tail.length);
+  const input = tail.flatMap(message => toInput(message.content));
+  if (input.length === 0) input.push({ type: "text", text: INTERRUPTED_TURN_PROMPT, text_elements: [] });
+  return { history, input };
+}
+
+/** A queued message's text and images as turn input. */
+export function queuedCodexInput(text: string, images: { mediaType: string; base64: string }[] = []): CodexUserInput[] {
+  const out: CodexUserInput[] = [];
+  if (text) out.push({ type: "text", text, text_elements: [] });
+  for (const image of images) out.push({ type: "image", url: `data:${image.mediaType};base64,${image.base64}` });
+  return out;
+}

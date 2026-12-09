@@ -18,7 +18,7 @@ import { describeClientHost, runOnClientHost } from "../client-hosts";
 import * as convStore from "../conversations";
 import { announcedHost, CLIENT_HOST_NOTICE_KIND } from "../messages";
 import { toolTextSource } from "./tool-text";
-import { GEMINI_TOOL_CALL_MAX_MS } from "./chrono-limits";
+import { hostToolCallMaxMs } from "./chrono-limits";
 
 const DEFAULT_TIMEOUT_SECONDS = 600;
 
@@ -56,9 +56,11 @@ export const clientBash: Tool = {
     const cwd = getString(input, "cwd");
     const host = getString(input, "host")?.trim() || undefined;
     const conv = context?.conversationId ? convStore.get(context.conversationId) : undefined;
-    // The Antigravity CLI cancels a tool call after three minutes: end it first, with its output.
-    const geminiLimitSeconds = (context?.provider ?? conv?.provider) === "gemini" ? GEMINI_TOOL_CALL_MAX_MS / 1000 : null;
-    const timeoutSeconds = geminiLimitSeconds !== null ? Math.min(requestedSeconds, geminiLimitSeconds) : requestedSeconds;
+    // An agent CLI cancels a tool call after a few minutes (the Antigravity CLI three, Codex five): end it first, with its output.
+    const provider = context?.provider ?? conv?.provider;
+    const limitMs = hostToolCallMaxMs(provider);
+    const cliLimitSeconds = limitMs !== null ? limitMs / 1000 : null;
+    const timeoutSeconds = cliLimitSeconds !== null ? Math.min(requestedSeconds, cliLimitSeconds) : requestedSeconds;
     const outcome = await runOnClientHost({
       host,
       announced: conv ? announcedHost(conv.messages, CLIENT_HOST_NOTICE_KIND) : null,
@@ -72,10 +74,10 @@ export const clientBash: Tool = {
     const where = `${outcome.clientId} (${describeClientHost(outcome.host)})`;
     let output = formatCommandOutput(outcome.output, outcome.byteTruncated);
     if (outcome.timedOut) {
-      const geminiNote = geminiLimitSeconds !== null && timeoutSeconds < requestedSeconds
-        ? ` (a tool call in a Gemini turn ends within three minutes; run longer work in the background there, e.g. with nohup and a log file, and check on it)`
+      const cliNote = cliLimitSeconds !== null && timeoutSeconds < requestedSeconds
+        ? ` (a tool call in a ${provider === "gemini" ? "Gemini" : "Codex"} turn ends within ${provider === "gemini" ? "three" : "five"} minutes; run longer work in the background there, e.g. with nohup and a log file, and check on it)`
         : "";
-      output = `Error: command timed out after ${timeoutSeconds}s on ${where}${geminiNote}${output ? `\n${output}` : ""}`;
+      output = `Error: command timed out after ${timeoutSeconds}s on ${where}${cliNote}${output ? `\n${output}` : ""}`;
     } else if (outcome.error) {
       output = `Error on ${where}: ${outcome.error}${output ? `\n${output}` : ""}`;
     }

@@ -50,5 +50,7 @@ export function formatModelDisplayName(modelId: ModelId): string {
   if (modelId === "gpt-6-sol-daybreak") return "GPT-6-Sol-Daybreak";
   if (modelId === "gpt-6-luna") return "GPT-6-Luna";
   if (modelId === "gpt-daybreak-blue-latest") return "Daybreak Blue";
+  const sized = /^gpt-(\d+(?:\.\d+)*)-(astra|sol|terra|luna)$/.exec(modelId);
+  if (sized) return `GPT-${sized[1]}-${capitalizeFirst(sized[2])}`;
   return formatDeepSeekModelDisplayName(modelId) ?? formatClaudeModelDisplayName(modelId) ?? capitalizeFirst(modelId);
 }

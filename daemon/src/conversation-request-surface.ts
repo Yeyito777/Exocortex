@@ -75,7 +75,8 @@ function buildAppRequestSurface(conversation: Conversation, app: AppConversation
   if (base === "full") {
     // Exactly an ordinary conversation's prompt, with the app's text as its instructions.
     const conversationInstructions = [text, options.conversationInstructions].filter(Boolean).join("\n\n") || undefined;
-    system = runsOwnAgentLoop(provider)
+    // App conversations on OpenAI stay on the native provider (docs/codex-harness.md), never Codex's harness.
+    system = provider === "anthropic" || provider === "gemini"
       ? buildClaudeCodeSystemAppend({ conversationInstructions, includeExternalToolHints: true })
       : buildSystemPrompt({
         conversationInstructions,

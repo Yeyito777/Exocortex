@@ -1,0 +1,12 @@
+export interface CodexAssistantProviderData {
+  codex: {
+    /** Codex app-server thread that holds this point of the conversation. */
+    threadId: string;
+    /** Unique per committed point; the thread continues only from its newest (prompt.ts). */
+    mark: string;
+    /** Threads run in their workspace. */
+    cwd: string;
+    /** Instructions and host tools the thread was started with (a thread keeps them). */
+    fingerprint: string;
+  };
+}

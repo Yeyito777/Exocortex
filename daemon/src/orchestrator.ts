@@ -1,4 +1,4 @@
-import { fastModeServiceTier } from "@exocortex/shared/messages";
+import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/messages";
 /**
  * Streaming orchestration for exocortexd.
  *
@@ -11,6 +11,7 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
 import { log } from "./log";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
+import { planCodexPrompt } from "./providers/openai/codex/prompt";
 import { geminiUsageAvailability } from "./providers/gemini/usage";
 import { isDeepStrictEqual } from "node:util";
 import { prepareArchiveHashes } from "./conversation-loader";
@@ -83,7 +84,7 @@ import { connectivity as daemonConnectivity, type ConnectivityMonitor } from "./
 import { runWithNetworkWait } from "./network-wait";
 import { runWithProxyLinkWait, type ProxyLinkWaitDeps, type ProxyLinkWaitOptions } from "./proxy-link-wait";
 import { isUsageLimitError, runWithUsageLimitWait, UsageLimitedError, type UsageAvailability } from "./usage-limit-wait";
-import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, isAppConversation } from "./app-registry";
+import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, getAppRecord, isAppConversation } from "./app-registry";
 import { claudeProxyFallbackInMs, claudeUsageAvailability } from "./providers/anthropic/availability";
 import { isProviderProxied, providerProxyConnect, providerProxyRoute } from "./provider-proxy/route";
 import { classifyNetworkFailureMessage, ClaudeAccountFailoverError } from "./providers/errors";
@@ -1754,7 +1755,7 @@ async function orchestrateAdmittedAssistantTurn(
       const sizes = preTokens != null
         ? ` (${preTokens.toLocaleString("en-US")}${postTokens != null ? ` → ${postTokens.toLocaleString("en-US")}` : ""} tokens)`
         : "";
-      const text = `${conv.provider === "anthropic" ? "Claude Code" : conv.provider === "gemini" ? "The Antigravity CLI" : "The provider"} ${trigger === "manual" ? "compacted" : "automatically compacted"} its context${sizes}.`;
+      const text = `${conv.provider === "anthropic" ? "Claude Code" : conv.provider === "gemini" ? "The Antigravity CLI" : conv.provider === "openai" ? "Codex" : "The provider"} ${trigger === "manual" ? "compacted" : "automatically compacted"} its context${sizes}.`;
       log("info", `orchestrator: provider compaction for ${convId}: ${text}`);
       pushProviderNotice(text);
       if (postTokens != null) {
@@ -1965,6 +1966,8 @@ async function orchestrateAdmittedAssistantTurn(
     const claudeCodePrompt = manualCompaction ? null
       : conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory).pending
       : conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory).pending
+      : conv.provider === "openai" && runsOwnAgentLoop("openai") && !requestSurface.claudeCodeApp && !getAppRecord(convId)
+        ? planCodexPrompt(apiMessages, workingDirectory).pending
       : null;
     let projectedTokens = estimateContextTokens(claudeCodePrompt ?? apiMessages, conv.provider) + requestOverheadTokens;
     if (!claudeCodePrompt

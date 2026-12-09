@@ -14,7 +14,7 @@ import {
 import { onBackgroundTaskEnded, type CompletedConversationTask } from "../conversation-activity";
 import { checkChronoWaitTarget, chronoWaitTargetLabel, waitForChronoWaitTarget } from "../chrono-wait-targets";
 import { backgroundTaskWakeText } from "./chrono-output";
-import { CLAUDE_CODE_INLINE_CHRONO_MAX_MS, GEMINI_TOOL_CALL_MAX_MS } from "./chrono-limits";
+import { CLAUDE_CODE_INLINE_CHRONO_MAX_MS, GEMINI_TOOL_CALL_MAX_MS, hostToolCallMaxMs } from "./chrono-limits";
 import { parseDurationMs } from "@exocortex/shared/duration";
 import { LONG_CHRONO_SLEEP_THRESHOLD_MS, chronoCallLine, chronoCallLineText, chronoWhat } from "@exocortex/shared/chrono";
 import type { ToolCallPresentation } from "@exocortex/shared/messages";
@@ -66,16 +66,21 @@ export function setGeminiInlineChronoMaxForTest(ms: number | null): void {
   geminiInlineMaxMs = ms ?? GEMINI_TOOL_CALL_MAX_MS;
 }
 
-/** In a Gemini turn, how long one sleep or wait call may run before it returns to be called again. */
+/** In a Gemini or Codex turn, how long one sleep or wait call may run before it returns to be called again. */
 function geminiChunkMs(context: Parameters<Tool["execute"]>[1], requestedMs: number): number | null {
-  return context?.provider === "gemini" && requestedMs > geminiInlineMaxMs ? geminiInlineMaxMs : null;
+  const limit = context?.provider === "gemini" ? geminiInlineMaxMs : hostToolCallMaxMs(context?.provider);
+  return limit !== null && requestedMs > limit ? limit : null;
 }
 
-const GEMINI_CHUNK_NOTE = "A chrono call in a Gemini turn returns within three minutes, the Antigravity CLI's limit for a tool call.";
+function chunkNote(context: Parameters<Tool["execute"]>[1]): string {
+  return context?.provider === "gemini"
+    ? "A chrono call in a Gemini turn returns within three minutes, the Antigravity CLI's limit for a tool call."
+    : "A chrono call in a Codex turn returns within five minutes, Codex's limit for a tool call.";
+}
 
 function undeferrableLongChronoError(kind: "sleep" | "wait", context: Parameters<Tool["execute"]>[1]): string {
   if (runsOwnAgentLoop(context?.provider)) {
-    return `Chrono ${kind}s longer than ${formatElapsedDuration(CLAUDE_CODE_INLINE_CHRONO_MAX_MS)} cannot run inside a ${context?.provider === "gemini" ? "Gemini" : "Claude Code"} turn. Schedule a chrono wake with a message and end your turn.`;
+    return `Chrono ${kind}s longer than ${formatElapsedDuration(CLAUDE_CODE_INLINE_CHRONO_MAX_MS)} cannot run inside a ${context?.provider === "gemini" ? "Gemini" : context?.provider === "openai" ? "Codex" : "Claude Code"} turn. Schedule a chrono wake with a message and end your turn.`;
   }
   return `Chrono ${kind}s longer than five minutes must be the only tool call in a model provider round so the turn can be suspended safely. Call chrono ${kind} again by itself.`;
 }
@@ -276,7 +281,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
               status: "still_running",
               waited: formatElapsedDuration(Date.now() - startedAt),
               max_wait: maxWait,
-              next: `${GEMINI_CHUNK_NOTE} Call chrono wait again to keep waiting, with max_wait ${formatElapsedDuration(Math.max(1000, maxWaitMs - (Date.now() - startedAt)))} for the rest of this wait.`,
+              next: `${chunkNote(context)} Call chrono wait again to keep waiting, with max_wait ${formatElapsedDuration(Math.max(1000, maxWaitMs - (Date.now() - startedAt)))} for the rest of this wait.`,
             }),
             isError: false,
           };
@@ -356,7 +361,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
       if (chunkMs !== null) {
         const slept = Date.now() - startedAt;
         return {
-          output: `Slept ${formatElapsedDuration(slept)} of the requested ${formatElapsedDuration(durationMs)}. ${GEMINI_CHUNK_NOTE} Call chrono sleep again with duration ${formatElapsedDuration(Math.max(1000, durationMs - slept))} to sleep the rest.`,
+          output: `Slept ${formatElapsedDuration(slept)} of the requested ${formatElapsedDuration(durationMs)}. ${chunkNote(context)} Call chrono sleep again with duration ${formatElapsedDuration(Math.max(1000, durationMs - slept))} to sleep the rest.`,
           isError: false,
         };
       }
@@ -504,6 +509,8 @@ const WAKE_PROPERTIES = {
 const TEXT = toolTextSource("chrono", provider => ({
   longWaits: provider === "gemini"
     ? "Sleeps and waits run inside the call, which returns after at most 2m50s (the Antigravity CLI's limit for a tool call); a longer one says so, and you call it again to keep waiting."
+    : provider === "openai" && runsOwnAgentLoop(provider)
+    ? "Sleeps and waits run inside the call, which returns after at most 4m50s (Codex's limit for a tool call); a longer one says so, and you call it again to keep waiting."
     : runsOwnAgentLoop(provider)
     ? "Sleeps and waits of any practical length run inside the call."
     : "Sleeps and waits with limits longer than five minutes suspend the provider turn and resume it by replay on completion, timeout, or a user message.",

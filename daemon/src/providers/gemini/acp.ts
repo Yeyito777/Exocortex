@@ -42,6 +42,8 @@ export interface AcpProcessOptions {
   onNotification: AcpNotificationHandler;
   onRequest: AcpRequestHandler;
   onExit?: (code: number | null, stderrTail: string) => void;
+  /** The program's name in errors and logs; default "Antigravity CLI". */
+  label?: string;
 }
 
 const STDERR_TAIL_CHARS = 4000;
@@ -59,8 +61,10 @@ export class AcpProcess {
   private stderr = "";
   private closedError: Error | null = null;
   readonly exited: Promise<number>;
+  private readonly label: string;
 
   constructor(private readonly options: AcpProcessOptions) {
+    this.label = options.label ?? "Antigravity CLI";
     this.proc = Bun.spawn([options.binary, ...options.args], {
       cwd: options.cwd,
       env: options.env,
@@ -71,7 +75,7 @@ export class AcpProcess {
     void this.readStdout();
     void this.readStderr();
     this.exited = this.proc.exited.then((code) => {
-      this.fail(new AcpClosedError(`Antigravity CLI exited (code ${code})${this.stderrTail() ? `: ${this.stderrTail()}` : ""}`));
+      this.fail(new AcpClosedError(`${this.label} exited (code ${code})${this.stderrTail() ? `: ${this.stderrTail()}` : ""}`));
       options.onExit?.(code, this.stderrTail());
       return code;
     });
@@ -120,7 +124,7 @@ export class AcpProcess {
       this.proc.stdin.write(`${JSON.stringify(message)}\n`);
       this.proc.stdin.flush();
     } catch (error) {
-      this.fail(new AcpClosedError(`Antigravity CLI input closed: ${error instanceof Error ? error.message : String(error)}`));
+      this.fail(new AcpClosedError(`${this.label} input closed: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 
@@ -145,7 +149,7 @@ export class AcpProcess {
         }
       }
     } catch (error) {
-      log("warn", `gemini: reading Antigravity CLI output failed: ${error instanceof Error ? error.message : error}`);
+      log("warn", `${this.label}: reading its output failed: ${error instanceof Error ? error.message : error}`);
     }
   }
 
@@ -163,7 +167,7 @@ export class AcpProcess {
     try {
       message = JSON.parse(line) as Record<string, unknown>;
     } catch {
-      log("warn", `gemini: ignoring a non-JSON line from the Antigravity CLI: ${line.slice(0, 200)}`);
+      log("warn", `${this.label}: ignoring a non-JSON line: ${line.slice(0, 200)}`);
       return;
     }
     const method = typeof message.method === "string" ? message.method : null;
@@ -176,7 +180,7 @@ export class AcpProcess {
       try {
         this.options.onNotification(method, params);
       } catch (error) {
-        log("warn", `gemini: handling ${method} failed: ${error instanceof Error ? error.stack ?? error.message : error}`);
+        log("warn", `${this.label}: handling ${method} failed: ${error instanceof Error ? error.stack ?? error.message : error}`);
       }
       return;
     }

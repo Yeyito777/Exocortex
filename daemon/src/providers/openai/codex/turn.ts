@@ -1,0 +1,453 @@
+/**
+ * One conversation turn on Codex's own harness (docs/codex-harness.md).
+ *
+ * The turn runs on the conversation's Codex thread (prompt.ts picks it or
+ * starts a new one), in the conversation's workspace, with Codex's own system
+ * prompt and tools, Exocortex's instructions as developer instructions and
+ * Exocortex's host tools (exo, chrono, ...) as dynamic tools, which the turn's
+ * tool executor runs. Messages queued while it runs are steered into it
+ * (turn/steer); Codex takes them at its next model request. Every tool call of
+ * Codex passes Exocortex's safety hook (hook.ts).
+ */
+
+import { log } from "../../../log";
+import { createAbortError } from "../../../abort";
+import { connectivity } from "../../../connectivity";
+import type { ApiMessage, ModelId } from "../../../messages";
+import { hostToolDefs, hostToolServerInstructions, type ToolDef } from "../../anthropic/host-tools";
+import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachments";
+import { AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
+import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
+import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
+import { codexFingerprint, codexHistoryItems, planCodexPrompt, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
+import { getCodexServer, type CodexAppServer } from "./server";
+import { closeOpenTools, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
+
+type Json = Record<string, unknown>;
+
+export interface CodexTurnAuth {
+  apiKey: string;
+  /** API-key ledger account (api-key-usage.ts). */
+  accountKey: string | null;
+}
+
+/** How a running turn is watched (see the Gemini equivalent in ../../gemini/session.ts). */
+export interface CodexTurnWatch {
+  tickMs: number;
+  silentMs: number;
+  /** How long an interrupted turn may take to end before the turn stops waiting for it. */
+  cancelGraceMs: number;
+  /** A thread idle this long is unloaded from the app-server. */
+  idleUnloadMs: number;
+  isOnline(): boolean;
+}
+
+const DEFAULT_WATCH: CodexTurnWatch = {
+  tickMs: 15_000,
+  silentMs: 90_000,
+  cancelGraceMs: 15_000,
+  idleUnloadMs: 30 * 60_000,
+  isOnline: () => connectivity.isOnline(),
+};
+
+let watch: CodexTurnWatch = DEFAULT_WATCH;
+
+export function setCodexTurnWatchForTest(next: Partial<CodexTurnWatch> | null): void {
+  watch = next ? { ...DEFAULT_WATCH, ...next } : DEFAULT_WATCH;
+}
+
+/** Codex retries a dropped model stream itself this many times (its stream_max_retries default). */
+const CODEX_STREAM_RETRIES = 5;
+
+const runningConversations = new Set<string>();
+const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+/** Thread settings Exocortex fixes for every thread (features are off in its Codex home's config, binary.ts). */
+function threadSettings(cwd: string): Json {
+  return { cwd, approvalPolicy: "never", sandbox: "danger-full-access" };
+}
+
+/** Ultra is plain max (Codex's own Ultra turns on its subagents); max falls back to xhigh where a model lacks it. */
+export function codexEffort(effort: StreamOptions["effort"], model: ModelId): string | undefined {
+  if (!effort) return undefined;
+  if (effort === "ultra" || effort === "max") return supportsOpenAIMaxReasoningEffort(model) ? "max" : "xhigh";
+  return effort;
+}
+
+export function codexServiceTier(tier: StreamOptions["serviceTier"], model: ModelId): { wire: string | null; billing: CodexBillingTier } {
+  if (!tier || !supportsOpenAIFastServiceTier(model)) return { wire: null, billing: "standard" };
+  return tier === "fast" ? { wire: "priority", billing: "fast" } : { wire: "ultrafast", billing: "ultrafast" };
+}
+
+function developerInstructions(system: string, tools: readonly ToolDef[]): string {
+  const hints = hostToolServerInstructions(tools);
+  return [system, hints ? `# Exocortex tools\n\n${hints}` : ""].filter(Boolean).join("\n\n");
+}
+
+function dynamicTools(tools: readonly ToolDef[]): Json[] {
+  return tools.map(tool => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.input_schema }));
+}
+
+/** A Codex turn error as the error Exocortex acts on. */
+export function translateCodexError(error: Json | null | undefined, fallback = "Codex ended the turn with an error."): Error {
+  const message = typeof error?.message === "string" && error.message ? error.message : fallback;
+  const details = typeof error?.additionalDetails === "string" && error.additionalDetails ? ` (${error.additionalDetails})` : "";
+  const info = error?.codexErrorInfo;
+  const kind = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : null;
+  switch (kind) {
+    case "unauthorized":
+      return new AuthError(`The OpenAI API key was rejected by Codex: ${message}. Log in again with \`/login openai key <api-key>\`.`);
+    case "usageLimitExceeded":
+    case "apiKeySpendLimitExceeded":
+    case "projectSpendLimitExceeded":
+    case "organizationSpendLimitExceeded":
+    case "sessionBudgetExceeded":
+      return new NonRetryableProviderError(`OpenAI API quota exhausted for this API key: ${message}`);
+    case "contextWindowExceeded":
+      return new ContextWindowProviderError(`Codex: ${message}`);
+    case "modelNotFound":
+    case "badRequest":
+    case "cyberPolicy":
+    case "bioPolicy":
+    case "misalignmentPolicyViolation":
+    case "tooManyDenials":
+      return new NonRetryableProviderError(`Codex: ${message}${details}`);
+    case "httpConnectionFailed":
+    case "responseStreamConnectionFailed":
+    case "responseStreamDisconnected":
+    case "responseTooManyFailedAttempts": {
+      const status = info && typeof info === "object" ? ((info as Json)[kind] as Json | undefined)?.httpStatusCode : null;
+      if (typeof status === "number") return Object.assign(new Error(`Codex: ${message}${details}`), { status });
+      // No HTTP response: the request may never have reached OpenAI.
+      return Object.assign(new Error(`Codex could not reach OpenAI (connection reset): ${message}${details}`), { code: "ECONNRESET" });
+    }
+    default:
+      return new Error(`Codex: ${message}${details}`);
+  }
+}
+
+function scheduleUnload(server: CodexAppServer, threadId: string): void {
+  clearTimeout(idleTimers.get(threadId));
+  const timer = setTimeout(() => {
+    idleTimers.delete(threadId);
+    if (server.closed || !server.loadedThreads.has(threadId)) return;
+    server.loadedThreads.delete(threadId);
+    void server.request("thread/unsubscribe", { threadId }).catch(() => {});
+  }, watch.idleUnloadMs);
+  timer.unref?.();
+  idleTimers.set(threadId, timer);
+}
+
+interface ThreadChoice {
+  threadId: string;
+  pending: ApiMessage[];
+  resumed: boolean;
+}
+
+async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], fingerprint: string): Promise<ThreadChoice> {
+  const plan = planCodexPrompt(messages, cwd, fingerprint);
+  if (plan.resume) {
+    const threadId = plan.resume.threadId;
+    if (server.loadedThreads.has(threadId)) return { threadId, pending: plan.pending, resumed: true };
+    try {
+      await server.request("thread/resume", { threadId, model, ...threadSettings(cwd), excludeTurns: true });
+      server.loadedThreads.add(threadId);
+      return { threadId, pending: plan.pending, resumed: true };
+    } catch (error) {
+      log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
+    }
+  }
+  const started = await server.request<Json>("thread/start", {
+    model,
+    ...threadSettings(cwd),
+    developerInstructions: developerInstructions(system, tools) || null,
+    dynamicTools: dynamicTools(tools),
+    ephemeral: false,
+    serviceName: "exocortex",
+  });
+  const threadId = (started.thread as Json | undefined)?.id;
+  if (typeof threadId !== "string") throw new Error("Codex started no thread.");
+  server.loadedThreads.add(threadId);
+  return { threadId, pending: messages, resumed: false };
+}
+
+async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
+  const items = codexHistoryItems(history);
+  if (items.length === 0) return;
+  try {
+    await server.request("thread/inject_items", { threadId, items });
+  } catch (error) {
+    if (!items.some(item => item.type === "compaction")) throw error;
+    // A checkpoint Codex would not take: the history after it still goes in.
+    log("warn", `codex: injecting history with its compaction checkpoint failed (${error instanceof Error ? error.message : error}); injecting it without`);
+    await server.request("thread/inject_items", { threadId, items: codexHistoryItems(history, { keepCompaction: false }) });
+  }
+}
+
+export async function runCodexTurn(
+  convId: string,
+  messages: ApiMessage[],
+  model: ModelId,
+  callbacks: StreamCallbacks,
+  options: StreamOptions,
+  auth: CodexTurnAuth,
+): Promise<StreamResult> {
+  const { signal } = options;
+  if (signal?.aborted) throw createAbortError();
+  if (runningConversations.has(convId)) throw new Error("A Codex turn is already running for this conversation.");
+  runningConversations.add(convId);
+  try {
+    return await runTurn(convId, messages, model, callbacks, options, auth);
+  } finally {
+    runningConversations.delete(convId);
+  }
+}
+
+async function runTurn(
+  convId: string,
+  messages: ApiMessage[],
+  model: ModelId,
+  callbacks: StreamCallbacks,
+  options: StreamOptions,
+  auth: CodexTurnAuth,
+): Promise<StreamResult> {
+  const { signal } = options;
+  const cwd = options.workingDirectory ?? process.cwd();
+  const system = options.system ?? "";
+  const tools = hostToolDefs(options.tools);
+  const fingerprint = codexFingerprint(system, tools);
+  const server = await getCodexServer(auth.apiKey);
+  if (signal?.aborted) throw createAbortError();
+  const choice = await openThread(server, messages, model, cwd, system, tools, fingerprint);
+  const { threadId } = choice;
+  clearTimeout(idleTimers.get(threadId));
+  const { history, input } = splitCodexPending(choice.pending);
+  await injectHistory(server, threadId, history);
+  if (signal?.aborted) throw createAbortError();
+
+  const tier = codexServiceTier(options.serviceTier, model);
+  const state = createCodexStreamState(callbacks, {
+    cwd, threadId, fingerprint, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
+  });
+  log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.resumed ? "continued" : "new thread"}, pending=${choice.pending.length}, history items=${history.length})`);
+
+  let turnId: string | null = null;
+  let settle!: (value: { status: string; error: Json | null }) => void;
+  let fail!: (error: Error) => void;
+  const completed = new Promise<{ status: string; error: Json | null }>((resolve, reject) => { settle = resolve; fail = reject; });
+  completed.catch(() => {});
+
+  // Queued input steered into the turn, by its queue id, until Codex takes it in.
+  const steered = new Map<string, QueuedInput>();
+  const steerFailed = new Set<string>();
+  /** Notifications held while a taken queued message is committed. */
+  let backlog: { method: string; params: Json }[] | null = null;
+  let lastError: Json | null = null;
+  let retries = 0;
+
+  const route = (method: string, params: Json): void => {
+    if (backlog) {
+      backlog.push({ method, params });
+      return;
+    }
+    switch (method) {
+      case "turn/started": {
+        const id = (params.turn as Json | undefined)?.id;
+        if (typeof id === "string") turnId ??= id;
+        return;
+      }
+      case "turn/completed": {
+        const turn = (params.turn as Json | undefined) ?? {};
+        if (turnId && turn.id !== turnId) return;
+        settle({ status: String(turn.status ?? "completed"), error: (turn.error as Json | null | undefined) ?? lastError });
+        return;
+      }
+      case "error": {
+        const error = (params.error as Json | undefined) ?? {};
+        if (params.willRetry === true) {
+          retries += 1;
+          callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient" });
+        } else {
+          lastError = error;
+        }
+        return;
+      }
+      case "exocortex/serverExited":
+        fail(new Error(`The Codex app-server exited mid-turn (code ${String(params.code)})${params.stderr ? `: ${String(params.stderr)}` : ""}`));
+        return;
+      case "item/started": {
+        const item = params.item as Json | undefined;
+        if (item?.type === "userMessage" && takeSteered(item)) return;
+        break;
+      }
+    }
+    pushCodexNotification(state, method, params);
+  };
+
+  /** Taken while a command of the open round still ran: delivered once the round closes. */
+  let deferredTaken: QueuedInput[] = [];
+  /** The latest delivery of taken queued messages; the turn ends after it. */
+  let delivery: Promise<void> = Promise.resolve();
+
+  /** Commit taken queued messages to the conversation, holding notifications until they are in. */
+  const deliverTaken = (inputs: QueuedInput[]): void => {
+    const onQueuedInput = callbacks.onQueuedInput;
+    if (!onQueuedInput || inputs.length === 0) return;
+    backlog ??= [];
+    delivery = onQueuedInput(inputs).then(() => {
+      const held = backlog ?? [];
+      backlog = null;
+      for (const next of held) route(next.method, next.params);
+    }, (error) => {
+      backlog = null;
+      fail(error instanceof Error ? error : new Error(String(error)));
+    });
+  };
+  state.onRoundCommitted = () => {
+    if (deferredTaken.length === 0 || state.openToolUses.size > 0) return;
+    const inputs = deferredTaken;
+    deferredTaken = [];
+    deliverTaken(inputs);
+  };
+
+  /** A userMessage item that is a steered queued message: commit it where it joined. */
+  const takeSteered = (item: Json): boolean => {
+    const clientId = typeof item.clientId === "string" ? item.clientId : null;
+    let input = clientId ? steered.get(clientId) : undefined;
+    if (!input && !clientId) {
+      const text = (Array.isArray(item.content) ? item.content as Json[] : []).filter(part => part.type === "text").map(part => String(part.text ?? "")).join("\n");
+      input = [...steered.values()].find(candidate => candidate.text === text);
+    }
+    if (!input) return false;
+    steered.delete(input.id);
+    noteQueuedInputTaken(state);
+    // Mid-round (a command still running), it joins after the round's results.
+    if (state.openToolUses.size > 0) deferredTaken.push(input);
+    else deliverTaken([input]);
+    return true;
+  };
+
+  const unlisten = server.listen(threadId, {
+    onNotification: route,
+    onToolCall: params => callHostTool(params),
+  });
+
+  const callHostTool = async (params: Json): Promise<Json> => {
+    const callId = String(params.callId ?? "");
+    const name = String(params.tool ?? "");
+    const args = (params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments) ? params.arguments : {}) as Json;
+    const fail = (text: string): Json => ({ success: false, contentItems: [{ type: "inputText", text }] });
+    if (!tools.some(tool => tool.name === name)) return fail(`Unknown tool: ${name}`);
+    const execute = options.toolExecutor;
+    if (!execute) return fail("No Exocortex turn is running to execute this tool.");
+    try {
+      const [result] = await execute([{ id: callId, name, input: args }], signal);
+      if (!result) return fail(`${name} returned no result.`);
+      if (result.attachments?.length) rememberHostToolAttachments(callId, result.attachments);
+      state.hostResults.set(callId, { output: result.output, isError: result.isError });
+      const contentItems: Json[] = [{ type: "inputText", text: result.output }];
+      if (result.image) contentItems.push({ type: "inputImage", imageUrl: `data:${result.image.mediaType};base64,${result.image.base64}` });
+      return { success: !result.isError, contentItems };
+    } catch (error) {
+      const text = signal?.aborted ? "Interrupted before this tool call finished." : `${name} failed: ${error instanceof Error ? error.message : String(error)}`;
+      state.hostResults.set(callId, { output: text, isError: true });
+      return fail(text);
+    }
+  };
+
+  const steerPending = (): void => {
+    const source = options.queuedInput;
+    if (!source || !turnId || state.done) return;
+    for (const queued of source.pending()) {
+      if (steered.has(queued.id) || steerFailed.has(queued.id)) continue;
+      const steerInput: CodexUserInput[] = queuedCodexInput(queued.text, queued.images ?? []);
+      if (steerInput.length === 0) continue;
+      steered.set(queued.id, queued);
+      server.request("turn/steer", { threadId, expectedTurnId: turnId, clientUserMessageId: queued.id, input: steerInput }).catch((error) => {
+        // The turn is ending: the message stays queued for the next turn.
+        steered.delete(queued.id);
+        steerFailed.add(queued.id);
+        log("info", `codex: could not steer a queued message into ${convId}'s turn (${error instanceof Error ? error.message : error}); it waits for the next turn`);
+      });
+    }
+  };
+
+  let cancelled = false;
+  let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+  const onAbort = (): void => {
+    cancelled = true;
+    state.cancelling = true;
+    if (turnId) void server.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+    // As Exocortex's own tools do, an interrupted turn stops what it started (Codex leaves yielded commands running).
+    void server.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+    cancelTimer ??= setTimeout(() => settle({ status: "interrupted", error: null }), watch.cancelGraceMs);
+    cancelTimer.unref?.();
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  let lastTroubleAt = 0;
+  const ticker = setInterval(() => {
+    if (cancelled || state.done) return;
+    const now = state.now();
+    if (state.openToolUses.size > 0) {
+      // Codex's own tools are running: alive, however long they take.
+      callbacks.onActivity?.();
+      return;
+    }
+    if (now - state.lastUpdateAt < watch.silentMs) return;
+    if (!watch.isOnline()) {
+      // Silent because the network is down; Codex retries the request itself.
+      callbacks.onActivity?.();
+      return;
+    }
+    if (now - lastTroubleAt >= watch.silentMs) {
+      lastTroubleAt = now;
+      callbacks.onNetworkTrouble?.();
+    }
+  }, watch.tickMs);
+  ticker.unref?.();
+
+  const unsubscribe = options.queuedInput?.subscribe(steerPending);
+  try {
+    const params: Json = { threadId, input, model, summary: "auto" };
+    const effort = codexEffort(options.effort, model);
+    if (effort) params.effort = effort;
+    if (tier.wire) params.serviceTierForTurn = tier.wire;
+    const started = await server.request<Json>("turn/start", params);
+    const id = (started.turn as Json | undefined)?.id;
+    if (typeof id === "string") turnId ??= id;
+    if (cancelled) onAbort();
+    steerPending();
+    const outcome = await completed;
+    // Close what is still open (committing its round and any message taken during it), then let deliveries land.
+    if (outcome.status === "completed" && !cancelled && !signal?.aborted) closeOpenTools(state, "ended");
+    await delivery;
+    if (cancelled || signal?.aborted) {
+      commitInterruptedTurn(state);
+      throw createAbortError();
+    }
+    if (outcome.status === "completed") return finishCodexTurn(state);
+    commitInterruptedTurn(state);
+    if (outcome.status === "interrupted") throw new Error("Codex interrupted the turn.");
+    throw translateCodexError(outcome.error);
+  } catch (error) {
+    if (!state.done) commitInterruptedTurn(state);
+    if (cancelled || signal?.aborted) throw createAbortError();
+    throw error;
+  } finally {
+    clearInterval(ticker);
+    if (cancelTimer) clearTimeout(cancelTimer);
+    signal?.removeEventListener("abort", onAbort);
+    unsubscribe?.();
+    unlisten();
+    if (steered.size > 0) log("info", `codex: ${steered.size} steered message(s) were not taken into ${convId}'s turn; they stay queued`);
+    if (!server.closed) scheduleUnload(server, threadId);
+  }
+}
+
+/** For tests and shutdown. */
+export function codexTurnRunning(convId: string): boolean {
+  return runningConversations.has(convId);
+}
+
+export type { CodexStreamState };

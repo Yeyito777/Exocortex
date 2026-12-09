@@ -1,0 +1,157 @@
+/**
+ * A scripted stand-in for `codex app-server` (JSON-RPC over stdio) for
+ * codex.test.ts. FAKE_CODEX_LOG names a file each received request is
+ * appended to; FAKE_CODEX_SCENARIO picks what a turn does:
+ *
+ * - tools (default): text, a command, a dynamic tool call answered by the
+ *   client, a final answer, usage after each model request;
+ * - steer: a command that runs until a turn/steer arrives, then the steered
+ *   message is taken and the turn ends;
+ * - hang: a command that runs until turn/interrupt;
+ * - fail: the turn fails as unauthorized.
+ */
+
+import { appendFileSync } from "node:fs";
+
+type Json = Record<string, unknown>;
+
+const scenario = process.env.FAKE_CODEX_SCENARIO ?? "tools";
+const logFile = process.env.FAKE_CODEX_LOG;
+let nextId = 1000;
+const pending = new Map<number, (result: Json) => void>();
+const waiters = new Map<string, (params: Json) => void>();
+let threadCount = 0;
+
+function send(message: Json): void {
+  process.stdout.write(`${JSON.stringify(message)}\n`);
+}
+
+function notify(method: string, params: Json): void {
+  send({ method, params });
+}
+
+function request(method: string, params: Json): Promise<Json> {
+  const id = nextId++;
+  send({ id, method, params });
+  return new Promise(resolve => pending.set(id, resolve));
+}
+
+function waitFor(method: string): Promise<Json> {
+  return new Promise(resolve => waiters.set(method, resolve));
+}
+
+function usage(threadId: string, turnId: string, input: number, cached: number, output: number): void {
+  notify("thread/tokenUsage/updated", {
+    threadId, turnId,
+    tokenUsage: {
+      total: { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 },
+      last: { totalTokens: input + output, inputTokens: input, cachedInputTokens: cached, cacheWriteInputTokens: input - cached, outputTokens: output, reasoningOutputTokens: 0 },
+      modelContextWindow: 258_400,
+    },
+  });
+}
+
+function item(method: "item/started" | "item/completed", threadId: string, turnId: string, body: Json): void {
+  notify(method, { threadId, turnId, item: body });
+}
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function runTurn(threadId: string, turnId: string, input: Json[]): Promise<void> {
+  notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
+  item("item/started", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
+  item("item/completed", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
+  if (scenario === "fail") {
+    notify("error", { threadId, turnId, willRetry: true, error: { message: "stream disconnected, retrying 1/5", codexErrorInfo: null } });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "failed", error: { message: "Incorrect API key provided", codexErrorInfo: "unauthorized" } } });
+    return;
+  }
+  item("item/started", threadId, turnId, { type: "agentMessage", id: "m1", text: "", phase: "commentary" });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: "m1", delta: "Working" });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: "m1", delta: " on it." });
+  item("item/completed", threadId, turnId, { type: "agentMessage", id: "m1", text: "Working on it.", phase: "commentary" });
+  const command = { type: "commandExecution", id: "c1", command: "/bin/zsh -lc 'echo hi'", cwd: "/work", commandActions: [{ type: "unknown", command: "echo hi" }], aggregatedOutput: null, exitCode: null, status: "inProgress" };
+  item("item/started", threadId, turnId, command);
+  if (scenario === "hang") {
+    await waitFor("turn/interrupt");
+    item("item/completed", threadId, turnId, { ...command, status: "failed", aggregatedOutput: "partial\n" });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "interrupted", error: null } });
+    return;
+  }
+  if (scenario === "steer") {
+    notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: "c1", delta: "hi\n" });
+    usage(threadId, turnId, 1000, 0, 20);
+    const steer = await waitFor("turn/steer");
+    item("item/started", threadId, turnId, { type: "userMessage", id: "u2", clientId: steer.clientUserMessageId, content: steer.input });
+    item("item/completed", threadId, turnId, { ...command, status: "completed", aggregatedOutput: "hi\n", exitCode: 0 });
+    usage(threadId, turnId, 1100, 1000, 10);
+    const text = (steer.input as Json[]).map(part => String(part.text ?? "")).join(" ");
+    item("item/started", threadId, turnId, { type: "agentMessage", id: "m2", text: "", phase: "final_answer" });
+    item("item/completed", threadId, turnId, { type: "agentMessage", id: "m2", text: `Saw: ${text}`, phase: "final_answer" });
+    usage(threadId, turnId, 1200, 1100, 5);
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", error: null } });
+    return;
+  }
+  item("item/completed", threadId, turnId, { ...command, status: "completed", aggregatedOutput: "hi\n", exitCode: 0 });
+  await sleep(20);
+  usage(threadId, turnId, 1000, 0, 20);
+  item("item/started", threadId, turnId, { type: "dynamicToolCall", id: "d1", tool: "chrono", arguments: { action: "sleep", duration: "1s" }, status: "inProgress" });
+  const answer = await request("item/tool/call", { threadId, turnId, callId: "d1", tool: "chrono", arguments: { action: "sleep", duration: "1s" } });
+  item("item/completed", threadId, turnId, { type: "dynamicToolCall", id: "d1", tool: "chrono", arguments: { action: "sleep", duration: "1s" }, status: "completed", contentItems: answer.contentItems, success: answer.success });
+  usage(threadId, turnId, 1100, 1000, 10);
+  item("item/started", threadId, turnId, { type: "reasoning", id: "r1", summary: [], content: [] });
+  notify("item/reasoning/summaryTextDelta", { threadId, turnId, itemId: "r1", delta: "Wrapping up", summaryIndex: 0 });
+  item("item/completed", threadId, turnId, { type: "reasoning", id: "r1", summary: ["Wrapping up"], content: [] });
+  item("item/started", threadId, turnId, { type: "agentMessage", id: "m2", text: "", phase: "final_answer" });
+  notify("item/agentMessage/delta", { threadId, turnId, itemId: "m2", delta: "Done: hi." });
+  item("item/completed", threadId, turnId, { type: "agentMessage", id: "m2", text: "Done: hi.", phase: "final_answer" });
+  usage(threadId, turnId, 1200, 1100, 5);
+  notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", error: null } });
+}
+
+async function handle(message: Json): Promise<void> {
+  const method = typeof message.method === "string" ? message.method : null;
+  if (!method) {
+    const resolve = pending.get(Number(message.id));
+    pending.delete(Number(message.id));
+    resolve?.((message.result ?? {}) as Json);
+    return;
+  }
+  const params = (message.params ?? {}) as Json;
+  if (logFile) appendFileSync(logFile, `${JSON.stringify({ method, params })}\n`);
+  if (message.id === undefined) return;
+  const reply = (result: Json) => send({ id: message.id, result });
+  const waiter = waiters.get(method);
+  if (waiter) {
+    waiters.delete(method);
+    waiter(params);
+  }
+  switch (method) {
+    case "initialize": return reply({ userAgent: "fake" });
+    case "account/login/start": return reply({ type: "apiKey" });
+    case "hooks/list": return reply({ data: [{ cwd: "/", hooks: [{ key: "hook-key", command: process.env.FAKE_CODEX_HOOK_COMMAND ?? "", currentHash: "hash-1", trustStatus: "untrusted" }] }] });
+    case "thread/start": return reply({ thread: { id: `thread-${++threadCount}` } });
+    case "thread/resume":
+      if (process.env.FAKE_CODEX_RESUME_FAIL) return send({ id: message.id, error: { code: -32600, message: "no rollout found" } });
+      return reply({ thread: { id: params.threadId } });
+    case "turn/start": {
+      const turnId = `turn-${nextId++}`;
+      reply({ turn: { id: turnId, status: "inProgress" } });
+      void runTurn(String(params.threadId), turnId, (params.input ?? []) as Json[]);
+      return;
+    }
+    default: return reply({});
+  }
+}
+
+let buffer = "";
+process.stdin.on("data", chunk => {
+  buffer += chunk.toString();
+  let newline: number;
+  while ((newline = buffer.indexOf("\n")) >= 0) {
+    const line = buffer.slice(0, newline).trim();
+    buffer = buffer.slice(newline + 1);
+    if (line) void handle(JSON.parse(line) as Json);
+  }
+});
+process.stdin.on("end", () => process.exit(0));

@@ -14,7 +14,21 @@ interface OpenAIModelCapabilityOverride {
 
 // Model-level wire quirks verified against the Codex Responses endpoint.
 // Keep these here so request building and UI metadata stay in sync.
+const GPT_6_2_CAPABILITIES: OpenAIModelCapabilityOverride = {
+  supportsMaxReasoningEffort: true,
+  supportsUltraReasoningEffort: true,
+  // Ultra is plain max: Codex's own ultra adds automatic delegation to its
+  // subagents, which Exocortex leaves to exo.
+  ultraReasoningEffortForRequest: "max",
+  usesResponsesLite: true,
+  defaultVerbosity: "low",
+};
+
 const OPENAI_MODEL_CAPABILITY_OVERRIDES = new Map<ModelId, OpenAIModelCapabilityOverride>([
+  // Codex catalog 0.175.0 (2026-12-09): low…max plus ultra, Responses Lite, low verbosity.
+  ["gpt-6.2-astra", GPT_6_2_CAPABILITIES],
+  ["gpt-6.2-sol", GPT_6_2_CAPABILITIES],
+  ["gpt-6.1-terra", GPT_6_2_CAPABILITIES],
   ["gpt-6.1-sol", {
     supportsMaxReasoningEffort: true,
     supportsUltraReasoningEffort: true,

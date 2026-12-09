@@ -34,10 +34,10 @@ describe("performance profiling config", () => {
 });
 
 describe("conversation defaults config", () => {
-  test("uses GPT-6 Astra low fast-off as the product conversation default", () => {
+  test("uses GPT-6.2 Astra low fast-off as the product conversation default", () => {
     expect(productConversationDefaults()).toEqual({
       provider: "openai",
-      model: "gpt-6-astra",
+      model: "gpt-6.2-astra",
       effort: "low",
       fastMode: false,
     });

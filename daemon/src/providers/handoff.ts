@@ -38,7 +38,7 @@ export function assistantProvider(message: ApiMessage): ProviderId | null {
   const data = message.providerData;
   if (data?.anthropic) return "anthropic";
   if (data?.gemini) return "gemini";
-  if (data?.openai) return "openai";
+  if (data?.openai || data?.codex) return "openai";
   const metadata = message.metadata;
   const fromRate = metadata?.generationThroughput?.provider;
   if (fromRate) return fromRate;

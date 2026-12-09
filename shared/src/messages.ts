@@ -26,7 +26,18 @@ export function isProviderId(value: unknown): value is ProviderId {
  * to their system prompt and offers them only its host tools over MCP.
  */
 export function runsOwnAgentLoop(provider: ProviderId | null | undefined): boolean {
-  return provider === "anthropic" || provider === "gemini";
+  return provider === "anthropic" || provider === "gemini" || (provider === "openai" && openAIRunsOwnAgentLoop());
+}
+
+let openAIRunsOwnAgentLoop: () => boolean = () => false;
+
+/**
+ * Whether OpenAI turns run in an agent CLI (the Codex harness,
+ * `providers.openai.harness`). The daemon installs the check; elsewhere
+ * OpenAI runs Exocortex's own loop.
+ */
+export function setOpenAIRunsOwnAgentLoop(check: () => boolean): void {
+  openAIRunsOwnAgentLoop = check;
 }
 
 /** Provider-scoped model identifier. */
@@ -90,7 +101,7 @@ export const DEFAULT_PROVIDER_ORDER: readonly ProviderId[] = PROVIDER_IDS;
 
 /** Preferred default model per provider when the app needs a fallback selection. */
 export const DEFAULT_MODEL_BY_PROVIDER = {
-  openai: "gpt-6-astra",
+  openai: "gpt-6.2-astra",
   anthropic: "claude-opus-5-5",
   gemini: "gemini-4-neon",
   deepseek: "deepseek-v4-pro",
@@ -106,7 +117,7 @@ export const DEFAULT_EFFORT: EffortLevel = "high";
 /** Default effort fallback when the app only knows the provider/model ids. */
 export function defaultEffortForModelId(providerId: ProviderId, model: ModelId): EffortLevel {
   if (providerId === "openrouter") return model.startsWith("nousresearch/hermes-4-") ? "high" : "none";
-  if (providerId === "openai" && (model === "gpt-6-astra" || model === "gpt-6.1-sol")) return "low";
+  if (providerId === "openai" && (model === "gpt-6-astra" || model === "gpt-6.1-sol" || model === "gpt-6.1-terra" || /^gpt-6\.2-/.test(model))) return "low";
   if (providerId === "openai" && (model === "gpt-6-sol" || model === "gpt-6-sol-daybreak" || model === "gpt-6-luna")) return "medium";
   if (providerId === "openai" && (/^gpt-5\.6-/.test(model) || /^gpt-5\.5(?:-|$)/.test(model))) return "medium";
   return DEFAULT_EFFORT;
@@ -141,6 +152,9 @@ export const MAX_CONTEXT: Record<string, number> = {
   // These OpenAI models run through the ChatGPT Codex backend. Their public
   // API and configurable maximum context windows differ and should be modeled
   // separately if Exocortex adds those modes.
+  "gpt-6.2-astra": 272_000,
+  "gpt-6.2-sol": 500_000,
+  "gpt-6.1-terra": 500_000,
   "gpt-6-astra": 272_000,
   // Conservative Codex defaults; live model metadata takes precedence.
   "gpt-6-sol": 272_000,

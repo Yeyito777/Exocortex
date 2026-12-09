@@ -138,6 +138,43 @@ register(["gpt-6.2-sol"], {
   },
 });
 
+// https://developers.openai.com/api/docs/models/gpt-6.2-astra (2026-12-09):
+// $8 input, $0.40 cached, $10 cache writes (30-minute retention), $40 output;
+// long context (>272K) doubles input and cache rates and makes output 1.5x;
+// Fast is 2x Standard; Ultrafast is 3x Standard through 2027-02-28 and 6x from
+// 2027-03-01 (Pacific time), as for GPT-6.2 Sol.
+const GPT_6_2_ASTRA: StaticPricingDefinition = {
+  provider: "openai",
+  basisModel: "gpt-6.2-astra",
+  standard: rates(8, 0.4, 10, 40),
+  standardLong: rates(16, 0.8, 20, 60),
+  fast: rates(16, 0.8, 20, 80),
+  fastLong: rates(32, 1.6, 40, 120),
+  ultrafast: rates(24, 1.2, 30, 120),
+  ultrafastLong: rates(48, 2.4, 60, 180),
+  longContextThresholdTokens: OPENAI_LONG_CONTEXT_THRESHOLD_TOKENS,
+};
+register(["gpt-6.2-astra"], {
+  ...GPT_6_2_ASTRA,
+  changes: {
+    from: GPT_6_2_SOL_ULTRAFAST_LIST_FROM,
+    definition: { ...GPT_6_2_ASTRA, ultrafast: rates(48, 2.4, 60, 240), ultrafastLong: rates(96, 4.8, 120, 360) },
+  },
+});
+
+// https://developers.openai.com/api/docs/models/gpt-6.1-terra (2026-12-09):
+// long context (>272K) doubles input and cache rates and makes output 1.5x;
+// Fast is 2x Standard. No Ultrafast rate is published.
+register(["gpt-6.1-terra"], {
+  provider: "openai",
+  basisModel: "gpt-6.1-terra",
+  standard: rates(1, 0.05, 1.25, 5),
+  standardLong: rates(2, 0.1, 2.5, 7.5),
+  fast: rates(2, 0.1, 2.5, 10),
+  fastLong: rates(4, 0.2, 5, 15),
+  longContextThresholdTokens: OPENAI_LONG_CONTEXT_THRESHOLD_TOKENS,
+});
+
 // GPT-6 Sol/Luna model pages, checked 2026-09-22:
 // https://developers.openai.com/api/docs/models/gpt-6-sol
 // https://developers.openai.com/api/docs/models/gpt-6-luna
