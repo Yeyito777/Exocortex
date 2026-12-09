@@ -47,7 +47,7 @@ export const CLAUDE_CODE_HOST_TOOL_SERVER = "exocortex";
 export const CLAUDE_CODE_APP_TOOL_SERVER = "app";
 const HOST_TOOL_PREFIX = `mcp__${CLAUDE_CODE_HOST_TOOL_SERVER}__`;
 const APP_TOOL_PREFIX = `mcp__${CLAUDE_CODE_APP_TOOL_SERVER}__`;
-const HOST_TOOLS: readonly string[] = ["chrono", "goal", "exo", "client_bash", "remote_bash", "attach"];
+const HOST_TOOLS: readonly string[] = ["chrono", "goal", "exo", "client_bash", "remote_bash", "attach", "send_user_message"];
 
 export function isClaudeCodeHostTool(name: string): boolean {
   return HOST_TOOLS.includes(name);

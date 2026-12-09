@@ -21,7 +21,7 @@ import { toolTextSource } from "./tool-text";
 
 export const MAX_ATTACH_IMAGES = 8;
 
-function resolvePath(path: string, cwd: string | undefined): string {
+export function resolveAttachPath(path: string, cwd: string | undefined): string {
   if (path === "~" || path.startsWith("~/")) return resolve(homedir(), path.slice(2));
   return isAbsolute(path) ? path : resolve(cwd ?? process.cwd(), path);
 }
@@ -91,7 +91,7 @@ export const attach: Tool = {
     const failures: string[] = [];
     for (const path of paths) {
       if (signal?.aborted) return { output: "Attach interrupted; nothing was attached.", isError: true };
-      const resolved = resolvePath(path, context?.cwd);
+      const resolved = resolveAttachPath(path, context?.cwd);
       try {
         attachments.push(await storeAttachmentFile(resolved));
       } catch (error) {

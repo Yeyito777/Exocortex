@@ -303,8 +303,10 @@ export interface TuiConfig {
   hideSensitiveInfo?: boolean;
   /** If true, the TUI shows output-token counts alongside response throughput. */
   diagnostics?: boolean;
-  /** Ctrl+O: show every turn's work and every notification instead of folding them. */
+  /** Ctrl+I: show every turn's work and every notification instead of folding them. */
   showTurnWork?: boolean;
+  /** Ctrl+O: show every turn's final response, not only the chat with the owner. */
+  showAllMessages?: boolean;
   /** Clock for the message finish time in AI metadata: "12h" (default, `2:03pm`) or "24h" (`14:03`). */
   clock?: "12h" | "24h";
   /** How sidebar folders open: expand in place ("tree", default) or replace the list ("navigate"). */
@@ -317,6 +319,21 @@ export interface TuiConfig {
   scrollRegions?: boolean;
   /** Show the GPU and VRAM column of the status line's resources block; default false. */
   resourcesGpu?: boolean;
+}
+
+/** Messages the agent sends the owner with send_user_message (docs/owner-chat.md). */
+export interface OwnerMessagesConfig {
+  /**
+   * Run when a message is sent while the owner is away from every terminal:
+   * argv (no shell), the message on stdin, EXOCORTEX_CONVERSATION_ID,
+   * EXOCORTEX_CONVERSATION_TITLE and EXOCORTEX_ATTACHMENTS (newline-separated
+   * file paths) in its environment. Absent: messages only show in the chat.
+   */
+  push?: { command: string[]; timeoutMs?: number };
+  /** No input at a focused terminal for this long counts as away; default 10 minutes. */
+  awayAfterMs?: number;
+  /** Turns other than the owner's are quiet and the tool is offered; default true. */
+  enabled?: boolean;
 }
 
 /** The app API (docs/app-api.md). */
@@ -348,6 +365,8 @@ export interface ExocortexConfig {
   ping?: PingConfig;
   /** TUI display/privacy preferences. */
   tui?: TuiConfig;
+  /** Messages the agent sends the owner, and whether other turns are quiet. */
+  ownerMessages?: OwnerMessagesConfig;
   /** Legacy pre-/ping sound setting. Prefer ping.sound for new writes. */
   sound?: string | null;
   /** TUI open-on-enter commands for links and file paths. */

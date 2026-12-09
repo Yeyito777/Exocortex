@@ -58,6 +58,11 @@ import { ClaudeFableLimitError, ClaudeSubscriptionBlockedError, createClaudeStre
 
 /** Claude Code tools that need an interactive answer Exocortex cannot give. */
 const INTERACTIVE_ONLY_TOOLS = ["AskUserQuestion"];
+/**
+ * Claude Code's own ways to reach the user, which can't from a headless
+ * process; Exocortex's send_user_message (a host tool) is the one route.
+ */
+const USER_MESSAGE_TOOLS = ["PushNotification", "SendUserMessage"];
 /** Claude Code's own schedulers; Exocortex's chrono (a host tool) replaces them. */
 const SCHEDULER_TOOLS = ["ScheduleWakeup", "CronCreate", "CronDelete", "CronList"];
 /** Claude Code's own subagent tool (`Task` is its legacy name); Exocortex delegates through exo. */
@@ -195,7 +200,7 @@ export function agentTurnOptions(
     // Exocortex has no permission prompt UI; Claude Code runs unattended.
     permissionMode: "bypassPermissions",
     allowDangerouslySkipPermissions: true,
-    disallowedTools: [...INTERACTIVE_ONLY_TOOLS, ...SCHEDULER_TOOLS, ...SUBAGENT_TOOLS],
+    disallowedTools: [...INTERACTIVE_ONLY_TOOLS, ...USER_MESSAGE_TOOLS, ...SCHEDULER_TOOLS, ...SUBAGENT_TOOLS],
     // Permissions are bypassed, so the user's safety denylist is a hook.
     hooks: claudeCodeSafetyHooks(cwd, app?.sandbox),
     // Exocortex can stop each background task (its Tasks UI), so an interrupt

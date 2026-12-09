@@ -1,4 +1,5 @@
-import { runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { SEND_USER_MESSAGE_TOOL, runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { qualifiesForOwnerChat } from "./owner-chat";
 import type { Conversation } from "./messages";
 import { scopedSubagentPromptOptions } from "./subagent-policy";
 import { buildAppAgentSystemPrompt, buildClaudeCodeSystemAppend, buildSystemPrompt } from "./system";
@@ -32,7 +33,9 @@ export function buildConversationRequestSurface(
   const subagentMaxDepth = options.subagentMaxDepth ?? conversation.subagentMaxDepth ?? null;
   const scopedPromptOptions = scopedSubagentPromptOptions(conversation, subagentMaxDepth);
   const chatOnly = getModelInfo(conversation.provider, conversation.model)?.supportsTools === false;
-  const toolNames = chatOnly ? [] : getConversationToolNames(conversation.provider);
+  // send_user_message is for conversations that talk to the owner (owner-chat.ts).
+  const toolNames = chatOnly ? [] : getConversationToolNames(conversation.provider)
+    .filter(name => name !== SEND_USER_MESSAGE_TOOL || qualifiesForOwnerChat(options.conversationId, conversation));
   return {
     // Claude Code (anthropic) and the Antigravity CLI (gemini) keep their own prompt and tools; Exocortex only
     // appends its additions. State that changes during a conversation, such

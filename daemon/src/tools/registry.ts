@@ -25,6 +25,7 @@ import { exo } from "./exo";
 import { chrono } from "./chrono";
 import { goal } from "./goal";
 import { attach } from "./attach";
+import { sendUserMessage } from "./send-user-message";
 import { getClaudeCodeToolDisplayInfo, summarizeClaudeCodeTool } from "./claude-code";
 import { TOOL_BACKGROUND_SECONDS } from "../constants";
 import { formatToolAbortMessage, isToolTimeoutReason, raceAbort, toolTimeoutReason } from "../abort";
@@ -64,6 +65,7 @@ function tools(): Tool[] {
     clientBash,
     remoteBash,
     attach,
+    sendUserMessage,
   ];
 }
 
@@ -344,8 +346,9 @@ async function executeSingleTool(
     if (!legacySafety.allowed) return { toolCallId: call.id, toolName: call.name, output: formatSafetyBlock(legacySafety), isError: true };
   }
   // attach reads files, so it honors the read tool's denylist for every path.
-  if (call.name === "attach" && Array.isArray(call.input.paths)) {
-    for (const path of call.input.paths) {
+  const attachedPaths = call.name === "attach" ? call.input.paths : call.name === "send_user_message" ? call.input.attachments : undefined;
+  if (Array.isArray(attachedPaths)) {
+    for (const path of attachedPaths) {
       if (typeof path !== "string") continue;
       const readSafety = evaluateToolCallSafety("read", { file_path: path });
       if (!readSafety.allowed) return { toolCallId: call.id, toolName: call.name, output: formatSafetyBlock(readSafety), isError: true };

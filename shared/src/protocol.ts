@@ -906,6 +906,18 @@ export interface MuteConversationCommand {
   muted: boolean;
 }
 
+/**
+ * Whether the owner is at this client: its terminal has focus (null when the
+ * terminal doesn't report focus) and when he last pressed a key or used the
+ * mouse there. Sent on change; the daemon decides whether a message the agent
+ * sends him also goes to his phone (docs/owner-chat.md).
+ */
+export interface ClientPresenceCommand {
+  type: "client_presence";
+  focused: boolean | null;
+  lastInputAt: number;
+}
+
 /** Show a conversation as finished and unread, or as read. Muted conversations stay read. */
 export interface SetConversationUnreadCommand {
   type: "set_conversation_unread";
@@ -1709,6 +1721,7 @@ export type Command =
   | PinConversationCommand
   | MuteConversationCommand
   | SetConversationUnreadCommand
+  | ClientPresenceCommand
   | MoveConversationCommand
   | RenameConversationCommand
   | GenerateTitleCommand
@@ -2113,6 +2126,8 @@ export interface MessageCompleteEvent {
   generationThroughput?: GenerationThroughput;
   /** The turn ran on API credits. */
   billing?: MessageBilling;
+  /** Stamped on the turn's final message (MessageMetadata.ownerReply): whether it answered the owner. */
+  ownerReply?: boolean;
 }
 
 export interface UsageUpdateEvent {
@@ -2471,6 +2486,8 @@ export interface ConversationUpdatedEvent {
    * (notifications, wakes, subagent reports, restart notices) never set it.
    */
   ownerTurnFinished?: true;
+  /** Set on the update that follows a message the agent sent the owner (send_user_message): clients ping as for a finished owner turn. */
+  ownerMessage?: true;
 }
 
 /** Targeted history truncation; clients discard only the indicated suffix. */
@@ -2654,6 +2671,8 @@ export interface SystemMessageEvent {
   route?: ConversationRouteNotice;
   /** For programs only: chat views don't show it and it isn't kept in history (moves onto or off API credits, which the usage block shows). */
   hidden?: boolean;
+  /** The entry's metadata as history keeps it (a sent_message entry: its kind, time and route). */
+  metadata?: MessageMetadata;
 }
 
 /**
