@@ -5,7 +5,7 @@
 #   run.sh before [WT]   WT defaults to <repo>/.worktrees/owner-chat-before (main at 358964a1)
 #   run.sh after  [WT]   WT defaults to the worktree holding this script (owner-chat)
 #   OUT=/path run.sh ... outputs (default ~/Workspace/research/owner-chat-20261209)
-#   SKIP_PNG=1 / SKIP_TEXT=1 to do one half.
+#   SKIP_PNG=1 / SKIP_TEXT=1 to do one half; QUIET_TAIL=N quiet turns after 21:52 (default 20).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF_WT="$(cd "$HERE/../../.." && pwd)"
@@ -25,7 +25,7 @@ mkdir -p "$CFG"
 
 "$HERE/daemon.sh" stop "$WT" "$CFG" >/dev/null 2>&1 || true
 env -i HOME="$HOME" USER="$USER" PATH="$PATH" LANG=C.UTF-8 \
-  bun "$HERE/build-fixture.ts" --worktree "$WT" --config "$CFG" --variant "$VARIANT" > "$CFG/build.json"
+  bun "$HERE/build-fixture.ts" --worktree "$WT" --config "$CFG" --variant "$VARIANT" --quiet-tail "${QUIET_TAIL:-20}" > "$CFG/build.json"
 FOCUS="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["paramount"])' "$CFG/build.json")"
 "$HERE/daemon.sh" start "$WT" "$CFG"
 trap '"$HERE/daemon.sh" stop "$WT" "$CFG" >/dev/null' EXIT

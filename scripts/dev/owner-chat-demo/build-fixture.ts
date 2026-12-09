@@ -69,8 +69,8 @@ const toolId = () => `toolu_fixture${String(++toolSeq).padStart(4, "0")}`;
 // ── The one place the AFTER-only shapes live ───────────────────────────────
 type Route = "terminal" | "phone";
 const SEND_RESULT: Record<Route, string> = {
-  terminal: "Sent. They are at the terminal.",
-  phone: "Sent; they are away, so it also went to their phone.",
+  terminal: "Sent. The user is at the terminal.",
+  phone: "Sent; the user is away, so it also went to their phone.",
 };
 /** The transcript entry send_user_message leaves (display-only, system role). */
 function sentMessageEntry(text: string, ms: number, route: Route): Msg {
@@ -101,7 +101,7 @@ interface Turn {
 
 const throughput = (n: number) => ({ provider: "anthropic", model: MODEL, rates: Array.from({ length: n }, (_, i) => 88 + ((i * 37 + n * 11) % 60)) });
 /** Turn length: `minutes` when given, else 40-150 s varied by start time. */
-const turnMs = (turn: Turn) => turn.minutes !== undefined ? turn.minutes * 60_000 + ((turn.at / 60_000) % 50) * 1000 : 40_000 + ((turn.at / 60_000) * 7919 % 110) * 1000;
+const turnMs = (turn: Turn) => Math.round(turn.minutes !== undefined ? turn.minutes * 60_000 + ((turn.at / 60_000) % 50) * 1000 : 40_000 + (Math.floor(turn.at / 60_000) * 7919 % 110) * 1000);
 
 function turnMessages(turn: Turn): Msg[] {
   const out: Msg[] = [];
@@ -308,6 +308,73 @@ const turns: Turn[] = [
     after: "Evening delta logged; nothing new. Flights still pending his call.",
   },
 ];
+
+// A quiet late evening, well over a screen in the Messages view: in Chat the
+// newest history page is all quiet work, so the view must page older turns in.
+const QUIET_TAIL: Array<[string, string, string, string]> = [
+  ["mail", "Medium Daily Digest <noreply@medium.com>", "Archived the Medium digest.", "Archived Medium digest."],
+  ["wake", "Hourly: check the cal daemon and today's daily-check log are healthy.", "Calendar daemon and the daily log are healthy.", "cal + log healthy."],
+  ["mail", "Uber Eats <uber@uber.com>", "Filed the Uber Eats receipt ($23.40) under food.", "Uber Eats receipt filed."],
+  ["mail", "Spotify <no-reply@spotify.com>", "Archived a Spotify promo.", "Archived Spotify promo."],
+  ["wake", "Parcels: confirm tomorrow's pickups are still on the watch list.", "The USB-C hub is still on the watch; nothing changed.", "Parcel watch unchanged."],
+  ["mail", "LinkedIn <messages-noreply@linkedin.com>", "Archived 3 LinkedIn notifications.", "Archived 3 LinkedIn."],
+  ["mail", "Quercus <notifications@instructure.com>", "Quercus digest: no new announcements in your courses.", "Quercus digest: nothing new."],
+  ["wake", "Backup check: confirm tonight's ~/Documents snapshot reached S3.", "Tonight's ~/Documents snapshot reached S3 (2.1 GB).", "Backup OK (2.1 GB)."],
+  ["mail", "GitHub <noreply@github.com>", "GitHub: CI passed on Yeyito777/cube main; nothing to do.", "cube CI green."],
+  ["mail", "Amazon.ca <shipment-tracking@amazon.ca>", "Amazon says the hub is out for delivery tomorrow too; tracking already covers it.", "Amazon dup notice; covered."],
+  ["wake", "Hourly: check the cal daemon and today's daily-check log are healthy.", "Calendar daemon and the daily log are healthy.", "cal + log healthy."],
+  ["mail", "Substack <no-reply@substack.com>", "Archived 2 Substack posts.", "Archived 2 Substack."],
+  ["mail", "TTC <noreply@ttc.ca>", "TTC service notice for Line 1 this weekend; you're not travelling then.", "TTC weekend notice; n/a."],
+  ["wake", "Usage check: Claude limits for tomorrow's planned work.", "Usage is at 41% of the week; tomorrow's plan fits.", "Usage 41%; fine."],
+  ["mail", "Medium Daily Digest <noreply@medium.com>", "Archived another Medium digest.", "Archived Medium digest."],
+  ["mail", "Discord <noreply@discord.com>", "Discord login from your Mac (known device); nothing to do.", "Discord login: known device."],
+  ["wake", "Nightly: compact today's daily-check log into the weekly summary.", "Compacted today's log into the weekly summary.", "Weekly summary updated."],
+  ["mail", "Google <no-reply@accounts.google.com>", "Google security alert: an app password was used by the gmail tool; expected.", "Google alert: expected (gmail tool)."],
+  ["wake", "Hourly: check the cal daemon and today's daily-check log are healthy.", "Calendar daemon and the daily log are healthy.", "cal + log healthy."],
+  ["mail", "Spotify <no-reply@spotify.com>", "Archived a Spotify promo.", "Archived Spotify promo."],
+];
+const QUIET_SUBJECTS: Record<string, string> = {
+  "Medium Daily Digest": "Today's highlights", "Uber Eats": "Your Wednesday evening order with Uber Eats",
+  "Spotify": "Your holiday playlist is here", "LinkedIn": "You appeared in 9 searches this week",
+  "Quercus": "Recent Canvas notifications", "GitHub": "[Yeyito777/cube] Run passed: CI - main",
+  "Amazon.ca": "Out for delivery: Anker USB-C hub", "Substack": "New posts from The Diff and Stratechery",
+  "TTC": "Line 1 weekend closure: Dec 12-13", "Discord": "New login to Discord from macOS",
+  "Google": "Security alert: app password used",
+};
+// --quiet-tail N (default 20) repeats the list to N quiet turns, spread from 21:52 to just before midnight.
+const quietTail = Number(option("--quiet-tail") ?? QUIET_TAIL.length);
+const quietStep = Math.floor((at(23, 59) - at(21, 52)) / Math.max(quietTail, 1) / 1000) * 1000;
+Array.from({ length: quietTail }, (_, i) => QUIET_TAIL[i % QUIET_TAIL.length]!).forEach(([kind, source, before, after], i) => {
+  const when = at(21, 52) + i * quietStep;
+  const msg = `19af2${String(i).padStart(3, "0")}c0ffee${i}`;
+  turns.push(kind === "mail"
+    ? { at: when, owner: false, automation: { kind: "external_notification", sourceId: "9b0065c9-gmail-personal" },
+        prompt: gmail(source, QUIET_SUBJECTS[source.split(" <")[0]!] ?? "Notification", "…", msg),
+        steps: [bash(`gmail -a personal show ${msg} | head -20`, "Read the mail", "(mail body)")], before, after }
+    : { at: when, owner: false, automation: { kind: "chrono_wake", sourceId: `chrono:quiet${i}` },
+        prompt: chrono(`quiet${i}`, source), steps: [bash("true", "Check", "")], before, after });
+});
+
+// The day before (Dec 8), so the chat view has more history above today than
+// a screen: owner exchanges with quiet work between them.
+const prior: Turn[] = [];
+const PRIOR_OWNER: Array<[number, number, string, string]> = [
+  [9, 40, "did the CD arrive?", "Yes, the Flavor Foley CD was delivered to the Vic Mailroom at 11:03am yesterday. Pick it up Mon–Fri 9–4 (Room 011)."],
+  [12, 5, "what's due this week", "This week:\n\n- **Wed Dec 9** ECO101 PS8, 11:59pm (Crowdmark)\n- **Fri Dec 11** CSC110 final review quiz, optional\n- **Wed Dec 16** CSC110 final exam, 9am\n\nNothing else is open."],
+  [16, 30, "book me a haircut before I fly home", "Booked: **Sat Dec 12, 1:30pm** at Bloor Barbers (Spadina). It's on your calendar; $35, pay there."],
+  [19, 15, "remind me to call mom on sunday", "Set: Sunday Dec 13 at 11am, a Discord reminder to call your mom."],
+  [22, 40, "ok going to sleep, anything for tomorrow morning?", "Tomorrow: MAT137 tutorial at 10am, CSC110 at 1pm, and **ECO101 PS8 due 11:59pm**. Nothing you need to do before 10."],
+];
+const PRIOR_QUIET: Array<[number, number, string]> = [
+  [8, 0, "Morning pass logged; no new official mail."], [10, 12, "Archived 2 newsletters."], [11, 30, "Parcel: CD delivered, watch closed."],
+  [13, 45, "cal + log healthy."], [15, 2, "Filed Presto reload receipt."], [17, 20, "Quercus digest: nothing new."],
+  [18, 40, "Backup OK (2.0 GB)."], [20, 55, "Archived Medium digest."], [21, 45, "Evening delta logged; PS8 tomorrow."],
+];
+for (const [h, m, prompt, reply] of PRIOR_OWNER) prior.push({ at: at(h, m) - 86_400_000, owner: true, minutes: 1, prompt, steps: [bash("cal agenda --json | head", "Check the calendar", "(agenda)")], before: reply });
+for (const [h, m, line] of PRIOR_QUIET) prior.push({ at: at(h, m) - 86_400_000, owner: false, automation: { kind: "chrono_wake", sourceId: `chrono:prior${h}` },
+  prompt: chrono(`prior${h}${m}`, "Scheduled pass (see COORDINATOR_POLICY.md)."), steps: [bash("true", "Check", "")], before: line });
+prior.sort((a, b) => a.at - b.at);
+if (!args.includes("--no-prior-day")) turns.unshift(...prior);
 
 // ── Write the store ───────────────────────────────────────────────────────
 conv.loadFromDisk();
