@@ -92,22 +92,25 @@ describe("minimal native exo", () => {
     expect(exo.summarize!({ message: { conversation: "c1", text: long } }).detail).toBe(`message: c1\n${long}`);
     expect(exo.summarize!({ restart: "" }).detail).toBe("restart");
   });
-  test("Sol fast is the default independently of user defaults; Astra is the only override", async () => {
+  test("non-Claude parents also default to Opus, independently of user defaults; Sol fast and Astra stay selectable", async () => {
     saveConversationDefaults({ provider: "openai", model: "gpt-6-astra", effort: "high", fastMode: false });
     const p = parent();
     const h = harness();
-    const sol = await spawn(h.runtime, p.id);
+    const opus = await spawn(h.runtime, p.id);
+    expect([opus.provider, opus.model, opus.effort, opus.fastMode])
+      .toEqual(["anthropic", latestClaudeModel("opus", getProvider("anthropic")!.models.map(model => model.id))!, "high", false]);
+    expect(opus.subagentMaxDepth).toBe(1);
+    expect(opus.subagentPolicy?.depth).toBe(1);
+    expect(opus.toolPolicy).toBeFalsy();
+    const sol = await spawn(h.runtime, p.id, { model: "sol fast" });
     expect(sol.model).toBe(latestSizeModel("sol", getProvider("openai")!.models.map(model => model.id))!);
     expect(sol.fastMode).toBe(true);
-    expect(sol.subagentMaxDepth).toBe(1);
-    expect(sol.subagentPolicy?.depth).toBe(1);
-    expect(sol.toolPolicy).toBeFalsy();
     const astra = await spawn(h.runtime, p.id, { model: "astra" });
     expect(astra.model).toBe(latestSizeModel("astra", getProvider("openai")!.models.map(model => model.id))!);
     expect(astra.fastMode).toBe(false);
     await settle();
-    expect(h.beginParentNotification).toHaveBeenCalledTimes(2);
-    expect(h.completeParentNotification).toHaveBeenCalledTimes(2);
+    expect(h.beginParentNotification).toHaveBeenCalledTimes(3);
+    expect(h.completeParentNotification).toHaveBeenCalledTimes(3);
     expect(getConversationActivityCounts(p.id).subagentCount).toBe(0);
   });
   test("Claude parents default to Opus at high effort; either family is selectable with an effort", async () => {
@@ -166,7 +169,8 @@ describe("minimal native exo", () => {
       const p = parent();
       p.toolPolicy = { internal: [], external: [] };
       conversations.setSystemInstructions(p.id, "Inherited safety constraint");
-      const child = await spawn(harness().runtime, p.id);
+      // Same provider as the parent, so the two tool surfaces are comparable.
+      const child = await spawn(harness().runtime, p.id, { model: "sol fast" });
       child.toolPolicy = { internal: ["read"], external: [] };
       child.subagentPolicy!.allowEdits = false;
       const options = { workingDirectory: "/tmp", conversationId: p.id };

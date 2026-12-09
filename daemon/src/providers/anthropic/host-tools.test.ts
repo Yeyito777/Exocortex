@@ -48,7 +48,7 @@ describe("Claude Code host tools", () => {
     expect(client.getInstructions()).toContain(`### goal\n${hostToolInstructions("goal")}`);
     expect(client.getInstructions()).toContain("### exo\nDo the user's task yourself by default");
     expect(client.getInstructions()).toContain("Never use Claude Code's Agent tool or another built-in subagent tool: delegate all subagent work, including search and exploration fan-out, with exo.");
-    expect(client.getInstructions()).toContain("default is opus at high effort");
+    expect(client.getInstructions()).toContain("use opus at high effort for nearly everything");
     expect(client.getInstructions()).not.toContain("### bash");
   });
 

@@ -83,11 +83,12 @@ function ensureFolderPath(names: string[]): string[] {
 interface SubagentModel { provider: ProviderId; model: string; effort: EffortLevel; fastMode: boolean }
 
 /**
- * Claude parents default to Opus at high effort, others to Sol fast. OpenAI
- * offers only sol fast and astra; Claude accepts a catalog family or exact id.
+ * Every parent defaults to Opus at high effort, whatever its own provider.
+ * OpenAI offers only sol fast and astra; Claude accepts a catalog family or
+ * exact id.
  */
-export function resolveSubagentModel(parentProvider: ProviderId, requested?: string, effort?: EffortLevel): SubagentModel {
-  const choice = (requested ?? (parentProvider === "anthropic" ? "opus" : "sol fast")).trim().toLowerCase();
+export function resolveSubagentModel(_parentProvider: ProviderId, requested?: string, effort?: EffortLevel): SubagentModel {
+  const choice = (requested ?? "opus").trim().toLowerCase();
   const catalog = (provider: ProviderId) => getProvider(provider)?.models.map(model => model.id) ?? [];
   let selection: Omit<SubagentModel, "effort">;
   if (choice === "sol fast" || choice === "astra") {
