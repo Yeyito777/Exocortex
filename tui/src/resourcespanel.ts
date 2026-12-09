@@ -6,6 +6,13 @@
  * heaviest first. It updates live from `resources_breakdown` events, which the
  * daemon sends only while the card is open.
  *
+ * It opens at once at its full size with the last breakdown the TUI saw from
+ * this daemon: one is fetched in the background on connect, and again when
+ * the pointer rests on the block over a snapshot older than a few seconds
+ * (each a watch stopped at its first reading with CPU). Live readings then
+ * replace it in place; the daemon's first one has no CPU yet, so the known
+ * figures stay until it does.
+ *
  * A group with several processes opens to its heaviest (click, Enter, l/h).
  * The CPU and RAM headings choose the order (click, or Tab). The card owns
  * the keyboard: j/k move, Esc or q close. A click on the block or anywhere
@@ -52,10 +59,58 @@ export interface ResourcesRequester {
   resourcesBreakdown(watch: boolean): string;
 }
 
+/**
+ * What the TUI knows of the connected daemon's breakdown when the card is
+ * closed: the last one it saw (from the card, or from a prefetch), so the
+ * card opens filled in.
+ */
+export interface ResourcesBreakdownCache {
+  breakdown: ResourcesBreakdown | null;
+  /** When it was received (Date.now()). */
+  receivedAt: number;
+  /** A background watch that stops at its first reading with CPU. */
+  prefetchReqId: string | null;
+  /** The daemon answered with an error: it has no breakdown. */
+  unsupported: boolean;
+}
+
+export function createResourcesBreakdownCache(): ResourcesBreakdownCache {
+  return { breakdown: null, receivedAt: 0, prefetchReqId: null, unsupported: false };
+}
+
+/** A hover over the block refreshes a snapshot older than this. */
+const HOVER_REFRESH_MS = 5_000;
+
+/**
+ * Fetch a snapshot in the background (a watch stopped at its first reading
+ * with CPU): on connect (`force`, an earlier one went with the old
+ * connection), and on a hover over the block when the snapshot is older than
+ * a few seconds. Not while the card is open (its watch keeps the snapshot
+ * current) or once the daemon said it has none.
+ */
+export function prefetchResourcesBreakdown(state: RenderState, daemon: ResourcesRequester, options: { force?: boolean; now?: number } = {}): void {
+  const cache = state.resourcesBreakdownCache;
+  if (state.resourcesPanel || cache.unsupported) return;
+  if (!options.force) {
+    if (cache.prefetchReqId) return;
+    if (cache.breakdown && (options.now ?? Date.now()) - cache.receivedAt < HOVER_REFRESH_MS) return;
+  }
+  cache.prefetchReqId = daemon.resourcesBreakdown(true);
+}
+
+/** Another daemon: nothing known of it yet. */
+export function resourcesBreakdownRouteSwitched(state: RenderState): void {
+  state.resourcesPanel = null;
+  state.resourcesBreakdownCache = createResourcesBreakdownCache();
+}
+
 export function openResourcesPanel(state: RenderState, daemon: ResourcesRequester): void {
   if (state.resourcesPanel) return;
+  const cache = state.resourcesBreakdownCache;
+  // The card's watch takes over from a prefetch still running.
+  cache.prefetchReqId = null;
   state.resourcesPanel = {
-    breakdown: null,
+    breakdown: cache.breakdown,
     reqId: daemon.resourcesBreakdown(true),
     unavailable: false,
     sort: "cpu",
@@ -77,29 +132,82 @@ export function toggleResourcesPanel(state: RenderState, daemon: ResourcesReques
   else openResourcesPanel(state, daemon);
 }
 
-/** A new connection forgot the watch: ask again. */
+/** A new connection forgot the watch: ask again for an open card, else prefetch. */
 export function resourcesPanelReconnected(state: RenderState, daemon: ResourcesRequester): void {
   const panel = state.resourcesPanel;
-  if (!panel) return;
+  if (!panel) {
+    prefetchResourcesBreakdown(state, daemon, { force: true });
+    return;
+  }
   panel.reqId = daemon.resourcesBreakdown(true);
   panel.unavailable = false;
 }
 
-export function handleResourcesBreakdownEvent(state: RenderState, event: ResourcesBreakdownEvent): void {
+/**
+ * `next` with the CPU figures `previous` had where `next` has none yet (the
+ * daemon's first reading after it starts watching), so known figures do not
+ * blank out for the half second until it measures them.
+ */
+export function keepKnownCpu(next: ResourcesBreakdown, previous: ResourcesBreakdown | null): ResourcesBreakdown {
+  if (!previous || !next.groups.some(group => group.cpuPercent === null)) return next;
+  const groups = new Map(previous.groups.map(group => [group.key, group]));
+  // A reading without any CPU leaves out groups that only CPU puts on the list (the kernel's): keep them until one has it.
+  const present = new Set(next.groups.map(group => group.key));
+  const carried = next.groups.every(group => group.cpuPercent === null)
+    ? previous.groups.filter(group => !present.has(group.key) && group.cpuPercent !== null && group.cpuPercent > 0)
+    : [];
+  return {
+    ...next,
+    groups: [...next.groups, ...carried].map((group) => {
+      const known = groups.get(group.key);
+      if (group.cpuPercent !== null || !known || known.cpuPercent === null) return group;
+      const processes = new Map(known.processes.map(process => [process.pid, process.cpuPercent]));
+      return {
+        ...group,
+        cpuPercent: known.cpuPercent,
+        processes: group.processes.map(process => process.cpuPercent === null && processes.get(process.pid) != null
+          ? { ...process, cpuPercent: processes.get(process.pid)! }
+          : process),
+      };
+    }),
+  };
+}
+
+const hasCpu = (breakdown: ResourcesBreakdown) => breakdown.groups.some(group => group.cpuPercent !== null);
+
+export function handleResourcesBreakdownEvent(state: RenderState, event: ResourcesBreakdownEvent, daemon?: Partial<ResourcesRequester> | null, now = Date.now()): void {
+  const cache = state.resourcesBreakdownCache;
   const panel = state.resourcesPanel;
+  const breakdown = keepKnownCpu(event.breakdown, panel?.breakdown ?? cache.breakdown);
+  cache.breakdown = breakdown;
+  cache.receivedAt = now;
+  cache.unsupported = false;
+  // A prefetch is done once it has CPU figures.
+  if (cache.prefetchReqId && !panel && hasCpu(event.breakdown)) {
+    cache.prefetchReqId = null;
+    daemon?.resourcesBreakdown?.(false);
+  }
   if (!panel) return;
-  panel.breakdown = event.breakdown;
+  panel.breakdown = breakdown;
   panel.unavailable = false;
-  const keys = new Set(event.breakdown.groups.map(group => group.key));
+  const keys = new Set(breakdown.groups.map(group => group.key));
   for (const key of panel.expanded) if (!keys.has(key)) panel.expanded.delete(key);
   if (panel.selected && !keys.has(panel.selected)) panel.selected = null;
 }
 
-/** An error answering the watch: this daemon has no breakdown. True when it was that. */
+/** An error answering a watch: this daemon has no breakdown. True when it was that. */
 export function isResourcesBreakdownError(state: RenderState, event: Event): boolean {
+  if (event.type !== "error" || !event.reqId) return false;
+  const cache = state.resourcesBreakdownCache;
+  if (event.reqId === cache.prefetchReqId) {
+    cache.prefetchReqId = null;
+    cache.unsupported = true;
+    return true;
+  }
   const panel = state.resourcesPanel;
-  if (event.type !== "error" || !panel || !event.reqId || event.reqId !== panel.reqId) return false;
+  if (!panel || event.reqId !== panel.reqId) return false;
   panel.unavailable = true;
+  cache.unsupported = true;
   return true;
 }
 
@@ -277,7 +385,6 @@ export function handleResourcesPanelMouse(panel: ResourcesPanelState, ev: { col:
 
 const CPU_WIDTH = 5;
 const MEMORY_WIDTH = 6;
-const MIN_NAME_WIDTH = 14;
 const MAX_NAME_WIDTH = 44;
 /** Border and one column of padding on each side. */
 const SIDE_COLUMNS = 4;
@@ -317,12 +424,10 @@ export function renderResourcesPanel(
   const nameOf = (row: ContentRow): string => row.type === "group" ? cleanText(row.group.name)
     : row.type === "process" ? `${cleanText(row.process.name)} ${row.process.pid}`
     : row.type === "more" ? `+${row.count} more` : "";
-  const widestName = rows.reduce((width, row) => Math.max(width,
-    row.type === "note" ? termWidth(row.text) - MARKER_WIDTH
-      : termWidth(nameOf(row)) + (row.type === "group" ? 0 : PROCESS_INDENT - MARKER_WIDTH)), 0);
   const maxInner = area.chatW - SIDE_COLUMNS;
   const figures = 2 + CPU_WIDTH + 2 + MEMORY_WIDTH;
-  const nameWidth = Math.max(Math.min(MIN_NAME_WIDTH, maxInner - MARKER_WIDTH - figures), Math.min(MAX_NAME_WIDTH, widestName, maxInner - MARKER_WIDTH - figures));
+  // One size whatever it shows, so it neither grows when its rows arrive nor shifts as they change.
+  const nameWidth = Math.min(MAX_NAME_WIDTH, maxInner - MARKER_WIDTH - figures);
   if (nameWidth < 4) {
     panel.layout = null;
     return null;
@@ -331,7 +436,7 @@ export function renderResourcesPanel(
   const width = inner + SIDE_COLUMNS;
   const available = area.bottomLimit - area.top;
   // Borders and the headings take three rows.
-  const bodyRows = Math.min(Math.max(1, rows.length), MAX_BODY_ROWS, available - 3);
+  const bodyRows = Math.min(MAX_BODY_ROWS, available - 3);
   if (bodyRows < 1) {
     panel.layout = null;
     return null;

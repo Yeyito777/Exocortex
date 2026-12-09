@@ -17,6 +17,8 @@ export interface DaemonActions {
   /** /macro: changes the store confirms in the background (see usermacros/store). */
   saveUserMacro?(macro: UserMacro, create: boolean): string | null;
   deleteUserMacro?(name: string): string | null;
+  /** The resources breakdown's watch; returns the request id (see resourcespanel). */
+  resourcesBreakdown?(watch: boolean): string;
   /** Accounts screen snapshots; returns the request id (see accountsscreen). */
   accounts?(options: { watch?: boolean; convId?: string | null }): string;
   /** Returns the request id when the transport assigns one. */

@@ -1,4 +1,4 @@
-import type { ResourcesPanelState } from "./resourcespanel";
+import { createResourcesBreakdownCache, type ResourcesBreakdownCache, type ResourcesPanelState } from "./resourcespanel";
 import type { ProvisionalOpen } from "./cachedopen";
 import type { FastMode } from "@exocortex/shared/messages";
 /**
@@ -474,6 +474,8 @@ export interface RenderState {
   accountsScreen: AccountsScreenState | null;
   /** The resources block's breakdown card, live while open. */
   resourcesPanel: ResourcesPanelState | null;
+  /** The connected daemon's last breakdown, which the card opens with. */
+  resourcesBreakdownCache: ResourcesBreakdownCache;
   /** An `accounts` request whose answer opens the screen (or explains why it cannot). */
   accountsOpenRequest: AccountsOpenRequest | null;
   /** Last `accounts` snapshot seen, shown at once when the screen opens. */
@@ -952,6 +954,7 @@ export function createInitialState(): RenderState {
     imageModal: null,
     accountsScreen: null,
     resourcesPanel: null,
+    resourcesBreakdownCache: createResourcesBreakdownCache(),
     accountsOpenRequest: null,
     accountsSnapshotCache: null,
     accountsPrefetchReqId: null,

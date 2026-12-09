@@ -10,7 +10,10 @@ import {
   formatCpu,
   handleResourcesPanelKey,
   handleResourcesPanelMouse,
+  keepKnownCpu,
   openResourcesPanel,
+  prefetchResourcesBreakdown,
+  resourcesBreakdownRouteSwitched,
   resourcesPanelReconnected,
   toggleResourcesPanel,
 } from "./resourcespanel";
@@ -111,6 +114,7 @@ describe("resources block click", () => {
     expect(state.resourcesPanel).toBeNull();
     expect(daemon.calls).toEqual([true, true, false]);
   });
+
 });
 
 describe("breakdown card", () => {
@@ -195,4 +199,88 @@ test("figures", () => {
   expect(formatBytes(130 * 1024 ** 2)).toBe("130M");
   expect(formatBytes(900 * 1024)).toBe("900K");
   expect(formatBytes(120 * GIB)).toBe("120G");
+});
+
+const NO_CPU: ResourcesBreakdown = {
+  ...BREAKDOWN,
+  groups: BREAKDOWN.groups.map(group => ({ ...group, cpuPercent: null, processes: group.processes.map(process => ({ ...process, cpuPercent: null })) })),
+};
+
+/** The card's rows as drawn, cut to its rectangle. */
+function card(state: RenderState): string[] {
+  const rows = frame(state);
+  const rect = state.resourcesPanel!.layout!.rect;
+  return rows.slice(rect.top - 1, rect.bottom).map(row => row.slice(rect.left - 1, rect.right));
+}
+
+describe("opening without a wait", () => {
+  test("a connect prefetches a snapshot, stopping at its first reading with CPU", () => {
+    const state = baseState();
+    const daemon = fakeDaemon();
+    resourcesPanelReconnected(state, daemon);
+    expect(daemon.calls).toEqual([true]);
+    handleEvent({ type: "resources_breakdown", reqId: "resources_1", breakdown: NO_CPU }, state, daemon as unknown as DaemonActions);
+    expect(daemon.calls).toEqual([true]);
+    handleEvent({ type: "resources_breakdown", breakdown: BREAKDOWN }, state, daemon as unknown as DaemonActions);
+    expect(daemon.calls).toEqual([true, false]);
+    expect(state.resourcesBreakdownCache.breakdown?.groups[0].cpuPercent).toBe(38.4);
+  });
+
+  test("the first frame after the click is the full card with the last rows and their CPU", () => {
+    const state = baseState();
+    const daemon = fakeDaemon();
+    resourcesPanelReconnected(state, daemon);
+    handleEvent({ type: "resources_breakdown", breakdown: BREAKDOWN }, state, daemon as unknown as DaemonActions);
+    openResourcesPanel(state, daemon);
+    const first = card(state);
+    expect(first[0]).toContain("whale");
+    expect(first[2]).toMatch(/▸ rf-k1695\s+38%\s+1\.5G/);
+    // The live watch's first reading has no CPU yet: the known figures stay.
+    handleEvent({ type: "resources_breakdown", reqId: state.resourcesPanel!.reqId, breakdown: NO_CPU }, state, daemon as unknown as DaemonActions);
+    expect(state.resourcesPanel!.breakdown!.groups.map(group => group.cpuPercent)).toEqual([38.4, 17.1, 1.6]);
+    // Nothing on the card changed, so the next frame redraws none of it.
+    expect(card(state).join("")).not.toContain("—");
+  });
+
+  test("the card has one size, rows or not", () => {
+    const state = baseState();
+    openResourcesPanel(state, fakeDaemon());
+    frame(state);
+    const empty = state.resourcesPanel!.layout!.rect;
+    feed(state);
+    frame(state);
+    expect(state.resourcesPanel!.layout!.rect).toEqual(empty);
+    expect(empty.bottom - empty.top + 1).toBe(23);
+  });
+
+  test("a hover refreshes a stale snapshot only; an older daemon's error is quiet and final", () => {
+    const state = baseState();
+    const daemon = fakeDaemon();
+    const now = Date.now();
+    handleEvent({ type: "resources_breakdown", breakdown: BREAKDOWN }, state, daemon as unknown as DaemonActions);
+    prefetchResourcesBreakdown(state, daemon, { now: now + 1_000 });
+    expect(daemon.calls).toEqual([]);
+    prefetchResourcesBreakdown(state, daemon, { now: now + 6_000 });
+    expect(daemon.calls).toEqual([true]);
+    prefetchResourcesBreakdown(state, daemon, { now: now + 12_000 });
+    expect(daemon.calls).toEqual([true]);
+    handleEvent({ type: "error", reqId: "resources_1", message: "Unknown command: resources_breakdown" }, state, daemon as unknown as DaemonActions);
+    expect(state.messages.length).toBe(0);
+    prefetchResourcesBreakdown(state, daemon, { force: true });
+    expect(daemon.calls).toEqual([true]);
+    resourcesBreakdownRouteSwitched(state);
+    expect(state.resourcesBreakdownCache.breakdown).toBeNull();
+    prefetchResourcesBreakdown(state, daemon, { force: true });
+    expect(daemon.calls).toEqual([true, true]);
+  });
+
+  test("known CPU fills only what the new reading lacks", () => {
+    const merged = keepKnownCpu({ ...NO_CPU, groups: [{ ...NO_CPU.groups[0], key: "new", name: "new" }, NO_CPU.groups[1]] }, BREAKDOWN);
+    expect(merged.groups.map(group => group.cpuPercent)).toEqual([null, 17.1, 38.4, 1.6]);
+    expect(merged.groups[1].processes[0].cpuPercent).toBe(8.7);
+    expect(keepKnownCpu(BREAKDOWN, NO_CPU)).toBe(BREAKDOWN);
+    // A group only CPU kept on the list stays while the reading has no CPU at all.
+    const kernel = { key: "kernel", kind: "kernel" as const, name: "kernel", cpuPercent: 4.6, memoryBytes: 0, processCount: 250, processes: [] };
+    expect(keepKnownCpu(NO_CPU, { ...BREAKDOWN, groups: [...BREAKDOWN.groups, kernel] }).groups.map(group => group.key)).toContain("kernel");
+  });
 });

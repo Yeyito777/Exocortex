@@ -30,7 +30,7 @@ import { disposeHistoryImages, handleHistoryImageResponse, invalidateHistoryImag
 import { configureMathImages, disposeMathImages, mathImagesActive } from "./mathimages";
 import { handleImageModalKey } from "./imagemodal";
 import { closeAccountsScreen, handleAccountsScreenKey, prefetchAccounts, requestAccountsScreen } from "./accountsscreen";
-import { closeResourcesPanel, handleResourcesPanelKey, handleResourcesPanelMouse, resourcesPanelReconnected, toggleResourcesPanel } from "./resourcespanel";
+import { closeResourcesPanel, handleResourcesPanelKey, handleResourcesPanelMouse, prefetchResourcesBreakdown, resourcesBreakdownRouteSwitched, resourcesPanelReconnected, toggleResourcesPanel } from "./resourcespanel";
 import {
   handleInstructionsModalKey,
   instructionsConnectionLost,
@@ -45,7 +45,7 @@ import {
 import { handleFocusedKey, toggleSidebar, type KeyResult } from "./focus";
 import { resolveAction } from "./keybinds";
 import { modelLadderFrameDelay, pressModelLadder } from "./modelladder";
-import { handleModifierEvent, handleMouseEvent, refreshMouseCursor, trackMouseCursor } from "./mouse";
+import { handleModifierEvent, handleMouseEvent, isInsideResourcesBlock, refreshMouseCursor, trackMouseCursor } from "./mouse";
 import { clearPrompt } from "./promptstate";
 import { MACRO_COMMAND, MACRO_ERROR_DELAY_MS, tryCommand } from "./commands";
 import { isMacroCommandText } from "./usermacros/parse";
@@ -655,7 +655,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   stopVideo();
   // The Accounts screen showed the old endpoint's accounts; the resources breakdown its machine.
   state.accountsScreen = null;
-  state.resourcesPanel = null;
+  resourcesBreakdownRouteSwitched(state);
   state.accountsOpenRequest = null;
   state.accountsSnapshotCache = null;
   state.accountsPrefetchReqId = null;
@@ -2306,6 +2306,8 @@ function handleMouse(ev: MouseEvent): void {
 
   // Motion events: only render if something visual changed (focus switch, drag selection, task panel hover)
   if (ev.action === "motion") {
+    // Pointing at the resources block: have a fresh breakdown ready for the click.
+    if (isInsideResourcesBlock(ev.col, ev.row, state)) prefetchResourcesBreakdown(state, daemon);
     const prevFocus = state.panelFocus;
     const prevSidebarItem = state.sidebar.selectedItem;
     const prevSidebarActionSelection = state.sidebar.actionMenu?.selection;
@@ -2585,6 +2587,8 @@ function requestLocalBootstrap(): void {
   startupProfileMark("ping_sent");
   // So the Accounts screen opens filled in, also the first time.
   prefetchAccounts(state, daemon, { force: true });
+  // And the resources breakdown.
+  prefetchResourcesBreakdown(state, daemon, { force: true });
 }
 
 async function main(): Promise<void> {

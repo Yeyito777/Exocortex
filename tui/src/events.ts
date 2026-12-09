@@ -262,7 +262,7 @@ export function handleEvent(
       break;
 
     case "resources_breakdown":
-      handleResourcesBreakdownEvent(state, event);
+      handleResourcesBreakdownEvent(state, event, daemon);
       break;
 
     case "usage_reset_result": {

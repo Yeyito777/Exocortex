@@ -14,7 +14,8 @@
  * --keys writes terminal bytes (hex) at the given ms after start (clicks, wheel, keys).
  * --st answers like the owner's st: Kitty graphics, 20x10 px cells, smooth scroll
  * (DECRQM 2032) and image clip regions (2033), so image paths run as on the Mac;
- * --save-output FILE keeps what the TUI wrote to the terminal.
+ * --save-output FILE keeps what the TUI wrote to the terminal; --output-timing FILE
+ * adds when each chunk of it arrived (scripts/dev/tui-frames.ts replays it frame by frame).
  * --scroll CONV=0.5,... saved reading positions; --focus the conversation it reopens.
  * --tui-prefix CMD wraps the TUI alone (e.g. `systemd-run --user --scope -q --unit=NAME`,
  * whose memory.high a test lowers to push the heap to swap).
@@ -134,12 +135,15 @@ try {
       },
     });
     let stdoutBytes = 0;
+    const started = performance.now();
     if (st) void (async () => {
       const reply = (bytes: string) => { tui.stdin.write(bytes); tui.stdin.flush(); };
       let tail = "";
       for await (const chunk of tui.stdout as ReadableStream<Uint8Array>) {
         stdoutBytes += chunk.length;
         if (option("--save-output")) appendFileSync(option("--save-output")!, chunk);
+        // ms since the TUI started, then the byte offset this chunk starts at (scripts/dev/tui-frames.ts).
+        if (option("--output-timing")) appendFileSync(option("--output-timing")!, `${Math.round(performance.now() - started)} ${stdoutBytes - chunk.length}\n`);
         const text = tail + Buffer.from(chunk).toString("latin1");
         const seen = tail.length;
         tail = text.slice(-64);
@@ -157,7 +161,6 @@ try {
         if (asked("\x1b[c")) reply("\x1b[?62;22c");
       }
     })();
-    const started = performance.now();
     for (const key of keys) {
       setTimeout(() => { tui.stdin.write(key.bytes); tui.stdin.flush(); }, key.at);
     }

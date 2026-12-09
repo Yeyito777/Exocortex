@@ -36,7 +36,10 @@ bun scripts/dev/tui-stall-profile.ts --ssh --st --focus CONV \
 - `--st` answers the terminal queries the way the owner's st does (Kitty
   graphics, cell size, smooth scroll and image clip regions), so image and
   smooth-scroll paths run as on the Mac; `--save-output FILE` keeps what the
-  TUI wrote to the terminal.
+  TUI wrote to the terminal, and `--output-timing FILE` when each chunk
+  arrived: [`scripts/dev/tui-frames.ts`](../scripts/dev/tui-frames.ts) OUT
+  TIMING then prints the screen after every frame with its time (`--from MS`,
+  `--lines A-B`, `--grep TEXT`), to see what a click shows frame by frame.
 - `--scroll CONV=0.5` gives conversations a saved reading position.
 - `--tui-prefix 'systemd-run --user --scope -q --unit=NAME'` puts the TUI alone
   in a cgroup; writing its `memory.high` pushes its heap to swap, to see what a
