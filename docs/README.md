@@ -108,6 +108,7 @@ The implementation in [keybinds.ts](../tui/src/keybinds.ts) and
 | `;` / right click | On a sidebar conversation or folder, open its actions menu (a folder's starts on Edit instructions) |
 | `g a` | In normal mode (prompt, history or sidebar), open the Accounts screen |
 | `g i` | In normal mode (prompt, history or sidebar), open the instructions picker, like bare `/instructions` |
+| `g p` | In normal mode (prompt, history or sidebar), open or close the resources breakdown, like a click on the status line's resources block |
 
 In prompt normal mode, `3>>` shifts three lines once. In visual modes, shifts
 apply to every selected logical line and return to normal mode. Shifts support
