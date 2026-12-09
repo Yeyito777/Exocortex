@@ -140,6 +140,9 @@ test("send_user_message from a quiet turn: a sent entry, unread, a ping event, a
   ], { events, automation: { kind: "external_notification" } });
 
   const transcript = conversations.get(id)!.messages;
+  // Under the call that sent it, after its result.
+  expect(transcript.map(m => m.role === "system" ? "sent" : typeof m.content === "string" ? m.role : `${m.role}:${m.content.map((b: any) => b.type).join(",")}`))
+    .toEqual(["user", "assistant:tool_use", "user:tool_result", "sent", "assistant:text"]);
   const sent = transcript.find(message => message.metadata?.kind === SENT_MESSAGE_KIND);
   expect(sent?.role).toBe("system");
   expect(sent?.content).toBe("Prof. X moved the deadline to **Friday**.");

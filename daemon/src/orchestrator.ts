@@ -108,6 +108,17 @@ import { isDaybreakModelId } from "@exocortex/shared/daybreak";
 interface TranscriptMarker {
   afterIndex: number;
   message: StoredMessage;
+  /**
+   * Goes right after the message holding this call's tool_result instead
+   * (a sent message under the call that sent it); afterIndex when that
+   * result never made it into the transcript.
+   */
+  afterToolResult?: string;
+}
+
+function holdsToolResult(message: StoredMessage, toolCallId: string): boolean {
+  return Array.isArray(message.content)
+    && message.content.some(block => block.type === "tool_result" && (block as { tool_use_id?: string }).tool_use_id === toolCallId);
 }
 
 function formatRetryNotice(
@@ -132,6 +143,17 @@ function interleaveTranscriptMarkers(
   markers: TranscriptMarker[],
 ): StoredMessage[] {
   if (markers.length === 0) return messages;
+  const anchored = new Map<number, StoredMessage[]>();
+  const placed = markers.filter(marker => {
+    if (!marker.afterToolResult) return true;
+    const at = messages.findIndex(message => holdsToolResult(message, marker.afterToolResult!));
+    if (at < 0) return true;
+    const list = anchored.get(at) ?? [];
+    list.push(marker.message);
+    anchored.set(at, list);
+    return false;
+  });
+  markers = placed;
   const result: StoredMessage[] = [];
   let mi = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -140,6 +162,8 @@ function interleaveTranscriptMarkers(
       mi++;
     }
     result.push(messages[i]);
+    const after = anchored.get(i);
+    if (after) result.push(...after);
   }
   // Trailing markers (after all messages)
   while (mi < markers.length) {
@@ -1215,6 +1239,7 @@ async function orchestrateAdmittedAssistantTurn(
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,
       message: { role: "system", content: message.text, metadata },
+      ...(message.toolCallId ? { afterToolResult: message.toolCallId } : {}),
     });
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text: message.text, color: "muted", metadata });
     if (!server.hasSubscribers(convId)) convStore.markUnread(convId);

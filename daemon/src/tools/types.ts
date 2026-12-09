@@ -110,6 +110,8 @@ export interface OutgoingUserMessage {
   images: import("../messages").ImageRef[];
   /** The files as the model named them, for the push command. */
   paths: string[];
+  /** The call that sent it: the entry goes right after its result. */
+  toolCallId?: string;
 }
 
 export interface SentUserMessage {

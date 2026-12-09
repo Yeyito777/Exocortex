@@ -85,7 +85,7 @@ export const sendUserMessage: Tool = {
     }
     if (failures.length > 0) return { output: `Nothing was sent.\n${failures.map(line => `- ${line}`).join("\n")}`, isError: true };
     if (signal?.aborted) return { output: "Interrupted; nothing was sent.", isError: true };
-    const sent = await context.sendUserMessage({ text, images, paths });
+    const sent = await context.sendUserMessage({ text, images, paths, ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}) });
     return { output: receipt(sent), isError: false };
   },
 };
