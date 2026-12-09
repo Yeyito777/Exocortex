@@ -1,6 +1,6 @@
 /**
  * Resources breakdown: clicking the status line's resources block opens a
- * card above the prompt, under the block, listing what uses the connected
+ * card centred on the screen, like the Accounts screen, listing what uses the connected
  * daemon's machine (over /ssh, the remote's): conversations, units, apps and
  * processes, with their CPU share of the whole machine and resident memory,
  * heaviest first. It updates live from `resources_breakdown` events, which the
@@ -23,6 +23,7 @@ import type { ResourceGroup, ResourceProcess, ResourcesBreakdown, ResourcesBreak
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
 import type { ScreenRect } from "./historyimages";
+import { centeredCard } from "./cardgeometry";
 import { moveTo } from "./frame";
 import { theme } from "./theme";
 import { termWidth, truncateToWidth } from "./textwidth";
@@ -389,6 +390,8 @@ const MAX_NAME_WIDTH = 44;
 /** Border and one column of padding on each side. */
 const SIDE_COLUMNS = 4;
 const MARKER_WIDTH = 2;
+/** Columns kept clear on each side of the card, as the Accounts screen does. */
+const MARGIN_COLUMNS = 2;
 /** Content rows shown at most; the rest scrolls. */
 const MAX_BODY_ROWS = 20;
 const PROCESS_INDENT = 4;
@@ -411,20 +414,17 @@ export interface RenderedResourcesPanel {
 }
 
 /**
- * The card, bottom on the row above `bottomLimit` (the prompt's separator),
- * under the block at `anchorLeft` where it fits, within the chat columns.
- * Null when the message area is too short to show any of it. Records the
- * layout on the panel for clicks and clamps its scroll.
+ * The card, centred on the screen like the Accounts screen and /instructions
+ * (cardgeometry.ts), at one size whatever it shows. Null when the terminal is
+ * too small to show any of it. Records the layout on the panel for clicks and
+ * clamps its scroll.
  */
-export function renderResourcesPanel(
-  panel: ResourcesPanelState,
-  area: { chatCol: number; chatW: number; top: number; bottomLimit: number; anchorLeft: number | null },
-): RenderedResourcesPanel | null {
+export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: number, totalCols: number): RenderedResourcesPanel | null {
   const rows = contentRows(panel);
   const nameOf = (row: ContentRow): string => row.type === "group" ? cleanText(row.group.name)
     : row.type === "process" ? `${cleanText(row.process.name)} ${row.process.pid}`
     : row.type === "more" ? `+${row.count} more` : "";
-  const maxInner = area.chatW - SIDE_COLUMNS;
+  const maxInner = totalCols - MARGIN_COLUMNS * 2 - SIDE_COLUMNS;
   const figures = 2 + CPU_WIDTH + 2 + MEMORY_WIDTH;
   // One size whatever it shows, so it neither grows when its rows arrive nor shifts as they change.
   const nameWidth = Math.min(MAX_NAME_WIDTH, maxInner - MARKER_WIDTH - figures);
@@ -434,18 +434,14 @@ export function renderResourcesPanel(
   }
   const inner = MARKER_WIDTH + nameWidth + figures;
   const width = inner + SIDE_COLUMNS;
-  const available = area.bottomLimit - area.top;
-  // Borders and the headings take three rows.
-  const bodyRows = Math.min(MAX_BODY_ROWS, available - 3);
+  // A row of margin above and below; borders and the headings take three rows.
+  const bodyRows = Math.min(MAX_BODY_ROWS, totalRows - 2 - 3);
   if (bodyRows < 1) {
     panel.layout = null;
     return null;
   }
   const height = bodyRows + 3;
-  const bottom = area.bottomLimit - 1;
-  const top = bottom - height + 1;
-  const rightmost = area.chatCol + area.chatW - width;
-  const left = Math.max(area.chatCol, Math.min(rightmost, area.anchorLeft ?? rightmost));
+  const { top, left } = centeredCard(totalRows, totalCols, width, height);
   panel.scroll = Math.max(0, Math.min(Math.max(0, rows.length - bodyRows), panel.scroll));
 
   const bg = theme.sidebarBg;

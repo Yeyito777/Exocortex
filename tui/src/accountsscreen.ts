@@ -42,6 +42,7 @@ import type { ApiKeyCredit, UsageData, UsageResetCredits, UsageWindow } from "./
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
 import type { ScreenRect } from "./historyimages";
+import { centeredCard } from "./cardgeometry";
 import { moveTo } from "./frame";
 import { maybeCensorEmail } from "./privacy";
 import { pushSystemMessage } from "./state";
@@ -786,8 +787,7 @@ export function renderAccountsScreen(state: RenderState, screen: AccountsScreenS
   const width = inner + SIDE_COLUMNS;
   const bodyRows = Math.max(1, Math.min(content.length, totalRows - 2 - CHROME_ROWS));
   const height = bodyRows + CHROME_ROWS;
-  const top = Math.max(1, Math.floor((totalRows - height) / 2) + 1);
-  const left = Math.max(1, Math.floor((totalCols - width) / 2) + 1);
+  const { top, left } = centeredCard(totalRows, totalCols, width, height);
   const scroll = Math.max(0, Math.min(content.length - bodyRows, screen.scroll));
   screen.scroll = scroll;
 

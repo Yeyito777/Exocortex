@@ -4,6 +4,7 @@ import { createInitialState, type RenderState } from "./state";
 import { cursorZone, handleMouseEvent } from "./mouse";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { handleEvent } from "./events";
+import { centeredCard } from "./cardgeometry";
 import {
   closeResourcesPanel,
   formatBytes,
@@ -118,13 +119,15 @@ describe("resources block click", () => {
 });
 
 describe("breakdown card", () => {
-  test("drawn above the prompt with the heaviest by CPU first, updating in place", () => {
+  test("centred on the screen like the Accounts screen, heaviest by CPU first, updating in place", () => {
     const state = baseState();
     openResourcesPanel(state, fakeDaemon());
     feed(state);
     const rows = frame(state);
     const rect = state.resourcesPanel!.layout!.rect;
-    expect(rect.bottom).toBeLessThan(state.layout.sepAbove);
+    expect(rect).toMatchObject(centeredCard(state.rows, state.cols, rect.right - rect.left + 1, rect.bottom - rect.top + 1));
+    expect(Math.abs((rect.top - 1) - (state.rows - rect.bottom))).toBeLessThanOrEqual(1);
+    expect(Math.abs((rect.left - 1) - (state.cols - rect.right))).toBeLessThanOrEqual(1);
     const card = rows.slice(rect.top - 1, rect.bottom).map(row => row.slice(rect.left - 1, rect.right));
     expect(card[0]).toContain("whale");
     expect(card[1]).toMatch(/CPU\s+RAM/);

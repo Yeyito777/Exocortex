@@ -2084,13 +2084,9 @@ export function render(state: RenderState): boolean {
     ? renderImageModal(state.imageModal, rows, cols, inlineImageCellSize(), inlineImageMode())
     : null;
   if (modal) appendPositionedPayload(ctx, modal.payload);
-  // ── Resources breakdown (above the prompt, under its block) ───
+  // ── Resources breakdown (centred, like the Accounts screen) ───
   const resourcesOverlay = state.resourcesPanel && !modal
-    ? renderResourcesPanel(state.resourcesPanel, {
-      chatCol, chatW, top: messageAreaStart, bottomLimit: bottomStartRow,
-      // The block's own first column, past its two-cell lead.
-      anchorLeft: state.layout.resourcesBlockRect ? state.layout.resourcesBlockRect.left + 1 : null,
-    })
+    ? renderResourcesPanel(state.resourcesPanel, rows, cols)
     : null;
   if (resourcesOverlay) appendPositionedPayload(ctx, resourcesOverlay.payload);
   // ── Accounts screen (above everything but the image viewer) ───

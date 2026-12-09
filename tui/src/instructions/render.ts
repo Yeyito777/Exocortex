@@ -5,6 +5,7 @@
  * the terminal on every frame, so a resize just reflows them.
  */
 
+import { centeredCard } from "../cardgeometry";
 import type { ScreenRect } from "../historyimages";
 import { moveTo } from "../frame";
 import { theme } from "../theme";
@@ -76,11 +77,6 @@ function spread(left: string, leftColor: string, right: string, rightColor: stri
   return leftColor + leftText + theme.reset + bg + pad(room - termWidth(rightText)) + rightColor + rightText + theme.reset + bg;
 }
 
-function cardGeometry(totalRows: number, totalCols: number, width: number, height: number) {
-  const top = Math.max(1, Math.floor((totalRows - height) / 2) + 1);
-  const left = Math.max(1, Math.floor((totalCols - width) / 2) + 1);
-  return { top, left };
-}
 
 // ── Picker ───────────────────────────────────────────────────────────
 
@@ -134,7 +130,7 @@ export function renderInstructionsPicker(picker: InstructionsPickerState, totalR
   const entries = pickerEntries(picker, inner);
   const bodyRows = Math.max(1, Math.min(entries.length, totalRows - 2));
   const height = bodyRows + 2;
-  const { top, left } = cardGeometry(totalRows, totalCols, width, height);
+  const { top, left } = centeredCard(totalRows, totalCols, width, height);
 
   let payload = moveTo(top, left) + edge(["╭", "╮"], width, PICKER_TITLE, "", theme.bold + theme.text);
   for (let i = 0; i < bodyRows; i++) {
@@ -336,7 +332,7 @@ export function renderInstructionsEditor(editor: InstructionsEditorState, totalR
   const chrome = 6;
   const height = Math.max(chrome + 3, Math.min(totalRows - 2, Math.max(16, Math.round(totalRows * 0.65))));
   const bodyRows = Math.max(1, height - chrome);
-  const { top, left } = cardGeometry(totalRows, totalCols, width, height);
+  const { top, left } = centeredCard(totalRows, totalCols, width, height);
   const bg = theme.sidebarBg;
 
   editor.viewRows = bodyRows;
