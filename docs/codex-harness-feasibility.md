@@ -26,7 +26,7 @@ ChatGPT auth could be exercised live: usage bars, rate limits, the
 
 ## A/B: one hillclimb, same model and effort
 
-Task (kit in `codex-ab/`): speed up a C function that sums the integers in a
+Task (kit in `codex-ab/` at commit 165b9508): speed up a C function that sums the integers in a
 comma/newline/space-separated buffer. The score is throughput on a 64 MB
 input. Correctness is checked by the given ASan/UBSan tests plus a separate
 verifier the agents never saw (`extra.c`: guard pages on both sides, unaligned
@@ -65,7 +65,7 @@ How to read it:
 
 ## What a current Codex exposes (0.175, verified by probes)
 
-Probe scripts are `codex-ab/probe*.ts`, run against `codex app-server` over stdio.
+Probe scripts are `codex-ab/probe*.ts` (commit 165b9508), run against `codex app-server` over stdio.
 
 | Need | Codex app-server | Status |
 |---|---|---|

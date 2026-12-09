@@ -159,6 +159,9 @@ sent to every TUI as each one is counted. Requests without a per-token rate
 how many. OpenAI's own balance can't be read with a project key, so these are
 always estimates.
 
+On the key, OpenAI turns can also run on OpenAI's own Codex harness instead of
+Exocortex's loop: see [OpenAI on the Codex harness](docs/codex-harness.md).
+
 When the key is funded by a prepaid credit grant, set
 `providers.openai.credit` in `config/config.json`:
 
