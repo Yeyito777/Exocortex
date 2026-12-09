@@ -19,7 +19,11 @@ Views: before `default`, `ctrl-o`, `ctrl-i`; after `chat`, `messages` (Ctrl+O),
 
 - `build-fixture.ts`: seeds the day (18 Paramount turns: 3 typed owner turns,
   1 owner Discord DM, 6 mails, 4 Chrono wakes, 3 subagent reports, 1 exo
-  message; 3 subagents in a `subagents` folder; 3 other conversations).
+  message; 3 subagents in a `subagents` folder; 3 other conversations), plus
+  the day before (5 owner exchanges, 9 quiet turns; `--no-prior-day` drops it)
+  so Chat has more than a screen above today, and a quiet late evening after
+  21:52 (`--quiet-tail N`, run.sh `QUIET_TAIL=N`, default 20) so the newest
+  history page is all quiet work.
   `after` stamps `ownerReply`, uses terser quiet finals and adds three
   `send_user_message` calls with their `sent_message` entries
   (`sentMessageEntry`, the one place that shape lives). Paramount is pinned and
