@@ -10,7 +10,8 @@
  *    a shell tool's (exocortex-bash-…, registered by shell-runner.ts) are that
  *    conversation's; the daemon's own unit is the daemon; a dwm-cli nested X
  *    environment's three units are one group; other units by a readable name.
- *    Login sessions, init.scope and the root fall through.
+ *    Login sessions, init.scope, anonymous systemd-run units (run-…) and the
+ *    root fall through.
  * 2. Its ancestry: a descendant of a relay, a shell runner or the daemon
  *    (macOS, and Linux without systemd).
  * 3. macOS: the outermost .app bundle in its executable's path.
@@ -344,7 +345,9 @@ export function unitOwner(unit: string, context: OwnerContext, envConvId?: strin
   }
   match = /^exo-xenv-(.+)-(?:dwm|watcher|xephyr)-[0-9a-f]{8}\.service$/.exec(unit);
   if (match) return { key: `xenv:${match[1]}`, kind: "unit", name: `xenv ${match[1]}` };
-  if (/^(session-[^.]+|init|user@\d+|user-runtime-dir@\d+)\.(scope|service)$/.test(unit)) return null;
+  if (unit === "exocortex-daemon.service") return DAEMON_OWNER;
+  // Login sessions, init, the user manager and anonymous `systemd-run` units say nothing about who runs what.
+  if (/^(session-[^.]+|init|user@\d+|user-runtime-dir@\d+|run-[a-z0-9-]+)\.(scope|service)$/.test(unit)) return null;
   // app-org.chromium.Chromium-3830042.scope, app-gnome-firefox-1234.scope
   match = /^app-(?:[^-]+-)?(.+?)(?:@[^.]*)?-\d+\.scope$/.exec(unit) ?? /^app-(.+?)(?:@[^.]*)?\.(?:service|scope)$/.exec(unit);
   if (match) {
@@ -403,13 +406,14 @@ export function resolveOwners(processes: readonly RawProcess[], context: OwnerCo
       continue;
     }
     if (process.cgroup) {
-      if (process.cgroup === context.daemonCgroup) {
-        owners.set(process.key, { owner: DAEMON_OWNER, viaCgroup: process.cgroup });
-        continue;
-      }
       const unit = unitOfCgroup(process.cgroup);
       if (unit) {
-        if (!unitOwners.has(process.cgroup)) unitOwners.set(process.cgroup, unitOwner(unit, context, cgroupConvIds.get(process.cgroup)));
+        if (!unitOwners.has(process.cgroup)) {
+          const owner = unitOwner(unit, context, cgroupConvIds.get(process.cgroup));
+          // The daemon's own unit, unless it is a conversation's (a test daemon started from a turn)
+          // or says nothing (a daemon started in a login session: its children go by ancestry).
+          unitOwners.set(process.cgroup, owner && owner.kind !== "conversation" && process.cgroup === context.daemonCgroup ? DAEMON_OWNER : owner);
+        }
         const owner = unitOwners.get(process.cgroup);
         if (owner) {
           owners.set(process.key, { owner, viaCgroup: process.cgroup });

@@ -86,7 +86,9 @@ describe("owners", () => {
     expect(unitOwner("app-org.chromium.Chromium-3830042.scope", ctx)?.name).toBe("Chromium");
     expect(unitOwner("vimbrowser-restart-1795487795.service", ctx)?.name).toBe("vimbrowser-restart");
     expect(unitOwner("pmd.service", ctx)?.name).toBe("pmd");
+    expect(unitOwner("exocortex-daemon.service", ctx)?.key).toBe("daemon");
     expect(unitOwner("session-4.scope", ctx)).toBeNull();
+    expect(unitOwner("run-p540205-i252083517.service", ctx)).toBeNull();
     expect(unitOwner("init.scope", ctx)).toBeNull();
   });
 

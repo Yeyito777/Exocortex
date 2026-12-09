@@ -282,6 +282,8 @@ const MAX_NAME_WIDTH = 44;
 /** Border and one column of padding on each side. */
 const SIDE_COLUMNS = 4;
 const MARKER_WIDTH = 2;
+/** Content rows shown at most; the rest scrolls. */
+const MAX_BODY_ROWS = 20;
 const PROCESS_INDENT = 4;
 
 function cleanText(text: string): string {
@@ -329,7 +331,7 @@ export function renderResourcesPanel(
   const width = inner + SIDE_COLUMNS;
   const available = area.bottomLimit - area.top;
   // Borders and the headings take three rows.
-  const bodyRows = Math.min(Math.max(1, rows.length), available - 3);
+  const bodyRows = Math.min(Math.max(1, rows.length), MAX_BODY_ROWS, available - 3);
   if (bodyRows < 1) {
     panel.layout = null;
     return null;
