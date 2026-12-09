@@ -173,9 +173,9 @@ export function chatModelName(model: string): string {
 
 /**
  * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
- * `Opus 5.5 · 6m 34s · 8:17am`. A reply's time working is its turn's
+ * `Opus 5.5 | 6m 34s | 8:17am`. A reply's time working is its turn's
  * duration and the clock its finish; a sent message (`sent`) reads
- * `↗ Opus 5.5 · 2m 5s · 8:29am · phone`, its time working from its turn's start
+ * `↗ Opus 5.5 | 2m 5s | 8:29am | phone`, its time working from its turn's start
  * (`workStartedAt`, left out when unknown) to the send.
  */
 export function renderChatMetadata(
@@ -207,6 +207,6 @@ export function renderChatMetadata(
     const time = options.active ? null : formatFinishTime(metadata.endedAt, now, options.timeZone, options.clock);
     if (time) parts.push(time);
   }
-  const line = truncateToWidth(`  ${options.sent ? "↗ " : ""}${parts.join(" · ")}`, options.width ?? Infinity);
+  const line = truncateToWidth(`  ${options.sent ? "↗ " : ""}${parts.join(" | ")}`, options.width ?? Infinity);
   return [`${theme.dim}${line}${theme.reset}`];
 }

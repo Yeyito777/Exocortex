@@ -95,7 +95,7 @@ describe("the chat view", () => {
   test("a message pushed to his phone says so under it", () => {
     const state = chatState();
     state.messages.push(wake("watch"), sent("Package delivered.", "phone"), reply("done", false));
-    expect(rows(state).some(row => row.startsWith("  ↗ ") && row.endsWith(" · phone"))).toBe(true);
+    expect(rows(state).some(row => row.startsWith("  ↗ ") && row.endsWith(" | phone"))).toBe(true);
   });
 
   test("errors stay in view inside quiet work", () => {
@@ -131,7 +131,7 @@ describe("the chat view", () => {
     state.pendingAI.blocks.push({ type: "text", text: "sweeping the inbox" });
     const quiet = rows(state);
     expect(quiet.at(-2)).toContain("hello");
-    expect(quiet.at(-1)).toStartWith("  GPT-6 Astra · ");
+    expect(quiet.at(-1)).toStartWith("  GPT-6 Astra | ");
     expect(shows(state, "sweeping the inbox")).toBe(false);
     expect(shows(state, "Working")).toBe(false);
     expect(workingRowVisible(state)).toBe(false);
@@ -167,10 +167,10 @@ describe("the chat view", () => {
     );
     const all = rows(state);
     const replyAt = all.findIndex(row => row.includes("PS8 Friday."));
-    expect(all[replyAt + 1]).toMatch(/^  GPT-6 Astra · 6m 34s · \d{1,2}:\d{2}(am|pm)$/);
+    expect(all[replyAt + 1]).toMatch(/^  GPT-6 Astra \| 6m 34s \| \d{1,2}:\d{2}(am|pm)$/);
     const sentAt = all.findIndex(row => row.includes("84 on the midterm."));
-    expect(all[sentAt + 1]).toMatch(/^  ↗ GPT-6 Astra · 2m 5s · \d{1,2}:\d{2}(am|pm) · phone$/);
-    expect(all.some(row => row.includes("tokens/s") || row.includes(" | "))).toBe(false);
+    expect(all[sentAt + 1]).toMatch(/^  ↗ GPT-6 Astra \| 2m 5s \| \d{1,2}:\d{2}(am|pm) \| phone$/);
+    expect(all.some(row => row.includes("tokens/s"))).toBe(false);
 
     handleFocusedKey({ type: "ctrl-o" }, state);
     const messages = rows(state);
@@ -182,12 +182,12 @@ describe("the chat view", () => {
     const at = Date.parse("2026-12-09T13:17:00Z");
     const opts = { now: at + 60_000, timeZone: "America/Toronto" };
     const reply = { startedAt: at - 394_000, endedAt: at, model: "claude-opus-5-5", tokens: 9 };
-    expect(renderChatMetadata(reply, opts).map(stripAnsi)).toEqual(["  Opus 5.5 · 6m 34s · 8:17am"]);
+    expect(renderChatMetadata(reply, opts).map(stripAnsi)).toEqual(["  Opus 5.5 | 6m 34s | 8:17am"]);
     // A turn chained after another: its own time, not the run's work timer.
-    expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus 5.5 · 6m 34s · 8:17am"]);
+    expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus 5.5 | 6m 34s | 8:17am"]);
     const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 · 2m 5s · 8:17am"]);
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 · 8:17am · phone"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 2m 5s | 8:17am"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 8:17am | phone"]);
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6 Astra");
   });
 
