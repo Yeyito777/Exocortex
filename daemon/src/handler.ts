@@ -1,4 +1,5 @@
 import { fastModeServiceTier, isFastMode, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
+import { forgetClientPresence, setClientPresence } from "./owner-chat";
 import { daybreakSelectionError } from "./providers/registry";
 /**
  * Command handler for exocortexd.
@@ -219,6 +220,8 @@ export function cliDelegationAutomation(
 
 export function createHandler(server: DaemonServer, options: HandlerOptions = {}): DaemonCommandHandler {
   const lifecycle = options;
+  // A client gone is a terminal the owner is no longer at (owner-chat.ts).
+  const stopPresence = typeof server.onClientClosed === "function" ? server.onClientClosed(client => forgetClientPresence(client.id)) : () => {};
   // App clients' commands wait for startup recovery like queued messages do (startQueueDelivery).
   const stopAppApi = configureAppApi(server, { holdUntilReady: options.holdQueueDeliveryUntilReady === true });
   let videoPlayback: VideoPlayback | null = null;
@@ -3532,6 +3535,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         break;
       }
 
+      case "client_presence": {
+        setClientPresence(client.id, {
+          focused: typeof cmd.focused === "boolean" ? cmd.focused : null,
+          lastInputAt: typeof cmd.lastInputAt === "number" && Number.isFinite(cmd.lastInputAt) ? cmd.lastInputAt : 0,
+        });
+        break;
+      }
+
       case "set_conversation_unread": {
         const wasUnread = convStore.isUnread(cmd.convId);
         if (cmd.unread) convStore.markUnread(cmd.convId);
@@ -4941,6 +4952,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     stop: async () => {
       await shutdownAppConversations();
       stopAppApi();
+      stopPresence();
       videoPlayback?.dispose();
       machineResources.dispose();
       resourcesBreakdown.dispose();

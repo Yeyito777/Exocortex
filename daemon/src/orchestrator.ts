@@ -9,6 +9,9 @@ import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/message
  */
 
 import { log } from "./log";
+import { ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
+import type { OutgoingUserMessage, SentUserMessage } from "./tools/types";
+import { SENT_MESSAGE_KIND, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { planCodexPrompt } from "./providers/openai/codex/prompt";
@@ -106,6 +109,17 @@ import { isDaybreakModelId } from "@exocortex/shared/daybreak";
 interface TranscriptMarker {
   afterIndex: number;
   message: StoredMessage;
+  /**
+   * Goes right after the message holding this call's tool_result instead
+   * (a sent message under the call that sent it); afterIndex when that
+   * result never made it into the transcript.
+   */
+  afterToolResult?: string;
+}
+
+function holdsToolResult(message: StoredMessage, toolCallId: string): boolean {
+  return Array.isArray(message.content)
+    && message.content.some(block => block.type === "tool_result" && (block as { tool_use_id?: string }).tool_use_id === toolCallId);
 }
 
 function formatRetryNotice(
@@ -130,6 +144,17 @@ function interleaveTranscriptMarkers(
   markers: TranscriptMarker[],
 ): StoredMessage[] {
   if (markers.length === 0) return messages;
+  const anchored = new Map<number, StoredMessage[]>();
+  const placed = markers.filter(marker => {
+    if (!marker.afterToolResult) return true;
+    const at = messages.findIndex(message => holdsToolResult(message, marker.afterToolResult!));
+    if (at < 0) return true;
+    const list = anchored.get(at) ?? [];
+    list.push(marker.message);
+    anchored.set(at, list);
+    return false;
+  });
+  markers = placed;
   const result: StoredMessage[] = [];
   let mi = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -138,6 +163,8 @@ function interleaveTranscriptMarkers(
       mi++;
     }
     result.push(messages[i]);
+    const after = anchored.get(i);
+    if (after) result.push(...after);
   }
   // Trailing markers (after all messages)
   while (mi < markers.length) {
@@ -1147,6 +1174,7 @@ async function orchestrateAdmittedAssistantTurn(
       }
     },
     onBackgroundTaskComplete: ext.onBackgroundTaskComplete,
+    ...(qualifiesForOwnerChat(convId, conv) ? { sendUserMessage: (message) => deliverUserMessage(message) } : {}),
     registerBackgrounder: (backgrounder) => {
       if (!backgrounder) {
         convStore.clearActiveToolBackgrounder(convId);
@@ -1183,6 +1211,42 @@ async function orchestrateAdmittedAssistantTurn(
       });
     }
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", ...(route ? { route } : {}), ...(hidden ? { hidden: true } : {}) });
+  };
+  /**
+   * send_user_message: a display-only entry in this turn's transcript, shown
+   * to the owner as the agent's message; the conversation goes unread unless
+   * a client is viewing it, and while he is away from every terminal the push
+   * command takes it to his phone (owner-chat.ts).
+   */
+  const deliverUserMessage = async (message: OutgoingUserMessage): Promise<SentUserMessage> => {
+    let route: SentMessageRoute = ownerPresent() ? "terminal" : "chat";
+    let pushError: string | undefined;
+    if (route === "chat") {
+      const pushed = await pushToOwner({
+        convId,
+        title: convStore.getSummary(convId)?.title ?? "",
+        message: message.text,
+        attachmentPaths: message.paths,
+      });
+      if (pushed?.ok) route = "phone";
+      else if (pushed) pushError = pushed.reason;
+    }
+    const now = Date.now();
+    const metadata: import("./messages").MessageMetadata = {
+      ...createMessageMetadata(now, liveConv.model, { endedAt: now }),
+      kind: SENT_MESSAGE_KIND,
+      sent: { route, ...(message.images.length > 0 ? { images: message.images } : {}) },
+    };
+    transcriptMarkers.push({
+      afterIndex: agentState.completedMessages.length,
+      message: { role: "system", content: message.text, metadata },
+      ...(message.toolCallId ? { afterToolResult: message.toolCallId } : {}),
+    });
+    server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text: message.text, color: "muted", metadata });
+    if (!server.hasSubscribers(convId)) convStore.markUnread(convId);
+    broadcastConversationUpdated(server, convId, undefined, false, true);
+    log("info", `orchestrator: ${convId} sent the owner a message (${route}${pushError ? `, push failed: ${pushError}` : ""})`);
+    return { route, ...(pushError ? { pushError } : {}) };
   };
   const partialContent: import("./messages").ApiContentBlock[] = [];
   /** Blocks that survived persistence on abort/error — sent to TUI so it can trim display. */
@@ -2074,6 +2138,11 @@ async function orchestrateAdmittedAssistantTurn(
         ...(m.contextCheckpoint ? { contextCheckpoint: m.contextCheckpoint } : {}),
       }));
       const lastAssistant = [...storedMessages].reverse().find(m => m.role === "assistant");
+      // A turn that finished (not one suspended in a long sleep) in a top-level
+      // conversation either answered the owner or was quiet work (owner-chat.ts).
+      const ownerReply = lastAssistant && !result.suspended && qualifiesForOwnerChat(convId, liveConv)
+        ? turnAnswersOwner(liveConv.messages, storedMessages)
+        : undefined;
       if (lastAssistant) {
         lastAssistant.metadata = {
           startedAt,
@@ -2083,6 +2152,7 @@ async function orchestrateAdmittedAssistantTurn(
           tokens: result.tokens,
           generationThroughput,
           ...(billing ? { billing } : {}),
+          ...(ownerReply !== undefined ? { ownerReply } : {}),
         };
       }
 
@@ -2106,6 +2176,7 @@ async function orchestrateAdmittedAssistantTurn(
         tokens: result.tokens,
         generationThroughput,
         ...(billing ? { billing } : {}),
+        ...(ownerReply !== undefined ? { ownerReply } : {}),
       });
 
       log("info", `orchestrator: message complete for ${convId} (${result.tokens} tokens, ${result.blocks.length} blocks, ${endedAt - startedAt}ms)`);
@@ -2118,8 +2189,9 @@ async function orchestrateAdmittedAssistantTurn(
         }
       }
 
-      // Mark unread if no client is viewing this conversation
-      if (!result.suspended && !server.hasSubscribers(convId)) {
+      // Mark unread if no client is viewing this conversation. Quiet work is
+      // not for the owner: only a reply (or send_user_message) marks it.
+      if (!result.suspended && ownerReply !== false && !server.hasSubscribers(convId)) {
         convStore.markUnread(convId);
       }
 

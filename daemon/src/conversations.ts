@@ -36,6 +36,7 @@ import { loadConversationOffThread, prepareArchiveHashes, releaseArchiveWindow }
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
+import { ownerChatEnabled, ownerChatShape } from "./owner-chat";
 
 // Re-export streaming functions so existing `convStore.*` call sites keep working
 export {
@@ -2522,12 +2523,14 @@ export function onChunk(id: string): boolean {
 /** Get conversation summaries for the sidebar (from in-memory state). */
 export function listSummaries(): ConversationSummary[] {
   const result: ConversationSummary[] = [];
+  const ownerChat = ownerChatEnabled();
   for (const summary of summaries.values()) {
     // Temporary and ephemeral app conversations are never listed.
     if (isHiddenConversation(summary.id)) continue;
     const notificationsMuted = areConversationNotificationsMuted(summary.id);
     result.push({
       ...summary,
+      ...ownerChatSummaryField(summary.id, ownerChat),
       streaming: streaming.isStreaming(summary.id),
       providerWaiting: streaming.getConnectionWaitStartedAt(summary.id) != null,
       ...(streaming.isStreaming(summary.id) && !streaming.isRestartRecoverableJob(summary.id) ? { restartRecoverable: false } : {}),
@@ -3033,6 +3036,10 @@ function parentConversationIdOf(id: string): string | null {
   return summaries.get(id)?.parentConversationId ?? null;
 }
 
+function ownerChatSummaryField(id: string, enabled: boolean): { ownerChat?: true } {
+  return enabled && ownerChatShape(id, parentConversationIdOf(id)) ? { ownerChat: true } : {};
+}
+
 function pendingModelSummaryField(id: string): { pendingModel?: PendingModelSelection } {
   const pending = pendingModelSelections.get(id);
   return pending ? { pendingModel: { ...pending } } : {};
@@ -3046,6 +3053,7 @@ export function getSummary(id: string): ConversationSummary | null {
   const notificationsMuted = areConversationNotificationsMuted(id);
   return {
     ...summary,
+    ...ownerChatSummaryField(id, ownerChatEnabled()),
     streaming: streaming.isStreaming(id),
     providerWaiting: streaming.getConnectionWaitStartedAt(id) != null,
     ...(streaming.isStreaming(id) && !streaming.isRestartRecoverableJob(id) ? { restartRecoverable: false } : {}),

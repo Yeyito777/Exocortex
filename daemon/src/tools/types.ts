@@ -98,6 +98,26 @@ export interface ToolExecutionContext {
   onBackgroundTaskComplete?: (completion: BackgroundTaskCompletion) => void;
   /** Register the currently executing tool as user-backgroundable. */
   registerBackgrounder?: (backgrounder: ActiveToolBackgrounder | null) => void;
+  /**
+   * Show a message to the owner (send_user_message). Present only in a turn of
+   * a conversation that talks to him (owner-chat.ts qualifiesForOwnerChat).
+   */
+  sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage>;
+}
+
+export interface OutgoingUserMessage {
+  text: string;
+  images: import("../messages").ImageRef[];
+  /** The files as the model named them, for the push command. */
+  paths: string[];
+  /** The call that sent it: the entry goes right after its result. */
+  toolCallId?: string;
+}
+
+export interface SentUserMessage {
+  route: import("@exocortex/shared/messages").SentMessageRoute;
+  /** Away with a push command configured, and it failed: why. */
+  pushError?: string;
 }
 
 export interface ImageData {

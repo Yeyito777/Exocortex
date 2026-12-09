@@ -151,13 +151,13 @@ also leaves out what the TUI folds to nothing: notifications, and in a
 top-level conversation the messages its own subagents send it, so a
 conversation that delegates (its turns split by many subagent reports) still
 opens in one page instead of paging up to the screen's fill. Before showing that
-work (Ctrl+O, Ctrl+I, a search that may land in it) the client fetches it with
+work (Ctrl+I, Ctrl+Shift+I, a search that may land in it) the client fetches it with
 `load_display_blocks { ranges: [{ entry, start, end }] }`, answered by
 `display_blocks_loaded { ranges: [{ entry, start, blocks }] }` (`truncated`
 when the response limit cut it: 2 MB, or a lower `maxBytes`; ask again for
 the rest). Right after an open's first paint the TUI prefetches the newest
 screen's folded work this way (newest block first, `maxBytes` 32 KB), so
-Ctrl+O and Ctrl+I at the bottom need no round trip. Other clients
+Ctrl+I and Ctrl+Shift+I at the bottom need no round trip. Other clients
 (the phone app, older TUIs) are unaffected.
 
 Every page carries `historyRev`, the conversation's history revision when it

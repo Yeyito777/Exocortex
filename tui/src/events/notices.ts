@@ -1,5 +1,6 @@
 import type { DaemonShutdownMode, Event, SystemMessageEvent } from "../protocol";
 import type { RenderState } from "../state";
+import type { MessageMetadata } from "../messages";
 import { resolveSystemMessageColor } from "../state";
 import { commitPendingAISegment } from "./pending-ai";
 
@@ -8,8 +9,9 @@ export function pushInlineSystemNotice(
   text: string,
   color: string | undefined,
   reconcileOnStop = false,
+  metadata: MessageMetadata | null = null,
 ): void {
-  const notice = { role: "system" as const, text, color: resolveSystemMessageColor(color), metadata: null };
+  const notice = { role: "system" as const, text, color: resolveSystemMessageColor(color), metadata };
   // An ordinary notice can arrive halfway through a provider block. Splitting
   // there makes later canonical rewrites impossible to reconcile without
   // rewriting history around the notice. Keep it in the live tail instead.

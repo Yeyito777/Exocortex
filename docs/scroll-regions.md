@@ -57,11 +57,11 @@ on exit). `tui/src/smoothscroll.ts` then:
 Only scrolling glides: the wheel or trackpad, scroll keys, history-cursor
 motions, `gg`/`G` and search jumps mark the change as the user's
 (`markScrollIntent`). Everything else that moves the offset or the content
-snaps without any motion: re-layouts that keep the user's place (Ctrl+I /
-Ctrl+O, the sidebar or Tasks panel changing the pane's width, a resize, a turn
+snaps without any motion: re-layouts that keep the user's place (Ctrl+Shift+I /
+Ctrl+I, the sidebar or Tasks panel changing the pane's width, a resize, a turn
 finishing, rows re-wrapping, older history paged in above), pinning while
 scrolled up, a jump to the bottom after sending, a different conversation, and
-frames that had to be repainted. A different view (Ctrl+O, Ctrl+I), like a
+frames that had to be repainted. A different view (Ctrl+I, Ctrl+Shift+I), like a
 different conversation or size, also ends any glide still in flight: the new
 rows never slide on with it.
 Content that moves by itself glides only when the bottom grows or shrinks
@@ -78,10 +78,10 @@ is laid out where the content ends up, and the row next to the glide is due
 at once: the TUI lays it out in the same tick and writes both frames
 together, so st never draws the first alone (it would show the rows beside
 the panel displaced by the whole move for a frame). Explicit re-layouts mark themselves (`markRelayout`:
-Ctrl+I / Ctrl+O, the sidebar, a resize, a history reload, an older page,
+Ctrl+Shift+I / Ctrl+I, the sidebar, a resize, a history reload, an older page,
 frames anchored to a row) and snap even when what they change sits at the
 bottom. `tui/src/smoothscroll-relayout.test.ts` checks each case, and
-`tui/src/smoothscroll-unfold.test.ts` folding shown work back (Ctrl+O's trim of
+`tui/src/smoothscroll-unfold.test.ts` folding shown work back (Ctrl+I's trim of
 the history above the view is put back when it folds, so the live turn never
 sits alone at the top of the pane while older pages come back).
 

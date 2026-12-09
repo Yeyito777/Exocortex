@@ -23,6 +23,9 @@ export const enable_kitty_kbd = `${ESC}>27u`;  // push kitty kbd: disambiguate +
 export const disable_kitty_kbd = `${ESC}<u`;    // pop keyboard mode
 // All motion + SGR extended encoding + st's modifier change reports (Shift without moving the mouse).
 export const enable_mouse = `${ESC}?1003h${ESC}?1006h${ESC}?7778h`;
+/** Focus reports (CSI I / CSI O): whether the owner is at this terminal (presence.ts). */
+export const enable_focus_events = `${ESC}?1004h`;
+export const disable_focus_events = `${ESC}?1004l`;
 export const disable_mouse = `${ESC}?1003l${ESC}?1006l${ESC}?7778l`;
 
 /** OSC 777 mouseshape: switch X cursor between text (I-beam), pointer (arrow), and hand (clickable). */

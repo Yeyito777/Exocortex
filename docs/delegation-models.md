@@ -173,7 +173,7 @@ whole daemon at any depth. Finished subagents stop counting.
 - **Display.** In a top-level conversation the TUI and phone fold everything
   its own subagents send it (their notices and `exo message`/`exo queue`
   reports) out of the default view, as they fold other notifications; the
-  parent's reply stays. `Ctrl+O`/`Ctrl+I` show them as automated bubbles
+  parent's reply stays. `Ctrl+I`/`Ctrl+Shift+I` show them as automated bubbles
   labelled `⚙ <reason> · from <child title>`. A subagent's conversation keeps
   its parent's prompts in view. Clients tell a child by the
   `parentConversationId` of its conversation summary.
@@ -191,7 +191,7 @@ whole daemon at any depth. Finished subagents stop counting.
   `folder_agents` just before the message, whose `metadata.folderAgents` is
   the set it left the model with, repeated in full after a compaction. Every
   provider gets it as text before the message. Clients fold it like an
-  informational notice; the TUI's `Ctrl+O`/`Ctrl+I` show it as an automated
+  informational notice; the TUI's `Ctrl+I`/`Ctrl+Shift+I` show it as an automated
   bubble labelled `⚙ Agents in this folder`. The exo hint asks agents to
   coordinate with them before shared-state actions; subagents may message
   them too (see Ownership).

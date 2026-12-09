@@ -21,6 +21,7 @@ export function broadcastConversationUpdated(
   convId: string,
   streamStopReason?: StreamingStopReason,
   ownerTurnFinished = false,
+  ownerMessage = false,
 ): boolean {
   const summary = convStore.getSummary(convId);
   if (!summary) {
@@ -33,6 +34,7 @@ export function broadcastConversationUpdated(
     summary,
     ...(streamStopReason ? { streamStopReason } : {}),
     ...(ownerTurnFinished ? { ownerTurnFinished: true as const } : {}),
+    ...(ownerMessage ? { ownerMessage: true as const } : {}),
   });
   return true;
 }

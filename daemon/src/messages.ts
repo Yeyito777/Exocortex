@@ -1045,7 +1045,7 @@ export function countConversationMessages(messages: readonly StoredMessage[]): n
 
 export type PersistedConversationSummary = Omit<
   ConversationSummary,
-  "streaming" | "restartRecoverable" | "unread" | "notificationsMuted" | "subagentCount" | "backgroundTaskCount" | "tasks" | "integrations"
+  "streaming" | "restartRecoverable" | "unread" | "notificationsMuted" | "subagentCount" | "backgroundTaskCount" | "tasks" | "integrations" | "ownerChat"
 >;
 export type PersistedFolderSummary = Omit<FolderSummary, "effectiveInstructions">;
 

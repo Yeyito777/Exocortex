@@ -2,11 +2,11 @@
  * Historical tool-result bodies.
  *
  * Compact history carries every tool_result with `output: ""`. Expanding with
- * Ctrl+O must not fetch (and wrap) every body in the materialized window — a
+ * Ctrl+I must not fetch (and wrap) every body in the materialized window — a
  * long agentic chat holds thousands — so bodies are requested only for results
  * rendered around the viewport and filled in lazily as the viewport moves.
  * Loaded bodies are immutable per toolCallId and survive canonical refreshes via
- * applyPreservedToolResultOutputs, so a body is fetched again only when a Ctrl+O
+ * applyPreservedToolResultOutputs, so a body is fetched again only when a Ctrl+I
  * press retries one that is still empty.
  */
 import { getViewStart, preserveViewportAcrossHistoryMutation } from "../chatscroll";

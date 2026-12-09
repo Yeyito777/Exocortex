@@ -17,7 +17,8 @@ describe("provider-specific coding primitives", () => {
       conv.subagentMaxDepth = 0;
       conv.subagentPolicy = { parentConversationId: "parent", allowEdits: false, parentSystemInstructions: "" };
       const surface = buildConversationRequestSurface(conv, { conversationId: conv.id, workingDirectory: dir });
-      expect(surface.toolNames).toEqual(getConversationToolNames("openai"));
+      // Everything a top-level conversation gets but send_user_message: a child reports to its parent.
+      expect(surface.toolNames).toEqual(getConversationToolNames("openai").filter(name => name !== "send_user_message"));
       expect(surface.toolNames).toContain("exo");
       for (const name of ["exec_command", "write_stdin", "apply_patch"]) expect(surface.toolNames).toContain(name);
       const execute = buildExecutor({ provider: "openai", cwd: dir, conversationId: conv.id }, surface.toolNames);

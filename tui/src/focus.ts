@@ -14,7 +14,7 @@
 import type { KeyEvent } from "./input";
 import type { MoveSidebarItemsOptions, SidebarItemRef } from "./protocol";
 import type { RenderState } from "./state";
-import { focusBtw, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
+import { focusBtw, offersChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
 import { resolveAction, sidebarTopShortcutIndex } from "./keybinds";
 import { handleChatKey } from "./chat";
 import { preserveViewportAcrossHistoryMutation, toggleSidebarPreservingViewport, toggleToolOutputPreservingViewport } from "./chatscroll";
@@ -62,7 +62,7 @@ import { hasElidedBlocks } from "./events/elided-blocks";
 import { restoreHistoryAboveView } from "./events/history-trim";
 import { activeHistorySurface, isAnyHistoryFocused } from "./historysurface";
 import type { InlineImageTarget } from "./inlineimages";
-import { saveTurnWorkPreference } from "./diagnostics";
+import { saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -293,9 +293,11 @@ export function handleFocusedKey(
     return { type: "handled" };
   }
 
-  // Without the kitty keyboard protocol Ctrl+I arrives as Tab, which the
-  // history has no use for, so Tab there opens the detailed view.
-  const action = resolveAction(key) ?? (key.type === "tab" && isAnyHistoryFocused(state) ? "toggle_tool_output" : null);
+  // Without the kitty keyboard protocol Ctrl+I arrives as Tab and Ctrl+Shift+I
+  // can't be told from Shift+Tab; the history has no use for either, so there
+  // they open the work and the detailed view.
+  const historyTab = key.type === "tab" ? "toggle_turn_work" : key.type === "backtab" ? "toggle_tool_output" : null;
+  const action = resolveAction(key) ?? (historyTab && isAnyHistoryFocused(state) ? historyTab : null);
   const topIndex = sidebarTopShortcutIndex(action);
 
   if (!isPromptTyping(state)) {
@@ -405,8 +407,27 @@ export function handleFocusedKey(
     case "scroll_bottom":
       handleScrollAction(action, state);
       return { type: "handled" };
+    case "toggle_all_messages": {
+      // Ctrl+O flips the folded view between the chat with the owner and every
+      // turn's final response. From the work or detailed view (or one still
+      // loading) it folds everything back to the chat in one press. A
+      // conversation without a chat (a subagent's, an app's) only folds.
+      const unfolded = state.showTurnWork || state.showToolOutput || state.showToolOutputAfterLoad || state.unfoldAfterElidedLoad !== null;
+      if (!unfolded && !offersChatView(state)) return { type: "handled" };
+      state.unfoldAfterElidedLoad = null;
+      state.showToolOutputAfterLoad = false;
+      preserveViewportAcrossHistoryMutation(state, () => {
+        state.showAllMessages = unfolded ? false : !state.showAllMessages;
+        state.showTurnWork = false;
+        state.showToolOutput = false;
+        if (unfolded) restoreHistoryAboveView(state);
+      });
+      if (unfolded) saveTurnWorkPreference(false);
+      saveAllMessagesPreference(state.showAllMessages);
+      return { type: "handled" };
+    }
     case "toggle_turn_work":
-      // Ctrl+O flips between everything shown and everything folded. From the
+      // Ctrl+I flips between every turn's work shown and folded. From the
       // detailed view it folds everything back in one press.
       state.showToolOutputAfterLoad = false;
       // Folded pages leave out the work's content: show it once that is in.

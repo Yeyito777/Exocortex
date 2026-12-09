@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isSentMessageEntry, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -22,9 +22,9 @@ import {
   type InlineImageSource,
   type VideoCaptionSlot,
 } from "./inlineimages";
-import { focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
+import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatDuration, localDayKey, renderMetadata } from "./metadata";
+import { formatDuration, formatFinishTime, localDayKey, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { theme } from "./theme";
@@ -80,7 +80,7 @@ function rightAlignedProvenanceLabel(label: string, availableWidth: number): str
   return `${padding}${theme.muted}${theme.italic}${text}${theme.reset}`;
 }
 
-/** The line under a folder agents notice shown in full (Ctrl+O). */
+/** The line under a folder agents notice shown in full (Ctrl+I). */
 const FOLDER_AGENTS_PROVENANCE = "⚙ Agents in this folder";
 
 function automationProvenance(automation: UserMessageAutomation | undefined): string | null {
@@ -276,6 +276,9 @@ export type RenderLineSegment =
   | "queued_label"
   | "queued_margin_top"
   | "streaming_tail"
+  | "sent_margin_top"
+  | "sent_message"
+  | "sent_metadata"
   | "system_message"
   | "automation_label"
   | "turn_working"
@@ -326,6 +329,28 @@ export function attachedImages(blocks: readonly Block[]): HistoryImage[] {
   return images;
 }
 
+/** A sent message's text as an assistant text block, one per entry so its rows stay cached. */
+const sentTextBlocks = new WeakMap<object, { text: string; block: Block }>();
+function sentTextBlock(msg: { text: string }): Block {
+  const cached = sentTextBlocks.get(msg);
+  if (cached && cached.text === msg.text) return cached.block;
+  const block: Block = { type: "text", text: msg.text };
+  sentTextBlocks.set(msg, { text: msg.text, block });
+  return block;
+}
+
+/** The files sent with a message (send_user_message attachments). */
+function sentImages(msg: { metadata: MessageMetadata | null }): HistoryImage[] {
+  return (msg.metadata?.sent?.images ?? []).map((ref, index) => ({ source: sourceFromRef(ref), owner: msg, index }));
+}
+
+/** The row under a sent message: `↗ 3:41pm`, and `· phone` when it was pushed there. */
+export function sentMessageLine(metadata: MessageMetadata | null, now: number, clock: RenderState["clock"], width: number): string {
+  const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
+  const route = metadata?.sent?.route === "phone" ? " · phone" : "";
+  return `${theme.dim}${truncateToWidth(`  ↗ ${time ?? ""}${route}`, width)}${theme.reset}`;
+}
+
 function pastedImages(owner: object, images: readonly ImageAttachment[] | undefined, convId: string | null): HistoryImage[] {
   const out: HistoryImage[] = [];
   images?.forEach((image, index) => {
@@ -348,7 +373,7 @@ export interface BuildMessageLinesResult {
   copyLines: Array<WrapCopyLine | null>;
   /**
    * Stable per-line anchors used to preserve viewport/cursor position across
-   * re-renders when optional blocks appear/disappear (for example Ctrl+O tool
+   * re-renders when optional blocks appear/disappear (for example Ctrl+I tool
    * result expansion).
    */
   lineAnchors: RenderLineAnchor[];
@@ -747,6 +772,22 @@ export function buildMessageLines(
     pushRows(rendered, col, row => rendered.rowImages[row], rendered.hits);
   };
 
+  /**
+   * A message the agent sent the owner (send_user_message): its text as the
+   * agent's, the files sent with it, and one dim row with when it was sent and
+   * whether it also went to his phone. Every view shows it.
+   */
+  const pushSentMessage = (msg: Extract<Message, { role: "system" }>) => {
+    const start = lines.length;
+    if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
+    const contentStart = lines.length;
+    pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
+    pushImages(sentImages(msg), "assistant_image");
+    const contentEnd = lines.length;
+    pushLine(sentMessageLine(msg.metadata, now, state.clock, availableWidth), msg, "sent_metadata");
+    pushMessageBound(msg.role, start, contentStart, contentEnd);
+  };
+
   const trimTrailingBlankAssistantContent = (minLength: number) => {
     while (lines.length > minLength) {
       const anchor = lineAnchors[lineAnchors.length - 1];
@@ -789,6 +830,8 @@ export function buildMessageLines(
   const isOwnSubagent = ownConversation && !ownConversation.parentConversationId
     ? (id: string) => sidebarConversation(id)?.parentConversationId === ownConversation.id
     : undefined;
+  // The chat view: only where the daemon splits replies from quiet work.
+  const chatView = chatViewActive(state);
   const plan: HistoryPlan = planHistory({
     messages,
     start: startMessageIndex,
@@ -797,9 +840,11 @@ export function buildMessageLines(
     active: durableSleepAssistant,
     conversationTitle,
     isOwnSubagent,
+    chat: chatView,
+    startsTranscript: !state.historyHasOlder,
   });
   const cacheKey: unknown[] = [
-    state.convId, contentWidth, state.showToolOutput, state.showTurnWork, state.showDiagnostics, state.toolRegistry,
+    state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatView, state.showDiagnostics, state.toolRegistry,
     state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
     inlineImagesActive(), imageCell.width, imageCell.height, userMessageNeedsTopMargin(messages, startMessageIndex),
     // Metadata finish times follow /clock and read "yesterday"/dates relative to the local day.
@@ -980,7 +1025,7 @@ export function buildMessageLines(
       const contentStart = lines.length;
       // The owner's own Discord/WhatsApp message reads as theirs: their words in their bubble.
       // Only the owner's words get that background; a parent conversation's prompt and a
-      // notification shown in full (Ctrl+O) are automated, with why they are there below.
+      // notification shown in full (Ctrl+I) are automated, with why they are there below.
       const relay = ownerRelay(msg);
       const text = relay?.text ?? msg.text;
       const from = messagePlan?.kind === "from" ? messagePlan.label
@@ -1037,7 +1082,7 @@ export function buildMessageLines(
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && msg.metadata?.kind === FOLDER_AGENTS_NOTICE_KIND) {
       // The agents working in this folder, as told to the model: folded away
-      // (an informational notice), and under Ctrl+O an automated bubble, never the user's.
+      // (an informational notice), and under Ctrl+I an automated bubble, never the user's.
       if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
       const contentStart = lines.length;
       pushBlock(msg, "system_message", renderUserMessageCached(msg, msg.text, availableWidth, undefined, theme.automatedUserBg));
@@ -1045,6 +1090,8 @@ export function buildMessageLines(
       pushLine(rightAlignedProvenanceLabel(FOLDER_AGENTS_PROVENANCE, availableWidth), msg, "automation_label");
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
+    } else if (msg.role === "system" && isSentMessageEntry(msg)) {
+      pushSentMessage(msg);
     } else if (msg.role === "system" && msg.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) {
       pushLine("", msg, "compaction_margin_top");
       const contentStart = lines.length;
@@ -1212,6 +1259,10 @@ export function buildMessageLines(
   // rendered after pendingAI so slash-command feedback stays visible at the
   // bottom instead of getting buried above a growing assistant message.
   for (const msg of state.streamingTailMessages ?? []) {
+    if (isSentMessageEntry(msg)) {
+      pushSentMessage(msg);
+      continue;
+    }
     const start = lines.length;
     pushBlock(msg, "streaming_tail", renderSystemMessage(msg.text, availableWidth, msg.color));
     pushMessageBound(msg.role, start, start, lines.length);
@@ -1219,7 +1270,7 @@ export function buildMessageLines(
 
   // Queued messages — dimmed user bubbles with timing label (after pendingAI)
   // Folded history hides queued notifications too: only prompts (the owner's own,
-  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+O shows the rest.
+  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
   const ownQueued = (qm: (typeof state.queuedMessages)[number]) => !collapse
     || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
     || ownerWords(qm.text, qm.automation);
@@ -1231,7 +1282,7 @@ export function buildMessageLines(
   );
   for (const qm of queued) {
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
-    // A queued notification (shown with Ctrl+O) reads like the delivered ones: an
+    // A queued notification (shown with Ctrl+I) reads like the delivered ones: an
     // automated bubble, dimmed, naming why it is there and when it will be delivered.
     const provenance = qm.automation?.kind === "exo_send" ? parentPromptLabel(qm.automation, conversationTitle)
       : qm.automation && relayed === null

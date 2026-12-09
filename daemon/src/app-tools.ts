@@ -17,6 +17,7 @@ import { summarizeParams } from "./tools/util";
 import { getAppRecord } from "./app-registry";
 import { log } from "./log";
 import { isToolTimeoutReason } from "./abort";
+import { SEND_USER_MESSAGE_TOOL } from "@exocortex/shared/messages";
 
 // ── Built-in vocabulary ─────────────────────────────────────────────
 
@@ -74,7 +75,8 @@ export function resolveAppBuiltinTools(
   options: { ephemeral?: boolean } = {},
 ): AppBuiltinSurface {
   if (builtin === "all") {
-    const names = getConversationToolNames(provider);
+    // An app reads final responses itself; it never messages the owner.
+    const names = getConversationToolNames(provider).filter(name => name !== SEND_USER_MESSAGE_TOOL);
     if (options.ephemeral && names.includes("chrono")) {
       return { exocortexTools: names.filter(name => name !== "chrono") };
     }

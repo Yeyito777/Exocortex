@@ -225,7 +225,7 @@ type RenderedHistory = Pick<ReturnType<typeof buildMessageLines>, "lines" | "lin
 
 /**
  * Where a row of one render of the history lands in another (the folded view
- * and Ctrl+O's): its row there, and whether that render has the very same row
+ * and Ctrl+I's): its row there, and whether that render has the very same row
  * rather than only a nearby one.
  */
 export function mapHistoryRow(from: RenderedHistory, to: RenderedHistory, row: number): { row: number; exact: boolean } {
@@ -235,7 +235,7 @@ export function mapHistoryRow(from: RenderedHistory, to: RenderedHistory, row: n
   return { row: remapRenderedRow(row, from.lines, from.lineAnchors, to.lines, anchors, buildRenderedLineIndex(to.lines)), exact: false };
 }
 
-/** The history as it renders under Ctrl+O, at the width it is laid out at now. */
+/** The history as it renders under Ctrl+I, at the width it is laid out at now. */
 export function historyWithTurnWork(state: RenderState): RenderedHistory {
   const sidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
   const width = state.layout.chatWidth > 0 ? state.layout.chatWidth : Math.max(1, state.cols - sidebarW);

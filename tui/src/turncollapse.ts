@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { isAutomatedUserPrompt, isInformationalNotice, ownerRelayedText, splitReplyReveal, type AIMessage, type Block, type Message, type UserMessage, type UserMessageAutomation } from "./messages";
+import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -258,6 +258,14 @@ export interface PlanHistoryInput {
   isOwnSubagent?: (id: string) => boolean;
   /** A message whose turn stays in view (an active durable sleep's clock keeps running). */
   active?: object | null;
+  /**
+   * The chat view (folded, without Ctrl+O): turns the daemon stamped quiet
+   * (ownerReply: false) leave no row, nor does a live turn that answers no
+   * message of the owner's; sent messages stay. docs/owner-chat.md.
+   */
+  chat?: boolean;
+  /** The loaded messages start the transcript (no older page): the live turn's scan may end there. */
+  startsTranscript?: boolean;
 }
 
 const NO_SIGNATURE = "";
@@ -349,7 +357,75 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   revealActiveCall(messages, start, plans, signatures, input.active ?? null);
   planGutter(messages, start, pendingContinues ? liveTurnStart(messages, start) : count, plans, signatures, input.active ?? null);
   if (!pendingAI) revealStandingInterrupt(messages, start, plans, signatures);
+  if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true);
   return { collapse, messages: plans, signatures, pending };
+}
+
+// ── Chat view ───────────────────────────────────────────────────────
+
+/** How the owner-reply scan reads a loaded message (shared ownerAwaitsReply). */
+function ownerReplyMark(msg: Message): OwnerReplyMark {
+  if (msg.role === "assistant") return msg.metadata?.ownerReply !== undefined ? "stamped" : null;
+  if (msg.role !== "user") return null;
+  return isOwnerPrompt(msg.text, msg.metadata) ? "owner" : null;
+}
+
+/** A message the chat keeps even inside quiet work: a sent message, an error. */
+function chatKeeps(msg: Message): boolean {
+  return msg.role === "system" && (isSentMessageEntry(msg) || !isInformationalNotice(msg));
+}
+
+/**
+ * Fold quiet work out of the folded plan: every turn whose final message the
+ * daemon stamped ownerReply: false, with the unstamped turns just before it
+ * that no message of the owner's started (an interrupted part of the same
+ * automated run), and the live turn when it answers nothing of his. Sent
+ * messages and errors stay. Returns the live turn's plan, its work hidden
+ * behind the Working row when the turn is quiet.
+ */
+function planChat(
+  messages: readonly Message[],
+  start: number,
+  plans: MessagePlan[],
+  signatures: string[],
+  pending: PendingPlan | null,
+  startsTranscript: boolean,
+): PendingPlan | null {
+  const count = messages.length;
+  const hide = (from: number, to: number) => {
+    for (let index = from; index < to; index++) {
+      if (chatKeeps(messages[index]!)) continue;
+      const plan = plans[index - start];
+      if (plan?.kind === "merged") continue;
+      plans[index - start] = HIDDEN;
+      signatures[index - start] = "h0";
+    }
+  };
+  // Turns, newest first: [from, to) from a user message to the next.
+  const live = pending ? liveTurnStart(messages, start) : count;
+  if (pending && !ownerAwaitsReply(messages, count, ownerReplyMark, startsTranscript && start === 0)) {
+    hide(live, count);
+    pending = { ...pending, hidden: pending.hidden.map(() => true), revealed: null };
+  }
+  let to = live;
+  let quiet = false;
+  while (to > start) {
+    let from = to - 1;
+    while (from > start && messages[from]!.role !== "user") from--;
+    let stamp: boolean | undefined;
+    for (let index = to - 1; index >= from && stamp === undefined; index--) {
+      const msg = messages[index]!;
+      if (msg.role === "assistant" && msg.metadata?.ownerReply !== undefined) stamp = msg.metadata.ownerReply;
+    }
+    const head = messages[from]!;
+    const ownerHead = head.role === "user" && isOwnerPrompt(head.text, head.metadata);
+    // A quiet turn's unstamped predecessors without an owner's prompt belong to its run.
+    quiet = stamp === false || (quiet && stamp === undefined && !ownerHead);
+    if (quiet) hide(from, to);
+    if (ownerHead) quiet = false;
+    to = from;
+  }
+  return pending;
 }
 
 /**

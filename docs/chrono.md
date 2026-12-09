@@ -24,7 +24,7 @@ and `tui/src/taskvisibility.ts`.
 `wait` and `sleep` take a short `what` (≤60 chars) naming in plain words what
 is being waited on. History shows it instead of the target id:
 `Chrono wait: <what> · up to 45m`, `Chrono sleep: <what> · 5m`, the what bold
-and the part after the dot dim. Ctrl+O adds the raw target (`task <id>`) on a
+and the part after the dot dim. Ctrl+I adds the raw target (`task <id>`) on a
 dim second line. A missing, blank or id-only `what` is no error: when the call
 is made the daemon names the target instead (a subagent's or task's title, a
 unit's name) and stores it in the call's `presentation.subject`, so history

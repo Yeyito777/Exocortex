@@ -94,12 +94,12 @@ describe("elided history blocks", () => {
     expect(requests).toEqual([]);
   });
 
-  test("Ctrl+O shows the work once its content is in, with the blocks it stood for", () => {
+  test("Ctrl+I shows the work once its content is in, with the blocks it stood for", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
     const pageBlocks = (state.messages[1] as { blocks: Block[] }).blocks;
 
-    expect(handleFocusedKey({ type: "ctrl-o" }, state)).toEqual({ type: "handled" });
+    expect(handleFocusedKey({ type: "ctrl-i" }, state)).toEqual({ type: "handled" });
     expect(state.showTurnWork).toBe(false);
     expect(state.unfoldAfterElidedLoad).toBe("turn_work");
 
@@ -118,12 +118,12 @@ describe("elided history blocks", () => {
     expect(buildMessageLines(state, state.cols).lines.join("\n")).toContain("needle-0");
   });
 
-  test("Ctrl+O fetches only the work near the view; the history above it goes and pages back in", () => {
+  test("Ctrl+I fetches only the work near the view; the history above it goes and pages back in", () => {
     const state = foldedState(200);
     state.historyStartIndex = ENTRY - 1;
     state.historyStartUserIndex = 2;
     const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);
     // Still folded while the work loads: the folded history stays as it was.
     expect(state.messages).toHaveLength(2);
@@ -150,19 +150,19 @@ describe("elided history blocks", () => {
   test("a window whose references disagree with its cursor is never cut", () => {
     const state = foldedState(200);
     const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);
     expect(state.messages).toHaveLength(2);
     expect(state.historyStartBlockIndex).toBe(0);
     expect(requests).toHaveLength(1);
   });
 
-  test("a second Ctrl+O while the content loads stays folded", () => {
+  test("a second Ctrl+I while the content loads stays folded", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(state.unfoldAfterElidedLoad).toBeNull();
 
     answer(state, daemon, "blocks-1", requests[0]!);
@@ -174,7 +174,7 @@ describe("elided history blocks", () => {
   test("a reply cut at its size limit is continued; blocks the daemon no longer has are not asked for again", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);
     answer(state, daemon, "blocks-1", requests[0]!, { truncated: true, limit: 4 });
     expect(state.showTurnWork).toBe(false);
@@ -191,7 +191,7 @@ describe("elided history blocks", () => {
   test("a failed fetch shows the work with what is loaded", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);
     handleEvent({ type: "error", reqId: "blocks-1", convId: "conv-1", message: "Unknown command" }, state, daemon);
     expect(state.showTurnWork).toBe(true);
@@ -199,10 +199,10 @@ describe("elided history blocks", () => {
     expect(requests).toHaveLength(1);
   });
 
-  test("Ctrl+I waits for the content too, then expands as before", () => {
+  test("Ctrl+Shift+I waits for the content too, then expands as before", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
-    expect(handleFocusedKey({ type: "ctrl-i" }, state)).toEqual({ type: "handled" });
+    expect(handleFocusedKey({ type: "ctrl-shift-i" }, state)).toEqual({ type: "handled" });
     expect(state.unfoldAfterElidedLoad).toBe("tool_output");
     requestElidedBlocksIfNeeded(state, daemon);
     answer(state, daemon, "blocks-1", requests[0]!);
@@ -221,12 +221,12 @@ describe("elided history blocks", () => {
     expect(state.showTurnWork).toBe(false);
     requestElidedBlocksIfNeeded(state, daemon);
     answer(state, daemon, "blocks-1", requests[0]!);
-    // The match is in folded work: the search switches to the Ctrl+O view to land on it.
+    // The match is in folded work: the search switches to the Ctrl+I view to land on it.
     expect(state.showTurnWork).toBe(true);
     expect(state.searchAfterElidedLoad).toBeNull();
   });
 
-  test("an open prefetches the newest screen's folded work, newest first, so Ctrl+O at the bottom shows at once", () => {
+  test("an open prefetches the newest screen's folded work, newest first, so Ctrl+I at the bottom shows at once", () => {
     const state = foldedState(200);
     state.historyStartIndex = ENTRY - 1;
     const { daemon, requests, limits } = fakeDaemon();
@@ -246,7 +246,7 @@ describe("elided history blocks", () => {
     expect(state.showTurnWork).toBe(false);
     expect(bottomScreenFilledIn(state)).toBe(true);
 
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(requestElidedBlocksIfNeeded(state, daemon)).toBe(true);
     expect(state.showTurnWork).toBe(true);
     // The work above the screen follows, out of view.
@@ -254,7 +254,7 @@ describe("elided history blocks", () => {
     expect(requests[1]!.every(range => range.end <= asked.at(-1)!.start)).toBe(true);
   });
 
-  test("a prefetch cut short by its byte limit leaves Ctrl+O to fetch the rest, and nothing is given up", () => {
+  test("a prefetch cut short by its byte limit leaves Ctrl+I to fetch the rest, and nothing is given up", () => {
     const state = foldedState(200);
     state.historyStartIndex = ENTRY - 1;
     const { daemon, requests } = fakeDaemon();
@@ -262,7 +262,7 @@ describe("elided history blocks", () => {
     answer(state, daemon, "blocks-1", requests[0]!.slice(0, 1), { rounds: 200, truncated: true });
     expect(state.elidedBlocksUnavailable.size).toBe(0);
     expect(bottomScreenFilledIn(state)).toBe(false);
-    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
     expect(requestElidedBlocksIfNeeded(state, daemon)).toBe(false);
     expect(state.showTurnWork).toBe(false);
     expect(requests).toHaveLength(2);
