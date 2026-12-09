@@ -1,7 +1,7 @@
 import { getViewStart } from "./chatscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
 import type { Message } from "./messages";
-import type { RenderState } from "./state";
+import { chatViewActive, type RenderState } from "./state";
 
 export const INITIAL_BUFFER_ADDITIONAL_TURNS = 10;
 export const OLDER_HISTORY_PAGE_TURNS = 15;
@@ -122,7 +122,15 @@ export function beginOlderHistoryLoad(state: RenderState, turns: number): OlderH
 }
 
 function hasHistoryLayout(state: RenderState): boolean {
-  return state.layout.messageAreaHeight > 0 && state.layout.totalLines > 0;
+  return state.layout.messageAreaHeight > 0 && (state.layout.totalLines > 0 || chatFoldedAway(state));
+}
+
+/**
+ * The chat view can fold every loaded turn away (a page of quiet work): no
+ * rows, though the history is in, and older pages may hold the chat.
+ */
+function chatFoldedAway(state: RenderState): boolean {
+  return state.layout.totalLines <= 0 && state.messages.length > 0 && chatViewActive(state);
 }
 
 /**
@@ -154,7 +162,7 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   if (state.pendingHistoryNavigation) return true;
   // A saved position in older pages than were opened: fetch them before the first paint.
   if (conversationScrollRestoreMissingTurns(state) > 0) return true;
-  if (state.layout.messageAreaHeight <= 0 || state.layout.totalLines <= 0) return false;
+  if (state.layout.messageAreaHeight <= 0 || (state.layout.totalLines <= 0 && !chatFoldedAway(state))) return false;
   const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight / 2));
   return getViewStart(state) <= thresholdRows;
 }

@@ -8,6 +8,7 @@ import { stripAnsi } from "./historycursor";
 import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
 import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from "./presence";
 import type { ClientPresenceCommand } from "./protocol";
+import { olderHistoryDue } from "./historypagination";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -132,6 +133,25 @@ describe("the chat view", () => {
     answering.pendingAI = createPendingAI(Date.now(), MODEL);
     answering.pendingAI.blocks.push({ type: "text", text: "looking it up" });
     expect(shows(answering, "looking it up")).toBe(true);
+  });
+
+  test("a loaded page of nothing but quiet work pages older history in instead of waiting for rows", () => {
+    const quietPage = (ownerChat: boolean) => {
+      const state = chatState(ownerChat);
+      state.messages.push(wake("a"), reply("quiet a", false), wake("b"), reply("quiet b", false));
+      state.historyHasOlder = true;
+      state.historyStartIndex = 40;
+      state.layout.messageAreaHeight = 30;
+      state.layout.totalLines = buildMessageLines(state, 100).lines.length;
+      return state;
+    };
+    const chat = quietPage(true);
+    expect(chat.layout.totalLines).toBe(0);
+    expect(olderHistoryDue(chat)).toBe(true);
+    expect(chat.historyFillAwaitsLayout).toBe(false);
+    // Without a chat the page has rows, and a screenful of them needs nothing older.
+    const messages = quietPage(false);
+    expect(messages.layout.totalLines).toBeGreaterThan(0);
   });
 
   test("subagents and older daemons keep the old view, where Ctrl+O only folds", () => {
