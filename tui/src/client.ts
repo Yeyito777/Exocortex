@@ -1313,6 +1313,13 @@ export class DaemonClient {
     return reqId;
   }
 
+  /** The resources breakdown; `watch` keeps it coming while the card is open. Returns the request id. */
+  resourcesBreakdown(watch: boolean): string {
+    const reqId = `resources_${++this.nextReqId}_${Date.now()}`;
+    this.send({ type: "resources_breakdown", reqId, watch });
+    return reqId;
+  }
+
   consumeUsageReset(provider: ProviderId = "openai"): void {
     this.send({ type: "consume_usage_reset", provider });
   }

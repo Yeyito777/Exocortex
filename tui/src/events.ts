@@ -74,6 +74,7 @@ import { confirmDirectSendRequest, restoreUnconfirmedSends, settleRejectedDirect
 import { formatChronoResult } from "./chronoschedule";
 import { turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
+import { handleResourcesBreakdownEvent, isResourcesBreakdownError } from "./resourcespanel";
 import { scratchpadHash } from "@exocortex/shared/scratchpad";
 import { releaseLadderOnError } from "./modelladder";
 
@@ -176,6 +177,7 @@ export function handleEvent(
       // A Shift+Up/Down step the daemon refused: the top bar shows what it has.
       releaseLadderOnError(state, event.convId);
       if (isAccountsPrefetchError(state, event)) break;
+      if (isResourcesBreakdownError(state, event)) break;
       if (event.reqId && state.pendingTokenStatsView?.reqId === event.reqId) {
         // Daemons predating get_token_stats still push snapshots unprompted.
         const view = state.pendingTokenStatsView;
@@ -257,6 +259,10 @@ export function handleEvent(
 
     case "accounts":
       handleAccountsEvent(state, event);
+      break;
+
+    case "resources_breakdown":
+      handleResourcesBreakdownEvent(state, event);
       break;
 
     case "usage_reset_result": {

@@ -28,12 +28,35 @@ export function spawnShellRunner(options: {
     : [options.runnerPathOverride ?? join(import.meta.dir, "bash-runner.ts")];
   const transient = process.platform === "linux" && Boolean(process.env.INVOCATION_ID)
     && process.env.EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS !== "1" && !options.runnerPathOverride;
-  return spawn(transient ? "systemd-run" : process.execPath, transient ? [
-    "--user", "--quiet", "--collect", "--pipe", `--unit=exocortex-bash-${process.pid}-${options.executionId}`,
+  const unit = `exocortex-bash-${process.pid}-${options.executionId}`;
+  const child = spawn(transient ? "systemd-run" : process.execPath, transient ? [
+    "--user", "--quiet", "--collect", "--pipe", `--unit=${unit}`,
     process.execPath, ...args,
   ] : args, {
     cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: windows,
   });
+  const convId = options.env.EXOCORTEX_PARENT_CONV_ID;
+  if (convId) {
+    const owner = transient ? { convId, unit: `${unit}.service` } : { convId, pid: child.pid };
+    shellRunners.add(owner);
+    child.once("close", () => shellRunners.delete(owner));
+    child.once("error", () => shellRunners.delete(owner));
+  }
+  return child;
+}
+
+/** A running shell command's conversation: by its systemd unit, or by the runner's pid (its commands descend from it). */
+export interface ShellRunnerOwner {
+  convId: string;
+  unit?: string;
+  pid?: number;
+}
+
+const shellRunners = new Set<ShellRunnerOwner>();
+
+/** The shell commands running for conversations, for the resources breakdown. */
+export function shellRunnerOwners(): readonly ShellRunnerOwner[] {
+  return [...shellRunners];
 }
 
 /** Untouched for this long, a capture file belongs to nothing still running. */

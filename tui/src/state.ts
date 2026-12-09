@@ -1,3 +1,4 @@
+import type { ResourcesPanelState } from "./resourcespanel";
 import type { ProvisionalOpen } from "./cachedopen";
 import type { FastMode } from "@exocortex/shared/messages";
 /**
@@ -154,6 +155,8 @@ export interface LayoutCache {
   scratchpadToggleable: boolean;
   /** Screen rectangle of the status line's usage block; a click there opens the Accounts screen. */
   usageBlockRect: { top: number; bottom: number; left: number; right: number } | null;
+  /** Screen rectangle of the status line's resources block; a click there opens or closes the resources breakdown. */
+  resourcesBlockRect?: { top: number; bottom: number; left: number; right: number } | null;
   /** Canonical history row and source/display offsets rendered on each message-area row. */
   historyViewportRows: Array<{ lineIndex: number; startCol: number; displayPrefixWidth: number; endCol?: number; userText?: UserTextSpan } | null>;
   chatCol: number;         // 1-based column where chat area starts
@@ -469,6 +472,8 @@ export interface RenderState {
   imageModal: ImageModalState | null;
   /** Accounts screen (/accounts, `g a`), live while open. */
   accountsScreen: AccountsScreenState | null;
+  /** The resources block's breakdown card, live while open. */
+  resourcesPanel: ResourcesPanelState | null;
   /** An `accounts` request whose answer opens the screen (or explains why it cannot). */
   accountsOpenRequest: AccountsOpenRequest | null;
   /** Last `accounts` snapshot seen, shown at once when the screen opens. */
@@ -901,7 +906,7 @@ export function createInitialState(): RenderState {
     sidebar: createSidebarState(loadSidebarFolderViewPreference()),
     sidebarOpenChosen: false,
     vim: createVimState(),
-    layout: { totalLines: 0, messageAreaHeight: 0, historyWidth: 0, chatWidth: 0, taskPanelRect: null, taskPanelMaxScroll: 0, taskPanelToggleable: false, taskPanelLinks: [], subscriptionsRect: null, subscriptionsMaxScroll: 0, subscriptionsToggleable: false, scratchpadRect: null, scratchpadMaxScroll: 0, scratchpadToggleable: false, usageBlockRect: null, historyViewportRows: [], chatCol: 1, sepAbove: 0, firstInputRow: 0, sepBelow: 0 },
+    layout: { totalLines: 0, messageAreaHeight: 0, historyWidth: 0, chatWidth: 0, taskPanelRect: null, taskPanelMaxScroll: 0, taskPanelToggleable: false, taskPanelLinks: [], subscriptionsRect: null, subscriptionsMaxScroll: 0, subscriptionsToggleable: false, scratchpadRect: null, scratchpadMaxScroll: 0, scratchpadToggleable: false, usageBlockRect: null, resourcesBlockRect: null, historyViewportRows: [], chatCol: 1, sepAbove: 0, firstInputRow: 0, sepBelow: 0 },
     deferredHistoryRender: null,
     pendingSend: { active: false, text: "" },
     unconfirmedSends: [],
@@ -946,6 +951,7 @@ export function createInitialState(): RenderState {
     historyLineAnchors: [],
     imageModal: null,
     accountsScreen: null,
+    resourcesPanel: null,
     accountsOpenRequest: null,
     accountsSnapshotCache: null,
     accountsPrefetchReqId: null,

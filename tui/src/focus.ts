@@ -108,6 +108,7 @@ export type KeyResult =
   | { type: "open_target"; target: string }
   | { type: "open_image"; target: InlineImageTarget }
   | { type: "open_accounts" }
+  | { type: "toggle_resources" }
   | { type: "open_instructions" }
   | { type: "model_ladder"; direction: 1 | -1 };
 

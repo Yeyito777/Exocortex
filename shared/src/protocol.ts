@@ -1374,6 +1374,20 @@ export interface AccountsCommand {
   convId?: string;
 }
 
+/**
+ * The resources block's breakdown: what is using this machine's CPU and RAM,
+ * grouped by owner (see ResourceGroup). `watch: true` sends one at once (CPU
+ * null), the first with CPU ~0.5 s later, then one every 2 s until
+ * `watch: false` or the client disconnects; the daemon reads per-process
+ * figures only while some client watches.
+ * `watch: false` gets no answer. Older daemons answer with an `error`.
+ */
+export interface ResourcesBreakdownCommand {
+  type: "resources_breakdown";
+  reqId?: string;
+  watch: boolean;
+}
+
 export type ClaudeAccountState =
   /** Signed in with a Claude subscription and able to take turns. */
   | "ready"
@@ -1731,6 +1745,7 @@ export type Command =
   | LoginCommand
   | AccountCommand
   | AccountsCommand
+  | ResourcesBreakdownCommand
   | ConsumeUsageResetCommand
   | LogoutCommand
   | AttachAppConversationCommand
@@ -2132,6 +2147,61 @@ export interface MachineResources {
 export interface MachineResourcesEvent {
   type: "machine_resources";
   resources: MachineResources;
+}
+
+/** One process in a resources breakdown group. */
+export interface ResourceProcess {
+  pid: number;
+  /** Executable name; for interpreters (bun, node, python) the script's. */
+  name: string;
+  /** Share of the whole machine's CPU (all cores) over the last interval, 0–100; null in a first reading. */
+  cpuPercent: number | null;
+  /** Resident memory. */
+  memoryBytes: number;
+}
+
+/**
+ * Processes that belong together. `kind`:
+ * - "conversation": an Exocortex conversation's Claude Code process and the
+ *   commands its tools run (name: its title); `convId` names it.
+ * - "daemon": the Exocortex daemon itself.
+ * - "unit": a systemd unit (a service or app scope), by a readable name.
+ * - "app": a macOS application bundle's processes.
+ * - "process": everything else, by process name.
+ * - "kernel": kernel threads (CPU only).
+ */
+export interface ResourceGroup {
+  /** Stable across samples, for keeping a selection or an expanded group. */
+  key: string;
+  kind: "conversation" | "daemon" | "unit" | "app" | "process" | "kernel";
+  name: string;
+  convId?: string;
+  cpuPercent: number | null;
+  /** Sum of the processes' resident memory (shared pages count in each). */
+  memoryBytes: number;
+  processCount: number;
+  /** The group's heaviest processes, by CPU then memory, at most 8. */
+  processes: ResourceProcess[];
+}
+
+export interface ResourcesBreakdown {
+  /** The machine's host name, without its domain. */
+  host: string;
+  /**
+   * The heaviest groups by the larger of their CPU share and their share of
+   * total RAM, at most 60, sorted by CPU then memory.
+   */
+  groups: ResourceGroup[];
+  /** Groups left out past the limit. */
+  omittedGroups: number;
+  sampledAt: number;
+}
+
+/** Answer to `resources_breakdown` with `watch: true` (with its `reqId`), then pushed every 2 s while watched. */
+export interface ResourcesBreakdownEvent {
+  type: "resources_breakdown";
+  reqId?: string;
+  breakdown: ResourcesBreakdown;
 }
 
 /**
@@ -3172,6 +3242,7 @@ export type Event =
   | MessageCompleteEvent
   | UsageUpdateEvent
   | MachineResourcesEvent
+  | ResourcesBreakdownEvent
   | ScratchpadUpdatedEvent
   | ScratchpadsEvent
   | AccountsEvent

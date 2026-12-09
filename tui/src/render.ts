@@ -85,6 +85,7 @@ import { durableSleepMetadataFrame } from "./durable-sleep-metadata";
 import { liveChronoFrame } from "./chronocalls";
 import { inlineImageCellSize, inlineImageGeneration, inlineImageMode, inlineImagesActive } from "./inlineimages";
 import { renderAccountsScreen } from "./accountsscreen";
+import { renderResourcesPanel } from "./resourcespanel";
 import { prefetchViewerImage, renderImageModal } from "./imagemodal";
 import { imageHitAt } from "./inlineimages";
 import { inlineVideoImage, reconcileVideoPlayback, videoCaptionWrites } from "./videoview";
@@ -1544,7 +1545,7 @@ function buildCursorPayload(
   chatCol: number,
   chatW: number,
 ): string {
-  if (state.imageModal || state.accountsScreen || state.instructionsModal) return hide_cursor;
+  if (state.imageModal || state.accountsScreen || state.instructionsModal || state.resourcesPanel) return hide_cursor;
   const out: string[] = [];
 
   if (state.panelFocus === "sidebar" && state.sidebar.search?.barOpen) {
@@ -1815,6 +1816,13 @@ export function render(state: RenderState): boolean {
     left: chatCol + usagePlacement.col,
     right: chatCol + usagePlacement.col + usagePlacement.width - 1,
   } : null;
+  const resourcesPlacement = status.placements.find(placement => placement.id === "resources");
+  state.layout.resourcesBlockRect = resourcesPlacement ? {
+    top: sepBelow + 1,
+    bottom: sepBelow + resourcesPlacement.height,
+    left: chatCol + resourcesPlacement.col,
+    right: chatCol + resourcesPlacement.col + resourcesPlacement.width - 1,
+  } : null;
   // Keep the previous frame (the opening spinner) rather than paint a partial
   // screen that the in-flight older history would immediately push down.
   if (shouldHoldOpeningFrame(state)) return false;
@@ -2076,6 +2084,15 @@ export function render(state: RenderState): boolean {
     ? renderImageModal(state.imageModal, rows, cols, inlineImageCellSize(), inlineImageMode())
     : null;
   if (modal) appendPositionedPayload(ctx, modal.payload);
+  // ── Resources breakdown (above the prompt, under its block) ───
+  const resourcesOverlay = state.resourcesPanel && !modal
+    ? renderResourcesPanel(state.resourcesPanel, {
+      chatCol, chatW, top: messageAreaStart, bottomLimit: bottomStartRow,
+      // The block's own first column, past its two-cell lead.
+      anchorLeft: state.layout.resourcesBlockRect ? state.layout.resourcesBlockRect.left + 1 : null,
+    })
+    : null;
+  if (resourcesOverlay) appendPositionedPayload(ctx, resourcesOverlay.payload);
   // ── Accounts screen (above everything but the image viewer) ───
   const accountsOverlay = state.accountsScreen && !modal
     ? renderAccountsScreen(state, state.accountsScreen, rows, cols)
@@ -2100,7 +2117,7 @@ export function render(state: RenderState): boolean {
     : [];
   // Display math may be forced to images on a terminal that failed detection.
   const kittyHistory = inlineImageMode() === "kitty";
-  const covers = [...imageCovers, modal?.rect, queuePromptOverlay?.rect, editMessageOverlay?.rect, sidebarMenuOverlay?.rect, accountsOverlay?.rect, instructionsOverlay?.rect].filter((rect): rect is ScreenRect => !!rect);
+  const covers = [...imageCovers, modal?.rect, queuePromptOverlay?.rect, editMessageOverlay?.rect, sidebarMenuOverlay?.rect, accountsOverlay?.rect, instructionsOverlay?.rect, resourcesOverlay?.rect].filter((rect): rect is ScreenRect => !!rect);
   const collectedImages = kittyHistory || mathImagesActive()
     ? collectHistoryImages({
       viewportRows: state.layout.historyViewportRows,
@@ -2158,6 +2175,7 @@ export function render(state: RenderState): boolean {
     || !!state.btw
     || !!state.imageModal
     || !!state.accountsScreen
+    || !!state.resourcesPanel
     || !!state.instructionsModal;
   const legacyScrollRegion = messageAreaHeight > 0 && !overlaysOpen
     && !sidebarOpen && !column && !hadHistoryImages && historyImagePlacements.length === 0
@@ -2175,7 +2193,7 @@ export function render(state: RenderState): boolean {
       ? { top: messageAreaStart, bottom: messageAreaStart + panelFlowHeight - 1, left: chatCol, right: chatCol + chatW - 1 }
       : null,
     autocompleteRect, queuePromptOverlay?.rect, editMessageOverlay?.rect, sidebarMenuOverlay?.rect,
-    modal?.rect, accountsOverlay?.rect, instructionsOverlay?.rect,
+    modal?.rect, accountsOverlay?.rect, instructionsOverlay?.rect, resourcesOverlay?.rect,
   ].filter((rect): rect is ScreenRect => !!rect);
   const scrollRegion = scrollRegionsEnabled()
     ? freeMessageBand(messageAreaStart, messageAreaStart + messageAreaHeight - 1, floatRows)

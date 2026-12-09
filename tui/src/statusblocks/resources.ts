@@ -9,7 +9,7 @@
  * figures "—", and the sample fills it in place. A figure the machine does
  * not report stays "—"; a machine without GPU figures has no GPU column. The
  * block hides first when the terminal is narrow, its GPU column before the
- * rest.
+ * rest. A click on it opens what is using the machine (resourcespanel.ts).
  */
 
 import { readExocortexConfig } from "@exocortex/shared/config";

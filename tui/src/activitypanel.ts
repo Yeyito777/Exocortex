@@ -89,7 +89,7 @@ export interface TaskPanelLink {
 
 /** Nothing in the column is clickable under a modal overlay. */
 function sideCardsBlocked(state: RenderState): boolean {
-  return Boolean(state.imageModal || state.accountsScreen || state.instructionsModal || state.editMessagePrompt
+  return Boolean(state.imageModal || state.accountsScreen || state.resourcesPanel || state.instructionsModal || state.editMessagePrompt
     || state.queuePrompt || state.sidebar.actionMenu);
 }
 

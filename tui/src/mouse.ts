@@ -44,6 +44,7 @@ import { userTextCanonicalCells, type UserTextSpan } from "./usertextcells";
 import { stripAnsi } from "./historymotions";
 import type { InlineImageTarget } from "./inlineimages";
 import { accountsScreenAvailable } from "./accountsscreen";
+import { resourcesPanelClickable } from "./resourcespanel";
 
 // ── Constants ─────────────────────────────────────────────────────
 
@@ -99,6 +100,11 @@ export function isInsideUsageBlock(col: number, row: number, state: RenderState)
     && row <= rect.bottom
     && col >= rect.left
     && col <= rect.right;
+}
+
+/** Whether (col, row) is on the status line's resources block as last rendered; a click there opens or closes its breakdown. */
+export function isInsideResourcesBlock(col: number, row: number, state: RenderState): boolean {
+  return isInsideRect(col, row, state.layout.resourcesBlockRect ?? null);
 }
 
 /** The usage block opens the Accounts screen, only when that screen would open. */
@@ -240,7 +246,8 @@ type CursorShape = "pointer" | "text" | "hand";
  * - "hand" for anything a click acts on (sidebar entries, menu actions,
  *   edit-message picker rows, history links/paths/images, the task panel
  *   and, with Shift held, the subagent rows on it,
- *   the usage block while several accounts make the Accounts screen available)
+ *   the usage block while several accounts make the Accounts screen available,
+ *   the resources block, and the open resources breakdown's groups and headings)
  * - "text" for text-content areas (prompt, chat history)
  * - "pointer" for non-interactive chrome (topbar, separators, statusbar, sidebar header)
  *   and modal backdrops whose click only dismisses (image viewer, menus)
@@ -250,6 +257,11 @@ export function cursorZone(col: number, row: number, state: RenderState): Cursor
 
   // The image viewer covers everything; a click anywhere only closes it.
   if (state.imageModal || state.accountsScreen) return "pointer";
+
+  // The resources breakdown: its groups and headings act, and so does the block (closing it).
+  if (state.resourcesPanel) {
+    return isInsideResourcesBlock(col, row, state) || resourcesPanelClickable(state.resourcesPanel, col, row) ? "hand" : "pointer";
+  }
 
   if (state.editMessagePrompt) {
     return editMessageItemIndexAtMouse(state, col, row) !== null ? "hand" : "pointer";
@@ -298,6 +310,7 @@ export function cursorZone(col: number, row: number, state: RenderState): Cursor
 
   // The usage block opens the Accounts screen when there are several accounts.
   if (!state.queuePrompt && usageBlockClickable(col, row, state)) return "hand";
+  if (!state.queuePrompt && isInsideResourcesBlock(col, row, state)) return "hand";
 
   // Everything else (topbar, separators, status line) → pointer
   return "pointer";
@@ -494,6 +507,7 @@ export function handleMouseEvent(ev: MouseEvent, state: RenderState): KeyResult 
     }
 
     if (usageBlockClickable(col, row, state)) return { type: "open_accounts" };
+    if (isInsideResourcesBlock(col, row, state)) return { type: "toggle_resources" };
 
     // Click in message area → start visual selection at clicked position
     const pos = screenToHistoryPos(col, row, state);

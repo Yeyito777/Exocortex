@@ -30,6 +30,7 @@ import { disposeHistoryImages, handleHistoryImageResponse, invalidateHistoryImag
 import { configureMathImages, disposeMathImages, mathImagesActive } from "./mathimages";
 import { handleImageModalKey } from "./imagemodal";
 import { closeAccountsScreen, handleAccountsScreenKey, prefetchAccounts, requestAccountsScreen } from "./accountsscreen";
+import { closeResourcesPanel, handleResourcesPanelKey, handleResourcesPanelMouse, resourcesPanelReconnected, toggleResourcesPanel } from "./resourcespanel";
 import {
   handleInstructionsModalKey,
   instructionsConnectionLost,
@@ -652,8 +653,9 @@ function maybeRequestOlderHistory(): void {
 function resetForDaemonRouteSwitch(newRouteKey: string): void {
   // A video plays from the old endpoint.
   stopVideo();
-  // The Accounts screen showed the old endpoint's accounts.
+  // The Accounts screen showed the old endpoint's accounts; the resources breakdown its machine.
   state.accountsScreen = null;
+  state.resourcesPanel = null;
   state.accountsOpenRequest = null;
   state.accountsSnapshotCache = null;
   state.accountsPrefetchReqId = null;
@@ -2058,6 +2060,13 @@ function handleKey(key: KeyEvent): void {
     renderAfterLocalUiMutation();
     return;
   }
+  // And the resources breakdown.
+  if (state.resourcesPanel && key.type !== "ctrl-c") {
+    if (key.event === "release") return;
+    if (handleResourcesPanelKey(key, state.resourcesPanel).type === "close") closeResourcesPanel(state, daemon);
+    renderAfterLocalUiMutation();
+    return;
+  }
   if (voiceInput?.handleKey(key)) return;
   if (key.event === "release") return;
 
@@ -2277,6 +2286,14 @@ function handleMouse(ev: MouseEvent): void {
     }
     return;
   }
+  // The resources breakdown takes clicks on itself; one anywhere else (its block too) closes it.
+  if (state.resourcesPanel) {
+    trackMouseCursor(ev, state);
+    if (ev.action !== "press") return;
+    if (handleResourcesPanelMouse(state.resourcesPanel, ev).type === "close") closeResourcesPanel(state, daemon);
+    renderAfterLocalUiMutation();
+    return;
+  }
   // A click anywhere closes the image viewer; other mouse input is ignored under it.
   if (state.imageModal) {
     trackMouseCursor(ev, state);
@@ -2332,6 +2349,9 @@ function handleMouse(ev: MouseEvent): void {
     case "open_accounts":
       requestAccountsScreen(state, daemon);
       break;
+    case "toggle_resources":
+      toggleResourcesPanel(state, daemon);
+      break;
     case "handled":
       break;
     // The actions menu's clicks change the sidebar like its keys do.
@@ -2372,6 +2392,7 @@ function restoreDaemonSessionAfterReconnect(
   // the snapshot the screen opens with (a route switch dropped it).
   if (state.accountsScreen) daemon.accounts({ watch: true, convId: state.convId });
   else prefetchAccounts(state, daemon, { force: true });
+  resourcesPanelReconnected(state, daemon);
   updateMonitor?.setRoute(daemon.remoteAlias);
   if (!conversationWillReload && state.convId && !loadStartingConversation(bootstrapAlreadyRequested)) loadConversationWindow(state.convId);
 }

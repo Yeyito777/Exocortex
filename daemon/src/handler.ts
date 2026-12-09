@@ -114,6 +114,9 @@ import { claudeAccountReports } from "./providers/anthropic/account-pool";
 import { formatClaudeAccountReports } from "./providers/anthropic/account-report";
 import { createAccountsWatch } from "./accounts-watch";
 import { createMachineResourcesWatch } from "./machine-resources";
+import { createResourcesBreakdownWatch, readRelayRecords } from "./resources-breakdown";
+import { relaysDir } from "./providers/anthropic/relay-client";
+import { shellRunnerOwners } from "./tools/shell-runner";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -463,6 +466,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   });
   /** The status bar's resources block: this machine's CPU, RAM, GPU and VRAM, for machine-resources clients (dropped at the first sample after they disconnect). */
   const machineResources = createMachineResourcesWatch({ send: (client, event) => { server.sendTo(client, event); } });
+  /** The resources block's breakdown (what uses the CPU and RAM), read only while a client has it open (dropped at the first reading after it disconnects). */
+  const resourcesBreakdown = createResourcesBreakdownWatch({
+    send: (client, event) => { server.sendTo(client, event); },
+    conversationTitle: (convId) => convStore.getIndexedSummary(convId)?.title ?? "",
+    relays: () => readRelayRecords(relaysDir()),
+    shellRunners: shellRunnerOwners,
+  });
   /**
    * The Scratchpad panel (scratchpad.ts): every conversation's scratchpad.md,
    * its hash in the summaries, its contents sent to scratchpad clients that
@@ -4752,6 +4762,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         accountsWatch.handle(client, cmd);
         break;
 
+      case "resources_breakdown":
+        if (client.app || client.providerProxyLink) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "resources_breakdown is for TUI clients." });
+          break;
+        }
+        resourcesBreakdown.handle(client, cmd);
+        break;
+
       case "account": {
         server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         const provider = cmd.provider ?? "openai";
@@ -4923,6 +4941,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       stopAppApi();
       videoPlayback?.dispose();
       machineResources.dispose();
+      resourcesBreakdown.dispose();
       stopScratchpadSubscriptions();
       scratchpads.stop();
       setActiveScratchpadIndex(null);

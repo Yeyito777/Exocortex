@@ -192,6 +192,19 @@ or one with CPU null and a full one ~200 ms later. A TUI that gets
 daemon samples only while such a client is connected and for 30 s after.
 Over `/ssh` they are the remote's; the TUI's resources block shows them.
 
+`resources_breakdown` with `watch: true` opens the resources block's
+breakdown: what is using the daemon's machine, grouped by owner
+(`daemon/src/resources-breakdown.ts`). The daemon answers with a
+`resources_breakdown` event at once (with the `reqId`; memory only, CPU null),
+one with CPU ~0.5 s later, then one every 2 s until `watch: false` or the
+client disconnects. It reads per-process figures only while some client
+watches. Groups are Exocortex conversations (the Claude Code relay's unit or
+process tree and the shell commands their tools run, named by title), the
+daemon itself, systemd units (a dwm-cli nested X environment's units as one),
+macOS app bundles, or process names; CPU is a share of the whole machine, so
+the groups add up to the block's figure; memory is summed RSS. Older daemons
+answer `error`.
+
 With the `scratchpad` capability (and `scratchpadHashes`, the contents it
 holds), the client gets the scratchpad contents it lacks: `scratchpads` in the
 bootstrap ahead of the conversation list, and `scratchpad_updated` ahead of the
