@@ -104,6 +104,7 @@ interface HistoryRenderCacheEntry {
   messagesRef: RenderState["messages"];
   messageCount: number;
   queuedMessagesRef: RenderState["queuedMessages"];
+  failedSendsRef: RenderState["failedSends"];
   queuedMessageCount: number;
   deliveringQueueCount: number;
   streamingTailRef: RenderState["streamingTailMessages"];
@@ -160,6 +161,7 @@ function canReuseHistoryRender(
     && cached.messageCount === state.messages.length
     && cached.queuedMessagesRef === state.queuedMessages
     && cached.queuedMessageCount === state.queuedMessages.length
+    && cached.failedSendsRef === state.failedSends
     && cached.deliveringQueueCount === state.deliveringQueueIds.size
     && cached.streamingTailRef === state.streamingTailMessages
     && cached.streamingTailCount === state.streamingTailMessages.length
@@ -310,6 +312,7 @@ function getHistoryRender(
     messageCount: state.messages.length,
     queuedMessagesRef: state.queuedMessages,
     queuedMessageCount: state.queuedMessages.length,
+    failedSendsRef: state.failedSends,
     deliveringQueueCount: state.deliveringQueueIds.size,
     streamingTailRef: state.streamingTailMessages,
     streamingTailCount: state.streamingTailMessages.length,

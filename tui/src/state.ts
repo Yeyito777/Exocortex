@@ -62,6 +62,8 @@ export interface QueuedMessage {
   id?: string;
   /** Local shadow awaiting its first authoritative daemon snapshot. */
   optimistic?: boolean;
+  /** Sent from the chat view: shown as delivered; a refusal stays on its bubble (failedSends). */
+  fromChat?: true;
   convId: string;
   text: string;
   /** A queued command to execute instead of sending text as a user message. */
@@ -92,6 +94,8 @@ export interface QueuePromptState {
   text: string;            // the message text being queued
   selection: QueueTiming;  // which option is highlighted
   images?: ImageAttachment[];
+  /** Confirmed for him by the chat view (CHAT_SEND_TIMING): no choice was shown. */
+  fromChat?: true;
 }
 
 export interface AuthQueuedMessage {
@@ -439,6 +443,12 @@ export interface RenderState {
   search: SearchState | null;
   /** Messages queued for delivery at a specific timing. */
   queuedMessages: QueuedMessage[];
+  /**
+   * Messages sent from the chat view that the daemon refused: their bubbles
+   * stay where they were, marked not delivered, until the next send in that
+   * conversation (the text goes back to an empty prompt to retry).
+   */
+  failedSends: Array<{ convId: string; text: string; images?: ImageAttachment[]; reason: string; restored: boolean }>;
   /** Optimistic unqueues awaiting an authoritative settled snapshot. */
   pendingQueueRemovalIds: Set<string>;
   /** Queued entries the daemon delivers at once (their turn sleeps in Chrono): shown as sent until their echo arrives. */
@@ -991,6 +1001,7 @@ export function createInitialState(): RenderState {
     btw: null,
     search: null,
     queuedMessages: [],
+    failedSends: [],
     pendingQueueRemovalIds: new Set(),
     deliveringQueueIds: new Set(),
     editMessagePrompt: null,

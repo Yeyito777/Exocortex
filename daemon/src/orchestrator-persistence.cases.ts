@@ -282,8 +282,10 @@ describe("sending never reorders the sidebar", () => {
           return answer;
         }) as typeof streamMessage;
 
+        // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
         const outcome = await orchestrateSendMessage(
-          server() as never, null, undefined, convId, "initial human prompt", Date.now(), callbacks(fakeStream),
+          server() as never, null, undefined, convId, "initial prompt", Date.now(), callbacks(fakeStream),
+          undefined, automated && timing === "next-turn" ? { automation: { kind: "chrono_wake", sourceId: "chrono:sidebar" } } : {},
         );
         expect(outcome.ok).toBe(true);
         expect(streamCalls).toBe(2);
@@ -360,8 +362,10 @@ describe("instant steering", () => {
       };
     }) as typeof streamMessage;
 
+    // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
     const outcome = await orchestrateSendMessage(
       server() as never, null, undefined, convId, "inspect", Date.now(), callbacks(fakeStream),
+      undefined, { automation: { kind: "chrono_wake", sourceId: "chrono:steer" } },
     );
 
     expect(outcome.ok).toBe(true);
@@ -566,8 +570,10 @@ describe("instant steering", () => {
       };
     }) as typeof streamMessage;
 
+    // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
     const outcome = await orchestrateSendMessage(
       server() as never, null, undefined, convId, "nap", Date.now(), callbacks(fakeStream),
+      undefined, { automation: { kind: "chrono_wake", sourceId: "chrono:nap" } },
     );
     expect(outcome.ok).toBe(true);
     expect(requests).toBe(2);
@@ -1111,6 +1117,9 @@ describe("DB-first orchestrator persistence", () => {
       "initial tool prompt",
       27_000,
       callbacks(fakeStream),
+      undefined,
+      // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
+      { automation: { kind: "chrono_wake", sourceId: "chrono:initial" } },
     );
 
     expect(outcome.ok).toBe(true);

@@ -11,7 +11,7 @@ import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/message
 import { log } from "./log";
 import { ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
 import type { OutgoingUserMessage, SentUserMessage } from "./tools/types";
-import { SENT_MESSAGE_KIND, type SentMessageRoute } from "@exocortex/shared/messages";
+import { SENT_MESSAGE_KIND, isOwnerPrompt, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { planCodexPrompt } from "./providers/openai/codex/prompt";
@@ -877,7 +877,7 @@ async function orchestrateAdmittedAssistantTurn(
   const queuedInput: QueuedInputSource = {
     pending() {
       return convStore.getQueuedMessages(convId)
-        .filter(entry => entry.timing === "next-turn")
+        .filter(entry => entry.timing === "next-turn" && joinsTurn(entry))
         .map((entry) => {
           offeredQueueEntries.set(entry.id, entry);
           return { id: entry.id, text: entry.text, ...(entry.images ? { images: entry.images } : {}) };
@@ -896,6 +896,17 @@ async function orchestrateAdmittedAssistantTurn(
     const entry = convStore.getQueuedMessageById(input.id) ?? offeredQueueEntries.get(input.id)
       ?? { id: input.id, convId, text: input.text, timing: "next-turn", source: "daemon", createdAt: Date.now() };
     return { ...entry, text: input.text, images: input.images };
+  };
+  // Automated input (a notification, a wake, another conversation's message)
+  // never joins a turn that answers the owner (docs/owner-chat.md): its end is
+  // his reply, so it waits for that turn to end and runs as its own quiet turn.
+  // A turn waiting in a long sleep or wait still wakes on it: that is what it
+  // waits for (a subagent he asked for reporting back).
+  const ownerChatConversation = qualifiesForOwnerChat(convId, liveConv);
+  const joinsTurn = (entry: Pick<QueuedMessage, "text" | "automation">): boolean => {
+    if (!ownerChatConversation || !entry.automation || isOwnerPrompt(entry.text, { automation: entry.automation })) return true;
+    if (inlineLongSleeps.size > 0 || inlineSleepWoken) return true;
+    return !turnAnswersOwner(liveConv.messages);
   };
   // A steer signaled during this turn that has not been delivered yet. Input
   // queued before the turn started waits for a boundary, so the turn's own
@@ -1244,7 +1255,7 @@ async function orchestrateAdmittedAssistantTurn(
     });
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text: message.text, color: "muted", metadata });
     if (!server.hasSubscribers(convId)) convStore.markUnread(convId);
-    broadcastConversationUpdated(server, convId, undefined, false, true);
+    broadcastConversationUpdated(server, convId, undefined, false, { ownerMessage: true });
     log("info", `orchestrator: ${convId} sent the owner a message (${route}${pushError ? `, push failed: ${pushError}` : ""})`);
     return { route, ...(pushError ? { pushError } : {}) };
   };
@@ -1877,7 +1888,7 @@ async function orchestrateAdmittedAssistantTurn(
       // Input the provider already took is committed as it was sent.
       const drained = taken
         ? taken.map(takenQueueEntry)
-        : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn");
+        : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn" && joinsTurn(message));
       if (drained.length === 0) return [];
 
       hadNextTurnInjections = true;
@@ -2198,7 +2209,7 @@ async function orchestrateAdmittedAssistantTurn(
       // Persist and notify sidebar
       convStore.markDirty(convId);
       convStore.flush(convId);
-      broadcastConversationUpdated(server, convId);
+      broadcastConversationUpdated(server, convId, undefined, false, { ownerReply: ownerReply === true });
     }
 
   } catch (err) {

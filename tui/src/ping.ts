@@ -235,6 +235,18 @@ export interface StreamCompletionUpdate {
  * (never one made only of notifications, wakes or subagent reports, nor an
  * interrupted one), and nothing queued is about to start it again.
  */
+/**
+ * Whether a conversation's pings follow the chat view's rule (only his reply
+ * and sent messages): it has a chat (ConversationSummary.ownerChat) and this
+ * TUI reads conversations as a chat (not Ctrl+O, Ctrl+I or Ctrl+Shift+I).
+ */
+export function chatPingsFor(
+  summary: { ownerChat?: true },
+  view: { showAllMessages: boolean; showTurnWork: boolean; showToolOutput: boolean },
+): boolean {
+  return summary.ownerChat === true && !view.showAllMessages && !view.showTurnWork && !view.showToolOutput;
+}
+
 export function shouldPingForStreamCompletion(update: StreamCompletionUpdate): boolean {
   return update.ownerTurnFinished === true
     && update.streamStopReason === undefined

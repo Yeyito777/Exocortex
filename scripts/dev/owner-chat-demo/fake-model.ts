@@ -1,0 +1,58 @@
+/**
+ * A stand-in for an OpenAI-compatible chat endpoint (the DeepSeek provider's
+ * baseUrl in the demo's private config), so the demo daemon runs real
+ * streaming turns with no model behind them and no tool calls. It thinks for
+ * HOLD seconds (a reasoning delta every 1.5 s), then answers in one line.
+ *
+ *   bun fake-model.ts --port 18734 [--hold 25]
+ */
+const arg = (name: string, fallback: string) => {
+  const at = process.argv.indexOf(name);
+  return at >= 0 ? process.argv[at + 1]! : fallback;
+};
+const port = Number(arg("--port", "18734"));
+const holdMs = Number(arg("--hold", "25")) * 1000;
+
+function answerFor(body: any): string {
+  const last = [...(body?.messages ?? [])].reverse().find((message: any) => message.role === "user");
+  const text = typeof last?.content === "string" ? last.content : JSON.stringify(last?.content ?? "");
+  return /mail sweep|chrono|notification|delegation/i.test(text)
+    ? "Mail sweep: two newsletters archived, nothing for him."
+    : "Nothing else today. PS8 is in; tomorrow is the 10am tutorial and the 6pm gym session.";
+}
+
+const chunk = (delta: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
+  `data: ${JSON.stringify({ id: "demo", object: "chat.completion.chunk", choices: [{ index: 0, delta, finish_reason: null }], ...extra })}\n\n`;
+
+Bun.serve({
+  port,
+  hostname: "127.0.0.1",
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/models")) {
+      return Response.json({ object: "list", data: [{ id: "deepseek-v4-pro", object: "model" }, { id: "deepseek-v4-flash", object: "model" }] });
+    }
+    if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
+    const body = await req.json().catch(() => ({}));
+    const answer = answerFor(body);
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream({
+      async start(controller) {
+        const send = (text: string) => controller.enqueue(encoder.encode(text));
+        const end = Date.now() + holdMs;
+        let step = 0;
+        while (Date.now() < end) {
+          send(chunk({ role: "assistant", reasoning_content: step === 0 ? "Checking the calendar and mail." : " …" }));
+          step++;
+          await Bun.sleep(1500);
+        }
+        send(chunk({ content: answer }));
+        send(`data: ${JSON.stringify({ id: "demo", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1200, completion_tokens: 40, total_tokens: 1240 } })}\n\n`);
+        send("data: [DONE]\n\n");
+        controller.close();
+      },
+    });
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  },
+});
+console.log(`fake model on 127.0.0.1:${port}, thinking ${holdMs / 1000}s per round`);

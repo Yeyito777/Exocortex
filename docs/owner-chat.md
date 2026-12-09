@@ -61,6 +61,19 @@ suspended sleeps) are skipped by the scan, so:
 Clients follow the stamp; they never re-derive it for committed turns. The TUI
 runs the same scan (shared code) only to style the live turn.
 
+### Automated input never joins his turn
+
+A turn that answers the owner ends in his reply, so nothing automated (a
+notification, a Chrono wake, another conversation's `exo` message, a subagent
+report) is steered into it: queued next-turn input that is not his own waits
+in the queue until his turn ends, then runs as its own quiet turn
+(`orchestrator.ts` `joinsTurn`). Before this, a subagent's message joining at a
+tool boundary carried his turn on, and its answer to the subagent became his
+reply. His own messages (typed or relayed) still join any turn, which makes a
+quiet turn his. One exception: a turn waiting in a long Chrono sleep or wait
+still wakes on automated input, since that is what it waits for (a subagent he
+asked for reporting back), and the turn's end stays his reply.
+
 ### Why not Claude Code's brief mode
 
 Claude Code has `SendUserMessage` (brief mode: every reply goes through the
@@ -160,16 +173,35 @@ Four depths, each a superset of the one before:
   stands in for Ctrl+I and Shift+Tab for Ctrl+Shift+I (the prompt keeps Tab
   for suggestions).
 - `tui.showAllMessages` saves Chat vs Messages like `tui.showTurnWork`.
-- Chat view, live turn: an owner turn shows today's Working row with its latest
-  step; a quiet turn shows only the Working row (`⠋ Working · 7 tool calls`),
-  the chat's "typing…".
+- Chat view, messages to him: a reply and a sent message carry the same one
+  dim row under them, the model, the time working and the clock:
+  `Opus 5.5 · 6m 34s · 8:17am`. A sent message reads `↗ Opus 5.5 · 2m 5s ·
+  8:29am · phone` (`· phone` when pushed), its time working from its turn's
+  start to the send. A reply's time is its own turn's, not the run's work
+  timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
+- Chat view, live turn: a turn answering him shows one dim row,
+  `⠋ working · 16s` (its own time), and none of its work or streaming text: the
+  reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
+  marker covers it.
+- Chat view, sending while a turn runs: no queue prompt and no queue row. His
+  message shows at once as an ordinary bubble and is queued with
+  `CHAT_SEND_TIMING` (`tui/src/queue.ts`), "message-end": it starts the next
+  turn when the running one ends. Flip that one constant to "next-turn" to
+  steer it into the running turn instead. A turn asleep in a long Chrono call
+  is woken either way, as before. If the daemon refuses it, the bubble stays,
+  marked `✗ not delivered: <reason>`, and the text returns to an empty prompt.
+  Ctrl+O's view keeps the queue rows, their timing and the choice.
 - Only conversations whose summary has `ownerChat: true` (top-level, not an
   app's, owner chat on) open as a chat. Elsewhere Ctrl+O only folds the work
   and detailed views back.
-- Sent messages ping like a finished owner turn (`conversation_updated` with
-  `ownerMessage: true`); quiet turns never ping.
-- Sent messages render as the agent's text with one dim line under them:
-  `↗ 3:41pm` and, when pushed, `· phone`.
+- Pings, chat view: only a message to him, that is a turn ending as his reply
+  (`conversation_updated` with `ownerReply: true`, sent even while queued turns
+  carry the chain on) or a sent message (`ownerMessage: true`). Before, the
+  ping came at the end of a turn chain he had typed into, so quiet turns queued
+  behind his reply delayed it to after their work. The other views keep that
+  chain-end ping. Sent messages ping in every view.
+- Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
+  `· phone` when pushed.
 
 ## Data and protocol
 
@@ -180,7 +212,8 @@ Four depths, each a superset of the one before:
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.
 - `ConversationSummary.ownerChat?: true` (live, not persisted).
-- `conversation_updated.ownerMessage?: true` when a message was sent.
+- `conversation_updated.ownerMessage?: true` when a message was sent;
+  `conversation_updated.ownerReply?: true` when a turn ended as his reply.
 - Config `ownerMessages { enabled?, push?: { command: string[], timeoutMs? }, awayAfterMs? }`;
   `enabled: false` turns it all off (no stamps, no tool, no chat view).
 - History paging is unchanged: a page sized for the messages view can come in

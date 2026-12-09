@@ -196,15 +196,33 @@ export function enqueueQueuedCommand(
  * failed unqueue lifts the removal tombstone so the next snapshot shows the
  * entry again. Returns whether an optimistic row was removed.
  */
-export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined): boolean {
+export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined, reason = ""): boolean | "chat" {
   const unqueueId = unqueueIdFromRequestId(reqId);
   if (unqueueId) state.pendingQueueRemovalIds.delete(unqueueId);
   const queueId = queueIdFromRequestId(reqId);
   if (!queueId) return false;
-  const before = state.queuedMessages.length;
-  state.queuedMessages = state.queuedMessages.filter(message => !(message.optimistic && message.id === queueId));
-  return state.queuedMessages.length !== before;
+  const rejected = state.queuedMessages.find(message => message.optimistic && message.id === queueId);
+  if (!rejected) return false;
+  state.queuedMessages = state.queuedMessages.filter(message => message !== rejected);
+  if (!rejected.fromChat) return true;
+  // Shown as delivered in the chat: its bubble stays, marked, and the text returns to an empty prompt.
+  const restored = state.convId === rejected.convId && state.inputBuffer.trim() === "";
+  if (restored) {
+    state.inputBuffer = rejected.text;
+    state.cursorPos = rejected.text.length;
+  }
+  state.failedSends = [...state.failedSends, { convId: rejected.convId, text: rejected.text, ...(rejected.images ? { images: rejected.images } : {}), reason, restored }];
+  return "chat";
 }
+
+/**
+ * How the chat view sends while a turn runs (docs/owner-chat.md): as in a
+ * messaging app, at once and without a choice. "message-end": his message
+ * waits for the running turn to end and starts the next one. Flip to
+ * "next-turn" to steer it into the running turn instead. (A turn asleep in a
+ * long Chrono call is woken either way.) Ctrl+O's view still asks.
+ */
+export const CHAT_SEND_TIMING: QueueTiming = "message-end";
 
 export function removeQueuedMessageByReference(state: RenderState, message: QueuedMessage): boolean {
   const idx = state.queuedMessages.indexOf(message);
@@ -325,8 +343,9 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   const images = qp.images;
   const text = expandMacros(qp.text);
   const queueId = randomUUID();
-  const queued: QueuedMessage = { id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now() };
+  const queued: QueuedMessage = { id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(), ...(qp.fromChat ? { fromChat: true as const } : {}) };
   if (images?.length) state.pendingImages = [];
+  if (qp.fromChat) state.failedSends = state.failedSends.filter(failed => failed.convId !== convId);
   state.queuedMessages.push(queued);
   noteImmediateQueuedDeliveries(state);
   state.queuePrompt = null;

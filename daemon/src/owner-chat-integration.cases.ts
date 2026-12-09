@@ -196,3 +196,61 @@ test("summaries say which conversations show as a chat: top-level ones, while ow
     rmSync(exocortexConfigPath(), { force: true });
   }
 });
+
+/** Rounds that queue `entry` while the first one streams (a subagent's exo message landing mid-turn). */
+function queueingDuring(id: string, rounds: any[], entry: { text: string; automation?: any }): OrchestrationCallbacks {
+  let call = 0;
+  return {
+    onHeaders() {}, onComplete() {},
+    streamMessageFn: (async () => {
+      if (call === 0) conversations.pushQueuedMessage(id, entry.text, "next-turn", undefined, undefined, undefined, undefined, undefined, entry.automation);
+      return rounds[Math.min(call++, rounds.length - 1)];
+    }) as any,
+  };
+}
+
+const userTexts = (id: string) => conversations.get(id)!.messages
+  .filter(message => message.role === "user" && typeof message.content === "string")
+  .map(message => message.content as string);
+
+test("a subagent's message never joins his turn: his reply stays his, and it runs after as a quiet turn", async () => {
+  // Conversation 1796815648194-29m4x4: his message, the answer, a write; TAPE's exo_send joined at that
+  // tool boundary and the turn's end ("I decided both questions TAPE raised…") became his reply.
+  const id = newConversation("no-hijack");
+  const tape = { text: "[exo message from TAPE] two questions for you", automation: { kind: "exo_send", sourceId: "tape-conv" } };
+  const answer = { ...toolRound("w1", "no_such_tool", {}), text: "Done. I've passed this on.", blocks: [{ type: "text" as const, text: "Done. I've passed this on." }] };
+  const events: any[] = [];
+  const outcome = await orchestrateSendMessage(fakeServer(events), null, undefined, id, "pass this to TAPE", Date.now(),
+    queueingDuring(id, [answer, reply("Done. I've passed this on."), reply("I decided both questions TAPE raised.")], tape), undefined, {});
+  expect(outcome.ok).toBe(true);
+  const transcript = conversations.get(id)!.messages;
+  const tapeAt = transcript.findIndex(message => message.role === "user" && message.content === tape.text);
+  // His turn ended, stamped his reply, before TAPE's message came in.
+  const before = transcript.slice(0, tapeAt);
+  expect(before.findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(true);
+  expect(before.filter(message => message.role === "assistant").every(message => message.metadata?.startedAt === before[0]!.metadata?.startedAt)).toBe(true);
+  // TAPE's message ran as its own turn (the queue delivers it once his ends): quiet.
+  expect(transcript[tapeAt]!.metadata?.startedAt).toBeGreaterThanOrEqual(before[0]!.metadata!.startedAt);
+  expect(transcript.slice(tapeAt).findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(false);
+  expect(conversations.getQueuedMessages(id)).toEqual([]);
+  // One ping-worthy update: his reply. The chain still ends on the quiet turn.
+  expect(events.filter(event => event.type === "conversation_updated" && event.ownerReply === true)).toHaveLength(1);
+  const replyUpdate = events.findIndex(event => event.type === "conversation_updated" && event.ownerReply === true);
+  const tapeEcho = events.findIndex(event => event.type === "user_message" && event.text === tape.text);
+  if (tapeEcho >= 0) expect(replyUpdate).toBeLessThan(tapeEcho);
+});
+
+test("his own message still joins any turn, and automated input still joins a quiet one", async () => {
+  const quiet = newConversation("joins-quiet");
+  const second = { text: "[notification] Gmail · another", automation: { kind: "external_notification" } };
+  await orchestrateSendMessage(fakeServer([]), null, undefined, quiet, "[chrono wake]", Date.now(),
+    queueingDuring(quiet, [toolRound("q1", "no_such_tool", {}), reply("swept")], second), undefined, { automation: { kind: "chrono_wake" } });
+  expect(userTexts(quiet)).toContain(second.text);
+  expect(lastAssistant(quiet)?.metadata?.ownerReply).toBe(false);
+
+  const owner = newConversation("joins-owner");
+  await orchestrateSendMessage(fakeServer([]), null, undefined, owner, "[chrono wake]", Date.now(),
+    queueingDuring(owner, [toolRound("o1", "no_such_tool", {}), reply("for you")], { text: "also check the mail" }), undefined, { automation: { kind: "chrono_wake" } });
+  expect(userTexts(owner)).toContain("also check the mail");
+  expect(lastAssistant(owner)?.metadata?.ownerReply).toBe(true);
+});

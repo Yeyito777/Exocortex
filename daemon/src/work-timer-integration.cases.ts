@@ -117,7 +117,9 @@ test("messages steered into the running turn continue its timer, whoever sent th
           return reply("after injection");
         },
       };
-      const injected = await orchestrateSendMessage(server, null, undefined, id, "work before injection", turnStart, callbacks);
+      // A wake's turn: automated input never joins one that answers the owner (docs/owner-chat.md).
+      const injected = await orchestrateSendMessage(server, null, undefined, id, "work before injection", turnStart, callbacks,
+        undefined, { automation: { kind: "chrono_wake" } });
       expect(injected.ok, injected.error).toBe(true);
       expect(calls).toBe(2);
       expect(load(id)!.messages.at(-1)?.metadata?.workTimerStartedAt).toBe(turnStart);

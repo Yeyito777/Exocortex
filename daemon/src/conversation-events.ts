@@ -14,14 +14,15 @@ import type { StreamingStopReason } from "./protocol";
 
 /**
  * Broadcast a sidebar summary update if the conversation still exists.
- * `ownerTurnFinished` marks the update that ends a turn chain the owner is waiting on.
+ * `ownerTurnFinished` marks the update that ends a turn chain the owner is waiting on;
+ * `flags` a message the agent sent him and a turn that ended as his reply (docs/owner-chat.md).
  */
 export function broadcastConversationUpdated(
   server: DaemonServer,
   convId: string,
   streamStopReason?: StreamingStopReason,
   ownerTurnFinished = false,
-  ownerMessage = false,
+  flags: { ownerMessage?: boolean; ownerReply?: boolean } = {},
 ): boolean {
   const summary = convStore.getSummary(convId);
   if (!summary) {
@@ -34,7 +35,8 @@ export function broadcastConversationUpdated(
     summary,
     ...(streamStopReason ? { streamStopReason } : {}),
     ...(ownerTurnFinished ? { ownerTurnFinished: true as const } : {}),
-    ...(ownerMessage ? { ownerMessage: true as const } : {}),
+    ...(flags.ownerMessage ? { ownerMessage: true as const } : {}),
+    ...(flags.ownerReply ? { ownerReply: true as const } : {}),
   });
   return true;
 }

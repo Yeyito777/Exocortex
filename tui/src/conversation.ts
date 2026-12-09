@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatDuration, formatFinishTime, localDayKey, renderMetadata } from "./metadata";
+import { formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { theme } from "./theme";
@@ -38,7 +38,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { automationLabel, notificationProvenance, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { automationLabel, liveTurnAwaitsOwner, notificationProvenance, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -46,7 +46,9 @@ const COMPACTION_SPINNER_INTERVAL_MS = 80;
 /** Whether the live turn shows its Working row (and so a turning spinner). */
 export function workingRowVisible(state: RenderState): boolean {
   return state.pendingAI !== null && isStreaming(state) && !state.showTurnWork && !state.showToolOutput
-    && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt;
+    && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt
+    // The chat shows nothing of a quiet turn.
+    && (!chatViewActive(state) || liveTurnAwaitsOwner(state.messages, !state.historyHasOlder));
 }
 
 export function compactionSpinnerText(startedAt: number, now = Date.now()): string {
@@ -69,6 +71,13 @@ export function historyLoadingSpinnerText(startedAt: number, now = Date.now()): 
 export function conversationLoadingSpinnerText(startedAt: number, now = Date.now()): string {
   const frameIndex = Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS));
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Loading conversation...`;
+}
+
+/** A right-aligned label in the error colour: a chat message that was not delivered. */
+function rightAlignedErrorLabel(label: string, availableWidth: number): string {
+  const width = Math.max(1, availableWidth - 3);
+  const text = truncateToWidth(sanitizeUntrustedText(label).replace(/[\r\n\t]/g, " "), width);
+  return `${" ".repeat(Math.max(0, width - termWidth(text)))}${theme.error}${text}${theme.reset}`;
 }
 
 function rightAlignedProvenanceLabel(label: string, availableWidth: number): string {
@@ -241,6 +250,13 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working${work}${theme.reset}`;
 }
 
+/** The chat view's working row for a reply on its way: `⠋ working · 16s` (this turn's time), all dim. */
+function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now()): string {
+  const startedAt = metadata?.startedAt ?? now;
+  const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
+  return `  ${theme.dim}${frame} working · ${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
+}
+
 /** Chrome rows (the Working row): yanks and copies skip them. */
 const DISPLAY_ONLY_ROW: WrapCopyLine = { text: "", displayStart: 0, skip: true };
 
@@ -344,7 +360,24 @@ function sentImages(msg: { metadata: MessageMetadata | null }): HistoryImage[] {
   return (msg.metadata?.sent?.images ?? []).map((ref, index) => ({ source: sourceFromRef(ref), owner: msg, index }));
 }
 
-/** The row under a sent message: `↗ 3:41pm`, and `· phone` when it was pushed there. */
+/**
+ * When a sent message's turn started working: the earliest start of the agent's
+ * messages before it, back to the prompt that started the turn (or that prompt's
+ * time when nothing of the agent's is in yet). Null when the history doesn't say.
+ */
+export function sentWorkStartedAt(messages: readonly Message[], index: number): number | null {
+  let start: number | null = null;
+  for (let at = index - 1; at >= 0; at--) {
+    const msg = messages[at]!;
+    if (msg.role === "user") return start ?? msg.metadata?.startedAt ?? null;
+    if (msg.role !== "assistant" || !msg.metadata) continue;
+    const from = msg.metadata.startedAt;
+    if (start === null || from < start) start = from;
+  }
+  return start;
+}
+
+/** The row under a sent message outside the chat view: `↗ 3:41pm`, and `· phone` when it was pushed there. */
 export function sentMessageLine(metadata: MessageMetadata | null, now: number, clock: RenderState["clock"], width: number): string {
   const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
   const route = metadata?.sent?.route === "phone" ? " · phone" : "";
@@ -628,6 +661,8 @@ export function buildMessageLines(
 ): BuildMessageLinesResult {
   const contentWidth = availableWidth - 4;
   const metadataOptions = { width: availableWidth, diagnostics: state.showDiagnostics, clock: state.clock, showDuration: options.showDuration };
+  /** The chat view's metadata row (renderChatMetadata): no throughput or token counts. */
+  const chatMetadataOptions = { width: availableWidth, clock: state.clock };
   let lines: string[] = [];
   let wrapContinuation: boolean[] = [];
   let wrapJoiners: string[] = [];
@@ -777,14 +812,17 @@ export function buildMessageLines(
    * agent's, the files sent with it, and one dim row with when it was sent and
    * whether it also went to his phone. Every view shows it.
    */
-  const pushSentMessage = (msg: Extract<Message, { role: "system" }>) => {
+  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null) => {
     const start = lines.length;
     if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
     const contentStart = lines.length;
     pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
-    pushLine(sentMessageLine(msg.metadata, now, state.clock, availableWidth), msg, "sent_metadata");
+    const meta = chatView
+      ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { route: msg.metadata?.sent?.route, workStartedAt: workStartedAt() } })[0]!
+      : sentMessageLine(msg.metadata, now, state.clock, availableWidth);
+    pushLine(meta, msg, "sent_metadata");
     pushMessageBound(msg.role, start, contentStart, contentEnd);
   };
 
@@ -1068,7 +1106,11 @@ export function buildMessageLines(
         : assistantSegmentMetadata(state.messages, messageIndex) ?? assistantRunMetadata(state.messages, messageIndex);
       // Folded work that shows nothing (a turn a notice split, its first part all folded) leaves no lone metadata line.
       const foldedAway = assistantPlan?.hidden != null && !segmentShown && segmentImages.length === 0;
-      const metadataLines = nextContinuesAssistantSegment || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant) ? [] : renderMetadata(metadata, { ...metadataOptions, active: msg === durableSleepAssistant });
+      const metadataLines = nextContinuesAssistantSegment || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
+        ? []
+        : chatView
+          ? renderChatMetadata(metadata, { ...chatMetadataOptions, active: msg === durableSleepAssistant })
+          : renderMetadata(metadata, { ...metadataOptions, active: msg === durableSleepAssistant });
       if (metadataLines.length > 0) trimTrailingBlankAssistantContent(contentStart);
       // Attached images close the visible message (the run of fragments), right before its metadata.
       if (!nextContinuesAssistantSegment) {
@@ -1091,7 +1133,7 @@ export function buildMessageLines(
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
-      pushSentMessage(msg);
+      pushSentMessage(msg, () => sentWorkStartedAt(messages, messageIndex));
     } else if (msg.role === "system" && msg.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) {
       pushLine("", msg, "compaction_margin_top");
       const contentStart = lines.length;
@@ -1197,12 +1239,14 @@ export function buildMessageLines(
     pushHistoryLoadingLine();
   }
 
-  // Currently streaming AI message — no margins
-  if (state.pendingAI) {
+  // Currently streaming AI message — no margins. The chat view shows a reply on
+  // its way as one working row and nothing of a quiet turn.
+  if (state.pendingAI && !(chatView && plan.pending?.chat === "quiet")) {
     const start = lines.length;
     const pendingPlan = plan.pending;
+    const chatTyping = chatView && pendingPlan?.chat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      pushChromeLine(chatTyping ? chatWorkingRow(state.pendingAI.metadata) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));
@@ -1210,7 +1254,7 @@ export function buildMessageLines(
       if (pendingPlan?.hidden?.[blockIndex]) return;
       pushBlock(block, "assistant_block", renderAssistantBlock(block));
     });
-    const pendingImages = [...segmentImages, ...attachedImages(state.pendingAI.blocks)];
+    const pendingImages = chatTyping ? [...segmentImages] : [...segmentImages, ...attachedImages(state.pendingAI.blocks)];
     segmentImages = [];
     // Terminal stream notices (abort/error/watchdog) arrive just before
     // streaming_stopped. Keep pendingAI around for reconciliation, but do not
@@ -1219,7 +1263,7 @@ export function buildMessageLines(
     const terminalNoticePendingStop = isTerminalStreamNotice(state.messages[state.messages.length - 1])
       && state.pendingAI.metadata?.startedAt === state.suppressPendingAIMetadataStartedAt;
     const pendingMetadataSuppressed = state.pendingAI.metadata?.startedAt === state.suppressPendingAIMetadataStartedAt;
-    const shouldRenderPendingMetadata = !pendingMetadataSuppressed && (state.pendingAI.blocks.length > 0 || (
+    const shouldRenderPendingMetadata = !chatTyping && !pendingMetadataSuppressed && (state.pendingAI.blocks.length > 0 || (
       state.contextCompactionStartedAt == null
       && state.pendingAICommittedIndex === null
       && !terminalNoticePendingStop
@@ -1260,7 +1304,10 @@ export function buildMessageLines(
   // bottom instead of getting buried above a growing assistant message.
   for (const msg of state.streamingTailMessages ?? []) {
     if (isSentMessageEntry(msg)) {
-      pushSentMessage(msg);
+      pushSentMessage(msg, () => {
+        const live = state.pendingAI?.metadata;
+        return live ? live.startedAt : sentWorkStartedAt(state.messages, state.messages.length);
+      });
       continue;
     }
     const start = lines.length;
@@ -1271,9 +1318,12 @@ export function buildMessageLines(
   // Queued messages — dimmed user bubbles with timing label (after pendingAI)
   // Folded history hides queued notifications too: only prompts (the owner's own,
   // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
-  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => !collapse
-    || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
-    || ownerWords(qm.text, qm.automation);
+  // The chat view shows only his own, as sent: no queue, no timing (docs/owner-chat.md).
+  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
+    ? ownerWords(qm.text, qm.automation)
+    : !collapse
+      || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
+      || ownerWords(qm.text, qm.automation);
   const queued = queuedMessagesInDisplayOrder(
     (state.convId
       ? state.queuedMessages.filter(qm => qm.convId === state.convId)
@@ -1290,7 +1340,7 @@ export function buildMessageLines(
         : automationProvenance(qm.automation);
     // One the daemon delivers at once (its turn sleeps in Chrono) reads as sent:
     // a plain bubble without a timing label.
-    const delivering = isDeliveringQueuedMessage(state, qm);
+    const delivering = chatView || isDeliveringQueuedMessage(state, qm);
     const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm, Date.now(), state.provider)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
@@ -1312,6 +1362,17 @@ export function buildMessageLines(
     }
     // Timing label — right-aligned, muted italic
     if (timingLabel) pushLine(rightAlignedProvenanceLabel(timingLabel, availableWidth), qm, "queued_label");
+  }
+
+  // Chat view: messages the daemon refused stay on screen as he wrote them, marked.
+  if (chatView) {
+    for (const failed of state.failedSends) {
+      if (failed.convId !== state.convId) continue;
+      if (!followsBubble()) pushLine("", failed, "queued_margin_top");
+      const rendered = renderUserMessageCached(failed, failed.text, availableWidth, failed.images, theme.userBg);
+      for (let i = 0; i < rendered.lines.length; i++) pushLine(rendered.lines[i]!, failed, "queued_content", i);
+      pushLine(rightAlignedErrorLabel(`✗ not delivered: ${failed.reason || "refused"}${failed.restored ? " · back in the prompt" : ""}`, availableWidth), failed, "queued_label");
+    }
   }
 
   return {

@@ -190,7 +190,9 @@ export function handleEvent(
       // an opened one returns to the draft once the error is shown below.
       const rejectedCreation = event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
       // Rejected queue/BTW mutations settle the optimistic UI they created.
-      const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId);
+      const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message);
+      // Sent from the chat view: its bubble says it was not delivered.
+      if (rejectedQueueEntry === "chat") break;
       failBtwRequest(state, event.reqId, event.message);
       // A rejected send never stays on screen looking sent.
       const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message);

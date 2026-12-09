@@ -209,6 +209,11 @@ export interface PendingPlan {
    * the committed rows above it, so the row never sits below the latest command.
    */
   revealed: Block | null;
+  /**
+   * The chat view's live turn: "owner" answers him (only a working row shows),
+   * "quiet" answers nothing of his (nothing shows). Absent outside the chat view.
+   */
+  chat?: "owner" | "quiet";
 }
 
 export interface HistoryPlan {
@@ -370,6 +375,14 @@ function ownerReplyMark(msg: Message): OwnerReplyMark {
   return isOwnerPrompt(msg.text, msg.metadata) ? "owner" : null;
 }
 
+/**
+ * Whether the live turn answers the owner: a message of his still waits
+ * (shared ownerAwaitsReply). `startsTranscript`: nothing older is left to load.
+ */
+export function liveTurnAwaitsOwner(messages: readonly Message[], startsTranscript: boolean): boolean {
+  return ownerAwaitsReply(messages, messages.length, ownerReplyMark, startsTranscript);
+}
+
 /** A message the chat keeps even inside quiet work: a sent message, an error. */
 function chatKeeps(msg: Message): boolean {
   return msg.role === "system" && (isSentMessageEntry(msg) || !isInformationalNotice(msg));
@@ -403,9 +416,11 @@ function planChat(
   };
   // Turns, newest first: [from, to) from a user message to the next.
   const live = pending ? liveTurnStart(messages, start) : count;
-  if (pending && !ownerAwaitsReply(messages, count, ownerReplyMark, startsTranscript && start === 0)) {
-    hide(live, count);
-    pending = { ...pending, hidden: pending.hidden.map(() => true), revealed: null };
+  if (pending) {
+    const answersOwner = liveTurnAwaitsOwner(messages, startsTranscript && start === 0);
+    if (!answersOwner) hide(live, count);
+    // Like a messaging app's typing row: the work and the streaming text stay out until the reply is in.
+    pending = { ...pending, hidden: pending.hidden.map(() => true), revealed: null, chat: answersOwner ? "owner" : "quiet" };
   }
   let to = live;
   let quiet = false;

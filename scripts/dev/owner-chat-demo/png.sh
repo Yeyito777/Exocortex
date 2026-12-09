@@ -56,7 +56,11 @@ IFS=';' read -ra SPECS <<< "$VIEWS"
 for spec in "${SPECS[@]}"; do
   name="${spec%%=*}"; keys="${spec#*=}"
   IFS='+' read -ra KEYS <<< "$keys"
-  for key in "${KEYS[@]}"; do [[ -n "$key" ]] && { echo "$key" > "$RUN/keys"; sleep 0.3; }; done
+  # `@name` runs HOOKS/name (live.sh: start a turn, wait for one to end) instead of a key.
+  for key in "${KEYS[@]}"; do
+    [[ -n "$key" ]] || continue
+    if [[ "$key" == @* ]]; then "${HOOKS:?@hooks need HOOKS}/${key#@}"; else echo "$key" > "$RUN/keys"; sleep 0.3; fi
+  done
   sleep "$SETTLE"
   dwm -e "$ENVNAME" screenshot -o "$RUN/$name.full.png" >/dev/null
   magick "$RUN/$name.full.png" -crop "$GEOM" +repage "$RUN/$name.crop.png"

@@ -2488,6 +2488,12 @@ export interface ConversationUpdatedEvent {
   ownerTurnFinished?: true;
   /** Set on the update that follows a message the agent sent the owner (send_user_message): clients ping as for a finished owner turn. */
   ownerMessage?: true;
+  /**
+   * Set on the update that follows a turn ending as the owner's reply
+   * (MessageMetadata.ownerReply: true), even when queued turns carry the chain
+   * on: owner-chat clients ping for it, not for the chain's end.
+   */
+  ownerReply?: true;
 }
 
 /** Targeted history truncation; clients discard only the indicated suffix. */

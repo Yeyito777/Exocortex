@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { buildMessageLines } from "./conversation";
+import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
+import { chatModelName, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata } from "./messages";
 import { handleFocusedKey } from "./focus";
@@ -9,6 +10,9 @@ import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPrefe
 import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from "./presence";
 import type { ClientPresenceCommand } from "./protocol";
 import { olderHistoryDue } from "./historypagination";
+import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
+import { queueRequestId } from "./request-ids";
+import { chatPingsFor } from "./ping";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -120,19 +124,82 @@ describe("the chat view", () => {
     expect(shows(state, "hello")).toBe(true);
   });
 
-  test("a live quiet turn shows only the Working row; a live answer to him shows as it streams", () => {
+  test("a live quiet turn shows nothing; a reply on its way shows one dim working row and none of its work", () => {
     const state = chatState();
     state.messages.push(user("hi"), reply("hello", true), wake("sweep"));
-    state.pendingAI = createPendingAI(Date.now(), MODEL);
+    state.pendingAI = createPendingAI(Date.now() - 4_000, MODEL);
     state.pendingAI.blocks.push({ type: "text", text: "sweeping the inbox" });
+    const quiet = rows(state);
+    expect(quiet.at(-2)).toContain("hello");
+    expect(quiet.at(-1)).toStartWith("  GPT-6 Astra · ");
     expect(shows(state, "sweeping the inbox")).toBe(false);
-    expect(shows(state, "Working")).toBe(true);
+    expect(shows(state, "Working")).toBe(false);
+    expect(workingRowVisible(state)).toBe(false);
 
     const answering = chatState();
     answering.messages.push(user("hi"), reply("hello", true), user("and now?"));
-    answering.pendingAI = createPendingAI(Date.now(), MODEL);
+    answering.pendingAI = createPendingAI(Date.now() - 16_000, MODEL);
     answering.pendingAI.blocks.push({ type: "text", text: "looking it up" });
-    expect(shows(answering, "looking it up")).toBe(true);
+    answering.pendingAI.blocks.push({ type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "ls" }, summary: "ls" });
+    const typing = rows(answering);
+    expect(typing.at(-1)).toMatch(/^  . working · 1[67]s$/);
+    expect(shows(answering, "looking it up")).toBe(false);
+    expect(shows(answering, "ls")).toBe(false);
+    expect(shows(answering, "tokens/s")).toBe(false);
+    expect(workingRowVisible(answering)).toBe(true);
+
+    // Ctrl+O (the messages view) keeps today's Working row.
+    handleFocusedKey({ type: "ctrl-o" }, answering);
+    expect(shows(answering, "Working")).toBe(true);
+    expect(shows(answering, "tokens/s")).toBe(true);
+  });
+
+  test("replies and sent messages carry the same one row under them; other views keep theirs", () => {
+    const state = chatState();
+    const turnStart = Date.parse("2026-12-09T13:10:00Z");
+    state.messages.push(
+      user("what's due?"),
+      { role: "assistant", blocks: [{ type: "text", text: "PS8 Friday." }], metadata: { ...meta(turnStart, { ownerReply: true }), endedAt: turnStart + 394_000 } },
+      wake("grades"),
+      { role: "assistant", blocks: [{ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: { message: "84 on the midterm." }, summary: "" }], metadata: { ...meta(turnStart + 3_600_000), endedAt: null } },
+      { role: "system", text: "84 on the midterm.", color: "muted", metadata: meta(turnStart + 3_725_000, { kind: "sent_message", sent: { route: "phone" } }) } as Message,
+      reply("Told him.", false, turnStart + 3_600_000),
+    );
+    const all = rows(state);
+    const replyAt = all.findIndex(row => row.includes("PS8 Friday."));
+    expect(all[replyAt + 1]).toMatch(/^  GPT-6 Astra · 6m 34s · \d{1,2}:\d{2}(am|pm)$/);
+    const sentAt = all.findIndex(row => row.includes("84 on the midterm."));
+    expect(all[sentAt + 1]).toMatch(/^  ↗ GPT-6 Astra · 2m 5s · \d{1,2}:\d{2}(am|pm) · phone$/);
+    expect(all.some(row => row.includes("tokens/s") || row.includes(" | "))).toBe(false);
+
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    const messages = rows(state);
+    expect(messages.some(row => row.includes("tokens/s"))).toBe(true);
+    expect(messages[messages.findIndex(row => row.includes("84 on the midterm.")) + 1]).toMatch(/^  ↗ \d{1,2}:\d{2}(am|pm) · phone$/);
+  });
+
+  test("the chat's metadata row: model, time working, finish; a sent one from its turn's start", () => {
+    const at = Date.parse("2026-12-09T13:17:00Z");
+    const opts = { now: at + 60_000, timeZone: "America/Toronto" };
+    const reply = { startedAt: at - 394_000, endedAt: at, model: "claude-opus-5-5", tokens: 9 };
+    expect(renderChatMetadata(reply, opts).map(stripAnsi)).toEqual(["  Opus 5.5 · 6m 34s · 8:17am"]);
+    // A turn chained after another: its own time, not the run's work timer.
+    expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus 5.5 · 6m 34s · 8:17am"]);
+    const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 · 2m 5s · 8:17am"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 · 8:17am · phone"]);
+    expect(chatModelName("gpt-6-astra")).toBe("GPT-6 Astra");
+  });
+
+  test("a sent message's turn starts at its first work, or at the prompt when none is in", () => {
+    const messages: Message[] = [
+      user("x"),
+      reply("a", undefined, 5_000),
+      reply("b", undefined, 3_000),
+      sent("s"),
+    ];
+    expect(sentWorkStartedAt(messages, 3)).toBe(3_000);
+    expect(sentWorkStartedAt([user("x"), sent("s")], 1)).toBe(500);
   });
 
   test("a loaded page of nothing but quiet work pages older history in instead of waiting for rows", () => {
@@ -218,5 +285,74 @@ describe("presence", () => {
   test("the daemon takes presence when it offers send_user_message", () => {
     expect(daemonTakesPresence([{ name: "bash" }])).toBe(false);
     expect(daemonTakesPresence([{ name: "bash" }, { name: "send_user_message" }])).toBe(true);
+  });
+});
+
+describe("sending while a turn runs", () => {
+  function running(): RenderState {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true), user("and the flights?"));
+    state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
+    return state;
+  }
+
+  test("the chat shows his message as sent at once: no queue row, no timing, no automated entries", () => {
+    const state = running();
+    openQueuePrompt(state, "book the Copa one");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(state);
+    expect(result).toMatchObject({ action: "queue", timing: "message-end" });
+    state.queuedMessages.push({ id: "auto", convId: state.convId!, text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
+    const chat = rows(state);
+    expect(chat.at(-1)).toContain("book the Copa one");
+    expect(chat.some(row => row.includes("queued"))).toBe(false);
+    expect(chat.some(row => row.includes("Gmail"))).toBe(false);
+
+    // Ctrl+O: the queue as it was, with its timing.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    expect(rows(state).some(row => row.includes("queued: message end"))).toBe(true);
+  });
+
+  test("a refused message stays on its bubble, marked, and goes back to an empty prompt", () => {
+    const state = running();
+    openQueuePrompt(state, "book the Copa one");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(state);
+    if (result.action !== "queue") throw new Error("not queued");
+    expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "queue full")).toBe("chat");
+    expect(state.queuedMessages).toEqual([]);
+    expect(state.inputBuffer).toBe("book the Copa one");
+    const chat = rows(state);
+    const bubble = chat.findIndex(row => row.includes("book the Copa one"));
+    expect(chat[bubble + 1]?.trim()).toBe("✗ not delivered: queue full · back in the prompt");
+
+    // The next send clears it.
+    state.inputBuffer = "";
+    openQueuePrompt(state, "retry");
+    state.queuePrompt!.fromChat = true;
+    confirmQueueMessage(state);
+    expect(state.failedSends).toEqual([]);
+  });
+
+  test("outside the chat a refusal settles as before: the row goes and the caller says so", () => {
+    const state = running();
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    openQueuePrompt(state, "later");
+    const result = confirmQueueMessage(state);
+    if (result.action !== "queue") throw new Error("not queued");
+    expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "nope")).toBe(true);
+    expect(state.failedSends).toEqual([]);
+  });
+});
+
+describe("pings", () => {
+  const view = { showAllMessages: false, showTurnWork: false, showToolOutput: false };
+  test("a conversation with a chat, read as a chat, pings only for his reply and sent messages", () => {
+    expect(chatPingsFor({ ownerChat: true }, view)).toBe(true);
+    expect(chatPingsFor({}, view)).toBe(false);
+    expect(chatPingsFor({ ownerChat: true }, { ...view, showAllMessages: true })).toBe(false);
+    expect(chatPingsFor({ ownerChat: true }, { ...view, showTurnWork: true })).toBe(false);
   });
 });

@@ -165,3 +165,48 @@ export function renderMetadata(
   const line = truncateToWidth(`  ${parts.join(" | ")}`, options.width ?? Infinity);
   return [`${theme.dim}${line}${theme.reset}`];
 }
+
+/** A model's name in the chat view: `Opus 5.5`, `GPT-6 Astra`. */
+export function chatModelName(model: string): string {
+  return formatModelDisplayName(model).replace(/-/g, " ").replace(/^GPT /, "GPT-");
+}
+
+/**
+ * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
+ * `Opus 5.5 · 6m 34s · 8:17am`. A reply's time working is its turn's
+ * duration and the clock its finish; a sent message (`sent`) reads
+ * `↗ Opus 5.5 · 2m 5s · 8:29am · phone`, its time working from its turn's start
+ * (`workStartedAt`, left out when unknown) to the send.
+ */
+export function renderChatMetadata(
+  metadata: MessageMetadata | null,
+  options: {
+    now?: number;
+    width?: number;
+    timeZone?: string;
+    clock?: ClockFormat;
+    /** A live turn (a durable sleep): the duration runs and no finish time shows. */
+    active?: boolean;
+    sent?: { route?: string; workStartedAt?: number | null };
+  } = {},
+): string[] {
+  if (!metadata) return [];
+  const now = options.now ?? Date.now();
+  const parts = [chatModelName(metadata.model)];
+  if (options.sent) {
+    const sentAt = metadata.startedAt;
+    const from = options.sent.workStartedAt;
+    if (from != null && from <= sentAt) parts.push(formatDuration(sentAt - from));
+    const time = formatFinishTime(sentAt, now, options.timeZone, options.clock);
+    if (time) parts.push(time);
+    if (options.sent.route === "phone") parts.push("phone");
+  } else {
+    const end = options.active ? now : metadata.endedAt ?? now;
+    // The turn's own time, not the run's work timer (which carries on across chained turns).
+    parts.push(formatDuration(end - metadata.startedAt));
+    const time = options.active ? null : formatFinishTime(metadata.endedAt, now, options.timeZone, options.clock);
+    if (time) parts.push(time);
+  }
+  const line = truncateToWidth(`  ${options.sent ? "↗ " : ""}${parts.join(" · ")}`, options.width ?? Infinity);
+  return [`${theme.dim}${line}${theme.reset}`];
+}

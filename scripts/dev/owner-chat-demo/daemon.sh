@@ -13,8 +13,9 @@ LOG="$CFG/demo-daemon.log"
 [[ ! -e "$CFG/secrets/.borrowed-from-main" ]] || { echo "refusing: $CFG/secrets is borrowed from main" >&2; exit 1; }
 
 clean_env() {
+  # DEMO_DEEPSEEK_KEY (live.sh): a made-up key for the fake model, never a real one from the environment.
   env -i HOME="$HOME" USER="$USER" PATH="$PATH" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
-    EXOCORTEX_CONFIG_DIR="$CFG" "$@"
+    EXOCORTEX_CONFIG_DIR="$CFG" ${DEMO_DEEPSEEK_KEY:+DEEPSEEK_API_KEY="$DEMO_DEEPSEEK_KEY"} "$@"
 }
 socket() { (cd "$WT" && clean_env bun -e 'import { socketPath } from "./shared/src/paths"; process.stdout.write(socketPath())'); }
 
