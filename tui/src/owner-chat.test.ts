@@ -543,6 +543,37 @@ describe("the chat view", () => {
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 
+  test("a turn a daemon restart replayed counts its work from before the restart; a chained turn its own", () => {
+    const S = Date.parse("2026-12-10T12:54:14Z");
+    const R = S + 16_200;
+    const prompt = { role: "user", text: "how long did that take", metadata: { ...meta(S), endedAt: S, tokens: 0 } } as Message;
+    const partial = { role: "assistant", blocks: [{ type: "thinking", text: "checking" }], metadata: meta(S, { endedAt: S + 12_900, workTimerStartedAt: S }) } as Message;
+    const restarted = { role: "system", text: "✗ Daemon restarted", color: "error", metadata: meta(S, { endedAt: S + 12_900, tokens: 0 }) } as Message;
+    const replayed = { role: "assistant", blocks: [{ type: "text", text: "It took a while." }], metadata: meta(R, { endedAt: R + 90_100, workTimerStartedAt: R - 12_900, ownerReply: true }) } as Message;
+
+    const live = chatState();
+    live.messages.push(prompt, partial, restarted);
+    live.pendingAI = createPendingAI(R, MODEL);
+    live.pendingAI.metadata = { ...live.pendingAI.metadata!, workTimerStartedAt: R - 12_900 };
+    const realNow = Date.now;
+    Date.now = () => R + 5_000;
+    try {
+      expect(rows(live).at(-1)).toMatch(/^  . Working · 17s$/);
+    } finally {
+      Date.now = realNow;
+    }
+
+    const done = chatState();
+    done.messages.push(prompt, partial, restarted, replayed);
+    expect(rows(done).at(-1)).toStartWith("  GPT-6-Astra | 1m 43s | ");
+
+    // Queued right behind another turn: the run's timer carries on, but the reply counts its own turn.
+    const chained = chatState();
+    const next = { ...prompt, text: "and the next one", metadata: { ...prompt.metadata!, startedAt: R, endedAt: R } } as Message;
+    chained.messages.push(prompt, reply("first", true, S), next, { ...replayed, metadata: { ...replayed.metadata!, endedAt: R + 4_000 } } as Message);
+    expect(rows(chained).at(-1)).toStartWith("  GPT-6-Astra | 4s | ");
+  });
+
   test("a narrow chat metadata row drops the model, then the time working, before the clock", () => {
     const at = Date.parse("2026-12-09T13:17:00Z");
     const opts = { now: at + 60_000, timeZone: "America/Toronto" };

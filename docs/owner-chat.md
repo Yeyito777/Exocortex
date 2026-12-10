@@ -190,7 +190,11 @@ Four depths, each a superset of the one before:
   8:29am | phone` (`| phone` when pushed, `| phone failed` when he was away
   and the push failed), its time working from its turn's
   start to the send. A reply's time is its own turn's, not the run's work
-  timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
+  timer: a turn he joins counts from its start, one his message wakes from a
+  long sleep from the wake. A turn a daemon restart replayed has no prompt of
+  its own, so it and its Working row count from the run's work timer: the work
+  before the restart without the downtime (`conversation.ts`
+  `chatTurnMetadata`). No throughput or token counts (`metadata.ts` `renderChatMetadata`).
   Model names everywhere are written the way their makers write them:
   `Opus 5.5`, `GPT-5.4`, `DeepSeek V4 Pro`, `Gemini 3 Pro`
   (`shared/src/model-display.ts`). Short of room the row drops the model,

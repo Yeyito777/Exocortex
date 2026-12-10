@@ -281,6 +281,23 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working${work}${theme.reset}`;
 }
 
+/**
+ * Where the chat counts a turn's time from (docs/owner-chat.md): its own start
+ * when the prompt before it is its own (a fresh, chained, joined or woken turn),
+ * else (a run a daemon restart replayed) its work timer, which keeps the work
+ * from before the restart and leaves out the downtime.
+ */
+function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
+  if (!metadata || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
+  for (let i = before - 1; i >= 0; i--) {
+    const msg = messages[i]!;
+    if (!isRealUserMessage(msg)) continue;
+    if (msg.metadata?.startedAt === metadata.startedAt) return metadata;
+    break;
+  }
+  return { ...metadata, startedAt: metadata.workTimerStartedAt };
+}
+
 /** The chat view's working row for a reply on its way: `⠋ Working · 16s` (this turn's time), styled like the messages view's. */
 function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retrying: string | null = null): string {
   const startedAt = metadata?.startedAt ?? now;
@@ -1284,7 +1301,7 @@ export function buildMessageLines(
       const metadataLines = nextContinuesAssistantSegment || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
         ? []
         : chatView
-          ? renderChatMetadata(metadata, { ...chatMetadataOptions, active: msg === durableSleepAssistant })
+          ? renderChatMetadata(chatTurnMetadata(state.messages, messageIndex, metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
           : renderMetadata(metadata, { ...metadataOptions, active: msg === durableSleepAssistant });
       if (metadataLines.length > 0) trimTrailingBlankAssistantContent(contentStart);
       // Attached images close the visible message (the run of fragments), right before its metadata.
@@ -1493,7 +1510,7 @@ export function buildMessageLines(
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingPlan?.chat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(state.pendingAI.metadata, now, chatRetryLabel(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetryLabel(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));
