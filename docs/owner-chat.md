@@ -206,13 +206,14 @@ Four depths, each a superset of the one before:
   day of its clock. The other views keep `yesterday 9:12pm` on their rows.
 - Chat view, live turn: a turn answering him shows one dim row,
   `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
-  reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
-  marker covers it. A message the turn sends him meanwhile goes in above the
-  Working row, in time order with his own, where it stays when the turn ends
-  (the TUI splits the live turn there, as the daemon stores it). His turn
-  asleep in a long Chrono call (suspended, or Claude Code sleeping inside the
-  call) shows one row instead: `◉ Waiting for the TA's reply · 1m of 6m`, the
-  call's `what` and its time, the glyph in the sidebar's sleeping yellow.
+  reply appears when it is in. A quiet turn shows nothing, not even a blank
+  row; the sidebar's busy marker covers it. A message the turn sends him
+  meanwhile goes in above the Working row, in time order with his own, where
+  it stays when the turn ends (the TUI splits the live turn there, as the
+  daemon stores it). His turn asleep in a long Chrono call (suspended, or
+  Claude Code sleeping inside the call) shows one row instead:
+  `◉ Waiting for the TA's reply · 1m of 6m`, the call's `what` and its time,
+  the glyph in the sidebar's sleeping yellow.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
   its text left-aligned inside (every view). A sent message's `↗` row closes
   it: what follows stands one blank row below.

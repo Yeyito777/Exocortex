@@ -181,6 +181,18 @@ describe("the chat view", () => {
     expect(shows(stopped, "The first part")).toBe(true);
   });
 
+  test("a live quiet turn adds no blank row under the last message", () => {
+    const notification = user("[notification] Background task completed: bash:1", { kind: "background_task_completion", sourceId: "bash:1" });
+    for (const prompt of [wake("sweep"), notification] as UserMessage[]) {
+      const state = chatState();
+      state.messages.push(user("hi"), reply("hello", true), prompt);
+      state.pendingAI = createPendingAI(Date.now() - 4_000, MODEL);
+      state.pendingAI.blocks.push({ type: "thinking", text: "checking" });
+      const last = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd()).at(-1);
+      expect([prompt.text, last]).toEqual([prompt.text, expect.stringMatching(/^  GPT-6-Astra \| /)]);
+    }
+  });
+
   test("a live quiet turn shows nothing; a reply on its way shows one dim working row and none of its work", () => {
     const state = chatState();
     state.messages.push(user("hi"), reply("hello", true), wake("sweep"));
