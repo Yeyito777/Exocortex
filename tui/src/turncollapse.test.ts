@@ -1136,7 +1136,7 @@ describe("the gap around a notification shown in full", () => {
     const shown = gapRows(state, 30);
     expect(shown[0]).toBe("first");
     expect(shown[1]).toBe("");
-    expect(shown[2]).toBe("[notification] Subagent");
+    expect(shown[2]).toStartWith("[notification]");
     expect(shown).toContain(label);
     expect(shown.slice(-3)).toEqual(["", "second", ""]);
     expect(shown.filter((row, i) => row === "" && shown[i + 1] === "")).toEqual([]);

@@ -266,7 +266,8 @@ describe("automated user-message provenance", () => {
           state.showToolOutput = detail === "showToolOutput";
           const open = buildMessageLines(state, 120);
           const rows = open.lineAnchors.flatMap((anchor, row) => anchor.owner === notice && !anchor.segment.includes("margin") ? [row] : []);
-          expect(rows.map(row => stripAnsi(open.lines[row]).trim())).toEqual([text, "⚙ Agents in this folder"]);
+          const shown = rows.map(row => stripAnsi(open.lines[row]).trim());
+          expect([shown.slice(0, -1).join(" "), shown.at(-1)]).toEqual([text, "⚙ Agents in this folder"]);
           expect(open.lines[rows[0]]).toContain(theme.automatedUserBg);
           expect(open.lines[rows[0]]).not.toContain(theme.userBg);
           expect(open.lineAnchors[rows[0]].segment).not.toBe("user_content");

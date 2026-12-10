@@ -1,6 +1,6 @@
 import type { DaemonShutdownMode, Event, SystemMessageEvent } from "../protocol";
 import type { RenderState } from "../state";
-import type { MessageMetadata } from "../messages";
+import { SENT_MESSAGE_KIND, type MessageMetadata } from "../messages";
 import { resolveSystemMessageColor } from "../state";
 import { commitPendingAISegment } from "./pending-ai";
 
@@ -17,7 +17,10 @@ export function pushInlineSystemNotice(
   // rewriting history around the notice. Keep it in the live tail instead.
   // Retry notices still arrive after their completed prefix was explicitly
   // committed, so their pending block list is empty and they remain inline.
-  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0) {
+  // A message the agent sent the owner (send_user_message) comes while its tool
+  // call runs, so no block is half done: it splits the turn there like a steered
+  // message does, and stays in time order above the live turn (as the daemon stores it).
+  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && metadata?.kind !== SENT_MESSAGE_KIND) {
     state.streamingTailMessages.push(notice);
     return;
   }
@@ -58,5 +61,6 @@ export function shouldReconcileInlineSystemNoticeOnStop(event: SystemMessageEven
   // failures (timeouts, interrupts, hard errors) and for ordinary notices.
   // Only the durable failure class should claim the pending assistant slot
   // and get its final blocks reconciled when streaming_stopped arrives.
+  if (event.metadata?.kind === SENT_MESSAGE_KIND) return false;
   return event.color === "error" || event.text.startsWith("✗");
 }

@@ -292,6 +292,7 @@ export type RenderLineSegment =
   | "queued_label"
   | "queued_margin_top"
   | "streaming_tail"
+  | "sent_margin_bottom"
   | "sent_margin_top"
   | "sent_message"
   | "sent_metadata"
@@ -710,6 +711,14 @@ export function buildMessageLines(
     subIndex: number,
     copyLine: WrapCopyLine | null = null,
   ) => {
+    // A sent message's ↗ row closes it: whatever follows stands one blank row apart.
+    if (lineAnchors.length > 0 && lineAnchors[lineAnchors.length - 1]!.segment === "sent_metadata" && !isVisuallyBlankLine(line)) {
+      lines.push("");
+      wrapContinuation.push(false);
+      wrapJoiners.push("");
+      copyLines.push(null);
+      lineAnchors.push({ owner, segment: "sent_margin_bottom", index: 0, subIndex: 0 });
+    }
     lines.push(line);
     wrapContinuation.push(cont);
     wrapJoiners.push(cont ? joiner : "");
@@ -1340,13 +1349,6 @@ export function buildMessageLines(
   // rendered after pendingAI so slash-command feedback stays visible at the
   // bottom instead of getting buried above a growing assistant message.
   for (const msg of state.streamingTailMessages ?? []) {
-    if (isSentMessageEntry(msg)) {
-      pushSentMessage(msg, () => {
-        const live = state.pendingAI?.metadata;
-        return live ? live.startedAt : sentWorkStartedAt(state.messages, state.messages.length);
-      });
-      continue;
-    }
     const start = lines.length;
     pushBlock(msg, "streaming_tail", renderSystemMessage(msg.text, availableWidth, msg.color));
     pushMessageBound(msg.role, start, start, lines.length);

@@ -193,7 +193,12 @@ Four depths, each a superset of the one before:
 - Chat view, live turn: a turn answering him shows one dim row,
   `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
-  marker covers it.
+  marker covers it. A message the turn sends him meanwhile goes in above the
+  Working row, in time order with his own, where it stays when the turn ends
+  (the TUI splits the live turn there, as the daemon stores it).
+- Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
+  its text left-aligned inside (every view). A sent message's `↗` row closes
+  it: what follows stands one blank row below.
 - Chat view, only his own words are his bubbles: an automated prompt (a wake,
   another conversation's message, a restart's replay note) never shows, even
   when its turn ends as his reply. When his message joins a run already going

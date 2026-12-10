@@ -641,6 +641,8 @@ function renderBlock(
 
 const USER_BUBBLE_PADDING = 1;
 const USER_BUBBLE_MARGIN = 2;
+/** His bubble's widest share of the pane, like a messaging app's: a long message stays on his side. */
+const USER_BUBBLE_MAX_SHARE = 0.7;
 const adaptiveUserBubbleWidthCache = new WeakMap<UserMessageFlowDocument, Map<number, number>>();
 
 interface UserTextRowTake {
@@ -709,8 +711,13 @@ function userMessageFlowEnd(document: UserMessageFlowDocument): UserMessageFlowC
   return { lineIndex: document.hardLines.length + document.badges.length, offset: 0 };
 }
 
+/** The widest a bubble gets (padding included): ~70% of the pane, never past its right margin. */
+function userBubbleMaxWidth(cols: number): number {
+  return Math.max(1, Math.min(cols - USER_BUBBLE_MARGIN - 1, Math.round(cols * USER_BUBBLE_MAX_SHARE)));
+}
+
 function userBubbleInnerWidth(cols: number): number {
-  return Math.max(1, cols - USER_BUBBLE_MARGIN - 1 - USER_BUBBLE_PADDING * 2);
+  return Math.max(1, userBubbleMaxWidth(cols) - USER_BUBBLE_PADDING * 2);
 }
 
 /**
@@ -732,10 +739,7 @@ function fullUserMessageBubbleWidth(document: UserMessageFlowDocument, cols: num
 
   const rows = layoutUserMessageRows(document, { lineIndex: 0, offset: 0 }, userMessageFlowEnd(document), () => cols);
   const longestLine = rows.reduce((max, row) => Math.max(max, termWidth(row.text)), 0);
-  const bubbleWidth = Math.min(
-    Math.max(1, cols - USER_BUBBLE_MARGIN - 1),
-    longestLine + USER_BUBBLE_PADDING * 2,
-  );
+  const bubbleWidth = Math.min(userBubbleMaxWidth(cols), longestLine + USER_BUBBLE_PADDING * 2);
   widthsByCols.set(cols, bubbleWidth);
   return bubbleWidth;
 }
@@ -854,7 +858,7 @@ function layoutUserMessageRows(
 }
 
 /**
- * Right-align laid-out rows inside their bubble. Each run of rows that shares
+ * Paint laid-out rows as a right-anchored bubble, text left-aligned inside it. Each run of rows that shares
  * a width shares one bubble edge, sized from the complete message at that
  * width, so every row of the run gets the same alignment and background.
  */
@@ -870,7 +874,7 @@ function paintUserBubbleRows(
     let runEnd = runStart + 1;
     while (runEnd < rows.length && rows[runEnd].cols === cols) runEnd++;
 
-    const maxBubbleWidth = Math.max(1, cols - USER_BUBBLE_MARGIN - 1);
+    const maxBubbleWidth = userBubbleMaxWidth(cols);
     const visibleContentWidth = Math.max(
       ...rows.slice(runStart, runEnd).map(row => termWidth(row.text)),
     );
@@ -883,11 +887,11 @@ function paintUserBubbleRows(
     );
     const inner = Math.max(0, bubbleWidth - USER_BUBBLE_PADDING * 2);
     const screenOffset = " ".repeat(Math.max(0, cols - bubbleWidth - USER_BUBBLE_MARGIN));
-    const padRight = " ".repeat(USER_BUBBLE_PADDING);
+    const padLeft = " ".repeat(USER_BUBBLE_PADDING);
 
     for (let index = runStart; index < runEnd; index++) {
       const row = rows[index];
-      const padLeft = " ".repeat(Math.max(0, inner - termWidth(row.text)) + USER_BUBBLE_PADDING);
+      const padRight = " ".repeat(Math.max(0, inner - termWidth(row.text)) + USER_BUBBLE_PADDING);
       const styledText = row.badge ? `${theme.dim}${row.text}${theme.reset}${background}` : row.text;
       lines.push(`${screenOffset}${background}${padLeft}${styledText}${padRight}${theme.reset}`);
       texts.push({ col: screenOffset.length + padLeft.length, length: row.text.length });

@@ -161,8 +161,9 @@ describe("visual selection beside the Tasks panel", () => {
     { role: "assistant", blocks: [{ type: "text", text: assistantText }], metadata: null },
   ];
 
-  test.each(MODES)("highlights exactly the copied text of a right-aligned bubble reflowed beside the panel (%s)", mode => {
-    const state = panelState(12, messages);
+  test.each(MODES)("highlights exactly the copied text of a bubble reflowed beside the panel (%s)", mode => {
+    // Short enough that the whole bubble sits beside the panel.
+    const state = panelState(12, [{ role: "user", text: userText.split("\n").slice(0, 3).join("\n"), metadata: null }, messages[1]!]);
     captureRenderOutput(state);
     const bufferBottom = (state.layout.taskPanelRect?.bottom ?? 0) + 1;
     const userRows = state.layout.historyViewportRows

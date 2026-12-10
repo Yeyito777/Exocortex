@@ -1456,16 +1456,18 @@ describe("render caching and frame diffing", () => {
     function expectConsistentBubble(rows: ReturnType<typeof bubbleRows>, width: number, label: string): void {
       if (rows.length === 0) return;
       const left = rows[0].bgCols[0];
+      const textLeft = rows[0].plain.length - rows[0].plain.trimStart().length;
       for (const row of rows) {
-        const lastText = row.plain.trimEnd().length - 1;
+        const firstText = row.plain.length - row.plain.trimStart().length;
         const detail = `${label}: ${JSON.stringify(row.plain)}`;
         // One contiguous background span, ending at the history's right margin,
         expect(row.bgCols.length, detail).toBeGreaterThan(0);
         expect(row.bgCols.at(-1)! - row.bgCols[0] + 1, detail).toBe(row.bgCols.length);
         expect(row.bgCols.at(-1), detail).toBe(width - 3);
-        // shared by every row of the run, with the text right-aligned inside it.
+        // shared by every row of the run, with the text left-aligned inside it.
         expect(row.bgCols[0], detail).toBe(left);
-        expect(lastText, detail).toBe(width - 4);
+        expect(firstText, detail).toBe(textLeft);
+        expect(row.plain.trimEnd().length - 1, detail).toBeLessThanOrEqual(width - 4);
       }
     }
 

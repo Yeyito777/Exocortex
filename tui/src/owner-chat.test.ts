@@ -14,6 +14,7 @@ import { olderHistoryDue } from "./historypagination";
 import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId } from "./request-ids";
 import { chatPingsFor } from "./ping";
+import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -299,6 +300,45 @@ describe("the chat view", () => {
     expect(messages[messages.findIndex(row => row.includes("84 on the midterm.")) + 1]).toMatch(/^  ↗ (yesterday )?\d{1,2}:\d{2}(am|pm) · phone$/);
   });
 
+  test("a sent message stands apart from what follows it: one blank row after its ↗ row", () => {
+    const plain = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+    const state = chatState();
+    state.messages.push(user("book it"), sent("Booked: Copa, seat 14C."), reply("Done: booked Copa 14C.", true));
+    for (const view of ["chat", "messages"]) {
+      const all = plain(state);
+      const arrow = all.findIndex(row => row.startsWith("  ↗ "));
+      expect([view, all[arrow + 1]]).toEqual([view, ""]);
+      expect([view, all[arrow + 2]]).toEqual([view, expect.stringContaining("Done: booked Copa 14C.")]);
+      handleFocusedKey({ type: "ctrl-o" }, state);
+    }
+    // Two sends in a row keep one blank row between them, not two.
+    const two = chatState();
+    two.messages.push(wake("w"), sent("one"), sent("two"), reply("q", false));
+    const all = plain(two);
+    const first = all.findIndex(row => row.startsWith("  ↗ "));
+    expect(all.slice(first + 1, first + 3)).toEqual(["", expect.stringContaining("two")]);
+  });
+
+  test("his long message is a right-anchored bubble at most ~70% wide, its text left-aligned inside", () => {
+    const state = chatState();
+    const long = "can you move my gym session tomorrow to the evening, and if the TA hasn't answered about the PS8 extension by noon ping them again";
+    state.messages.push(user(long), reply("On it.", true));
+    const built = buildMessageLines(state, 100);
+    const bubble = built.lineAnchors.flatMap((anchor, row) => anchor.segment === "user_content" ? [stripAnsi(built.lines[row]!)] : []);
+    expect(bubble.length).toBeGreaterThan(1);
+    const textStart = (row: string) => row.length - row.trimStart().length;
+    // Every row starts its text at the same column and the block ends at the same edge.
+    expect(new Set(bubble.map(textStart)).size).toBe(1);
+    expect(new Set(bubble.map(row => row.length)).size).toBe(1);
+    expect(textStart(bubble[0]!)).toBeGreaterThanOrEqual(28);
+    expect(bubble.map(row => row.trim()).join(" ")).toBe(long);
+    // A short one stays a short bubble at the right.
+    const short = chatState();
+    short.messages.push(user("ok"));
+    const shortRows = rows(short);
+    expect(shortRows.at(-1)).toMatch(/ ok$/);
+  });
+
   test("the chat's metadata row: model, time working, finish; a sent one from its turn's start", () => {
     const at = Date.parse("2026-12-09T13:17:00Z");
     const opts = { now: at + 60_000, timeZone: "America/Toronto" };
@@ -483,6 +523,50 @@ describe("sending while a turn runs", () => {
     handleFocusedKey({ type: "ctrl-o" }, state);
     const messagesView = rows(state);
     expect(messagesView.some(row => row.includes("queued: next turn"))).toBe(true);
+  });
+
+  test("a message the agent sends mid-turn sits in time order above the Working row, and stays there", () => {
+    const state = running();
+    state.pendingAI!.blocks.push(
+      { type: "text", text: "Checking." },
+      { type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: { message: "Heads up: the dentist moved to 3pm." }, summary: "" },
+    );
+    const sentAt = Date.now();
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: "Heads up: the dentist moved to 3pm.", color: "muted", metadata: { ...meta(sentAt), endedAt: sentAt, kind: "sent_message", sent: { route: "terminal" } } }, state);
+    handleToolResult({ type: "tool_result", convId: state.convId!, toolCallId: "s1", toolName: "send_user_message", output: "Sent.", isError: false }, state);
+    const order = (texts: string[]) => {
+      const shown = rows(state);
+      return texts.map(text => shown.findIndex(row => text === "Working" ? /^  . Working/.test(row) : row.includes(text)));
+    };
+    let [heads, working] = order(["Heads up", "Working"]);
+    expect(heads).toBeGreaterThan(-1);
+    expect(heads).toBeLessThan(working);
+
+    // He answers after it: his bubble goes below the agent's message, Working stays last.
+    openQueuePrompt(state, "ok thanks");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const queued = confirmQueueMessage(state);
+    if (queued.action !== "queue") throw new Error("not queued");
+    let thanks: number;
+    [heads, thanks, working] = order(["Heads up", "ok thanks", "Working"]);
+    expect(heads).toBeLessThan(thanks);
+    expect(thanks).toBeLessThan(working);
+
+    // Delivered, then the reply: the same order.
+    handleUserMessage({ type: "user_message", convId: state.convId!, text: "ok thanks", queueId: queued.queueId, startedAt: Date.now() }, state);
+    [heads, thanks, working] = order(["Heads up", "ok thanks", "Working"]);
+    expect(heads).toBeLessThan(thanks);
+    expect(thanks).toBeLessThan(working);
+    handleMessageComplete({ type: "message_complete", convId: state.convId!, blocks: [
+      { type: "text", text: "Checking." },
+      { type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: {}, summary: "" },
+      { type: "tool_result", toolCallId: "s1", toolName: "send_user_message", output: "Sent.", isError: false },
+      { type: "text", text: "Done: moved it." },
+    ], endedAt: Date.now(), tokens: 5, ownerReply: true } as never, state);
+    const [h, t, done] = order(["Heads up", "ok thanks", "Done: moved it."]);
+    expect(h).toBeLessThan(t);
+    expect(t).toBeLessThan(done);
   });
 
   test("a refused message stays on its bubble, marked, and goes back to an empty prompt", () => {
