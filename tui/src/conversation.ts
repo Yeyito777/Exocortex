@@ -27,6 +27,9 @@ import { conversationById } from "./sidebar/state";
 import { formatDayLabel, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
+import { chronoCallLine, formatChronoProgress } from "@exocortex/shared/chrono";
+import { inlineLongSleepStartedAt, isDurablySleeping } from "./taskvisibility";
+import { ACTIVITY_GLYPH } from "./sidebar/activityindicator";
 import { theme } from "./theme";
 import {
   renderBlockCached,
@@ -256,6 +259,38 @@ function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now()): str
   const startedAt = metadata?.startedAt ?? now;
   const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
+}
+
+/**
+ * The chat view's row for his turn asleep in a long Chrono call (suspended, or
+ * Claude Code's sleeping inside the call): `◉ Waiting for the TA's reply · 1m of 6m`,
+ * the call's `what` and its time, the glyph in the sidebar's sleeping colour.
+ * Null when the live turn isn't in one.
+ */
+function chatSleepRow(state: RenderState, now = Date.now()): string | null {
+  const conversation = focusedConversation(state);
+  if (!conversation) return null;
+  const inline = state.pendingAI !== null && inlineLongSleepStartedAt(conversation) !== null;
+  if (!inline && (state.pendingAI !== null || !isDurablySleeping(conversation))) return null;
+  const calls = liveChronoCalls(state);
+  if (calls.size === 0) return null;
+  // The turn's own call: the newest one among its latest blocks.
+  const blocks = [...(state.pendingAI?.blocks ?? [])].reverse();
+  for (let index = state.messages.length - 1; index >= 0 && state.messages[index]!.role !== "user"; index--) {
+    const msg = state.messages[index]!;
+    if (msg.role === "assistant") blocks.push(...[...msg.blocks].reverse());
+  }
+  for (const block of blocks) {
+    if (block.type !== "tool_call" || block.toolName !== "chrono") continue;
+    const call = calls.get(block.toolCallId);
+    if (!call) continue;
+    const progress = { ...call, now };
+    const line = chronoCallLine(block.input, { subject: block.presentation?.subject, progress });
+    const what = line?.what.trim() || (block.input.action === "wait" ? "Waiting" : "Sleeping");
+    const text = `${what.charAt(0).toUpperCase()}${what.slice(1)} · ${formatChronoProgress(progress)}`;
+    return `  ${theme.warning}${ACTIVITY_GLYPH}${theme.reset} ${theme.muted}${sanitizeUntrustedText(text).replace(/[\r\n\t]/g, " ")}${theme.reset}`;
+  }
+  return null;
 }
 
 /** Chrome rows (the Working row): yanks and copies skip them. */
@@ -1374,6 +1409,11 @@ export function buildMessageLines(
     pendingDay = null;
   };
   if (chatView) for (const qm of queued) pushSentBubble(qm);
+  // His turn suspended in a long Chrono call: one row for it where the Working row would be.
+  if (chatView && !state.pendingAI && liveTurnAwaitsOwner(state.messages, !state.historyHasOlder)) {
+    const sleepRow = chatSleepRow(state, now);
+    if (sleepRow) pushChromeLine(sleepRow, state, "turn_working");
+  }
 
   // Currently streaming AI message — no margins. The chat view shows a reply on
   // its way as one working row and nothing of a quiet turn.
@@ -1382,7 +1422,7 @@ export function buildMessageLines(
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingPlan?.chat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(chatTyping ? chatWorkingRow(state.pendingAI.metadata) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(state.pendingAI.metadata) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));

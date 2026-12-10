@@ -209,6 +209,36 @@ describe("the chat view", () => {
     expect(shows(answering, "tokens/s")).toBe(true);
   });
 
+  test("his turn asleep in a long Chrono call shows one row: what it waits for and how long", () => {
+    const now = Date.now();
+    const sleeping = (head: Message, streaming = false) => {
+      const state = chatState();
+      state.sidebar.conversations[0]!.streaming = streaming;
+      state.sidebar.conversations[0]!.tasks = [{ id: "chrono:sleep:c1", kind: "chrono", chronoMode: "sleep", title: "sleep", startedAt: now - 61_000, dueAt: now - 61_000 + 6 * 60_000 }];
+      const call: Message = {
+        role: "assistant",
+        blocks: [{ type: "tool_call", toolCallId: "c1", toolName: "chrono", input: { action: "sleep", duration: "6m", what: "waiting for the TA's reply" }, summary: "" }],
+        // Current daemons' turns carry a work timer.
+        metadata: { ...meta(now - 62_000), endedAt: now - 61_000, workTimerStartedAt: now - 62_000 },
+      };
+      state.messages.push(user("hi"), reply("hello", true), head, call);
+      return state;
+    };
+    // Suspended (the stream closed): his message gets the row.
+    const suspended = sleeping(user("ping me when the TA answers"));
+    expect(rows(suspended).at(-1)).toBe("  ◉ Waiting for the TA's reply · 1m of 6m");
+    // A quiet turn's sleep shows nothing.
+    const quiet = sleeping(wake("check later"));
+    expect(shows(quiet, "TA's reply")).toBe(false);
+    // Claude Code sleeps inside the call, still streaming: the same row instead of Working.
+    const inline = sleeping(user("ping me when the TA answers"), true);
+    inline.pendingAI = createPendingAI(now - 62_000, MODEL);
+    inline.messages.splice(3, 1);
+    inline.pendingAI.blocks.push({ type: "tool_call", toolCallId: "c1", toolName: "chrono", input: { action: "sleep", duration: "6m", what: "waiting for the TA's reply" }, summary: "" });
+    expect(rows(inline).at(-1)).toBe("  ◉ Waiting for the TA's reply · 1m of 6m");
+    expect(shows(inline, "Working")).toBe(false);
+  });
+
   test("a new conversation is a chat from the first frame: no messages-view row before the daemon's summary", () => {
     // handleSubmit from a draft: the echo, the pending reply and the sidebar row the TUI adds before the daemon answers.
     const newChat = (daemonHasChat: boolean) => {
