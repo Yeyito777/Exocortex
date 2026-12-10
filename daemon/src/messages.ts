@@ -991,10 +991,13 @@ export function createStoredUserMessage(
     contextCheckpoint?: StoredUserContextCheckpoint;
     /** The chat id its text ends with (ownerChatPrompt). */
     messageId?: string;
+    /** What it replies to (its text starts with the reply line). */
+    replyTo?: import("@exocortex/shared/messages").MessageQuote;
   } = {},
 ): StoredMessage {
   const metadata = createMessageMetadata(startedAt, model, { endedAt: startedAt });
   if (options.messageId) metadata.messageId = options.messageId;
+  if (options.replyTo) metadata.replyTo = { ...options.replyTo };
   if (options.subagentNotificationId) metadata.subagentNotificationId = options.subagentNotificationId;
   if (options.queueEntryId) metadata.queueEntryId = options.queueEntryId;
   if (options.automation) metadata.automation = { ...options.automation };

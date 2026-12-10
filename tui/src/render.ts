@@ -28,6 +28,7 @@ import { renderSidebar, renderSidebarActionMenu, sidebarActionMenuAnchorRow, SID
 import { createSidebarState } from "./sidebar/state";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { steersInstantly } from "./queue";
+import { renderPromptSeparator } from "./chatreply";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
 import { buildMessageLines, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
@@ -2054,7 +2055,7 @@ export function render(state: RenderState): boolean {
 
   // ── Separator above input ─────────────────────────────────────
   emitSidebarCol(ctx, promptSepRow);
-  appendRowWrite(ctx, promptSepRow, chatCol, bgLine(`${promptColor}${"─".repeat(chatW)}${theme.reset}`));
+  appendRowWrite(ctx, promptSepRow, chatCol, bgLine(renderPromptSeparator(state, chatW, promptColor)));
 
   // ── Image indicator (between separator and prompt) ────────────
   if (imageIndicatorRows > 0) {

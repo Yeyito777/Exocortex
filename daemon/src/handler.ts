@@ -208,6 +208,11 @@ let stopHeldNoticeWatch: (() => void) | null = null;
 let historyRevPushDelayMs = 250;
 export function setHistoryRevPushDelayForTest(ms: number): void { historyRevPushDelayMs = ms; }
 
+/** A client's reply target (SendMessageCommand.replyTo): a chat id, else nothing. */
+function chatReplyId(value: unknown): string | undefined {
+  return typeof value === "string" && /^[a-z0-9]{1,64}$/i.test(value) ? value : undefined;
+}
+
 export function cliDelegationAutomation(
   cmd: { delegation?: boolean; sender?: unknown },
   fallbackSourceId?: string,
@@ -3226,7 +3231,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             server, client, cmd.reqId, cmd.convId, cmd.text, startedAt,
             callbacks,
             cmd.images,
-            { ...policy, onUserMessageCommitted },
+            { ...policy, onUserMessageCommitted, ...(chatReplyId(cmd.replyTo) ? { replyTo: chatReplyId(cmd.replyTo) } : {}) },
           );
           maybeStartAutoTitleGeneration(cmd.convId);
           return turn;
@@ -3854,7 +3859,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // Message-end input waits for the turn to end, even one sleeping or
           // waiting in chrono.
           convStore.pushQueuedMessage(cmd.convId, cmd.text, cmd.timing, cmd.images, undefined, undefined, queueId,
-            undefined, cliDelegationAutomation(cmd));
+            undefined, cliDelegationAutomation(cmd), chatReplyId(cmd.replyTo));
           // Instant steering: a next-turn prompt preempts the active turn now.
           if (cmd.timing === "next-turn") convStore.steerActiveTurn(cmd.convId);
         }

@@ -139,6 +139,37 @@ react_to_message(message_id: string, emoji: string)
 - Attachments are stored like `attach` (content-addressed) and shown under the
   message; the push command gets their paths.
 
+### His replies (r)
+
+In the history (Chat or Ctrl+O, normal mode) `r` on a chat message, one he
+typed or one the agent sent him, makes his next message a reply to it, as in
+Record. The prompt's top separator carries it,
+`────↩ Replying: Paramount: Chapters 3 and 4.────` (`you` for his own);
+Backspace at the start of the prompt (after any pasted images) or Esc in the
+prompt's normal mode drops it. Other rows (quiet work, notices, day rows)
+don't take `r`; his message the daemon hasn't taken yet (no chat id) answers
+`That message isn't sent yet.` The reply stays with its conversation.
+
+His send carries `replyTo` (the target's chat id) on `send_message` and
+`queue_message` (and the queue entry), so it works idle, mid-turn (steer) and
+from a held offline send. The daemon resolves it against the transcript
+(`owner-chat.ts` `ownerChatPrompt`, the turn's own sends included): his
+message starts with a line the model reads,
+
+```
+[Replying to your message s7k2q: "Chapters 3 and 4."]
+and 5?
+
+[msg:m2x9p]
+```
+
+(`their message` for one of his own), and stores `metadata.replyTo` (the same
+quote snapshot as `sent.replyTo`), which the `user_message` echo carries too.
+Views strip the line with the id line (`splitOwnerMessageId`); an id that names
+nothing leaves his message as typed. Chat and Ctrl+O draw the quote row
+`▎ Paramount  Chapters 3 and 4.` right above his bubble, ending at its right
+edge (`chatreply.ts`, `conversation.ts`).
+
 ### Model-facing text (the owner's OK)
 
 The descriptions are `daemon/src/tools/text/send_user_message.description.md`
@@ -359,7 +390,9 @@ Four depths, each a superset of the one before:
   `metadata.sent = { route: "terminal" | "phone" | "chat", id, pushFailed?: true, images?, replyTo? }`
   (`pushFailed` on a `chat` route: he was away and the push command failed).
 - `MessageMetadata.kind = "reaction"` on a system entry, `metadata.reaction = { emoji, target }`;
-  `MessageMetadata.messageId` on his typed messages.
+  `MessageMetadata.messageId` on his typed messages, `MessageMetadata.replyTo` on his replies.
+- `send_message.replyTo?`, `queue_message.replyTo?`, `QueuedMessageInfo.replyTo?`: the chat id
+  his message replies to; `user_message.replyTo?` the quote.
 - `conversation_updated` carries `ownerTurnFailed: true` with `ownerTurnFinished`
   when the chain's last turn ended in an error.
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's

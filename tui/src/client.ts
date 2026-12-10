@@ -698,8 +698,8 @@ export class DaemonClient {
     this.send({ type: "unsubscribe", convId });
   }
 
-  sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[]): void {
-    this.send({ type: "send_message", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, acceptAck: true });
+  sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): void {
+    this.send({ type: "send_message", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
   }
 
   replayConversation(convId: string, startedAt: number): void {
@@ -1145,6 +1145,7 @@ export class DaemonClient {
       fastMode?: FastMode;
       folderId?: string | null;
       waitTarget?: QueueWaitTarget;
+      replyTo?: string;
     } = {},
   ): void {
     this.send({

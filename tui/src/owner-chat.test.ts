@@ -23,6 +23,7 @@ import { applyChatConversationScroll } from "./conversationscroll/chat";
 import { render } from "./render";
 import { invalidateFrame } from "./frame";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
+import { renderPromptSeparator, takeReplyTarget } from "./chatreply";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -1399,5 +1400,152 @@ describe("replies and reactions", () => {
     const state = chatState();
     state.messages = [typed("hi", "k3f9a"), replyingSent("Hello.", { id: "k3f9a", author: "owner", excerpt: "hi" }, "phone"), reply("ok", false)];
     expect(rows(state).some(row => row.endsWith("| phone"))).toBe(true);
+  });
+});
+
+// ── His replies: r on a chat message (Record's reply) ──────────────
+
+describe("his replies", () => {
+  function onRow(state: RenderState, text: string) {
+    const built = buildMessageLines(state, 100);
+    state.historyLines = built.lines;
+    state.historyLineAnchors = built.lineAnchors;
+    focusHistory(state);
+    state.historyCursor = { row: built.lines.findIndex(line => stripAnsi(line).includes(text)), col: 0 };
+  }
+  const press = (state: RenderState, char: string) => handleFocusedKey({ type: "char", char }, state);
+  const bar = (state: RenderState, width = 100) => stripAnsi(renderPromptSeparator(state, width, ""));
+  function day(): RenderState {
+    const state = chatState();
+    state.messages = [
+      typed("what's the quiz on?", "k3f9a"),
+      { role: "system", text: "Chapters 3 and 4.", color: "muted", metadata: meta(1_500, { kind: "sent_message", sent: { route: "terminal", id: "s7k2q" } }) } as Message,
+      reply("Told him.", false),
+    ];
+    return state;
+  }
+
+  test("r on a message the agent sent: the prompt takes the reply, its bar on the separator above it", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    expect(state.replyTarget).toEqual({ convId: "conv-chat", quote: { id: "s7k2q", author: "agent", excerpt: "Chapters 3 and 4.", at: 1_500 } });
+    expect(state.chatFocus).toBe("prompt");
+    expect(state.vim.mode).toBe("insert");
+    expect(bar(state)).toMatch(/^────↩ Replying: Chat: Chapters 3 and 4\.─+$/);
+    expect(bar(state)).toHaveLength(100);
+  });
+
+  test("r on his own message replies to it; the bar keeps one row with a long excerpt", () => {
+    const state = day();
+    state.messages[0] = typed("x".repeat(300), "k3f9a");
+    onRow(state, "xxxx");
+    press(state, "r");
+    expect(state.replyTarget?.quote).toMatchObject({ id: "k3f9a", author: "owner" });
+    expect(bar(state)).toMatch(/^────↩ Replying: you: x+…─+$/);
+    expect(bar(state, 30)).toHaveLength(30);
+  });
+
+  test("rows that aren't a chat message don't take r", () => {
+    const state = day();
+    state.showAllMessages = true;
+    onRow(state, "Told him.");
+    press(state, "r");
+    expect(state.replyTarget).toBeNull();
+    expect(state.chatFocus).toBe("history");
+  });
+
+  test("his message not sent yet can't be replied to", () => {
+    const state = day();
+    const pending = user("still sending");
+    state.messages.push(pending);
+    trackDirectSend(state, "conv-chat", pending as UserMessage);
+    onRow(state, "still sending");
+    press(state, "r");
+    expect(state.replyTarget).toBeNull();
+    expect(rows(state).some(row => row.includes("That message isn't sent yet."))).toBe(true);
+  });
+
+  test("Backspace at the start of the prompt, or Esc in normal mode, drops the reply; the draft stays", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    handleFocusedKey({ type: "backspace" }, state);
+    expect(state.replyTarget).toBeNull();
+
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    press(state, "o");
+    press(state, "k");
+    handleFocusedKey({ type: "escape" }, state);
+    expect(state.replyTarget).not.toBeNull();
+    handleFocusedKey({ type: "escape" }, state);
+    expect(state.replyTarget).toBeNull();
+    expect(state.inputBuffer).toBe("ok");
+    expect(bar(state)).toBe("─".repeat(100));
+  });
+
+  test("sending takes the reply once, and only in its own conversation", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    expect(takeReplyTarget(state)?.id).toBe("s7k2q");
+    expect(takeReplyTarget(state)).toBeUndefined();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    state.convId = "other";
+    expect(bar(state)).toBe("─".repeat(100));
+    expect(takeReplyTarget(state)).toBeUndefined();
+  });
+
+  test("a reply sent while a turn runs goes with its queue entry; its bubble shows the quote at once", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    state.pendingAI = createPendingAI(3_000, MODEL);
+    openQueuePrompt(state, "and 5?");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(state);
+    expect(result).toMatchObject({ action: "queue", replyTo: "s7k2q" });
+    expect(state.replyTarget).toBeNull();
+    const shown = rows(state);
+    expect(shown[shown.findIndex(row => row.includes("and 5?")) - 1]).toMatch(/▎ Chat {2}Chapters 3 and 4\.$/);
+  });
+
+  test("the turn ended before the queue was confirmed: the direct send keeps the reply", () => {
+    const state = day();
+    onRow(state, "Chapters 3 and 4.");
+    press(state, "r");
+    openQueuePrompt(state, "and 5?");
+    expect(confirmQueueMessage(state)).toMatchObject({ action: "send_direct", replyTo: { id: "s7k2q" } });
+  });
+
+  test("the daemon's echo of his reply carries the quote; a reply held while the link was down goes with it", () => {
+    const state = day();
+    state.pendingAI = createPendingAI(3_000, MODEL);
+    const quote = { id: "s7k2q", author: "agent" as const, excerpt: "Chapters 3 and 4.", at: 1_500 };
+    handleUserMessage({ type: "user_message", convId: "conv-chat", text: "and 5?", startedAt: 2_900, messageId: "m2x9p", replyTo: quote }, state);
+    expect(state.messages.findLast(message => message.role === "user")?.metadata?.replyTo).toEqual(quote);
+
+    const held = { role: "user", text: "later", metadata: { startedAt: 4_000, endedAt: 4_000, model: MODEL, tokens: 0, replyTo: quote } } as UserMessage;
+    state.messages.push(held);
+    holdOfflineSend(state, "conv-chat", held);
+    const sent: unknown[][] = [];
+    flushOfflineSends(state, (...args) => { sent.push(args); });
+    expect(sent[0]![4]).toBe("s7k2q");
+  });
+
+  test("his reply carries a quote row right above his bubble, at its right edge, in Chat and Ctrl+O", () => {
+    const state = day();
+    state.messages.push({ ...typed("and 5?", "m2x9p"), metadata: { ...typed("and 5?", "m2x9p").metadata!, startedAt: 2_000, replyTo: { id: "s7k2q", author: "agent", excerpt: "Chapters 3 and 4.", at: 1_500 } } } as Message);
+    for (const all of [false, true]) {
+      state.showAllMessages = all;
+      const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line));
+      const bubble = shown.findIndex(row => row.includes("and 5?"));
+      const quote = shown[bubble - 1]!;
+      expect(quote).toMatch(/^ +▎ Chat {2}Chapters 3 and 4\.$/);
+      expect(quote.length).toBe(shown[bubble]!.length);
+    }
   });
 });

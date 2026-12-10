@@ -22,7 +22,8 @@ import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 
 import type { KeyEvent } from "./input";
 import { randomUUID } from "node:crypto";
-import type { ImageAttachment, ProviderId } from "./messages";
+import type { ImageAttachment, MessageQuote, ProviderId } from "./messages";
+import { takeReplyTarget } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
 import { expandMacros } from "./macros";
@@ -303,8 +304,8 @@ export function handleQueuePromptKey(key: KeyEvent, state: RenderState): QueueKe
 // ── Confirm / cancel ───────────────────────────────────────────────
 
 export type ConfirmResult =
-  | { action: "send_direct"; text: string; images?: ImageAttachment[] }
-  | { action: "queue"; queueId: string; convId: string; text: string; timing: QueueTiming; images?: ImageAttachment[] }
+  | { action: "send_direct"; text: string; images?: ImageAttachment[]; replyTo?: MessageQuote }
+  | { action: "queue"; queueId: string; convId: string; text: string; timing: QueueTiming; images?: ImageAttachment[]; replyTo?: string }
   | { action: "cancel" };
 
 /**
@@ -328,7 +329,8 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
     state.queuePrompt = null;
     state.inputBuffer = "";
     state.cursorPos = 0;
-    return { action: "send_direct", text, images };
+    const replyTo = takeReplyTarget(state);
+    return { action: "send_direct", text, images, ...(replyTo ? { replyTo } : {}) };
   }
 
   if (!convId) {
@@ -344,7 +346,11 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   const images = qp.images;
   const text = expandMacros(qp.text);
   const queueId = randomUUID();
-  const queued: QueuedMessage = { id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(), ...(qp.fromChat ? { fromChat: true as const } : {}) };
+  const replyTo = takeReplyTarget(state)?.id;
+  const queued: QueuedMessage = {
+    id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(),
+    ...(qp.fromChat ? { fromChat: true as const } : {}), ...(replyTo ? { replyTo } : {}),
+  };
   if (images?.length) state.pendingImages = [];
   noteOwnerSend(state, convId);
   state.queuedMessages.push(queued);
@@ -352,7 +358,7 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   state.queuePrompt = null;
   state.inputBuffer = "";
   state.cursorPos = 0;
-  return { action: "queue", queueId, convId, text, timing, images };
+  return { action: "queue", queueId, convId, text, timing, images, ...(replyTo ? { replyTo } : {}) };
 }
 
 /**

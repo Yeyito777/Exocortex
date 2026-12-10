@@ -384,7 +384,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
   if (canonical) {
     // His optimistic copy learns its chat id, so a reaction finds it before history reloads.
     if (event.messageId && canonical.metadata && !canonical.metadata.messageId) {
-      canonical.metadata = { ...canonical.metadata, messageId: event.messageId };
+      canonical.metadata = { ...canonical.metadata, messageId: event.messageId, ...(event.replyTo ? { replyTo: event.replyTo } : {}) };
     }
     // The sender's own echo carries no queueId; a text match there could only
     // hit an unrelated queued copy of the same prompt.
@@ -407,6 +407,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
   if (metadata && event.queueId) metadata.queueEntryId = event.queueId;
   if (metadata && event.automation) metadata.automation = { ...event.automation };
   if (metadata && event.messageId) metadata.messageId = event.messageId;
+  if (metadata && event.replyTo) metadata.replyTo = { ...event.replyTo };
   state.messages.push({
     role: "user",
     text: event.text,

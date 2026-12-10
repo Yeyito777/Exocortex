@@ -8,6 +8,7 @@
 
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
+import { clearReplyTarget } from "./chatreply";
 import { resolveAction } from "./keybinds";
 import { updateAutocomplete, cycleAutocomplete, tryPathComplete, type PathCompletionProvider } from "./autocomplete";
 import { getSymbol } from "./symbols";
@@ -222,6 +223,9 @@ export function handlePromptKey(
       } else if (state.pendingImages.length > 0) {
         // Backspace at position 0 pops the last pending image
         state.pendingImages.pop();
+      } else {
+        // Then the reply the prompt carries (chatreply.ts), as in Record.
+        clearReplyTarget(state);
       }
       resetPromptCurswant(state);
       updateAutocomplete(state);

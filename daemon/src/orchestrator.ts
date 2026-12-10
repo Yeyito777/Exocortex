@@ -280,6 +280,8 @@ interface AssistantTurnOptions {
   subagentNotificationId?: string;
   /** Durable daemon queue identity accepted by this user turn. */
   queueEntryId?: string;
+  /** His message replies to this chat id (SendMessageCommand.replyTo); a queue entry's own replyTo wins. */
+  replyTo?: string;
   /** Provenance for a daemon/model-authored prompt represented as a user turn. */
   automation?: UserMessageAutomation;
   /** Its sender waits on this turn's reply itself (a foreground `exo send`): no report to a parent. */
@@ -732,6 +734,7 @@ async function orchestrateAdmittedAssistantTurn(
   let acceptedUserMessage: StoredMessage | null = null;
   let admittedText = userMessage?.text ?? "";
   let admittedImages = userMessage?.images;
+  let admittedReplyTo = options.replyTo;
   if (userMessage) {
     try {
       const handoffCancelled = () => {
@@ -768,10 +771,11 @@ async function orchestrateAdmittedAssistantTurn(
         if (!current.command) {
           admittedText = current.text;
           admittedImages = current.images;
+          admittedReplyTo = current.replyTo;
         }
       }
       const contextCheckpoint = createStoredUserContextCheckpoint(conv);
-      const prompt = ownerChatPrompt(convId, conv, admittedText, automation, options.queueEntryId);
+      const prompt = ownerChatPrompt(convId, conv, admittedText, automation, options.queueEntryId, { id: admittedReplyTo, messages: () => conv.messages });
       admittedText = prompt.text;
       acceptedUserMessage = createStoredUserMessage(admittedText, conv.model, startedAt, admittedImages, {
         subagentNotificationId: options.subagentNotificationId,
@@ -779,6 +783,7 @@ async function orchestrateAdmittedAssistantTurn(
         automation,
         contextCheckpoint,
         ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
+        ...(prompt.replyTo ? { replyTo: prompt.replyTo } : {}),
       });
     } catch (error) {
       return reportSendError(`Could not prepare verified conversation: ${error instanceof Error ? error.message : String(error)}`);
@@ -835,6 +840,7 @@ async function orchestrateAdmittedAssistantTurn(
       ...(options.queueEntryId ? { queueId: options.queueEntryId } : {}),
       ...(automation ? { automation } : {}),
       ...(acceptedUserMessage?.metadata?.messageId ? { messageId: acceptedUserMessage.metadata.messageId } : {}),
+      ...(acceptedUserMessage?.metadata?.replyTo ? { replyTo: acceptedUserMessage.metadata.replyTo } : {}),
     });
   }
   let persistedTurnMessageCount = 0;
@@ -891,7 +897,7 @@ async function orchestrateAdmittedAssistantTurn(
         .filter(entry => entry.timing === "next-turn" && joinsTurn(entry))
         .map((entry) => {
           offeredQueueEntries.set(entry.id, entry);
-          const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id).text;
+          const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, { id: entry.replyTo, messages: () => transcriptSoFar() }).text;
           return { id: entry.id, text, ...(entry.images ? { images: entry.images } : {}) };
         });
     },
@@ -1968,13 +1974,14 @@ async function orchestrateAdmittedAssistantTurn(
           checkpointTranscript,
           checkpointContextTokens,
         );
-        const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id);
+        const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id, { id: qm.replyTo, messages: () => transcriptSoFar() });
         const storedUser = createStoredUserMessage(prompt.text, conv.model, injectedStartedAt, qm.images, {
           subagentNotificationId: qm.subagentNotificationId,
           queueEntryId: qm.id,
           automation: qm.automation,
           contextCheckpoint,
           ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
+          ...(prompt.replyTo ? { replyTo: prompt.replyTo } : {}),
         });
         apiMsgs.push({
           role: "user",
@@ -2027,6 +2034,7 @@ async function orchestrateAdmittedAssistantTurn(
           queueId: qm.id,
           ...(qm.automation ? { automation: qm.automation } : {}),
           ...(storedUser.metadata?.messageId ? { messageId: storedUser.metadata.messageId } : {}),
+          ...(storedUser.metadata?.replyTo ? { replyTo: storedUser.metadata.replyTo } : {}),
         });
       }
       inlineSleepWoken = false;

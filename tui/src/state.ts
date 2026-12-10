@@ -71,6 +71,8 @@ export interface QueuedMessage {
   command?: QueuedCommandInvocation;
   timing: QueueTiming;
   images?: ImageAttachment[];
+  /** The chat id of the message his replies to (QueuedMessageInfo.replyTo). */
+  replyTo?: string;
   /**
    * The daemon owns both stream-relative delivery and the global-idle `/queue`
    * FIFO. The TUI retains only an optimistic/display projection.
@@ -463,6 +465,8 @@ export interface RenderState {
   editMessagePrompt: EditMessageState | null;
   /** Images pasted from clipboard, waiting to be sent with the next message. */
   pendingImages: ImageAttachment[];
+  /** The chat message his next message replies to (r in the history; chatreply.ts). */
+  replyTarget: import("./chatreply").ReplyTarget | null;
   /** Active hold-to-talk placeholder rendered inline in the prompt, if any. */
   voicePrompt: VoicePromptState | null;
   /** Completed recordings still being transcribed inline in the prompt. */
@@ -1014,6 +1018,7 @@ export function createInitialState(): RenderState {
     deliveringQueueIds: new Set(),
     editMessagePrompt: null,
     pendingImages: [],
+    replyTarget: null,
     voicePrompt: null,
     voicePromptJobs: [],
     voiceMessage: null,

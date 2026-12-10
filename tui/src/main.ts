@@ -65,7 +65,8 @@ import {
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
 import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, isStaleCopyMarked, STALE_COPY_MARK_DELAY_MS, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
-import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
+import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
+import { takeReplyTarget } from "./chatreply";
 import { showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleEvent } from "./events";
 import { showStoppedLocally } from "./localstop";
@@ -1600,9 +1601,9 @@ function confirmQueuePrompt(): void {
   const qr = confirmQueueMessage(state);
   if (qr.action === "send_direct") {
     clearPrompt(state);
-    sendDirectly(qr.text, qr.images);
+    sendDirectly(qr.text, qr.images, qr.replyTo ? { replyTo: qr.replyTo } : {});
   } else if (qr.action === "queue") {
-    daemon.queueMessage(qr.convId, qr.text, qr.timing, qr.images, { queueId: qr.queueId });
+    daemon.queueMessage(qr.convId, qr.text, qr.timing, qr.images, { queueId: qr.queueId, ...(qr.replyTo ? { replyTo: qr.replyTo } : {}) });
   }
 }
 
@@ -1676,6 +1677,8 @@ interface SendDirectlyOptions {
   folderId?: string | null;
   /** Reserved client id for a newly-created conversation. */
   convId?: string;
+  /** What it replies to; otherwise the prompt's own reply (chatreply.ts) goes with a typed send. */
+  replyTo?: MessageQuote;
 }
 
 /** Send a message immediately (no streaming in progress). */
@@ -1698,6 +1701,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   }
 
   const startedAt = options.startedAt ?? Date.now();
+  const replyTo = options.replyTo ?? (options.echoMessage ? undefined : takeReplyTarget(state));
   noteOwnerSend(state, state.convId);
   // The link is down: the bubble shows pending, with no Working row, and goes once it is back.
   const heldForLink = !daemon.connected && !!state.convId && !options.echoMessage
@@ -1717,6 +1721,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
     };
     state.messages.push(echo);
   }
+  if (replyTo && echo.metadata) echo.metadata.replyTo = replyTo;
   if (heldForLink) {
     holdOfflineSend(state, state.convId!, echo);
     scheduleRender();
@@ -1750,7 +1755,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
       deferredEditResend = { convId: state.convId, message: echo, startedAt };
     } else {
       firstTextUX.start(state.convId, startedAt);
-      daemon.sendMessage(state.convId, messageText, startedAt, images);
+      daemon.sendMessage(state.convId, messageText, startedAt, images, replyTo?.id);
       trackDirectSend(state, state.convId, echo);
     }
   }
@@ -1770,7 +1775,7 @@ function flushDeferredEditResend(): void {
     if (!state.pendingAI) state.pendingAI = createPendingAI(startedAt, message.metadata?.model ?? state.model);
     firstTextUX.start(convId, startedAt);
   }
-  daemon.sendMessage(convId, message.text, startedAt, message.images);
+  daemon.sendMessage(convId, message.text, startedAt, message.images, message.metadata?.replyTo?.id);
   trackDirectSend(state, convId, message);
 }
 

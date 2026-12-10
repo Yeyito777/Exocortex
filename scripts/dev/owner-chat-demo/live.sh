@@ -52,6 +52,7 @@ SEND="${TYPED}+0d${CONFIRM:++$CONFIRM}"
 ASK="$(python3 -I -c 'print("what time is the tutorial?".encode().hex())')"
 THANKS="$(python3 -I -c 'print("great, thanks".encode().hex())')"
 QUIZ="$(python3 -I -c 'print("what is the quiz on?".encode().hex())')"
+MIDTERM="$(python3 -I -c 'print("and the midterm?".encode().hex())')"
 # VIEWS: a different shot list (live.sh's own: owner/quiet turns over IPC);
 # typed: his own message typed and sent from an idle chat, shot at once, 1.5 s, 7.5 s and done;
 # steer: his "check the build" turn sits in a slow bash call (TOOL s) and he sends
@@ -64,6 +65,10 @@ case "${VIEWS:-}" in
   typed) VIEWS="typed-0=${ASK}+0d;typed-1=@soon;typed-live=@later;typed-done=@finish" ;;
   # brief: "great, thanks" (a 👍 on it) and a question about the quiz (a quoted reply), typed in Chat.
   brief) VIEWS="brief-thanks=${THANKS}+0d+@later;brief-quiz=${QUIZ}+0d+@later;brief-messages=1b5b3131313b3575" ;;
+  # reply: after the quoted answer, r on it (Esc, Ctrl+N into the history, k k, r), the bar while typing, then sent.
+  # replysteer: the same while his "check the build" turn sits in a slow tool call (a steer).
+  replysteer) VIEWS="rs-quiz=${QUIZ}+0d+@later;rs-tool=@ownertool+@soon;rs-bar=1b+0e+6b+6b+72+${MIDTERM};rs-sent=0d+@soon;rs-done=@finish+@finish" ;;
+  reply) VIEWS="reply-quiz=${QUIZ}+0d+@later;reply-bar=1b+0e+6b+6b+72+${MIDTERM};reply-sent=0d+@later;reply-messages=1b5b3131313b3575" ;;
   "") VIEWS="idle=${VIEWKEYS};owner-live=@owner+@later;sent-while-working=${SEND}+@later;owner-done=@finish;second-done=@finish;quiet-live=@quiet+@later;quiet-done=@finish" ;;
 esac
 HOOKS="$HOOKS" SETTLE="${SETTLE:-1}" "$HERE/png.sh" "$WT" "$CFG" "$FOCUS" "$OUT/png" "$LABEL" "$VIEWS" | grep -v '^launched'

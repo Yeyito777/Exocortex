@@ -88,7 +88,7 @@ export function isOfflineSend(state: Pick<RenderState, "unconfirmedSends">, mess
  */
 export function flushOfflineSends(
   state: RenderState,
-  sendMessage: (convId: string, text: string, startedAt: number, images?: ImageAttachment[]) => void,
+  sendMessage: (convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string) => void,
   now = Date.now(),
 ): number {
   const held = state.unconfirmedSends.filter(send => send.offline === true);
@@ -102,7 +102,7 @@ export function flushOfflineSends(
     if (send.convId === state.convId && !state.pendingAI) {
       state.pendingAI = createPendingAI(startedAt, send.message.metadata.model ?? state.model);
     }
-    sendMessage(send.convId, send.message.text, startedAt, send.message.images);
+    sendMessage(send.convId, send.message.text, startedAt, send.message.images, send.message.metadata?.replyTo?.id);
   });
   return held.length;
 }
@@ -215,7 +215,7 @@ export function takeRejectedDirectSend(state: RenderState, reqId: string | undef
 }
 
 export interface QueueRejectedSendActions {
-  queueMessage?(convId: string, text: string, timing: "message-end", images: ImageAttachment[] | undefined, options: { queueId: string }): void;
+  queueMessage?(convId: string, text: string, timing: "message-end", images: ImageAttachment[] | undefined, options: { queueId: string; replyTo?: string }): void;
 }
 
 /**
@@ -234,8 +234,9 @@ export function settleRejectedDirectSend(
   const { text, images } = send.message;
   if (message === ALREADY_STREAMING && daemon.queueMessage) {
     const queueId = randomUUID();
-    state.queuedMessages.push({ id: queueId, optimistic: true, convId: send.convId, text, timing: "message-end", images, source: "daemon", createdAt: Date.now() });
-    daemon.queueMessage(send.convId, text, "message-end", images, { queueId });
+    const replyTo = send.message.metadata?.replyTo?.id;
+    state.queuedMessages.push({ id: queueId, optimistic: true, convId: send.convId, text, timing: "message-end", images, source: "daemon", createdAt: Date.now(), ...(replyTo ? { replyTo } : {}) });
+    daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}) });
     return "queued";
   }
   restoreToPrompt(state, send.message);

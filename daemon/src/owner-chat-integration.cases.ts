@@ -45,11 +45,12 @@ const toolRound = (id: string, name: string, input: Record<string, unknown>) => 
 });
 
 /** A stream that plays `rounds` in order, one per provider call. */
-function scripted(rounds: any[], seen: { tools?: string[][] } = {}): OrchestrationCallbacks {
+function scripted(rounds: any[], seen: { tools?: string[][]; messages?: any[][] } = {}): OrchestrationCallbacks {
   let call = 0;
   return {
     onHeaders() {}, onComplete() {},
-    streamMessageFn: (async (_provider: unknown, _messages: unknown, _model: unknown, _callbacks: unknown, options: any) => {
+    streamMessageFn: (async (_provider: unknown, messages: any[], _model: unknown, _callbacks: unknown, options: any) => {
+      (seen.messages ??= []).push(structuredClone(messages));
       (seen.tools ??= []).push((options?.tools ?? []).map((tool: { name: string }) => tool.name));
       const round = rounds[Math.min(call++, rounds.length - 1)];
       return typeof round === "function" ? round() : round;
@@ -61,10 +62,13 @@ function lastAssistant(id: string): StoredMessage | undefined {
   return conversations.get(id)!.messages.findLast(message => message.role === "assistant");
 }
 
-async function turn(id: string, text: string, rounds: any[], options: { automation?: any; events?: any[]; viewing?: boolean; seen?: { tools?: string[][] } } = {}) {
+async function turn(id: string, text: string, rounds: any[], options: { automation?: any; events?: any[]; viewing?: boolean; seen?: { tools?: string[][]; messages?: any[][] }; replyTo?: string } = {}) {
   const outcome = await orchestrateSendMessage(
     fakeServer(options.events ?? [], options.viewing), null, undefined, id, text, Date.now(),
-    scripted(rounds, options.seen), undefined, options.automation ? { automation: options.automation } : {},
+    scripted(rounds, options.seen), undefined, {
+      ...(options.automation ? { automation: options.automation } : {}),
+      ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+    },
   );
   expect(outcome.ok).toBe(true);
   return outcome;
@@ -241,12 +245,12 @@ test("summaries say which conversations show as a chat: top-level ones, while ow
 });
 
 /** Rounds that queue `entry` while the first one streams (a subagent's exo message landing mid-turn). */
-function queueingDuring(id: string, rounds: any[], entry: { text: string; automation?: any }): OrchestrationCallbacks {
+function queueingDuring(id: string, rounds: any[], entry: { text: string; automation?: any; replyTo?: string }): OrchestrationCallbacks {
   let call = 0;
   return {
     onHeaders() {}, onComplete() {},
     streamMessageFn: (async () => {
-      if (call === 0) conversations.pushQueuedMessage(id, entry.text, "next-turn", undefined, undefined, undefined, undefined, undefined, entry.automation);
+      if (call === 0) conversations.pushQueuedMessage(id, entry.text, "next-turn", undefined, undefined, undefined, undefined, undefined, entry.automation, entry.replyTo);
       return rounds[Math.min(call++, rounds.length - 1)];
     }) as any,
   };
@@ -451,4 +455,62 @@ test("react_to_message is offered where send_user_message is, and only there", a
   await turn(child, "task", [reply("done")], { automation: { kind: "exo_send", sourceId: parent }, seen: sub });
   expect(top.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
   expect(sub.tools?.[0]).not.toContain("react_to_message");
+});
+
+// ── His replies (r on a chat message) ──────────────────────────────
+
+const latestUser = (id: string) => conversations.get(id)!.messages.findLast(message => message.role === "user" && typeof message.content === "string")!;
+
+test("his reply names what it answers: the model reads a first line, the message keeps the quote, views show only his words", async () => {
+  const id = newConversation("his-reply");
+  await turn(id, "what's the quiz on?", [() => toolRound("q1", "send_user_message", { message: "Chapters 3 and\n4." }), reply("ok")]);
+  const asked = latestTypedId(id);
+  const sentId = entries(id, SENT_MESSAGE_KIND)[0]!.metadata!.sent!.id!;
+
+  const events: any[] = [];
+  const seen: { messages?: any[][] } = {};
+  await turn(id, "and 5?", [reply("ok")], { events, seen, replyTo: sentId });
+  const his = latestUser(id);
+  const mine = his.metadata!.messageId!;
+  expect(his.content).toBe(`[Replying to your message ${sentId}: "Chapters 3 and 4."]\nand 5?\n\n[msg:${mine}]`);
+  expect(his.metadata?.replyTo).toEqual({ id: sentId, author: "agent", excerpt: "Chapters 3 and 4.", at: expect.any(Number) });
+  expect(JSON.stringify(seen.messages![0]!.at(-1))).toContain(`[Replying to your message ${sentId}: \\"Chapters 3 and 4.\\"]`);
+  const echo = events.find(event => event.type === "user_message");
+  expect(echo).toMatchObject({ text: "and 5?", messageId: mine, replyTo: { id: sentId, author: "agent", excerpt: "Chapters 3 and 4." } });
+  const display = buildDisplayData(id, "openai", "gpt-6-sol" as any, "high" as any, "off" as any, conversations.get(id)!.messages, null, (() => ({ label: "", detail: "" })) as any);
+  const shown = display.entries.filter(entry => entry.type === "user").at(-1) as any;
+  expect(shown.text).toBe("and 5?");
+  expect(shown.metadata?.replyTo?.id).toBe(sentId);
+
+  // His own earlier message is "their" message to the model.
+  await turn(id, "actually, the midterm", [reply("ok")], { replyTo: asked });
+  expect(latestUser(id).content).toStartWith(`[Replying to their message ${asked}: "what's the quiz on?"]\nactually, the midterm\n\n[msg:`);
+  // A quote of his reply leaves its own reply line out.
+  await turn(id, "see above", [reply("ok")], { replyTo: mine });
+  expect(latestUser(id).content).toStartWith(`[Replying to their message ${mine}: "and 5?"]\n`);
+
+  // An id that names nothing here: his message goes as typed.
+  await turn(id, "plain", [reply("ok")], { replyTo: "zzzzz" });
+  expect(latestUser(id).content).toBe(`plain\n\n[msg:${latestUser(id).metadata!.messageId}]`);
+  expect(latestUser(id).metadata?.replyTo).toBeUndefined();
+});
+
+test("his reply sent while a turn runs steers in with its line, quoting a message that turn sent", async () => {
+  const id = newConversation("steer-reply");
+  let sentId = "";
+  const rounds = [
+    () => toolRound("s1", "send_user_message", { message: "Should I book the 6pm?" }),
+    () => {
+      sentId = entries(id, SENT_MESSAGE_KIND)[0]?.metadata?.sent?.id ?? "";
+      conversations.pushQueuedMessage(id, "yes", "next-turn", undefined, undefined, undefined, undefined, undefined, undefined, sentId);
+      return toolRound("w1", "no_such_tool", {});
+    },
+    reply("Booked."),
+  ];
+  const events: any[] = [];
+  await turn(id, "find me a flight", rounds, { events });
+  const yes = conversations.get(id)!.messages.find(message => message.role === "user" && typeof message.content === "string" && message.content.includes("\nyes\n"))!;
+  expect(yes.content).toStartWith(`[Replying to your message ${sentId}: "Should I book the 6pm?"]\nyes\n\n[msg:`);
+  expect(yes.metadata?.replyTo?.id).toBe(sentId);
+  expect(events.find(event => event.type === "user_message" && event.text === "yes")?.replyTo?.id).toBe(sentId);
 });

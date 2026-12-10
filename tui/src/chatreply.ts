@@ -1,0 +1,116 @@
+/**
+ * His replies (Record's r): in the history, r on a chat message (one he typed,
+ * or one the agent sent him) makes the prompt's next message a reply to it.
+ * The prompt's top separator carries the reply, as Record draws it
+ * (`────↩ Replying: Paramount: Chapters 3 and 4.────`); Backspace at the start
+ * of the prompt, or Esc in normal mode, drops it. docs/owner-chat.md.
+ */
+
+import { activeHistorySurface } from "./historysurface";
+import { isSentMessageEntry, type Message, type MessageQuote } from "./messages";
+import { focusPrompt, pushSystemMessage, type RenderState } from "./state";
+import { theme } from "./theme";
+import { termWidth, truncateToWidth } from "./textwidth";
+import { sanitizeUntrustedText } from "./terminaltext";
+
+export interface ReplyTarget {
+  /** The conversation it was chosen in: a reply never follows him to another. */
+  convId: string;
+  quote: MessageQuote;
+}
+
+const EXCERPT_CHARS = 200;
+const BAR_SUMMARY_WIDTH = 40;
+const BAR_LEADING_DASHES = 4;
+
+/** One plain line, as the daemon quotes (owner-chat.ts quoteExcerpt). */
+function excerptOf(text: string): string {
+  const plain = text.replace(/\s+/g, " ").trim();
+  return plain.length > EXCERPT_CHARS ? `${plain.slice(0, EXCERPT_CHARS - 1).trimEnd()}…` : plain;
+}
+
+/**
+ * The chat message a rendered row belongs to: a quote of it, "pending" for his
+ * message the daemon hasn't taken yet (no chat id), or null for anything else.
+ */
+export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages">, owner: object | undefined): MessageQuote | "pending" | null {
+  if (!owner) return null;
+  if (state.queuedMessages.includes(owner as never)) return "pending";
+  const msg = owner as Message;
+  if (msg.role === "system" && isSentMessageEntry(msg)) {
+    const id = msg.metadata?.sent?.id;
+    if (!id) return null;
+    return { id, author: "agent", excerpt: excerptOf(msg.text) || "(attachment)", at: msg.metadata?.startedAt ?? 0 };
+  }
+  if (msg.role !== "user" || msg.metadata?.automation) return null;
+  const id = msg.metadata?.messageId;
+  if (!id) return state.unconfirmedSends.some(send => send.message === msg) ? "pending" : null;
+  return { id, author: "owner", excerpt: excerptOf(msg.text) || (msg.images?.length ? "(image)" : ""), at: msg.metadata?.startedAt ?? 0 };
+}
+
+/** The quote of the chat message with id `id` in the loaded history (a queued reply's), newest first. */
+export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "messages">, id: string): MessageQuote | null {
+  for (let index = state.messages.length - 1; index >= 0; index--) {
+    const quote = chatMessageQuote(state, state.messages[index]);
+    if (quote && quote !== "pending" && quote.id === id) return quote;
+  }
+  return null;
+}
+
+/** r in the history: reply to the chat message under the cursor. Whether r was taken. */
+export function startReplyAtHistoryCursor(state: RenderState): boolean {
+  if (!state.convId) return false;
+  const surface = activeHistorySurface(state);
+  const quote = chatMessageQuote(state, surface.lineAnchors[surface.cursor.row]?.owner);
+  if (!quote) return false;
+  if (quote === "pending") {
+    pushSystemMessage(state, "That message isn't sent yet.", "warning");
+    return true;
+  }
+  state.replyTarget = { convId: state.convId, quote };
+  focusPrompt(state);
+  return true;
+}
+
+/** The reply the open conversation's prompt carries, if any. */
+export function currentReplyTarget(state: Pick<RenderState, "replyTarget" | "convId">): ReplyTarget | null {
+  return state.replyTarget && state.replyTarget.convId === state.convId ? state.replyTarget : null;
+}
+
+/** Drop the open conversation's reply. Whether there was one. */
+export function clearReplyTarget(state: RenderState): boolean {
+  if (!currentReplyTarget(state)) return false;
+  state.replyTarget = null;
+  return true;
+}
+
+/** Sending: the reply goes with this message and no further. */
+export function takeReplyTarget(state: RenderState): MessageQuote | undefined {
+  const target = currentReplyTarget(state);
+  if (!target) return undefined;
+  state.replyTarget = null;
+  return target.quote;
+}
+
+function agentName(state: Pick<RenderState, "convId" | "sidebar">): string {
+  return state.sidebar.conversations.find(conv => conv.id === state.convId)?.title?.trim() || "agent";
+}
+
+/** The separator above the prompt; with a reply, Record's bar in it. */
+export function renderPromptSeparator(state: RenderState, width: number, color: string): string {
+  const safeWidth = Math.max(0, width);
+  const target = currentReplyTarget(state);
+  if (!target || safeWidth === 0) return `${color}${"─".repeat(safeWidth)}${theme.reset}`;
+  const { quote } = target;
+  const name = quote.author === "owner" ? "you" : agentName(state);
+  const nameColor = quote.author === "owner" ? theme.accent : theme.text;
+  const left = Math.min(BAR_LEADING_DASHES, Math.max(0, safeWidth - 1));
+  const room = Math.max(0, safeWidth - left - (safeWidth - left > 1 ? 1 : 0));
+  const head = `↩ Replying: ${name}: `;
+  const words = sanitizeUntrustedText(quote.excerpt.replace(/\s+/g, " ").trim()) || "(earlier message)";
+  const summary = truncateToWidth(words, Math.max(0, Math.min(BAR_SUMMARY_WIDTH, room - termWidth(head))));
+  if (room <= 0 || termWidth(head) > room) return `${color}${"─".repeat(safeWidth)}${theme.reset}`;
+  const shown = `${theme.muted}↩ Replying: ${nameColor}${name}: ${theme.text}${summary}${theme.reset}`;
+  const right = Math.max(0, safeWidth - left - termWidth(head + summary));
+  return `${color}${"─".repeat(left)}${shown}${theme.reset}${color}${"─".repeat(right)}${theme.reset}`;
+}

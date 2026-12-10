@@ -15,6 +15,7 @@ import type { KeyEvent } from "./input";
 import type { MoveSidebarItemsOptions, SidebarItemRef } from "./protocol";
 import type { RenderState } from "./state";
 import { focusBtw, offersChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
+import { clearReplyTarget, startReplyAtHistoryCursor } from "./chatreply";
 import { resolveAction, sidebarTopShortcutIndex } from "./keybinds";
 import { handleChatKey } from "./chat";
 import { preserveViewportAcrossViewChange, toggleSidebarPreservingViewport, toggleToolOutputPreservingViewport } from "./chatscroll";
@@ -60,7 +61,7 @@ import { handleBtwKey } from "./btw/keys";
 import { omittedToolOutputIdsNearViewport } from "./events/tool-outputs";
 import { hasElidedBlocks } from "./events/elided-blocks";
 import { restoreHistoryAboveView } from "./events/history-trim";
-import { activeHistorySurface, isAnyHistoryFocused } from "./historysurface";
+import { activeHistorySurface, isAnyHistoryFocused, isBtwHistoryFocused } from "./historysurface";
 import type { InlineImageTarget } from "./inlineimages";
 import { saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
@@ -524,6 +525,18 @@ export function handleFocusedKey(
     if (state.vim.mode === "insert") {
       state.vim.mode = "normal";
     }
+    return { type: "handled" };
+  }
+
+  // ── His reply (chatreply.ts): r on a chat message in the history; Esc in
+  // the prompt's normal mode drops it, as Record's cancel does.
+  if (state.panelFocus === "chat" && state.chatFocus === "history" && !isBtwHistoryFocused(state)
+      && state.vim.mode === "normal" && !vimHasPendingInput(state)
+      && key.type === "char" && key.char === "r" && startReplyAtHistoryCursor(state)) {
+    return { type: "handled" };
+  }
+  if (key.type === "escape" && state.panelFocus === "chat" && state.chatFocus === "prompt"
+      && state.vim.mode === "normal" && !vimHasPendingInput(state) && clearReplyTarget(state)) {
     return { type: "handled" };
   }
 

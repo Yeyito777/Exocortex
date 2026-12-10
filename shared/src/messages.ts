@@ -390,10 +390,30 @@ export function withOwnerMessageId(text: string, id: string): string {
   return `${text}\n\n[msg:${id}]`;
 }
 
-/** A typed message's text without its id line, and the id. */
+/**
+ * The first line of his chat message that replies to an earlier one, as the
+ * model reads it: which message (the ids it already uses for reply_to and
+ * react_to_message) and its excerpt. "your" is one the agent sent, "their"
+ * one of his own. Views never show it.
+ */
+export function ownerReplyLine(quote: Pick<MessageQuote, "id" | "author" | "excerpt">): string {
+  return `[Replying to ${quote.author === "agent" ? "your" : "their"} message ${quote.id}: "${quote.excerpt}"]`;
+}
+
+const OWNER_REPLY_LINE = /^\[Replying to (?:your|their) message [a-z0-9]{5}: ".*"\]\n/;
+
+/** `text` with its reply line first, unless it already starts with one. */
+export function withOwnerReply(text: string, quote: Pick<MessageQuote, "id" | "author" | "excerpt">): string {
+  return OWNER_REPLY_LINE.test(text) ? text : `${ownerReplyLine(quote)}\n${text}`;
+}
+
+/** A typed message's text without its id line (and the reply line before his words), and the id. */
 export function splitOwnerMessageId(text: string): { text: string; id: string | null } {
   const match = OWNER_MESSAGE_ID_LINE.exec(text);
-  return match ? { text: text.slice(0, match.index), id: match[1]! } : { text, id: null };
+  if (!match) return { text, id: null };
+  const body = text.slice(0, match.index);
+  const reply = OWNER_REPLY_LINE.exec(body);
+  return { text: reply ? body.slice(reply[0].length) : body, id: match[1]! };
 }
 
 const CHAT_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -749,6 +769,8 @@ export interface MessageMetadata {
   reaction?: ReactionInfo;
   /** On a message the owner typed in a chat: its id (the `[msg:…]` line the model sees). */
   messageId?: string;
+  /** On his chat message that replies to an earlier one (r in the TUI): what it answers, as sent. */
+  replyTo?: MessageQuote;
 }
 
 export type MessageBilling = "api-credits";

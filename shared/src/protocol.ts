@@ -1,4 +1,5 @@
 import type { FastMode } from "./messages";
+import type { MessageQuote } from "./messages";
 import type { ConversationDefaults } from "./config";
 import type { ActiveTaskInfo } from "./messages";
 import type { GenerationThroughput } from "./messages";
@@ -228,6 +229,8 @@ export interface SendMessageCommand {
   startedAt: number;
   /** Base64-encoded image attachments from clipboard paste. */
   images?: ImageAttachment[];
+  /** The chat id of the message his replies to (a sent message's or one of his); ignored when it names none. */
+  replyTo?: string;
   /** If true, acknowledge immediately and run the assistant turn in the daemon. */
   detached?: boolean;
   /** Optional parent conversation to notify when the detached turn completes. */
@@ -1093,6 +1096,8 @@ export interface QueuedMessageInfo {
   source: "daemon" | "global-idle";
   /** Present when this queued prompt was authored by Exocortex automation rather than a user/client. */
   automation?: UserMessageAutomation;
+  /** As SendMessageCommand.replyTo: the chat message this one replies to. */
+  replyTo?: string;
   target?: "conversation" | "new-conversation";
   /** Captured settings used when target=new-conversation is created atomically with enqueue. */
   provider?: ProviderId;
@@ -1120,6 +1125,8 @@ export interface QueueMessageCommand {
   command?: QueuedCommandInvocation;
   timing: QueueTiming;
   images?: ImageAttachment[];
+  /** As SendMessageCommand.replyTo. */
+  replyTo?: string;
   source?: "daemon" | "global-idle";
   target?: "conversation" | "new-conversation";
   provider?: ProviderId;
@@ -2599,6 +2606,8 @@ export interface UserMessageEvent {
   automation?: UserMessageAutomation;
   /** His chat message's id (MessageMetadata.messageId); its id line is already out of `text`. */
   messageId?: string;
+  /** What his chat message replies to (MessageMetadata.replyTo); its reply line is out of `text` too. */
+  replyTo?: MessageQuote;
 }
 
 /** Authoritative full queue snapshot, broadcast after every mutation and during bootstrap. */

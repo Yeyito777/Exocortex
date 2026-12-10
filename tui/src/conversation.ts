@@ -145,6 +145,7 @@ import { mathImageGeneration } from "./mathimages";
 import type { LinkSpan } from "./links";
 import { isDeliveringQueuedMessage, isNewConversationQueuedMessage, queuedMessagesInDisplayOrder, queueTimingLabel } from "./queue";
 import { FAILED_SEND_KIND, failedSendFor, isOfflineSend } from "./sendecho";
+import { quoteForChatId } from "./chatreply";
 import { isPendingAuthEcho } from "./pendingauth";
 
 export { wordWrap, type WrapResult } from "./textwrap";
@@ -524,15 +525,19 @@ function plainExcerpt(text: string): string {
     .trim();
 }
 
-/** The quote row above a reply (reply_to): `▎ you  <excerpt…>`, the bar in the quoted author's colour. */
-function quoteRow(quote: MessageQuote, agentName: string, width: number): string {
+/**
+ * The quote row above a reply: `▎ you  <excerpt…>`, the bar in the quoted
+ * author's colour. An agent's (reply_to) starts at the left; his own (r in the
+ * history) ends at his bubble's right edge, `right`.
+ */
+function quoteRow(quote: MessageQuote, agentName: string, width: number, right?: number): string {
   const author = quote.author === "owner" ? "you" : agentName;
   const bar = quote.author === "owner" ? theme.accent : theme.muted;
-  const head = `  ${bar}▎${theme.reset}${theme.muted} ${author}  `;
   // Within a bubble's width, as messaging apps keep a quote inside the reply.
   const room = Math.max(1, userBubbleMaxWidth(width) - termWidth(`▎ ${author}  `));
   const excerpt = truncateToWidth(sanitizeUntrustedText(plainExcerpt(quote.excerpt)) || "(earlier message)", room);
-  return `${head}${excerpt}${theme.reset}`;
+  const indent = right === undefined ? 2 : Math.max(2, right - termWidth(`▎ ${author}  ${excerpt}`));
+  return `${" ".repeat(indent)}${bar}▎${theme.reset}${theme.muted} ${author}  ${excerpt}${theme.reset}`;
 }
 
 /** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's right edge. */
@@ -1342,7 +1347,6 @@ export function buildMessageLines(
       pushMessageBound(msg.role, start, lines.length, lines.length);
     } else if (msg.role === "user") {
       if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
-      const contentStart = lines.length;
       // The owner's own Discord/WhatsApp message reads as theirs: their words in their bubble.
       // Only the owner's words get that background; a parent conversation's prompt and a
       // notification shown in full (Ctrl+I) are automated, with why they are there below.
@@ -1353,6 +1357,13 @@ export function buildMessageLines(
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
       const background = messagePlan?.kind !== "notification" && ownerWords(msg.text, msg.metadata?.automation) ? theme.userBg : theme.automatedUserBg;
       const rendered = renderUserMessageCached(msg, text, availableWidth, msg.images, background);
+      // His reply (r in the history): what it answers, right above his bubble.
+      const repliesTo = msg.metadata?.replyTo;
+      if (repliesTo && !relay) {
+        pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
+          Math.max(0, ...rendered.lines.map(line => visibleLength(line)))), msg, "sent_quote");
+      }
+      const contentStart = lines.length;
       pushBlock(msg, "user_content", rendered);
       const contentEnd = lines.length;
       const flow = userMessageFlowMetadataCached(msg, text, availableWidth, msg.images, background);
@@ -1586,8 +1597,14 @@ export function buildMessageLines(
     pendingDay = { key: localDayKey(now), at: now };
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
     const text = relayed === null ? qm.text : relayBubbleText(relayed);
+    const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg);
+    const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
+    if (repliesTo) {
+      pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
+        Math.max(0, ...bubble.lines.map(line => visibleLength(line)))), qm, "sent_quote");
+    }
     const contentStart = lines.length;
-    pushBlock(qm, "user_content", renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg));
+    pushBlock(qm, "user_content", bubble);
     const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg);
     if (flow && flow.starts.length === lines.length - contentStart) {
       for (let row = 0; row < flow.starts.length; row++) {

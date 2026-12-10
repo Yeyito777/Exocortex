@@ -9,7 +9,7 @@
  */
 
 import { readExocortexConfig, type OwnerMessagesConfig } from "@exocortex/shared/config";
-import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
+import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, withOwnerReply, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
 import { isAppConversation } from "./app-registry";
 import { messageSequenceOffset } from "./conversation-window";
 import { isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
@@ -60,7 +60,9 @@ export function storedOwnerReplyMark(message: StoredMessage): OwnerReplyMark {
  * the stored message records the id (views never show the line). Automated
  * input, relays included (they carry their own `[msg:…]`), is as sent. A queue
  * entry's id seeds the chat id, so a steer the provider already took matches
- * the message stored for it.
+ * the message stored for it. A reply (`reply.id`, his r on a chat message
+ * found in `reply.messages`) starts with a line naming what it answers
+ * (ownerReplyLine); an id that names nothing here leaves his message as typed.
  */
 export function ownerChatPrompt(
   convId: string,
@@ -68,10 +70,13 @@ export function ownerChatPrompt(
   text: string,
   automation: unknown,
   queueEntryId?: string,
-): { text: string; messageId?: string } {
+  reply?: { id: string | undefined; messages: () => readonly StoredMessage[] },
+): { text: string; messageId?: string; replyTo?: MessageQuote } {
   if (automation || !qualifiesForOwnerChat(convId, conv)) return { text };
   const messageId = chatMessageId(queueEntryId);
-  return { text: ensureOwnerMessageId(text, messageId), messageId };
+  const replyTo = reply?.id ? findChatTarget(reply.messages(), reply.id) ?? undefined : undefined;
+  const body = replyTo ? withOwnerReply(text, replyTo) : text;
+  return { text: ensureOwnerMessageId(body, messageId), messageId, ...(replyTo ? { replyTo } : {}) };
 }
 
 function startsTranscript(messages: readonly StoredMessage[]): boolean {

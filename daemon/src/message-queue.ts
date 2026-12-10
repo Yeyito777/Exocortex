@@ -227,6 +227,7 @@ export function pushQueuedMessage(
   id: string = randomUUID(),
   createdAt = Date.now(),
   automation?: UserMessageAutomation,
+  replyTo?: string,
 ): QueuedMessage {
   const existing = messages.find(entry => entry.id === id);
   if (existing) return cloneEntry(existing);
@@ -239,6 +240,7 @@ export function pushQueuedMessage(
     source: "daemon",
     createdAt,
     ...(automation ? { automation: { ...automation } } : {}),
+    ...(replyTo ? { replyTo } : {}),
     subagentMaxDepth,
     subagentNotificationId,
   };
