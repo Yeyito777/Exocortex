@@ -332,6 +332,8 @@ Four depths, each a superset of the one before:
   with no clock, and a stop that cut off a turn answering him stays under his
   message after he sends again, one or more messages
   (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet work folds with it.
+  A local notice that stays in the chat (`Model set to …`) stands a blank row
+  apart from the messages around it, like an error.
 - His relayed messages (a Discord DM, a WhatsApp `/ai`) are notifications: they
   fold out of Chat like any other. With Ctrl+O the bubble drops WhatsApp's
   `/ai` command word, and the row under it names the chat it came from when

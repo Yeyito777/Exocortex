@@ -301,6 +301,18 @@ describe("the chat view", () => {
     expect(longRows.slice(end + 1).some(row => row.includes("try again"))).toBe(true);
   });
 
+  test("a local notice in the chat stands a blank row apart from the messages around it", () => {
+    const state = chatState();
+    const notice = (text: string) => ({ role: "system", text, color: theme.muted, metadata: null }) as Message;
+    state.messages.push(at(user("hello on opus"), 1_000), reply("Quick answer.", true, 1_000), notice("Model set to anthropic/claude-opus-5-5"),
+      at(user("hello again"), 9_000), notice("Model set to deepseek/deepseek-v4-pro"), reply("Again.", true, 9_000));
+    const all = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trim());
+    const first = all.indexOf("Model set to anthropic/claude-opus-5-5");
+    expect(all.slice(first - 2, first + 2)).toEqual([expect.stringMatching(/^GPT-6-Astra \| /), "", "Model set to anthropic/claude-opus-5-5", ""]);
+    const second = all.indexOf("Model set to deepseek/deepseek-v4-pro");
+    expect(all.slice(second - 2, second + 3)).toEqual(["hello again", "", "Model set to deepseek/deepseek-v4-pro", "", "Again."]);
+  });
+
   test("his relayed messages are notifications: out of Chat; with Ctrl+O they read as his: no /ai command, the chat they came from, | between parts", () => {
     const relayed = (text: string) => user(text, { kind: "external_notification" });
     const state = chatState();

@@ -1453,6 +1453,12 @@ export function buildMessageLines(
       const contentStart = lines.length;
       pushBlock(msg, "chat_notice", chatNoticeBlock(msg, availableWidth, state.clock));
       pushMessageBound(msg.role, start, contentStart, lines.length);
+    } else if (chatView && msg.role === "system" && !automationProvenance(msg.metadata?.automation)) {
+      // A local notice (`Model set to …`) stands a blank row apart from the messages around it.
+      if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
+      const contentStart = lines.length;
+      pushBlock(msg, "chat_notice", renderSystemMessage(msg.text, availableWidth, msg.color));
+      pushMessageBound(msg.role, start, contentStart, lines.length);
     } else {
       pushBlock(msg, "system_message", renderSystemMessage(msg.text, availableWidth, msg.color));
       const provenance = automationProvenance(msg.metadata?.automation);
