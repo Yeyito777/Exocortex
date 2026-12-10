@@ -85,7 +85,7 @@ import {
   removeNewConversationQueuedMessage,
   removeQueuedMessageByReference,
 } from "./queue";
-import { noteOwnerSend, noteResentDirectSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
 import {
   applyOptimisticEditMessageUnwind,
   cancelEditMessage,
@@ -1711,6 +1711,9 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
 
   const startedAt = options.startedAt ?? Date.now();
   noteOwnerSend(state, state.convId);
+  // The link is down: the bubble shows pending, with no Working row, and goes once it is back.
+  const heldForLink = !daemon.connected && !!state.convId && !options.echoMessage
+    && pendingEditMessageUnwind?.convId !== state.convId;
   let echo: UserMessage;
   if (options.echoMessage) {
     echo = options.echoMessage;
@@ -1725,6 +1728,11 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
       metadata: createMessageMetadata(startedAt, state.model, { endedAt: startedAt }),
     };
     state.messages.push(echo);
+  }
+  if (heldForLink) {
+    holdOfflineSend(state, state.convId!, echo);
+    scheduleRender();
+    return;
   }
   state.pendingAI = createPendingAI(startedAt, state.model);
 
@@ -2492,6 +2500,11 @@ async function reconnectToDaemon(): Promise<void> {
     failedReconnectAttempts = 0;
     clearReconnectTimer();
     restoreDaemonSessionAfterReconnect(conversationWillReload, bootstrapAlreadyRequested);
+    // What he sent while the link was down goes now, its time starting now.
+    flushOfflineSends(state, (convId, text, startedAt, images) => {
+      firstTextUX.start(convId, startedAt);
+      daemon.sendMessage(convId, text, startedAt, images);
+    });
     // The adopted probe already has the remote ping bootstrap in flight. Release
     // it only after restoreDaemonSessionAfterReconnect lifts route-switch event
     // suppression; otherwise tools_available is dropped and historical tool calls

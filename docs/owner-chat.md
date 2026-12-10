@@ -239,6 +239,12 @@ Four depths, each a superset of the one before:
   after it, and a history snapshot puts it back in the same place. His next
   send in that conversation removes it (a resend replaces it).
 - Any send (every view) goes to the newest message, as in a messaging app.
+- A message sent while the link to the daemon is down shows at once with a
+  dim `sending…` under it and no Working row. The TUI holds it (not the
+  client's replay) and sends it once the link is back, its start time that
+  moment, so Working and the reply's time leave the outage out
+  (`sendecho.ts` `holdOfflineSend`/`flushOfflineSends`). A send the link
+  dropped before the daemon answered is replayed by the client as before.
 - Chat view, scrolled up: each message to him that lands below (a reply, a
   sent message: the same events that ping) is counted in one accent row over
   the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`

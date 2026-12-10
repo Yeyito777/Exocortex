@@ -120,7 +120,7 @@ import { mathImageLayout, type HistoryImageLayout } from "./historyimages";
 import { mathImageGeneration } from "./mathimages";
 import type { LinkSpan } from "./links";
 import { isDeliveringQueuedMessage, isNewConversationQueuedMessage, queuedMessagesInDisplayOrder, queueTimingLabel } from "./queue";
-import { FAILED_SEND_KIND, failedSendFor } from "./sendecho";
+import { FAILED_SEND_KIND, failedSendFor, isOfflineSend } from "./sendecho";
 
 export { wordWrap, type WrapResult } from "./textwrap";
 
@@ -1207,6 +1207,8 @@ export function buildMessageLines(
       }
       const provenance = relay ? `via ${relay.source}` : from ?? automationProvenance(msg.metadata?.automation);
       if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
+      // Sent while the link was down (sendecho.ts): pending until it is back.
+      else if (isOfflineSend(state, msg)) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);

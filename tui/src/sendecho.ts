@@ -36,6 +36,12 @@ export interface UnconfirmedSend {
   /** The echoed bubble, by reference. */
   message: UserMessage;
   sentAt: number;
+  /**
+   * Sent while the link to the daemon was down: held here, not by the client,
+   * and sent on reconnect with that moment as its start (flushOfflineSends),
+   * so Working and the reply's time leave the outage out. Shown pending.
+   */
+  offline?: true;
 }
 
 /** A snapshot this much later than the send is authoritative even without a verdict. */
@@ -60,6 +66,45 @@ export function trackDirectSend(state: RenderState, convId: string, message: Use
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.startedAt !== startedAt);
   state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now });
+}
+
+/** A send made while the link is down: shown at once, pending, and sent once it is back. */
+export function holdOfflineSend(state: RenderState, convId: string, message: UserMessage, now = Date.now()): void {
+  const startedAt = message.metadata?.startedAt;
+  if (typeof startedAt !== "number") return;
+  state.unconfirmedSends = state.unconfirmedSends.filter(send => send.startedAt !== startedAt);
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true });
+}
+
+/** Whether `message` is a send still waiting for the link (shown pending, no Working row yet). */
+export function isOfflineSend(state: Pick<RenderState, "unconfirmedSends">, message: object): boolean {
+  // Partial test states may have no send record at all.
+  return (state.unconfirmedSends ?? []).some(send => send.offline === true && send.message === message);
+}
+
+/**
+ * The link is back: send what was held, each starting now. Its bubble keeps
+ * its place; the open conversation's newest gets its Working row.
+ */
+export function flushOfflineSends(
+  state: RenderState,
+  sendMessage: (convId: string, text: string, startedAt: number, images?: ImageAttachment[]) => void,
+  now = Date.now(),
+): number {
+  const held = state.unconfirmedSends.filter(send => send.offline === true);
+  held.forEach((send, index) => {
+    const startedAt = now + index;
+    send.startedAt = startedAt;
+    send.sentAt = now;
+    delete send.offline;
+    // A new metadata object: the cached rows of the bubble are drawn again, without the pending mark.
+    send.message.metadata = { ...(send.message.metadata ?? { model: state.model, tokens: 0 }), startedAt, endedAt: startedAt };
+    if (send.convId === state.convId && !state.pendingAI) {
+      state.pendingAI = createPendingAI(startedAt, send.message.metadata.model ?? state.model);
+    }
+    sendMessage(send.convId, send.message.text, startedAt, send.message.images);
+  });
+  return held.length;
 }
 
 /** The daemon acked the send `reqId` named. */
@@ -137,11 +182,12 @@ export function restoreUnconfirmedSends(state: RenderState, convId: string, now 
   }
   let restored: UnconfirmedSend | null = null;
   state.unconfirmedSends = state.unconfirmedSends.filter((send) => {
-    if (send.convId !== convId) return now - send.sentAt < UNCONFIRMED_SEND_TTL_MS;
+    // One held for the link was never sent: no snapshot can answer it, however late.
+    if (send.convId !== convId) return send.offline === true || now - send.sentAt < UNCONFIRMED_SEND_TTL_MS;
     if (canonicalStarts.has(send.startedAt) && !state.messages.includes(send.message)) return false;
-    if (now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS) return false;
+    if (send.offline !== true && now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS) return false;
     if (!state.messages.includes(send.message)) state.messages.push(send.message);
-    restored = send;
+    if (send.offline !== true) restored = send;
     return true;
   });
   const newest = restored as UnconfirmedSend | null;
@@ -222,7 +268,7 @@ export interface FailedSend {
 
 export function failedSendFor(state: Pick<RenderState, "failedSends">, message: Message): FailedSend | undefined {
   if (message.role !== "system" || message.metadata?.kind !== FAILED_SEND_KIND) return undefined;
-  return state.failedSends.find(failed => failed.message === message);
+  return (state.failedSends ?? []).find(failed => failed.message === message);
 }
 
 /** When a history entry happened, for placing a refused send among them; null when it doesn't say. */

@@ -13,7 +13,7 @@ import type { ClientPresenceCommand } from "./protocol";
 import { olderHistoryDue } from "./historypagination";
 import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId, turnRequestId } from "./request-ids";
-import { noteOwnerSend, restoreFailedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
+import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
 import { chatPingsFor } from "./ping";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
@@ -891,6 +891,36 @@ describe("sending while a turn runs", () => {
     // Another refusal replaces it rather than stacking.
     noteOwnerSend(state, state.convId);
     expect(rows(state).filter(row => row.includes("not delivered"))).toHaveLength(0);
+  });
+
+  test("a message sent while the link is down shows pending, with no Working row, and its time starts once it goes", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true));
+    const typedAt = Date.now() - 90_000;
+    const echo: UserMessage = { role: "user", text: "sent while the link is down", metadata: { ...meta(typedAt), endedAt: typedAt, tokens: 0 } };
+    state.messages.push(echo);
+    holdOfflineSend(state, state.convId!, echo, typedAt);
+    let chat = rows(state);
+    const bubble = chat.findIndex(row => row.includes("sent while the link is down"));
+    expect(chat[bubble + 1]?.trim()).toBe("sending…");
+    expect(chat.some(row => /Working/.test(row))).toBe(false);
+
+    // The reconnect load, a minute and a half later, keeps it, still pending.
+    state.messages = [user("hi"), reply("hello", true)];
+    restoreUnconfirmedSends(state, state.convId!);
+    expect(shows(state, "sending…")).toBe(true);
+    expect(state.pendingAI).toBeNull();
+
+    // Back: it goes now, and its turn starts now.
+    const sent: Array<{ text: string; startedAt: number }> = [];
+    const now = Date.now();
+    expect(flushOfflineSends(state, (_convId, text, startedAt) => sent.push({ text, startedAt }), now)).toBe(1);
+    expect(sent).toEqual([{ text: "sent while the link is down", startedAt: now }]);
+    expect(state.pendingAI?.metadata?.startedAt).toBe(now);
+    chat = rows(state);
+    expect(chat.some(row => row.includes("sending…"))).toBe(false);
+    expect(chat.at(-1)).toMatch(/^  . Working · 0s$/);
+    expect(flushOfflineSends(state, () => { throw new Error("sent twice"); })).toBe(0);
   });
 
   test("sending while scrolled up goes to the newest message", () => {
