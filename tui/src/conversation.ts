@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatDayLabel, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
+import { formatClockTime, formatDayLabel, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { chronoCallLine, formatChronoProgress } from "@exocortex/shared/chrono";
@@ -306,34 +306,54 @@ function chatTurnMetadata(messages: Message[], before: number, metadata: Message
   return { ...metadata, startedAt: metadata.workTimerStartedAt };
 }
 
-/** The chat view's working row for a reply on its way: `⠋ Working · 16s` (this turn's time), styled like the messages view's. */
-function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retrying: string | null = null): string {
+/**
+ * The chat view's working row for a reply on its way: `⠋ Working · 16s`
+ * (since his message), `⠋ Working · retrying · 16s` while it waits to retry.
+ */
+function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retrying = false): string {
   const startedAt = metadata?.startedAt ?? now;
   const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
-  return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${formatDuration(Math.max(0, now - startedAt))}${retrying ? ` · ${retrying}` : ""}${theme.reset}`;
+  return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${retrying ? "retrying · " : ""}${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
 }
 
 /**
- * `retrying (2/7)` while the live turn waits to retry a failed request: its
- * newest entry is the retry notice (`⟳ … (2/7)…`, folded in the chat) and
- * nothing of the next attempt has come in yet.
+ * Whether the live turn waits to retry a failed request: its newest entry is
+ * the retry notice (`⟳ …`, folded in the chat) and nothing of the next attempt
+ * has come in yet.
  */
-function chatRetryLabel(state: RenderState): string | null {
+function chatRetrying(state: RenderState): boolean {
   const last = state.messages[state.messages.length - 1];
-  if (last?.role !== "system" || !last.text.startsWith("⟳ ") || (state.pendingAI?.blocks.length ?? 0) > 0) return null;
-  const attempt = /\((\d+)\/(\d+)\)…?$/.exec(last.text);
-  return attempt ? `retrying (${attempt[1]}/${attempt[2]})` : "retrying";
+  return last?.role === "system" && last.text.startsWith("⟳ ") && (state.pendingAI?.blocks.length ?? 0) === 0;
 }
 
 /**
- * The chat view's row for an error that ended a turn: a red ✗ and the words
- * dim, all dim for a stop he made himself (`✗ Interrupted`).
+ * The chat view's row for an error that ended a turn: centred and dim, a red ✗,
+ * the error and its clock (`✗ DeepSeek API error (500): … | 6:52am`); a stop he
+ * made himself reads `Interrupted`, all dim, without a clock.
  */
-function chatNoticeBlock(text: string, availableWidth: number): WrapResult {
-  const stop = text === "✗ Interrupted";
-  const rendered = renderSystemMessage(text, availableWidth, theme.muted);
-  if (stop || !text.startsWith("✗")) return stop ? renderSystemMessage(text, availableWidth, theme.dim) : rendered;
-  return { ...rendered, lines: rendered.lines.map((line, index) => index === 0 ? line.replace(`${theme.muted}✗`, `${theme.error}✗${theme.reset}${theme.muted}`) : line) };
+function chatNoticeBlock(msg: Extract<Message, { role: "system" }>, availableWidth: number, clock: RenderState["clock"]): WrapResult {
+  const stop = msg.text === "✗ Interrupted";
+  const at = msg.metadata?.endedAt ?? msg.metadata?.startedAt;
+  const inner = Math.max(1, availableWidth - 8);
+  const rendered = renderSystemMessage(stop ? "Interrupted" : msg.text, inner + 2, theme.dim);
+  if (!stop && typeof at === "number" && Number.isFinite(at) && rendered.lines.length > 0) {
+    // The clock ends the last row, never on a row of its own unless that row is full.
+    const suffix = ` | ${formatClockTime(at, undefined, clock)}`;
+    const last = rendered.lines.length - 1;
+    if (visibleLength(rendered.lines[last]!) - 2 + suffix.length <= inner) {
+      rendered.lines[last] = rendered.lines[last]!.replace(new RegExp(`${theme.reset.replace(/[[\]\\^$.|?*+()]/g, "\\$&")}$`), `${suffix}${theme.reset}`);
+    } else {
+      rendered.lines.push(`  ${theme.dim}${suffix.slice(3)}${theme.reset}`);
+      rendered.cont.push(true);
+      rendered.join.push(" | ");
+    }
+  }
+  const lines = rendered.lines.map((line, index) => {
+    const body = line.replace(/^  /, "");
+    const centred = `${" ".repeat(Math.max(0, Math.floor((availableWidth - visibleLength(body)) / 2)))}${body}`;
+    return index === 0 && !stop ? centred.replace(`${theme.dim}✗`, `${theme.error}✗${theme.reset}${theme.dim}`) : centred;
+  });
+  return { ...rendered, lines };
 }
 
 /**
@@ -409,7 +429,7 @@ export type RenderLineSegment =
   | "sent_margin_top"
   | "sent_message"
   | "sent_metadata"
-  | "notice_metadata"
+  | "chat_notice"
   | "sent_quote"
   | "reaction_chip"
   | "system_message"
@@ -914,9 +934,9 @@ export function buildMessageLines(
         }
         shownDay = day.key;
       }
-      // A sent message's ↗ row closes it: whatever follows stands one blank row apart.
-      const closing = lineAnchors.length > 0 ? lineAnchors[lineAnchors.length - 1]!.segment : null;
-      if (closing === "sent_metadata" || closing === "notice_metadata") {
+      // A sent message's ↗ row, or an error's row, closes it: whatever follows stands one blank row apart.
+      const closing = lineAnchors.length > 0 ? lineAnchors[lineAnchors.length - 1]! : null;
+      if (closing && closing.owner !== owner && (closing.segment === "sent_metadata" || closing.segment === "chat_notice")) {
         pushChromeRow("", owner, "sent_margin_bottom");
       }
     }
@@ -1428,15 +1448,11 @@ export function buildMessageLines(
       // Instructions are read and edited in /instructions, never in the history.
       pushMessageBound(msg.role, start, start, lines.length);
     } else if (chatView && msg.role === "system" && (isTerminalStreamNotice(msg) || msg.text === "✗ Interrupted")) {
-      // An error that ended a turn reads as that turn's outcome: apart from what is above it, with the turn's row under it.
+      // An error that ended a turn reads as that turn's outcome: one centred row, a blank row on each side.
       if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
       const contentStart = lines.length;
-      pushBlock(msg, "system_message", chatNoticeBlock(msg.text, availableWidth));
-      const contentEnd = lines.length;
-      // His own stop needs no clock (and the TUI's local copy of it has none).
-      const meta = msg.metadata?.model && msg.text !== "✗ Interrupted" ? renderChatMetadata(msg.metadata, chatMetadataOptions)[0] : undefined;
-      if (meta) pushLine(meta, msg, "notice_metadata");
-      pushMessageBound(msg.role, start, contentStart, contentEnd);
+      pushBlock(msg, "chat_notice", chatNoticeBlock(msg, availableWidth, state.clock));
+      pushMessageBound(msg.role, start, contentStart, lines.length);
     } else {
       pushBlock(msg, "system_message", renderSystemMessage(msg.text, availableWidth, msg.color));
       const provenance = automationProvenance(msg.metadata?.automation);
@@ -1590,7 +1606,7 @@ export function buildMessageLines(
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingPlan?.chat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetryLabel(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));

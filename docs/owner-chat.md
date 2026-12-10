@@ -323,13 +323,14 @@ Four depths, each a superset of the one before:
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed, `· phone failed` when the push failed.
 - Chat view, errors: while a turn answering him waits to retry a failed
-  request, its Working row says so (`⠋ Working · 32s · retrying (3/7)`; the
-  `⟳` notice itself stays folded). An error that ends a turn reads as that
-  turn's outcome: a red `✗`, the words dim, a blank row above, and the turn's
-  row under it (`DeepSeek V4 Pro | 1m 5s | 6:52am`; the daemon stores the
-  turn's times and model on the `✗` entry). A stop he made himself
-  (`✗ Interrupted`) is all dim with no row under it, and a stop that cut off a
-  turn answering him stays under his message after he sends again
+  request, its Working row says so (`⠋ Working · retrying · 32s`; the `⟳`
+  notice itself stays folded; every provider posts one through `onRetry`). An
+  error that ends a turn reads as that turn's outcome: one centred dim row, a
+  red `✗`, the error and its clock (`✗ DeepSeek API error (500): … | 6:52am`;
+  the daemon stores the turn's times and model on the `✗` entry), a blank row
+  on each side. A stop he made himself reads `Interrupted`, centred and dim,
+  with no clock, and a stop that cut off a turn answering him stays under his
+  message after he sends again, one or more messages
   (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet work folds with it.
 - His relayed messages (a Discord DM, a WhatsApp `/ai`) are notifications: they
   fold out of Chat like any other. With Ctrl+O the bubble drops WhatsApp's

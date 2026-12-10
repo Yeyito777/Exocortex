@@ -253,14 +253,14 @@ describe("the chat view", () => {
     expect(shows(inline, "Working")).toBe(false);
   });
 
-  test("errors read as the turn's outcome: a red ✗, dim words and the turn's row; his own stop is all dim; retries show on Working", () => {
+  test("errors read as the turn's outcome: one centred dim row with a red ✗ and the clock; his own stop is a dim Interrupted; retries show on Working", () => {
     const now = Date.now();
     // Retrying: the Working row says so, and the retry notice stays folded.
     const retrying = chatState();
     retrying.messages.push(user("hi"), reply("hello", true), at(user("and now?"), now - 12_000),
       { role: "system", text: "⟳ HTTP 500: Internal server error — retrying in 4s (2/7)…", color: theme.warning, metadata: null } as Message);
     retrying.pendingAI = createPendingAI(now - 12_000, MODEL);
-    expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s · retrying \(2\/7\)$/);
+    expect(rows(retrying).at(-1)).toMatch(/^  . Working · retrying · 1[23]s$/);
     expect(shows(retrying, "HTTP 500")).toBe(false);
     // The retry got through: plain Working again.
     retrying.pendingAI.blocks.push({ type: "thinking", text: "ok" });
@@ -272,19 +272,33 @@ describe("the chat view", () => {
       state.messages.push(user("hi"), reply("hello", true), user("and now?"),
         { role: "system", text, color: theme.error, metadata: { startedAt: failedAt - 65_000, endedAt: failedAt, model: MODEL, tokens: 0 } } as Message);
       const built = buildMessageLines(state, 100);
-      const at0 = built.lines.findIndex(line => stripAnsi(line).includes(text));
+      const at0 = built.lines.findIndex(line => stripAnsi(line).includes(text === "✗ Interrupted" ? "Interrupted" : text));
       return { raw: built.lines[at0]!, row: stripAnsi(built.lines[at0]!), below: stripAnsi(built.lines[at0 + 1] ?? ""), above: stripAnsi(built.lines[at0 - 1] ?? "") };
     };
+    const centred = (row: string) => Math.abs((row.length - row.trimStart().length) - (100 - row.trimEnd().length)) <= 1;
     const error = failed("✗ DeepSeek API error (500): Internal server error (fake)");
-    expect(error.row).toBe("  ✗ DeepSeek API error (500): Internal server error (fake)");
-    expect(error.raw).toContain(`${theme.error}✗`);
-    expect(error.raw).toContain(`${theme.muted}`);
-    expect(error.below).toMatch(/^  GPT-6-Astra \| 1m 5s \| \d{1,2}:52(am|pm)$/);
+    expect(error.row.trim()).toMatch(/^✗ DeepSeek API error \(500\): Internal server error \(fake\) \| \d{1,2}:52(am|pm)$/);
+    expect(centred(error.row)).toBe(true);
+    expect(error.raw).toContain(`${theme.error}✗${theme.reset}${theme.dim}`);
+    expect(error.below.trim()).toBe("");
     expect(error.above).toBe("");
     const stopped = failed("✗ Interrupted");
-    expect(stopped.row).toBe("  ✗ Interrupted");
+    expect(stopped.row.trim()).toBe("Interrupted");
+    expect(centred(stopped.row)).toBe(true);
     expect(stopped.raw).not.toContain(theme.error);
     expect(stopped.below).toBe("");
+    // A long error wraps, every row centred, the clock at its end; whatever follows stands a blank row apart.
+    const long = chatState();
+    long.messages.push(user("hi"), reply("hello", true), user("and now?"),
+      { role: "system", text: `✗ ${"Upstream provider said the request could not be completed ".repeat(3).trim()}`, color: theme.error, metadata: { startedAt: failedAt - 65_000, endedAt: failedAt, model: MODEL, tokens: 0 } } as Message,
+      user("try again"));
+    const longRows = buildMessageLines(long, 100).lines.map(line => stripAnsi(line).trimEnd());
+    const first = longRows.findIndex(row => row.includes("✗ Upstream"));
+    const end = longRows.findIndex((row, index) => index > first && row.trim() === "");
+    expect(end - first).toBeGreaterThan(1);
+    expect(longRows[end - 1]!.trim()).toMatch(/\d{1,2}:52(am|pm)$/);
+    expect(longRows.slice(first, end).every(centred)).toBe(true);
+    expect(longRows.slice(end + 1).some(row => row.includes("try again"))).toBe(true);
   });
 
   test("his relayed messages are notifications: out of Chat; with Ctrl+O they read as his: no /ai command, the chat they came from, | between parts", () => {
@@ -306,17 +320,23 @@ describe("the chat view", () => {
     expect(shown[dm + 1]!.trim()).toBe("via Discord/paramount | DM");
   });
 
-  test("his stopped turn keeps its ✗ Interrupted under his message after he sends again", () => {
+  test("his stopped turn keeps its Interrupted under his message after he sends again", () => {
     const state = chatState();
     const stop = { role: "system", text: "✗ Interrupted", color: theme.error, metadata: null } as Message;
     state.messages.push(user("summarize my week"), { role: "assistant", blocks: [{ type: "text", text: "Half a summ" }], metadata: meta(1_000) }, stop);
-    expect(shows(state, "✗ Interrupted")).toBe(true);
+    expect(rows(state).at(-1)!.trim()).toBe("Interrupted");
+    // Ctrl+Q with his messages waiting: two follow-ups, then one reply to all of them.
+    const queued = chatState();
+    queued.messages.push(...state.messages, user("never mind"), user("what's due?"), reply("PS8 on Friday.", true));
+    const queuedRows = rows(queued);
+    expect(queuedRows.slice(queuedRows.findIndex(row => row.includes("summarize my week")) + 1).map(row => row.trim()))
+      .toEqual(["Half a summ", expect.stringMatching(/^GPT-6-Astra \| /), "Interrupted", "never mind", "what's due?", "PS8 on Friday.", expect.stringMatching(/^GPT-6-Astra \| /)]);
     state.messages.push(user("never mind, what's due?"), reply("PS8 on Friday.", true));
     // What he got stays (turncollapse continuesRun), and so does the mark that it was cut off.
     const shown = rows(state);
     const asked = shown.findIndex(row => row.includes("summarize my week"));
     const next = shown.findIndex(row => row.includes("never mind"));
-    expect(shown.slice(asked + 1, next).filter(row => !row.includes("GPT-6-Astra"))).toEqual(["  Half a summ", "  ✗ Interrupted"]);
+    expect(shown.slice(asked + 1, next).filter(row => !row.includes("GPT-6-Astra")).map(row => row.trim())).toEqual(["Half a summ", "Interrupted"]);
     // A stop in quiet work stays folded with it.
     const quiet = chatState();
     quiet.messages.push(user("hi"), reply("hello", true), wake("sweep"), reply("sweeping", undefined, 3_000), stop, user("next"), reply("ok", true));
@@ -393,7 +413,7 @@ describe("the chat view", () => {
     const aborted = live([user("q"), { role: "system", text: "✗ Interrupted", color: "muted", metadata: null } as Message], state => {
       state.suppressPendingAIMetadataStartedAt = state.pendingAI!.metadata!.startedAt;
     });
-    expect(rows(aborted).slice(-2)).toEqual([expect.stringMatching(/ q$/), "  ✗ Interrupted"]);
+    expect(rows(aborted).slice(-2).map(row => row.trim())).toEqual(["q", "Interrupted"]);
     expect(shows(aborted, "Working")).toBe(false);
     expect(shows(aborted, "tokens/s")).toBe(false);
   });
