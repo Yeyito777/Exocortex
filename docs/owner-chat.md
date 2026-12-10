@@ -194,6 +194,14 @@ Four depths, each a superset of the one before:
   `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
   marker covers it.
+- Chat view, only his own words are his bubbles: an automated prompt (a wake,
+  another conversation's message, a restart's replay note) never shows, even
+  when its turn ends as his reply. When his message joins a run already going
+  (stamped with a start before his message) or a restart's replay resumes one,
+  the run's unanswered earlier part is work, not a reply: text it wrote before
+  he came in, or a reply his mid-stream message cut off, stays out of Chat
+  (`turncollapse.ts` `continuesRun`). A reply he stopped and then followed with
+  a new message stays: it was all he got.
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
   message shows at once as an ordinary bubble, full colour, right after his
   last one and above the Working row, where it stays when the turn takes it

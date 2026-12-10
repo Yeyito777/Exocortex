@@ -362,7 +362,7 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   revealActiveCall(messages, start, plans, signatures, input.active ?? null);
   planGutter(messages, start, pendingContinues ? liveTurnStart(messages, start) : count, plans, signatures, input.active ?? null);
   if (!pendingAI) revealStandingInterrupt(messages, start, plans, signatures);
-  if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true);
+  if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true, pendingAI?.metadata?.startedAt);
   return { collapse, messages: plans, signatures, pending };
 }
 
@@ -403,17 +403,26 @@ function planChat(
   signatures: string[],
   pending: PendingPlan | null,
   startsTranscript: boolean,
+  runStartedAt: number | undefined,
 ): PendingPlan | null {
   const count = messages.length;
-  const hide = (from: number, to: number) => {
-    for (let index = from; index < to; index++) {
-      if (chatKeeps(messages[index]!)) continue;
-      const plan = plans[index - start];
-      if (plan?.kind === "merged") continue;
-      plans[index - start] = HIDDEN;
-      signatures[index - start] = "h0";
-    }
+  const hideAt = (index: number) => {
+    if (chatKeeps(messages[index]!)) return;
+    const plan = plans[index - start];
+    if (plan?.kind === "merged") return;
+    plans[index - start] = HIDDEN;
+    signatures[index - start] = "h0";
   };
+  const hide = (from: number, to: number) => {
+    for (let index = from; index < to; index++) hideAt(index);
+  };
+  // Only his own words are his bubbles: an automated prompt (a wake, another
+  // conversation's message, a restart's replay note) never shows, even when
+  // the turn it starts ends as his reply.
+  for (let index = start; index < count; index++) {
+    const msg = messages[index]!;
+    if (msg.role === "user" && !isOwnerPrompt(msg.text, msg.metadata)) hideAt(index);
+  }
   // Turns, newest first: [from, to) from a user message to the next.
   const live = pending ? liveTurnStart(messages, start) : count;
   if (pending) {
@@ -424,6 +433,9 @@ function planChat(
   }
   let to = live;
   let quiet = false;
+  // The newer turn carries this one's run on (his message joined it mid-run, or
+  // a restart's replay resumed it): unanswered, its text was work, not a reply.
+  let carriedOn = pending ? continuesRun(messages, live, count, runStartedAt) : false;
   while (to > start) {
     let from = to - 1;
     while (from > start && messages[from]!.role !== "user") from--;
@@ -437,10 +449,32 @@ function planChat(
     // A quiet turn's unstamped predecessors without an owner's prompt belong to its run.
     quiet = stamp === false || (quiet && stamp === undefined && !ownerHead);
     if (quiet) hide(from, to);
+    else if (carriedOn && stamp === undefined) hide(ownerHead ? from + 1 : from, to);
     if (ownerHead) quiet = false;
+    carriedOn = continuesRun(messages, from, to, undefined);
     to = from;
   }
   return pending;
+}
+
+/**
+ * Whether the turn [from, to) carries an earlier one's run on rather than
+ * starting its own: its prompt was delivered into a run already going (the
+ * run's work is stamped with a start before the prompt), or it is a restart's
+ * replay. `runStartedAt`: the live run's start, when the turn is still going.
+ */
+function continuesRun(messages: readonly Message[], from: number, to: number, runStartedAt: number | undefined): boolean {
+  const head = messages[from];
+  if (head?.role !== "user") return false;
+  if (head.metadata?.automation?.kind === "daemon_restart") return true;
+  const sentAt = head.metadata?.startedAt;
+  if (sentAt === undefined) return false;
+  let runStart = runStartedAt;
+  for (let index = from + 1; index < to && runStart === undefined; index++) {
+    const msg = messages[index]!;
+    if (msg.role === "assistant") runStart = msg.metadata?.startedAt ?? undefined;
+  }
+  return runStart !== undefined && runStart < sentAt;
 }
 
 /**

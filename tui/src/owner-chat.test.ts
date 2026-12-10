@@ -31,6 +31,8 @@ function reply(text: string, ownerReply?: boolean, startedAt = 1_000): Message {
 function sent(text: string, route: "terminal" | "phone" | "chat" = "terminal"): Message {
   return { role: "system", text, color: "muted", metadata: meta(1_500, { kind: "sent_message", sent: { route } }) } as Message;
 }
+/** The message as sent at `startedAt`. */
+const at = (msg: Message, startedAt: number): Message => ({ ...msg, metadata: { ...msg.metadata!, startedAt, endedAt: startedAt } } as Message);
 const wake = (text: string) => user(`[chrono wake: chrono:1] ${text}`, { kind: "chrono_wake" });
 
 function chatState(ownerChat = true): RenderState {
@@ -123,6 +125,51 @@ describe("the chat view", () => {
     expect(shows(state, "interrupted part")).toBe(false);
     expect(shows(state, "finished")).toBe(false);
     expect(shows(state, "hello")).toBe(true);
+  });
+
+  test("his message joining an automated turn shows alone: not the turn's prompt, nor what it wrote before he came in", () => {
+    // The exo delegation ran from 2s; he wrote at 5s; the run went on and answered him.
+    const delegation = at(user("[mail sweep] 2 new messages", { kind: "exo_send", sourceId: "other" }), 2_000);
+    const committed = (): Message[] => [user("hi"), reply("hello", true), delegation, reply("Checking the inbox first", undefined, 2_000), at(user("also book the Copa flight"), 5_000)];
+    const done = chatState();
+    done.messages.push(...committed(), reply("Booked the Copa flight.", true, 2_000));
+    expect(shows(done, "Exo delegation")).toBe(false);
+    expect(shows(done, "mail sweep")).toBe(false);
+    expect(shows(done, "Checking the inbox first")).toBe(false);
+    expect(shows(done, "also book the Copa flight")).toBe(true);
+    expect(shows(done, "Booked the Copa flight.")).toBe(true);
+
+    // The same while the run still goes.
+    const live = chatState();
+    live.messages.push(...committed());
+    live.pendingAI = createPendingAI(2_000, MODEL);
+    expect(shows(live, "Exo delegation")).toBe(false);
+    expect(shows(live, "Checking the inbox first")).toBe(false);
+    expect(shows(live, "also book the Copa flight")).toBe(true);
+    expect(rows(live).at(-1)).toMatch(/^  . Working/);
+  });
+
+  test("a reply cut by his message mid-stream is not a reply: only the answer after it shows", () => {
+    const state = chatState();
+    state.messages.push(at(user("plan my day"), 1_000), reply("Here is a long streamed reply that arrives word", undefined, 1_000), at(user("and the gym?"), 4_000), reply("Tutorial at 10, gym at 6.", true, 1_000));
+    expect(shows(state, "arrives word")).toBe(false);
+    expect(shows(state, "and the gym?")).toBe(true);
+    expect(shows(state, "Tutorial at 10, gym at 6.")).toBe(true);
+    // One metadata row: the answer's.
+    expect(rows(state).filter(row => row.includes(" | ")).length).toBe(1);
+  });
+
+  test("a turn a restart cut off and its replay answered shows only the replay's answer; a stopped reply stays", () => {
+    const replayed = chatState();
+    replayed.messages.push(at(user("what's on tomorrow?"), 1_000), reply("Tomorrow you have", undefined, 1_000), at(user("[daemon restarted]", { kind: "daemon_restart" }), 9_000), reply("A tutorial at 10.", true, 9_000));
+    expect(shows(replayed, "Tomorrow you have")).toBe(false);
+    expect(shows(replayed, "daemon restarted")).toBe(false);
+    expect(shows(replayed, "A tutorial at 10.")).toBe(true);
+
+    // He stopped it and asked something new: the stopped text was all he got, so it stays.
+    const stopped = chatState();
+    stopped.messages.push(at(user("long answer please"), 1_000), reply("The first part", undefined, 1_000), at(user("never mind, short"), 9_000), reply("Short.", true, 9_000));
+    expect(shows(stopped, "The first part")).toBe(true);
   });
 
   test("a live quiet turn shows nothing; a reply on its way shows one dim working row and none of its work", () => {
