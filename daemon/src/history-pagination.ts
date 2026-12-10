@@ -1,7 +1,7 @@
 import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent } from "./protocol";
-import { isAutomatedUserPrompt, ownerRelayedText, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -13,6 +13,13 @@ export const MAX_HISTORY_REQUEST_TURNS = 100;
  * user-turn limit alone does not bound what an open or backfill transfers.
  */
 export const HISTORY_PAGE_BYTE_BUDGET = 128 * 1024;
+/**
+ * An owner chat's opening window may take this many pages' bytes: its quiet
+ * work still travels (Ctrl+O shows it) but the chat shows none of it, so one
+ * page often fills a fraction of the screen and the client would chain the
+ * rest a round trip each.
+ */
+export const CHAT_OPENING_BYTE_BUDGET_PAGES = 4;
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
 /** Most ranges one load_display_blocks may name. */
 export const MAX_DISPLAY_BLOCK_RANGES = 1_000;
@@ -31,13 +38,19 @@ export interface HistoryViewport {
   cols: number;
   /** The client folds each turn's work and every notification to one row. */
   folded?: boolean;
+  /**
+   * With folded: the client shows the owner chat (tui/src/turncollapse.ts
+   * planChat), which leaves quiet work out whole: rows are counted as it shows them.
+   */
+  chat?: boolean;
 }
 
 export function isValidHistoryViewport(value: unknown): value is HistoryViewport {
-  const { rows, cols, folded } = (value ?? {}) as Partial<HistoryViewport>;
+  const { rows, cols, folded, chat } = (value ?? {}) as Partial<HistoryViewport>;
   return Number.isSafeInteger(rows) && rows! >= 1 && rows! <= 1000
     && Number.isSafeInteger(cols) && cols! >= 1 && cols! <= 4000
-    && (folded === undefined || typeof folded === "boolean");
+    && (folded === undefined || typeof folded === "boolean")
+    && (chat === undefined || typeof chat === "boolean");
 }
 
 /** A load_conversation's initialBackfill, held to load_conversation_history's limits. */
@@ -76,7 +89,7 @@ export interface HistoryWindowOptions {
 export interface HistoryWindowLimits {
   byteBudget?: number;
   /** Estimated rendered rows after which the window is full. */
-  rowTarget?: { rows: number; cols: number; folded?: boolean; isOwnSubagent?: (id: string) => boolean };
+  rowTarget?: { rows: number; cols: number; folded?: boolean; chat?: boolean; isOwnSubagent?: (id: string) => boolean };
   /**
    * Pasted image payloads ride along only in budget the history itself left
    * over; otherwise they are dropped (as for old history) so a large screenshot
@@ -96,12 +109,13 @@ export interface HistoryWindowLimits {
 /** Limits for a paged history window (opening or backfill) with these options. */
 export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLimits {
   const viewport = options.viewport;
+  const chat = viewport?.folded === true && viewport.chat === true;
   return {
-    byteBudget: options.byteBudget,
+    byteBudget: chat && options.byteBudget !== undefined ? options.byteBudget * CHAT_OPENING_BYTE_BUDGET_PAGES : options.byteBudget,
     ...(viewport ? { rowTarget: {
       rows: viewport.rows * OPENING_WINDOW_VIEWPORTS,
       cols: viewport.cols,
-      ...(viewport.folded ? { folded: true, ...(options.isOwnSubagent ? { isOwnSubagent: options.isOwnSubagent } : {}) } : {}),
+      ...(viewport.folded ? { folded: true, ...(viewport.chat ? { chat: true } : {}), ...(options.isOwnSubagent ? { isOwnSubagent: options.isOwnSubagent } : {}) } : {}),
     } } : {}),
     optionalImagePayloads: options.byteBudget !== undefined,
     ...(options.elideFoldedWork ? { elideFoldedWork: true, ...(options.turnRunning ? { keepLastToolCall: true } : {}) } : {}),
@@ -290,6 +304,36 @@ export function estimateFoldedEntryRows(
   }
 }
 
+/**
+ * Rows the owner chat shows for an entry (tui/src/turncollapse.ts planChat):
+ * his own messages; of a turn the daemon stamped quiet (ownerReply: false, on
+ * its newest assistant entry) only sent messages and errors; reactions are a
+ * chip under his message. Other turns read as in the folded view.
+ */
+export function estimateChatEntryRows(
+  entry: DisplayEntry,
+  cols: number,
+  newerInTurn: boolean,
+  quietTurn: boolean,
+): number {
+  switch (entry.type) {
+    case "user":
+      return isOwnerPrompt(entry.text, entry.metadata) ? estimateEntryRows(entry, cols) : 0;
+    case "ai":
+      return quietTurn ? 0 : estimateFoldedEntryRows(entry, cols, newerInTurn);
+    case "system": {
+      const message = { role: "system", metadata: entry.metadata };
+      if (isReactionEntry(message)) return 0;
+      // A sent message, or an error, stays in view in quiet work too (chatKeeps).
+      if (isSentMessageEntry(message)) return estimateEntryRows(entry, cols);
+      // Notices that fold with the work (a compaction, the folder's agents) show in no chat.
+      return isInformationalNotice(entry) ? 0 : estimateEntryRows(entry, cols);
+    }
+    default:
+      return estimateEntryRows(entry, cols);
+  }
+}
+
 /** Rows of the text after an assistant entry's last tool round (its reply when folded). */
 function foldedReplyRows(entry: Extract<DisplayEntry, { type: "ai" }>, cols: number): number {
   let rows = 0;
@@ -384,6 +428,8 @@ export function selectHistoryWindow(
   let aiNewerInTurn = false;
   /** A newer assistant entry of the window was already walked. */
   let aiNewerInWindow = false;
+  /** The turn being walked was stamped quiet (its newest assistant entry: ownerReply false). */
+  let quietTurn = false;
   for (const candidate of candidates) {
     // Elided whole, so block references stay absolute and the cut below sees elided sizes.
     const source = elide
@@ -403,11 +449,16 @@ export function selectHistoryWindow(
     }
     const rowsNeeded = rowTarget ? rowTarget.rows - usedRows : undefined;
     const overBytes = byteBudget !== undefined && usedBytes + bytes > byteBudget;
+    if (entry.type === "ai" && !aiNewerInTurn) quietTurn = entry.metadata?.ownerReply === false;
     const entryRows = !rowTarget ? 0
+      : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn)
       : rowTarget.folded ? estimateFoldedEntryRows(entry, rowTarget.cols, aiNewerInTurn, rowTarget.isOwnSubagent)
       : estimateEntryRows(entry, rowTarget.cols);
     if (entry.type === "ai") aiNewerInTurn = true;
-    else if (entry.type === "user") aiNewerInTurn = false;
+    else if (entry.type === "user") {
+      aiNewerInTurn = false;
+      quietTurn = false;
+    }
     if (overBytes || (entry.type === "ai" && rowsNeeded !== undefined && entryRows > rowsNeeded)) {
       if (entry.type !== "ai") {
         if (selected.length > 0) break;
@@ -434,7 +485,8 @@ export function selectHistoryWindow(
     usedRows += entryRows;
     startIndex = candidate.index;
     startBlockIndex = 0;
-    if (entry.type === "user" && ++userEntries >= safeTurns) break;
+    // The chat shows no row for an automated prompt (a wake, a report): only the byte budget bounds those.
+    if (entry.type === "user" && !(rowTarget?.chat && entryRows === 0) && ++userEntries >= safeTurns) break;
     if (rowTarget && usedRows >= rowTarget.rows) break;
   }
   // Newest first, restore the image payloads that still fit.

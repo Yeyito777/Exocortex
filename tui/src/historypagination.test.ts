@@ -167,8 +167,12 @@ describe("conversation history pagination", () => {
     state.rows = 62;
     state.cols = 200;
     // Before the first layout: the terminal less the rows around history.
-    expect(openingViewport(state)).toEqual({ rows: 56, cols: 200, folded: true });
+    // An owner chat shows as the chat: the daemon (which knows which ones are) sizes its window by what that shows.
+    expect(openingViewport(state)).toEqual({ rows: 56, cols: 200, folded: true, chat: true });
     renderQuietly(state);
+    expect(openingViewport(state)).toEqual({ rows: state.layout.messageAreaHeight, cols: state.layout.chatWidth, folded: true, chat: true });
+    // Ctrl+O shows every message.
+    state.showAllMessages = true;
     expect(openingViewport(state)).toEqual({ rows: state.layout.messageAreaHeight, cols: state.layout.chatWidth, folded: true });
     state.layout.messageAreaHeight = 0;
     state.layout.chatWidth = 0;

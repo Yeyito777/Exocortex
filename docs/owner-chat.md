@@ -305,6 +305,14 @@ Four depths, each a superset of the one before:
   they stay and the older ones fill in above. The older-history spinner shows
   only once a page has taken 500 ms (`CHAT_HISTORY_LOADING_DELAY_MS`), never
   under a day row of its own.
+- Opening one: the TUI sends `viewport.chat` and the daemon sizes an owner
+  chat's opening window by what the chat shows (`history-pagination.ts`
+  `estimateChatEntryRows`: his messages, sent messages, errors and replies of
+  turns not stamped quiet; keep it in step with `planChat`), with up to four
+  pages' bytes, so one round trip fills the pane and a cached copy paints
+  whole. A copy still too short holds the previous frame for its next page,
+  as an open's answer does (`main.ts` `holdOpeningUntilFilled`). The history
+  cursor starts on the newest row of the conversation opened.
 - Switching views (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeps the place: a top row
   or cursor in work the new view folds away lands on the nearest row it
   still shows, after it, else before it (`chatscroll.ts`

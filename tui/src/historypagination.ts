@@ -53,13 +53,16 @@ const MAX_VIEWPORT_COLS = 4000;
  * estimating at that width overstated each turn's rows, so the window came
  * back too short to fill the screen.
  */
-export function openingViewport(state: RenderState): { rows: number; cols: number; folded?: boolean } {
+export function openingViewport(state: RenderState): { rows: number; cols: number; folded?: boolean; chat?: boolean } {
   const rows = state.layout.messageAreaHeight > 0 ? state.layout.messageAreaHeight : state.rows - NON_HISTORY_ROWS;
   const cols = state.layout.chatWidth > 0 ? state.layout.chatWidth : state.cols;
   const clamp = (value: number, max: number) => Math.min(max, Math.max(1, Math.floor(Number.isFinite(value) ? value : 1)));
   // Folded turns are a few rows each, so the window needs more of them.
   const folded = !state.showTurnWork && !state.showToolOutput;
-  return { rows: clamp(rows, MAX_VIEWPORT_ROWS), cols: clamp(cols, MAX_VIEWPORT_COLS), ...(folded ? { folded } : {}) };
+  // An owner chat shows as the chat (chatViewActive), which leaves quiet work out whole: more again.
+  // The daemon knows which conversations are owner chats, also before the sidebar is in.
+  const chat = folded && !state.showAllMessages;
+  return { rows: clamp(rows, MAX_VIEWPORT_ROWS), cols: clamp(cols, MAX_VIEWPORT_COLS), ...(folded ? { folded } : {}), ...(chat ? { chat } : {}) };
 }
 
 /** Start holding presentation of a just-opened window until it fills the screen. */

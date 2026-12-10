@@ -376,6 +376,8 @@ export class ViewCache {
   /** Whether the daemon answers get_history_revisions (null: not yet known). */
   private supported: boolean | null = null;
   private revisionsReqId: string | null = null;
+  /** The copies that request asked about: only they can be missing from its answer. */
+  private revisionsAsked = new Set<string>();
   private loads = new Map<string, TrackedLoad>();
   /** A load's answer waiting for its backfill page, by the backfill's reqId. */
   private awaitingBackfill = new Map<string, { loadReqId: string; view: CachedView; copySeq: number | undefined }>();
@@ -405,7 +407,8 @@ export class ViewCache {
     const ids = this.store.ids();
     if (ids.length === 0) return;
     this.revisionsReqId = `view_revs_${++this.nextReqId}_${Date.now()}`;
-    send({ type: "get_history_revisions", reqId: this.revisionsReqId, convIds: ids.slice(0, 512) });
+    this.revisionsAsked = new Set(ids.slice(0, 512));
+    send({ type: "get_history_revisions", reqId: this.revisionsReqId, convIds: [...this.revisionsAsked] });
   }
 
   /** The connection ended: its answers will never come. */
@@ -420,6 +423,7 @@ export class ViewCache {
     this.latest.clear();
     this.supported = null;
     this.revisionsReqId = null;
+    this.revisionsAsked.clear();
     this.copySeqs.clear();
     this.forced.clear();
     this.awaitingPush.clear();
@@ -557,8 +561,10 @@ export class ViewCache {
       case "history_revisions": {
         if (event.reqId && event.reqId === this.revisionsReqId) {
           this.revisionsReqId = null;
-          // The answer leaves out conversations deleted while this TUI was away.
-          for (const convId of this.store.ids()) if (!(convId in event.revs)) this.store.remove(convId);
+          // The answer leaves out conversations deleted while this TUI was away;
+          // a copy kept since it was asked (the open the TUI started with) was not asked about.
+          for (const convId of this.revisionsAsked) if (!(convId in event.revs)) this.store.remove(convId);
+          this.revisionsAsked.clear();
         }
         this.supported = true;
         for (const [convId, rev] of Object.entries(event.revs)) this.latest.set(convId, rev);

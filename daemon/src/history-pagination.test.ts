@@ -375,6 +375,32 @@ describe("viewport-sized opening windows", () => {
     expect(estimateFoldedEntryRows(entry, viewport.cols, false)).toBe(2 + textRows + 2);
   });
 
+  test("sizes an owner chat's window by what the chat shows: his messages, sent messages and replies to him", () => {
+    const meta = (extra: Record<string, unknown> = {}) => ({ startedAt: 1, endedAt: 2, model: "m", tokens: 1, ...extra });
+    const wake: DisplayEntry = { type: "user", text: "[notification] Subagent completed", metadata: { ...meta(), tokens: 0, automation: { kind: "subagent_completion" } } };
+    // A work log the chat never shows, long enough that a page of bytes holds little of the chat.
+    const work: DisplayEntry = { type: "ai", blocks: [{ type: "text", text: "Checked the lanes, nothing for him yet.\n".repeat(75) }], metadata: meta({ ownerReply: false }) };
+    const agents: DisplayEntry = { type: "system", text: "[info] The other agents working in this folder: SIM, TAPE.", metadata: meta({ kind: "folder_agents" }) };
+    const sent: DisplayEntry = { type: "system", text: "SIM finished: about $160/day at $2K.", metadata: meta({ kind: "sent_message" }) };
+    const reaction: DisplayEntry = { type: "system", text: "👍", metadata: meta({ kind: "reaction" }) };
+    const entries: DisplayEntry[] = [];
+    for (let turn = 0; turn < 40; turn++) {
+      entries.push(user(`how are we doing ${turn}?`), reaction, { type: "ai", blocks: [{ type: "text", text: `Fine ${turn}.` }], metadata: meta({ ownerReply: false }) });
+      for (let quiet = 0; quiet < 6; quiet++) entries.push(wake, agents, ...(quiet === 3 ? [sent] : []), work);
+    }
+    // Rows the chat shows of a window: his prompts and the sent messages; quiet work and reactions show none.
+    const chatRows = (page: DisplayHistoryPage) => page.entries.reduce((total, entry) =>
+      total + (entry.type === "user" && !entry.metadata?.automation ? estimateEntryRows(entry, viewport.cols)
+        : entry.type === "system" && entry.metadata?.kind === "sent_message" ? estimateEntryRows(entry, viewport.cols) : 0), 0);
+    const folded = pageDisplayHistory(entries, 100, undefined, { byteBudget: 128 * 1024, viewport: { ...viewport, folded: true } });
+    const chat = pageDisplayHistory(entries, 100, undefined, { byteBudget: 128 * 1024, viewport: { ...viewport, folded: true, chat: true } });
+    // Counted as the folded view, the quiet replies fill the window: the chat gets well under a screen.
+    expect(chatRows(folded)).toBeLessThan(viewport.rows);
+    expect(chatRows(chat)).toBeGreaterThanOrEqual(target);
+    expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true, chat: true })).toBe(true);
+    expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true, chat: 1 })).toBe(false);
+  });
+
   test("validates the viewport a client sends", () => {
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true })).toBe(true);
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: "yes" })).toBe(false);

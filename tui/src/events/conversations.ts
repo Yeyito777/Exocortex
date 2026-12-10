@@ -400,6 +400,12 @@ export function handleConversationLoaded(
   }
   applyLoadedMetadata(state, event);
   state.scrollOffset = 0;
+  // The cursor's row belonged to the conversation left: in this one it starts
+  // on the newest row (render clamps it there), where the open lands.
+  if (!sameConversation) {
+    state.historyCursor = { row: Number.MAX_SAFE_INTEGER, col: 0 };
+    state.historyCurswant = null;
+  }
   state.historyStartIndex = event.historyStartIndex ?? 0;
   state.historyStartBlockIndex = event.historyStartBlockIndex ?? 0;
   state.historyStartUserIndex = event.historyStartUserIndex ?? 0;

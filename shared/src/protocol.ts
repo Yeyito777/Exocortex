@@ -476,8 +476,13 @@ export interface LoadConversationCommand extends CachedHistoryRequest {
    * client folds each turn's work and each notification to one row, so turns
    * are estimated that way; with `history-folded-elision` the opening window
    * and its initialBackfill also leave out the content of that work.
+   * `chat` (with `folded`) says the client shows an owner chat as the chat,
+   * which leaves quiet work out whole: for an owner chat, rows are estimated
+   * as it shows them, automated prompts it shows nothing of do not count
+   * toward the 100, and the window may take four pages' bytes (its quiet
+   * work still travels but shows nothing).
    */
-  viewport?: { rows: number; cols: number; folded?: boolean };
+  viewport?: { rows: number; cols: number; folded?: boolean; chat?: boolean };
   /**
    * The history page the client would request next (older than the opening
    * window): the daemon sends it right after this conversation_loaded, as the

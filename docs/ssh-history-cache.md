@@ -55,7 +55,9 @@ before it matches one after it.
 **Keeping copies current.** Clients with the `history-revisions` capability
 get `history_revisions` pushes (coalesced, at most every 250 ms) for every
 change. On each connection the TUI asks `get_history_revisions` for its cached
-conversations. Stale copies among the 12 most recently opened (and running
+conversations; a copy missing from the answer was deleted while it was away,
+unless it was kept after the question (the open a TUI starts with rides its
+SSH probe and is answered first). Stale copies among the 12 most recently opened (and running
 ones the daemon does not keep current yet), not open, are refreshed in the
 background 1.5 s after the last change, two at a time, with
 `load_conversation { peek: true }`: the same pages, as a delta against the

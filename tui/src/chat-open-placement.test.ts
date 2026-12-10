@@ -2,6 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
 import type { Message, MessageMetadata } from "./messages";
+import { handleEvent, type DaemonActions } from "./events";
+import type { DisplayEntry } from "./protocol";
+
+const daemon: DaemonActions = { subscribe() {}, unsubscribe() {}, sendMessage() {}, setSystemInstructions() {}, loadToolOutputs() {} };
 
 // Opening a chat whose newest window is short (most of its history is quiet
 // work, folded away) and filling it with older pages must not move what is on
@@ -91,5 +95,33 @@ describe("opening a chat", () => {
     const loading = rows.findIndex(row => row.includes("Loading"));
     expect(loading).toBeGreaterThanOrEqual(0);
     expect(rows.some(row => row.includes("Yesterday"))).toBe(false);
+  });
+});
+
+describe("the history cursor across an open", () => {
+  test("opening another conversation with the history focused puts the cursor on its newest row, not the old one's row number", () => {
+    const state = chat();
+    state.convId = "conv-short";
+    state.messages = [user("hi"), reply("hello", true)];
+    renderSilently(state);
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    state.historyCursor = { row: 1, col: 0 };
+
+    const day = Date.now() - 3_600_000;
+    const entries: DisplayEntry[] = Array.from({ length: 12 }, (_, i): DisplayEntry[] => [
+      { type: "user", text: `question ${i}`, metadata: { ...meta(day + i * 60_000), tokens: 0 } },
+      { type: "ai", blocks: [{ type: "text", text: `answer ${i}` }], metadata: meta(day + i * 60_000 + 1_000, { ownerReply: true }) },
+    ]).flat();
+    handleEvent({
+      type: "conversation_loaded", convId: "conv-open", provider: state.provider, model: state.model, effort: state.effort,
+      fastMode: state.fastMode, entries, historyStartIndex: 0, historyStartUserIndex: 0, historyTotalEntries: entries.length,
+      hasOlderHistory: false, contextTokens: 10, toolOutputsIncluded: false,
+    }, state, daemon);
+    renderSilently(state);
+    const lines = state.historyLines.map(plain);
+    const newest = lines.findLastIndex(line => line.trim() !== "");
+    expect(lines[newest]).toContain("|");
+    expect(state.historyCursor.row).toBeGreaterThanOrEqual(lines.findIndex(line => line.includes("answer 11")));
   });
 });

@@ -189,6 +189,21 @@ describe("view cache session", () => {
     expect(cache.isCurrent(cache.view("a", true)!)).toBe(false);
   });
 
+  test("a copy kept while the revisions answer is on its way is not taken for deleted", () => {
+    // The open a TUI starts with rides the SSH probe and is answered before the
+    // revisions of what was on disk: that answer cannot name the new copy.
+    const { cache, store, sent, send } = session();
+    store.put(view("old"));
+    cache.connected(send);
+    const ask = sent.find(command => command.type === "get_history_revisions") as Extract<Command, { type: "get_history_revisions" }>;
+    send(open("launch", "r1"));
+    cache.receive(loaded("launch", "r1", "e.3", undefined, { initialBackfillReqId: "r1-b" }));
+    cache.receive(page("launch", "r1-b", "e.3"));
+    expect(store.has("launch")).toBe(true);
+    cache.receive({ type: "history_revisions", reqId: ask.reqId, revs: { old: "e.1" } });
+    expect(store.has("launch")).toBe(true);
+    expect(store.has("old")).toBe(true);
+  });
   test("a deleted conversation's copy goes", () => {
     const { cache, store, sent, send } = session();
     store.put(view("gone"));

@@ -1016,17 +1016,7 @@ function onDaemonEvent(event: Event): void {
     // the previous frame until that backfill is ready.
     const applyMs = PERFORMANCE_PROFILING_ENABLED ? performance.now() - eventStartedAt : 0;
     const restoreWaitingForBackfill = isConversationScrollRestoreWaitingForInitialBackfill(state);
-    if (event.convId === state.convId) {
-      const holdMs = openingFillHoldMs(Boolean(daemon.remoteAlias));
-      beginOpeningFillHold(state, Date.now(), holdMs);
-      clearTimeout(openingFillTimer);
-      openingFillTimer = setTimeout(() => {
-        // A window that filled (or was filled by its backfill) already painted.
-        if (state.historyOpeningFillUntil === null) return;
-        state.historyOpeningFillUntil = null;
-        scheduleRender(0);
-      }, holdMs);
-    }
+    if (event.convId === state.convId) holdOpeningUntilFilled();
     let renderMs = renderImmediately();
     // A daemon that follows the page with its backfill names it; older ones are asked.
     const pushedBackfill = event.convId === state.convId ? event.initialBackfillReqId : undefined;
@@ -1188,6 +1178,23 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   }
 }
 
+/**
+ * Keep the previous frame up while a just-opened window is too short to fill
+ * the screen and older history is on its way (shouldHoldOpeningFrame), for at
+ * most openingFillHoldMs.
+ */
+function holdOpeningUntilFilled(): void {
+  const holdMs = openingFillHoldMs(Boolean(daemon.remoteAlias));
+  beginOpeningFillHold(state, Date.now(), holdMs);
+  clearTimeout(openingFillTimer);
+  openingFillTimer = setTimeout(() => {
+    // A window that filled (or was filled by its backfill) already painted.
+    if (state.historyOpeningFillUntil === null) return;
+    state.historyOpeningFillUntil = null;
+    scheduleRender(0);
+  }, holdMs);
+}
+
 /** Show a conversation's cached copy as if `reqId` had been answered (cachedopen.ts). */
 function paintCachedView(view: CachedView, reqId: string, current: boolean): void {
   const summary = state.sidebar.conversations.find(conversation => conversation.id === view.convId);
@@ -1201,6 +1208,9 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
   if (backfill && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", backfill.reqId)) {
     handleEvent(backfill, state, daemon);
   }
+  // A copy shorter than the screen (one kept before the chat sized its window)
+  // waits for the older pages it asks for next, as an open's answer would.
+  holdOpeningUntilFilled();
   if (current) prefetchBottomScreen(state, daemon);
 }
 
