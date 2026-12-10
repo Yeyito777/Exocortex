@@ -537,6 +537,9 @@ describe("the chat view", () => {
     const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
     expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 2m 5s | 8:17am"]);
     expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 8:17am | phone"]);
+    // A push to his phone that failed: still in the chat, but not the plain terminal row.
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", pushFailed: true, workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 8:17am | phone failed"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 8:17am"]);
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 

@@ -210,7 +210,7 @@ export function renderChatMetadata(
     clock?: ClockFormat;
     /** A live turn (a durable sleep): the duration runs and no finish time shows. */
     active?: boolean;
-    sent?: { route?: string; workStartedAt?: number | null };
+    sent?: { route?: string; pushFailed?: boolean; workStartedAt?: number | null };
   } = {},
 ): string[] {
   if (!metadata) return [];
@@ -223,6 +223,7 @@ export function renderChatMetadata(
     if (from != null && from <= sentAt) duration = formatDuration(sentAt - from);
     if (Number.isFinite(sentAt)) rest.push(formatClockTime(sentAt, options.timeZone, options.clock));
     if (options.sent.route === "phone") rest.push("phone");
+    else if (options.sent.pushFailed) rest.push("phone failed");
   } else {
     const end = options.active ? now : metadata.endedAt ?? now;
     // The turn's own time, not the run's work timer (which carries on across chained turns).

@@ -341,6 +341,8 @@ export type SentMessageRoute = "terminal" | "phone" | "chat";
 
 export interface SentMessageInfo {
   route: SentMessageRoute;
+  /** He was away and the push to his phone failed: it waits in the chat only. */
+  pushFailed?: true;
   /** Files sent with it (stored like attach's). */
   images?: ImageRef[];
 }

@@ -193,6 +193,21 @@ test("present at a terminal: shown only; away with a push command: pushed to the
   expect(conversations.get(id)!.messages.findLast(message => message.metadata?.kind === SENT_MESSAGE_KIND)?.metadata?.sent?.route).toBe("phone");
 });
 
+test("away with a push that fails: kept in the chat and marked, so it doesn't read as a terminal send", async () => {
+  const id = newConversation("pushfail");
+  resetOwnerPresenceForTest();
+  setPushRunnerForTest(async () => ({ ok: false, reason: "discord: 401 Unauthorized" }));
+  mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
+  writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { push: { command: ["discord", "send", "123"] } } }));
+  try {
+    await turn(id, "[chrono wake]", [toolRound("m1", "send_user_message", { message: "three" }), reply("ok")], { automation: { kind: "chrono_wake" } });
+  } finally {
+    rmSync(exocortexConfigPath(), { force: true });
+  }
+  const sent = conversations.get(id)!.messages.findLast(message => message.metadata?.kind === SENT_MESSAGE_KIND)?.metadata?.sent;
+  expect(sent).toEqual({ route: "chat", pushFailed: true });
+});
+
 test("summaries say which conversations show as a chat: top-level ones, while owner chat is on", () => {
   const parent = newConversation("summary-parent");
   const child = newConversation("summary-child");

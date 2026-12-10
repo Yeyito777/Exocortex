@@ -187,7 +187,8 @@ Four depths, each a superset of the one before:
 - Chat view, messages to him: a reply and a sent message carry the same one
   dim row under them, the model, the time working and the clock:
   `Opus 5.5 | 6m 34s | 8:17am`. A sent message reads `↗ Opus 5.5 | 2m 5s |
-  8:29am | phone` (`| phone` when pushed), its time working from its turn's
+  8:29am | phone` (`| phone` when pushed, `| phone failed` when he was away
+  and the push failed), its time working from its turn's
   start to the send. A reply's time is its own turn's, not the run's work
   timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
   Model names everywhere are written the way their makers write them:
@@ -294,7 +295,7 @@ Four depths, each a superset of the one before:
   ends without a reply (an error, `ownerTurnFinished` with no `ownerReply` in
   that chain) pings once as the reply would have.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
-  `· phone` when pushed.
+  `· phone` when pushed, `· phone failed` when the push failed.
 - Chat view, errors: while a turn answering him waits to retry a failed
   request, its Working row says so (`⠋ Working · 32s · retrying (3/7)`; the
   `⟳` notice itself stays folded). An error that ends a turn reads as that
@@ -313,7 +314,8 @@ Four depths, each a superset of the one before:
 
 - `MessageMetadata.ownerReply?: boolean` (final assistant message of a turn).
 - `MessageMetadata.kind = "sent_message"` on a system entry; its
-  `metadata.sent = { route: "terminal" | "phone" | "chat", images? }`.
+  `metadata.sent = { route: "terminal" | "phone" | "chat", pushFailed?: true, images? }`
+  (`pushFailed` on a `chat` route: he was away and the push command failed).
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.

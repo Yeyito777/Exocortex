@@ -1252,7 +1252,7 @@ async function orchestrateAdmittedAssistantTurn(
     const metadata: import("./messages").MessageMetadata = {
       ...createMessageMetadata(now, liveConv.model, { endedAt: now }),
       kind: SENT_MESSAGE_KIND,
-      sent: { route, ...(message.images.length > 0 ? { images: message.images } : {}) },
+      sent: { route, ...(pushError ? { pushFailed: true as const } : {}), ...(message.images.length > 0 ? { images: message.images } : {}) },
     };
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,

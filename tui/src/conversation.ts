@@ -495,7 +495,7 @@ function dayRow(at: number, now: number, availableWidth: number): string {
 /** The row under a sent message outside the chat view: `↗ 3:41pm`, and `· phone` when it was pushed there. */
 export function sentMessageLine(metadata: MessageMetadata | null, now: number, clock: RenderState["clock"], width: number): string {
   const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
-  const route = metadata?.sent?.route === "phone" ? " · phone" : "";
+  const route = metadata?.sent?.route === "phone" ? " · phone" : metadata?.sent?.pushFailed ? " · phone failed" : "";
   return `${theme.dim}${truncateToWidth(`  ↗ ${time ?? ""}${route}`, width)}${theme.reset}`;
 }
 
@@ -967,7 +967,7 @@ export function buildMessageLines(
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
     const meta = chatView
-      ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { route: msg.metadata?.sent?.route, workStartedAt: workStartedAt() } })[0]!
+      ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { route: msg.metadata?.sent?.route, pushFailed: msg.metadata?.sent?.pushFailed, workStartedAt: workStartedAt() } })[0]!
       : sentMessageLine(msg.metadata, now, state.clock, availableWidth);
     pushLine(meta, msg, "sent_metadata");
     pushMessageBound(msg.role, start, contentStart, contentEnd);
