@@ -206,7 +206,7 @@ describe("the chat view", () => {
     expect(workingRowVisible(state)).toBe(false);
 
     const answering = chatState();
-    answering.messages.push(user("hi"), reply("hello", true), user("and now?"));
+    answering.messages.push(user("hi"), reply("hello", true), at(user("and now?"), Date.now() - 16_000));
     answering.pendingAI = createPendingAI(Date.now() - 16_000, MODEL);
     answering.pendingAI.blocks.push({ type: "text", text: "looking it up" });
     answering.pendingAI.blocks.push({ type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "ls" }, summary: "ls" });
@@ -257,7 +257,7 @@ describe("the chat view", () => {
     const now = Date.now();
     // Retrying: the Working row says so, and the retry notice stays folded.
     const retrying = chatState();
-    retrying.messages.push(user("hi"), reply("hello", true), user("and now?"),
+    retrying.messages.push(user("hi"), reply("hello", true), at(user("and now?"), now - 12_000),
       { role: "system", text: "⟳ HTTP 500: Internal server error — retrying in 4s (2/7)…", color: theme.warning, metadata: null } as Message);
     retrying.pendingAI = createPendingAI(now - 12_000, MODEL);
     expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s · retrying \(2\/7\)$/);
@@ -266,11 +266,11 @@ describe("the chat view", () => {
     retrying.pendingAI.blocks.push({ type: "thinking", text: "ok" });
     expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s$/);
 
-    const at = Date.parse("2026-12-10T11:52:00Z");
+    const failedAt = Date.parse("2026-12-10T11:52:00Z");
     const failed = (text: string) => {
       const state = chatState();
       state.messages.push(user("hi"), reply("hello", true), user("and now?"),
-        { role: "system", text, color: theme.error, metadata: { startedAt: at - 65_000, endedAt: at, model: MODEL, tokens: 0 } } as Message);
+        { role: "system", text, color: theme.error, metadata: { startedAt: failedAt - 65_000, endedAt: failedAt, model: MODEL, tokens: 0 } } as Message);
       const built = buildMessageLines(state, 100);
       const at0 = built.lines.findIndex(line => stripAnsi(line).includes(text));
       return { raw: built.lines[at0]!, row: stripAnsi(built.lines[at0]!), below: stripAnsi(built.lines[at0 + 1] ?? ""), above: stripAnsi(built.lines[at0 - 1] ?? "") };
@@ -326,8 +326,9 @@ describe("the chat view", () => {
     const newChat = (daemonHasChat: boolean) => {
       const state = chatState(daemonHasChat);
       state.convId = null;
-      state.messages = [user("what time is the tutorial?")];
-      state.pendingAI = createPendingAI(Date.now(), MODEL);
+      const sentAt = Date.now();
+      state.messages = [at(user("what time is the tutorial?"), sentAt)];
+      state.pendingAI = createPendingAI(sentAt, MODEL);
       beginOptimisticConversation(state, {
         convId: "conv-new", provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
         folderId: null, title: "pending",
@@ -361,7 +362,8 @@ describe("the chat view", () => {
     });
     const live = (history: Message[], setup: (state: RenderState) => void = () => {}) => {
       const state = chatState();
-      state.messages.push(user("hi"), reply("hello", true), ...history);
+      // His messages as sent when the turn started (a fresh turn's prompt carries its start).
+      state.messages.push(user("hi"), reply("hello", true), ...history.map(msg => msg.role === "user" && !msg.metadata?.automation ? at(msg, now - 3_000) : msg));
       state.pendingAI = createPendingAI(now - 3_000, MODEL);
       setup(state);
       return state;
@@ -398,7 +400,7 @@ describe("the chat view", () => {
     const state = chatState();
     const turnStart = Date.parse("2026-12-09T13:10:00Z");
     state.messages.push(
-      user("what's due?"),
+      at(user("what's due?"), turnStart),
       { role: "assistant", blocks: [{ type: "text", text: "PS8 Friday." }], metadata: { ...meta(turnStart, { ownerReply: true }), endedAt: turnStart + 394_000 } },
       wake("grades"),
       { role: "assistant", blocks: [{ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: { message: "84 on the midterm." }, summary: "" }], metadata: { ...meta(turnStart + 3_600_000), endedAt: null } },
@@ -489,7 +491,7 @@ describe("the chat view", () => {
     expect(plain[today + 2]).toContain("today's question");
     // The clock under each reply no longer repeats the day.
     expect(plain.some(row => /yesterday|\w{3} \d{1,2} \d/.test(row) && row.includes("|"))).toBe(false);
-    expect(plain[plain.findIndex(row => row.includes("yesterday's answer")) + 1]).toMatch(/^  GPT-6-Astra \| 30s \| 10:01am$/);
+    expect(plain[plain.findIndex(row => row.includes("yesterday's answer")) + 1]).toMatch(/^  GPT-6-Astra \| 1m 0s \| 10:01am$/);
 
     // The messages view keeps its rows as they were.
     handleFocusedKey({ type: "ctrl-o" }, state);
@@ -555,7 +557,7 @@ describe("the chat view", () => {
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 
-  test("a turn a daemon restart replayed counts its work from before the restart; a chained turn its own", () => {
+  test("the time on Working and a reply is how long he waited: from his message, through a restart, a join or a queue", () => {
     const S = Date.parse("2026-12-10T12:54:14Z");
     const R = S + 16_200;
     const prompt = { role: "user", text: "how long did that take", metadata: { ...meta(S), endedAt: S, tokens: 0 } } as Message;
@@ -570,20 +572,40 @@ describe("the chat view", () => {
     const realNow = Date.now;
     Date.now = () => R + 5_000;
     try {
-      expect(rows(live).at(-1)).toMatch(/^  . Working · 17s$/);
+      expect(rows(live).at(-1)).toMatch(/^  . Working · 21s$/);
     } finally {
       Date.now = realNow;
     }
 
     const done = chatState();
     done.messages.push(prompt, partial, restarted, replayed);
-    expect(rows(done).at(-1)).toStartWith("  GPT-6-Astra | 1m 43s | ");
+    expect(rows(done).at(-1)).toStartWith("  GPT-6-Astra | 1m 46s | ");
 
     // Queued right behind another turn: the run's timer carries on, but the reply counts its own turn.
     const chained = chatState();
     const next = { ...prompt, text: "and the next one", metadata: { ...prompt.metadata!, startedAt: R, endedAt: R } } as Message;
     chained.messages.push(prompt, reply("first", true, S), next, { ...replayed, metadata: { ...replayed.metadata!, endedAt: R + 4_000 } } as Message);
     expect(rows(chained).at(-1)).toStartWith("  GPT-6-Astra | 4s | ");
+
+    // He joined a quiet turn 18s in: Working, a message it sends him and its reply count from his message.
+    const T = S;
+    const quietWake = { ...wake("mail sweep"), metadata: { ...meta(T), endedAt: T, tokens: 0, automation: { kind: "chrono_wake" as const } } } as Message;
+    const his = { ...prompt, text: "anything urgent?", metadata: { ...prompt.metadata!, startedAt: T + 18_000, endedAt: T + 18_000 } } as Message;
+    const work = { role: "assistant", blocks: [{ type: "text", text: "sweeping" }], metadata: meta(T, { endedAt: T + 20_000, workTimerStartedAt: T }) } as Message;
+    const sentToHim = { role: "system", text: "Nothing urgent.", color: "muted", metadata: { ...meta(T + 25_000), endedAt: T + 25_000, kind: "sent_message", sent: { route: "terminal" } } } as Message;
+    const joined = chatState();
+    joined.messages.push(quietWake, his, work, sentToHim);
+    joined.pendingAI = createPendingAI(T, MODEL);
+    Date.now = () => T + 27_000;
+    try {
+      expect(rows(joined).at(-1)).toMatch(/^  . Working · 9s$/);
+    } finally {
+      Date.now = realNow;
+    }
+    expect(rows(joined)).toContain("  ↗ GPT-6-Astra | 7s | " + rows(joined).find(row => row.startsWith("  ↗ "))!.split(" | ").at(-1));
+    const answered = chatState();
+    answered.messages.push(quietWake, his, work, { ...replayed, metadata: { ...meta(T, { endedAt: T + 27_000, workTimerStartedAt: T }), ownerReply: true } } as Message);
+    expect(rows(answered).at(-1)).toStartWith("  GPT-6-Astra | 9s | ");
   });
 
   test("a narrow chat metadata row drops the model, then the time working, before the clock", () => {
@@ -852,7 +874,7 @@ describe("presence", () => {
 describe("sending while a turn runs", () => {
   function running(): RenderState {
     const state = chatState();
-    state.messages.push(user("hi"), reply("hello", true), user("and the flights?"));
+    state.messages.push(user("hi"), reply("hello", true), at(user("and the flights?"), Date.now() - 3_000));
     state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
     return state;
   }

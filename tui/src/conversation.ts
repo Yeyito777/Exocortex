@@ -41,7 +41,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { automationLabel, liveTurnAwaitsOwner, notificationProvenance, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { automationLabel, liveTurnAwaitsOwner, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -281,20 +281,28 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working${work}${theme.reset}`;
 }
 
-/**
- * Where the chat counts a turn's time from (docs/owner-chat.md): its own start
- * when the prompt before it is its own (a fresh, chained, joined or woken turn),
- * else (a run a daemon restart replayed) its work timer, which keeps the work
- * from before the restart and leaves out the downtime.
- */
-function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
-  if (!metadata || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
+/** Whether the turn `metadata` began with the prompt just before it (not a replay or a resumed run). */
+function hasOwnPrompt(messages: readonly Message[], before: number, metadata: MessageMetadata): boolean {
   for (let i = before - 1; i >= 0; i--) {
     const msg = messages[i]!;
-    if (!isRealUserMessage(msg)) continue;
-    if (msg.metadata?.startedAt === metadata.startedAt) return metadata;
-    break;
+    if (isRealUserMessage(msg)) return msg.metadata?.startedAt === metadata.startedAt;
   }
+  return false;
+}
+
+/**
+ * Where the chat counts a turn's time from (docs/owner-chat.md): how long he
+ * waited, from his oldest message it answers, or the turn's start when that is
+ * later (it waited in the queue). A turn a daemon restart replayed has no start
+ * of its own, so it counts from his message. A turn answering nothing of his
+ * keeps its own start, or a replay its work timer.
+ */
+function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
+  if (!metadata) return metadata;
+  const ownPrompt = hasOwnPrompt(messages, before, metadata);
+  const since = ownerWaitingSince(messages, before);
+  if (since !== null) return { ...metadata, startedAt: ownPrompt ? Math.max(since, metadata.startedAt) : since };
+  if (ownPrompt || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
   return { ...metadata, startedAt: metadata.workTimerStartedAt };
 }
 
@@ -1326,7 +1334,12 @@ export function buildMessageLines(
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
-      pushSentMessage(msg, () => sentWorkStartedAt(messages, messageIndex));
+      pushSentMessage(msg, () => {
+        // From its turn's start, or his message when that came later (he joined the turn).
+        const start = sentWorkStartedAt(messages, messageIndex);
+        const since = ownerWaitingSince(messages, messageIndex);
+        return start === null ? since : since === null ? start : Math.max(start, since);
+      });
     } else if (msg.role === "system" && msg.metadata?.kind === FAILED_SEND_KIND) {
       // His message the daemon refused (sendecho.ts): his bubble where he sent it, marked.
       const failed = failedSendFor(state, msg);

@@ -384,6 +384,21 @@ export function liveTurnAwaitsOwner(messages: readonly Message[], startsTranscri
   return ownerAwaitsReply(messages, messages.length, ownerReplyMark, startsTranscript);
 }
 
+/**
+ * When the owner's oldest message that no turn has answered yet was sent
+ * (the ownerAwaitsReply scan back from `end`), or null when none waits.
+ */
+export function ownerWaitingSince(messages: readonly Message[], end: number): number | null {
+  let since: number | null = null;
+  for (let index = Math.min(end, messages.length) - 1; index >= 0; index--) {
+    const msg = messages[index]!;
+    const found = ownerReplyMark(msg);
+    if (found === "stamped") break;
+    if (found === "owner" && msg.metadata?.startedAt !== undefined) since = msg.metadata.startedAt;
+  }
+  return since;
+}
+
 /** A message the chat keeps even inside quiet work: a sent message, an error. */
 function chatKeeps(msg: Message): boolean {
   return msg.role === "system" && (isSentMessageEntry(msg) || !isInformationalNotice(msg));

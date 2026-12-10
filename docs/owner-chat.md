@@ -188,13 +188,15 @@ Four depths, each a superset of the one before:
   dim row under them, the model, the time working and the clock:
   `Opus-5.5 | 6m 34s | 8:17am`. A sent message reads `↗ Opus-5.5 | 2m 5s |
   8:29am | phone` (`| phone` when pushed, `| phone failed` when he was away
-  and the push failed), its time working from its turn's
-  start to the send. A reply's time is its own turn's, not the run's work
-  timer: a turn he joins counts from its start, one his message wakes from a
-  long sleep from the wake. A turn a daemon restart replayed has no prompt of
-  its own, so it and its Working row count from the run's work timer: the work
-  before the restart without the downtime (`conversation.ts`
-  `chatTurnMetadata`). No throughput or token counts (`metadata.ts` `renderChatMetadata`).
+  and the push failed), its time from its turn's start (or his message, when
+  he joined the turn later) to the send. A reply's time, and its Working row's,
+  is how long he waited: from his oldest message the turn answers, or the
+  turn's start when that is later (his message waited in the queue). A turn he
+  joins, one his message wakes and one a daemon restart replayed all count
+  from his message, the replay with its downtime. A turn answering nothing of
+  his counts its own time (`conversation.ts` `chatTurnMetadata`,
+  `turncollapse.ts` `ownerWaitingSince`). No throughput or token counts
+  (`metadata.ts` `renderChatMetadata`).
   Model names as everywhere else: `Opus-5.5`, `GPT-5.4`, `DeepSeek V4 Pro`
   (`shared/src/model-display.ts`). Short of room the row drops the model,
   then the time working; the clock stays.
@@ -204,7 +206,7 @@ Four depths, each a superset of the one before:
   history included; a day of only quiet work gets none. A reply counts on the
   day of its clock. The other views keep `yesterday 9:12pm` on their rows.
 - Chat view, live turn: a turn answering him shows one dim row,
-  `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
+  `⠋ Working · 16s` (since his message), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing, not even a blank
   row; the sidebar's busy marker covers it. A message the turn sends him
   meanwhile goes in above the Working row, in time order with his own, where
