@@ -78,9 +78,23 @@ function getUserMessageBounds(surface: HistorySurface): RenderedMessageBound[] {
 
 type RenderedAIResponseBound = RenderedMessageBound & { responseStart: number };
 
+/** The first row of a sent message's text (under its quote, if any), or -1. */
+function sentMessageStart(surface: HistorySurface, bound: RenderedMessageBound): number {
+  for (let row = bound.contentStart; row < bound.contentEnd; row++) {
+    if (surface.lineAnchors[row]?.segment === "sent_message") return row;
+  }
+  return -1;
+}
+
 function getAIResponseBounds(surface: HistorySurface): RenderedAIResponseBound[] {
   const responses: RenderedAIResponseBound[] = [];
   for (const bound of surface.messageBounds) {
+    // In the chat the replies are sent messages (send_user_message).
+    if (bound.role === "system") {
+      const start = sentMessageStart(surface, bound);
+      if (start >= 0) responses.push({ ...bound, responseStart: start });
+      continue;
+    }
     if (bound.role !== "assistant") continue;
     const finalText = findFinalAssistantTextRows(surface, bound.contentStart, bound.contentEnd);
     if (finalText) responses.push({ ...bound, responseStart: finalText.startRow });

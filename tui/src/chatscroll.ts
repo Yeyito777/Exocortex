@@ -438,6 +438,12 @@ function preserveViewportAcrossHistoryMutationFromRow(
   const oldViewportAnchorOffset = oldViewportAnchorRow - oldViewStart;
   const oldCursorRow = state.historyCursor.row;
   const oldVisualAnchorRow = state.historyVisualAnchor.row;
+  // A view switch with the history cursor on screen keeps the cursor's row
+  // where it is on screen, also from the bottom (which would otherwise stay
+  // the new view's bottom and leave the cursor out of view).
+  const anchorOnCursor = sameObjects
+    && state.panelFocus === "chat" && state.chatFocus === "history"
+    && oldCursorRow >= oldViewStart && oldCursorRow < oldViewStart + messageAreaHeight;
 
   mutate();
 
@@ -445,7 +451,11 @@ function preserveViewportAcrossHistoryMutationFromRow(
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);
 
-  if (state.scrollOffset > 0) {
+  if (anchorOnCursor) {
+    const newCursorRow = remapRenderedRow(oldCursorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex, sameObjects);
+    const newViewStart = newCursorRow - (oldCursorRow - oldViewStart);
+    state.scrollOffset = getScrollOffsetForViewStart(newRender.lines.length, messageAreaHeight, newViewStart);
+  } else if (state.scrollOffset > 0) {
     const newViewportAnchorRow = remapRenderedRow(
       oldViewportAnchorRow,
       oldRender.lines,

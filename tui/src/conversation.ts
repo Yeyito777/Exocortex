@@ -576,6 +576,11 @@ export function sentWorkStartedAt(messages: readonly Message[], index: number): 
  * when they were sent, a reply by its clock (the end of its run of the agent's
  * messages). Null when the history doesn't say.
  */
+/** Older history exists that is not loaded: the loaded window's first message is not the transcript's. */
+export function olderHistoryUnloaded(state: Pick<RenderState, "historyHasOlder" | "historyStartIndex" | "historyStartBlockIndex">): boolean {
+  return state.historyHasOlder && (state.historyStartIndex > 0 || state.historyStartBlockIndex > 0);
+}
+
 function chatMessageTime(messages: readonly Message[], index: number): number | null {
   const msg = messages[index]!;
   if (msg.role !== "assistant") return msg.metadata?.startedAt ?? null;
@@ -893,6 +898,9 @@ export function buildMessageLines(
   let pendingDay: { key: string; at: number } | null = null;
   const durableSleepAssistant = activeDurableSleepAssistant(state);
   const startMessageIndex = Math.max(0, Math.min(options.startMessageIndex ?? 0, state.messages.length));
+  // Older pages still to come: where the oldest loaded message's day starts is not known yet,
+  // so it gets no day row (one there would sit where older messages of its day go).
+  const dayStartUnknown = startMessageIndex === 0 && olderHistoryUnloaded(state);
   // Tool calls whose result failed; filled once the committed rows are planned.
   let erroredToolCallIds = new Set<string>();
   // Running Chrono sleeps and waits count up on their lines.
@@ -935,7 +943,7 @@ export function buildMessageLines(
       if (pendingDay) {
         const day = pendingDay;
         pendingDay = null;
-        if (day.key !== shownDay) {
+        if (day.key !== shownDay && !(shownDay === null && dayStartUnknown)) {
           if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushChromeRow("", owner, "day_margin");
           pushChromeRow(dayRow(day.at, now, availableWidth), owner, "day_separator");
           pushChromeRow("", owner, "day_margin");
@@ -1148,6 +1156,8 @@ export function buildMessageLines(
     inlineImagesActive(), imageCell.width, imageCell.height, userMessageNeedsTopMargin(messages, startMessageIndex),
     // Metadata finish times follow /clock and read "yesterday"/dates relative to the local day.
     localDayKey(Date.now()), state.clock,
+    // The oldest loaded message's day row waits for the page before it.
+    olderHistoryUnloaded(state),
   ];
   const widthCaches = committedHistoryCaches.get(state) ?? [];
   const cached = cacheable
@@ -1291,7 +1301,9 @@ export function buildMessageLines(
     erroredToolCallIds = withPendingErroredToolCalls(committedErroredToolCallIds, state.pendingAI);
   }
 
-  if (startMessageIndex === 0 && isActiveConversationLoading(state)) {
+  // In the chat, like the older-history spinner, only once the open has taken a moment.
+  if (startMessageIndex === 0 && isActiveConversationLoading(state)
+      && (!chatView || Date.now() - state.conversationLoading!.startedAt >= CHAT_HISTORY_LOADING_DELAY_MS)) {
     pushLine(
       `  ${theme.dim}${conversationLoadingSpinnerText(state.conversationLoading!.startedAt)}${theme.reset}`,
       state,

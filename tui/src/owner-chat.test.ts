@@ -6,7 +6,7 @@ import { createPendingAI, type Message, type MessageMetadata, type UserMessage }
 import { handleFocusedKey } from "./focus";
 import { beginOptimisticConversation } from "./events/conversations";
 import { parseInput } from "./input";
-import { stripAnsi } from "./historycursor";
+import { applyHistoryAction, stripAnsi } from "./historycursor";
 import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
 import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from "./presence";
 import type { ClientPresenceCommand } from "./protocol";
@@ -333,6 +333,22 @@ describe("the chat view", () => {
     expect(shown[bubble + 1]!.trim()).toBe("via WhatsApp | Mom");
     const dm = shown.findIndex(row => row.includes("are you there?"));
     expect(shown[dm + 1]!.trim()).toBe("via Discord/paramount | DM");
+  });
+
+  test("an old reply to his relayed message (stamped a reply to him) shows under that message, not alone", () => {
+    const relayed = (text: string) => user(text, { kind: "external_notification" });
+    const dm = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nmove my gym to 6pm tomorrow\n[msg:5]\n\nAction: answer on Discord.";
+    const state = chatState();
+    // Before replies went through send_user_message, such a turn's answer was stamped his reply.
+    state.messages.push(user("hi"), reply("hello", true), relayed(dm), reply("Done on Discord: gym moved to 6pm.", true));
+    const shown = rows(state);
+    const question = shown.findIndex(row => row.includes("move my gym to 6pm tomorrow"));
+    expect(question).toBeGreaterThan(shown.findIndex(row => row.includes("hello")));
+    expect(question).toBeLessThan(shown.findIndex(row => row.includes("Done on Discord")));
+    // Answered where it came from (stamped quiet), it stays out.
+    const quiet = chatState();
+    quiet.messages.push(user("hi"), reply("hello", true), relayed(dm), reply("Done on Discord: gym moved to 6pm.", false));
+    expect(rows(quiet).some(row => row.includes("move my gym"))).toBe(false);
   });
 
   test("his stopped turn keeps its Interrupted under his message after he sends again", () => {
@@ -782,6 +798,35 @@ describe("switching views keeps the place", () => {
   });
 });
 
+describe("switching views with the cursor on screen", () => {
+  test("from the bottom of the chat the cursor's row stays where it is on screen, and coming back lands on the same place", () => {
+    const state = chatState();
+    for (let block = 1; block <= 4; block++) {
+      state.messages.push(user(`owner message #${block}`), reply(`answer #${block}`, true));
+      for (let quiet = 1; quiet <= 3; quiet++) state.messages.push(wake(`quiet b${block} q${quiet}`), reply(`quiet result b${block} q${quiet}`, false));
+    }
+    state.layout.messageAreaHeight = 12;
+    const all = () => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+    const viewStart = () => Math.max(0, all().length - state.layout.messageAreaHeight - state.scrollOffset);
+    state.layout.totalLines = all().length;
+    focusHistory(state);
+    state.vim.mode = "normal";
+    // At the bottom, the cursor a few rows up on his message #4.
+    state.historyCursor = { row: all().findIndex(line => line.includes("owner message #4")), col: 0 };
+    const screenRow = state.historyCursor.row - viewStart();
+    expect(screenRow).toBeGreaterThanOrEqual(0);
+
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    expect(all()[state.historyCursor.row]).toContain("owner message #4");
+    expect(state.historyCursor.row - viewStart()).toBe(screenRow);
+
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    expect(chatViewActive(state)).toBe(true);
+    expect(all()[state.historyCursor.row]).toContain("owner message #4");
+    expect(state.historyCursor.row - viewStart()).toBe(screenRow);
+  });
+});
+
 describe("a reply lands where he reads it", () => {
   function place(state: RenderState, previousScrollOffset: number) {
     const { lines, lineAnchors, messageBounds } = buildMessageLines(state, 100);
@@ -803,6 +848,28 @@ describe("a reply lands where he reads it", () => {
     state.messages[3] = longReply();
     state.scrollOffset = 0;
     expect(place(state, 0).top).toBeNull();
+  });
+
+  const longSend = () => at(sent(Array.from({ length: 30 }, (_, i) => `Step ${i + 1} of the plan.`).join("\n\n")), 5_000);
+
+  test("a sent message taller than the pane opens at its first row too, while its turn still runs and after", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), sent("hello"), reply("work log", false));
+    expect(place(state, 0).top).toBeNull();
+    // The turn sends it and goes on (its work hidden behind Working).
+    state.messages.push(user("plan my week"), longSend());
+    state.pendingAI = createPendingAI(6_000, MODEL);
+    state.pendingAI.blocks.push({ type: "text", text: "Sent it; noting the plan." });
+    const live = place(state, 0);
+    expect(live.top).not.toBeNull();
+    expect(live.lines[live.top!]).toBe("Step 1 of the plan.");
+    // It stays there for the rest of the turn and once the turn ends.
+    const still = place(state, state.scrollOffset);
+    expect(still.lines[still.top!]).toBe("Step 1 of the plan.");
+    state.pendingAI = null;
+    state.messages.push(reply("Sent it; noting the plan.", false, 6_000));
+    const ended = place(state, state.scrollOffset);
+    expect(ended.lines[ended.top!]).toBe("Step 1 of the plan.");
   });
 
   test("one that fits follows the bottom; scrolled up, nothing moves", () => {
@@ -1547,5 +1614,35 @@ describe("his replies", () => {
       expect(quote).toMatch(/^ +▎ Chat {2}Chapters 3 and 4\.$/);
       expect(quote.length).toBe(shown[bubble]!.length);
     }
+  });
+});
+
+describe("reply navigation in the chat", () => {
+  test("[ and ] stop on sent messages, which are the replies now", () => {
+    const state = chatState();
+    state.messages = [
+      user("first question"), sent("Reply one."), reply("work log one", false),
+      wake("mail sweep"), reply("quiet", false),
+      user("second question"), sent("Reply two."), reply("work log two", false),
+    ];
+    const built = buildMessageLines(state, 100);
+    state.historyLines = built.lines;
+    state.historyWrapContinuation = built.wrapContinuation;
+    state.historyWrapJoiners = built.wrapJoiners;
+    state.historyCopyLines = built.copyLines;
+    state.historyMessageBounds = built.messageBounds;
+    state.historyLineAnchors = built.lineAnchors;
+    state.layout.totalLines = built.lines.length;
+    state.layout.messageAreaHeight = built.lines.length;
+    focusHistory(state);
+    state.vim.mode = "normal";
+    const rowOf = (text: string) => built.lines.findIndex(line => stripAnsi(line).includes(text));
+    state.historyCursor = { row: built.lines.length - 1, col: 0 };
+    applyHistoryAction("history_prev_ai_message", state);
+    expect(state.historyCursor.row).toBe(rowOf("Reply two."));
+    applyHistoryAction("history_prev_ai_message", state);
+    expect(state.historyCursor.row).toBe(rowOf("Reply one."));
+    applyHistoryAction("history_next_ai_message", state);
+    expect(state.historyCursor.row).toBe(rowOf("Reply two."));
   });
 });

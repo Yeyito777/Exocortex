@@ -30,7 +30,7 @@ import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { steersInstantly } from "./queue";
 import { renderPromptSeparator } from "./chatreply";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
-import { buildMessageLines, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { buildMessageLines, olderHistoryUnloaded, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptline";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
@@ -125,6 +125,7 @@ interface HistoryRenderCacheEntry {
   clock: RenderState["clock"];
   /** Finish times say "yesterday"/dates relative to the local day. */
   metadataDay: string;
+  olderHistoryUnloaded: boolean;
   toolRegistryRef: RenderState["toolRegistry"];
   externalToolStylesRef: RenderState["externalToolStyles"];
   themeName: string;
@@ -180,6 +181,7 @@ function canReuseHistoryRender(
     && cached.showDiagnostics === state.showDiagnostics
     && cached.clock === state.clock
     && cached.metadataDay === localDayKey(Date.now())
+    && cached.olderHistoryUnloaded === olderHistoryUnloaded(state)
     && cached.toolRegistryRef === state.toolRegistry
     && cached.externalToolStylesRef === state.externalToolStyles
     && cached.themeName === theme.name
@@ -331,6 +333,7 @@ function getHistoryRender(
     showDiagnostics: state.showDiagnostics,
     clock: state.clock,
     metadataDay: localDayKey(Date.now()),
+    olderHistoryUnloaded: olderHistoryUnloaded(state),
     toolRegistryRef: state.toolRegistry,
     externalToolStylesRef: state.externalToolStyles,
     themeName: theme.name,

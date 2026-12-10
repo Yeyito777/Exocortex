@@ -435,12 +435,16 @@ function planChat(
   // Only his own words are his bubbles: an automated prompt (a wake, another
   // conversation's message, a restart's replay note) never shows, even when
   // the turn it starts ends as his reply.
+  // His relayed messages (Discord, WhatsApp) are answered where they came from:
+  // they show only above an old reply to one, stamped his reply (below).
+  const relayed = (msg: Message) => msg.role === "user" && ownerRelayedText(msg.text, msg.metadata) !== null;
   for (let index = start; index < count; index++) {
     const msg = messages[index]!;
-    if (msg.role === "user" && !isOwnerPrompt(msg.text, msg.metadata)) hideAt(index);
+    if (msg.role === "user" && !isOwnerPrompt(msg.text, msg.metadata) && !relayed(msg)) hideAt(index);
   }
   // Turns, newest first: [from, to) from a user message to the next.
   const live = pending ? liveTurnStart(messages, start) : count;
+  for (let index = live; index < count; index++) if (relayed(messages[index]!)) hideAt(index);
   if (pending) {
     const answersOwner = liveTurnAwaitsOwner(messages, startsTranscript && start === 0);
     if (!answersOwner) hide(live, count);
@@ -462,6 +466,7 @@ function planChat(
     }
     const head = messages[from]!;
     const ownerHead = head.role === "user" && isOwnerPrompt(head.text, head.metadata);
+    if (relayed(head) && stamp !== true) hideAt(from);
     // A quiet turn's unstamped predecessors without an owner's prompt belong to its run.
     quiet = stamp === false || (quiet && stamp === undefined && !ownerHead);
     // His own message always shows: a turn that answered it with a message or a reaction is quiet work.

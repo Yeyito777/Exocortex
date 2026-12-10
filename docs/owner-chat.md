@@ -343,7 +343,17 @@ Four depths, each a superset of the one before:
   pages' bytes, so one round trip fills the pane and a cached copy paints
   whole. A copy still too short holds the previous frame for its next page,
   as an open's answer does (`main.ts` `holdOpeningUntilFilled`). The history
-  cursor starts on the newest row of the conversation opened.
+  cursor starts on the newest row of the conversation opened. Its
+  "Loading conversation" spinner waits 500 ms too, and while older pages are
+  still to come the oldest loaded message gets no day row (where its day
+  starts is not known yet).
+- `[` / `]` stop on sent messages (the replies), and a sent message taller
+  than the pane lands at its first row, also while its turn goes on.
+- A relayed message of his (Discord, WhatsApp) shows only above an old reply
+  to it that was stamped his reply (before send_user_message); otherwise it
+  is answered where it came from and stays out.
+- A view switch with the history cursor on screen keeps the cursor's row
+  where it is on screen, also from the bottom.
 - Switching views (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeps the place: a top row
   or cursor in work the new view folds away lands on the nearest row it
   still shows, after it, else before it (`chatscroll.ts`

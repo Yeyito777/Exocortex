@@ -79,13 +79,37 @@ function promptStartBefore(messageBounds: MessageBound[], assistantIndex: number
   return null;
 }
 
-/** Locate the final rendered text block of the latest assistant message. */
+/** Rows of a sent message's bubble (its quote row and text), owned by the message. */
+function sentMessageRows(lineAnchors: RenderLineAnchor[], bound: MessageBound): (RenderedTextRows & { owner: object }) | null {
+  let start = -1;
+  let end = -1;
+  let owner: object | null = null;
+  for (let row = bound.contentStart; row < bound.contentEnd; row++) {
+    const anchor = lineAnchors[row];
+    if (anchor?.segment !== "sent_quote" && anchor?.segment !== "sent_message") continue;
+    if (start === -1) start = row;
+    end = row + 1;
+    owner = anchor.owner as object;
+  }
+  return owner && end > start ? { start, end, owner } : null;
+}
+
+/**
+ * Locate the latest reply: the final rendered text block of the latest
+ * assistant message, or a later sent message (in the chat, the replies are
+ * what send_user_message sent).
+ */
 function latestAssistantFinalTextBlockRows(
   lineAnchors: RenderLineAnchor[],
   messageBounds: MessageBound[],
 ): RenderedTextBlockRows | null {
   for (let boundIndex = messageBounds.length - 1; boundIndex >= 0; boundIndex--) {
     const bound = messageBounds[boundIndex];
+    if (bound.role === "system") {
+      const sent = sentMessageRows(lineAnchors, bound);
+      if (sent) return { ...sent, promptStart: promptStartBefore(messageBounds, boundIndex) };
+      continue;
+    }
     if (bound.role !== "assistant") continue;
 
     let finalOwner: object | null = null;
@@ -265,23 +289,30 @@ export function applyChatConversationScroll(
   let placedResponse: PlacedRows | null = null;
   let placementMode: FinalResponseViewportMode | null = null;
 
+  const latestResponse = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
+  // The chat shows a reply only once it is in: one taller than the pane opens
+  // at its first row, as he would have read it streaming in. A sent message
+  // lands while its turn goes on.
+  const landedTall = landed && latestResponse !== null && previousScrollOffset === 0
+    && measureResponseHeight(latestResponse.start, latestResponse.end) > viewportHeight;
+  const sentStillPlaced = retainedViewport !== null && latestResponse?.owner === retainedViewport.owner;
+
   if (pending) {
     // Any in-flight turn supersedes the completed response placement. It earns a
     // retained viewport only while its final text is still being followed.
     if (response && (update.state?.mode === "following" || update.state?.mode === "anchored")) {
       placedResponse = { ...response, owner: block!, fromPrompt: false };
       placementMode = update.state.mode;
+    } else if (chatViewActive(state) && (landedTall || sentStillPlaced)) {
+      placedResponse = replyRows(latestResponse!);
+      placementMode = landedTall ? "anchored" : retainedViewport!.mode;
     }
   } else if (restore.handled) {
     placedResponse = restore.response;
     placementMode = restore.mode;
   } else {
-    const latestResponse = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
-    if (landed && latestResponse && previousScrollOffset === 0
-      && measureResponseHeight(latestResponse.start, latestResponse.end) > viewportHeight) {
-      // The chat shows a reply only once it is in: one taller than the pane
-      // opens at its first row, as he would have read it streaming in.
-      placedResponse = replyRows(latestResponse);
+    if (landedTall) {
+      placedResponse = replyRows(latestResponse!);
       placementMode = "anchored";
     } else if (retainedViewport && latestResponse?.owner === retainedViewport.owner) {
       placedResponse = retainedViewport.fromPrompt ? openedTurnRows(latestResponse) : replyRows(latestResponse);

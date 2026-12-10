@@ -125,3 +125,47 @@ describe("the history cursor across an open", () => {
     expect(state.historyCursor.row).toBeGreaterThanOrEqual(lines.findIndex(line => line.includes("answer 11")));
   });
 });
+
+describe("day rows while older pages are still to come", () => {
+  test("the oldest loaded message gets no day row until the page before it shows where its day starts", () => {
+    const state = chat();
+    const morning = Date.now() - 3_600_000;
+    state.messages = [user("what's the balance?", morning), reply("About $2,319.", true, morning + 1_000)];
+    state.historyHasOlder = true;
+    state.historyStartIndex = 40;
+    renderSilently(state);
+    expect(visibleRows(state).some(row => row.trim() === "Today")).toBe(false);
+
+    // The older page is the same day: still no row above the first message.
+    state.messages = [user("morning check", morning - 60_000), reply("All fine.", true, morning - 50_000), ...state.messages];
+    state.historyStartIndex = 38;
+    renderSilently(state);
+    expect(visibleRows(state).some(row => row.trim() === "Today")).toBe(false);
+
+    // The start of the history: the day row is above the first message.
+    state.historyHasOlder = false;
+    state.historyStartIndex = 0;
+    renderSilently(state);
+    const rows = visibleRows(state);
+    const today = rows.findIndex(row => row.trim() === "Today");
+    expect(today).toBeGreaterThanOrEqual(0);
+    expect(today).toBeLessThan(rows.findIndex(row => row.includes("morning check")));
+  });
+});
+
+describe("opening a chat not loaded yet", () => {
+  test("its loading spinner waits 500 ms like the older-history one; the messages view shows it at once", () => {
+    const state = chat();
+    state.conversationLoading = { convId: state.convId!, startedAt: Date.now() };
+    renderSilently(state);
+    expect(visibleRows(state).some(row => row.includes("Loading conversation"))).toBe(false);
+    state.conversationLoading = { convId: state.convId!, startedAt: Date.now() - 600 };
+    renderSilently(state);
+    expect(visibleRows(state).some(row => row.includes("Loading conversation"))).toBe(true);
+
+    const other = chat(false);
+    other.conversationLoading = { convId: other.convId!, startedAt: Date.now() };
+    renderSilently(other);
+    expect(visibleRows(other).some(row => row.includes("Loading conversation"))).toBe(true);
+  });
+});
