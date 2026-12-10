@@ -540,6 +540,22 @@ describe("the chat view", () => {
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 
+  test("a narrow chat metadata row drops the model, then the time working, before the clock", () => {
+    const at = Date.parse("2026-12-09T13:17:00Z");
+    const opts = { now: at + 60_000, timeZone: "America/Toronto" };
+    const reply = { startedAt: at - 394_000, endedAt: at, model: "claude-opus-5-5", tokens: 9 };
+    const row = (width: number, extra = {}) => renderChatMetadata(reply, { ...opts, width, ...extra }).map(stripAnsi)[0];
+    expect(row(28)).toBe("  Opus 5.5 | 6m 34s | 8:17am");
+    expect(row(27)).toBe("  6m 34s | 8:17am");
+    expect(row(17)).toBe("  6m 34s | 8:17am");
+    expect(row(16)).toBe("  8:17am");
+    const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
+    const sent = (width: number) => renderChatMetadata(sentEntry, { ...opts, width, sent: { route: "phone", workStartedAt: at - 125_000 } }).map(stripAnsi)[0];
+    expect(sent(37)).toBe("  ↗ Opus 5.5 | 2m 5s | 8:17am | phone");
+    expect(sent(36)).toBe("  ↗ 2m 5s | 8:17am | phone");
+    expect(sent(25)).toBe("  ↗ 8:17am | phone");
+  });
+
   test("a sent message's turn starts at its first work, or at the prompt when none is in", () => {
     const messages: Message[] = [
       user("x"),

@@ -192,7 +192,8 @@ Four depths, each a superset of the one before:
   timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
   Model names everywhere are written the way their makers write them:
   `Opus 5.5`, `GPT-5.4`, `DeepSeek V4 Pro`, `Gemini 3 Pro`
-  (`shared/src/model-display.ts`).
+  (`shared/src/model-display.ts`). Short of room the row drops the model,
+  then the time working; the clock stays.
   The clock has no day: a centred dim day row (`Today`, `Yesterday`, the
   weekday within the week, `Dec 8`, `Dec 8 2025`), a blank row on each side,
   leads the first shown message of each local day, the top of the loaded

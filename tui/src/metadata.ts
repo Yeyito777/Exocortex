@@ -7,7 +7,7 @@
 
 import { formatModelDisplayName, type MessageMetadata } from "./messages";
 import { theme } from "./theme";
-import { truncateToWidth } from "./textwidth";
+import { truncateToWidth, visibleLength } from "./textwidth";
 import type { ClockFormat } from "./clock";
 import { generationTokensPerSecond } from "@exocortex/shared/generation-throughput";
 
@@ -215,21 +215,28 @@ export function renderChatMetadata(
 ): string[] {
   if (!metadata) return [];
   const now = options.now ?? Date.now();
-  const parts = [chatModelName(metadata.model)];
+  let duration: string | null = null;
+  const rest: string[] = [];
   if (options.sent) {
     const sentAt = metadata.startedAt;
     const from = options.sent.workStartedAt;
-    if (from != null && from <= sentAt) parts.push(formatDuration(sentAt - from));
-    if (Number.isFinite(sentAt)) parts.push(formatClockTime(sentAt, options.timeZone, options.clock));
-    if (options.sent.route === "phone") parts.push("phone");
+    if (from != null && from <= sentAt) duration = formatDuration(sentAt - from);
+    if (Number.isFinite(sentAt)) rest.push(formatClockTime(sentAt, options.timeZone, options.clock));
+    if (options.sent.route === "phone") rest.push("phone");
   } else {
     const end = options.active ? now : metadata.endedAt ?? now;
     // The turn's own time, not the run's work timer (which carries on across chained turns).
-    parts.push(formatDuration(end - metadata.startedAt));
+    duration = formatDuration(end - metadata.startedAt);
     if (!options.active && typeof metadata.endedAt === "number" && Number.isFinite(metadata.endedAt)) {
-      parts.push(formatClockTime(metadata.endedAt, options.timeZone, options.clock));
+      rest.push(formatClockTime(metadata.endedAt, options.timeZone, options.clock));
     }
   }
-  const line = truncateToWidth(`  ${options.sent ? "↗ " : ""}${parts.join(" | ")}`, options.width ?? Infinity);
+  // Short of room the model goes first, then the time working: the clock stays.
+  const lead = `  ${options.sent ? "↗ " : ""}`;
+  const width = options.width ?? Infinity;
+  const withDuration = duration ? [duration, ...rest] : rest;
+  const choices = [[chatModelName(metadata.model), ...withDuration], withDuration, rest].filter(parts => parts.length > 0);
+  const fits = choices.find(parts => visibleLength(lead + parts.join(" | ")) <= width) ?? choices.at(-1) ?? [];
+  const line = truncateToWidth(lead + fits.join(" | "), width);
   return [`${theme.dim}${line}${theme.reset}`];
 }
