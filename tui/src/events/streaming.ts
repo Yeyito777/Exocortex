@@ -376,12 +376,16 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
   // snapshot wins that race, the later live event describes a user turn that is
   // already rendered. Reconcile by the daemon-owned queue identity rather than
   // text: repeated text is a valid pair of distinct user turns.
-  const alreadyCanonical = state.messages.some(message => message.role === "user" && (
+  const canonical = state.messages.find(message => message.role === "user" && (
     event.queueId
       ? message.metadata?.queueEntryId === event.queueId
       : typeof event.startedAt === "number" && message.metadata?.startedAt === event.startedAt
   ));
-  if (alreadyCanonical) {
+  if (canonical) {
+    // His optimistic copy learns its chat id, so a reaction finds it before history reloads.
+    if (event.messageId && canonical.metadata && !canonical.metadata.messageId) {
+      canonical.metadata = { ...canonical.metadata, messageId: event.messageId };
+    }
     // The sender's own echo carries no queueId; a text match there could only
     // hit an unrelated queued copy of the same prompt.
     if (event.queueId) removeLocalQueueEntry(state, event.convId, event.text, event.queueId);
@@ -402,6 +406,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
     : null;
   if (metadata && event.queueId) metadata.queueEntryId = event.queueId;
   if (metadata && event.automation) metadata.automation = { ...event.automation };
+  if (metadata && event.messageId) metadata.messageId = event.messageId;
   state.messages.push({
     role: "user",
     text: event.text,

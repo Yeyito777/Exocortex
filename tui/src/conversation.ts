@@ -35,6 +35,7 @@ import {
   renderBlockCached,
   renderSystemMessage,
   renderUserMessageCached,
+  userBubbleMaxWidth,
   userMessageFlowMetadataCached,
   type UserMessageFlowDocument,
   type UserMessageFlowCursor,
@@ -528,7 +529,8 @@ function quoteRow(quote: MessageQuote, agentName: string, width: number): string
   const author = quote.author === "owner" ? "you" : agentName;
   const bar = quote.author === "owner" ? theme.accent : theme.muted;
   const head = `  ${bar}▎${theme.reset}${theme.muted} ${author}  `;
-  const room = Math.max(1, width - 2 - termWidth(`▎ ${author}  `));
+  // Within a bubble's width, as messaging apps keep a quote inside the reply.
+  const room = Math.max(1, userBubbleMaxWidth(width) - termWidth(`▎ ${author}  `));
   const excerpt = truncateToWidth(sanitizeUntrustedText(plainExcerpt(quote.excerpt)) || "(earlier message)", room);
   return `${head}${excerpt}${theme.reset}`;
 }
@@ -536,7 +538,8 @@ function quoteRow(quote: MessageQuote, agentName: string, width: number): string
 /** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's right edge. */
 function reactionChip(emoji: string, bubble: readonly string[]): string {
   const right = Math.max(0, ...bubble.map(line => visibleLength(line)));
-  const chip = ` ${emoji} `;
+  // Its base emoji: terminals draw a skin tone as a separate swatch.
+  const chip = ` ${emoji.replace(/[\u{1F3FB}-\u{1F3FF}]/gu, "") || emoji} `;
   const pad = Math.max(2, right - termWidth(chip));
   return `${" ".repeat(pad)}${theme.automatedUserBg}${chip}${theme.reset}`;
 }

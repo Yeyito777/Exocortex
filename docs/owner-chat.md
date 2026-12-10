@@ -113,7 +113,8 @@ react_to_message(message_id: string, emoji: string)
   reads it, with an id line `[msg:k3f9a]` (5 base-36 characters; stored in the
   content and in `metadata.messageId`). Relayed notifications keep their own
   Discord/WhatsApp `[msg:…]`, which the tools don't take. Views never show it: the display
-  projection, the `user_message` echo and titles strip it. A steer gets the id
+  projection, the `user_message` echo (which names it in `messageId`, so a
+  live client can put a reaction on it) and titles strip it. A steer gets the id
   its queue entry seeds, so what Claude Code took and the stored message agree
   (`owner-chat.ts` `ownerChatPrompt`). A send's result names its own id.
 - **reply_to** names one of his chat messages or one the agent sent; the sent entry keeps a snapshot, `sent.replyTo = {id, author, excerpt
@@ -122,7 +123,9 @@ react_to_message(message_id: string, emoji: string)
 - **react_to_message** reacts to one of his messages: a display-only system
   entry `kind: "reaction"`, `reaction = {emoji, target}`, its text
   `reacted 👍 to "…"` (what clients that don't know the kind show). A second
-  reaction to the same message replaces the first in every view.
+  reaction to the same message replaces the first in every view. A reaction
+  is not a new message: it marks nothing unread, doesn't ping and isn't
+  counted in the new-message row.
 
 - Allowed in any turn of a top-level, non-app conversation (owner turns too:
   progress on a long job he walked away from).
@@ -199,8 +202,8 @@ Four depths, each a superset of the one before:
 - `tui.showAllMessages` saves Chat vs Messages like `tui.showTurnWork`.
 - Chat view, messages to him: a reply and a sent message carry the same one
   dim row under them, the model, the time working and the clock:
-  `Opus-5.5 | 6m 34s | 8:17am`. A sent message reads `↗ Opus-5.5 | 2m 5s |
-  8:29am | phone` (`| phone` when pushed, `| phone failed` when he was away
+  `Opus-5.5 | 6m 34s | 8:17am`. A sent message reads `Opus-5.5 | 2m 5s |
+  8:29am | phone`, no `↗` (in Chat every agent message is a send) (`| phone` when pushed, `| phone failed` when he was away
   and the push failed), its time from its turn's start (or his message, when
   he joined the turn later) to the send. A reply's time, and its Working row's,
   is how long he waited: from his oldest message the turn answers, or the
@@ -230,12 +233,13 @@ Four depths, each a superset of the one before:
   the glyph in the sidebar's sleeping yellow.
 - Chat view, a reply (`reply_to`) has one dim quote row right above it,
   `▎ you  <excerpt…>`, the bar in the quoted author's colour (the agent's own
-  messages show the conversation's name), always one row. A reaction is a chip
-  ` 👍 ` under his bubble at its right edge, on the muted bubble background,
-  never a row of its own (every view). A turn the tools answered is quiet: its
+  messages show the conversation's name), always one row, no wider than a
+  bubble. A reaction is a chip ` 👍 ` under his bubble at its right edge, on
+  the muted bubble background, never a row of its own (every view); a
+  skin-toned emoji draws as its base emoji (terminals split the tone off). A turn the tools answered is quiet: its
   final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
-  its text left-aligned inside (every view). A sent message's `↗` row closes
+  its text left-aligned inside (every view). A sent message's row closes
   it: what follows stands one blank row below.
 - Chat view, only his own words are his bubbles: an automated prompt (a wake,
   another conversation's message, a restart's replay note) never shows, even
@@ -354,7 +358,8 @@ Four depths, each a superset of the one before:
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.
 - `ConversationSummary.ownerChat?: true` (live, not persisted).
-- `conversation_updated.ownerMessage?: true` when a message was sent;
+- `conversation_updated.ownerMessage?: true` when a message was sent (not a reaction);
+- `user_message.messageId?` names his chat message's id;
   `conversation_updated.ownerReply?: true` when a turn ended as his reply.
 - Config `ownerMessages { enabled?, push?: { command: string[], timeoutMs? }, awayAfterMs? }`;
   `enabled: false` turns it all off (no stamps, no tool, no chat view).

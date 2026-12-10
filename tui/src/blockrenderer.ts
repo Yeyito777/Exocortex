@@ -712,7 +712,7 @@ function userMessageFlowEnd(document: UserMessageFlowDocument): UserMessageFlowC
 }
 
 /** The widest a bubble gets (padding included): ~70% of the pane, never past its right margin. */
-function userBubbleMaxWidth(cols: number): number {
+export function userBubbleMaxWidth(cols: number): number {
   return Math.max(1, Math.min(cols - USER_BUBBLE_MARGIN - 1, Math.round(cols * USER_BUBBLE_MAX_SHARE)));
 }
 

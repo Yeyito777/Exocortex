@@ -198,7 +198,8 @@ export function chatModelName(model: string): string {
  * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
  * `Opus-5.5 | 6m 34s | 8:17am`, the clock without its day (the day rows above carry it). A reply's time working is its turn's
  * duration and the clock its finish; a sent message (`sent`) reads
- * `↗ Opus-5.5 | 2m 5s | 8:29am | phone`, its time working from its turn's start
+ * `Opus-5.5 | 2m 5s | 8:29am | phone` (every agent message in Chat is a send,
+ * so no `↗` marks it), its time working from its turn's start
  * (`workStartedAt`, left out when unknown) to the send.
  */
 export function renderChatMetadata(
@@ -233,7 +234,7 @@ export function renderChatMetadata(
     }
   }
   // Short of room the model goes first, then the time working: the clock stays.
-  const lead = `  ${options.sent ? "↗ " : ""}`;
+  const lead = "  ";
   const width = options.width ?? Infinity;
   const withDuration = duration ? [duration, ...rest] : rest;
   const choices = [[chatModelName(metadata.model), ...withDuration], withDuration, rest].filter(parts => parts.length > 0);

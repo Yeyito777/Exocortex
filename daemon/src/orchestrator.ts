@@ -834,6 +834,7 @@ async function orchestrateAdmittedAssistantTurn(
       images: imagesForEcho(admittedImages),
       ...(options.queueEntryId ? { queueId: options.queueEntryId } : {}),
       ...(automation ? { automation } : {}),
+      ...(acceptedUserMessage?.metadata?.messageId ? { messageId: acceptedUserMessage.metadata.messageId } : {}),
     });
   }
   let persistedTurnMessageCount = 0;
@@ -1242,16 +1243,21 @@ async function orchestrateAdmittedAssistantTurn(
     ...liveConv.messages,
     ...interleaveTranscriptMarkers(completedDisplayMessages(), transcriptMarkers).slice(persistedTurnMessageCount),
   ];
-  /** A display-only entry of this turn (a sent message, a reaction), after the call that made it. */
-  const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, toolCallId: string | undefined): void => {
+  /**
+   * A display-only entry of this turn (a sent message, a reaction), after the
+   * call that made it. A message is new: it marks the conversation unread
+   * unless a client is viewing it and pings (`ownerMessage`). A reaction is
+   * not a new message: it only shows on his.
+   */
+  const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, toolCallId: string | undefined, message = true): void => {
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,
       message: { role: "system", content: text, metadata },
       ...(toolCallId ? { afterToolResult: toolCallId } : {}),
     });
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", metadata });
-    if (!server.hasSubscribers(convId)) convStore.markUnread(convId);
-    broadcastConversationUpdated(server, convId, undefined, false, { ownerMessage: true });
+    if (message && !server.hasSubscribers(convId)) convStore.markUnread(convId);
+    broadcastConversationUpdated(server, convId, undefined, false, message ? { ownerMessage: true } : {});
   };
   /**
    * send_user_message: a display-only entry in this turn's transcript, shown
@@ -1292,7 +1298,7 @@ async function orchestrateAdmittedAssistantTurn(
     log("info", `orchestrator: ${convId} sent the owner a message ${id} (${route}${target ? `, reply to ${target.id}` : ""}${pushError ? `, push failed: ${pushError}` : ""})`);
     return { route, id, ...(pushError ? { pushError } : {}) };
   };
-  /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed. */
+  /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed, marks nothing unread and doesn't ping. */
   const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget> => {
     const target = findChatTarget(transcriptSoFar(), reaction.messageId, true);
     if (!target) return { unknownTarget: reaction.messageId };
@@ -1302,7 +1308,7 @@ async function orchestrateAdmittedAssistantTurn(
       kind: REACTION_KIND,
       reaction: { emoji: reaction.emoji, target },
     };
-    addOwnerChatEntry(`reacted ${reaction.emoji} to "${target.excerpt}"`, metadata, reaction.toolCallId);
+    addOwnerChatEntry(`reacted ${reaction.emoji} to "${target.excerpt}"`, metadata, reaction.toolCallId, false);
     log("info", `orchestrator: ${convId} reacted ${reaction.emoji} to ${target.id}`);
     return {};
   };
@@ -2020,6 +2026,7 @@ async function orchestrateAdmittedAssistantTurn(
           images: imagesForEcho(qm.images),
           queueId: qm.id,
           ...(qm.automation ? { automation: qm.automation } : {}),
+          ...(storedUser.metadata?.messageId ? { messageId: storedUser.metadata.messageId } : {}),
         });
       }
       inlineSleepWoken = false;

@@ -87,7 +87,9 @@ describe("the chat view", () => {
     expect(shows(state, "what's due this week?")).toBe(true);
     expect(shows(state, "MAT137 problem set on Friday.")).toBe(true);
     expect(shows(state, "Your CSC110 midterm grade is up: 84.")).toBe(true);
-    expect(rows(state).some(row => row.startsWith("  ↗ "))).toBe(true);
+    const shown = rows(state);
+    expect(shown[shown.findIndex(row => row.includes("Your CSC110 midterm grade is up: 84.")) + 1]).toMatch(/^  GPT-6-Astra \| /);
+    expect(shown.some(row => row.includes("↗"))).toBe(false);
     expect(shows(state, "Archived 3 newsletters.")).toBe(false);
     expect(shows(state, "Told him about the grade.")).toBe(false);
     expect(shows(state, "mail sweep")).toBe(false);
@@ -107,7 +109,7 @@ describe("the chat view", () => {
   test("a message pushed to his phone says so under it", () => {
     const state = chatState();
     state.messages.push(wake("watch"), sent("Package delivered.", "phone"), reply("done", false));
-    expect(rows(state).some(row => row.startsWith("  ↗ ") && row.endsWith(" | phone"))).toBe(true);
+    expect(rows(state).some(row => row.startsWith("  GPT-6-Astra | ") && row.endsWith(" | phone"))).toBe(true);
   });
 
   test("errors stay in view inside quiet work", () => {
@@ -445,7 +447,7 @@ describe("the chat view", () => {
     const replyAt = all.findIndex(row => row.includes("PS8 Friday."));
     expect(all[replyAt + 1]).toMatch(/^  GPT-6-Astra \| 6m 34s \| (yesterday )?\d{1,2}:\d{2}(am|pm)$/);
     const sentAt = all.findIndex(row => row.includes("84 on the midterm."));
-    expect(all[sentAt + 1]).toMatch(/^  ↗ GPT-6-Astra \| 2m 5s \| (yesterday )?\d{1,2}:\d{2}(am|pm) \| phone$/);
+    expect(all[sentAt + 1]).toMatch(/^  GPT-6-Astra \| 2m 5s \| (yesterday )?\d{1,2}:\d{2}(am|pm) \| phone$/);
     expect(all.some(row => row.includes("tokens/s"))).toBe(false);
 
     handleFocusedKey({ type: "ctrl-o" }, state);
@@ -454,13 +456,14 @@ describe("the chat view", () => {
     expect(messages[messages.findIndex(row => row.includes("84 on the midterm.")) + 1]).toMatch(/^  ↗ (yesterday )?\d{1,2}:\d{2}(am|pm) · phone$/);
   });
 
-  test("a sent message stands apart from what follows it: one blank row after its ↗ row", () => {
+  test("a sent message stands apart from what follows it: one blank row after its row", () => {
     const plain = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
     const state = chatState();
     state.messages.push(user("book it"), sent("Booked: Copa, seat 14C."), reply("Done: booked Copa 14C.", true));
     for (const view of ["chat", "messages"]) {
       const all = plain(state);
-      const arrow = all.findIndex(row => row.startsWith("  ↗ "));
+      const arrow = all.findIndex(row => row.includes("Booked: Copa, seat 14C.")) + 1;
+      expect(all[arrow]).toMatch(view === "chat" ? /^  GPT-6-Astra \| / : /^  ↗ /);
       expect([view, all[arrow + 1]]).toEqual([view, ""]);
       expect([view, all[arrow + 2]]).toEqual([view, expect.stringContaining("Done: booked Copa 14C.")]);
       handleFocusedKey({ type: "ctrl-o" }, state);
@@ -469,7 +472,7 @@ describe("the chat view", () => {
     const two = chatState();
     two.messages.push(wake("w"), sent("one"), sent("two"), reply("q", false));
     const all = plain(two);
-    const first = all.findIndex(row => row.startsWith("  ↗ "));
+    const first = all.findIndex(row => row.trim() === "one") + 1;
     expect(all.slice(first + 1, first + 3)).toEqual(["", expect.stringContaining("two")]);
   });
 
@@ -583,11 +586,11 @@ describe("the chat view", () => {
     // A turn chained after another: its own time, not the run's work timer.
     expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus-5.5 | 6m 34s | 8:17am"]);
     const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 2m 5s | 8:17am"]);
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 8:17am | phone"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  Opus-5.5 | 2m 5s | 8:17am"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  Opus-5.5 | 8:17am | phone"]);
     // A push to his phone that failed: still in the chat, but not the plain terminal row.
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", pushFailed: true, workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 8:17am | phone failed"]);
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 8:17am"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", pushFailed: true, workStartedAt: null } }).map(stripAnsi)).toEqual(["  Opus-5.5 | 8:17am | phone failed"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "chat", workStartedAt: null } }).map(stripAnsi)).toEqual(["  Opus-5.5 | 8:17am"]);
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 
@@ -636,7 +639,7 @@ describe("the chat view", () => {
     } finally {
       Date.now = realNow;
     }
-    expect(rows(joined)).toContain("  ↗ GPT-6-Astra | 7s | " + rows(joined).find(row => row.startsWith("  ↗ "))!.split(" | ").at(-1));
+    expect(rows(joined).some(row => row.startsWith("  GPT-6-Astra | 7s | "))).toBe(true);
     const answered = chatState();
     answered.messages.push(quietWake, his, work, { ...replayed, metadata: { ...meta(T, { endedAt: T + 27_000, workTimerStartedAt: T }), ownerReply: true } } as Message);
     expect(rows(answered).at(-1)).toStartWith("  GPT-6-Astra | 9s | ");
@@ -653,9 +656,9 @@ describe("the chat view", () => {
     expect(row(16)).toBe("  8:17am");
     const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
     const sent = (width: number) => renderChatMetadata(sentEntry, { ...opts, width, sent: { route: "phone", workStartedAt: at - 125_000 } }).map(stripAnsi)[0];
-    expect(sent(37)).toBe("  ↗ Opus-5.5 | 2m 5s | 8:17am | phone");
-    expect(sent(36)).toBe("  ↗ 2m 5s | 8:17am | phone");
-    expect(sent(25)).toBe("  ↗ 8:17am | phone");
+    expect(sent(35)).toBe("  Opus-5.5 | 2m 5s | 8:17am | phone");
+    expect(sent(34)).toBe("  2m 5s | 8:17am | phone");
+    expect(sent(23)).toBe("  8:17am | phone");
   });
 
   test("a sent message's turn starts at its first work, or at the prompt when none is in", () => {
@@ -1345,9 +1348,56 @@ describe("replies and reactions", () => {
     expect(shown.at(-1)).toMatch(/^  . Working/);
   });
 
+  test("his message that came in live takes a reaction at once: the echo names its id", () => {
+    // His own send: the echo matches his optimistic copy by startedAt and gives it the id.
+    const own = chatState();
+    own.messages = [user("fix the build")];
+    const startedAt = own.messages[0]!.metadata!.startedAt;
+    own.pendingAI = createPendingAI(startedAt + 1, MODEL);
+    handleUserMessage({ type: "user_message", convId: own.convId!, text: "fix the build", startedAt, messageId: "k3f9a" }, own);
+    expect(own.messages.filter(message => message.role === "user")).toHaveLength(1);
+    // Another client's send: the new message carries it.
+    const other = chatState();
+    other.pendingAI = createPendingAI(1_000, MODEL);
+    handleUserMessage({ type: "user_message", convId: other.convId!, text: "fix the build", startedAt: 900, messageId: "k3f9a" }, other);
+    for (const state of [own, other]) {
+      const live = reaction("👀", { id: "k3f9a", excerpt: "fix the build" }) as Extract<Message, { role: "system" }>;
+      handleSystemMessage({ type: "system_message", convId: state.convId!, text: live.text, color: "muted", metadata: live.metadata! } as never, state);
+      const shown = rows(state);
+      expect(shown[shown.findIndex(row => row.includes("fix the build")) + 1]).toMatch(/^\s+👀$/);
+    }
+  });
+
+  test("in Chat every agent message is a send, so its row has no ↗; the Messages view keeps it", () => {
+    const state = chatState();
+    state.messages = [typed("hi", "k3f9a"), replyingSent("Hello.", { id: "k3f9a", author: "owner", excerpt: "hi" }, "phone"), reply("ok", false)];
+    const row = rows(state).find(line => line.endsWith("| phone"))!;
+    expect(row).toMatch(/^  GPT-6-Astra \| /);
+    state.showAllMessages = true;
+    expect(rows(state).some(line => /^  ↗ .* · phone$/.test(line))).toBe(true);
+  });
+
+  test("a quote row stays within a bubble's width", () => {
+    for (const cols of [200, 90]) {
+      const state = chatState();
+      state.messages = [typed("x".repeat(300), "k3f9a"), replyingSent("ok", { id: "k3f9a", author: "owner", excerpt: "x".repeat(300) }), reply("done", false)];
+      const shown = buildMessageLines(state, cols).lines.map(line => stripAnsi(line).trimEnd()).filter(Boolean);
+      const quote = shown[shown.findIndex(row => row.trim() === "ok") - 1]!;
+      expect(quote).toMatch(/^\s*▎ you {2}x+…$/);
+      expect(quote.length).toBeLessThanOrEqual(2 + Math.round(cols * 0.7));
+    }
+  });
+
+  test("a skin-toned reaction draws its base emoji: terminals split the tone into a swatch", () => {
+    const state = chatState();
+    state.messages = [typed("great", "k3f9a"), reaction("👍🏽", { id: "k3f9a", excerpt: "great" }), reply("ok", false)];
+    const shown = rows(state);
+    expect(shown[shown.findIndex(row => row.includes("great")) + 1]).toMatch(/^\s+👍$/);
+  });
+
   test("a reply that also went to his phone says so in its row", () => {
     const state = chatState();
     state.messages = [typed("hi", "k3f9a"), replyingSent("Hello.", { id: "k3f9a", author: "owner", excerpt: "hi" }, "phone"), reply("ok", false)];
-    expect(rows(state).some(row => row.startsWith("  ↗") && row.endsWith("| phone"))).toBe(true);
+    expect(rows(state).some(row => row.endsWith("| phone"))).toBe(true);
   });
 });

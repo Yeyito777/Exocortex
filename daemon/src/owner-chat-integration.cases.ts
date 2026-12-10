@@ -373,8 +373,15 @@ function latestTypedId(id: string): string {
 
 test("a reaction shows on his message; a bad id or a word for an emoji records nothing", async () => {
   const id = newConversation("react");
-  await turn(id, "great, thanks", [() => toolRound("r1", "react_to_message", { message_id: `[msg:${latestTypedId(id)}]`, emoji: "👍" }), reply("Reacted.")]);
+  const events: any[] = [];
+  await turn(id, "great, thanks", [() => toolRound("r1", "react_to_message", { message_id: `[msg:${latestTypedId(id)}]`, emoji: "👍" }), reply("Reacted.")], { events });
+  // A reaction is no new message: it marks nothing unread and doesn't ping as one.
+  expect(events.some(event => event.type === "system_message" && event.metadata?.kind === REACTION_KIND)).toBe(true);
+  expect(events.some(event => event.type === "conversation_updated" && event.ownerMessage === true)).toBe(false);
+  expect(conversations.isUnread(id)).toBe(false);
   const great = latestTypedId(id);
+  // The live echo names it, so clients can put a reaction on it before history reloads.
+  expect(events.find(event => event.type === "user_message")).toMatchObject({ text: "great, thanks", messageId: great });
   const reaction = entries(id, REACTION_KIND).at(-1)!;
   expect(reaction.metadata?.reaction).toEqual({ emoji: "👍", target: expect.objectContaining({ id: great, author: "owner", excerpt: "great, thanks" }) });
   expect(reaction.content).toBe('reacted 👍 to "great, thanks"');
