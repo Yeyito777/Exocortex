@@ -29,7 +29,7 @@ c.setdefault("defaults", {})["conversation"] = {"provider": "deepseek", "model":
 json.dump(c, open(f"{cfg}/config.json", "w"), indent=2)
 PY
 
-bun "$HERE/fake-model.ts" --port "$PORT" --hold "$HOLD" > "$CFG/fake-model.log" 2>&1 &
+bun "$HERE/fake-model.ts" --port "$PORT" --hold "$HOLD" --tool "${TOOL:-30}" > "$CFG/fake-model.log" 2>&1 &
 MODEL_PID=$!
 # Not in $(…): the daemon inherits the script's stdout, so a substitution would wait for it to exit.
 "$HERE/daemon.sh" start "$WT" "$CFG" > "$CFG/start.out"
@@ -42,6 +42,7 @@ printf '#!/bin/sh\nexec bun %q %q owner %q %q\n' "$HERE/ipc.ts" "$SOCK" "$FOCUS"
 printf '#!/bin/sh\nexec bun %q %q quiet %q %q\n' "$HERE/ipc.ts" "$SOCK" "$FOCUS" "[mail sweep] 2 new messages in the inbox" > "$HOOKS/quiet"
 printf '#!/bin/sh\nsleep 6\n' > "$HOOKS/later"
 printf '#!/bin/sh\nsleep 1.5\n' > "$HOOKS/soon"
+printf '#!/bin/sh\nexec bun %q %q owner %q %q\n' "$HERE/ipc.ts" "$SOCK" "$FOCUS" "check the build please" > "$HOOKS/ownertool"
 printf '#!/bin/sh\nsleep %s\n' "$((HOLD + 4))" > "$HOOKS/finish"
 chmod +x "$HOOKS"/*
 # His message typed while the turn runs (key bytes only, into the prompt; the fake model gets it).
@@ -51,10 +52,13 @@ SEND="${TYPED}+0d${CONFIRM:++$CONFIRM}"
 ASK="$(python3 -I -c 'print("what time is the tutorial?".encode().hex())')"
 # VIEWS: a different shot list (live.sh's own: owner/quiet turns over IPC);
 # typed: his own message typed and sent from an idle chat, shot at once, 1.5 s, 7.5 s and done;
+# steer: his "check the build" turn sits in a slow bash call (TOOL s) and he sends
+# a message meanwhile, shot at once, 1.5 s, 7.5 s, once delivered and done;
 # new: the same in a new conversation (Ctrl+P); newopen: only the new draft, to check its model first.
 case "${VIEWS:-}" in
   new) VIEWS="new-open=10;new-0=${ASK}+0d;new-1=@soon;new-live=@later;new-done=@finish" ;;
   newopen) VIEWS="new-open=10" ;;
+  steer) VIEWS="steer-tool=@ownertool+@later;steer-0=${SEND};steer-1=@soon;steer-live=@later;steer-delivered=@finish+@finish;steer-done=@finish" ;;
   typed) VIEWS="typed-0=${ASK}+0d;typed-1=@soon;typed-live=@later;typed-done=@finish" ;;
   "") VIEWS="idle=${VIEWKEYS};owner-live=@owner+@later;sent-while-working=${SEND}+@later;owner-done=@finish;second-done=@finish;quiet-live=@quiet+@later;quiet-done=@finish" ;;
 esac

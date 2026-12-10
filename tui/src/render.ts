@@ -665,7 +665,7 @@ function composeSemanticUserRows(
       if (!nextStart || compareUserMessageFlowCursors(nextStart, rendered.sourceStart) > 0) break;
       canonicalLineIndex++;
     }
-    const renderedLine = anchor.segment === "queued_content"
+    const renderedLine = anchor.muted
       ? `${theme.muted}${rendered.line}${theme.reset}`
       : rendered.line;
     rows.push({

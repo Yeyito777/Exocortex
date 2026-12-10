@@ -314,6 +314,8 @@ export interface RenderLineAnchor {
   index: number;
   /** Wrapped visual row within that logical line (0 for the first row). */
   subIndex: number;
+  /** A queued row drawn dimmed (still waiting): a re-wrapped copy keeps the dim. */
+  muted?: true;
   /** Width-independent source range for semantic user/queued text rows. */
   userFlowDocument?: UserMessageFlowDocument;
   userFlowStart?: UserMessageFlowCursor;
@@ -1239,6 +1241,41 @@ export function buildMessageLines(
     pushHistoryLoadingLine();
   }
 
+  // Queued messages — dimmed user bubbles with timing label (after pendingAI)
+  // Folded history hides queued notifications too: only prompts (the owner's own,
+  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
+  // The chat view shows only his own, as sent (docs/owner-chat.md): a plain bubble
+  // right after his last one, above the Working row, where it stays once delivered.
+  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
+    ? ownerWords(qm.text, qm.automation)
+    : !collapse
+      || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
+      || ownerWords(qm.text, qm.automation);
+  const queued = queuedMessagesInDisplayOrder(
+    (state.convId
+      ? state.queuedMessages.filter(qm => qm.convId === state.convId)
+      : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
+      .filter(ownQueued),
+  );
+  const pushSentBubble = (qm: (typeof queued)[number]) => {
+    if (!followsBubble()) pushLine("", qm, "user_margin_top");
+    const text = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null) ?? qm.text;
+    const contentStart = lines.length;
+    pushBlock(qm, "user_content", renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg));
+    const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg);
+    if (flow && flow.starts.length === lines.length - contentStart) {
+      for (let row = 0; row < flow.starts.length; row++) {
+        lineAnchors[contentStart + row].userFlowDocument = flow.document;
+        lineAnchors[contentStart + row].userFlowStart = flow.starts[row];
+        lineAnchors[contentStart + row].userFlowEnd = flow.starts[row + 1] ?? flow.end;
+        lineAnchors[contentStart + row].userFlowText = flow.texts[row];
+      }
+    }
+    pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
+    pushLine("", qm, "user_margin_bottom");
+  };
+  if (chatView) for (const qm of queued) pushSentBubble(qm);
+
   // Currently streaming AI message — no margins. The chat view shows a reply on
   // its way as one working row and nothing of a quiet turn.
   if (state.pendingAI && !(chatView && plan.pending?.chat === "quiet")) {
@@ -1315,22 +1352,8 @@ export function buildMessageLines(
     pushMessageBound(msg.role, start, start, lines.length);
   }
 
-  // Queued messages — dimmed user bubbles with timing label (after pendingAI)
-  // Folded history hides queued notifications too: only prompts (the owner's own,
-  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
-  // The chat view shows only his own, as sent: no queue, no timing (docs/owner-chat.md).
-  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
-    ? ownerWords(qm.text, qm.automation)
-    : !collapse
-      || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
-      || ownerWords(qm.text, qm.automation);
-  const queued = queuedMessagesInDisplayOrder(
-    (state.convId
-      ? state.queuedMessages.filter(qm => qm.convId === state.convId)
-      : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
-      .filter(ownQueued),
-  );
-  for (const qm of queued) {
+  // Every other view: the queue after the live turn, each entry dimmed with when it goes.
+  for (const qm of chatView ? [] : queued) {
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
     // A queued notification (shown with Ctrl+I) reads like the delivered ones: an
     // automated bubble, dimmed, naming why it is there and when it will be delivered.
@@ -1340,7 +1363,7 @@ export function buildMessageLines(
         : automationProvenance(qm.automation);
     // One the daemon delivers at once (its turn sleeps in Chrono) reads as sent:
     // a plain bubble without a timing label.
-    const delivering = chatView || isDeliveringQueuedMessage(state, qm);
+    const delivering = isDeliveringQueuedMessage(state, qm);
     const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm, Date.now(), state.provider)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
@@ -1350,6 +1373,7 @@ export function buildMessageLines(
     const queuedContentStart = lines.length;
     for (let i = 0; i < qr.lines.length; i++) {
       pushLine(delivering ? qr.lines[i] : `${theme.muted}${qr.lines[i]}${theme.reset}`, qm, "queued_content", i);
+      if (!delivering) lineAnchors[lines.length - 1].muted = true;
     }
     const flow = userMessageFlowMetadataCached(qm, queuedText, availableWidth, qm.images, background);
     if (flow && flow.starts.length === qr.lines.length) {

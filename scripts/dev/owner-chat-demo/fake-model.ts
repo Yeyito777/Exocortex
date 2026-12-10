@@ -3,8 +3,10 @@
  * baseUrl in the demo's private config), so the demo daemon runs real
  * streaming turns with no model behind them and no tool calls. It thinks for
  * HOLD seconds (a reasoning delta every 1.5 s), then answers in one line.
+ * A prompt asking to "check the build" first runs a tool: a bash call that
+ * sleeps TOOL seconds, so the turn sits at a tool boundary (steering).
  *
- *   bun fake-model.ts --port 18734 [--hold 25]
+ *   bun fake-model.ts --port 18734 [--hold 25] [--tool 30]
  */
 const arg = (name: string, fallback: string) => {
   const at = process.argv.indexOf(name);
@@ -12,6 +14,17 @@ const arg = (name: string, fallback: string) => {
 };
 const port = Number(arg("--port", "18734"));
 const holdMs = Number(arg("--hold", "25")) * 1000;
+const toolSeconds = Number(arg("--tool", "30"));
+
+/** The round runs the slow bash call: his "check the build" prompt, before its result is in. */
+function wantsTool(body: any): boolean {
+  const messages: any[] = body?.messages ?? [];
+  const last = messages.at(-1);
+  if (last?.role === "tool") return false;
+  const user = [...messages].reverse().find((message: any) => message.role === "user");
+  const text = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content ?? "");
+  return /check the build/i.test(text) && !messages.some((message: any) => message.role === "tool");
+}
 
 function answerFor(body: any): string {
   const last = [...(body?.messages ?? [])].reverse().find((message: any) => message.role === "user");
@@ -35,10 +48,19 @@ Bun.serve({
     if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
     const body = await req.json().catch(() => ({}));
     const answer = answerFor(body);
+    const tool = wantsTool(body);
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
         const send = (text: string) => controller.enqueue(encoder.encode(text));
+        if (tool) {
+          send(chunk({ role: "assistant", content: "Running the build check." }));
+          send(chunk({ tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: { name: "bash", arguments: JSON.stringify({ command: `sleep ${toolSeconds}; echo build ok` }) } }] }));
+          send(`data: ${JSON.stringify({ id: "demo", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1200, completion_tokens: 20, total_tokens: 1220 } })}\n\n`);
+          send("data: [DONE]\n\n");
+          controller.close();
+          return;
+        }
         const end = Date.now() + holdMs;
         let step = 0;
         while (Date.now() < end) {

@@ -379,13 +379,63 @@ describe("sending while a turn runs", () => {
     expect(result).toMatchObject({ action: "queue", timing: "next-turn" });
     state.queuedMessages.push({ id: "auto", convId: state.convId!, text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
     const chat = rows(state);
-    expect(chat.at(-1)).toContain("book the Copa one");
+    expect(chat.at(-2)).toContain("book the Copa one");
+    expect(chat.at(-1)).toMatch(/^  . Working · \ds$/);
     expect(chat.some(row => row.includes("queued"))).toBe(false);
     expect(chat.some(row => row.includes("Gmail"))).toBe(false);
 
     // Ctrl+O: the queue as it was, with its timing.
     handleFocusedKey({ type: "ctrl-o" }, state);
     expect(rows(state).some(row => /queued: (steer|next turn)/.test(row))).toBe(true);
+  });
+
+  test("a steer waiting for the tool boundary is a sent bubble above the Working row, and stays put once delivered", () => {
+    // Claude Code takes his message at the next tool boundary: until then it waits in the queue.
+    const state = chatState();
+    state.provider = "anthropic";
+    const turnStart = Date.now() - 8_000;
+    state.messages.push(user("hi"), reply("hello", true), user("what happened in the review?"));
+    state.pendingAI = createPendingAI(turnStart, MODEL);
+    state.pendingAI.blocks.push({ type: "text", text: "Looking." }, { type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "sleep 30" }, summary: "sleep 30" });
+    openQueuePrompt(state, "like did it work?");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    confirmQueueMessage(state);
+
+    const waiting = buildMessageLines(state, 100);
+    const plain = waiting.lines.map(line => stripAnsi(line).trimEnd());
+    const bubble = plain.findIndex(row => row.endsWith("like did it work?"));
+    const working = plain.findIndex(row => /^  . Working/.test(row));
+    expect(bubble).toBeGreaterThan(plain.findIndex(row => row.endsWith("what happened in the review?")));
+    expect(bubble).toBeLessThan(working);
+    // Drawn like a delivered bubble: not dimmed, and nothing re-wraps it dim.
+    expect(waiting.lines[bubble]).toBe(buildMessageLines(withDelivered(), 100).lines[bubble]);
+    expect(waiting.lineAnchors[bubble]).toMatchObject({ segment: "user_content" });
+    expect(waiting.lineAnchors[bubble]!.muted).toBeUndefined();
+
+    // Delivered at the tool boundary: the round commits, his message follows it, the turn goes on.
+    function withDelivered(): RenderState {
+      const delivered = chatState();
+      delivered.provider = "anthropic";
+      delivered.messages.push(user("hi"), reply("hello", true), user("what happened in the review?"), {
+        role: "assistant",
+        blocks: [
+          { type: "text", text: "Looking." },
+          { type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "sleep 30" }, summary: "sleep 30" },
+          { type: "tool_result", toolCallId: "t1", toolName: "bash", output: "done", isError: false },
+        ],
+        metadata: meta(turnStart),
+      }, user("like did it work?"));
+      delivered.pendingAI = createPendingAI(turnStart, MODEL);
+      return delivered;
+    }
+    const after = withDelivered();
+    expect(rows(after)).toEqual(rows(state));
+
+    // Ctrl+O keeps the queue row with its timing, below the live turn.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    const messagesView = rows(state);
+    expect(messagesView.some(row => row.includes("queued: next turn"))).toBe(true);
   });
 
   test("a refused message stays on its bubble, marked, and goes back to an empty prompt", () => {

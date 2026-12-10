@@ -184,7 +184,9 @@ Four depths, each a superset of the one before:
   reply appears when it is in. A quiet turn shows nothing; the sidebar's busy
   marker covers it.
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
-  message shows at once as an ordinary bubble and is queued with
+  message shows at once as an ordinary bubble, full colour, right after his
+  last one and above the Working row, where it stays when the turn takes it
+  (Claude Code only at its next tool boundary). It is queued with
   `CHAT_SEND_TIMING` (`tui/src/queue.ts`), "next-turn" (the queue's "next
   turn"): it steers into the running turn at its next boundary, so a quiet
   turn it joins becomes his reply. Flip that one constant to "message-end" to
