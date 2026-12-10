@@ -44,7 +44,7 @@ function convLabel(state: RenderState): string {
 }
 
 /**
- * The model label on the right of the bar, e.g. `Anthropic/Opus 5.5 — high`.
+ * The model label on the right of the bar, e.g. `Anthropic/Opus-5.5 — high`.
  * `model`/`effort` give the label the conversation would have with them.
  */
 export function topbarModelLabel(

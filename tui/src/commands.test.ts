@@ -1098,7 +1098,7 @@ describe("/tokens", () => {
 
     expect(runTokens("/tokens", state)).toEqual({ type: "handled" });
     const text = stripAnsi((state.messages.at(-1) as { text?: string } | undefined)?.text ?? "");
-    expect(text).toStartWith("This conversation: Anthropic · Opus 5.5\n  Context: 70,309 / 1,000,000 tokens (7%)\n  Anthropic usage: 5-hour 84% (resets in 3h:11m) · weekly 98% (resets in 1d:13h:51m)\n");
+    expect(text).toStartWith("This conversation: Anthropic · Opus-5.5\n  Context: 70,309 / 1,000,000 tokens (7%)\n  Anthropic usage: 5-hour 84% (resets in 3h:11m) · weekly 98% (resets in 1d:13h:51m)\n");
     expect(text).toContain("Today by provider (input/output): Anthropic 46,000/1,200 · OpenAI 1,500/500");
     expect(text).toContain("Tokens today: 2,000 • 3 req");
   });

@@ -28,7 +28,7 @@ function formatClaudeModelDisplayName(modelId: string): string | null {
 
   // Ignore any trailing date/build or [1m] suffix and keep the family + semantic version.
   const [, family, major, minor] = match;
-  return `${capitalizeFirst(family.toLowerCase())} ${major}${minor ? `.${minor}` : ""}`;
+  return `${capitalizeFirst(family.toLowerCase())}-${major}${minor ? `.${minor}` : ""}`;
 }
 
 function formatOpenAIModelDisplayName(modelId: string): string | null {
@@ -45,7 +45,7 @@ function formatOpenAIModelDisplayName(modelId: string): string | null {
  *   gpt-5.4                    -> GPT-5.4
  *   gpt-5.4-mini               -> GPT-5.4-Mini
  *   deepseek-v4-pro            -> DeepSeek V4 Pro
- *   claude-opus-5-5            -> Opus 5.5
+ *   claude-opus-5-5            -> Opus-5.5
  */
 export function formatModelDisplayName(modelId: ModelId): string {
   if (modelId === "ox-alpha") return "Ox Alpha";

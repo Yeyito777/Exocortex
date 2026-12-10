@@ -1687,9 +1687,9 @@ describe("assistant finish time", () => {
     const endedAt = new Date(2026, 9, 23, 14, 3).getTime();
     setSystemTime(new Date(2026, 9, 23, 15, 0));
     const state = finished(endedAt);
-    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 49s | 2:03pm"]);
+    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 49s | 2:03pm"]);
     state.clock = "24h";
-    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 49s | 14:03"]);
+    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 49s | 14:03"]);
     state.pendingAI = createPendingAI(endedAt + 1_000, "claude-opus-5-5");
     state.pendingAI.blocks = [{ type: "text", text: "Next" }];
     expect(metadataRows(state).at(-1)).not.toMatch(/\d:\d\d(am|pm)?$/);
@@ -1723,11 +1723,11 @@ describe("assistant finish time", () => {
     if (message.role !== "assistant") throw new Error("expected assistant");
     message.metadata!.startedAt = new Date(2026, 9, 23, 14, 1, 48).getTime();
     message.metadata!.endedAt = null;
-    expect(metadataRows(state)).toEqual(["  Opus 5.5 | 0.0 tokens/s | 1m 42s"]);
+    expect(metadataRows(state)).toEqual(["  Opus-5.5 | 0.0 tokens/s | 1m 42s"]);
     // The stream handlers finalize with a fresh metadata object (or push the pending message),
     // so cached rows can never keep the timer.
     message.metadata = { ...message.metadata!, endedAt: new Date(2026, 9, 23, 14, 3, 30).getTime() };
-    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 42s | 2:03pm"]);
+    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 42s | 2:03pm"]);
   });
 
   test("a message without endedAt renders no clock segment", () => {

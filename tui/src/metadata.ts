@@ -189,16 +189,16 @@ export function renderMetadata(
   return [`${theme.dim}${line}${theme.reset}`];
 }
 
-/** A model's name in the chat view, as the messages view writes it: `Opus 5.5`, `GPT-6-Astra`. */
+/** A model's name in the chat view, as the messages view writes it: `Opus-5.5`, `GPT-6-Astra`. */
 export function chatModelName(model: string): string {
   return formatModelDisplayName(model);
 }
 
 /**
  * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
- * `Opus 5.5 | 6m 34s | 8:17am`, the clock without its day (the day rows above carry it). A reply's time working is its turn's
+ * `Opus-5.5 | 6m 34s | 8:17am`, the clock without its day (the day rows above carry it). A reply's time working is its turn's
  * duration and the clock its finish; a sent message (`sent`) reads
- * `↗ Opus 5.5 | 2m 5s | 8:29am | phone`, its time working from its turn's start
+ * `↗ Opus-5.5 | 2m 5s | 8:29am | phone`, its time working from its turn's start
  * (`workStartedAt`, left out when unknown) to the send.
  */
 export function renderChatMetadata(

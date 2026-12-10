@@ -35,11 +35,11 @@ function fixture() {
       allowsCustomModels: false, supportsFastMode: false,
       models: [
         {
-          id: "claude-opus-5-5", label: "Opus 5.5", maxContext: 1_000_000,
+          id: "claude-opus-5-5", label: "Opus-5.5", maxContext: 1_000_000,
           supportedEfforts: [{ effort: "high", description: "high" }], defaultEffort: "high",
         },
         {
-          id: "claude-sonnet-5-5", label: "Sonnet 5.5", maxContext: 1_000_000,
+          id: "claude-sonnet-5-5", label: "Sonnet-5.5", maxContext: 1_000_000,
           supportedEfforts: [{ effort: "high", description: "high" }], defaultEffort: "high",
         },
       ],

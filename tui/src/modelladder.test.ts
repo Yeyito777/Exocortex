@@ -264,7 +264,7 @@ describe("mid-turn: the switch waits for the turn to end", () => {
     state.sidebar.conversations = [summary(state, { streaming: true, pendingModel: { provider: "anthropic", model: "claude-fable-5-2", effort: "xhigh" } })];
     expect(queuedModel(state)?.model).toBe("claude-fable-5-2");
     const bar = stripAnsi(renderTopbar(state, 90, 1_000));
-    expect(bar.trimEnd().endsWith("Anthropic/Fable 5.2 — xhigh")).toBe(true);
+    expect(bar.trimEnd().endsWith("Anthropic/Fable-5.2 — xhigh")).toBe(true);
     const daemon = recorder();
     pressModelLadder(state, -1, daemon, 2_000, true);
     expect(daemon.sent).toEqual(["set_model conv-1 anthropic/claude-fable-5-2 high"]);
@@ -276,7 +276,7 @@ describe("mid-turn: the switch waits for the turn to end", () => {
     pressModelLadder(state, 1, daemon, 1_000, true);
     const frames = Array.from({ length: 200 }, (_, i) => renderTopbar(state, 90, 1_000 + i * 16));
     const late = frames.at(-1)!;
-    expect(stripAnsi(late).trimEnd()).toMatch(/━━━━━ +Anthropic\/Fable 5\.2 — high$/);
+    expect(stripAnsi(late).trimEnd()).toMatch(/━━━━━ +Anthropic\/Fable-5\.2 — high$/);
     // Not the normal colour: the label is dimmed.
     expect(late).not.toBe(renderTopbar({ ...state, modelLadder: null, pendingAI: null, sidebar: { ...state.sidebar, conversations: [summary(state)] } } as RenderState, 90, 4_200));
     // It keeps drawing (the rung breathes) at a slow rate.
@@ -287,7 +287,7 @@ describe("mid-turn: the switch waits for the turn to end", () => {
     // The daemon confirms it is queued.
     handleEvent({ type: "conversation_updated", summary: summary(state, { streaming: true, pendingModel: { provider: "anthropic", model: "claude-fable-5-2", effort: "high" } }) }, state, null as never);
     expect(state.modelLadder!.inFlight).toBeNull();
-    expect(stripAnsi(renderTopbar(state, 90, 5_000)).trimEnd().endsWith("Anthropic/Fable 5.2 — high")).toBe(true);
+    expect(stripAnsi(renderTopbar(state, 90, 5_000)).trimEnd().endsWith("Anthropic/Fable-5.2 — high")).toBe(true);
 
     // The turn ends: the daemon switched; the label brightens and the bar ends exactly normal.
     state.pendingAI = null;
@@ -311,7 +311,7 @@ describe("mid-turn: the switch waits for the turn to end", () => {
     expect(new Set(frames).size).toBe(1);
     const rest = stripAnsi(frames[0]!).trimEnd();
     expect(rest).not.toContain("━");
-    expect(rest.endsWith("Anthropic/Opus 5.5 — xhigh")).toBe(true);
+    expect(rest.endsWith("Anthropic/Opus-5.5 — xhigh")).toBe(true);
     // Still marked as waiting: not the normal label colour.
     expect(frames[0]).not.toBe(renderTopbar({ ...state, modelLadder: null, pendingAI: null, sidebar: { ...state.sidebar, conversations: [summary(state, { model: "claude-opus-5-5", effort: "xhigh" })] }, model: "claude-opus-5-5", effort: "xhigh" } as RenderState, 90, later));
   });
@@ -321,7 +321,7 @@ describe("mid-turn: the switch waits for the turn to end", () => {
     state.sidebar.conversations = [summary(state, { streaming: true, pendingModel: { provider: "anthropic", model: "claude-opus-5-5", effort: "high" } })];
     const first = renderTopbar(state, 90, 1_000);
     expect(stripAnsi(first)).not.toContain("━");
-    expect(stripAnsi(first).trimEnd().endsWith("Anthropic/Opus 5.5 — high")).toBe(true);
+    expect(stripAnsi(first).trimEnd().endsWith("Anthropic/Opus-5.5 — high")).toBe(true);
     expect(modelLadderFrameDelay(state, 1_000)).toBeNull();
     expect(renderTopbar(state, 90, 1_900)).toBe(first);
   });
@@ -386,7 +386,7 @@ describe("top bar animation", () => {
     // Mid-morph the meter is up, and only colour moves: no frame ever draws a block
     // glyph, every cell is a character of one of the two labels or the meter.
     expect(stripAnsi(frames[8])).toContain("━━━━━");
-    const allowed = new Set("Anthropic/Opus 5.5 — xhigh" + "Anthropic/Fable 5.2 — high" + "━ ");
+    const allowed = new Set("Anthropic/Opus-5.5 — xhigh" + "Anthropic/Fable-5.2 — high" + "━ ");
     for (const frame of frames) {
       const right = stripAnsi(frame).slice(stripAnsi(frame).indexOf("━"));
       if (right.startsWith("━")) expect([...right].every(ch => allowed.has(ch))).toBe(true);
@@ -398,7 +398,7 @@ describe("top bar animation", () => {
       expect(stripAnsi(frame).startsWith(stripAnsi(normal).slice(0, 12))).toBe(true);
     }
     expect(frames.at(-1)).toBe(normal);
-    expect(stripAnsi(normal)).toContain("Anthropic/Fable 5.2 — high");
+    expect(stripAnsi(normal)).toContain("Anthropic/Fable-5.2 — high");
     expect(modelLadderFrameDelay(state, 1_000 + METER_HOLD_MS + METER_FADE_MS + 32)).toBeNull();
     expect(state.modelLadder?.anim).toBeNull();
   });
@@ -411,7 +411,7 @@ describe("top bar animation", () => {
     expect(state.modelLadder!.anim!.morph!.plan!.endsAt).toBeLessThan(560);
     const settled = stripAnsi(renderTopbar(state, WIDTH, 1_000 + 600));
     expect(settled).toContain("━━━━━ ");
-    expect(settled.trimEnd().endsWith("Anthropic/Fable 5.2 — high")).toBe(true);
+    expect(settled.trimEnd().endsWith("Anthropic/Fable-5.2 — high")).toBe(true);
     // Idle meter: the next frame is due when it starts fading, not every tick.
     expect(modelLadderFrameDelay(state, 1_000 + 700)).toBe(METER_HOLD_MS - 700);
   });
@@ -428,14 +428,14 @@ describe("top bar animation", () => {
     expect(anim.morph?.startAt).toBe(1_180);
     expect(anim.rung).toBe(4);
     // The new morph starts from what was on screen, not from the old label.
-    expect(anim.morph?.from.map(cell => cell.ch).join("")).not.toBe("Anthropic/Fable 5.2 — high");
+    expect(anim.morph?.from.map(cell => cell.ch).join("")).not.toBe("Anthropic/Fable-5.2 — high");
     const frames = framesUntil(state, 1_180, 1_180 + MORPH_TOTAL_MS);
     for (const frame of frames) expect(stripAnsi(frame).indexOf("━━━━━")).toBe(meterAt);
-    expect(stripAnsi(frames.at(-1)!).trimEnd().endsWith("Anthropic/Fable 5.2 — xhigh")).toBe(true);
+    expect(stripAnsi(frames.at(-1)!).trimEnd().endsWith("Anthropic/Fable-5.2 — xhigh")).toBe(true);
   });
 
   test("the leading text moves as one block: no frame shows it doubled or torn", () => {
-    // Sonnet 5.5 — medium -> Opus 5.5 — high is four cells shorter, so the right-aligned "Anthropic/" moves right by four.
+    // Sonnet-5.5 — medium -> Opus-5.5 — high is four cells shorter, so the right-aligned "Anthropic/" moves right by four.
     const state = ladderState("claude-sonnet-5-5", "medium");
     pressModelLadder(state, 1, recorder(), 1_000, true);
     const frames = framesUntil(state, 1_000, 1_000 + 640).map(stripAnsi);
@@ -446,7 +446,7 @@ describe("top bar animation", () => {
     for (let i = 1; i < frames.length; i++) expect(at(frames[i])).toBeGreaterThanOrEqual(at(frames[i - 1]));
     const firstNew = frames.findIndex(frame => frame.includes("Anthropic/O"));
     expect(at(frames[firstNew])).toBe(at(frames.at(-1)!));
-    expect(frames.at(-1)!.trimEnd().endsWith("Anthropic/Opus 5.5 — high")).toBe(true);
+    expect(frames.at(-1)!.trimEnd().endsWith("Anthropic/Opus-5.5 — high")).toBe(true);
   });
 
   test("an effort-only step changes just the letters that differ", () => {
@@ -456,7 +456,7 @@ describe("top bar animation", () => {
     const frames = framesUntil(state, 1_000, 1_000 + 560).map(stripAnsi);
     // "high" -> "xhigh": one new letter, nothing sinks, everything before it slides one cell.
     expect(plan()).toMatchObject({ suffix: 4, oldMid: 0, newMid: 1 });
-    for (const frame of frames) expect(frame).toMatch(/Anthropic\/Fable 5\.2 — [x ]?high *$/);
+    for (const frame of frames) expect(frame).toMatch(/Anthropic\/Fable-5\.2 — [x ]?high *$/);
     // The light gets to the change quickly however long the text before it is.
     expect(plan().inAt).toBeLessThanOrEqual(120);
   });
@@ -465,7 +465,7 @@ describe("top bar animation", () => {
     const state = ladderState("claude-opus-5-5", "xhigh");
     pressModelLadder(state, 1, recorder(), 1_000, true);
     const late = stripAnsi(renderTopbar(state, WIDTH, 1_000 + LADDER_LATE_FRAME_MS + 1));
-    expect(late.trimEnd().endsWith("Anthropic/Fable 5.2 — high")).toBe(true);
+    expect(late.trimEnd().endsWith("Anthropic/Fable-5.2 — high")).toBe(true);
     expect(state.modelLadder?.anim?.morph).toBeNull();
   });
 
@@ -475,7 +475,7 @@ describe("top bar animation", () => {
     expect(state.modelLadder?.anim?.cue).toMatchObject({ kind: "end", dir: 1 });
     expect(state.modelLadder?.anim?.rung).toBe(4);
     for (const frame of framesUntil(state, 1_000, 1_400)) {
-      expect(stripAnsi(frame).trimEnd()).toMatch(/━━━━━ +Anthropic\/Fable 5\.2 — xhigh$/);
+      expect(stripAnsi(frame).trimEnd()).toMatch(/━━━━━ +Anthropic\/Fable-5\.2 — xhigh$/);
     }
   });
 
