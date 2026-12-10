@@ -1315,7 +1315,7 @@ describe("assistant metadata spacing", () => {
       else state.messages.push(second);
 
       expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata))
-        .toContain("  Gpt-5.4 | 155.0 tokens/s | 3s | 30 tokens");
+        .toContain("  GPT-5.4 | 155.0 tokens/s | 3s | 30 tokens");
       expect(first.metadata!.tokens).toBe(10);
       expect(second.metadata!.tokens).toBe(20);
     }
@@ -1348,7 +1348,7 @@ describe("assistant metadata spacing", () => {
       "  ",
       "  Pushed to:",
       "  - origin/main",
-      "  Gpt-5.4 | — tokens/s | 12s",
+      "  GPT-5.4 | — tokens/s | 12s",
     ]);
   });
 
@@ -1370,7 +1370,7 @@ describe("assistant metadata spacing", () => {
 
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toEqual([
       "  Streaming reply",
-      "  Gpt-5.4 | — tokens/s | 5s",
+      "  GPT-5.4 | — tokens/s | 5s",
     ]);
   });
 
@@ -1400,11 +1400,11 @@ describe("assistant metadata spacing", () => {
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toEqual([
       "  Initial progress",
       "  Final result",
-      "  Gpt-5.4 | — tokens/s | 2h 0m 0s",
+      "  GPT-5.4 | — tokens/s | 2h 0m 0s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata).at(-1))
-      .toBe("  Gpt-5.4 | — tokens/s | 2h 0m 0s | 35 tokens");
+      .toBe("  GPT-5.4 | — tokens/s | 2h 0m 0s | 35 tokens");
   });
 
   test("aggregates metadata across committed assistant messages and live pending assistant", () => {
@@ -1430,11 +1430,11 @@ describe("assistant metadata spacing", () => {
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toEqual([
       "  Initial progress",
       "  Still working",
-      "  Gpt-5.4 | — tokens/s | 2h 0m 0s",
+      "  GPT-5.4 | — tokens/s | 2h 0m 0s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata).at(-1))
-      .toBe("  Gpt-5.4 | — tokens/s | 2h 0m 0s | 35 tokens");
+      .toBe("  GPT-5.4 | — tokens/s | 2h 0m 0s | 35 tokens");
   });
 
   test("keeps the daemon work timer independent of token aggregation and paginated history", () => {
@@ -1450,9 +1450,9 @@ describe("assistant metadata spacing", () => {
       { role: "assistant", blocks: [{ type: "text", text: "Continued" }],
         metadata: { startedAt: 137_000, endedAt: 177_000, model: "gpt-5.5", tokens: 10, workTimerStartedAt: 3_000 } },
     );
-    expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toContain("  Gpt-5.5 | — tokens/s | 2m 54s");
+    expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toContain("  GPT-5.5 | — tokens/s | 2m 54s");
     state.messages = state.messages.slice(-1);
-    expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toContain("  Gpt-5.5 | — tokens/s | 2m 54s");
+    expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toContain("  GPT-5.5 | — tokens/s | 2m 54s");
   });
 
   test("aggregates goal metadata across non-contiguous assistant entries through system notices", () => {
@@ -1488,14 +1488,14 @@ describe("assistant metadata spacing", () => {
 
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toEqual([
       "  Early compacted goal work",
-      "  Gpt-5.5 | — tokens/s | 1h 0m 0s",
+      "  GPT-5.5 | — tokens/s | 1h 0m 0s",
       "  [Context warning]",
       "  Final goal result",
-      "  Gpt-5.5 | — tokens/s | 1h 30m 0s",
+      "  GPT-5.5 | — tokens/s | 1h 30m 0s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata))
-      .toContain("  Gpt-5.5 | — tokens/s | 1h 30m 0s | 1,250 tokens");
+      .toContain("  GPT-5.5 | — tokens/s | 1h 30m 0s | 1,250 tokens");
   });
 
   test("does not apply completed goal metadata to later unrelated assistant replies", () => {
@@ -1535,16 +1535,16 @@ describe("assistant metadata spacing", () => {
 
     const rendered = buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata);
     expect(rendered[0]).toBe("  Final goal result");
-    expect(rendered[1]).toBe("  Gpt-5.5 | — tokens/s | 1h 0m 0s");
+    expect(rendered[1]).toBe("  GPT-5.5 | — tokens/s | 1h 0m 0s");
     expect(rendered.some((line) => line.includes("new unrelated question"))).toBe(true);
     expect(rendered.slice(-2)).toEqual([
       "  Unrelated reply",
-      "  Gpt-5.5 | — tokens/s | 5s",
+      "  GPT-5.5 | — tokens/s | 5s",
     ]);
     state.showDiagnostics = true;
     const diagnosticLines = buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata);
-    expect(diagnosticLines[1]).toBe("  Gpt-5.5 | — tokens/s | 1h 0m 0s | 1,000 tokens");
-    expect(diagnosticLines.at(-1)).toBe("  Gpt-5.5 | — tokens/s | 5s | 50 tokens");
+    expect(diagnosticLines[1]).toBe("  GPT-5.5 | — tokens/s | 1h 0m 0s | 1,000 tokens");
+    expect(diagnosticLines.at(-1)).toBe("  GPT-5.5 | — tokens/s | 5s | 50 tokens");
   });
 
   test("preserves prior goal-span display after a later user message starts a new goal", () => {
@@ -1589,14 +1589,14 @@ describe("assistant metadata spacing", () => {
     } as any;
 
     const rendered = buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata);
-    expect(rendered).toContain("  Gpt-5.5 | — tokens/s | 2h 0m 0s");
+    expect(rendered).toContain("  GPT-5.5 | — tokens/s | 2h 0m 0s");
     expect(rendered.slice(-2)).toEqual([
       "  New goal restarted",
-      "  Gpt-5.5 | — tokens/s | 5s",
+      "  GPT-5.5 | — tokens/s | 5s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata))
-      .toContain("  Gpt-5.5 | — tokens/s | 2h 0m 0s | 1,250 tokens");
+      .toContain("  GPT-5.5 | — tokens/s | 2h 0m 0s | 1,250 tokens");
   });
 
   test("ignores overbroad legacy summary metadata instead of rendering idle days", () => {
@@ -1626,11 +1626,11 @@ describe("assistant metadata spacing", () => {
       "  [Summary of turns 10–100]",
       "  Legacy summary",
       "  Current work",
-      "  Gpt-5.5 | — tokens/s | 8m 0s",
+      "  GPT-5.5 | — tokens/s | 8m 0s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata).at(-1))
-      .toBe("  Gpt-5.5 | — tokens/s | 8m 0s | 12,788 tokens");
+      .toBe("  GPT-5.5 | — tokens/s | 8m 0s | 12,788 tokens");
   });
 
   test("does not aggregate assistant metadata across large idle gaps when compaction hid boundaries", () => {
@@ -1659,11 +1659,11 @@ describe("assistant metadata spacing", () => {
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata)).toEqual([
       "  Old short reply",
       "  Current work",
-      "  Gpt-5.5 | — tokens/s | 8m 0s",
+      "  GPT-5.5 | — tokens/s | 8m 0s",
     ]);
     state.showDiagnostics = true;
     expect(buildMessageLines(state, 120, { showDuration: true }).lines.map(plainMetadata).at(-1))
-      .toBe("  Gpt-5.5 | — tokens/s | 8m 0s | 12,788 tokens");
+      .toBe("  GPT-5.5 | — tokens/s | 8m 0s | 12,788 tokens");
   });
 });
 
@@ -1687,9 +1687,9 @@ describe("assistant finish time", () => {
     const endedAt = new Date(2026, 9, 23, 14, 3).getTime();
     setSystemTime(new Date(2026, 9, 23, 15, 0));
     const state = finished(endedAt);
-    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 49s | 2:03pm"]);
+    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 49s | 2:03pm"]);
     state.clock = "24h";
-    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 49s | 14:03"]);
+    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 49s | 14:03"]);
     state.pendingAI = createPendingAI(endedAt + 1_000, "claude-opus-5-5");
     state.pendingAI.blocks = [{ type: "text", text: "Next" }];
     expect(metadataRows(state).at(-1)).not.toMatch(/\d:\d\d(am|pm)?$/);
@@ -1723,11 +1723,11 @@ describe("assistant finish time", () => {
     if (message.role !== "assistant") throw new Error("expected assistant");
     message.metadata!.startedAt = new Date(2026, 9, 23, 14, 1, 48).getTime();
     message.metadata!.endedAt = null;
-    expect(metadataRows(state)).toEqual(["  Opus-5.5 | 0.0 tokens/s | 1m 42s"]);
+    expect(metadataRows(state)).toEqual(["  Opus 5.5 | 0.0 tokens/s | 1m 42s"]);
     // The stream handlers finalize with a fresh metadata object (or push the pending message),
     // so cached rows can never keep the timer.
     message.metadata = { ...message.metadata!, endedAt: new Date(2026, 9, 23, 14, 3, 30).getTime() };
-    expect(metadataRows(state)).toEqual(["  Opus-5.5 | — tokens/s | 1m 42s | 2:03pm"]);
+    expect(metadataRows(state)).toEqual(["  Opus 5.5 | — tokens/s | 1m 42s | 2:03pm"]);
   });
 
   test("a message without endedAt renders no clock segment", () => {

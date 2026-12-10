@@ -355,7 +355,7 @@ describe("OpenAI model selection", () => {
 
     expect(models.find((model) => model.id === "gpt-5.3-codex-spark")).toEqual({
       id: "gpt-5.3-codex-spark",
-      label: "Gpt-5.3-codex-spark",
+      label: "GPT-5.3-Codex-Spark",
       maxContext: 123_000,
       supportedEfforts: [{ effort: "high", description: "Deep coding" }],
       defaultEffort: "high",

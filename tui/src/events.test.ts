@@ -87,7 +87,7 @@ describe("metadata timer to finish clock", () => {
       }, state, daemon);
       handleEvent({ type: "text_chunk", convId: state.convId, text: "Working on it" } as Event, state, daemon);
       setSystemTime(new Date(2026, 9, 23, 14, 3, 0));
-      expect(metadataRow()).toEqual(["  Gpt-5.4 | 0.0 tokens/s | 1m 12s"]);
+      expect(metadataRow()).toEqual(["  GPT-5.4 | 0.0 tokens/s | 1m 12s"]);
 
       handleEvent({
         type: "message_complete", convId: state.convId, endedAt, blocks: [{ type: "text", text: "Working on it" }],
@@ -96,9 +96,9 @@ describe("metadata timer to finish clock", () => {
       setSystemTime(new Date(2026, 9, 23, 14, 3, 31));
       // One render after the event: only the finished row, showing the clock and no duration.
       expect(state.pendingAI).toBeNull();
-      expect(metadataRow()).toEqual(["  Gpt-5.4 | 50.0 tokens/s | 1m 42s | 2:03pm"]);
+      expect(metadataRow()).toEqual(["  GPT-5.4 | 50.0 tokens/s | 1m 42s | 2:03pm"]);
       setSystemTime(new Date(2026, 9, 23, 14, 9, 0));
-      expect(metadataRow()).toEqual(["  Gpt-5.4 | 50.0 tokens/s | 1m 42s | 2:03pm"]);
+      expect(metadataRow()).toEqual(["  GPT-5.4 | 50.0 tokens/s | 1m 42s | 2:03pm"]);
     } finally {
       setSystemTime();
     }

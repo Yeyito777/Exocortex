@@ -531,12 +531,12 @@ describe("the chat view", () => {
     const at = Date.parse("2026-12-09T13:17:00Z");
     const opts = { now: at + 60_000, timeZone: "America/Toronto" };
     const reply = { startedAt: at - 394_000, endedAt: at, model: "claude-opus-5-5", tokens: 9 };
-    expect(renderChatMetadata(reply, opts).map(stripAnsi)).toEqual(["  Opus-5.5 | 6m 34s | 8:17am"]);
+    expect(renderChatMetadata(reply, opts).map(stripAnsi)).toEqual(["  Opus 5.5 | 6m 34s | 8:17am"]);
     // A turn chained after another: its own time, not the run's work timer.
-    expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus-5.5 | 6m 34s | 8:17am"]);
+    expect(renderChatMetadata({ ...reply, workTimerStartedAt: at - 900_000 }, opts).map(stripAnsi)).toEqual(["  Opus 5.5 | 6m 34s | 8:17am"]);
     const sentEntry = { startedAt: at, endedAt: at, model: "claude-opus-5-5", tokens: 0 };
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 2m 5s | 8:17am"]);
-    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus-5.5 | 8:17am | phone"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "terminal", workStartedAt: at - 125_000 } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 2m 5s | 8:17am"]);
+    expect(renderChatMetadata(sentEntry, { ...opts, sent: { route: "phone", workStartedAt: null } }).map(stripAnsi)).toEqual(["  ↗ Opus 5.5 | 8:17am | phone"]);
     expect(chatModelName("gpt-6-astra")).toBe("GPT-6-Astra");
   });
 

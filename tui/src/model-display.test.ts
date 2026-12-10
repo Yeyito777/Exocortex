@@ -2,10 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { formatModelDisplayName } from "./messages";
 
 describe("formatModelDisplayName", () => {
-  test("formats OpenAI model ids by capitalizing the leading word", () => {
-    expect(formatModelDisplayName("gpt-5.4")).toBe("Gpt-5.4");
-    expect(formatModelDisplayName("gpt-5.4-mini")).toBe("Gpt-5.4-mini");
-    expect(formatModelDisplayName("gpt-5.3-codex-spark")).toBe("Gpt-5.3-codex-spark");
+  test("formats OpenAI model ids the way OpenAI writes them", () => {
+    expect(formatModelDisplayName("gpt-5.4")).toBe("GPT-5.4");
+    expect(formatModelDisplayName("gpt-5.4-mini")).toBe("GPT-5.4-Mini");
+    expect(formatModelDisplayName("gpt-5.3-codex-spark")).toBe("GPT-5.3-Codex-Spark");
   });
 
   test("formats DeepSeek model ids into provider-version labels", () => {
@@ -13,12 +13,12 @@ describe("formatModelDisplayName", () => {
     expect(formatModelDisplayName("deepseek-v4-flash")).toBe("DeepSeek V4 Flash");
   });
 
-  test("formats Claude model ids as family-version", () => {
-    expect(formatModelDisplayName("claude-opus-5-5")).toBe("Opus-5.5");
-    expect(formatModelDisplayName("claude-fable-5-1")).toBe("Fable-5.1");
-    expect(formatModelDisplayName("claude-sonnet-5-5-20260901")).toBe("Sonnet-5.5");
-    expect(formatModelDisplayName("claude-opus-5-5[1m]")).toBe("Opus-5.5");
-    expect(formatModelDisplayName("claude-haiku-5-20260901")).toBe("Haiku-5");
+  test("formats Claude model ids as family and version, the way Anthropic writes them", () => {
+    expect(formatModelDisplayName("claude-opus-5-5")).toBe("Opus 5.5");
+    expect(formatModelDisplayName("claude-fable-5-1")).toBe("Fable 5.1");
+    expect(formatModelDisplayName("claude-sonnet-5-5-20260901")).toBe("Sonnet 5.5");
+    expect(formatModelDisplayName("claude-opus-5-5[1m]")).toBe("Opus 5.5");
+    expect(formatModelDisplayName("claude-haiku-5-20260901")).toBe("Haiku 5");
   });
 
   test("formats the canonical Ox Alpha model id", () => {

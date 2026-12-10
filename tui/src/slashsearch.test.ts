@@ -20,12 +20,12 @@ function fixture() {
       allowsCustomModels: true, supportsFastMode: true,
       models: [
         {
-          id: "gpt-5.4", label: "Gpt-5.4", maxContext: 272_000,
+          id: "gpt-5.4", label: "GPT-5.4", maxContext: 272_000,
           supportedEfforts: ["low", "medium", "high", "xhigh"].map(effort => ({ effort: effort as "high", description: effort })),
           defaultEffort: "high",
         },
         {
-          id: "gpt-5.4-mini", label: "Gpt-5.4-mini", maxContext: 272_000,
+          id: "gpt-5.4-mini", label: "GPT-5.4-Mini", maxContext: 272_000,
           supportedEfforts: [{ effort: "high", description: "high" }], defaultEffort: "high",
         },
       ],
@@ -35,11 +35,11 @@ function fixture() {
       allowsCustomModels: false, supportsFastMode: false,
       models: [
         {
-          id: "claude-opus-5-5", label: "Opus-5.5", maxContext: 1_000_000,
+          id: "claude-opus-5-5", label: "Opus 5.5", maxContext: 1_000_000,
           supportedEfforts: [{ effort: "high", description: "high" }], defaultEffort: "high",
         },
         {
-          id: "claude-sonnet-5-5", label: "Sonnet-5.5", maxContext: 1_000_000,
+          id: "claude-sonnet-5-5", label: "Sonnet 5.5", maxContext: 1_000_000,
           supportedEfforts: [{ effort: "high", description: "high" }], defaultEffort: "high",
         },
       ],

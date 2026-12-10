@@ -186,10 +186,13 @@ Four depths, each a superset of the one before:
 - `tui.showAllMessages` saves Chat vs Messages like `tui.showTurnWork`.
 - Chat view, messages to him: a reply and a sent message carry the same one
   dim row under them, the model, the time working and the clock:
-  `Opus-5.5 | 6m 34s | 8:17am`. A sent message reads `↗ Opus-5.5 | 2m 5s |
+  `Opus 5.5 | 6m 34s | 8:17am`. A sent message reads `↗ Opus 5.5 | 2m 5s |
   8:29am | phone` (`| phone` when pushed), its time working from its turn's
   start to the send. A reply's time is its own turn's, not the run's work
   timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
+  Model names everywhere are written the way their makers write them:
+  `Opus 5.5`, `GPT-5.4`, `DeepSeek V4 Pro`, `Gemini 3 Pro`
+  (`shared/src/model-display.ts`).
   The clock has no day: a centred dim day row (`Today`, `Yesterday`, the
   weekday within the week, `Dec 8`, `Dec 8 2025`), a blank row on each side,
   leads the first shown message of each local day, the top of the loaded

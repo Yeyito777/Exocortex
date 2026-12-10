@@ -32,7 +32,7 @@ const providers: ProviderInfo[] = [
     models: [
       {
         id: "gpt-5.4",
-        label: "Gpt-5.4",
+        label: "GPT-5.4",
         maxContext: 272_000,
         supportedEfforts: [
           { effort: "low", description: "Fast" },

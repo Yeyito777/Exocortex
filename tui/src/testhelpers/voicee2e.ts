@@ -294,7 +294,7 @@ socket.on("close", () => process.exit(0));
     // route-switch reset) don't reach the prompt.
     await waitFor(() => {
       const rows = screen.plainRows();
-      return rows.some(row => row.includes("OpenAI/Gpt-5.5")) && rows.some(row => row.startsWith("I >"))
+      return rows.some(row => row.includes("OpenAI/GPT-5.5")) && rows.some(row => row.startsWith("I >"))
         && (route === "local" || rows.some(row => row.includes("Connected daemon: SSH alias fixture")));
     }, 8_000);
 

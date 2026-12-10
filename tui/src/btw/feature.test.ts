@@ -468,7 +468,7 @@ describe("BTW foreground panel", () => {
     const plain = stripAnsi(rendered!.payload);
     expect(plain).toContain("What does this code do?");
     expect(plain).not.toContain("BTW");
-    expect(plain).not.toContain("Gpt-5.4");
+    expect(plain).not.toContain("GPT-5.4");
     expect(plain).toContain("The answer");
     expect(plain).not.toContain("complete");
     expect(plain).not.toContain("/btw close");
@@ -579,7 +579,7 @@ describe("BTW foreground panel", () => {
     const plain = stripAnsi(rendered!.payload);
     expect(plain).toContain("What does this");
     expect(plain).not.toContain("BTW");
-    expect(plain).not.toContain("Gpt-5.4");
+    expect(plain).not.toContain("GPT-5.4");
     expect(plain).not.toContain("running");
     expect(plain).not.toContain("complete");
     expect(plain).not.toContain("^Q");
