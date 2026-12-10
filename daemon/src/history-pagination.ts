@@ -318,14 +318,15 @@ export function estimateChatEntryRows(
 ): number {
   switch (entry.type) {
     case "user":
-      return isOwnerPrompt(entry.text, entry.metadata) ? estimateEntryRows(entry, cols) : 0;
+      // His reply (r) has a quote row above his bubble.
+      return isOwnerPrompt(entry.text, entry.metadata) ? estimateEntryRows(entry, cols) + (entry.metadata?.replyTo ? 1 : 0) : 0;
     case "ai":
       return quietTurn ? 0 : estimateFoldedEntryRows(entry, cols, newerInTurn);
     case "system": {
       const message = { role: "system", metadata: entry.metadata };
       if (isReactionEntry(message)) return 0;
       // A sent message, or an error, stays in view in quiet work too (chatKeeps).
-      if (isSentMessageEntry(message)) return estimateEntryRows(entry, cols);
+      if (isSentMessageEntry(message)) return estimateEntryRows(entry, cols) + (entry.metadata?.sent?.replyTo ? 1 : 0);
       // Notices that fold with the work (a compaction, the folder's agents) show in no chat.
       return isInformationalNotice(entry) ? 0 : estimateEntryRows(entry, cols);
     }

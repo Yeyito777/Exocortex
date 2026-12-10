@@ -7,6 +7,7 @@ import {
   buildStoredHistoryUpdatedEvent,
   elideFoldedWork,
   estimateBlockRows,
+  estimateChatEntryRows,
   estimateEntryRows,
   estimateFoldedEntryRows,
   isValidHistoryViewport,
@@ -399,6 +400,17 @@ describe("viewport-sized opening windows", () => {
     expect(chatRows(chat)).toBeGreaterThanOrEqual(target);
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true, chat: true })).toBe(true);
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true, chat: 1 })).toBe(false);
+  });
+
+  test("in the chat a reply's quote row counts: his (r) and the agent's (reply_to)", () => {
+    const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
+    const quote = { id: "s7k2q", author: "agent" as const, excerpt: "Chapters 3 and 4.", at: 1 };
+    const his: DisplayEntry = { type: "user", text: "and 5?", metadata: { ...meta, messageId: "m2x9p" } };
+    const sent: DisplayEntry = { type: "system", text: "Friday at 10.", metadata: { ...meta, kind: "sent_message", sent: { route: "terminal", id: "a1b2c" } } };
+    const hisRows = estimateChatEntryRows(his, 100, false, false);
+    const sentRows = estimateChatEntryRows(sent, 100, false, false);
+    expect(estimateChatEntryRows({ ...his, metadata: { ...his.metadata!, replyTo: quote } } as DisplayEntry, 100, false, false)).toBe(hisRows + 1);
+    expect(estimateChatEntryRows({ ...sent, metadata: { ...sent.metadata!, sent: { route: "terminal", id: "a1b2c", replyTo: quote } } } as DisplayEntry, 100, false, false)).toBe(sentRows + 1);
   });
 
   test("validates the viewport a client sends", () => {
