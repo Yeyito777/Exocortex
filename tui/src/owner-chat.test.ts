@@ -1312,6 +1312,22 @@ describe("replies and reactions", () => {
     expect(shown.some(row => row.includes("reacted"))).toBe(false);
   });
 
+  test("a reaction made mid-turn, while its tool call runs, is a chip at once, not a row under Working", () => {
+    const state = chatState();
+    state.messages = [typed("fix the build", "k3f9a")];
+    state.pendingAI = createPendingAI(1_000, MODEL);
+    state.pendingAI.blocks.push(
+      { type: "text", text: "On it." },
+      { type: "tool_call", toolCallId: "r1", toolName: "react_to_message", input: { emoji: "👀" }, summary: "" },
+    );
+    const live = reaction("👀", { id: "k3f9a", excerpt: "fix the build" }) as Extract<Message, { role: "system" }>;
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: live.text, color: "muted", metadata: live.metadata! } as never, state);
+    const shown = rows(state);
+    expect(shown[shown.findIndex(row => row.includes("fix the build")) + 1]).toMatch(/^\s+👀$/);
+    expect(shown.some(row => row.includes("reacted"))).toBe(false);
+    expect(shown.at(-1)).toMatch(/^  . Working/);
+  });
+
   test("a reply that also went to his phone says so in its row", () => {
     const state = chatState();
     state.messages = [typed("hi", "k3f9a"), replyingSent("Hello.", { id: "k3f9a", author: "owner", excerpt: "hi" }, "phone"), reply("ok", false)];

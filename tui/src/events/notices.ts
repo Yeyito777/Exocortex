@@ -1,6 +1,6 @@
 import type { DaemonShutdownMode, Event, SystemMessageEvent } from "../protocol";
 import type { RenderState } from "../state";
-import { SENT_MESSAGE_KIND, type MessageMetadata } from "../messages";
+import { REACTION_KIND, SENT_MESSAGE_KIND, type MessageMetadata } from "../messages";
 import { resolveSystemMessageColor } from "../state";
 import { commitPendingAISegment } from "./pending-ai";
 
@@ -17,10 +17,12 @@ export function pushInlineSystemNotice(
   // rewriting history around the notice. Keep it in the live tail instead.
   // Retry notices still arrive after their completed prefix was explicitly
   // committed, so their pending block list is empty and they remain inline.
-  // A message the agent sent the owner (send_user_message) comes while its tool
-  // call runs, so no block is half done: it splits the turn there like a steered
-  // message does, and stays in time order above the live turn (as the daemon stores it).
-  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && metadata?.kind !== SENT_MESSAGE_KIND) {
+  // A message the agent sent the owner (send_user_message) or a reaction
+  // (react_to_message) comes while its tool call runs, so no block is half
+  // done: it splits the turn there like a steered message does, and stays in
+  // time order above the live turn (as the daemon stores it).
+  const ownerChatEntry = metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND;
+  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && !ownerChatEntry) {
     state.streamingTailMessages.push(notice);
     return;
   }
