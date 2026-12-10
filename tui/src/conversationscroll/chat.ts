@@ -1,6 +1,6 @@
 import type { MessageBound, RenderLineAnchor } from "../conversation";
 import { getScrollOffsetForViewStart } from "../chatscroll";
-import type { RenderState } from "../state";
+import { chatViewActive, type RenderState } from "../state";
 import { scrollOffsetForPercentage, viewStartForScrollAnchor } from "./position";
 import { updateStreamingResponseAutoscroll } from "./response";
 
@@ -188,6 +188,19 @@ function applyPendingOpenRestore(
   return { handled: true, response, mode };
 }
 
+/**
+ * Whether the newest reply shown is not the one the last frame showed: a reply
+ * just landed. Known by its text, as a canonical rebuild replaces the objects.
+ */
+function noteLatestChatReply(state: RenderState, lineAnchors: RenderLineAnchor[], messageBounds: MessageBound[]): boolean {
+  const latest = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
+  const text = (latest?.owner as { text?: unknown } | undefined)?.text;
+  if (typeof text !== "string") return false;
+  const previous = state.conversationScroll.chatLatestReply;
+  state.conversationScroll.chatLatestReply = { convId: state.convId, text };
+  return previous !== null && previous.convId === state.convId && previous.text !== text;
+}
+
 /** Apply open-time restoration and live final-response follow/hold behavior. */
 export function applyChatConversationScroll(
   state: RenderState,
@@ -214,6 +227,8 @@ export function applyChatConversationScroll(
     viewportHeight,
     measureResponseHeight,
   );
+
+  const landed = noteLatestChatReply(state, lineAnchors, messageBounds) && chatViewActive(state) && !restore.handled;
 
   const pending = state.pendingAI;
   const blockIndex = (pending?.blocks.length ?? 0) - 1;
@@ -262,7 +277,13 @@ export function applyChatConversationScroll(
     placementMode = restore.mode;
   } else {
     const latestResponse = latestAssistantFinalTextBlockRows(lineAnchors, messageBounds);
-    if (retainedViewport && latestResponse?.owner === retainedViewport.owner) {
+    if (landed && latestResponse && previousScrollOffset === 0
+      && measureResponseHeight(latestResponse.start, latestResponse.end) > viewportHeight) {
+      // The chat shows a reply only once it is in: one taller than the pane
+      // opens at its first row, as he would have read it streaming in.
+      placedResponse = replyRows(latestResponse);
+      placementMode = "anchored";
+    } else if (retainedViewport && latestResponse?.owner === retainedViewport.owner) {
       placedResponse = retainedViewport.fromPrompt ? openedTurnRows(latestResponse) : replyRows(latestResponse);
       placementMode = retainedViewport.mode === "following"
         ? responseViewportMode(latestResponse, viewportHeight, measureResponseHeight)

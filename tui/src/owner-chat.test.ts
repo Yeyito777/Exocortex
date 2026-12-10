@@ -17,6 +17,10 @@ import { noteOwnerSend, restoreFailedSends, settleRejectedDirectSend, trackDirec
 import { chatPingsFor } from "./ping";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
+import { applyChatConversationScroll } from "./conversationscroll/chat";
+import { render } from "./render";
+import { invalidateFrame } from "./frame";
+import { TerminalScreen } from "./testhelpers/terminalscreen";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -553,6 +557,99 @@ describe("switching views keeps the place", () => {
     handleFocusedKey({ type: "ctrl-o" }, state);
     expect(chatViewActive(state)).toBe(true);
     expect(topRow(state)).toContain("owner message #4");
+  });
+});
+
+describe("a reply lands where he reads it", () => {
+  function place(state: RenderState, previousScrollOffset: number) {
+    const { lines, lineAnchors, messageBounds } = buildMessageLines(state, 100);
+    const update = applyChatConversationScroll(state, lineAnchors, messageBounds, lines.length, 10, previousScrollOffset);
+    return { lines: lines.map(line => stripAnsi(line).trim()), top: update.topAnchorRow };
+  }
+  const longReply = () => reply(Array.from({ length: 30 }, (_, i) => `Line ${i + 1} of the plan.`).join("\n\n"), true, 5_000);
+
+  test("one taller than the pane opens at its first row when he was at the bottom", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true));
+    expect(place(state, 0).top).toBeNull();
+    state.messages.push(user("plan my week"), longReply());
+    const landed = place(state, 0);
+    expect(landed.top).not.toBeNull();
+    expect(landed.lines[landed.top!]).toBe("Line 1 of the plan.");
+
+    // The same reply rebuilt from a history snapshot is not a new one.
+    state.messages[3] = longReply();
+    state.scrollOffset = 0;
+    expect(place(state, 0).top).toBeNull();
+  });
+
+  test("one that fits follows the bottom; scrolled up, nothing moves", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true));
+    place(state, 0);
+    state.messages.push(user("and tomorrow?"), reply("Nothing tomorrow.", true, 5_000));
+    expect(place(state, 0).top).toBeNull();
+    expect(state.scrollOffset).toBe(0);
+
+    state.scrollOffset = 3;
+    state.messages.push(user("plan my week"), longReply());
+    expect(place(state, 3).top).toBeNull();
+  });
+});
+
+describe("on screen", () => {
+  function screenOf(state: RenderState): string[] {
+    let out = "";
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      invalidateFrame(state);
+      render(state);
+    } finally {
+      process.stdout.write = write as typeof process.stdout.write;
+    }
+    const screen = new TerminalScreen(state.rows, state.cols);
+    screen.feed(out);
+    return screen.plainRows().map(row => row.trimEnd());
+  }
+
+  test("a short chat sits right above the composer, the empty rows above it", () => {
+    const state = chatState();
+    state.cols = 80;
+    state.rows = 30;
+    state.sidebar.open = false;
+    state.messages.push(user("hi"), reply("hello", true));
+    const rowsOnScreen = screenOf(state);
+    const separator = rowsOnScreen.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
+    const hello = rowsOnScreen.findIndex(row => row.includes("hello"));
+    // The reply and its metadata row end just above the composer's separator.
+    expect(rowsOnScreen[separator - 1]).toContain("GPT-6-Astra");
+    expect(hello).toBe(separator - 2);
+    // Nothing but empty rows from the header down to the exchange (and its day row).
+    const firstShown = rowsOnScreen.findIndex((row, index) => index > 1 && row !== "");
+    expect(firstShown).toBeGreaterThan(separator - 10);
+
+    // The messages view keeps it at the top.
+    state.showAllMessages = true;
+    const messages = screenOf(state);
+    expect(messages.findIndex(row => row.includes("hello"))).toBeLessThan(10);
+  });
+
+  test("scrolled up, the new-message row covers the history pane's last row", () => {
+    const state = chatState();
+    state.cols = 80;
+    state.rows = 20;
+    state.sidebar.open = false;
+    for (let i = 0; i < 12; i++) state.messages.push(user(`question ${i}`), reply(`answer ${i}`, true));
+    screenOf(state);
+    state.scrollOffset = 6;
+    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerReply: true });
+    const shown = screenOf(state);
+    const separator = shown.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
+    expect(shown[separator - 1]!.trim()).toBe("↓ 1 new message");
   });
 });
 

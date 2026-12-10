@@ -1032,6 +1032,39 @@ function alignShiftedImageRows(
   return rows;
 }
 
+/**
+ * A short history's rows moved down to end at the pane's bottom. Beside the
+ * Tasks panel, rows are laid out again for where they now sit.
+ */
+function bottomAlignedViewportRows(
+  allLines: string[],
+  lineAnchors: BuildMessageLinesResult["lineAnchors"],
+  topAligned: ViewportHistoryRow[],
+  messageAreaHeight: number,
+  panelHeight: number,
+  narrowWidth: number,
+  fullWidth: number,
+): ViewportHistoryRow[] {
+  let rows = topAligned;
+  let shift = messageAreaHeight - rows.length;
+  if (panelHeight > 0 && narrowWidth !== fullWidth) {
+    // Rows that leave the panel's side widen and may wrap into fewer rows: settle once more.
+    for (let attempt = 0; attempt < 2 && shift > 0; attempt++) {
+      rows = alignShiftedImageRows(composeViewportFrom(
+        allLines, lineAnchors, canonicalSourceState(allLines, 0), allLines.length, -shift, panelHeight, narrowWidth, fullWidth,
+      ), lineAnchors);
+      const next = Math.max(0, messageAreaHeight - rows.length);
+      if (next === shift) break;
+      shift = next;
+    }
+    rows = rows.slice(0, messageAreaHeight - shift);
+  }
+  if (shift <= 0) return topAligned;
+  const padded: ViewportHistoryRow[] = new Array(shift);
+  padded.push(...rows);
+  return padded;
+}
+
 function composeFloatingHistoryViewport(
   allLines: string[],
   lineAnchors: BuildMessageLinesResult["lineAnchors"],
@@ -1897,7 +1930,7 @@ export function render(state: RenderState): boolean {
   const scratchpad = taskLayout.scratchpad;
   const column = taskLayout.column;
   const panelFlowHeight = column ? Math.min(messageAreaHeight, column.height + 1) : 0;
-  const viewportRows = composeFloatingHistoryViewport(
+  let viewportRows = composeFloatingHistoryViewport(
     allLines,
     lineAnchors,
     historyRevision,
@@ -1908,6 +1941,11 @@ export function render(state: RenderState): boolean {
     chatW,
     preserveViewportTop,
   );
+  // Chat view: a history shorter than the pane sits right above the composer,
+  // as in a messaging app, the empty rows above it.
+  if (chatViewActive(state) && viewStart === 0 && totalLines > 0 && viewportRows.length < messageAreaHeight) {
+    viewportRows = bottomAlignedViewportRows(allLines, lineAnchors, viewportRows, messageAreaHeight, panelFlowHeight, column ? historyWidth : chatW, chatW);
+  }
   state.layout.historyViewportRows = Array.from(
     { length: messageAreaHeight },
     (_, index) => viewportRows[index]

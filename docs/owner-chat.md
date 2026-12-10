@@ -234,6 +234,12 @@ Four depths, each a superset of the one before:
   sent message: the same events that ping) is counted in one accent row over
   the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`
   (`chatnewbelow.ts`). It goes when he reaches the bottom.
+- Chat view, a reply taller than the pane lands at its first row when he was
+  at the bottom (he never saw it stream in); one that fits follows the bottom
+  (`conversationscroll/chat.ts`, known by its text so a history snapshot of the
+  same reply doesn't move the view).
+- Chat view, a history shorter than the pane sits right above the composer,
+  the empty rows above it (`render.ts` `bottomAlignedViewportRows`).
 - Switching views (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeps the place: a top row
   or cursor in work the new view folds away lands on the nearest row it
   still shows, after it, else before it (`chatscroll.ts`

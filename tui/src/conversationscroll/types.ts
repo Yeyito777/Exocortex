@@ -59,6 +59,8 @@ export interface ConversationScrollState {
   pendingRestore: PendingConversationScrollRestore | null;
   streamingResponse: StreamingResponseAutoscrollState | null;
   finalResponseViewport: FinalResponseViewportState | null;
+  /** The newest reply the chat has shown, by its text: a different one just landed. */
+  chatLatestReply: { convId: string | null; text: string } | null;
 }
 
 export function createConversationScrollState(): ConversationScrollState {
@@ -68,5 +70,6 @@ export function createConversationScrollState(): ConversationScrollState {
     pendingRestore: null,
     streamingResponse: null,
     finalResponseViewport: null,
+    chatLatestReply: null,
   };
 }
