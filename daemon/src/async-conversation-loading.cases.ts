@@ -8,6 +8,7 @@ import { buildConversationApiContext } from "./context-compaction";
 import { orchestrateCompactConversation } from "./orchestrator";
 import type { streamMessage } from "./api";
 import { cleanupAsyncLoadingCase, ids, seed, server, response, callbacks, send } from "./async-conversation-loading-test-helpers";
+import { withoutChatId } from "./chat-id-test-helpers";
 
 convStore.requireAsyncConversationLoading();
 afterEach(cleanupAsyncLoadingCase);
@@ -67,7 +68,7 @@ test("an old cold admission cannot consume a newer handoff", async () => {
   const newer = send(id, "new authoritative input");
   expect((await old).ok).toBe(false);
   expect((await newer).ok).toBe(true);
-  const users = persistence.load(id)!.messages.filter(isRealUserMessage).map(message => message.content);
+  const users = persistence.load(id)!.messages.filter(isRealUserMessage).map(message => withoutChatId(message.content));
   expect(users).not.toContain("old cancelled input");
   expect(users.filter(text => text === "new authoritative input")).toHaveLength(1);
 });

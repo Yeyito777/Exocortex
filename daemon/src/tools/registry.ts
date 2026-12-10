@@ -26,6 +26,7 @@ import { chrono } from "./chrono";
 import { goal } from "./goal";
 import { attach } from "./attach";
 import { sendUserMessage } from "./send-user-message";
+import { reactToMessage } from "./react-to-message";
 import { getClaudeCodeToolDisplayInfo, summarizeClaudeCodeTool } from "./claude-code";
 import { TOOL_BACKGROUND_SECONDS } from "../constants";
 import { formatToolAbortMessage, isToolTimeoutReason, raceAbort, toolTimeoutReason } from "../abort";
@@ -66,6 +67,7 @@ function tools(): Tool[] {
     remoteBash,
     attach,
     sendUserMessage,
+    reactToMessage,
   ];
 }
 

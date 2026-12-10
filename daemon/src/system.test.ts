@@ -101,7 +101,7 @@ describe("system prompt", () => {
     expect(prompt).not.toContain("### subscriptions");
     expect(prompt).not.toContain("### subagents");
     expect(getToolDefs(readOnlyTools).map(tool => tool.name)).toEqual([
-      "browse", "exec_command", "write_stdin", "apply_patch", "view_image", "exo", "chrono", "goal", "client_bash", "attach", "send_user_message",
+      "browse", "exec_command", "write_stdin", "apply_patch", "view_image", "exo", "chrono", "goal", "client_bash", "attach", "send_user_message", "react_to_message",
     ]);
   });
 

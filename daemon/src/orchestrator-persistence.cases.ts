@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { appendMessages, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
 import { load as loadPersisted } from "./persistence";
+import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { streamMessage } from "./api";
 import { chronoInternalsForTest, configureChronoService, listDeferredChronoSleeps, startChronoService } from "./chrono-service";
@@ -276,7 +277,7 @@ describe("sending never reorders the sidebar", () => {
             }
           } else {
             const persisted = loadPersisted(convId)!;
-            expect(persisted.messages.some(message => message.content === "queued prompt")).toBe(true);
+            expect(persisted.messages.some(message => withoutChatId(message.content) === "queued prompt")).toBe(true);
             expect(persisted.sortOrder).toBe(orderBeforeQueuedInput);
           }
           return answer;
@@ -315,7 +316,7 @@ describe("instant steering", () => {
     const events: Array<Record<string, unknown>> = [];
     const requests: Array<Array<{ role: string; content: unknown }>> = [];
     const fakeStream = (async (_provider, messages, _model, streamCallbacks, options) => {
-      requests.push(messages.map(message => ({ role: message.role, content: message.content })));
+      requests.push(messages.map(message => ({ role: message.role, content: withoutChatId(message.content) })));
       if (requests.length > 1) return finalAnswer("Three ducks it is!");
       streamCallbacks.onBlockStart?.("text");
       streamCallbacks.onText("I'll draw a cozy cat");
@@ -350,7 +351,7 @@ describe("instant steering", () => {
     create(convId, "openai", "gpt-5.6-sol");
     const requests: unknown[][] = [];
     const fakeStream = (async (_provider, messages, _model, _streamCallbacks, options) => {
-      requests.push(messages.map(message => message.content));
+      requests.push(messages.map(message => withoutChatId(message.content)));
       if (requests.length > 1) return finalAnswer("done");
       pushQueuedMessage(convId, "wake up", "next-turn", undefined, undefined, undefined, undefined, undefined,
         { kind: "chrono_wake", sourceId: "chrono:steer-test" });
@@ -511,7 +512,7 @@ describe("instant steering", () => {
         const toolOutputs: string[] = [];
         const userPrompts: unknown[] = [];
         const fakeStream = (async (_provider, messages, _model, streamCallbacks, options) => {
-          userPrompts.push(messages.at(-1)?.content);
+          userPrompts.push(withoutChatId(messages.at(-1)?.content));
           if (userPrompts.length > 1) return finalAnswer(`answer ${userPrompts.length}`);
           if (queuedBeforeSleep) queueLater();
           streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: operation });
@@ -587,7 +588,7 @@ describe("instant steering", () => {
     const fakeStream = (async (_provider, messages, _model, streamCallbacks, options) => {
       requests += 1;
       if (requests > 1) {
-        expect(messages.at(-1)?.content).toBe("use the staging config");
+        expect(withoutChatId(messages.at(-1)?.content)).toBe("use the staging config");
         return finalAnswer("switched to staging");
       }
       // A provider that runs its own tools (Claude Code) reports them live.
@@ -618,6 +619,7 @@ describe("instant steering", () => {
   test("a provider taking queued input itself gets a steer at its own tool boundary, committed as it was sent", async () => {
     const convId = id("steer-provider-input");
     create(convId, "anthropic", "claude-opus-5-5");
+    let takenText = "";
     const events: Array<Record<string, unknown>> = [];
     const backgroundReasons: unknown[] = [];
     let requests = 0;
@@ -647,10 +649,13 @@ describe("instant steering", () => {
         await new Promise(resolve => setTimeout(resolve, 0));
         expect(options?.signal?.aborted).toBe(false);
 
-        // Edited after Claude Code took it in: it joins the turn as it was sent.
+        // Edited after Claude Code took it in: it joins the turn as it was sent,
+        // with the chat id the model read.
         const [input] = queued.pending();
+        takenText = input!.text;
+        expect(takenText).toMatch(/^use the staging config\n\n\[msg:[a-z0-9]{5}\]$/);
         updateQueuedMessage("steer-staging", "use the prod config", "next-turn");
-        expect(await streamCallbacks.onQueuedInput!([input!])).toMatchObject([{ role: "user", content: "use the staging config" }]);
+        expect(await streamCallbacks.onQueuedInput!([input!])).toMatchObject([{ role: "user", content: takenText }]);
         return { ...finalAnswer("switched to staging"), transcriptMessages: [{ role: "assistant", content: [{ type: "text", text: "switched to staging" }] }] };
       } finally {
         unsubscribe();
@@ -666,7 +671,7 @@ describe("instant steering", () => {
     expect(backgroundReasons).toEqual(["steer"]);
     const persisted = loadPersisted(convId)!.messages;
     expect(persisted.map(message => message.role)).toEqual(["user", "assistant", "user", "user", "assistant"]);
-    expect(persisted[3]).toMatchObject({ content: "use the staging config", metadata: { queueEntryId: "steer-staging" } });
+    expect(persisted[3]).toMatchObject({ content: takenText, metadata: { queueEntryId: "steer-staging", messageId: takenText.slice(-6, -1) } });
     expect(getQueuedMessages(convId)).toEqual([]);
     expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-staging", text: "use the staging config" }));
   });
@@ -686,7 +691,7 @@ describe("instant steering", () => {
     };
     const requests: unknown[][] = [];
     const fakeStream = (async (_provider, messages) => {
-      requests.push(messages.map(message => message.content));
+      requests.push(messages.map(message => withoutChatId(message.content)));
       return finalAnswer("short answer");
     }) as typeof streamMessage;
 
@@ -705,7 +710,7 @@ describe("instant steering", () => {
     pushQueuedMessage(convId, "queued earlier", "next-turn", undefined, undefined, undefined, "steer-earlier");
     const requests: unknown[][] = [];
     const fakeStream = (async (_provider, messages) => {
-      requests.push(messages.map(message => message.content));
+      requests.push(messages.map(message => withoutChatId(message.content)));
       if (requests.length > 1) return finalAnswer("done");
       return {
         text: "", thinking: "", stopReason: "tool_use" as const, blocks: [],
@@ -774,7 +779,7 @@ describe("DB-first orchestrator persistence", () => {
     expect(persisted.messages.map(message => message.role)).toEqual([
       "user", "assistant", "user", "assistant",
     ]);
-    expect(persisted.messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
+    expect(persisted.messages.filter(message => message.role === "user").map(message => withoutChatId(message.content))).toEqual([
       "wake the sleeping target",
       "peer message during wake",
     ]);
@@ -810,11 +815,11 @@ describe("DB-first orchestrator persistence", () => {
       server() as never, null, undefined, convId, "loser prompt", Date.now(), ext,
     );
     expect(loser).toMatchObject({ ok: false, error: "Already streaming" });
-    expect(loadPersisted(convId)?.messages.some(message => message.content === "loser prompt")).toBe(false);
+    expect(loadPersisted(convId)?.messages.some(message => withoutChatId(message.content) === "loser prompt")).toBe(false);
 
     release();
     expect((await winner).ok).toBe(true);
-    expect(loadPersisted(convId)?.messages.map(message => message.content)).toEqual([
+    expect(loadPersisted(convId)?.messages.map(message => withoutChatId(message.content))).toEqual([
       "winner prompt",
       [{ type: "text", text: "winner" }],
     ]);
@@ -852,7 +857,7 @@ describe("DB-first orchestrator persistence", () => {
     const startedAt = 10_000;
     let durableAtProviderStart: unknown = null;
     const fakeStream = (async (_provider, _messages, _model, streamCallbacks) => {
-      durableAtProviderStart = loadPersisted(convId)?.messages.map(message => message.content);
+      durableAtProviderStart = loadPersisted(convId)?.messages.map(message => withoutChatId(message.content));
       streamCallbacks.onText("durable answer");
       return {
         text: "durable answer",
@@ -879,7 +884,7 @@ describe("DB-first orchestrator persistence", () => {
     expect(durableAtProviderStart).toEqual(["durable prompt"]);
     const persisted = loadPersisted(convId)!;
     expect(persisted.messages.map(message => message.role)).toEqual(["user", "assistant"]);
-    expect(persisted.messages.map(message => message.content)).toEqual([
+    expect(persisted.messages.map(message => withoutChatId(message.content))).toEqual([
       "durable prompt",
       [{ type: "text", text: "durable answer" }],
     ]);
@@ -1096,7 +1101,7 @@ describe("DB-first orchestrator persistence", () => {
           outputTokens: 2,
         };
       }
-      observed.secondRequestContents = loadPersisted(convId)!.messages.map(message => message.content);
+      observed.secondRequestContents = loadPersisted(convId)!.messages.map(message => withoutChatId(message.content));
       observed.queueAfterCommit = getQueuedMessages(convId).length;
       return {
         text: "final after queued turn",
@@ -1404,9 +1409,9 @@ describe("DB-first orchestrator persistence", () => {
     await chainFinished;
     await new Promise(resolve => setTimeout(resolve, 0));
 
-    const contents = loadPersisted(convId)!.messages.map(message => message.content);
+    const contents = loadPersisted(convId)!.messages.map(message => withoutChatId(message.content));
     expect(contents).toContain("new authoritative input");
-    expect(loadPersisted(convId)!.messages.find(message => message.content === "new authoritative input")?.metadata?.automation).toEqual({
+    expect(loadPersisted(convId)!.messages.find(message => withoutChatId(message.content) === "new authoritative input")?.metadata?.automation).toEqual({
       kind: "chrono_wake",
       sourceId: "goal-queue-source",
     });
@@ -1462,7 +1467,7 @@ describe("DB-first orchestrator persistence", () => {
       turns: 0,
     });
     const persisted = loadPersisted(convId)!.messages;
-    expect(persisted.some(message => message.content === "authoritative input queued before Stop")).toBe(true);
+    expect(persisted.some(message => withoutChatId(message.content) === "authoritative input queued before Stop")).toBe(true);
     expect(persisted.some(message =>
       message.role === "user" && message.metadata?.automation?.kind === "goal_continuation"
     )).toBe(false);
@@ -1493,7 +1498,7 @@ describe("DB-first orchestrator persistence", () => {
       expect(streamCalls).toBe(1);
       expect(getQueuedMessages(convId)).toEqual([]);
       const persisted = loadPersisted(convId)!;
-      expect(persisted.messages.some(message => message.content === "queued user input")).toBe(true);
+      expect(persisted.messages.some(message => withoutChatId(message.content) === "queued user input")).toBe(true);
       expect(persisted.messages.some(message => message.metadata?.automation?.kind === "goal_continuation")).toBe(false);
       if (action === "clear") expect(persisted.goal).toBeFalsy();
       else expect(persisted.goal?.status).toBe("complete");
@@ -1934,7 +1939,7 @@ describe("DB-first orchestrator persistence", () => {
         setBackgroundTaskActive(convId, "bash:build", true, { title: "build", startedAt: 1 });
         const prompts: unknown[] = [];
         const stream = (async (_provider, messages) => {
-          prompts.push(messages.at(-1)?.content);
+          prompts.push(withoutChatId(messages.at(-1)?.content));
           if (prompts.length > 1) {
             return {
               text: "ok", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "ok" }],
@@ -2112,7 +2117,7 @@ describe("DB-first orchestrator persistence", () => {
     expect((completeParentNotification.mock.calls[0]?.[1] as { error?: string }).error).toBeUndefined();
     expect(listDeferredChronoSleeps(convId)).toHaveLength(0);
     expect(loadPersisted(convId)!.messages.filter(message => message.role === "user").map(message => (
-      typeof message.content === "string" ? message.content : "tool_result"
+      typeof message.content === "string" ? withoutChatId(message.content) : "tool_result"
     ))).toEqual([
       "sleep for fifteen minutes",
       "tool_result",
@@ -2143,7 +2148,7 @@ describe("DB-first orchestrator persistence", () => {
     );
 
     expect(outcome.aborted).toBe(true);
-    expect(loadPersisted(convId)!.messages.map(message => message.content)).toEqual(["turn to replace"]);
+    expect(loadPersisted(convId)!.messages.map(message => withoutChatId(message.content))).toEqual(["turn to replace"]);
     expect(events).toContainEqual(expect.objectContaining({ type: "streaming_stopped", reason: "unwind" }));
     expect(events).not.toContainEqual(expect.objectContaining({ type: "system_message" }));
   });
@@ -2466,7 +2471,7 @@ describe("queued turn admission reads the queue entry as it is at commit time", 
     updateQueuedMessage("admission-edit-entry", "edited", "next-turn");
     expect((await turn).ok).toBe(true);
     expect(sent.join("\n")).toContain("edited");
-    expect(loadPersisted(convId)!.messages.filter(message => message.role === "user").map(message => message.content)).toEqual(["edited"]);
+    expect(loadPersisted(convId)!.messages.filter(message => message.role === "user").map(message => withoutChatId(message.content))).toEqual(["edited"]);
   });
 
   test("an entry withdrawn during admission is not sent", async () => {

@@ -4,6 +4,7 @@ import { load as loadPersisted } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import type { streamMessage } from "./api";
 import { FOLDER_AGENTS_NOTICE_KIND, SUBAGENTS_FOLDER_NAME, type ApiMessage } from "./messages";
+import { withoutChatId } from "./chat-id-test-helpers";
 
 const IDS: string[] = [];
 const FOLDERS: string[] = [];
@@ -85,9 +86,9 @@ describe("agents working in the same folder", () => {
       role: "user", content: expected,
       metadata: { system: true, kind: FOLDER_AGENTS_NOTICE_KIND, folderAgents: [{ id: peer, title: "Peer work" }] },
     });
-    expect(stored[1]).toMatchObject({ role: "user", content: "hello" });
+    expect({ ...stored[1], content: withoutChatId(stored[1]!.content) }).toMatchObject({ role: "user", content: "hello" });
     // What the provider got: the block, then the user's own message.
-    const history = requests[0]!.map(text);
+    const history = requests[0]!.map(text).map(withoutChatId);
     expect(history.indexOf(expected)).toBeGreaterThanOrEqual(0);
     expect(history.indexOf(expected)).toBeLessThan(history.indexOf("hello"));
     // The display keeps it apart from the user's words: a notice clients fold away.

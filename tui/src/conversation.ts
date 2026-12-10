@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isSentMessageEntry, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -137,7 +137,7 @@ export function compactionFinishedDivider(availableWidth: number): string {
   const dividerWidth = Math.min(maxWidth, Math.max(minimumWidth, midpointWidth));
   return prefix + "─".repeat(dividerWidth - prefix.length);
 }
-import { termWidth, truncateToWidth } from "./textwidth";
+import { termWidth, truncateToWidth, visibleLength } from "./textwidth";
 import type { WrapCopyLine, WrapImage, WrapResult } from "./textwrap";
 import { mathImageLayout, type HistoryImageLayout } from "./historyimages";
 import { mathImageGeneration } from "./mathimages";
@@ -410,6 +410,8 @@ export type RenderLineSegment =
   | "sent_message"
   | "sent_metadata"
   | "notice_metadata"
+  | "sent_quote"
+  | "reaction_chip"
   | "system_message"
   | "automation_label"
   | "turn_working"
@@ -470,6 +472,53 @@ function sentTextBlock(msg: { text: string }): Block {
   const block: Block = { type: "text", text: msg.text };
   sentTextBlocks.set(msg, { text: msg.text, block });
   return block;
+}
+
+/**
+ * The agent's reactions to his messages (react_to_message), by the message's
+ * chat id: the newest wins, as a second reaction replaces the first.
+ */
+function chatReactions(messages: readonly Message[]): Map<string, string> {
+  const reactions = new Map<string, string>();
+  for (const msg of messages) {
+    const reaction = msg.role === "system" && isReactionEntry(msg) ? msg.metadata?.reaction : undefined;
+    if (reaction) reactions.set(reaction.target.id, reaction.emoji);
+  }
+  return reactions;
+}
+
+/** His message's chat id: the one the daemon gave a message he typed. */
+function chatIdOf(msg: Message): string | null {
+  if (msg.role !== "user") return null;
+  return msg.metadata?.messageId ?? null;
+}
+
+/** One plain line of a quoted message: markdown marks and newlines out. */
+function plainExcerpt(text: string): string {
+  return text
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|`+|~~)/g, "")
+    .replace(/^\s*(#{1,6}|>|[-*+])\s+/gm, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** The quote row above a reply (reply_to): `▎ you  <excerpt…>`, the bar in the quoted author's colour. */
+function quoteRow(quote: MessageQuote, agentName: string, width: number): string {
+  const author = quote.author === "owner" ? "you" : agentName;
+  const bar = quote.author === "owner" ? theme.accent : theme.muted;
+  const head = `  ${bar}▎${theme.reset}${theme.muted} ${author}  `;
+  const room = Math.max(1, width - 2 - termWidth(`▎ ${author}  `));
+  const excerpt = truncateToWidth(sanitizeUntrustedText(plainExcerpt(quote.excerpt)) || "(earlier message)", room);
+  return `${head}${excerpt}${theme.reset}`;
+}
+
+/** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's right edge. */
+function reactionChip(emoji: string, bubble: readonly string[]): string {
+  const right = Math.max(0, ...bubble.map(line => visibleLength(line)));
+  const chip = ` ${emoji} `;
+  const pad = Math.max(2, right - termWidth(chip));
+  return `${" ".repeat(pad)}${theme.automatedUserBg}${chip}${theme.reset}`;
 }
 
 /** The files sent with a message (send_user_message attachments). */
@@ -988,6 +1037,8 @@ export function buildMessageLines(
     const start = lines.length;
     if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
     const contentStart = lines.length;
+    const quote = msg.metadata?.sent?.replyTo;
+    if (quote) pushLine(quoteRow(quote, conversationTitle(state.convId ?? "") ?? "agent", availableWidth), msg, "sent_quote");
     pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
@@ -1053,6 +1104,16 @@ export function buildMessageLines(
     chat: chatView,
     startsTranscript: !state.historyHasOlder,
   });
+  // A reaction re-renders the message it reacts to: its chip is part of that message's rows.
+  const reactions = chatReactions(messages);
+  let signatures = plan.signatures;
+  if (reactions.size > 0) {
+    signatures = signatures.slice();
+    for (let index = startMessageIndex; index < messageCount; index++) {
+      const emoji = reactions.get(chatIdOf(messages[index]!) ?? "");
+      if (emoji) signatures[index - startMessageIndex] = `${signatures[index - startMessageIndex]}|r${emoji}`;
+    }
+  }
   const cacheKey: unknown[] = [
     state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatView, state.showDiagnostics, state.toolRegistry,
     state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
@@ -1097,7 +1158,7 @@ export function buildMessageLines(
     const refStart = (entry: CommittedHistoryCache, index: number) => index === entry.startMessageIndex ? 0 : entry.sourceRefEnds[index - entry.startMessageIndex - 1];
     const sameAsCached = (index: number, cachedIndex: number) => messageSourceRefsMatch(
       messages[index], cached.sourceRefs, refStart(cached, cachedIndex), cached.sourceRefEnds[cachedIndex - s],
-    ) && plan.signatures[index - s] === cached.planSignatures[cachedIndex - s];
+    ) && signatures[index - s] === cached.planSignatures[cachedIndex - s];
     let firstChanged = Math.min(messageCount, cached.messageCount);
     for (let index = s; index < firstChanged; index++) {
       if (!sameAsCached(index, index)) {
@@ -1280,6 +1341,8 @@ export function buildMessageLines(
           lineAnchors[contentStart + row].userFlowText = flow.texts[row];
         }
       }
+      const reacted = reactions.size > 0 ? reactions.get(chatIdOf(msg) ?? "") : undefined;
+      if (reacted) pushLine(reactionChip(reacted, rendered.lines), msg, "reaction_chip");
       const provenance = relay ? relayProvenance(msg.text, relay.source) : from ?? automationProvenance(msg.metadata?.automation);
       if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
       // Sent while the link was down (sendecho.ts): pending until it is back.
@@ -1340,6 +1403,9 @@ export function buildMessageLines(
         const since = ownerWaitingSince(messages, messageIndex);
         return start === null ? since : since === null ? start : Math.max(start, since);
       });
+    } else if (msg.role === "system" && isReactionEntry(msg)) {
+      // A chip under the message it reacts to, never a row of its own.
+      pushMessageBound(msg.role, start, start, lines.length);
     } else if (msg.role === "system" && msg.metadata?.kind === FAILED_SEND_KIND) {
       // His message the daemon refused (sendecho.ts): his bubble where he sent it, marked.
       const failed = failedSendFor(state, msg);
@@ -1448,7 +1514,7 @@ export function buildMessageLines(
       committedLines: lines.length,
       erroredToolCallIds,
       liveChronoTexts,
-      planSignatures: plan.signatures,
+      planSignatures: signatures,
       committedErroredToolCallIds: committedErroredToolCallIds!,
       lastContinuesIntoPending,
       durableSleepIndex,

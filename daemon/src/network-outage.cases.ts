@@ -15,6 +15,7 @@ import { ConnectivityMonitor } from "./connectivity";
 import { FakeClock, flush, scriptedProbe } from "./connectivity-test-helpers";
 import type { StoredMessage } from "./messages";
 import { ProviderProxyUnavailableError } from "./provider-proxy/link";
+import { withoutChatId } from "./chat-id-test-helpers";
 
 const IDS: string[] = [];
 
@@ -69,7 +70,7 @@ function callbacks(streamMessageFn: typeof streamMessage, connectivity: Connecti
 }
 
 function text(message: StoredMessage): string {
-  if (typeof message.content === "string") return message.content;
+  if (typeof message.content === "string") return withoutChatId(message.content);
   return message.content.map(block => block.type === "text" ? block.text : "").join("");
 }
 

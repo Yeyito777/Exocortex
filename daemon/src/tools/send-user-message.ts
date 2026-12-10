@@ -1,11 +1,12 @@
 /**
  * send_user_message — the agent messages the owner (docs/owner-chat.md).
  *
- * The final response of a turn the owner started answers him; other turns are
- * quiet work. This tool is how any turn reaches him: the message shows in his
- * chat as the agent's, marks the conversation unread and, while he is away
- * from every terminal, runs the configured push command (his phone). The
- * orchestrator does the delivery (ToolExecutionContext.sendUserMessage); a
+ * In a conversation with a chat this and react_to_message are how the agent
+ * talks to him: the message shows in his chat as the agent's (quoting the
+ * message it answers, with reply_to), marks the conversation unread and runs
+ * the configured push command while he is away from every terminal (his
+ * phone).
+ * The orchestrator does the delivery (ToolExecutionContext.sendUserMessage); a
  * conversation that doesn't talk to him (a subagent, an app) has none.
  */
 
@@ -22,13 +23,24 @@ export const MAX_USER_MESSAGE_CHARS = 20_000;
 const TEXT = toolTextSource(SEND_USER_MESSAGE_TOOL);
 
 function receipt(sent: SentUserMessage): string {
+  const sentId = `Sent (id ${sent.id})`;
   switch (sent.route) {
-    case "terminal": return "Sent. The user is at the terminal.";
-    case "phone": return "Sent; the user is away, so it also went to their phone.";
+    case "terminal": return `${sentId}. The user is at the terminal.`;
+    case "phone": return `${sentId}; the user is away, so it also went to their phone.`;
     case "chat": return sent.pushError
-      ? `Sent to their chat; the user is away and the push to their phone failed (${sent.pushError}).`
-      : "Sent to their chat. The user is away and no phone route is configured; they see it when they return.";
+      ? `${sentId} to their chat; the user is away and the push to their phone failed (${sent.pushError}).`
+      : `${sentId} to their chat. The user is away and no phone route is configured; they see it when they return.`;
   }
+}
+
+/** reply_to / message_id named nothing here. */
+export function unknownTargetText(id: string): string {
+  return `Nothing was sent: no message with id ${id} here. Ids are the [msg:ID] after their messages and the ids your sends returned.`;
+}
+
+/** An id as the model may write it: `k3f9a`, `[msg:k3f9a]` or `msg:k3f9a`. */
+export function chatIdArgument(value: string): string {
+  return value.trim().replace(/^\[?msg:/, "").replace(/\]$/, "").trim();
 }
 
 export const sendUserMessage: Tool = {
@@ -44,6 +56,10 @@ export const sendUserMessage: Tool = {
         items: { type: "string" },
         maxItems: MAX_ATTACH_IMAGES,
         description: "Image or video file paths to show with it.",
+      },
+      reply_to: {
+        type: "string",
+        description: "Id of the earlier message this answers: one of theirs (the [msg:ID] after it) or one you sent. Use it when you answer something other than their latest message.",
       },
     },
     required: ["message"],
@@ -66,6 +82,10 @@ export const sendUserMessage: Tool = {
         isError: true,
       };
     }
+    const replyTo = input.reply_to;
+    if (replyTo !== undefined && (typeof replyTo !== "string" || !replyTo.trim())) {
+      return { output: "reply_to must be a message id.", isError: true };
+    }
     const raw = input.attachments;
     if (raw !== undefined && (!Array.isArray(raw) || raw.some(path => typeof path !== "string" || !path.trim()))) {
       return { output: "attachments must be an array of file paths.", isError: true };
@@ -85,7 +105,14 @@ export const sendUserMessage: Tool = {
     }
     if (failures.length > 0) return { output: `Nothing was sent.\n${failures.map(line => `- ${line}`).join("\n")}`, isError: true };
     if (signal?.aborted) return { output: "Interrupted; nothing was sent.", isError: true };
-    const sent = await context.sendUserMessage({ text, images, paths, ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}) });
+    const sent = await context.sendUserMessage({
+      text,
+      images,
+      paths,
+      ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}),
+      ...(typeof replyTo === "string" ? { replyTo: chatIdArgument(replyTo) } : {}),
+    });
+    if ("unknownTarget" in sent) return { output: unknownTargetText(sent.unknownTarget), isError: true };
     return { output: receipt(sent), isError: false };
   },
 };

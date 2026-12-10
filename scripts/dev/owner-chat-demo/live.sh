@@ -50,6 +50,8 @@ chmod +x "$HOOKS"/*
 TYPED="$(python3 -I -c 'print("also book the Copa flight".encode().hex())')"
 SEND="${TYPED}+0d${CONFIRM:++$CONFIRM}"
 ASK="$(python3 -I -c 'print("what time is the tutorial?".encode().hex())')"
+THANKS="$(python3 -I -c 'print("great, thanks".encode().hex())')"
+QUIZ="$(python3 -I -c 'print("what is the quiz on?".encode().hex())')"
 # VIEWS: a different shot list (live.sh's own: owner/quiet turns over IPC);
 # typed: his own message typed and sent from an idle chat, shot at once, 1.5 s, 7.5 s and done;
 # steer: his "check the build" turn sits in a slow bash call (TOOL s) and he sends
@@ -60,6 +62,8 @@ case "${VIEWS:-}" in
   newopen) VIEWS="new-open=10" ;;
   steer) VIEWS="steer-tool=@ownertool+@later;steer-0=${SEND};steer-1=@soon;steer-live=@later;steer-delivered=@finish+@finish;steer-done=@finish" ;;
   typed) VIEWS="typed-0=${ASK}+0d;typed-1=@soon;typed-live=@later;typed-done=@finish" ;;
+  # brief: "great, thanks" (a 👍 on it) and a question about the quiz (a quoted reply), typed in Chat.
+  brief) VIEWS="brief-thanks=${THANKS}+0d+@later;brief-quiz=${QUIZ}+0d+@later;brief-messages=1b5b3131313b3575" ;;
   "") VIEWS="idle=${VIEWKEYS};owner-live=@owner+@later;sent-while-working=${SEND}+@later;owner-done=@finish;second-done=@finish;quiet-live=@quiet+@later;quiet-done=@finish" ;;
 esac
 HOOKS="$HOOKS" SETTLE="${SETTLE:-1}" "$HERE/png.sh" "$WT" "$CFG" "$FOCUS" "$OUT/png" "$LABEL" "$VIEWS" | grep -v '^launched'

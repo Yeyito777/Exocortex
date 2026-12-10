@@ -1,5 +1,5 @@
 import { fastModeServiceTier, isFastMode, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
-import { forgetClientPresence, setClientPresence } from "./owner-chat";
+import { forgetClientPresence, ownerChatPrompt, setClientPresence } from "./owner-chat";
 import { daybreakSelectionError } from "./providers/registry";
 /**
  * Command handler for exocortexd.
@@ -2513,7 +2513,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             fastMode,
             cmd.subagent
               ? { ...initialMessage, automation: { kind: "exo_send" } }
-              : initialMessage,
+              : appSpec ? initialMessage : { ...initialMessage, ...ownerChatPrompt(id, { subagentPolicy: null }, initialMessage.text, undefined) },
             folderId,
             false,
             turnNoticeMessages(notices, model, initialMessage.startedAt),

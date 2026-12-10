@@ -3,7 +3,9 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { exocortexConfigPath } from "@exocortex/shared/config";
 import * as conversations from "./conversations";
-import { SENT_MESSAGE_KIND, type StoredMessage } from "./messages";
+import { REACTION_KIND, SENT_MESSAGE_KIND, type StoredMessage } from "./messages";
+import { splitOwnerMessageId } from "@exocortex/shared/messages";
+import { buildDisplayData } from "./display";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { resetOwnerPresenceForTest, setClientPresence, setPushRunnerForTest } from "./owner-chat";
 
@@ -49,7 +51,8 @@ function scripted(rounds: any[], seen: { tools?: string[][] } = {}): Orchestrati
     onHeaders() {}, onComplete() {},
     streamMessageFn: (async (_provider: unknown, _messages: unknown, _model: unknown, _callbacks: unknown, options: any) => {
       (seen.tools ??= []).push((options?.tools ?? []).map((tool: { name: string }) => tool.name));
-      return rounds[Math.min(call++, rounds.length - 1)];
+      const round = rounds[Math.min(call++, rounds.length - 1)];
+      return typeof round === "function" ? round() : round;
     }) as any,
   };
 }
@@ -67,15 +70,16 @@ async function turn(id: string, text: string, rounds: any[], options: { automati
   return outcome;
 }
 
-test("the owner's turn is his reply; a wake's turn after it is quiet and leaves nothing unread", async () => {
+test("every turn's final response is its work log, his turns too: stamped false, nothing unread, no reply ping", async () => {
   const id = newConversation("split");
   const events: any[] = [];
+  // A model that forgets the tools: its answer stays in the work log (only logged as unanswered).
   await turn(id, "what's on today?", [reply("Calc quiz at 2pm.")], { events });
-  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
-  expect(events.find(event => event.type === "message_complete")?.ownerReply).toBe(true);
-  expect(conversations.isUnread(id)).toBe(true);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+  expect(events.find(event => event.type === "message_complete")?.ownerReply).toBe(false);
+  expect(events.some(event => event.type === "conversation_updated" && event.ownerReply === true)).toBe(false);
+  expect(conversations.isUnread(id)).toBe(false);
 
-  conversations.clearUnread(id);
   events.length = 0;
   await turn(id, "[chrono wake: mail sweep]", [reply("Archived 3 newsletters.")], { events, automation: { kind: "chrono_wake" } });
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
@@ -83,16 +87,17 @@ test("the owner's turn is his reply; a wake's turn after it is quiet and leaves 
   expect(conversations.isUnread(id)).toBe(false);
 });
 
-test("his Discord message relayed by a notification is his: its turn is the reply", async () => {
+test("his Discord message relayed by a notification is not a chat message: no chat id, no reply target, answered on Discord", async () => {
   const id = newConversation("relay");
-  await turn(id, OWNER_RELAY, [reply("Answered on Discord.")], { automation: { kind: "external_notification" } });
-  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
-  // Someone else's message through the same route is not.
-  await turn(id, OWNER_RELAY.replace(" [owner]", ""), [reply("Not for me.")], { automation: { kind: "external_notification" } });
+  await turn(id, OWNER_RELAY, [toolRound("x1", "react_to_message", { message_id: "5", emoji: "👍" }), reply("Answered on Discord.")], { automation: { kind: "external_notification" } });
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+  const relay = conversations.get(id)!.messages.find(message => message.role === "user")!;
+  expect(relay.content).toBe(OWNER_RELAY);
+  expect(relay.metadata?.messageId).toBeUndefined();
+  expect(toolResult(id, "x1")?.is_error).toBe(true);
 });
 
-test("a message an interrupted turn never answered is answered by the next turn that finishes", async () => {
+test("a turn after an interrupted one is a work log too", async () => {
   const id = newConversation("interrupted");
   const now = Date.now();
   conversations.appendMessages(id, [
@@ -102,7 +107,7 @@ test("a message an interrupted turn never answered is answered by the next turn 
     { role: "system", content: "✗ Daemon restarted", metadata: null },
   ]);
   await turn(id, "[daemon restarted]", [reply("Done: the thing.")], { automation: { kind: "daemon_restart" } });
-  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
 });
 
 test("a turn that fails keeps its error with the turn's times, so the chat can show when it failed", async () => {
@@ -205,7 +210,7 @@ test("away with a push that fails: kept in the chat and marked, so it doesn't re
     rmSync(exocortexConfigPath(), { force: true });
   }
   const sent = conversations.get(id)!.messages.findLast(message => message.metadata?.kind === SENT_MESSAGE_KIND)?.metadata?.sent;
-  expect(sent).toEqual({ route: "chat", pushFailed: true });
+  expect(sent).toEqual({ route: "chat", id: expect.any(String), pushFailed: true });
 });
 
 test("summaries say which conversations show as a chat: top-level ones, while owner chat is on", () => {
@@ -242,7 +247,7 @@ function queueingDuring(id: string, rounds: any[], entry: { text: string; automa
 
 const userTexts = (id: string) => conversations.get(id)!.messages
   .filter(message => message.role === "user" && typeof message.content === "string")
-  .map(message => message.content as string);
+  .map(message => splitOwnerMessageId(message.content as string).text);
 
 test("a subagent's message never joins his turn: his reply stays his, and it runs after as a quiet turn", async () => {
   // Conversation 1796815648194-29m4x4: his message, the answer, a write; TAPE's exo_send joined at that
@@ -256,19 +261,14 @@ test("a subagent's message never joins his turn: his reply stays his, and it run
   expect(outcome.ok).toBe(true);
   const transcript = conversations.get(id)!.messages;
   const tapeAt = transcript.findIndex(message => message.role === "user" && message.content === tape.text);
-  // His turn ended, stamped his reply, before TAPE's message came in.
+  // His turn ended before TAPE's message came in.
   const before = transcript.slice(0, tapeAt);
-  expect(before.findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(true);
+  expect(before.findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(false);
   expect(before.filter(message => message.role === "assistant").every(message => message.metadata?.startedAt === before[0]!.metadata?.startedAt)).toBe(true);
   // TAPE's message ran as its own turn (the queue delivers it once his ends): quiet.
   expect(transcript[tapeAt]!.metadata?.startedAt).toBeGreaterThanOrEqual(before[0]!.metadata!.startedAt);
   expect(transcript.slice(tapeAt).findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(false);
   expect(conversations.getQueuedMessages(id)).toEqual([]);
-  // One ping-worthy update: his reply. The chain still ends on the quiet turn.
-  expect(events.filter(event => event.type === "conversation_updated" && event.ownerReply === true)).toHaveLength(1);
-  const replyUpdate = events.findIndex(event => event.type === "conversation_updated" && event.ownerReply === true);
-  const tapeEcho = events.findIndex(event => event.type === "user_message" && event.text === tape.text);
-  if (tapeEcho >= 0) expect(replyUpdate).toBeLessThan(tapeEcho);
 });
 
 test("his own message still joins any turn, and automated input still joins a quiet one", async () => {
@@ -283,7 +283,7 @@ test("his own message still joins any turn, and automated input still joins a qu
   await orchestrateSendMessage(fakeServer([]), null, undefined, owner, "[chrono wake]", Date.now(),
     queueingDuring(owner, [toolRound("o1", "no_such_tool", {}), reply("for you")], { text: "also check the mail" }), undefined, { automation: { kind: "chrono_wake" } });
   expect(userTexts(owner)).toContain("also check the mail");
-  expect(lastAssistant(owner)?.metadata?.ownerReply).toBe(true);
+  expect(lastAssistant(owner)?.metadata?.ownerReply).toBe(false);
 });
 
 test("Ctrl+Q with his messages waiting: the turn stops, and one next turn answers them together, in order", async () => {
@@ -310,10 +310,131 @@ test("Ctrl+Q with his messages waiting: the turn stops, and one next turn answer
   expect(requests).toHaveLength(2);
   expect(requests[1]!.slice(-2)).toEqual([expect.stringContaining("first follow-up"), expect.stringContaining("second follow-up")]);
   const transcript = conversations.get(id)!.messages;
-  const texts = transcript.map(message => message.role === "assistant" ? "assistant" : typeof message.content === "string" ? message.content : "");
+  const texts = transcript.map(message => message.role === "assistant" ? "assistant" : typeof message.content === "string" ? splitOwnerMessageId(message.content).text : "");
   const interrupted = texts.indexOf("✗ Interrupted");
   expect(interrupted).toBeGreaterThan(texts.indexOf("check my mac"));
   expect(texts.slice(interrupted + 1)).toEqual(["first follow-up", "second follow-up", "assistant"]);
-  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
   expect(conversations.getQueuedMessages(id)).toEqual([]);
+});
+
+// ── Chat through tools: ids, replies, reactions ──────
+
+const toolResult = (id: string, callId: string) => conversations.get(id)!.messages
+  .flatMap(message => Array.isArray(message.content) ? message.content : [])
+  .find(block => block.type === "tool_result" && block.tool_use_id === callId) as { content?: unknown; is_error?: boolean } | undefined;
+const entries = (id: string, kind: string) => conversations.get(id)!.messages.filter(message => message.role === "system" && message.metadata?.kind === kind);
+const typedId = (id: string, text: string) => conversations.get(id)!.messages
+  .find(message => message.role === "user" && typeof message.content === "string" && message.content.startsWith(text))?.metadata?.messageId;
+
+function withPushConfig<T>(run: () => Promise<T>): Promise<T> {
+  mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
+  writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { push: { command: ["owner-push"] } } }));
+  return run().finally(() => rmSync(exocortexConfigPath(), { force: true }));
+}
+
+test("his typed message carries a chat id the model reads; views and the echo never show it", async () => {
+  const id = newConversation("ids");
+  const events: any[] = [];
+  await turn(id, "what's on today?", [reply("Calc quiz at 2pm.")], { events });
+  const stored = conversations.get(id)!.messages.find(message => message.role === "user")!;
+  const messageId = stored.metadata?.messageId;
+  expect(messageId).toMatch(/^[a-z0-9]{5}$/);
+  expect(stored.content).toBe(`what's on today?\n\n[msg:${messageId}]`);
+  expect(events.find(event => event.type === "user_message")?.text).toBe("what's on today?");
+  const display = buildDisplayData(id, "openai", "gpt-6-sol" as any, "high" as any, "off" as any, conversations.get(id)!.messages, null, (() => ({ label: "", detail: "" })) as any);
+  expect(display.entries.find(entry => entry.type === "user")?.text).toBe("what's on today?");
+  // Automated input is as sent.
+  await turn(id, "[chrono wake]", [reply("ok")], { automation: { kind: "chrono_wake" } });
+  expect(userTexts(id)).toContain("[chrono wake]");
+  expect(conversations.get(id)!.messages.findLast(message => message.role === "user")?.content).toBe("[chrono wake]");
+});
+
+test("a send is what he reads; the final text is a work log either way", async () => {
+  const id = newConversation("brief");
+  await turn(id, "what's on today?", [toolRound("s1", "send_user_message", { message: "Calc quiz at 2pm." }), reply("Told him about the quiz.")]);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+  expect(String(toolResult(id, "s1")?.content)).toMatch(/^Sent \(id [a-z0-9]{5}\)/);
+  await turn(id, "and tomorrow?", [reply("Nothing tomorrow.")]);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+});
+
+/** His newest typed message's chat id, read when the round runs (the turn's own prompt). */
+function latestTypedId(id: string): string {
+  return conversations.get(id)!.messages.findLast(message => message.metadata?.messageId)!.metadata!.messageId!;
+}
+
+test("a reaction shows on his message; a bad id or a word for an emoji records nothing", async () => {
+  const id = newConversation("react");
+  await turn(id, "great, thanks", [() => toolRound("r1", "react_to_message", { message_id: `[msg:${latestTypedId(id)}]`, emoji: "👍" }), reply("Reacted.")]);
+  const great = latestTypedId(id);
+  const reaction = entries(id, REACTION_KIND).at(-1)!;
+  expect(reaction.metadata?.reaction).toEqual({ emoji: "👍", target: expect.objectContaining({ id: great, author: "owner", excerpt: "great, thanks" }) });
+  expect(reaction.content).toBe('reacted 👍 to "great, thanks"');
+  expect(String(toolResult(id, "r1")?.content)).toBe("Reacted 👍 to their message.");
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+
+  // 👀 first, then work: the turn is still a work log; only a message would tell him the result.
+  await turn(id, "fix the build", [
+    () => toolRound("r2", "react_to_message", { message_id: latestTypedId(id), emoji: "👀" }),
+    toolRound("r3", "no_such_tool", {}),
+    reply("Fixed: the import was wrong."),
+  ]);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+
+  // An unknown id or a word for an emoji: an error, nothing recorded.
+  await turn(id, "ok", [toolRound("r4", "react_to_message", { message_id: "zzzzz", emoji: "👍" }), toolRound("r5", "react_to_message", { message_id: "zzzzz", emoji: "yes" }), reply("hm")]);
+  expect(String(toolResult(id, "r4")?.content)).toBe("Nothing was sent: no message with id zzzzz here. Ids are the [msg:ID] after their messages and the ids your sends returned.");
+  expect(String(toolResult(id, "r5")?.content)).toBe("Nothing was sent: emoji must be one emoji.");
+  expect(entries(id, REACTION_KIND)).toHaveLength(2);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+});
+
+test("reply_to quotes the message it answers: his, or one sent before; an unknown id sends nothing", async () => {
+  const id = newConversation("reply");
+  await turn(id, "what's the quiz on?", [() => toolRound("s1", "send_user_message", { message: "Chapters 3 and 4.", reply_to: latestTypedId(id) }), reply("done")]);
+  const asked = latestTypedId(id);
+  const first = entries(id, SENT_MESSAGE_KIND).at(-1)!;
+  expect(first.metadata?.sent?.replyTo).toEqual(expect.objectContaining({ id: asked, author: "owner", excerpt: "what's the quiz on?" }));
+  const firstId = first.metadata!.sent!.id!;
+  expect(String(toolResult(id, "s1")?.content)).toContain(`(id ${firstId})`);
+
+  await turn(id, "[chrono wake]", [toolRound("s2", "send_user_message", { message: "Correction: chapter 5 too.", reply_to: firstId }), reply("ok")], { automation: { kind: "chrono_wake" } });
+  expect(entries(id, SENT_MESSAGE_KIND).at(-1)?.metadata?.sent?.replyTo).toEqual(expect.objectContaining({ id: firstId, author: "agent", excerpt: "Chapters 3 and 4." }));
+
+  await turn(id, "[chrono wake]", [toolRound("s3", "send_user_message", { message: "x", reply_to: "nope1" }), reply("ok")], { automation: { kind: "chrono_wake" } });
+  expect(toolResult(id, "s3")?.is_error).toBe(true);
+  expect(entries(id, SENT_MESSAGE_KIND)).toHaveLength(2);
+});
+
+test("away: the plain message goes to the push command; a reaction never pushes", async () => {
+  const id = newConversation("push");
+  const pushes: any[] = [];
+  setPushRunnerForTest(async (_command, request) => { pushes.push(request); return { ok: true }; });
+  await withPushConfig(() => turn(id, "is the build green?", [
+    () => toolRound("p1", "react_to_message", { message_id: latestTypedId(id), emoji: "👀" }),
+    () => toolRound("p2", "send_user_message", { message: "Yes, green.", reply_to: latestTypedId(id) }),
+    reply("ok"),
+  ]));
+  expect(pushes).toEqual([{ convId: id, title: expect.any(String), message: "Yes, green.", attachmentPaths: [] }]);
+  expect(entries(id, SENT_MESSAGE_KIND)[0]!.metadata?.sent?.route).toBe("phone");
+});
+
+test("his WhatsApp /ai relay is a notification, not a chat message: answered on WhatsApp", async () => {
+  const id = newConversation("ai");
+  const relay = "[notification] WhatsApp · owner /ai\n+1 [chat:1@s.whatsapp.net]\n\n→ Owner <1@s.whatsapp.net> [owner]:\n/ai what's the wifi password?\n[msg:3AC8]\n\nAction: reply via WhatsApp.";
+  await turn(id, relay, [reply("Replied on WhatsApp.")], { automation: { kind: "external_notification" } });
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+});
+
+test("react_to_message is offered where send_user_message is, and only there", async () => {
+  const parent = newConversation("tools-parent");
+  const child = newConversation("tools-child");
+  conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
+  const top: { tools?: string[][] } = {};
+  const sub: { tools?: string[][] } = {};
+  await turn(parent, "hello", [reply("hi")], { seen: top });
+  await turn(child, "task", [reply("done")], { automation: { kind: "exo_send", sourceId: parent }, seen: sub });
+  expect(top.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
+  expect(sub.tools?.[0]).not.toContain("react_to_message");
 });

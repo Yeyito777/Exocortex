@@ -102,8 +102,25 @@ export interface ToolExecutionContext {
    * Show a message to the owner (send_user_message). Present only in a turn of
    * a conversation that talks to him (owner-chat.ts qualifiesForOwnerChat).
    */
-  sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage>;
+  sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage | UnknownChatTarget>;
+  /** React to one of the owner's messages (react_to_message); present with sendUserMessage. */
+  reactToMessage?: (reaction: OutgoingReaction) => Promise<SentReaction | UnknownChatTarget>;
 }
+
+/** reply_to or message_id names no message here. */
+export interface UnknownChatTarget {
+  unknownTarget: string;
+}
+
+export interface OutgoingReaction {
+  /** The chat id of his message ([msg:ID]). */
+  messageId: string;
+  emoji: string;
+  toolCallId?: string;
+}
+
+// Nothing to report yet: a reaction shows in his chat only.
+export type SentReaction = Record<string, never>;
 
 export interface OutgoingUserMessage {
   text: string;
@@ -112,10 +129,14 @@ export interface OutgoingUserMessage {
   paths: string[];
   /** The call that sent it: the entry goes right after its result. */
   toolCallId?: string;
+  /** The chat id of the earlier message it answers (reply_to). */
+  replyTo?: string;
 }
 
 export interface SentUserMessage {
   route: import("@exocortex/shared/messages").SentMessageRoute;
+  /** Its chat id, to reply to later. */
+  id: string;
   /** Away with a push command configured, and it failed: why. */
   pushError?: string;
 }

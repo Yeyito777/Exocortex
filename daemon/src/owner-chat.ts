@@ -1,14 +1,15 @@
 /**
- * Owner chat (docs/owner-chat.md): in a top-level conversation the final
- * response of a turn the owner started or joined is his reply; every other
- * turn is quiet (a work-log entry: no unread, no ping), and the agent reaches
- * him with send_user_message. This module decides which turns qualify and
- * answered him, tracks whether he is at a terminal, and runs the push command
- * that carries a message to his phone when he is not.
+ * Owner chat (docs/owner-chat.md): in a top-level conversation every turn's
+ * final response is its work log (no unread, no ping), and the agent talks to
+ * the owner only with send_user_message and react_to_message. This module
+ * decides which conversations qualify and whether his message still waits,
+ * gives his messages their chat ids, resolves replies and reactions, tracks
+ * whether he is at a terminal, and runs the push command that carries a
+ * message to his phone when he is not.
  */
 
 import { readExocortexConfig, type OwnerMessagesConfig } from "@exocortex/shared/config";
-import { isOwnerPrompt, ownerAwaitsReply, type OwnerReplyMark } from "@exocortex/shared/messages";
+import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
 import { isAppConversation } from "./app-registry";
 import { messageSequenceOffset } from "./conversation-window";
 import { isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
@@ -50,9 +51,27 @@ function storedText(message: StoredMessage): string {
 
 /** How the owner-reply scan reads a stored message. */
 export function storedOwnerReplyMark(message: StoredMessage): OwnerReplyMark {
-  if (message.role === "assistant") return message.metadata?.ownerReply !== undefined ? "stamped" : null;
-  if (!isRealUserMessage(message)) return null;
-  return isOwnerPrompt(storedText(message), message.metadata) ? "owner" : null;
+  return ownerReplyMarkOf(message.role, storedText(message), message.metadata, isRealUserMessage(message));
+}
+
+/**
+ * His typed message in a conversation with a chat, as the model reads it: its
+ * text ends with an id line (`[msg:ID]`) the agent can reply or react to, and
+ * the stored message records the id (views never show the line). Automated
+ * input, relays included (they carry their own `[msg:…]`), is as sent. A queue
+ * entry's id seeds the chat id, so a steer the provider already took matches
+ * the message stored for it.
+ */
+export function ownerChatPrompt(
+  convId: string,
+  conv: Pick<Conversation, "subagentPolicy"> | null | undefined,
+  text: string,
+  automation: unknown,
+  queueEntryId?: string,
+): { text: string; messageId?: string } {
+  if (automation || !qualifiesForOwnerChat(convId, conv)) return { text };
+  const messageId = chatMessageId(queueEntryId);
+  return { text: ensureOwnerMessageId(text, messageId), messageId };
 }
 
 function startsTranscript(messages: readonly StoredMessage[]): boolean {
@@ -64,9 +83,10 @@ function startsTranscript(messages: readonly StoredMessage[]): boolean {
 }
 
 /**
- * Whether the turn ending now answers the owner: an owner message is still
- * waiting (see ownerAwaitsReply) in `transcript` followed by `pending`, the
- * turn's messages not yet appended to it.
+ * Whether a message of the owner's is still waiting for an answer (see
+ * ownerAwaitsReply) in `transcript` followed by `pending`, the turn's
+ * messages not yet appended to it, its sent messages and reactions in place.
+ * Automated input waits while it is (`joinsTurn`), so it never joins his turn.
  */
 export function turnAnswersOwner(transcript: readonly StoredMessage[], pending: readonly StoredMessage[] = []): boolean {
   for (let index = pending.length - 1; index >= 0; index--) {
@@ -74,6 +94,57 @@ export function turnAnswersOwner(transcript: readonly StoredMessage[], pending: 
     if (mark) return mark === "owner";
   }
   return ownerAwaitsReply(transcript, transcript.length, storedOwnerReplyMark, startsTranscript(transcript));
+}
+
+/** The turn ending now leaves his message with no message or reaction from the agent: logged, never shown. */
+export function ownerLeftUnanswered(transcript: readonly StoredMessage[], pending: readonly StoredMessage[]): boolean {
+  return turnAnswersOwner(transcript, pending);
+}
+
+// ── Replies and reactions ───────────────────────────────────────────
+
+/** A message the agent names with reply_to or reacts to, as quoted. */
+export type ChatTarget = MessageQuote;
+
+const EXCERPT_CHARS = 200;
+
+/** A quoted message's text: one plain line of about 200 characters. */
+export function quoteExcerpt(text: string): string {
+  const plain = text.replace(/\s+/g, " ").trim();
+  return plain.length > EXCERPT_CHARS ? `${plain.slice(0, EXCERPT_CHARS - 1).trimEnd()}…` : plain;
+}
+
+function hasImages(message: StoredMessage): boolean {
+  return typeof message.content !== "string" && message.content.some(block => block.type === "image");
+}
+
+/**
+ * The owner's chat message or (unless `ownerOnly`) a message sent to him with
+ * chat id `id`, searching `messages` newest first: his typed messages carry
+ * their id in metadata, sent ones the id their send returned.
+ */
+export function findChatTarget(messages: readonly StoredMessage[], id: string, ownerOnly = false): ChatTarget | null {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    const at = message.metadata?.startedAt ?? 0;
+    if (message.role === "system" && !ownerOnly && message.metadata?.kind === SENT_MESSAGE_KIND && message.metadata.sent?.id === id) {
+      return { id, author: "agent", excerpt: quoteExcerpt(storedText(message)) || "(attachment)", at };
+    }
+    if (message.role === "user" && message.metadata?.messageId === id) {
+      const words = splitOwnerMessageId(storedText(message)).text;
+      return { id, author: "owner", excerpt: quoteExcerpt(words) || (hasImages(message) ? "(image)" : ""), at };
+    }
+  }
+  return null;
+}
+
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** One emoji (a single grapheme that is pictographic, a flag or a keycap). */
+export function isSingleEmoji(text: string): boolean {
+  const value = text.trim();
+  if (!value || [...segmenter.segment(value)].length !== 1) return false;
+  return /\p{Extended_Pictographic}|\p{Regional_Indicator}|\u20e3/u.test(value);
 }
 
 // ── Presence ────────────────────────────────────────────────────────

@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -401,7 +401,7 @@ export function ownerWaitingSince(messages: readonly Message[], end: number): nu
 
 /** A message the chat keeps even inside quiet work: a sent message, an error. */
 function chatKeeps(msg: Message): boolean {
-  return msg.role === "system" && (isSentMessageEntry(msg) || !isInformationalNotice(msg));
+  return msg.role === "system" && !isReactionEntry(msg) && (isSentMessageEntry(msg) || !isInformationalNotice(msg));
 }
 
 /**
@@ -464,7 +464,8 @@ function planChat(
     const ownerHead = head.role === "user" && isOwnerPrompt(head.text, head.metadata);
     // A quiet turn's unstamped predecessors without an owner's prompt belong to its run.
     quiet = stamp === false || (quiet && stamp === undefined && !ownerHead);
-    if (quiet) hide(from, to);
+    // His own message always shows: a turn that answered it with a message or a reaction is quiet work.
+    if (quiet) hide(ownerHead ? from + 1 : from, to);
     else if (carriedOn && stamp === undefined) hide(ownerHead ? from + 1 : from, to);
     if (ownerHead) quiet = false;
     carriedOn = continuesRun(messages, from, to, undefined);

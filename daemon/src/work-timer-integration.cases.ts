@@ -4,6 +4,7 @@ import { DEFAULT_MODEL_BY_PROVIDER, type StoredMessage } from "./messages";
 import { load } from "./persistence";
 import { orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { setBackgroundTaskActive } from "./conversation-activity";
+import { withoutChatId } from "./chat-id-test-helpers";
 
 const OWNER_RELAY = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord.";
 
@@ -112,7 +113,7 @@ test("messages steered into the running turn continue its timer, whoever sent th
         onHeaders() {}, onComplete() {},
         streamMessageFn: async () => {
           if (++calls === 1) return toolRound(`probe-${sender}`, "goal", { action: "show" });
-          expect(load(id)!.messages.at(-1)!.content).toBe(text);
+          expect(withoutChatId(load(id)!.messages.at(-1)!.content)).toBe(text);
           expect(conversations.getPendingStreamSnapshot(id)?.metadata?.workTimerStartedAt).toBe(turnStart);
           return reply("after injection");
         },
@@ -160,7 +161,7 @@ test("turns the daemon chains without going idle continue the run's timer", asyn
       const result = await orchestrateSendMessage(server, null, undefined, id, `work ${sender}`, turnStart, callbacks);
       expect(result.ok, result.error).toBe(true);
       expect(origins).toEqual([turnStart, turnStart]);
-      expect(load(id)!.messages.findLast(message => message.role === "user")!.content).toBe(text);
+      expect(withoutChatId(load(id)!.messages.findLast(message => message.role === "user")!.content)).toBe(text);
       expect(load(id)!.messages.at(-1)?.metadata?.workTimerStartedAt).toBe(turnStart);
       await untilIdle(id);
     }

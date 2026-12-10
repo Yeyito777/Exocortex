@@ -345,6 +345,83 @@ export interface SentMessageInfo {
   pushFailed?: true;
   /** Files sent with it (stored like attach's). */
   images?: ImageRef[];
+  /** Its id, which the agent can reply to (send_user_message's result names it). */
+  id?: string;
+  /** The earlier message it answers, as it read when sent. */
+  replyTo?: MessageQuote;
+}
+
+/** A quoted earlier message: who wrote it and how it began, kept so it renders without the original. */
+export interface MessageQuote {
+  id: string;
+  author: "owner" | "agent";
+  /** Plain text, one line, about 200 characters. */
+  excerpt: string;
+  at: number;
+}
+
+/**
+ * The agent reacted to one of the owner's messages (react_to_message): a
+ * display-only system entry. Its text reads `reacted 👍 to "…"` for clients
+ * that don't know the kind; new ones draw the emoji under the message.
+ */
+export const REACTION_KIND = "reaction";
+/** The tool that reacts. */
+export const REACT_TO_MESSAGE_TOOL = "react_to_message";
+/** The tools a conversation with a chat talks to the owner with. */
+export const OWNER_CHAT_TOOLS: readonly string[] = [SEND_USER_MESSAGE_TOOL, REACT_TO_MESSAGE_TOOL];
+
+export interface ReactionInfo {
+  emoji: string;
+  target: MessageQuote;
+}
+
+export function isReactionEntry(msg: { role: string; metadata?: Pick<MessageMetadata, "kind"> | null }): boolean {
+  return msg.role === "system" && msg.metadata?.kind === REACTION_KIND;
+}
+
+/**
+ * The id line the daemon adds to a message the owner typed in a conversation
+ * with a chat, so the model can reply or react to it. Views never show it.
+ */
+const OWNER_MESSAGE_ID_LINE = /\n\n\[msg:([a-z0-9]{5})\]$/;
+
+export function withOwnerMessageId(text: string, id: string): string {
+  return `${text}\n\n[msg:${id}]`;
+}
+
+/** A typed message's text without its id line, and the id. */
+export function splitOwnerMessageId(text: string): { text: string; id: string | null } {
+  const match = OWNER_MESSAGE_ID_LINE.exec(text);
+  return match ? { text: text.slice(0, match.index), id: match[1]! } : { text, id: null };
+}
+
+const CHAT_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/**
+ * A short id for a typed or sent message: 5 base-36 characters. With a seed
+ * (a queue entry's id) the same one every time, so a steer the provider took
+ * and the message stored for it agree.
+ */
+export function chatMessageId(seed?: string): string {
+  let state = 0x811c9dc5;
+  if (seed !== undefined) {
+    for (let index = 0; index < seed.length; index++) state = Math.imul(state ^ seed.charCodeAt(index), 0x01000193) >>> 0;
+  }
+  let id = "";
+  for (let index = 0; index < 5; index++) {
+    if (seed === undefined) id += CHAT_ID_ALPHABET[Math.floor(Math.random() * 36)];
+    else {
+      state = Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) >>> 0;
+      id += CHAT_ID_ALPHABET[state % 36];
+    }
+  }
+  return id;
+}
+
+/** `text` with its chat id line, unless it already ends with that line. */
+export function ensureOwnerMessageId(text: string, id: string): string {
+  return text.endsWith(`\n\n[msg:${id}]`) ? text : withOwnerMessageId(text, id);
 }
 
 export function isSentMessageEntry(msg: { role: string; metadata?: Pick<MessageMetadata, "kind"> | null }): boolean {
@@ -529,17 +606,35 @@ export function ownerRelayedText(text: string, metadata: Pick<MessageMetadata, "
 }
 
 /**
- * Whether a prompt carries the owner's own words: typed by him, or his
- * Discord/WhatsApp message relayed by a notification. Everything else (a
- * wake, a notification, a subagent's report, another conversation's message,
- * a goal continuation or restart prompt) is automated.
+ * Whether a prompt is the owner's chat message: one he typed (in a terminal or
+ * the phone app). Everything else is automated: a wake, a notification (his
+ * own Discord or WhatsApp message relayed by one included: it is answered
+ * where it came from), a subagent's report, another conversation's message, a
+ * goal continuation or restart prompt.
  */
 export function isOwnerPrompt(text: string, metadata: Pick<MessageMetadata, "automation"> | null | undefined): boolean {
-  return !isAutomatedUserPrompt(text, metadata) || ownerRelayedText(text, metadata) !== null;
+  return !isAutomatedUserPrompt(text, metadata);
 }
 
 /** How the owner-reply scan reads one transcript entry. */
 export type OwnerReplyMark = "owner" | "stamped" | null;
+
+/**
+ * The owner-reply scan's reading shared by daemon and clients, given an
+ * entry's role, text and metadata: his message waits ("owner"); a turn stamped
+ * either way, a message sent to him or a reaction to his message answers
+ * ("stamped").
+ */
+export function ownerReplyMarkOf(
+  role: string,
+  text: string,
+  metadata: MessageMetadata | null | undefined,
+  realUser: boolean,
+): OwnerReplyMark {
+  if (role === "assistant") return metadata?.ownerReply !== undefined ? "stamped" : null;
+  if (role === "system") return metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND ? "stamped" : null;
+  return role === "user" && realUser && isOwnerPrompt(text, metadata) ? "owner" : null;
+}
 
 /**
  * Whether the owner's latest message still waits for a turn to answer it:
@@ -650,6 +745,10 @@ export interface MessageMetadata {
   ownerReply?: boolean;
   /** On a sent_message entry: how it reached the owner. */
   sent?: SentMessageInfo;
+  /** On a reaction entry: the emoji and the message it reacts to. */
+  reaction?: ReactionInfo;
+  /** On a message the owner typed in a chat: its id (the `[msg:…]` line the model sees). */
+  messageId?: string;
 }
 
 export type MessageBilling = "api-credits";

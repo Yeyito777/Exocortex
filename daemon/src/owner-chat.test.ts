@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { exocortexConfigPath } from "@exocortex/shared/config";
 import { combineMessageMetadata, createMessageMetadata, type StoredMessage } from "./messages";
-import { ownerPresent, pushToOwner, resetOwnerPresenceForTest, setClientPresence, turnAnswersOwner } from "./owner-chat";
+import { findChatTarget, isSingleEmoji, ownerPresent, pushToOwner, resetOwnerPresenceForTest, setClientPresence, turnAnswersOwner } from "./owner-chat";
+import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, splitOwnerMessageId, withOwnerMessageId } from "@exocortex/shared/messages";
 
 const RELAY = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nping\n[msg:5]";
 const meta = (extra: Record<string, unknown> = {}) => ({ ...createMessageMetadata(1, "m"), ...extra });
@@ -33,10 +34,10 @@ describe("which turn answers the owner", () => {
     expect(turnAnswersOwner([owner(), ai(), toolResult, ai()])).toBe(true);
   });
 
-  test("tool results, wakes and other people's notifications are not his", () => {
+  test("tool results, wakes and notifications are not his chat, his own relayed Discord message included", () => {
     expect(turnAnswersOwner([wake(), toolResult])).toBe(false);
     expect(turnAnswersOwner([{ role: "user", content: RELAY.replace(" [owner]", ""), metadata: meta({ automation: { kind: "external_notification" } }) }])).toBe(false);
-    expect(turnAnswersOwner([{ role: "user", content: RELAY, metadata: meta({ automation: { kind: "external_notification" } }) }])).toBe(true);
+    expect(turnAnswersOwner([{ role: "user", content: RELAY, metadata: meta({ automation: { kind: "external_notification" } }) }])).toBe(false);
     expect(turnAnswersOwner([{ role: "user", content: "do x", metadata: meta({ automation: { kind: "exo_send", sourceId: "p" } }) }])).toBe(false);
   });
 
@@ -44,6 +45,23 @@ describe("which turn answers the owner", () => {
     expect(turnAnswersOwner([owner(), ai(true)], [owner("mid-turn"), ai()])).toBe(true);
     expect(turnAnswersOwner([owner()], [ai()])).toBe(true);
     expect(turnAnswersOwner([wake()], [ai()])).toBe(false);
+  });
+
+  test("a message sent to him or a reaction answers him", () => {
+    const sent: StoredMessage = { role: "system", content: "done", metadata: meta({ kind: SENT_MESSAGE_KIND, sent: { route: "terminal", id: "aaaaa" } }) };
+    const reaction: StoredMessage = { role: "system", content: 'reacted 👍 to "hi"', metadata: meta({ kind: REACTION_KIND, reaction: { emoji: "👍", target: { id: "bbbbb", author: "owner", excerpt: "hi", at: 1 } } }) };
+    const work: StoredMessage = { role: "assistant", content: [{ type: "tool_use", id: "w", name: "bash", input: {} }], metadata: meta() };
+    const reacting: StoredMessage = { role: "assistant", content: [{ type: "tool_use", id: "r", name: "mcp__exocortex__react_to_message", input: {} }], metadata: meta() };
+    expect(turnAnswersOwner([owner()], [ai(), sent, ai()])).toBe(false);
+    expect(turnAnswersOwner([owner()], [reacting, toolResult, reaction, ai()])).toBe(false);
+    expect(turnAnswersOwner([owner()], [reacting, toolResult, reaction, work, toolResult, ai()])).toBe(false);
+    // His steer after a send still waits.
+    expect(turnAnswersOwner([owner()], [sent, owner("and also?"), ai()])).toBe(true);
+  });
+
+  test("his WhatsApp /ai is a notification, answered on WhatsApp", () => {
+    const relay = "[notification] WhatsApp · owner /ai\n+1 [chat:1@s.whatsapp.net]\n\n→ Owner <1@s> [owner]:\n/ai hi\n[msg:3AC8]\n\nAction: reply.";
+    expect(turnAnswersOwner([{ role: "user", content: relay, metadata: meta({ automation: { kind: "external_notification" } }) }])).toBe(false);
   });
 
   test("a combined display entry stays a reply when any fragment answered him", () => {
@@ -111,4 +129,32 @@ describe("owner chat in real turns", () => {
     });
     expect(child.exitCode, child.stdout.toString() + child.stderr.toString()).toBe(0);
   }, 30_000);
+});
+
+describe("chat ids, replies and reactions", () => {
+  test("a queue entry seeds the same id every time; ids are 5 base-36 characters", () => {
+    expect(chatMessageId("queue-1")).toBe(chatMessageId("queue-1"));
+    expect(chatMessageId("queue-1")).not.toBe(chatMessageId("queue-2"));
+    expect(chatMessageId()).toMatch(/^[a-z0-9]{5}$/);
+    expect(splitOwnerMessageId(withOwnerMessageId("hi\n\nthere", "k3f9a"))).toEqual({ text: "hi\n\nthere", id: "k3f9a" });
+    expect(splitOwnerMessageId("no id [msg:12345]")).toEqual({ text: "no id [msg:12345]", id: null });
+  });
+
+  test("targets: his typed messages and the agent's sent ones; reactions only his", () => {
+    const typed: StoredMessage = { role: "user", content: withOwnerMessageId("is it   green?", "k3f9a"), metadata: meta({ messageId: "k3f9a" }) };
+    const relayed: StoredMessage = { role: "user", content: RELAY, metadata: meta({ automation: { kind: "external_notification" } }) };
+    const sent: StoredMessage = { role: "system", content: "Yes.", metadata: meta({ kind: SENT_MESSAGE_KIND, sent: { route: "phone", id: "s7k2q" } }) };
+    const all = [typed, relayed, sent];
+    expect(findChatTarget(all, "k3f9a")).toEqual({ id: "k3f9a", author: "owner", excerpt: "is it green?", at: 1 });
+    expect(findChatTarget(all, "5")).toBeNull();
+    expect(findChatTarget(all, "s7k2q")).toEqual({ id: "s7k2q", author: "agent", excerpt: "Yes.", at: 1 });
+    expect(findChatTarget(all, "s7k2q", true)).toBeNull();
+    expect(findChatTarget(all, "nope")).toBeNull();
+    expect(findChatTarget([{ ...typed, content: withOwnerMessageId("x".repeat(300), "k3f9a") }], "k3f9a")!.excerpt).toHaveLength(200);
+  });
+
+  test("one emoji", () => {
+    for (const emoji of ["👍", "👀", "❤️", "🇵🇦", "👍🏽", "1️⃣", "🧑‍💻"]) expect(isSingleEmoji(emoji)).toBe(true);
+    for (const text of ["", "yes", "👍👍", "a👍", ":+1:"]) expect(isSingleEmoji(text)).toBe(false);
+  });
 });

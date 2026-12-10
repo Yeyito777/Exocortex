@@ -14,6 +14,7 @@ import { orchestrateSendMessage, setUsageLimitRetryFloorForTest } from "../../or
 import { beginPendingSubagentNotification, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "../../subagent-notifications";
 import { closeAllGeminiProcesses } from "./session";
 import { clearUsage } from "./usage";
+import { withoutChatId } from "../../chat-id-test-helpers";
 
 const FAKE_AGY = join(import.meta.dir, "test-fixtures", "fake-agy.ts");
 let dir: string;
@@ -61,7 +62,7 @@ function refuse(ms: number) {
   writeFileSync(quotaFile, JSON.stringify({ resetAt: Date.now() + ms, hold: true }));
 }
 const release = () => rmSync(quotaFile, { force: true });
-const prompts = (): string[] => existsSync(promptLog) ? readFileSync(promptLog, "utf8").trim().split("\n").map(line => JSON.parse(line).text) : [];
+const prompts = (): string[] => existsSync(promptLog) ? readFileSync(promptLog, "utf8").trim().split("\n").map(line => withoutChatId(JSON.parse(line).text as string)) : [];
 
 async function until(predicate: () => boolean, ms = 4000) {
   const deadline = Date.now() + ms;

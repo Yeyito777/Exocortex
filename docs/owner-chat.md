@@ -1,7 +1,7 @@
 # Owner chat: the agent chooses when to message the owner
 
 Code: `daemon/src/owner-chat.ts` (stamp, presence, push),
-`daemon/src/tools/send-user-message.ts` (the tool), `tui/src/turncollapse.ts`
+`daemon/src/tools/send-user-message.ts` and `react-to-message.ts` (the tools), `tui/src/turncollapse.ts`
 `planChat` (the chat view), `tui/src/presence.ts`. Tests:
 `daemon/src/owner-chat.test.ts` (+ `owner-chat-integration.cases.ts`),
 `tui/src/owner-chat.test.ts`.
@@ -19,19 +19,27 @@ much less, much better.
 
 A top-level conversation is a chat between the owner and the agent.
 
-1. **Turn origin.** A turn the owner's own message started or joined (typed, or
-   his Discord/WhatsApp message relayed by a notification) is an *owner turn*.
-   Its final response is the reply, exactly as today. A message from him can
-   never go unanswered: the first turn to finish cleanly after it answers it.
+1. **Turn origin.** A turn his own message started or joined (one he typed, in
+   a terminal or the phone app) is an *owner turn*. The agent answers him with
+   `send_user_message` (as many messages as it likes, each may quote what it
+   answers) or `react_to_message`; the turn's final response is the work log,
+   as in a quiet turn. Nothing stands in for a missing answer: a turn of his
+   that ends with no message or reaction only logs `owner-chat: unanswered:`
+   with the provider and model, so it can be seen which models skip the tools.
+   His own Discord DM or WhatsApp `/ai` relayed by a notification is not a chat
+   message: it is a notification like any other, answered where it came from
+   (the `discord`/`whatsapp` CLI).
 2. **Every other turn** (external notification, Chrono wake, subagent report,
    another conversation's `exo` message, background-task completion, goal
    continuation) is *quiet*: its final response is a work-log entry. It stays in
    the transcript, the model's context and every API, but the default view
    folds it away, it marks nothing unread and it never pings.
-3. **One tool reaches the owner from any turn:** `send_user_message`. What it
-   sends is a message in the chat: it marks the conversation unread and, when
-   the owner is away from the terminal, goes to his phone through a configured
-   push command (for him: a Discord DM from `paramount`).
+3. **Two tools reach the owner from any turn:** `send_user_message` and
+   `react_to_message`. What it sends is a message in the chat: it marks the
+   conversation unread and, when the owner is away from the terminal, goes to
+   his phone through a configured push command (for him: a Discord DM from
+   `paramount`). Both act in the Exocortex chat only; reactions are never
+   pushed.
 
 Subagents and app conversations are unchanged: a subagent's final response is
 its report to its parent (exo notify-parent), and an app reads final responses
@@ -40,23 +48,20 @@ through the app API. Neither is offered the tool nor gets quiet turns.
 ### Who answered the owner (`ownerReply`)
 
 When a turn finishes cleanly (not aborted, not suspended in a Chrono sleep) in
-a qualifying conversation, the daemon stamps its final assistant message:
+a qualifying conversation, the daemon stamps its final assistant message
+`metadata.ownerReply = false`: every final response is a work-log entry, his
+turns' too. Clients fold it out of Chat and it never pings as a message.
 
-- `metadata.ownerReply = true` when an owner message is still waiting: scanning
-  back through the transcript, an owner message comes before any assistant
-  message with an `ownerReply` stamp;
-- `metadata.ownerReply = false` otherwise (a quiet turn).
+The same scan as before (`owner-chat.ts` `turnAnswersOwner`, shared
+`ownerAwaitsReply`) still tells whether his message is waiting: scanning back
+through the transcript and the turn's entries in place, his message comes
+before any stamped assistant message, any sent message and any reaction. It
+decides only two things now: whether automated input may join the running turn
+(below), and the `unanswered` log line at a turn's end.
 
-Unstamped messages (history from before this change, interrupted turns,
-suspended sleeps) are skipped by the scan, so:
-
-- a turn a restart or an error interrupted leaves his message waiting, and the
-  replay's final response becomes the reply;
-- an owner turn suspended in a long Chrono sleep is answered when it resumes;
-- an owner message delivered mid-turn into a wake's turn makes that turn's end
-  the reply;
-- the first automated turn after deploy finds his last message unstamped and is
-  shown once (never hides anything that was shown before).
+History from before chat-through-tools keeps its `ownerReply: true` stamps, so
+old replies still show in Chat. Unstamped messages (interrupted turns,
+suspended sleeps, older history) are skipped by the scan.
 
 Clients follow the stamp; they never re-derive it for committed turns. The TUI
 runs the same scan (shared code) only to style the live turn.
@@ -69,7 +74,7 @@ report) is steered into it: queued next-turn input that is not his own waits
 in the queue until his turn ends, then runs as its own quiet turn
 (`orchestrator.ts` `joinsTurn`). Before this, a subagent's message joining at a
 tool boundary carried his turn on, and its answer to the subagent became his
-reply. His own messages (typed or relayed) still join any turn, which makes a
+reply. His own messages still join any turn, which makes a
 quiet turn his. One exception: a turn waiting in a long Chrono sleep or wait
 still wakes on automated input, since that is what it waits for (a subagent he
 asked for reporting back), and the turn's end stays his reply.
@@ -85,23 +90,39 @@ next start retries) and the old stamps are kept under
 `config/data/repair-backups/owner-reply-restamp-*/`.
 `scripts/dev/owner-reply-restamp-dryrun.ts` lists what it would change, read-only.
 
-### Why not Claude Code's brief mode
+### Like Claude Code's brief mode, for every provider
 
 Claude Code has `SendUserMessage` (brief mode: every reply goes through the
 tool, the chat view shows only those) and `PushNotification`. Both are
 Claude-only and Claude Code's own UI; Exocortex runs Claude Code headless and
-also runs OpenAI and Gemini conversations. So the tool is an Exocortex host
-tool (same path as `exo`, `chrono`, `attach`), named after `SendUserMessage`
-so Claude models bring what they know, and the reply rule stays "final text
-answers the owner" so models that never saw brief mode need nothing new.
-`PushNotification` is disabled in Exocortex's Claude Code sessions: it can't
-reach him from a headless process and would be a second, broken route.
+also runs OpenAI and Gemini conversations. So the tools are Exocortex host
+tools (same path as `exo`, `chrono`, `attach`), offered to every provider,
+with `send_user_message` named after `SendUserMessage` so Claude models bring
+what they know. `PushNotification` is disabled in Exocortex's Claude Code
+sessions: it can't reach him from a headless process and would be a second,
+broken route.
 
-## The tool
+## The tools
 
 ```
-send_user_message(message: string, attachments?: string[])
+send_user_message(message: string, attachments?: string[], reply_to?: string)
+react_to_message(message_id: string, emoji: string)
 ```
+
+- **Ids.** His typed message in a top-level conversation ends, as the model
+  reads it, with an id line `[msg:k3f9a]` (5 base-36 characters; stored in the
+  content and in `metadata.messageId`). Relayed notifications keep their own
+  Discord/WhatsApp `[msg:…]`, which the tools don't take. Views never show it: the display
+  projection, the `user_message` echo and titles strip it. A steer gets the id
+  its queue entry seeds, so what Claude Code took and the stored message agree
+  (`owner-chat.ts` `ownerChatPrompt`). A send's result names its own id.
+- **reply_to** names one of his chat messages or one the agent sent; the sent entry keeps a snapshot, `sent.replyTo = {id, author, excerpt
+  (one plain line, ≤200 chars), at}`, so the quote renders without the
+  original. An unknown id sends nothing.
+- **react_to_message** reacts to one of his messages: a display-only system
+  entry `kind: "reaction"`, `reaction = {emoji, target}`, its text
+  `reacted 👍 to "…"` (what clients that don't know the kind show). A second
+  reaction to the same message replaces the first in every view.
 
 - Allowed in any turn of a top-level, non-app conversation (owner turns too:
   progress on a long job he walked away from).
@@ -115,27 +136,20 @@ send_user_message(message: string, attachments?: string[])
 - Attachments are stored like `attach` (content-addressed) and shown under the
   message; the push command gets their paths.
 
-### Model-facing text (needs the owner's OK)
+### Model-facing text (the owner's OK)
 
-Tool description (the only prompt text added):
-
-> Send the user a message. It shows in their chat as a message from you, marks
-> this conversation unread and, when they are away from the terminal, reaches
-> their phone. Your final response already answers their own messages; when
-> something else started the turn (a notification, a wake, another
-> conversation), the final response goes only to the work log, which they read
-> only when they choose to. Use this for what such a turn found that they
-> should know or act on, not for routine progress.
-
-Parameters: `message` "Markdown, as a short chat message: the point first."
-`attachments` "Image or video file paths to show with it."
+The descriptions are `daemon/src/tools/text/send_user_message.description.md`
+and `react_to_message.description.md`; parameters are in the tools' schemas.
 
 Results the model sees:
 
-- `Sent. The user is at the terminal.`
-- `Sent; the user is away, so it also went to their phone.`
-- `Sent to their chat; the user is away and the push to their phone failed (<reason>).`
-- `Sent to their chat. The user is away and no phone route is configured; they see it when they return.`
+- `Sent (id s7k2q). The user is at the terminal.`
+- `Sent (id s7k2q); the user is away, so it also went to their phone.`
+- `Sent (id s7k2q) to their chat; the user is away and the push to their phone failed (<reason>).`
+- `Sent (id s7k2q) to their chat. The user is away and no phone route is configured; they see it when they return.`
+- `Reacted 👍 to their message.`
+- `Nothing was sent: no message with id X here. Ids are the [msg:ID] after their messages and the ids your sends returned.`
+- `Nothing was sent: emoji must be one emoji.`
 - In a subagent: `Nothing was sent: this conversation doesn't talk to the user
   directly. As a subagent, your final response is your report to your parent
   conversation; use exo message to reach it sooner.`
@@ -158,11 +172,10 @@ Results the model sees:
   timeout; the outcome goes into the result and the entry's route.
 - No push command configured: the message is still shown and marked unread.
 
-Proposed config for him (in his config.json, not the repo):
-
-```json
-"ownerMessages": { "push": { "command": ["discord", "-a", "paramount", "send", "1031060518775038003"] } }
-```
+His config points the command at `config/storage/exo/owner-push.sh` (outside
+the repo), which sends the message (and attachments) as a Discord DM from
+`paramount`, with `[<conversation title>]` in front for conversations other
+than Paramount.
 
 ## Views and keys
 
@@ -215,6 +228,12 @@ Four depths, each a superset of the one before:
   Claude Code sleeping inside the call) shows one row instead:
   `◉ Waiting for the TA's reply · 1m of 6m`, the call's `what` and its time,
   the glyph in the sidebar's sleeping yellow.
+- Chat view, a reply (`reply_to`) has one dim quote row right above it,
+  `▎ you  <excerpt…>`, the bar in the quoted author's colour (the agent's own
+  messages show the conversation's name), always one row. A reaction is a chip
+  ` 👍 ` under his bubble at its right edge, on the muted bubble background,
+  never a row of its own (every view). A turn the tools answered is quiet: its
+  final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
   its text left-aligned inside (every view). A sent message's `↗` row closes
   it: what follows stands one blank row below.
@@ -299,7 +318,8 @@ Four depths, each a superset of the one before:
   behind his reply delayed it to after their work. The other views keep that
   chain-end ping. Sent messages ping in every view. A turn answering him that
   ends without a reply (an error, `ownerTurnFinished` with no `ownerReply` in
-  that chain) pings once as the reply would have.
+  that chain, nor a sent message or reaction) pings once as the reply would
+  have.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed, `· phone failed` when the push failed.
 - Chat view, errors: while a turn answering him waits to retry a failed
@@ -311,17 +331,20 @@ Four depths, each a superset of the one before:
   (`✗ Interrupted`) is all dim with no row under it, and a stop that cut off a
   turn answering him stays under his message after he sends again
   (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet work folds with it.
-- Chat view, his relayed messages: the bubble drops WhatsApp's `/ai` command
-  word, and the row under it names the chat it came from when that isn't a DM
-  (`via WhatsApp | Mom`, `via Discord/paramount | DM`), its parts set apart
-  with `|` like the metadata rows.
+- His relayed messages (a Discord DM, a WhatsApp `/ai`) are notifications: they
+  fold out of Chat like any other. With Ctrl+O the bubble drops WhatsApp's
+  `/ai` command word, and the row under it names the chat it came from when
+  that isn't a DM (`via WhatsApp | Mom`, `via Discord/paramount | DM`), its
+  parts set apart with `|` like the metadata rows.
 
 ## Data and protocol
 
 - `MessageMetadata.ownerReply?: boolean` (final assistant message of a turn).
 - `MessageMetadata.kind = "sent_message"` on a system entry; its
-  `metadata.sent = { route: "terminal" | "phone" | "chat", pushFailed?: true, images? }`
+  `metadata.sent = { route: "terminal" | "phone" | "chat", id, pushFailed?: true, images?, replyTo? }`
   (`pushFailed` on a `chat` route: he was away and the push command failed).
+- `MessageMetadata.kind = "reaction"` on a system entry, `metadata.reaction = { emoji, target }`;
+  `MessageMetadata.messageId` on his typed messages.
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.
@@ -346,9 +369,10 @@ None. Old history has no stamps and renders as it does today in every view.
 - **The model stays silent when it should speak.** Mitigation: the description;
   quiet turns stay one keypress away; errors stay visible in Chat. Watch the
   first days: if Paramount misses things, that is prompt work, not code.
-- **The model double-sends** (tool + final text on an owner turn). The
-  description says the final response already answers him.
+- **The model answers in its final text** instead of the tool: he doesn't see
+  it in Chat. The description says the final response is a work log he sees
+  only if he opens it; the `unanswered` log line shows which models do it.
 - **Presence wrong** (focused but walked away): he gets the phone push too,
   never neither.
-- **Interrupted owner turns** stay "waiting" until a clean finish; the next turn
-  (even a wake) then shows as the reply. Shown, not lost.
+- **Interrupted owner turns**: the next turn sees his message in its context
+  and answers it with the tools like any other.

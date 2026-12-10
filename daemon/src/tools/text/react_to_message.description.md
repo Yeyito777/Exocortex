@@ -1,0 +1,1 @@
+React to one of the user's messages with an emoji, as in a chat app: an answer that needs no words (👍 for "ok, on it", or when they only acknowledged something), or alongside a message. A reaction answers their message. A second reaction to the same message replaces the first.

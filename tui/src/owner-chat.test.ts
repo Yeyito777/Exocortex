@@ -287,15 +287,17 @@ describe("the chat view", () => {
     expect(stopped.below).toBe("");
   });
 
-  test("his relayed messages read as his: no /ai command, the chat they came from, | between parts", () => {
+  test("his relayed messages are notifications: out of Chat; with Ctrl+O they read as his: no /ai command, the chat they came from, | between parts", () => {
     const relayed = (text: string) => user(text, { kind: "external_notification" });
     const state = chatState();
     state.messages.push(
       relayed("[notification] WhatsApp · owner /ai\nMom [chat:5071234@s.whatsapp.net]\n\n→ Owner <5079999@s.whatsapp.net> [owner] ↳ [reply-to:ABCD]:\n/ai tell her I land at 6:40pm on the 19th\n[msg:XYZ]\n\nAction: do what he asks."),
-      reply("Told her.", true),
+      reply("Told her.", false),
       relayed("[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord."),
-      reply("Here.", true),
+      reply("Here.", false),
     );
+    expect(rows(state).some(row => row.includes("tell her I land") || row.includes("are you there?"))).toBe(false);
+    state.showAllMessages = true;
     const shown = rows(state);
     const bubble = shown.findIndex(row => row.includes("tell her I land at 6:40pm"));
     expect(shown[bubble]!.trim()).toBe("tell her I land at 6:40pm on the 19th");
@@ -1190,7 +1192,7 @@ describe("pings", () => {
   });
 
   test("his turn that ends without an answer (an error) pings once, like a reply; a turn that answered him doesn't ping again", () => {
-    const update = (id: string, flags: { ownerReply?: true; ownerTurnFinished?: true }) => ({ summary: { id }, ...flags });
+    const update = (id: string, flags: { ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true }) => ({ summary: { id }, ...flags });
     // Answered, then the chain ends: the reply pinged, the end doesn't.
     expect(chatUnansweredPingDue(update("a", { ownerReply: true }))).toBe(false);
     expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(false);
@@ -1200,5 +1202,91 @@ describe("pings", () => {
     expect(chatUnansweredPingDue(update("b", { ownerReply: true }))).toBe(false);
     expect(chatUnansweredPingDue(update("c", { ownerTurnFinished: true }))).toBe(true);
     expect(chatUnansweredPingDue(update("b", {}))).toBe(false);
+    // A message sent to him (or a reaction) answered the chain: its end doesn't ping again.
+    expect(chatUnansweredPingDue(update("d", { ownerMessage: true }))).toBe(false);
+    expect(chatUnansweredPingDue(update("d", { ownerTurnFinished: true }))).toBe(false);
+  });
+});
+
+// ── Talking through tools: reply quotes and reactions (FINISH.md, docs/owner-chat.md) ──
+
+function typed(text: string, messageId: string): Message {
+  return { role: "user", text, metadata: { ...meta(500), endedAt: 500, tokens: 0, messageId } };
+}
+function replyingSent(text: string, replyTo: { id: string; author: "owner" | "agent"; excerpt: string }, route: "terminal" | "phone" = "terminal"): Message {
+  return { role: "system", text, color: "muted", metadata: meta(1_500, { kind: "sent_message", sent: { route, id: "s7k2q", replyTo: { ...replyTo, at: 500 } } }) } as Message;
+}
+function reaction(emoji: string, target: { id: string; excerpt: string }, startedAt = 1_200): Message {
+  return {
+    role: "system", text: `reacted ${emoji} to "${target.excerpt}"`, color: "muted",
+    metadata: meta(startedAt, { kind: "reaction", reaction: { emoji, target: { ...target, author: "owner", at: 500 } } }),
+  } as Message;
+}
+
+describe("replies and reactions", () => {
+  test("a reply quotes what it answers in one row right above it: the author, then the excerpt", () => {
+    const state = chatState();
+    state.messages = [
+      typed("what's the quiz on?", "k3f9a"),
+      typed("and when is it?", "b2c4d"),
+      replyingSent("Chapters 3 and 4.", { id: "k3f9a", author: "owner", excerpt: "what's the quiz on?" }),
+      reply("Answered both.", false),
+    ];
+    const shown = rows(state);
+    const answer = shown.findIndex(row => row.includes("Chapters 3 and 4."));
+    expect(shown[answer - 1]).toMatch(/^\s*▎ you {2}what's the quiz on\?$/);
+    // Narrow: still one row, cut with an ellipsis.
+    state.messages[2] = replyingSent("ok", { id: "k3f9a", author: "owner", excerpt: "x".repeat(300) });
+    const narrow = rows(state);
+    const quote = narrow[narrow.findIndex(row => row.trim() === "ok") - 1]!;
+    expect(quote).toMatch(/^\s*▎ you {2}x+…$/);
+    expect(quote.length).toBeLessThanOrEqual(100);
+  });
+
+  test("a turn that answered him with a message is quiet work: his message and the sent one show, its final text doesn't", () => {
+    const state = chatState();
+    state.messages = [typed("what's due?", "k3f9a"), at(sent("MAT137 on Friday."), 1_500), reply("Told him what's due.", false)];
+    const shown = rows(state);
+    expect(shown.some(row => row.includes("what's due?"))).toBe(true);
+    expect(shown.some(row => row.includes("MAT137 on Friday."))).toBe(true);
+    expect(shown.some(row => row.includes("Told him"))).toBe(false);
+  });
+
+  test("a reaction is a chip under his message, not a row of its own; a second one replaces the first", () => {
+    const state = chatState();
+    state.messages = [typed("great, thanks", "k3f9a"), reaction("👍", { id: "k3f9a", excerpt: "great, thanks" }), reply("Reacted.", false)];
+    let shown = rows(state);
+    const bubble = shown.findIndex(row => row.includes("great, thanks"));
+    expect(shown[bubble + 1]).toMatch(/^\s+👍$/);
+    expect(shown.some(row => row.includes("reacted"))).toBe(false);
+    // The day row, his bubble and its chip: the quiet turn shows nothing else.
+    expect(shown.slice(1)).toEqual([expect.stringContaining("great, thanks"), expect.stringMatching(/^\s+👍$/)]);
+
+    state.messages.splice(2, 0, reaction("🙌", { id: "k3f9a", excerpt: "great, thanks" }, 1_300));
+    shown = rows(state);
+    expect(shown.filter(row => row.includes("👍"))).toHaveLength(0);
+    expect(shown[shown.findIndex(row => row.includes("great, thanks")) + 1]).toMatch(/^\s+🙌$/);
+
+    // Ctrl+O shows the same.
+    state.showAllMessages = true;
+    expect(rows(state).some(row => row.includes("reacted"))).toBe(false);
+    expect(rows(state).some(row => /^\s+🙌$/.test(row))).toBe(true);
+  });
+
+  test("a reaction that arrives while the turn runs shows on his message at once", () => {
+    const state = chatState();
+    state.messages = [typed("fix the build", "k3f9a")];
+    state.pendingAI = createPendingAI(1_000, MODEL);
+    const live = reaction("👀", { id: "k3f9a", excerpt: "fix the build" }) as Extract<Message, { role: "system" }>;
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: live.text, color: "muted", metadata: live.metadata! } as never, state);
+    const shown = rows(state);
+    expect(shown[shown.findIndex(row => row.includes("fix the build")) + 1]).toMatch(/^\s+👀$/);
+    expect(shown.some(row => row.includes("reacted"))).toBe(false);
+  });
+
+  test("a reply that also went to his phone says so in its row", () => {
+    const state = chatState();
+    state.messages = [typed("hi", "k3f9a"), replyingSent("Hello.", { id: "k3f9a", author: "owner", excerpt: "hi" }, "phone"), reply("ok", false)];
+    expect(rows(state).some(row => row.startsWith("  ↗") && row.endsWith("| phone"))).toBe(true);
   });
 });

@@ -6,6 +6,7 @@ import { orchestrateSendMessage, orchestrateGoalCycle } from "./orchestrator";
 import { cancelDeferredChronoSleep, configureChronoService, deferChronoSleep, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
 import type { streamMessage } from "./api";
 import { cleanupAsyncLoadingCase, ids, seed, server, response, callbacks } from "./async-conversation-loading-test-helpers";
+import { withoutChatId } from "./chat-id-test-helpers";
 
 convStore.requireAsyncConversationLoading();
 afterEach(cleanupAsyncLoadingCase);
@@ -101,7 +102,7 @@ test("a deleted conversation's slow-to-stop turn never touches it after undo and
   expect(convStore.isStreaming(id)).toBe(true);
   release();
   expect((await second).ok).toBe(true);
-  const tail = (await convStore.getAsync(id))!.messages.slice(-3).map(m => [m.role, typeof m.content === "string" ? m.content : "blocks"]);
+  const tail = (await convStore.getAsync(id))!.messages.slice(-3).map(m => [m.role, typeof m.content === "string" ? withoutChatId(m.content) : "blocks"]);
   // "first" was saved before the delete; nothing of turn 1's was written after it.
   expect(tail).toEqual([["user", "first"], ["user", "second"], ["assistant", "blocks"]]);
 });

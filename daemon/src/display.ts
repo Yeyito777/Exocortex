@@ -1,4 +1,5 @@
 import type { FastMode } from "@exocortex/shared/messages";
+import { splitOwnerMessageId } from "@exocortex/shared/messages";
 /**
  * Converts stored API messages to TUI-friendly display format.
  *
@@ -213,7 +214,7 @@ export function buildDisplayData(
         if (hasImages) {
           flushAI();
           const textParts = contentArr.filter((c) => c.type === "text").map((c) => (c as { text: string }).text);
-          const text = textParts.join("\n") || "";
+          const text = shownUserText(textParts.join("\n") || "", msg);
           const images: ImageAttachment[] = contentArr
             .filter((c) => c.type === "image")
             .map((c) => {
@@ -239,7 +240,7 @@ export function buildDisplayData(
       flushAI();
       entries.push({
         type: "user",
-        text: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content),
+        text: shownUserText(typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content), msg),
         ...(msg.metadata ? { metadata: msg.metadata } : {}),
         ...(unwindFingerprints?.get(msg) ? { unwindFingerprint: unwindFingerprints.get(msg) } : {}),
         ...userContextCheckpoint(msg, historyCountBeforeMessage, options),
@@ -267,6 +268,11 @@ export function buildDisplayData(
     contextTokens: lastContextTokens,
     toolOutputsIncluded: includeToolOutputs,
   };
+}
+
+/** A user message's text as views show it: without his chat id line (ownerChatPrompt). */
+function shownUserText(text: string, msg: StoredMessage): string {
+  return msg.metadata?.messageId ? splitOwnerMessageId(text).text : text;
 }
 
 const userImageIdentities = new WeakMap<object, Pick<ImageAttachment, "imageId" | "width" | "height">>();

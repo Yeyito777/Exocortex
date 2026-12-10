@@ -706,7 +706,7 @@ export function createWithInitialUserMessage(
   title: string | undefined,
   effort: EffortLevel | undefined,
   fastMode: FastMode,
-  message: { text: string; startedAt: number; images?: ImageAttachment[]; automation?: UserMessageAutomation },
+  message: { text: string; startedAt: number; images?: ImageAttachment[]; automation?: UserMessageAutomation; messageId?: string },
   folderId: string | null = null,
   adoptExistingWorkspace = false,
   /** Model-visible notices that precede the message, such as the client host notice. */
@@ -722,6 +722,7 @@ export function createWithInitialUserMessage(
   conv.messages.push(createStoredUserMessage(message.text, model, message.startedAt, message.images, {
     automation: message.automation,
     contextCheckpoint: createStoredUserContextCheckpoint(conv),
+    ...(message.messageId ? { messageId: message.messageId } : {}),
   }));
   retainConversation(conv);
   markDirty(id);

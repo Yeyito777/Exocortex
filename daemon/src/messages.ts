@@ -989,9 +989,12 @@ export function createStoredUserMessage(
     queueEntryId?: string;
     automation?: UserMessageAutomation;
     contextCheckpoint?: StoredUserContextCheckpoint;
+    /** The chat id its text ends with (ownerChatPrompt). */
+    messageId?: string;
   } = {},
 ): StoredMessage {
   const metadata = createMessageMetadata(startedAt, model, { endedAt: startedAt });
+  if (options.messageId) metadata.messageId = options.messageId;
   if (options.subagentNotificationId) metadata.subagentNotificationId = options.subagentNotificationId;
   if (options.queueEntryId) metadata.queueEntryId = options.queueEntryId;
   if (options.automation) metadata.automation = { ...options.automation };

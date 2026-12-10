@@ -252,11 +252,12 @@ const chainsWithReplyPing = new Set<string>();
 
 /**
  * Chat view: whether this update ends a turn chain he was waiting on that
- * never answered him (it failed): it pings like a reply would have. Feed it
- * every conversation_updated; a chain that pinged his reply doesn't ping again.
+ * never answered him (it failed, or the agent sent him nothing): it pings like
+ * a reply would have. Feed it every conversation_updated; a chain that pinged
+ * his reply, a message sent to him or a reaction doesn't ping again.
  */
-export function chatUnansweredPingDue(update: { summary: { id: string }; ownerReply?: true; ownerTurnFinished?: true }): boolean {
-  if (update.ownerReply) {
+export function chatUnansweredPingDue(update: { summary: { id: string }; ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true }): boolean {
+  if (update.ownerReply || update.ownerMessage) {
     chainsWithReplyPing.add(update.summary.id);
     return false;
   }

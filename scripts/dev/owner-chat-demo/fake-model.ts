@@ -5,6 +5,8 @@
  * HOLD seconds (a reasoning delta every 1.5 s), then answers in one line.
  * A prompt asking to "check the build" first runs a tool: a bash call that
  * sleeps TOOL seconds, so the turn sits at a tool boundary (steering).
+ * "thanks" and a question about the quiz answer through the chat tools
+ * (react_to_message, send_user_message with reply_to).
  *
  *   bun fake-model.ts --port 18734 [--hold 25] [--tool 30]
  */
@@ -24,6 +26,24 @@ function wantsTool(body: any): boolean {
   const user = [...messages].reverse().find((message: any) => message.role === "user");
   const text = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content ?? "");
   return /check the build/i.test(text) && !messages.some((message: any) => message.role === "tool");
+}
+
+/**
+ * Talking through tools (docs/owner-chat.md): "thanks" gets a 👍 on his
+ * message, a question about the quiz gets a message quoting it, both read the
+ * [msg:ID] line the daemon added. Null when the prompt asks for neither, or
+ * the call's result is already in.
+ */
+function chatToolCall(body: any): { name: string; args: Record<string, unknown> } | null {
+  const messages: any[] = body?.messages ?? [];
+  if (messages.at(-1)?.role === "tool") return null;
+  const user = [...messages].reverse().find((message: any) => message.role === "user");
+  const text = typeof user?.content === "string" ? user.content : JSON.stringify(user?.content ?? "");
+  const id = /\[msg:([a-z0-9]{5})\]\s*$/.exec(text)?.[1];
+  if (!id) return null;
+  if (/thanks/i.test(text)) return { name: "react_to_message", args: { message_id: id, emoji: "👍" } };
+  if (/quiz/i.test(text)) return { name: "send_user_message", args: { message: "Chapters 3 and 4, Friday at 10.", reply_to: id } };
+  return null;
 }
 
 function answerFor(body: any): string {
@@ -47,8 +67,12 @@ Bun.serve({
     }
     if (!url.pathname.endsWith("/chat/completions")) return new Response("not found", { status: 404 });
     const body = await req.json().catch(() => ({}));
-    const answer = answerFor(body);
+    const answer = (body?.messages ?? []).at(-1)?.role === "tool" && !/check the build/i.test(JSON.stringify(body?.messages?.at(-1) ?? ""))
+      ? "Work log: answered him with the tools."
+      : answerFor(body);
     const tool = wantsTool(body);
+    const chatTool = chatToolCall(body);
+    const afterChatTool = (body?.messages ?? []).at(-1)?.role === "tool" && !wantsTool(body);
     const encoder = new TextEncoder();
     const stream = new ReadableStream({
       async start(controller) {
@@ -61,7 +85,14 @@ Bun.serve({
           controller.close();
           return;
         }
-        const end = Date.now() + holdMs;
+        if (chatTool) {
+          send(chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: { name: chatTool.name, arguments: JSON.stringify(chatTool.args) } }] }));
+          send(`data: ${JSON.stringify({ id: "demo", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1200, completion_tokens: 20, total_tokens: 1220 } })}\n\n`);
+          send("data: [DONE]\n\n");
+          controller.close();
+          return;
+        }
+        const end = afterChatTool ? Date.now() + 1500 : Date.now() + holdMs;
         let step = 0;
         while (Date.now() < end) {
           send(chunk({ role: "assistant", reasoning_content: step === 0 ? "Checking the calendar and mail." : " …" }));

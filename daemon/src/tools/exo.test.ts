@@ -176,9 +176,9 @@ describe("minimal native exo", () => {
       const options = { workingDirectory: "/tmp", conversationId: p.id };
       const rootSurface = buildConversationRequestSurface(p, options);
       const childSurface = buildConversationRequestSurface(child, { ...options, conversationId: child.id });
-      // All of the root's tools but send_user_message: a child reports to its parent.
-      expect(rootSurface.toolNames).toContain("send_user_message");
-      expect(childSurface.tools).toEqual(rootSurface.tools.filter(tool => tool.name !== "send_user_message"));
+      // All of the root's tools but send_user_message and react_to_message: a child reports to its parent.
+      expect(rootSurface.toolNames).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
+      expect(childSurface.tools).toEqual(rootSurface.tools.filter(tool => tool.name !== "send_user_message" && tool.name !== "react_to_message"));
       expect(childSurface.toolNames).toContain("exec_command");
       expect(childSurface.toolNames).toContain("apply_patch");
       expect(childSurface.system).toContain("Fixture external hint");
