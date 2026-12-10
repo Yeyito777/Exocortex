@@ -105,7 +105,7 @@ import { prepareVoiceRecorder } from "./voice";
 import { editItemLooksLikePendingVoiceSubmission, pendingVoicePreviewTextsMatch, pendingVoiceSubmissionsMatch, removePendingVoiceEchoes } from "./pendingvoice";
 import { startReplayConversation } from "./replay";
 import { startManualCompaction } from "./compact";
-import { chatPingsFor, runStreamFinishedPing, shouldPingForStreamCompletion } from "./ping";
+import { chatPingsFor, chatUnansweredPingDue, runStreamFinishedPing, shouldPingForStreamCompletion } from "./ping";
 import { noteChatMessageBelow } from "./chatnewbelow";
 import { stripStartupLaunchEcho } from "./startupinput";
 import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverChanged } from "./activitypanel";
@@ -956,8 +956,10 @@ function onDaemonEvent(event: Event): void {
   // reply (even with queued quiet turns after it) or a sent message, never at
   // the end of the quiet work a chain carried on with (docs/owner-chat.md).
   const chatPings = event.type === "conversation_updated" && chatPingsFor(event.summary, state);
+  // His turn that ended without answering him (an error) pings as its reply would have.
+  const chatUnanswered = event.type === "conversation_updated" && chatUnansweredPingDue(event);
   if (event.type === "conversation_updated") noteChatMessageBelow(state, event);
-  if (event.type === "conversation_updated" && chatPings && event.ownerReply === true) {
+  if (event.type === "conversation_updated" && chatPings && (event.ownerReply === true || chatUnanswered)) {
     renderImmediately();
     runStreamFinishedPing({
       completedConvId: event.summary.id,

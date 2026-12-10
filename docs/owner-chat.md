@@ -281,7 +281,9 @@ Four depths, each a superset of the one before:
   carry the chain on) or a sent message (`ownerMessage: true`). Before, the
   ping came at the end of a turn chain he had typed into, so quiet turns queued
   behind his reply delayed it to after their work. The other views keep that
-  chain-end ping. Sent messages ping in every view.
+  chain-end ping. Sent messages ping in every view. A turn answering him that
+  ends without a reply (an error, `ownerTurnFinished` with no `ownerReply` in
+  that chain) pings once as the reply would have.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed.
 - Chat view, errors: while a turn answering him waits to retry a failed
