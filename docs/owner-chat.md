@@ -316,10 +316,10 @@ Four depths, each a superset of the one before:
   carry the chain on) or a sent message (`ownerMessage: true`). Before, the
   ping came at the end of a turn chain he had typed into, so quiet turns queued
   behind his reply delayed it to after their work. The other views keep that
-  chain-end ping. Sent messages ping in every view. A turn answering him that
-  ends without a reply (an error, `ownerTurnFinished` with no `ownerReply` in
-  that chain, nor a sent message or reaction) pings once as the reply would
-  have.
+  chain-end ping. Sent messages ping in every view. His turn chain that ends
+  in an error pings once (and counts in the new-message row): the daemon sets
+  `ownerTurnFailed` beside `ownerTurnFinished`. One that ends cleanly having
+  sent him nothing shows nothing new and never pings.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed, `· phone failed` when the push failed.
 - Chat view, errors: while a turn answering him waits to retry a failed
@@ -346,6 +346,8 @@ Four depths, each a superset of the one before:
   (`pushFailed` on a `chat` route: he was away and the push command failed).
 - `MessageMetadata.kind = "reaction"` on a system entry, `metadata.reaction = { emoji, target }`;
   `MessageMetadata.messageId` on his typed messages.
+- `conversation_updated` carries `ownerTurnFailed: true` with `ownerTurnFinished`
+  when the chain's last turn ended in an error.
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.

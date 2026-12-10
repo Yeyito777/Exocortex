@@ -1211,20 +1211,16 @@ describe("pings", () => {
     expect(chatPingsFor({ ownerChat: true }, { ...view, showTurnWork: true })).toBe(false);
   });
 
-  test("his turn that ends without an answer (an error) pings once, like a reply; a turn that answered him doesn't ping again", () => {
-    const update = (id: string, flags: { ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true }) => ({ summary: { id }, ...flags });
-    // Answered, then the chain ends: the reply pinged, the end doesn't.
-    expect(chatUnansweredPingDue(update("a", { ownerReply: true }))).toBe(false);
+  test("his turn that ends in an error pings once, like a message; a clean end with nothing sent never pings", () => {
+    const update = (id: string, flags: { ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true; ownerTurnFailed?: true }) => ({ summary: { id }, ...flags });
+    // Ended cleanly having sent him nothing: nothing new to see, no ping.
     expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(false);
-    // Failed: the chain ends with nothing sent his way.
-    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(true);
-    // Another conversation's reply doesn't count for this one.
-    expect(chatUnansweredPingDue(update("b", { ownerReply: true }))).toBe(false);
-    expect(chatUnansweredPingDue(update("c", { ownerTurnFinished: true }))).toBe(true);
-    expect(chatUnansweredPingDue(update("b", {}))).toBe(false);
-    // A message sent to him (or a reaction) answered the chain: its end doesn't ping again.
+    // Ended in an error: its row is new, so it pings.
+    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true, ownerTurnFailed: true }))).toBe(true);
+    // A message sent to him pings by itself; the chain's clean end adds nothing.
     expect(chatUnansweredPingDue(update("d", { ownerMessage: true }))).toBe(false);
     expect(chatUnansweredPingDue(update("d", { ownerTurnFinished: true }))).toBe(false);
+    expect(chatUnansweredPingDue(update("b", {}))).toBe(false);
   });
 });
 

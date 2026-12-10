@@ -2545,7 +2545,7 @@ async function orchestrateAdmittedAssistantTurn(
       });
       // During a handoff getSummary remains streaming=true. The final turn in
       // the chain is the only one that publishes streaming=false/unread=true.
-      broadcastConversationUpdated(server, convId, publishedStopReason, ownerTurnFinished);
+      broadcastConversationUpdated(server, convId, publishedStopReason, ownerTurnFinished, { ownerTurnFailed: outcome?.ok === false && !outcome.aborted });
 
       // Reconcile clients after multi-round/marker/queued-turn event streams from
       // the canonical committed ordering. Paginated clients receive the bounded

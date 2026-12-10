@@ -956,7 +956,7 @@ function onDaemonEvent(event: Event): void {
   // reply (even with queued quiet turns after it) or a sent message, never at
   // the end of the quiet work a chain carried on with (docs/owner-chat.md).
   const chatPings = event.type === "conversation_updated" && chatPingsFor(event.summary, state);
-  // His turn that ended without answering him (an error) pings as its reply would have.
+  // His turn chain that ended in an error (ownerTurnFailed): its ✗ row is new, so it pings like a message.
   const chatUnanswered = event.type === "conversation_updated" && chatUnansweredPingDue(event);
   if (event.type === "conversation_updated") noteChatMessageBelow(state, event, chatUnanswered);
   if (event.type === "conversation_updated" && chatPings && (event.ownerReply === true || chatUnanswered)) {

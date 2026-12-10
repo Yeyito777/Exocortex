@@ -124,6 +124,13 @@ test("a turn that fails keeps its error with the turn's times, so the chat can s
   expect(error?.metadata).toMatchObject({ startedAt, model: "gpt-6-sol" });
   expect(error!.metadata!.endedAt).toBeGreaterThanOrEqual(startedAt);
   expect(events.find(event => event.type === "system_message" && event.color === "error")?.metadata).toEqual(error!.metadata);
+  // The chain's last update says it failed, so clients ping for the error landing; a clean end says nothing of the kind.
+  expect(events.filter(event => event.type === "conversation_updated" && event.ownerTurnFinished)).toEqual([expect.objectContaining({ ownerTurnFailed: true })]);
+  const clean: any[] = [];
+  await turn(id, "and tomorrow?", [reply("Nothing.")], { events: clean });
+  const finished = clean.filter(event => event.type === "conversation_updated" && event.ownerTurnFinished);
+  expect(finished).toHaveLength(1);
+  expect(finished[0].ownerTurnFailed).toBeUndefined();
 });
 
 test("subagents keep their final response as the report: no stamp, no tool", async () => {

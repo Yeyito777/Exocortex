@@ -248,21 +248,13 @@ export function chatPingsFor(
 }
 
 /** Conversations whose current turn chain already pinged his reply. */
-const chainsWithReplyPing = new Set<string>();
-
 /**
- * Chat view: whether this update ends a turn chain he was waiting on that
- * never answered him (it failed, or the agent sent him nothing): it pings like
- * a reply would have. Feed it every conversation_updated; a chain that pinged
- * his reply, a message sent to him or a reaction doesn't ping again.
+ * Chat view: whether this update ends a turn chain he was waiting on in an
+ * error (`ownerTurnFailed`): its `✗` row is new, so it pings like a message to
+ * him. A clean end that sent him nothing shows nothing new and never pings.
  */
-export function chatUnansweredPingDue(update: { summary: { id: string }; ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true }): boolean {
-  if (update.ownerReply || update.ownerMessage) {
-    chainsWithReplyPing.add(update.summary.id);
-    return false;
-  }
-  if (!update.ownerTurnFinished) return false;
-  return !chainsWithReplyPing.delete(update.summary.id);
+export function chatUnansweredPingDue(update: { ownerTurnFinished?: true; ownerTurnFailed?: true }): boolean {
+  return update.ownerTurnFinished === true && update.ownerTurnFailed === true;
 }
 
 export function shouldPingForStreamCompletion(update: StreamCompletionUpdate): boolean {

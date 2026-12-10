@@ -22,7 +22,7 @@ export function broadcastConversationUpdated(
   convId: string,
   streamStopReason?: StreamingStopReason,
   ownerTurnFinished = false,
-  flags: { ownerMessage?: boolean; ownerReply?: boolean } = {},
+  flags: { ownerMessage?: boolean; ownerReply?: boolean; ownerTurnFailed?: boolean } = {},
 ): boolean {
   const summary = convStore.getSummary(convId);
   if (!summary) {
@@ -35,6 +35,7 @@ export function broadcastConversationUpdated(
     summary,
     ...(streamStopReason ? { streamStopReason } : {}),
     ...(ownerTurnFinished ? { ownerTurnFinished: true as const } : {}),
+    ...(ownerTurnFinished && flags.ownerTurnFailed ? { ownerTurnFailed: true as const } : {}),
     ...(flags.ownerMessage ? { ownerMessage: true as const } : {}),
     ...(flags.ownerReply ? { ownerReply: true as const } : {}),
   });

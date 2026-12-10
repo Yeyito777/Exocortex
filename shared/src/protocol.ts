@@ -2486,6 +2486,11 @@ export interface ConversationUpdatedEvent {
    * (notifications, wakes, subagent reports, restart notices) never set it.
    */
   ownerTurnFinished?: true;
+  /**
+   * With ownerTurnFinished: the chain's last turn ended in an error (its `✗`
+   * entry is in the history). Owner-chat clients ping for it as for a message.
+   */
+  ownerTurnFailed?: true;
   /** Set on the update that follows a message the agent sent the owner (send_user_message): clients ping as for a finished owner turn. */
   ownerMessage?: true;
   /**
