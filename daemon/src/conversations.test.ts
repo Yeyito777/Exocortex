@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationsDir, dataDir, trashedConversationWorkspaceDir, trashDir } from "@exocortex/shared/paths";
 import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
-import { HistoryUnwindRefreshRequiredError, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
+import { HistoryUnwindRefreshRequiredError, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted } from "./persistence";
@@ -1741,6 +1741,34 @@ describe("unread persistence", () => {
 
     loadFromDisk();
     expect(getSummary(id)).toMatchObject({ unread: false });
+  });
+
+  test("counts the messages for him since he read it, across reloads, until he reads it", () => {
+    const id = mkId("unread-count");
+    create(id, "openai", "gpt-5.4", "unread count");
+
+    markUnread(id);
+    expect(getSummary(id)).toMatchObject({ unread: true });
+    expect(getSummary(id)!.unreadCount).toBeUndefined();
+    markUnread(id);
+    markUnread(id);
+    expect(unreadCount(id)).toBe(3);
+    expect(getSummary(id)).toMatchObject({ unread: true, unreadCount: 3 });
+    // His own "mark unread" on it adds none.
+    markUnread(id, 0);
+    expect(unreadCount(id)).toBe(3);
+
+    loadFromDisk();
+    expect(getSummary(id)).toMatchObject({ unread: true, unreadCount: 3 });
+
+    clearUnread(id);
+    expect(getSummary(id)!.unreadCount).toBeUndefined();
+    markUnread(id, 0);
+    expect(unreadCount(id)).toBe(1);
+    loadFromDisk();
+    expect(unreadCount(id)).toBe(1);
+    clearUnread(id);
+    expect(unreadCount(id)).toBe(0);
   });
 
   test("suppresses unread state for explicitly muted conversations and inherited folder trees", () => {

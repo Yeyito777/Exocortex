@@ -777,3 +777,59 @@ describe("sidebar rendering", () => {
     expect(visibleLength(row!)).toBe(SIDEBAR_WIDTH);
   });
 });
+
+describe("Chat view: Discord-style unread counts", () => {
+  const strip = (row: string) => row.replace(/\x1b\[[0-9;]*m/g, "");
+  const badge = (label: string) => `${theme.notificationBg}${theme.notificationFg} ${label} ${theme.reset}`;
+  const placements = [
+    { folders: "right", conversations: "right" },
+    { folders: "after", conversations: "after" },
+    { folders: "before", conversations: "before" },
+  ] as const;
+
+  function chatSidebar() {
+    const sidebar = createSidebarState("navigate");
+    sidebar.folders = [
+      { id: "work", name: "Work", parentId: null, createdAt: 0, updatedAt: 0, pinned: false, sortOrder: 0 },
+      { id: "quiet", name: "Quiet", parentId: null, createdAt: 0, updatedAt: 0, pinned: false, sortOrder: 1, muted: true },
+    ];
+    sidebar.conversations = [
+      conversation("three", 0, { unread: true, unreadCount: 3 }),
+      conversation("one", 1, { unread: true }),
+      conversation("busy", 2, { streaming: true }),
+      conversation("read", 3),
+      conversation("muted", 4, { unread: true, unreadCount: 2, muted: true }),
+      conversation("lots", 5, { unread: true, unreadCount: 140 }),
+      conversation("in-work-a", 6, { folderId: "work", unread: true, unreadCount: 4 }),
+      conversation("in-work-b", 7, { folderId: "work", unread: true }),
+      conversation("in-quiet", 8, { folderId: "quiet", unread: true, unreadCount: 5 }),
+    ];
+    return sidebar;
+  }
+
+  for (const placement of placements) {
+    test(`a red count where the dot was, folders summing their children (${placement.conversations})`, () => {
+      const rows = renderSidebar(chatSidebar(), 20, true, null, new Set(), null, null, placement, true);
+      const row = (name: string) => rows.find(r => strip(r).includes(` ${name}`))!;
+      for (const r of rows) expect(visibleLength(r)).toBe(SIDEBAR_WIDTH);
+      expect(row("three")).toContain(badge("3"));
+      expect(row("one")).toContain(badge("1"));
+      expect(row("lots")).toContain(badge("99+"));
+      // No activity dots at all in this view: not for unread, not for streaming.
+      expect(rows.join("")).not.toContain("◉");
+      expect(row("busy")).not.toContain(theme.notificationBg);
+      expect(row("read")).not.toContain(theme.notificationBg);
+      expect(row("muted")).not.toContain(theme.notificationBg);
+      // The badge is the row's last thing, right against the border (as Discord's).
+      expect(strip(row("three"))).toMatch(/ 3 │$/);
+      expect(row("Work")).toContain(badge("5"));
+      expect(row("Quiet")).not.toContain(theme.notificationBg);
+    });
+  }
+
+  test("Messages and Work keep today's dots, with no badge", () => {
+    const rows = renderSidebar(chatSidebar(), 20, true, null, new Set(), null, null, placements[0], false);
+    expect(rows.join("")).not.toContain(theme.notificationBg);
+    expect(rows.find(r => strip(r).includes(" three"))).toMatch(greenDot);
+  });
+});

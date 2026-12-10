@@ -114,6 +114,8 @@ const messageContentDirty = new Set<string>();
 /** Dirty state containing only rebuildable context-token attribution. */
 const contextAttributionDirty = new Set<string>();
 const unread = new Set<string>();
+/** Messages each unread conversation got since it was read, past the first; read only while it is unread. */
+const unreadCounts = new Map<string, number>();
 const renderSnapshotCache = new Map<string, Map<boolean, ConversationRenderSnapshot>>();
 
 // ── History revisions (protocol HistoryRevisionsEvent) ──────────────
@@ -230,9 +232,22 @@ function retainConversation(conv: Conversation): void {
 }
 
 function saveUnreadState(): void {
-  persistence.saveUnreadConversationIds([...unread].filter((id) =>
+  const ids = [...unread].filter((id) =>
     (summaries.has(id) || conversations.has(id)) && !areConversationNotificationsMuted(id)
-  ));
+  );
+  persistence.saveUnreadConversationIds(ids);
+  const counts: Record<string, number> = {};
+  for (const id of ids) {
+    const count = unreadCounts.get(id) ?? 1;
+    if (count > 1) counts[id] = count;
+  }
+  persistence.saveUnreadCounts(counts);
+}
+
+/** The summary's unreadCount: shown only past one (a client takes an unread conversation without it as one). */
+function unreadCountSummaryField(id: string, isUnread: boolean): { unreadCount?: number } {
+  const count = isUnread ? unreadCounts.get(id) ?? 1 : 0;
+  return count > 1 ? { unreadCount: count } : {};
 }
 
 // ── Summary/index persistence helpers ──────────────────────────────
@@ -2305,11 +2320,13 @@ export function loadFromDisk(): LoadFromDiskStats {
   }
 
   unread.clear();
+  unreadCounts.clear();
   let staleUnreadCount = 0;
   for (const id of persistence.loadUnreadConversationIds()) {
     if (summaries.has(id) && !areConversationNotificationsMuted(id)) unread.add(id);
     else staleUnreadCount++;
   }
+  for (const [id, count] of Object.entries(persistence.loadUnreadCounts())) if (unread.has(id)) unreadCounts.set(id, count);
   if (staleUnreadCount > 0) saveUnreadState();
 
   log("info", `conversations: loaded ${summaries.size} summaries from disk (index reused=${index.reused}, rebuilt=${index.rebuilt})`);
@@ -2536,6 +2553,7 @@ export function listSummaries(): ConversationSummary[] {
       providerWaiting: streaming.getConnectionWaitStartedAt(summary.id) != null,
       ...(streaming.isStreaming(summary.id) && !streaming.isRestartRecoverableJob(summary.id) ? { restartRecoverable: false } : {}),
       unread: !notificationsMuted && unread.has(summary.id),
+      ...unreadCountSummaryField(summary.id, !notificationsMuted && unread.has(summary.id)),
       ...(notificationsMuted ? { notificationsMuted: true } : {}),
       ...getConversationActivityCounts(summary.id),
       tasks: getConversationTasks(summary.id),
@@ -3064,6 +3082,7 @@ export function getSummary(id: string): ConversationSummary | null {
     providerWaiting: streaming.getConnectionWaitStartedAt(id) != null,
     ...(streaming.isStreaming(id) && !streaming.isRestartRecoverableJob(id) ? { restartRecoverable: false } : {}),
     unread: !notificationsMuted && unread.has(id),
+    ...unreadCountSummaryField(id, !notificationsMuted && unread.has(id)),
     ...(notificationsMuted ? { notificationsMuted: true } : {}),
     ...getConversationActivityCounts(id),
     tasks: getConversationTasks(id),
@@ -3514,12 +3533,28 @@ export function getToolOutputs(id: string, toolCallIds?: readonly string[]): Too
 
 // ── Unread state ─────────────────────────────────────────────────────
 
-export function markUnread(convId: string): void {
+/**
+ * Mark a conversation unread with newMessages more messages for him (its
+ * badge counts them until he reads it). 0 marks it without counting one more:
+ * his own "mark unread" on a conversation already unread.
+ */
+export function markUnread(convId: string, newMessages = 1): void {
   if (!summaries.has(convId) && !conversations.has(convId)) return;
   if (areConversationNotificationsMuted(convId)) return;
-  if (unread.has(convId)) return;
-  unread.add(convId);
+  if (!unread.has(convId)) {
+    unread.add(convId);
+    unreadCounts.set(convId, Math.max(1, newMessages));
+  } else if (newMessages > 0) {
+    unreadCounts.set(convId, (unreadCounts.get(convId) ?? 1) + newMessages);
+  } else {
+    return;
+  }
   saveUnreadState();
+}
+
+/** Messages for him since he last read the conversation; 0 when it is read. */
+export function unreadCount(convId: string): number {
+  return isUnread(convId) ? unreadCounts.get(convId) ?? 1 : 0;
 }
 
 /**
@@ -3548,6 +3583,7 @@ export function appendExternalInboxNotification(
 }
 
 export function clearUnread(convId: string): boolean {
+  unreadCounts.delete(convId);
   const changed = unread.delete(convId);
   if (changed) saveUnreadState();
   return changed;

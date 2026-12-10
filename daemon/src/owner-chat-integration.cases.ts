@@ -189,6 +189,21 @@ test("send_user_message from a quiet turn: a sent entry, unread, a ping event, a
   expect(String(receipt?.content)).toContain("no phone route");
 });
 
+test("his unread badge counts each message the agent sent him, not the turn's end or a reaction", async () => {
+  const id = newConversation("badge");
+  await turn(id, "[notification] Gmail · new mail", [
+    toolRound("m1", "send_user_message", { message: "The deadline moved to Friday." }),
+    toolRound("m2", "send_user_message", { message: "And the quiz is open." }),
+    reply("Told him both."),
+  ], { automation: { kind: "external_notification" } });
+  expect(conversations.unreadCount(id)).toBe(2);
+  expect(conversations.getSummary(id)).toMatchObject({ unread: true, unreadCount: 2 });
+  await turn(id, "[notification] Gmail · another", [reply("Nothing for him.")], { automation: { kind: "external_notification" } });
+  expect(conversations.unreadCount(id)).toBe(2);
+  conversations.clearUnread(id);
+  expect(conversations.getSummary(id)!.unreadCount).toBeUndefined();
+});
+
 test("present at a terminal: shown only; away with a push command: pushed to the phone", async () => {
   const id = newConversation("route");
   setClientPresence("tui-1", { focused: true, lastInputAt: Date.now() });

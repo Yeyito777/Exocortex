@@ -52,6 +52,8 @@ interface FolderAggregate {
   subagentCount: number;
   backgroundTaskCount: number;
   chronoTaskCount: number;
+  /** Messages for him in its unmuted children since he read them (Chat view's badge). */
+  unreadMessages: number;
 }
 
 function countChronoTasks(tasks: readonly ConversationTaskSummary[] | undefined): number {
@@ -76,7 +78,7 @@ function collectFolderAggregateInputs(
   for (const folder of sidebar.folders) out.push(folder.id, folder.parentId, folder.muted);
   out.push(sidebar.conversations.length);
   for (const conv of sidebar.conversations) {
-    out.push(conv.id, conv.folderId, conv.muted, conv.streaming, conv.providerWaiting, conv.unread, conv.tasks,
+    out.push(conv.id, conv.folderId, conv.muted, conv.streaming, conv.providerWaiting, conv.unread, conv.unreadCount, conv.tasks,
       conv.subagentCount, conv.backgroundTaskCount, globalIdleConvIds.has(conv.id));
   }
 }
@@ -154,6 +156,7 @@ function buildFolderAggregates(
       subagentCount: 0,
       backgroundTaskCount: 0,
       chronoTaskCount: 0,
+      unreadMessages: 0,
     });
     parentById.set(folder.id, folder.parentId ?? null);
     if (folder.muted === true) explicitlyMutedFolders.add(folder.id);
@@ -200,6 +203,7 @@ function buildFolderAggregates(
         continue;
       }
       if (dot) aggregate.dots[dot]++;
+      aggregate.unreadMessages += unreadMessageCount(conv);
       aggregate.subagentCount += work.subagents;
       aggregate.backgroundTaskCount += work.commands;
       aggregate.chronoTaskCount += chronoTaskCount;
@@ -211,6 +215,18 @@ function buildFolderAggregates(
   const counts = sidebar.partial?.folderConversationCounts;
   if (counts) for (const [folderId, aggregate] of aggregates) aggregate.count = counts[folderId] ?? aggregate.count;
   return aggregates;
+}
+
+/** Messages for him in a conversation since he read it: its badge's number. */
+function unreadMessageCount(conv: Pick<ConversationSummary, "unread" | "unreadCount">): number {
+  return conv.unread ? Math.max(1, conv.unreadCount ?? 1) : 0;
+}
+
+/** Chat view's unread badge, as Discord's: a red pill with the count (99+ past 99). */
+function renderNotificationBadge(count: number): { text: string; width: number } | null {
+  if (count <= 0) return null;
+  const rawText = ` ${count > 99 ? "99+" : String(count)} `;
+  return { text: `${theme.notificationBg}${theme.notificationFg}${rawText}${theme.reset}`, width: termWidth(rawText) };
 }
 
 function subagentIndicator(count: number): string {
@@ -253,6 +269,8 @@ export function renderSidebar(
   optimisticStreamingConvId: string | null = null,
   remoteAlias: string | null = null,
   placement: SidebarIndicatorPlacement = sidebarIndicatorPlacement(),
+  /** Chat view: a red count of messages for him replaces the activity dots. */
+  chatView = false,
 ): string[] {
   const rows: string[] = [];
   const innerWidth = SIDEBAR_WIDTH - 1; // -1 for right border │
@@ -382,6 +400,7 @@ export function renderSidebar(
     let folderDots: { icon: string; color: string }[] = [];
     let notificationsMuted = false;
     let explicitlyMuted = false;
+    let unreadMessages = 0;
 
     if (item?.type === "up") {
       rawTitle = "..";
@@ -407,7 +426,8 @@ export function renderSidebar(
         // One counted dot per state its unmuted children show (`3◉ 2◉`); the
         // green count stands for their unread conversations (no red badge).
         const dots = aggregate?.dots ?? { streaming: 0, warning: 0, unread: 0 };
-        folderDots = ([["unread", theme.success], ["streaming", theme.accent], ["warning", theme.warning]] as const)
+        if (chatView) unreadMessages = aggregate?.unreadMessages ?? 0;
+        else folderDots = ([["unread", theme.success], ["streaming", theme.accent], ["warning", theme.warning]] as const)
           .filter(([state]) => dots[state] > 0)
           .map(([state, color]) => ({ icon: countedActivityIndicator(ACTIVITY_GLYPH, dots[state]), color }));
         subagentIcon = subagentIndicator(aggregate?.subagentCount ?? 0);
@@ -429,9 +449,13 @@ export function renderSidebar(
       // no streaming, waiting or unread dot, no task counts. The bell, star and
       // mark stay; they are the owner's own settings.
       if (!notificationsMuted) {
-        const indicator = conversationActivityIndicator(conv, activityContext);
-        streamIcon = indicator.icon;
-        streamIconColor = indicator.color;
+        if (chatView) {
+          unreadMessages = unreadMessageCount(conv);
+        } else {
+          const indicator = conversationActivityIndicator(conv, activityContext);
+          streamIcon = indicator.icon;
+          streamIconColor = indicator.color;
+        }
         const work = conversationWorkCounts(conv);
         subagentIcon = subagentIndicator(work.subagents);
         backgroundTaskIcon = backgroundTaskIndicator(work.commands);
@@ -462,9 +486,11 @@ export function renderSidebar(
     // notification policy inherited from its folder path. Inherited muting
     // still suppresses the unread indicators above.
     const muteIcon = explicitlyMuted ? " 🔕" : "";
-    const suffixWidth = termWidth(muteIcon);
+    // Chat view's count sits at the row's right end, as Discord's does, whatever the icons' side.
+    const notificationBadge = notificationsMuted ? null : renderNotificationBadge(unreadMessages);
+    const suffixWidth = termWidth(muteIcon) + (notificationBadge ? 1 + notificationBadge.width : 0);
     // Right-aligned icons keep the last one's trailing space as the column
-    // before the border; the bell brings its own leading space.
+    // before the border; the bell and the badge bring their own leading space.
     const trimLastIconSpace = iconsRight && suffixWidth > 0;
     // One column between the name and the icons that follow it.
     const trailingIconsWidth = iconsAfter || iconsRight ? 1 + iconsWidth - (trimLastIconSpace ? 1 : 0) : 0;
@@ -504,6 +530,7 @@ export function renderSidebar(
       theme.reset + bg + fg +
       prefixText + body +
       muteIcon +
+      (notificationBadge ? ` ${notificationBadge.text}` : "") +
       theme.reset + borderBg + borderFg + "│" + theme.reset,
     );
   }

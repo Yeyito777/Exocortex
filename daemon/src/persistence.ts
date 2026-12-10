@@ -216,6 +216,15 @@ export function savePendingConversationInstructions(instructions: Map<string, st
   else jsonPersistence.savePendingConversationInstructions(instructions);
 }
 
+export function loadUnreadCounts(): Record<string, number> {
+  return backend === "sqlite" ? store().loadUnreadCounts() : jsonPersistence.loadUnreadCounts();
+}
+
+export function saveUnreadCounts(counts: Record<string, number>): void {
+  if (backend === "sqlite") store().saveUnreadCounts(counts);
+  else jsonPersistence.saveUnreadCounts(counts);
+}
+
 export function loadUnreadConversationIds(): string[] {
   return backend === "sqlite" ? store().loadUnreadConversationIds() : jsonPersistence.loadUnreadConversationIds();
 }

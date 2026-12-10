@@ -1033,6 +1033,11 @@ export interface ConversationSummary {
   restartRecoverable?: boolean;
   unread: boolean;
   /**
+   * Messages for him since he last read it, when unread and more than one
+   * (Chat view's sidebar badge). Omitted: one, or none when read.
+   */
+  unreadCount?: number;
+  /**
    * Daemon-owned attention policy. Muted conversations still report live
    * streaming state, but clients should not emit completion notifications.
    * Omitted means notifications are allowed.

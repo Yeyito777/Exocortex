@@ -1,4 +1,5 @@
 import { isFastMode, type FastMode } from "@exocortex/shared/messages";
+import { parseUnreadCounts } from "./unread-counts";
 import { migrateLegacyDaybreak } from "@exocortex/shared/daybreak";
 import { isDurationMs } from "@exocortex/shared/duration";
 /**
@@ -517,6 +518,7 @@ const FOLDERS_FILE = join(DATA_DIR, "folders.json");
 const FOLDER_INSTRUCTIONS_FILE = join(DATA_DIR, "folder-instructions.json");
 const PENDING_CONVERSATION_INSTRUCTIONS_FILE = join(DATA_DIR, "pending-conversation-instructions.json");
 const PENDING_MODEL_SELECTIONS_FILE = join(DATA_DIR, "pending-model-selections.json");
+const UNREAD_COUNTS_FILE = join(DATA_DIR, "unread-counts.json");
 const UNREAD_FILE = join(DATA_DIR, "unread.json");
 const BTW_FILE = join(DATA_DIR, "btw.json");
 const MESSAGE_QUEUE_FILE = join(DATA_DIR, "message-queue.json");
@@ -1214,6 +1216,28 @@ export function savePendingModelSelectionsJson(selections: Record<string, unknow
   const tmp = `${PENDING_MODEL_SELECTIONS_FILE}.tmp`;
   writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: Date.now(), selections }, null, 2), { mode: 0o600 });
   renameSync(tmp, PENDING_MODEL_SELECTIONS_FILE);
+}
+
+/** How many messages each unread conversation got since it was read, where more than one. */
+export function loadUnreadCounts(): Record<string, number> {
+  ensureDataDir();
+  try {
+    if (!existsSync(UNREAD_COUNTS_FILE)) return {};
+    return parseUnreadCounts(readFileSync(UNREAD_COUNTS_FILE, "utf-8"));
+  } catch {
+    return {};
+  }
+}
+
+export function saveUnreadCounts(counts: Record<string, number>): void {
+  ensureDataDir();
+  if (Object.keys(counts).length === 0) {
+    if (existsSync(UNREAD_COUNTS_FILE)) unlinkSync(UNREAD_COUNTS_FILE);
+    return;
+  }
+  const tmp = `${UNREAD_COUNTS_FILE}.tmp`;
+  writeFileSync(tmp, JSON.stringify(counts), { mode: 0o600 });
+  renameSync(tmp, UNREAD_COUNTS_FILE);
 }
 
 interface UnreadFile {

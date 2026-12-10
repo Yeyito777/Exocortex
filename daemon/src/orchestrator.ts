@@ -1255,6 +1255,8 @@ async function orchestrateAdmittedAssistantTurn(
    * unless a client is viewing it and pings (`ownerMessage`). A reaction is
    * not a new message: it only shows on his.
    */
+  /** Messages this turn counted toward his unread badge. */
+  let unreadMessagesCounted = 0;
   const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, toolCallId: string | undefined, message = true): void => {
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,
@@ -1262,7 +1264,10 @@ async function orchestrateAdmittedAssistantTurn(
       ...(toolCallId ? { afterToolResult: toolCallId } : {}),
     });
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", metadata });
-    if (message && !server.hasSubscribers(convId)) convStore.markUnread(convId);
+    if (message && !server.hasSubscribers(convId)) {
+      convStore.markUnread(convId);
+      unreadMessagesCounted++;
+    }
     broadcastConversationUpdated(server, convId, undefined, false, message ? { ownerMessage: true } : {});
   };
   /**
@@ -2273,7 +2278,8 @@ async function orchestrateAdmittedAssistantTurn(
       // not for the owner: in a conversation with a chat only what the turn
       // sent him (or a reaction) marks it.
       if (!result.suspended && ownerReply !== false && !server.hasSubscribers(convId)) {
-        convStore.markUnread(convId);
+        // Its messages already counted; the turn's end is one more only when it sent none.
+        convStore.markUnread(convId, unreadMessagesCounted > 0 ? 0 : 1);
       }
 
       // Persist and notify sidebar

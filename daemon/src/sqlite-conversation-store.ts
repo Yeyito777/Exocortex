@@ -59,12 +59,14 @@ import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiv
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
+import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 const SCHEMA_VERSION = 15;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
+const UNREAD_COUNTS_KEY = "unread_counts";
 const INTEGRITY_TABLES = ["message_integrity", "checkpoint_integrity", "display_integrity"];
 const RUNTIME_REVISION_TRIGGERS: Record<string, string> = {};
 for (const [table, id] of [
@@ -2974,6 +2976,16 @@ export class SqliteConversationStore implements ConversationRepository {
   savePendingModelSelectionsJson(selections: Record<string, unknown>): void {
     if (Object.keys(selections).length === 0) this.db.query("DELETE FROM store_metadata WHERE key=?").run(PENDING_MODEL_SELECTIONS_KEY);
     else this.setMetadata(PENDING_MODEL_SELECTIONS_KEY, JSON.stringify(selections));
+  }
+
+  /** How many messages each unread conversation got since it was read, where more than one. */
+  loadUnreadCounts(): Record<string, number> {
+    return parseUnreadCounts(this.metadata(UNREAD_COUNTS_KEY));
+  }
+
+  saveUnreadCounts(counts: Record<string, number>): void {
+    if (Object.keys(counts).length === 0) this.db.query("DELETE FROM store_metadata WHERE key=?").run(UNREAD_COUNTS_KEY);
+    else this.setMetadata(UNREAD_COUNTS_KEY, JSON.stringify(counts));
   }
 
   loadUnreadConversationIds(): string[] {
