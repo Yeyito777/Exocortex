@@ -248,7 +248,12 @@ Four depths, each a superset of the one before:
   (`conversationscroll/chat.ts`, known by its text so a history snapshot of the
   same reply doesn't move the view).
 - Chat view, a history shorter than the pane sits right above the composer,
-  the empty rows above it (`render.ts` `bottomAlignedViewportRows`).
+  the empty rows above it (`render.ts` `bottomAlignedViewportRows`); any view
+  does while older pages are still to come in, so opening a chat whose newest
+  window is short (its older turns quiet work) draws the newest messages where
+  they stay and the older ones fill in above. The older-history spinner shows
+  only once a page has taken 500 ms (`CHAT_HISTORY_LOADING_DELAY_MS`), never
+  under a day row of its own.
 - Switching views (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeps the place: a top row
   or cursor in work the new view folds away lands on the nearest row it
   still shows, after it, else before it (`chatscroll.ts`

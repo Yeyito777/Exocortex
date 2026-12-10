@@ -1941,9 +1941,11 @@ export function render(state: RenderState): boolean {
     chatW,
     preserveViewportTop,
   );
-  // Chat view: a history shorter than the pane sits right above the composer,
-  // as in a messaging app, the empty rows above it.
-  if (chatViewActive(state) && viewStart === 0 && totalLines > 0 && viewportRows.length < messageAreaHeight) {
+  // A history shorter than the pane sits right above the composer, the empty
+  // rows above it: in the chat view, as in a messaging app, and in any view
+  // while older pages are still to come in above it, so an open doesn't draw
+  // the short newest window at the top and then move it down as they load.
+  if ((chatViewActive(state) || state.historyHasOlder) && viewStart === 0 && totalLines > 0 && viewportRows.length < messageAreaHeight) {
     viewportRows = bottomAlignedViewportRows(allLines, lineAnchors, viewportRows, messageAreaHeight, panelFlowHeight, column ? historyWidth : chatW, chatW);
   }
   state.layout.historyViewportRows = Array.from(

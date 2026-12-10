@@ -66,6 +66,9 @@ export function connectionWaitSpinnerText(startedAt: number, now = Date.now()): 
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Waiting for connection… ${formatDuration(elapsed)}`;
 }
 
+/** How long older history loads in the chat view before its spinner shows. */
+export const CHAT_HISTORY_LOADING_DELAY_MS = 500;
+
 export function historyLoadingSpinnerText(startedAt: number, now = Date.now()): string {
   const frameIndex = Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS));
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Loading...`;
@@ -996,7 +999,11 @@ export function buildMessageLines(
       historyLoadingInsertIndex++;
     }
   }
+  // Chat view: older pages paged in by themselves (right after an open, or past
+  // a page of only quiet work) usually land within a round trip or two; a
+  // spinner blinking above the chat for that long is flicker, so it waits.
   const historyLoadingRow = state.historyLoadingOlder
+    && (!chatView || Date.now() - (state.historyLoadingStartedAt ?? Date.now()) >= CHAT_HISTORY_LOADING_DELAY_MS)
     ? `${theme.dim}${historyLoadingSpinnerText(state.historyLoadingStartedAt ?? Date.now())}${theme.reset}`
     : null;
   const pushHistoryLoadingLine = () => pushLine(historyLoadingRow!, state, "history_loading");
@@ -1146,12 +1153,13 @@ export function buildMessageLines(
     // The loading row counts as the first row of the message below it, so a
     // rebuild from that message drops the old frame instead of keeping it.
     lineStarts.push(lines.length);
+    // Above the message's day row: the spinner belongs to no day.
+    if (historyLoadingRow !== null && messageIndex === historyLoadingInsertIndex) {
+      pushHistoryLoadingLine();
+    }
     if (chatView) {
       const at = chatMessageTime(messages, messageIndex);
       pendingDay = at === null ? null : { key: localDayKey(at), at };
-    }
-    if (state.historyLoadingOlder && messageIndex === historyLoadingInsertIndex) {
-      pushHistoryLoadingLine();
     }
     const msg = state.messages[messageIndex];
     const start = lines.length;
@@ -1368,7 +1376,7 @@ export function buildMessageLines(
 
   // With no turn below it, the loading row trails the committed rows, outside
   // the cache like the streaming rows, so a cached build never keeps a stale frame.
-  if (state.historyLoadingOlder && historyLoadingInsertIndex === state.messages.length) {
+  if (historyLoadingRow !== null && historyLoadingInsertIndex === state.messages.length) {
     pushHistoryLoadingLine();
   }
 
