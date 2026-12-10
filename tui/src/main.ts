@@ -958,7 +958,7 @@ function onDaemonEvent(event: Event): void {
   const chatPings = event.type === "conversation_updated" && chatPingsFor(event.summary, state);
   // His turn that ended without answering him (an error) pings as its reply would have.
   const chatUnanswered = event.type === "conversation_updated" && chatUnansweredPingDue(event);
-  if (event.type === "conversation_updated") noteChatMessageBelow(state, event);
+  if (event.type === "conversation_updated") noteChatMessageBelow(state, event, chatUnanswered);
   if (event.type === "conversation_updated" && chatPings && (event.ownerReply === true || chatUnanswered)) {
     renderImmediately();
     runStreamFinishedPing({

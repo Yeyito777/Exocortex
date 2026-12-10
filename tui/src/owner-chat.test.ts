@@ -1082,10 +1082,12 @@ describe("a message to him below while he reads further up", () => {
     update(state, { ownerReply: true });
     expect(stripAnsi(chatNewBelowRow(state, 60)!).trim()).toBe("↓ 1 new message");
     update(state, { ownerMessage: true });
+    // His turn ending in an error instead of a reply counts like the reply would have.
+    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } }, true);
     // A quiet turn's end is not a message to him.
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } });
     const row = chatNewBelowRow(state, 60)!;
-    expect(stripAnsi(row).trim()).toBe("↓ 2 new messages");
+    expect(stripAnsi(row).trim()).toBe("↓ 3 new messages");
     expect(stripAnsi(row)).toHaveLength(60);
 
     // Ctrl+O's view counts nothing and shows nothing.

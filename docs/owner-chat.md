@@ -260,8 +260,9 @@ Four depths, each a superset of the one before:
   (`messages.ts` `isPendingTitle`). While its draft is open, nothing in the
   sidebar list is marked current; the cursor shows again in the sidebar.
 - Chat view, scrolled up: each message to him that lands below (a reply, a
-  sent message: the same events that ping) is counted in one accent row over
-  the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`
+  sent message, an error ending his turn: the same events that ping) is
+  counted in one accent row over the bottom of the history pane,
+  `↓ 1 new message` / `↓ 3 new messages`
   (`chatnewbelow.ts`). It goes when he reaches the bottom.
 - Chat view, a reply taller than the pane lands at its first row when he was
   at the bottom (he never saw it stream in); one that fits follows the bottom
