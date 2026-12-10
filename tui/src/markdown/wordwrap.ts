@@ -308,6 +308,47 @@ function wrapParagraphRaw(paragraph: string, width: number, bgRestore?: string):
   return { lines: wrapped, join: wrappedJoin };
 }
 
+/**
+ * A reply line's block shape: a heading, a list item, a quote or an indented
+ * line. `first` is drawn before its first visual row and `rest` before the
+ * rows it wraps onto (same width); `marker` is the source marker its first
+ * row's copy keeps.
+ */
+interface LineShape {
+  content: string;
+  first: string;
+  rest: string;
+  width: number;
+  marker: string;
+  heading: boolean;
+}
+
+const QUOTE_BAR = "┃ ";
+
+function lineShape(line: string): LineShape | null {
+  const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
+  if (heading) return { content: heading[1]!, first: "", rest: "", width: 0, marker: "", heading: true };
+  const quote = line.match(/^ {0,3}((?:>[ \t]?)+)(.*)$/);
+  if (quote) {
+    const depth = (quote[1]!.match(/>/g) ?? []).length;
+    const bar = theme.muted + QUOTE_BAR.repeat(depth) + theme.text;
+    return { content: quote[2]!, first: bar, rest: bar, width: depth * termWidth(QUOTE_BAR), marker: "", heading: false };
+  }
+  const item = line.match(/^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/);
+  if (item) {
+    const indent = item[1]!.replace(/\t/g, "    ");
+    const first = `${indent}${item[2]} `;
+    const width = termWidth(first);
+    return { content: item[3]!, first, rest: " ".repeat(width), width, marker: `${item[2]} `, heading: false };
+  }
+  const indented = line.match(/^([ \t]+)(\S.*)$/);
+  if (indented) {
+    const indent = indented[1]!.replace(/\t/g, "    ");
+    return { content: indented[2]!, first: indent, rest: indent, width: termWidth(indent), marker: "", heading: false };
+  }
+  return null;
+}
+
 function wrapParagraphBlock(
   paragraphs: string[],
   width: number,
@@ -319,47 +360,80 @@ function wrapParagraphBlock(
   links: LinkSpan[][] = [],
 ): void {
   const math = bgRestore != null ? renderInlineMathLines(paragraphs) : null;
-  const sourceParagraphs = math?.lines ?? paragraphs;
+  const shapedParagraphs = math?.lines ?? paragraphs;
+  // A reply's headings, list items, quotes and indented lines wrap inside their shape.
+  const shapes = bgRestore != null ? shapedParagraphs.map(lineShape) : shapedParagraphs.map(() => null);
+  const sourceParagraphs = shapedParagraphs.map((paragraph, p) => shapes[p]?.content ?? paragraph);
+  const widths = shapes.map(shape => Math.max(1, width - (shape?.width ?? 0)));
+  const from = result.length;
+  /** The paragraph of each pushed row, and whether it opens it. */
+  const rowParagraph: number[] = [];
+  const rowOpens: boolean[] = [];
+
   if (bgRestore != null && sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph))) {
-    const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), width, bgRestore);
+    const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), widths, bgRestore);
     for (let row = 0; row < wrapped.lines.length; row++) links[result.length + row] = wrapped.links[row];
+    let paragraph = -1;
+    for (const continued of wrapped.cont) {
+      if (!continued) paragraph++;
+      rowParagraph.push(paragraph);
+      rowOpens.push(!continued);
+    }
     result.push(...wrapped.lines);
     cont.push(...wrapped.cont);
     join.push(...wrapped.join);
     copy.push(...wrapped.lines.map(() => null));
-    return;
-  }
-  const rawLines: string[] = [];
-  const parseJoin: string[] = [];
-  const outCont: boolean[] = [];
-  const outJoin: string[] = [];
+  } else {
+    const rawLines: string[] = [];
+    const parseJoin: string[] = [];
+    const outCont: boolean[] = [];
+    const outJoin: string[] = [];
 
-  // Whole-line copies of a line with math yield its TeX source.
-  const copySources: Array<string | null | undefined> = [];
-  for (let p = 0; p < sourceParagraphs.length; p++) {
-    const wrapped = wrapParagraphRaw(sourceParagraphs[p], width, bgRestore);
-    const mathSource = math?.sources[p] ?? null;
-    for (let i = 0; i < wrapped.lines.length; i++) {
-      copySources.push(mathSource === null ? undefined : i === 0 ? mathSource : null);
-      rawLines.push(wrapped.lines[i]);
-      parseJoin.push(i === 0 ? (rawLines.length === 1 ? "" : "\n") : wrapped.join[i]);
-      outCont.push(i > 0);
-      outJoin.push(i > 0 ? wrapped.join[i] : "");
+    // Whole-line copies of a line with math yield its TeX source.
+    const copySources: Array<string | null | undefined> = [];
+    for (let p = 0; p < sourceParagraphs.length; p++) {
+      const wrapped = wrapParagraphRaw(sourceParagraphs[p], widths[p]!, bgRestore);
+      const mathSource = math?.sources[p] ?? null;
+      for (let i = 0; i < wrapped.lines.length; i++) {
+        copySources.push(mathSource === null ? undefined : i === 0 ? mathSource : null);
+        rawLines.push(wrapped.lines[i]);
+        parseJoin.push(i === 0 ? (rawLines.length === 1 ? "" : "\n") : wrapped.join[i]);
+        outCont.push(i > 0);
+        outJoin.push(i > 0 ? wrapped.join[i] : "");
+        rowParagraph.push(p);
+        rowOpens.push(i === 0);
+      }
     }
+
+    const shouldFormatMarkdown = bgRestore != null && sourceParagraphs.some(paragraph => /[*`]/.test(paragraph));
+    const rendered = shouldFormatMarkdown
+      ? formatMarkdownChunks(rawLines, parseJoin, bgRestore)
+      : rawLines;
+
+    result.push(...rendered);
+    cont.push(...outCont);
+    join.push(...outJoin);
+    copy.push(...rendered.map((row, index) => {
+      const source = copySources[index];
+      return source === undefined ? null : { text: stripAnsi(row).replace(/ /g, " "), displayStart: 0, source };
+    }));
   }
 
-  const shouldFormatMarkdown = bgRestore != null && sourceParagraphs.some(paragraph => /[*`]/.test(paragraph));
-  const rendered = shouldFormatMarkdown
-    ? formatMarkdownChunks(rawLines, parseJoin, bgRestore)
-    : rawLines;
-
-  result.push(...rendered);
-  cont.push(...outCont);
-  join.push(...outJoin);
-  copy.push(...rendered.map((row, index) => {
-    const source = copySources[index];
-    return source === undefined ? null : { text: stripAnsi(row).replace(/\u00A0/g, " "), displayStart: 0, source };
-  }));
+  if (!shapes.some(Boolean)) return;
+  for (let row = 0; row < rowParagraph.length; row++) {
+    const shape = shapes[rowParagraph[row]!];
+    if (!shape) continue;
+    const at = from + row;
+    const body = result[at]!;
+    const text = copy[at]?.text ?? stripAnsi(body).replace(/ /g, " ");
+    result[at] = (rowOpens[row] ? shape.first : shape.rest)
+      + (shape.heading ? theme.bold + body.split(theme.boldOff).join("") + theme.boldOff : body);
+    // Copies leave the bar and the hanging indent out; an item's first row keeps its marker.
+    const keepsMarker = rowOpens[row] && shape.marker !== "";
+    const projected = keepsMarker ? shape.marker + text : text;
+    const displayStart = keepsMarker ? shape.width - termWidth(shape.marker) : shape.width;
+    copy[at] = { ...(copy[at] ?? {}), text: projected, displayStart };
+  }
 }
 
 function stripAnsi(text: string): string {

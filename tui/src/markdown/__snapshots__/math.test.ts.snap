@@ -120,7 +120,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |│ Mean     │ x̄ = 1/n ∑ xᵢ │
 |└──────────┴──────────────┘
 |
-|> Quoted E = mc² and
+|┃ Quoted E = mc² and
 |>   a² + b² = c²
 === real-world display formulas
 |                              ⎛ QKᵀ ⎞
@@ -179,9 +179,9 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |About 0.000… “eventually followed by a 1”:
 |- If the 1 occurs at a finite decimal position, the number is positive,
-+and a sufficiently large n works.
++  and a sufficiently large n works.
 |- If every decimal digit is 0, the number is just 0, which is excluded
-+by x > 0. There’s no position “after infinitely many zeros.”
++  by x > 0. There’s no position “after infinitely many zeros.”
 |
 |That’s different from incomputability; even for an incomputable positive
 +real, the statement holds.
@@ -232,88 +232,90 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |So the conditions are inconsistent for actual balls.
 === 1784503528796-6ewq2p#1 (gpt-5.6-sol)
-|## Findings
+|Findings
 |
 |1. High — common currency ranges are misparsed as math and lose dollar
-+signs. 
-|findDollarClose pairs the next $, while likelyDollarMath accepts almost
-+any non-numeric content containing an alphanumeric character. Thus:
-|- Range: $5-$10. → Range: 5-10.
-|- Basic ($5) / Pro ($10) → Basic (5) / Pro (10)
-|This changes both displayed and copied meaning. The existing tests only
-+cover amounts separated by whitespace, which happen to evade the
-+heuristic. 
-|Refs: tui/src/markdown/math.ts:388-408,
-+tui/src/markdown/math.ts:441-453, tui/src/markdown/math.test.ts:64-69.
++   signs. 
+|   findDollarClose pairs the next $, while likelyDollarMath accepts
++   almost any non-numeric content containing an alphanumeric character.
++   Thus:
+|   - Range: $5-$10. → Range: 5-10.
+|   - Basic ($5) / Pro ($10) → Basic (5) / Pro (10)
+|   This changes both displayed and copied meaning. The existing tests
++   only cover amounts separated by whitespace, which happen to evade the
++   heuristic. 
+|   Refs: tui/src/markdown/math.ts:388-408,
++   tui/src/markdown/math.ts:441-453,
++   tui/src/markdown/math.test.ts:64-69.
 |
 |2. Medium — hard newlines are hidden from the dollar parser, enabling
-+invalid multiline spans and currency corruption. 
-|likelyDollarMath explicitly rejects \\n, but renderInlineMathChunks
-+replaces physical newlines with a private-use character before scanning.
-+Consequently:
-|- ["$5", "$10"] → ["5", "10"]
-|- ["The variable is $x", "and then y$."] is incorrectly rendered as
-+one math span.
-|This contradicts the parser’s intended single-line-dollar rule. 
-|Refs: tui/src/markdown/math.ts:388-393,
-+tui/src/markdown/math.ts:460-480.
++   invalid multiline spans and currency corruption. 
+|   likelyDollarMath explicitly rejects \\n, but renderInlineMathChunks
++   replaces physical newlines with a private-use character before
++   scanning. Consequently:
+|   - ["$5", "$10"] → ["5", "10"]
+|   - ["The variable is $x", "and then y$."] is incorrectly rendered as
++     one math span.
+|   This contradicts the parser’s intended single-line-dollar rule. 
+|   Refs: tui/src/markdown/math.ts:388-393,
++   tui/src/markdown/math.ts:460-480.
 |
 |3. Medium — display math immediately following prose is not recognized
-+as a display block. 
-|Display blocks are checked only at the outer loop’s current line; the
-+paragraph collector does not stop when it encounters a display opener.
-+For:
++   as a display block. 
+|   Display blocks are checked only at the outer loop’s current line; the
++   paragraph collector does not stop when it encounters a display
++   opener. For:
 |▎ text
 |▎ intro
 |▎ \\[
 |▎ \\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}
 |▎ \\]
-|the output contains blank delimiter rows and compact inline (a b; c d)
-+instead of the structural two-row matrix and copy projections. A blank
-+line before \\[ makes it work, but LaTeX display delimiters should not
-+depend on that. 
-|Refs: tui/src/markdown/wordwrap.ts:106-118,
-+tui/src/markdown/wordwrap.ts:143-158.
+|   the output contains blank delimiter rows and compact inline (a b; c
++   d) instead of the structural two-row matrix and copy projections. A
++   blank line before \\[ makes it work, but LaTeX display delimiters
++   should not depend on that. 
+|   Refs: tui/src/markdown/wordwrap.ts:106-118,
++   tui/src/markdown/wordwrap.ts:143-158.
 |
 |4. Medium — malformed delimiter input has quadratic scanning behavior
-+and can freeze the synchronous TUI renderer. 
-|Every unclosed \\( invokes a scan to the end, then the outer scanner
-+advances only one character. A 100,000-character string of repeated
-+unclosed \\( took about 4.1 seconds locally; cost grows
-+quadratically. Streaming or resizing can trigger repeated renders. 
-|Refs: tui/src/markdown/math.ts:359-365,
-+tui/src/markdown/math.ts:430-439.
++   and can freeze the synchronous TUI renderer. 
+|   Every unclosed \\( invokes a scan to the end, then the outer scanner
++   advances only one character. A 100,000-character string of repeated
++   unclosed \\( took about 4.1 seconds locally; cost grows
++   quadratically. Streaming or resizing can trigger repeated renders. 
+|   Refs: tui/src/markdown/math.ts:359-365,
++   tui/src/markdown/math.ts:430-439.
 |
 |5. Medium — raw delimiter splitting breaks valid mathematical content
-+in tables and environments.
-|- Table cells are split on every literal | before math parsing, so |
-+$x|y$ | becomes two cells and the math remains unrendered.
-|- Matrices split on every & before escaped ampersands are protected, so
-+\\text{A \\& B} is treated as multiple entries. Display matrices also do
-+not compute/pad column widths.
-|Refs: tui/src/markdown/tables.ts:37-43,
-+tui/src/markdown/math.ts:278-309, tui/src/markdown/math.ts:322-327.
++   in tables and environments.
+|   - Table cells are split on every literal | before math parsing, so |
++     $x|y$ | becomes two cells and the math remains unrendered.
+|   - Matrices split on every & before escaped ampersands are protected,
++     so \\text{A \\& B} is treated as multiple entries. Display matrices
++     also do not compute/pad column widths.
+|   Refs: tui/src/markdown/tables.ts:37-43,
++   tui/src/markdown/math.ts:278-309, tui/src/markdown/math.ts:322-327.
 |
 |6. Medium — malformed and unsupported TeX is silently rewritten rather
-+than safely preserved. 
-|The try/catch only helps if the dependency throws. With latexCheck:
-+false, it tolerates malformed input and strips grouping:
-|- \\(\\frac{{{{\\) → \\frac
-|- \\(x+\\unknown{y}\\) → x+\\unknowny
-|The test named “preserves unknown commands and survives malformed input”
-+merely checks that a substring remains and that no exception occurs; it
-+does not check preservation or readable fallback. 
-|Refs: tui/src/markdown/math.ts:313-350,
-+tui/src/markdown/math.test.ts:52-55.
++   than safely preserved. 
+|   The try/catch only helps if the dependency throws. With latexCheck:
++   false, it tolerates malformed input and strips grouping:
+|   - \\(\\frac{{{{\\) → \\frac
+|   - \\(x+\\unknown{y}\\) → x+\\unknowny
+|   The test named “preserves unknown commands and survives malformed
++   input” merely checks that a substring remains and that no exception
++   occurs; it does not check preservation or readable fallback. 
+|   Refs: tui/src/markdown/math.ts:313-350,
++   tui/src/markdown/math.test.ts:52-55.
 |
 |7. Low — display wrapping can split a wide supplementary code point
-+into invalid UTF-16 halves at width 1. 
-|If sliceByWidth cannot fit a width-2 grapheme, the fallback uses
-+rest[0]. For renderDisplayMath("😀x", 1), the emoji becomes two
-+lone-surrogate rows. Narrow/wide/combining copy behavior is untested. 
-|Refs: tui/src/markdown/math.ts:521-533.
++   into invalid UTF-16 halves at width 1. 
+|   If sliceByWidth cannot fit a width-2 grapheme, the fallback uses
++   rest[0]. For renderDisplayMath("😀x", 1), the emoji becomes two
++   lone-surrogate rows. Narrow/wide/combining copy behavior is untested.
+|   Refs: tui/src/markdown/math.ts:521-533.
 |
-|## Dependency risk
+|Dependency risk
 |
 |tui/package.json:13 adds exact-pinned @devhub-io/latex-to-unicode@2.0.1.
 +Positives: it is small, MIT-licensed, has no runtime dependencies or
@@ -322,34 +324,35 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +tracks no lockfile/integrity record. That is a meaningful
 +maintenance/supply-chain risk for a core rendering path.
 |
-|## Strengths
+|Strengths
 |
 |- Correctly protects supported fenced and inline code spans, including
-+multiline inline-code spans.
++  multiline inline-code spans.
 |- Limits rendering to assistant markdown mode.
 |- Uses terminal-column-aware width helpers and provides copy projections
-+for display math.
++  for display math.
 |- Covers common logic symbols, scripts, roots, fractions, environments,
-+code protection, tables, and basic currency examples.
++  code protection, tables, and basic currency examples.
 |- Conversion exceptions are contained rather than crashing the
-+conversation.
++  conversation.
 |
-|## Validation and readiness
+|Validation and readiness
 |
 |- bun test: 635 passed, 0 failed.
 |- Math/word-wrap subset: 23 passed, 0 failed.
 |- git diff --check: clean.
 |- Typecheck fails on four historycursor.test.ts errors, but the same
-+failures occur on local main, so they are not introduced by this branch.
++  failures occur on local main, so they are not introduced by this
++  branch.
 |
 |Not ready to merge. The currency corruption is a merge blocker. The
 +multiline-dollar, display-block boundary, and quadratic malformed-input
 +cases should also be fixed and covered by regression tests before
 +merging.
 === 1784566665055-zjr3js#5 (gpt-5.6-sol)
-|## Findings
+|Findings
 |
-|### 1. High — system-instructions offset can oscillate, leaving panel
+|1. High — system-instructions offset can oscillate, leaving panel
 +geometry inconsistent with the composed viewport
 |
 |Locations: render.ts:802-842, render.ts:1283-1320
@@ -394,8 +397,8 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |- taskPanelRect.top === 6, implying a three-row instructions prefix
 |- the first three viewport rows all mapping to the same
-+system_instructions_top canonical line, meaning that border was actually
-+narrow-wrapped
++  system_instructions_top canonical line, meaning that border was
++  actually narrow-wrapped
 |- the preceding assistant row clipped
 |
 |Thus the instruction box was not full-width even though the panel was
@@ -409,7 +412,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 2. High for the performance objective — composition is not actually
+|2. High for the performance objective — composition is not actually
 +O(viewport height) for long user messages
 |
 |Locations: render.ts:592-645, called twice at render.ts:820-839
@@ -438,7 +441,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 3. Medium — the full-width portion of a user bubble bypasses suffix
+|3. Medium — the full-width portion of a user bubble bypasses suffix
 +recomposition and can have incorrect bubble geometry
 |
 |Location: render.ts:841
@@ -481,8 +484,8 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 4. Low — ANSI sourceRemainder is visually stable but not a true
-+suffix of the canonical ANSI source
+|4. Low — ANSI sourceRemainder is visually stable but not a true suffix
++of the canonical ANSI source
 |
 |Locations: render.ts:570-576, render.ts:685-714
 |
@@ -510,57 +513,57 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Prefer carrying the original ANSI source offset/state or a wrap-produced
 +rest value rather than reconstructing source from rendered chunks.
 |
-|## Areas that appear correct
+|Areas that appear correct
 |
 |- startCol accounting includes omitted soft-wrap joins correctly.
 |- Continuation indentation reserves width before wrapping and is
-+preserved when recomposing from a clipped assistant continuation.
++  preserved when recomposing from a clipped assistant continuation.
 |- The monotone canonicalLocal change is correct and removes the prior
-+repeated scan from zero.
++  repeated scan from zero.
 |- User-flow suffix recomposition correctly uses UserMessageFlowCursor;
-+the new long-user test verifies contiguous source text across the
-+boundary.
++  the new long-user test verifies contiguous source text across the
++  boundary.
 |- Hard breaks and empty lines remained intact in an additional
-+overflowing-user case I exercised.
++  overflowing-user case I exercised.
 |- Short ordinary histories remain top-aligned when direct composition
-+fits.
++  fits.
 |- Canonical scroll state remains independent of presentation reflow.
 |
-|## Verification
+|Verification
 |
 |- render.test.ts and ansiwrap.test.ts: 25 passed, 0 failed
 |- tsc --noEmit still reports four pre-existing historycursor.test.ts
-+type errors unrelated to this change.
++  type errors unrelated to this change.
 |- No files were edited.
 === 1784566665055-zjr3js#7 (gpt-5.6-sol)
-|## Final check
+|Final check
 |
 |- Finding 1 — resolved. instructionStartIndex is included in
-+composition/cache state, revealed instruction boxes are copied from
-+their actual canonical location, and the outer loop stabilizes against
-+both offset and source index. The prior reproduction no longer shows
-+mismatched panel geometry or duplicated narrow instruction rows. The
-+regression test covers it.
++  composition/cache state, revealed instruction boxes are copied from
++  their actual canonical location, and the outer loop stabilizes against
++  both offset and source index. The prior reproduction no longer shows
++  mismatched panel geometry or duplicated narrow instruction rows. The
++  regression test covers it.
 |
 |- Finding 3 — resolved. The full tail now uses
-+composeFixedWidthRows, so user/queued bubbles receive semantic suffix
-+recomposition and width-run-local bubble sizing rather than canonical
-+whole-message geometry.
++  composeFixedWidthRows, so user/queued bubbles receive semantic suffix
++  recomposition and width-run-local bubble sizing rather than canonical
++  whole-message geometry.
 |
 |- Finding 2 — improved but not fully resolved. Cached cursor ranges
-+remove the full group-boundary scans and repeated
-+userMessageTextRowOffsets work. However, every composeSemanticUserRows
-+call invokes renderAdaptiveUserMessageRows(owner.text, ...), which
-+still:
-|- runs sanitizeUntrustedText over the complete owner text, and
-|- splits the complete text into hard lines.
++  remove the full group-boundary scans and repeated
++  userMessageTextRowOffsets work. However, every composeSemanticUserRows
++  call invokes renderAdaptiveUserMessageRows(owner.text, ...), which
++  still:
+|  - runs sanitizeUntrustedText over the complete owner text, and
+|  - splits the complete text into hard lines.
 |
-|A long user message can therefore still cost O(whole message length)
-+during probe, narrow recomposition, and full-tail recomposition, even
-+when only O(H) source rows are needed. This is a medium performance
-+issue relative to the strict viewport-height goal. Caching sanitized
-+hard lines or passing a cached flow document/range into the adaptive
-+renderer would complete the fix.
+|  A long user message can therefore still cost O(whole message length)
++  during probe, narrow recomposition, and full-tail recomposition, even
++  when only O(H) source rows are needed. This is a medium performance
++  issue relative to the strict viewport-height goal. Caching sanitized
++  hard lines or passing a cached flow document/range into the adaptive
++  renderer would complete the fix.
 |
 |I found no new high/medium correctness bug in the current diff.
 |
@@ -573,13 +576,13 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- Branch: math-rendering
 |- Commit: b899f0b Render LaTeX math in the TUI
 |
-|### Supported rendering
+|Supported rendering
 |
 |- Inline math: \\(P\\land Q\\) → P ∧ Q
 |- Dollar-delimited math: $x^2 + y_1$ → x² + y₁
 |- Centered display math using \\[...\\] or $$...$$
 |- Logic, quantifiers, relations, Greek letters, arrows,
-+superscripts/subscripts
++  superscripts/subscripts
 |- Fractions, roots, blackboard-bold sets, accents, binomial notation
 |- Basic matrices, cases, and aligned equations
 |- Math inside Markdown tables
@@ -587,17 +590,17 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |It also:
 |
 |- leaves fenced and inline code untouched, including code spans crossing
-+lines;
++  lines;
 |- avoids interpreting currency such as $5 and $10 or $33,055 as math;
 |- falls back safely for malformed or unsupported notation;
 |- preserves readable Unicode when copying display equations.
 |
-|### Validation
+|Validation
 |
 |- 622 TUI tests passed
 |- Production TUI bundle completed successfully
 |- Manually tested with xenv + exotest; the referenced logic notation
-+rendered correctly while currency remained unchanged
++  rendered correctly while currency remained unchanged
 |- git diff --check passed and the worktree is clean
 |
 |The existing TUI typecheck still reports four unrelated, pre-existing
@@ -650,7 +653,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |So the notation itself is good; our renderer needs one more layout rule.
 === 1784499348103-9orxqs#18 (gpt-5.6-sol)
-|## Local-main merge
+|Local-main merge
 |
 |Merged local main into math-rendering successfully.
 |
@@ -661,20 +664,20 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- Merged into main: No — stopped as requested
 |- Worktree daemon and xenv are stopped.
 |
-|## Validation
+|Validation
 |
 |- TUI suite: 635 passed, 0 failed
 |- Post-merge xenv + exotest showcase check passed
 |- git diff --check: clean
 |- Full repository suite: 1,368 passed, 1 unrelated failure
-|- The failure is the environment-sensitive DeepSeek authentication test
-+detecting shared credentials.
+|  - The failure is the environment-sensitive DeepSeek authentication
++    test detecting shared credentials.
 |- Typecheck still reports four pre-existing narrowing errors in
-+historycursor.test.ts; the same errors occur on local main.
++  historycursor.test.ts; the same errors occur on local main.
 |
-|## Code assessment
+|Code assessment
 |
-|### Merge blocker: currency corruption
+|Merge blocker: currency corruption
 |
 |The dollar-delimiter heuristic can misinterpret common currency ranges
 +as math and remove their dollar signs:
@@ -686,44 +689,44 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |This changes the meaning of rendered and copied text, so I recommend
 +fixing it before merging.
 |
-|### Other issues worth addressing
+|Other issues worth addressing
 |
 |1. Dollar spans may cross hard newlines
-|- Physical newlines are temporarily replaced with private-use separators
-+for multiline Markdown parsing.
-|- The dollar parser can consequently pair dollar signs from separate
-+lines, even though $...$ should remain single-line.
+|   - Physical newlines are temporarily replaced with private-use
++     separators for multiline Markdown parsing.
+|   - The dollar parser can consequently pair dollar signs from separate
++     lines, even though $...$ should remain single-line.
 |
 |2. Display math immediately following prose
-|- Without a blank line before \\[, paragraph collection can absorb the
-+display block and render it as inline math.
-|- The paragraph collector should stop when the next physical line begins
-+a display-math block.
+|   - Without a blank line before \\[, paragraph collection can absorb the
++     display block and render it as inline math.
+|   - The paragraph collector should stop when the next physical line
++     begins a display-math block.
 |
 |3. Quadratic malformed-input scanning
-|- Repeated unclosed \\( delimiters cause repeated scans to the end of the
-+input.
-|- Large malformed or streaming content could temporarily freeze the
-+synchronous renderer.
+|   - Repeated unclosed \\( delimiters cause repeated scans to the end of
++     the input.
+|   - Large malformed or streaming content could temporarily freeze the
++     synchronous renderer.
 |
 |4. Raw table/matrix delimiter splitting
-|- Literal | inside table-cell math can be mistaken for a Markdown column
-+separator.
-|- Escaped \\& inside matrix text can be mistaken for a matrix cell
-+separator.
-|- Matrix columns with unequal widths are not padded/aligned.
+|   - Literal | inside table-cell math can be mistaken for a Markdown
++     column separator.
+|   - Escaped \\& inside matrix text can be mistaken for a matrix cell
++     separator.
+|   - Matrix columns with unequal widths are not padded/aligned.
 |
 |5. Malformed TeX fallback is lossy
-|- The dependency often tolerates malformed input rather than throwing,
-+so our catch fallback does not activate.
-|- Unknown-command braces can be silently removed instead of preserving
-+the original expression.
+|   - The dependency often tolerates malformed input rather than
++     throwing, so our catch fallback does not activate.
+|   - Unknown-command braces can be silently removed instead of
++     preserving the original expression.
 |
 |6. Very narrow rendering edge case
-|- At a one-column width, a width-two supplementary Unicode character
-+such as an emoji can be split into invalid UTF-16 surrogate rows.
+|   - At a one-column width, a width-two supplementary Unicode character
++     such as an emoji can be split into invalid UTF-16 surrogate rows.
 |
-|### Dependency assessment
+|Dependency assessment
 |
 |@devhub-io/latex-to-unicode@2.0.1 is:
 |
@@ -738,7 +741,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +lockfile/integrity record. That creates a moderate maintenance and
 +supply-chain risk.
 |
-|## Strengths
+|Strengths
 |
 |- The showcased logical notation now renders clearly.
 |- Display math is white and left-aligned as requested.
@@ -746,12 +749,12 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- Matrices, cases, and aligned environments retain intentional rows.
 |- Inline and fenced code protection is well-covered.
 |- Common symbols, quantifiers, scripts, roots, fractions, and Greek
-+letters work.
++  letters work.
 |- Terminal-width measurement and display-math copy projections are
-+integrated correctly.
++  integrated correctly.
 |- Rendering errors are contained rather than crashing the conversation.
 |
-|## Recommendation
+|Recommendation
 |
 |Not ready to merge into main yet. The currency corruption is a
 +definite blocker. I would also fix multiline dollar pairing,
@@ -767,7 +770,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |- LeWM has ~15M parameters
 |- Encoder: ViT-Tiny, patch size 14, 12 layers, hidden dim 192, ~5M
-+params
++  params
 |- Predictor: transformer, 6 layers, ~10M params
 |- Training: batch size 128
 |- Sequence/subtrajectory: 4 frames, each 224×224
@@ -778,12 +781,12 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |Your local GPU appears to be a Sapphire Radeon RX 5700 XT 8GB.
 |
-|## My best FLOP estimate
+|My best FLOP estimate
 |
 |Using the architecture and dataset details, a reasonable
 +training-compute estimate is:
 |
-|### Per 4-frame training sample
+|Per 4-frame training sample
 |
 |A ViT-Tiny forward pass at 224×224 with 14×14 patches is roughly 3.4
 +GFLOPs per image. Training forward+backward is about 3× forward,
@@ -798,7 +801,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ 40–45 GFLOPs per training sample │
 +  └──────────────────────────────────┘
 |
-|### PushT training run
+|PushT training run
 |
 |PushT dataset in the paper:
 |
@@ -829,7 +832,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ ≈ 0.6–0.7 EFLOPs │
 +  └──────────────────┘
 |
-|## Time on your RX 5700 XT
+|Time on your RX 5700 XT
 |
 |Your RX 5700 XT has roughly:
 |
@@ -839,7 +842,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |For the estimated 0.3 EFLOPs PushT run:
 |
-|### Theoretical best case
+|Theoretical best case
 |
 |At FP16 peak:
 |
@@ -855,7 +858,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ ≈ 4–9 hours for one PushT-scale run │
 +  └─────────────────────────────────────┘
 |
-|### More realistic
+|More realistic
 |
 |Consumer AMD GPU training will not hit peak. Also, RX 5700 XT / RDNA1
 +has weak/awkward ML software support compared with an NVIDIA L40S. If
@@ -874,7 +877,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Possibly longer if ROCm/PyTorch support gives you trouble or if batch
 +size 128 does not fit in 8GB VRAM.
 |
-|## Alternative interpretation: matching their L40S wall-clock compute
+|Alternative interpretation: matching their L40S wall-clock compute
 |
 |If instead you interpret “how many FLOPs they used” as “L40S peak FLOPs
 +× a few hours,” then the number is much larger. NVIDIA L40S peak FP16
@@ -899,7 +902,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +certainly was not running at FP16 tensor-core peak for this small
 +15M-parameter ViT-style model.
 |
-|## Bottom line
+|Bottom line
 |
 |Best estimate from the paper’s actual training setup:
 |
@@ -966,7 +969,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ Summary of turns 900–912
 |▎ <summary text>
 |
-|## Why this is better
+|Why this is better
 |
 |- No fake user message.
 |- Persisted-history and in-progress summaries render the same way.
@@ -974,9 +977,9 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- The UI can style it as an AI summary block, not dim system text.
 |- It avoids the weird [Summary of turns] / assistant-pair split.
 |- It reduces message count: one replacement turn instead of two for
-+persisted summaries.
++  persisted summaries.
 |
-|## One caveat
+|One caveat
 |
 |We need the header to remain model-visible somehow.
 |
@@ -996,7 +999,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |Option 1 is simpler and safer.
 |
-|## Implementation shape I’d choose
+|Implementation shape I’d choose
 |
 |For both persisted and current summarize replacements, create a single
 +assistant message:
@@ -1033,7 +1036,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Then update display rendering to detect this prefix inside assistant
 +text and render it with a summary header. That avoids changing schema.
 |
-|## My recommendation
+|My recommendation
 |
 |Do this:
 |
@@ -1067,7 +1070,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 === 1779056231816-wg384n#57 (gpt-5.5)
 |Implemented.
 |
-|## Behavior change
+|Behavior change
 |
 |Context summaries now always replace summarized ranges with one
 +assistant message whose text includes the header inline.
@@ -1089,7 +1092,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |No fake user header message, no model-visible system notice, no special
 +dim rendering path, no new TUI logic.
 |
-|## Code changes
+|Code changes
 |
 |In:
 |
@@ -1127,7 +1130,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ text
 |▎ 1 model-visible summary notice
 |
-|## Tests updated
+|Tests updated
 |
 |Updated context tests for:
 |
@@ -1137,7 +1140,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |They now assert the unified one-assistant-message shape.
 |
-|## Validation
+|Validation
 |
 |Passed focused tests:
 |
@@ -1162,7 +1165,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ 799 pass
 |▎ 0 fail
 |
-|## Current uncommitted changes
+|Current uncommitted changes
 |
 |▎ text
 |▎ M daemon/src/tools/context.ts
@@ -1188,15 +1191,15 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |A few notes:
 |
 |- I used [ -d ... ] instead of [[ -d ... ]] because Git shell
-+aliases should be written portably, not assuming zsh.
++  aliases should be written portably, not assuming zsh.
 |- git sa is nice if you think of this as a “git utility command”.
 |- A zsh function is nicer if you want something easier to read/edit
-+later.
++  later.
 |
 |My recommendation:
 |- if you want git sa, use a Git alias
 |- if you want something more customizable, put it in ~/.zshrc as a
-+function
++  function
 |
 |If you want the zsh version, I’d write it like this:
 |
@@ -1253,13 +1256,14 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +/tmp/exo_md_test2.png, /tmp/exo_edgetest.png,
 +/tmp/exo_final_result.png):
 |- Code blocks with syntax highlighting: Python (purple keywords, green
-+strings, blue functions), Rust (struct, types), Bash (for/do/done/if/fi,
-+variables), TypeScript (interface, const, generics)
++  strings, blue functions), Rust (struct, types), Bash
++  (for/do/done/if/fi, variables), TypeScript (interface, const,
++  generics)
 |- All blocks show ▎ gutter character and language label
 |- Bold (text), italic (text), bold+italic (text) via ANSI codes
 |- Inline code (code) with subtle blue background tint (#162030 bg color)
 |- Tables with box-drawing characters (┌─┬─┐, │ cells │, ├─┼─┤, └─┴─┘)
-+with proportional column widths
++  with proportional column widths
 |- Horizontal rules (─────) rendered as dimmed lines
 |- Mixed formatting in table cells (bold/italic inside cells works)
 |- Inline code mixed with bold in same paragraph works
@@ -1267,25 +1271,26 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |BUGS FIXED:
 |
 |1. isFenceClose regex fixed to match CommonMark spec:
-|Before: line.trim().startsWith("") (incorrectly accepted  with
-+text after)
-|After: /^ {0,3}(\`{3,})\\s*$/.test(line) (must be only backticks +
-+optional whitespace, up to 3 leading spaces)
-|File: tui/src/markdown/codeblocks.ts
+|   Before: line.trim().startsWith("") (incorrectly accepted  with
++   text after)
+|   After: /^ {0,3}(\`{3,})\\s*$/.test(line) (must be only backticks +
++   optional whitespace, up to 3 leading spaces)
+|   File: tui/src/markdown/codeblocks.ts
 |
 |2. ANSI stripping regex fixed:
-|Before: /\\x1b\\[[^m]m/g (non-standard, would break on certain escape
-+sequences)
-|After: /\\x1b\\[[0-9;]m/g (standard CSI sequence matching)
-|File: tui/src/markdown/codeblocks.ts (stripAnsi function)
+|   Before: /\\x1b\\[[^m]m/g (non-standard, would break on certain escape
++   sequences)
+|   After: /\\x1b\\[[0-9;]m/g (standard CSI sequence matching)
+|   File: tui/src/markdown/codeblocks.ts (stripAnsi function)
 |
 |3. isBoxDrawingLine updated to:
-|- Strip leading ANSI escape sequences before checking first character
-|- Also detect ─ (U+2500, 0x2500) to catch HR lines that already have
-+ANSI color applied
-|File: tui/src/markdown/tables.ts
-|Before: checked only ┌│├└ (0x250C, 0x2502, 0x251C, 0x2514)
-|After: also checks ─ (0x2500) and strips ANSI prefix before char check
+|   - Strip leading ANSI escape sequences before checking first character
+|   - Also detect ─ (U+2500, 0x2500) to catch HR lines that already have
++     ANSI color applied
+|   File: tui/src/markdown/tables.ts
+|   Before: checked only ┌│├└ (0x250C, 0x2502, 0x251C, 0x2514)
+|   After: also checks ─ (0x2500) and strips ANSI prefix before char
++   check
 |
 |A haiku subagent code review was attempted (exo --haiku --timeout 120)
 +but timed out. It wrote findings to daemon/*.md files. Its "critical"
@@ -1304,9 +1309,10 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |FINAL STATE:
 |- TypeScript compiles clean (exit 0) for both tui/ and daemon/
 |- git log --oneline shows 2 commits total: the baseline + the new
-+markdown rendering commit
++  markdown rendering commit
 |- All 6 module files: highlight.ts (525L), formatting.ts (352L),
-+tables.ts (251L), wordwrap.ts (123L), codeblocks.ts (98L), index.ts (8L)
++  tables.ts (251L), wordwrap.ts (123L), codeblocks.ts (98L), index.ts
++  (8L)
 === 1773477726803-66405w#38 (opus)
 |The ANSI stripping regex /\\x1b\\[[0-9;]*m/g appears in 3 places. Two
 +strip all occurrences globally, one strips just a leading occurrence.
@@ -1318,16 +1324,16 @@ exports[`real conversation corpus and targeted cases renders every message withi
 === 1773526116281-9b6wy7#3 (opus)
 |Honestly, it was a mixed bag. Here's the breakdown:
 |
-|## What worked well
+|What worked well
 |- Parallelizing independent file creation — I dispatched subagents
-+for highlight.ts, formatting.ts, codeblocks.ts + tables.ts, and
-+wordwrap.ts + index.ts without blocking on each other. That saved real
-+time since each file was self-contained.
++  for highlight.ts, formatting.ts, codeblocks.ts + tables.ts, and
++  wordwrap.ts + index.ts without blocking on each other. That saved
++  real time since each file was self-contained.
 |- The agents followed instructions well — They created the files
-+with the right imports, the right ANSI constants, and mostly-correct
-+implementations. The Mnemo regex rules were copied faithfully.
++  with the right imports, the right ANSI constants, and mostly-correct
++  implementations. The Mnemo regex rules were copied faithfully.
 |
-|## The hiccoughs
+|The hiccoughs
 |
 |1. Quality wasn't perfect on first pass. The tables.ts subagent
 +introduced a type error — it tried to pass formatMarkdown() (which
@@ -1351,20 +1357,20 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +greedy in weird ways and could match across escape sequences. Small but
 +important fix.
 |
-|## Takeaways
+|Takeaways
 |
 |- Subagents are great for boilerplate-heavy, spec-driven work (like
-+porting 500 lines of regex rules). They saved me from having to manually
-+copy all 14 language definitions.
++  porting 500 lines of regex rules). They saved me from having to
++  manually copy all 14 language definitions.
 |- They're less reliable for architectural decisions — the tables.ts
-+agent didn't understand how the formatting pipeline should flow (wrap
-+first, format during assembly). That required domain understanding of
-+how Mnemo does it.
++  agent didn't understand how the formatting pipeline should flow (wrap
++  first, format during assembly). That required domain understanding of
++  how Mnemo does it.
 |- The orchestrator still needs to verify everything. I wouldn't
-+trust subagent output without a compile check + visual test. The
-+build→verify loop caught real bugs.
++  trust subagent output without a compile check + visual test. The
++  build→verify loop caught real bugs.
 |- For code reviews, I should've just done it myself from the start
-+instead of waiting 2+ minutes for a timeout.
++  instead of waiting 2+ minutes for a timeout.
 |
 |If I were doing it again, I'd use subagents for the leaf modules
 +(highlight.ts, formatting.ts) and write the integration-heavy pieces
@@ -1501,26 +1507,26 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- The dot products QKᵀ give relevance scores.
 |- The √dₖ scaling keeps scores from becoming too sharp.
 |- The output is a weighted sum of values; each output row lies in the
-+convex hull of the value vectors.
++  convex hull of the value vectors.
 |
 |    MultiHead(Q, K, V) = Concat(head₁, …, headₕ)Wᴼ
 |    headᵢ = Attention(QWᵢ^Q, KWᵢᴷ, VWᵢⱽ)
 |
 |- Masked / causal attention: used in autoregressive decoders so a
-+position cannot attend to future tokens. This is implemented by adding
-+−∞ above the diagonal before softmax.
++  position cannot attend to future tokens. This is implemented by adding
++  −∞ above the diagonal before softmax.
 |- The page also mentions older or alternative forms such as
-+Bahdanau/additive attention, Luong/multiplicative attention,
-+positional variants, and spatial/channel attention in CNNs.
++  Bahdanau/additive attention, Luong/multiplicative attention,
++  positional variants, and spatial/channel attention in CNNs.
 |
-|### Computational tradeoffs
+|Computational tradeoffs
 |The big cost is that the attention matrix is quadratic in sequence
 +length (O(n²) memory and compute), which becomes expensive for long
 +contexts. The page highlights two optimizations:
 |- FlashAttention: computes attention in blocks to reduce GPU memory use
-+while preserving exact results.
++  while preserving exact results.
 |- FlexAttention: a PyTorch/Meta kernel that allows score modification
-+before softmax and selects efficient implementations dynamically."
++  before softmax and selects efficient implementations dynamically."
 `;
 
 exports[`real conversation corpus and targeted cases renders every message within 44 columns 1`] = `
@@ -1659,7 +1665,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |│ Mean     │ x̄ = 1/n ∑ xᵢ │
 |└──────────┴──────────────┘
 |
-|> Quoted E = mc² and
+|┃ Quoted E = mc² and
 |>   a² + b² = c²
 === real-world display formulas
 |                              ⎛ QKᵀ ⎞
@@ -1723,11 +1729,12 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |About 0.000… “eventually followed by a 1”:
 |- If the 1 occurs at a finite decimal
-+position, the number is positive, and a
-+sufficiently large n works.
++  position, the number is positive, and a
++  sufficiently large n works.
 |- If every decimal digit is 0, the number is
-+just 0, which is excluded by x > 0. There’s
-+no position “after infinitely many zeros.”
++  just 0, which is excluded by x > 0.
++  There’s no position “after infinitely many
++  zeros.”
 |
 |That’s different from incomputability; even
 +for an incomputable positive real, the
@@ -1773,7 +1780,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- Blue marbles: 3 × 5 = 15
 |- Half of blue marbles: 15/2 = 7.5
 |- After giving those away and buying 4 red:
-+36 − 7.5 + 4 = 32.5
++  36 − 7.5 + 4 = 32.5
 |
 |Answer: 32.5 marbles arithmetically, but
 +exactly half of 15 marbles isn’t possible
@@ -1789,118 +1796,123 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |So the conditions are inconsistent for
 +actual balls.
 === 1784503528796-6ewq2p#1 (gpt-5.6-sol)
-|## Findings
+|Findings
 |
 |1. High — common currency ranges are
-+misparsed as math and lose dollar signs. 
-|findDollarClose pairs the next $, while
-+likelyDollarMath accepts almost any
-+non-numeric content containing an
-+alphanumeric character. Thus:
-|- Range: $5-$10. → Range: 5-10.
-|- Basic ($5) / Pro ($10) → Basic (5) /
-+Pro (10)
-|This changes both displayed and copied
-+meaning. The existing tests only cover
-+amounts separated by whitespace, which
-+happen to evade the heuristic. 
-|Refs: tui/src/markdown/math.ts:388-408,
-+tui/src/markdown/math.ts:441-453,
-+tui/src/markdown/math.test.ts:64-69.
++   misparsed as math and lose dollar
++   signs. 
+|   findDollarClose pairs the next $, while
++   likelyDollarMath accepts almost any
++   non-numeric content containing an
++   alphanumeric character. Thus:
+|   - Range: $5-$10. → Range: 5-10.
+|   - Basic ($5) / Pro ($10) → Basic (5) /
++     Pro (10)
+|   This changes both displayed and copied
++   meaning. The existing tests only cover
++   amounts separated by whitespace, which
++   happen to evade the heuristic. 
+|   Refs: tui/src/markdown/math.ts:388-408,
++   tui/src/markdown/math.ts:441-453,
++   tui/src/markdown/math.test.ts:64-69.
 |
 |2. Medium — hard newlines are hidden from
-+the dollar parser, enabling invalid
-+multiline spans and currency corruption. 
-|likelyDollarMath explicitly rejects \\n, but
-+renderInlineMathChunks replaces physical
-+newlines with a private-use character before
-+scanning. Consequently:
-|- ["$5", "$10"] → ["5", "10"]
-|- ["The variable is $x", "and then y$."]
-+is incorrectly rendered as one math span.
-|This contradicts the parser’s intended
-+single-line-dollar rule. 
-|Refs: tui/src/markdown/math.ts:388-393,
-+tui/src/markdown/math.ts:460-480.
++   the dollar parser, enabling invalid
++   multiline spans and currency
++   corruption. 
+|   likelyDollarMath explicitly rejects \\n,
++   but renderInlineMathChunks replaces
++   physical newlines with a private-use
++   character before scanning. Consequently:
+|   - ["$5", "$10"] → ["5", "10"]
+|   - ["The variable is $x", "and then
++     y$."] is incorrectly rendered as one
++     math span.
+|   This contradicts the parser’s intended
++   single-line-dollar rule. 
+|   Refs: tui/src/markdown/math.ts:388-393,
++   tui/src/markdown/math.ts:460-480.
 |
 |3. Medium — display math immediately
-+following prose is not recognized as a
-+display block. 
-|Display blocks are checked only at the outer
-+loop’s current line; the paragraph collector
-+does not stop when it encounters a display
-+opener. For:
++   following prose is not recognized as a
++   display block. 
+|   Display blocks are checked only at the
++   outer loop’s current line; the paragraph
++   collector does not stop when it
++   encounters a display opener. For:
 |▎ text
 |▎ intro
 |▎ \\[
 |▎ \\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}
 |▎ \\]
-|the output contains blank delimiter rows and
-+compact inline (a b; c d) instead of the
-+structural two-row matrix and copy
-+projections. A blank line before \\[ makes it
-+work, but LaTeX display delimiters should
-+not depend on that. 
-|Refs: tui/src/markdown/wordwrap.ts:106-118,
-+tui/src/markdown/wordwrap.ts:143-158.
+|   the output contains blank delimiter rows
++   and compact inline (a b; c d) instead
++   of the structural two-row matrix and copy
++   projections. A blank line before \\[ makes
++   it work, but LaTeX display delimiters
++   should not depend on that. 
+|   Refs:
++   tui/src/markdown/wordwrap.ts:106-118,
++   tui/src/markdown/wordwrap.ts:143-158.
 |
 |4. Medium — malformed delimiter input has
-+quadratic scanning behavior and can freeze
-+the synchronous TUI renderer. 
-|Every unclosed \\( invokes a scan to the end,
-+then the outer scanner advances only one
-+character. A 100,000-character string of
-+repeated unclosed \\( took about 4.1
-+seconds locally; cost grows quadratically.
-+Streaming or resizing can trigger repeated
-+renders. 
-|Refs: tui/src/markdown/math.ts:359-365,
-+tui/src/markdown/math.ts:430-439.
++   quadratic scanning behavior and can
++   freeze the synchronous TUI renderer. 
+|   Every unclosed \\( invokes a scan to the
++   end, then the outer scanner advances only
++   one character. A 100,000-character string
++   of repeated unclosed \\( took about 4.1
++   seconds locally; cost grows
++   quadratically. Streaming or resizing can
++   trigger repeated renders. 
+|   Refs: tui/src/markdown/math.ts:359-365,
++   tui/src/markdown/math.ts:430-439.
 |
 |5. Medium — raw delimiter splitting breaks
-+valid mathematical content in tables and
-+environments.
-|- Table cells are split on every literal |
-+before math parsing, so | $x|y$ | becomes
-+two cells and the math remains unrendered.
-|- Matrices split on every & before escaped
-+ampersands are protected, so \\text{A \\& B}
-+is treated as multiple entries. Display
-+matrices also do not compute/pad column
-+widths.
-|Refs: tui/src/markdown/tables.ts:37-43,
-+tui/src/markdown/math.ts:278-309,
-+tui/src/markdown/math.ts:322-327.
++   valid mathematical content in tables and
++   environments.
+|   - Table cells are split on every literal
++     | before math parsing, so | $x|y$ |
++     becomes two cells and the math remains
++     unrendered.
+|   - Matrices split on every & before
++     escaped ampersands are protected, so
++     \\text{A \\& B} is treated as multiple
++     entries. Display matrices also do not
++     compute/pad column widths.
+|   Refs: tui/src/markdown/tables.ts:37-43,
++   tui/src/markdown/math.ts:278-309,
++   tui/src/markdown/math.ts:322-327.
 |
 |6. Medium — malformed and unsupported TeX
-+is silently rewritten rather than safely
-+preserved. 
-|The try/catch only helps if the dependency
-+throws. With latexCheck: false, it
-+tolerates malformed input and strips
-+grouping:
-|- \\(\\frac{{{{\\) → \\frac
-|- \\(x+\\unknown{y}\\) → x+\\unknowny
-|The test named “preserves unknown commands
-+and survives malformed input” merely checks
-+that a substring remains and that no
-+exception occurs; it does not check
-+preservation or readable fallback. 
-|Refs: tui/src/markdown/math.ts:313-350,
-+tui/src/markdown/math.test.ts:52-55.
++   is silently rewritten rather than safely
++   preserved. 
+|   The try/catch only helps if the
++   dependency throws. With latexCheck:
++   false, it tolerates malformed input and
++   strips grouping:
+|   - \\(\\frac{{{{\\) → \\frac
+|   - \\(x+\\unknown{y}\\) → x+\\unknowny
+|   The test named “preserves unknown
++   commands and survives malformed input”
++   merely checks that a substring remains
++   and that no exception occurs; it does not
++   check preservation or readable fallback. 
+|   Refs: tui/src/markdown/math.ts:313-350,
++   tui/src/markdown/math.test.ts:52-55.
 |
 |7. Low — display wrapping can split a wide
-+supplementary code point into invalid UTF-16
-+halves at width 1. 
-|If sliceByWidth cannot fit a width-2
-+grapheme, the fallback uses rest[0]. For
-+renderDisplayMath("😀x", 1), the emoji
-+becomes two lone-surrogate rows.
-+Narrow/wide/combining copy behavior is
-+untested. 
-|Refs: tui/src/markdown/math.ts:521-533.
++   supplementary code point into invalid
++   UTF-16 halves at width 1. 
+|   If sliceByWidth cannot fit a width-2
++   grapheme, the fallback uses rest[0]. For
++   renderDisplayMath("😀x", 1), the emoji
++   becomes two lone-surrogate rows.
++   Narrow/wide/combining copy behavior is
++   untested. 
+|   Refs: tui/src/markdown/math.ts:521-533.
 |
-|## Dependency risk
+|Dependency risk
 |
 |tui/package.json:13 adds exact-pinned
 +@devhub-io/latex-to-unicode@2.0.1.
@@ -1913,33 +1925,33 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +meaningful maintenance/supply-chain risk for
 +a core rendering path.
 |
-|## Strengths
+|Strengths
 |
 |- Correctly protects supported fenced and
-+inline code spans, including multiline
-+inline-code spans.
++  inline code spans, including multiline
++  inline-code spans.
 |- Limits rendering to assistant markdown
-+mode.
++  mode.
 |- Uses terminal-column-aware width helpers
-+and provides copy projections for display
-+math.
++  and provides copy projections for display
++  math.
 |- Covers common logic symbols, scripts,
-+roots, fractions, environments, code
-+protection, tables, and basic currency
-+examples.
++  roots, fractions, environments, code
++  protection, tables, and basic currency
++  examples.
 |- Conversion exceptions are contained rather
-+than crashing the conversation.
++  than crashing the conversation.
 |
-|## Validation and readiness
+|Validation and readiness
 |
 |- bun test: 635 passed, 0 failed.
 |- Math/word-wrap subset: 23 passed, 0
-+failed.
++  failed.
 |- git diff --check: clean.
 |- Typecheck fails on four
-+historycursor.test.ts errors, but the same
-+failures occur on local main, so they are
-+not introduced by this branch.
++  historycursor.test.ts errors, but the same
++  failures occur on local main, so they are
++  not introduced by this branch.
 |
 |Not ready to merge. The currency
 +corruption is a merge blocker. The
@@ -1948,9 +1960,9 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +also be fixed and covered by regression
 +tests before merging.
 === 1784566665055-zjr3js#5 (gpt-5.6-sol)
-|## Findings
+|Findings
 |
-|### 1. High — system-instructions offset can
+|1. High — system-instructions offset can
 +oscillate, leaving panel geometry
 +inconsistent with the composed viewport
 |
@@ -2006,11 +2018,11 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |The resulting state had:
 |
 |- taskPanelRect.top === 6, implying a
-+three-row instructions prefix
++  three-row instructions prefix
 |- the first three viewport rows all mapping
-+to the same system_instructions_top
-+canonical line, meaning that border was
-+actually narrow-wrapped
++  to the same system_instructions_top
++  canonical line, meaning that border was
++  actually narrow-wrapped
 |- the preceding assistant row clipped
 |
 |Thus the instruction box was not full-width
@@ -2027,7 +2039,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 2. High for the performance objective —
+|2. High for the performance objective —
 +composition is not actually O(viewport
 +height) for long user messages
 |
@@ -2038,12 +2050,12 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +probe, composeFixedWidthRows:
 |
 |1. Scans backward to the beginning of the
-+complete owner group.
++   complete owner group.
 |2. Scans forward to its complete end.
 |3. Runs userMessageTextRowOffsets over the
-+complete user text.
++   complete user text.
 |4. Runs the same work again during suffix
-+recomposition.
++   recomposition.
 |
 |Therefore, if a user message contains M
 +canonical rows but only 13 touch the
@@ -2069,9 +2081,9 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 3. Medium — the full-width portion of a
-+user bubble bypasses suffix recomposition
-+and can have incorrect bubble geometry
+|3. Medium — the full-width portion of a user
++bubble bypasses suffix recomposition and can
++have incorrect bubble geometry
 |
 |Location: render.ts:841
 |
@@ -2123,8 +2135,8 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |────────────────────────────────────────
 |
-|### 4. Low — ANSI sourceRemainder is
-+visually stable but not a true suffix of the
+|4. Low — ANSI sourceRemainder is visually
++stable but not a true suffix of the
 +canonical ANSI source
 |
 |Locations: render.ts:570-576,
@@ -2163,78 +2175,80 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +rather than reconstructing source from
 +rendered chunks.
 |
-|## Areas that appear correct
+|Areas that appear correct
 |
 |- startCol accounting includes omitted
-+soft-wrap joins correctly.
++  soft-wrap joins correctly.
 |- Continuation indentation reserves width
-+before wrapping and is preserved when
-+recomposing from a clipped assistant
-+continuation.
++  before wrapping and is preserved when
++  recomposing from a clipped assistant
++  continuation.
 |- The monotone canonicalLocal change is
-+correct and removes the prior repeated scan
-+from zero.
++  correct and removes the prior repeated
++  scan from zero.
 |- User-flow suffix recomposition correctly
-+uses UserMessageFlowCursor; the new
-+long-user test verifies contiguous source
-+text across the boundary.
++  uses UserMessageFlowCursor; the new
++  long-user test verifies contiguous source
++  text across the boundary.
 |- Hard breaks and empty lines remained
-+intact in an additional overflowing-user
-+case I exercised.
++  intact in an additional overflowing-user
++  case I exercised.
 |- Short ordinary histories remain
-+top-aligned when direct composition fits.
++  top-aligned when direct composition fits.
 |- Canonical scroll state remains independent
-+of presentation reflow.
++  of presentation reflow.
 |
-|## Verification
+|Verification
 |
 |- render.test.ts and ansiwrap.test.ts: 25
-+passed, 0 failed
++  passed, 0 failed
 |- tsc --noEmit still reports four
-+pre-existing historycursor.test.ts type
-+errors unrelated to this change.
++  pre-existing historycursor.test.ts type
++  errors unrelated to this change.
 |- No files were edited.
 === 1784566665055-zjr3js#7 (gpt-5.6-sol)
-|## Final check
+|Final check
 |
 |- Finding 1 — resolved.
-+instructionStartIndex is included in
-+composition/cache state, revealed
-+instruction boxes are copied from their
-+actual canonical location, and the outer
-+loop stabilizes against both offset and
-+source index. The prior reproduction no
-+longer shows mismatched panel geometry or
-+duplicated narrow instruction rows. The
-+regression test covers it.
++  instructionStartIndex is included in
++  composition/cache state, revealed
++  instruction boxes are copied from their
++  actual canonical location, and the outer
++  loop stabilizes against both offset and
++  source index. The prior reproduction no
++  longer shows mismatched panel geometry or
++  duplicated narrow instruction rows. The
++  regression test covers it.
 |
 |- Finding 3 — resolved. The full tail
-+now uses composeFixedWidthRows, so
-+user/queued bubbles receive semantic suffix
-+recomposition and width-run-local bubble
-+sizing rather than canonical whole-message
-+geometry.
++  now uses composeFixedWidthRows, so
++  user/queued bubbles receive semantic
++  suffix recomposition and width-run-local
++  bubble sizing rather than canonical
++  whole-message geometry.
 |
 |- Finding 2 — improved but not fully
-+resolved. Cached cursor ranges remove the
-+full group-boundary scans and repeated
-+userMessageTextRowOffsets work. However,
-+every composeSemanticUserRows call invokes
-+renderAdaptiveUserMessageRows(owner.text,
-+...), which still:
-|- runs sanitizeUntrustedText over the
-+complete owner text, and
-|- splits the complete text into hard lines.
++  resolved. Cached cursor ranges remove
++  the full group-boundary scans and repeated
++  userMessageTextRowOffsets work. However,
++  every composeSemanticUserRows call invokes
++  renderAdaptiveUserMessageRows(owner.text,
++  ...), which still:
+|  - runs sanitizeUntrustedText over the
++    complete owner text, and
+|  - splits the complete text into hard
++    lines.
 |
-|A long user message can therefore still cost
-+O(whole message length) during probe, narrow
-+recomposition, and full-tail recomposition,
-+even when only O(H) source rows are needed.
-+This is a medium performance issue
-+relative to the strict viewport-height goal.
-+Caching sanitized hard lines or passing a
-+cached flow document/range into the adaptive
-+renderer would complete the fix.
+|  A long user message can therefore still
++  cost O(whole message length) during probe,
++  narrow recomposition, and full-tail
++  recomposition, even when only O(H) source
++  rows are needed. This is a medium
++  performance issue relative to the strict
++  viewport-height goal. Caching sanitized
++  hard lines or passing a cached flow
++  document/range into the adaptive renderer
++  would complete the fix.
 |
 |I found no new high/medium correctness
 +bug in the current diff.
@@ -2247,48 +2261,49 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Implemented in the requested worktree.
 |
 |- Worktree:
-+/home/yeyito/Workspace/exocortex/.worktrees
-+/math-rendering
++  /home/yeyito/Workspace/exocortex/.worktre
++  es/math-rendering
 |- Branch: math-rendering
 |- Commit: b899f0b Render LaTeX math in the
-+TUI
++  TUI
 |
-|### Supported rendering
+|Supported rendering
 |
 |- Inline math: \\(P\\land Q\\) → P ∧ Q
 |- Dollar-delimited math: $x^2 + y_1$ → x²
-++ y₁
++  + y₁
 |- Centered display math using \\[...\\] or
-+$$...$$
++  $$...$$
 |- Logic, quantifiers, relations, Greek
-+letters, arrows, superscripts/subscripts
++  letters, arrows, superscripts/subscripts
 |- Fractions, roots, blackboard-bold sets,
-+accents, binomial notation
++  accents, binomial notation
 |- Basic matrices, cases, and aligned
-+equations
++  equations
 |- Math inside Markdown tables
 |
 |It also:
 |
 |- leaves fenced and inline code untouched,
-+including code spans crossing lines;
++  including code spans crossing lines;
 |- avoids interpreting currency such as $5
-+and $10 or $33,055 as math;
++  and $10 or $33,055 as math;
 |- falls back safely for malformed or
-+unsupported notation;
++  unsupported notation;
 |- preserves readable Unicode when copying
-+display equations.
++  display equations.
 |
-|### Validation
+|Validation
 |
 |- 622 TUI tests passed
 |- Production TUI bundle completed
-+successfully
++  successfully
 |- Manually tested with xenv + exotest;
-+the referenced logic notation rendered
-+correctly while currency remained unchanged
++  the referenced logic notation rendered
++  correctly while currency remained
++  unchanged
 |- git diff --check passed and the worktree
-+is clean
++  is clean
 |
 |The existing TUI typecheck still reports
 +four unrelated, pre-existing narrowing
@@ -2326,11 +2341,11 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Our terminal renderer currently:
 |
 |1. preserves every physical newline inside
-+display math;
++   display math;
 |2. removes layout commands such as \\Big and
-+\\big;
++   \\big;
 |3. renders each remaining source line
-+separately.
++   separately.
 |
 |That leaves isolated operators and
 +parentheses, producing the awkward result
@@ -2354,7 +2369,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |So the notation itself is good; our renderer
 +needs one more layout rule.
 === 1784499348103-9orxqs#18 (gpt-5.6-sol)
-|## Local-main merge
+|Local-main merge
 |
 |Merged local main into math-rendering
 +successfully.
@@ -2364,27 +2379,27 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |- Conflicts: None
 |- Worktree status: Clean
 |- Merged into main: No — stopped as
-+requested
++  requested
 |- Worktree daemon and xenv are stopped.
 |
-|## Validation
+|Validation
 |
 |- TUI suite: 635 passed, 0 failed
 |- Post-merge xenv + exotest showcase
-+check passed
++  check passed
 |- git diff --check: clean
 |- Full repository suite: 1,368 passed, 1
-+unrelated failure
-|- The failure is the environment-sensitive
-+DeepSeek authentication test detecting
-+shared credentials.
++  unrelated failure
+|  - The failure is the environment-sensitive
++    DeepSeek authentication test detecting
++    shared credentials.
 |- Typecheck still reports four pre-existing
-+narrowing errors in historycursor.test.ts;
-+the same errors occur on local main.
++  narrowing errors in historycursor.test.ts;
++  the same errors occur on local main.
 |
-|## Code assessment
+|Code assessment
 |
-|### Merge blocker: currency corruption
+|Merge blocker: currency corruption
 |
 |The dollar-delimiter heuristic can
 +misinterpret common currency ranges as math
@@ -2399,54 +2414,58 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +copied text, so I recommend fixing it before
 +merging.
 |
-|### Other issues worth addressing
+|Other issues worth addressing
 |
 |1. Dollar spans may cross hard newlines
-|- Physical newlines are temporarily replaced
-+with private-use separators for multiline
-+Markdown parsing.
-|- The dollar parser can consequently pair
-+dollar signs from separate lines, even
-+though $...$ should remain single-line.
+|   - Physical newlines are temporarily
++     replaced with private-use separators
++     for multiline Markdown parsing.
+|   - The dollar parser can consequently pair
++     dollar signs from separate lines, even
++     though $...$ should remain single-line.
 |
 |2. Display math immediately following
-+prose
-|- Without a blank line before \\[, paragraph
-+collection can absorb the display block and
-+render it as inline math.
-|- The paragraph collector should stop when
-+the next physical line begins a display-math
-+block.
++   prose
+|   - Without a blank line before \\[,
++     paragraph collection can absorb the
++     display block and render it as inline
++     math.
+|   - The paragraph collector should stop
++     when the next physical line begins a
++     display-math block.
 |
 |3. Quadratic malformed-input scanning
-|- Repeated unclosed \\( delimiters cause
-+repeated scans to the end of the input.
-|- Large malformed or streaming content could
-+temporarily freeze the synchronous renderer.
+|   - Repeated unclosed \\( delimiters cause
++     repeated scans to the end of the input.
+|   - Large malformed or streaming content
++     could temporarily freeze the
++     synchronous renderer.
 |
 |4. Raw table/matrix delimiter splitting
-|- Literal | inside table-cell math can be
-+mistaken for a Markdown column separator.
-|- Escaped \\& inside matrix text can be
-+mistaken for a matrix cell separator.
-|- Matrix columns with unequal widths are not
-+padded/aligned.
+|   - Literal | inside table-cell math can be
++     mistaken for a Markdown column
++     separator.
+|   - Escaped \\& inside matrix text can be
++     mistaken for a matrix cell separator.
+|   - Matrix columns with unequal widths are
++     not padded/aligned.
 |
 |5. Malformed TeX fallback is lossy
-|- The dependency often tolerates malformed
-+input rather than throwing, so our catch
-+fallback does not activate.
-|- Unknown-command braces can be silently
-+removed instead of preserving the original
-+expression.
+|   - The dependency often tolerates
++     malformed input rather than throwing,
++     so our catch fallback does not
++     activate.
+|   - Unknown-command braces can be silently
++     removed instead of preserving the
++     original expression.
 |
 |6. Very narrow rendering edge case
-|- At a one-column width, a width-two
-+supplementary Unicode character such as an
-+emoji can be split into invalid UTF-16
-+surrogate rows.
+|   - At a one-column width, a width-two
++     supplementary Unicode character such as
++     an emoji can be split into invalid
++     UTF-16 surrogate rows.
 |
-|### Dependency assessment
+|Dependency assessment
 |
 |@devhub-io/latex-to-unicode@2.0.1 is:
 |
@@ -2462,27 +2481,27 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +lockfile/integrity record. That creates a
 +moderate maintenance and supply-chain risk.
 |
-|## Strengths
+|Strengths
 |
 |- The showcased logical notation now renders
-+clearly.
++  clearly.
 |- Display math is white and left-aligned as
-+requested.
++  requested.
 |- Pretty-printed ordinary display math is
-+collapsed correctly.
++  collapsed correctly.
 |- Matrices, cases, and aligned environments
-+retain intentional rows.
++  retain intentional rows.
 |- Inline and fenced code protection is
-+well-covered.
++  well-covered.
 |- Common symbols, quantifiers, scripts,
-+roots, fractions, and Greek letters work.
++  roots, fractions, and Greek letters work.
 |- Terminal-width measurement and
-+display-math copy projections are integrated
-+correctly.
++  display-math copy projections are
++  integrated correctly.
 |- Rendering errors are contained rather than
-+crashing the conversation.
++  crashing the conversation.
 |
-|## Recommendation
+|Recommendation
 |
 |Not ready to merge into main yet. The
 +currency corruption is a definite blocker. I
@@ -2501,27 +2520,27 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |- LeWM has ~15M parameters
 |- Encoder: ViT-Tiny, patch size 14, 12
-+layers, hidden dim 192, ~5M params
++  layers, hidden dim 192, ~5M params
 |- Predictor: transformer, 6 layers, ~10M
-+params
++  params
 |- Training: batch size 128
 |- Sequence/subtrajectory: 4 frames, each
-+224×224
++  224×224
 |- Frame skip: 5
 |- Trained for 10 epochs
 |- Hardware: single NVIDIA L40S GPU
 |- Abstract says trainable “in a few
-+hours”
++  hours”
 |
 |Your local GPU appears to be a Sapphire
 +Radeon RX 5700 XT 8GB.
 |
-|## My best FLOP estimate
+|My best FLOP estimate
 |
 |Using the architecture and dataset details,
 +a reasonable training-compute estimate is:
 |
-|### Per 4-frame training sample
+|Per 4-frame training sample
 |
 |A ViT-Tiny forward pass at 224×224 with
 +14×14 patches is roughly 3.4 GFLOPs per
@@ -2539,16 +2558,16 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ 40–45 GFLOPs per training sample │
 +  └──────────────────────────────────┘
 |
-|### PushT training run
+|PushT training run
 |
 |PushT dataset in the paper:
 |
 |- 20,000 episodes
 |- Average length 196 env steps
 |- Frame skip 5 → about 39 latent
-+frames/episode
++  frames/episode
 |- 4-frame windows → about 36 usable
-+windows/episode
++  windows/episode
 |- 10 epochs
 |
 |Approximate samples:
@@ -2572,7 +2591,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ ≈ 0.6–0.7 EFLOPs │
 +  └──────────────────┘
 |
-|## Time on your RX 5700 XT
+|Time on your RX 5700 XT
 |
 |Your RX 5700 XT has roughly:
 |
@@ -2582,7 +2601,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |For the estimated 0.3 EFLOPs PushT run:
 |
-|### Theoretical best case
+|Theoretical best case
 |
 |At FP16 peak:
 |
@@ -2600,7 +2619,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +  │ ≈ 4–9 hours for one PushT-scale run │
 +  └─────────────────────────────────────┘
 |
-|### More realistic
+|More realistic
 |
 |Consumer AMD GPU training will not hit peak.
 +Also, RX 5700 XT / RDNA1 has weak/awkward ML
@@ -2620,8 +2639,8 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +gives you trouble or if batch size 128 does
 +not fit in 8GB VRAM.
 |
-|## Alternative interpretation: matching
-+their L40S wall-clock compute
+|Alternative interpretation: matching their
++L40S wall-clock compute
 |
 |If instead you interpret “how many FLOPs
 +they used” as “L40S peak FLOPs × a few
@@ -2648,7 +2667,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +was not running at FP16 tensor-core peak for
 +this small 15M-parameter ViT-style model.
 |
-|## Bottom line
+|Bottom line
 |
 |Best estimate from the paper’s actual
 +training setup:
@@ -2721,21 +2740,22 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ Summary of turns 900–912
 |▎ <summary text>
 |
-|## Why this is better
+|Why this is better
 |
 |- No fake user message.
 |- Persisted-history and in-progress
-+summaries render the same way.
++  summaries render the same way.
 |- The model still sees the summary as
-+assistant-authored content.
++  assistant-authored content.
 |- The UI can style it as an AI summary
-+block, not dim system text.
++  block, not dim system text.
 |- It avoids the weird [Summary of turns] /
-+assistant-pair split.
++  assistant-pair split.
 |- It reduces message count: one replacement
-+turn instead of two for persisted summaries.
++  turn instead of two for persisted
++  summaries.
 |
-|## One caveat
+|One caveat
 |
 |We need the header to remain model-visible
 +somehow.
@@ -2746,7 +2766,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +I’d either:
 |
 |1. keep the header in the assistant text
-+content:
++   content:
 |
 |▎ text
 |▎ [Summary of turns 123–180]
@@ -2756,11 +2776,11 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +or
 |
 |2. add metadata and make provider
-+serialization include a prefix.
++   serialization include a prefix.
 |
 |Option 1 is simpler and safer.
 |
-|## Implementation shape I’d choose
+|Implementation shape I’d choose
 |
 |For both persisted and current summarize
 +replacements, create a single assistant
@@ -2804,7 +2824,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +with a summary header. That avoids changing
 +schema.
 |
-|## My recommendation
+|My recommendation
 |
 |Do this:
 |
@@ -2840,7 +2860,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 === 1779056231816-wg384n#57 (gpt-5.5)
 |Implemented.
 |
-|## Behavior change
+|Behavior change
 |
 |Context summaries now always replace
 +summarized ranges with one assistant
@@ -2865,7 +2885,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +model-visible system notice, no special dim
 +rendering path, no new TUI logic.
 |
-|## Code changes
+|Code changes
 |
 |In:
 |
@@ -2908,19 +2928,19 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ text
 |▎ 1 model-visible summary notice
 |
-|## Tests updated
+|Tests updated
 |
 |Updated context tests for:
 |
 |- parallel summaries
 |- split persisted/current summaries
 |- overlapping strip_results applied before
-+summarize
++  summarize
 |
 |They now assert the unified
 +one-assistant-message shape.
 |
-|## Validation
+|Validation
 |
 |Passed focused tests:
 |
@@ -2946,7 +2966,7 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |▎ 799 pass
 |▎ 0 fail
 |
-|## Current uncommitted changes
+|Current uncommitted changes
 |
 |▎ text
 |▎ M daemon/src/tools/context.ts
@@ -2975,17 +2995,17 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |A few notes:
 |
 |- I used [ -d ... ] instead of [[ -d ...
-+]] because Git shell aliases should be
-+written portably, not assuming zsh.
++  ]] because Git shell aliases should be
++  written portably, not assuming zsh.
 |- git sa is nice if you think of this as a
-+“git utility command”.
++  “git utility command”.
 |- A zsh function is nicer if you want
-+something easier to read/edit later.
++  something easier to read/edit later.
 |
 |My recommendation:
 |- if you want git sa, use a Git alias
 |- if you want something more customizable,
-+put it in ~/.zshrc as a function
++  put it in ~/.zshrc as a function
 |
 |If you want the zsh version, I’d write it
 +like this:
@@ -3053,55 +3073,57 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +/tmp/exo_edgetest.png,
 +/tmp/exo_final_result.png):
 |- Code blocks with syntax highlighting:
-+Python (purple keywords, green strings, blue
-+functions), Rust (struct, types), Bash
-+(for/do/done/if/fi, variables), TypeScript
-+(interface, const, generics)
++  Python (purple keywords, green strings,
++  blue functions), Rust (struct, types),
++  Bash (for/do/done/if/fi, variables),
++  TypeScript (interface, const, generics)
 |- All blocks show ▎ gutter character and
-+language label
++  language label
 |- Bold (text), italic (text), bold+italic
-+(text) via ANSI codes
++  (text) via ANSI codes
 |- Inline code (code) with subtle blue
-+background tint (#162030 bg color)
++  background tint (#162030 bg color)
 |- Tables with box-drawing characters (┌─┬─┐,
-+│ cells │, ├─┼─┤, └─┴─┘) with proportional
-+column widths
++  │ cells │, ├─┼─┤, └─┴─┘) with proportional
++  column widths
 |- Horizontal rules (─────) rendered as
-+dimmed lines
++  dimmed lines
 |- Mixed formatting in table cells
-+(bold/italic inside cells works)
++  (bold/italic inside cells works)
 |- Inline code mixed with bold in same
-+paragraph works
++  paragraph works
 |
 |BUGS FIXED:
 |
 |1. isFenceClose regex fixed to match
-+CommonMark spec:
-|Before: line.trim().startsWith("")
-+(incorrectly accepted  with text after)
-|After: /^ {0,3}(\`{3,})\\s*$/.test(line) (must
-+be only backticks + optional whitespace, up
-+to 3 leading spaces)
-|File: tui/src/markdown/codeblocks.ts
++   CommonMark spec:
+|   Before: line.trim().startsWith("")
++   (incorrectly accepted  with text
++   after)
+|   After: /^ {0,3}(\`{3,})\\s*$/.test(line)
++   (must be only backticks + optional
++   whitespace, up to 3 leading spaces)
+|   File: tui/src/markdown/codeblocks.ts
 |
 |2. ANSI stripping regex fixed:
-|Before: /\\x1b\\[[^m]m/g (non-standard, would
-+break on certain escape sequences)
-|After: /\\x1b\\[[0-9;]m/g (standard CSI
-+sequence matching)
-|File: tui/src/markdown/codeblocks.ts
-+(stripAnsi function)
+|   Before: /\\x1b\\[[^m]m/g (non-standard,
++   would break on certain escape sequences)
+|   After: /\\x1b\\[[0-9;]m/g (standard CSI
++   sequence matching)
+|   File: tui/src/markdown/codeblocks.ts
++   (stripAnsi function)
 |
 |3. isBoxDrawingLine updated to:
-|- Strip leading ANSI escape sequences before
-+checking first character
-|- Also detect ─ (U+2500, 0x2500) to catch HR
-+lines that already have ANSI color applied
-|File: tui/src/markdown/tables.ts
-|Before: checked only ┌│├└ (0x250C, 0x2502,
-+0x251C, 0x2514)
-|After: also checks ─ (0x2500) and strips
-+ANSI prefix before char check
+|   - Strip leading ANSI escape sequences
++     before checking first character
+|   - Also detect ─ (U+2500, 0x2500) to catch
++     HR lines that already have ANSI color
++     applied
+|   File: tui/src/markdown/tables.ts
+|   Before: checked only ┌│├└ (0x250C,
++   0x2502, 0x251C, 0x2514)
+|   After: also checks ─ (0x2500) and strips
++   ANSI prefix before char check
 |
 |A haiku subagent code review was attempted
 +(exo --haiku --timeout 120) but timed out.
@@ -3124,14 +3146,14 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |
 |FINAL STATE:
 |- TypeScript compiles clean (exit 0) for
-+both tui/ and daemon/
++  both tui/ and daemon/
 |- git log --oneline shows 2 commits total:
-+the baseline + the new markdown rendering
-+commit
++  the baseline + the new markdown rendering
++  commit
 |- All 6 module files: highlight.ts (525L),
-+formatting.ts (352L), tables.ts (251L),
-+wordwrap.ts (123L), codeblocks.ts (98L),
-+index.ts (8L)
++  formatting.ts (352L), tables.ts (251L),
++  wordwrap.ts (123L), codeblocks.ts (98L),
++  index.ts (8L)
 === 1773477726803-66405w#38 (opus)
 |The ANSI stripping regex /\\x1b\\[[0-9;]*m/g
 +appears in 3 places. Two strip all
@@ -3149,21 +3171,21 @@ exports[`real conversation corpus and targeted cases renders every message withi
 |Honestly, it was a mixed bag. Here's the
 +breakdown:
 |
-|## What worked well
+|What worked well
 |- Parallelizing independent file
-+creation — I dispatched subagents for
-+highlight.ts, formatting.ts, codeblocks.ts
-++ tables.ts, and wordwrap.ts + index.ts
-+without blocking on each other. That saved
-+real time since each file was
-+self-contained.
++  creation — I dispatched subagents for
++  highlight.ts, formatting.ts,
++  codeblocks.ts + tables.ts, and
++  wordwrap.ts + index.ts without blocking
++  on each other. That saved real time since
++  each file was self-contained.
 |- The agents followed instructions well
-+— They created the files with the right
-+imports, the right ANSI constants, and
-+mostly-correct implementations. The Mnemo
-+regex rules were copied faithfully.
++  — They created the files with the right
++  imports, the right ANSI constants, and
++  mostly-correct implementations. The Mnemo
++  regex rules were copied faithfully.
 |
-|## The hiccoughs
+|The hiccoughs
 |
 |1. Quality wasn't perfect on first pass.
 +The tables.ts subagent introduced a type
@@ -3197,27 +3219,27 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +greedy in weird ways and could match across
 +escape sequences. Small but important fix.
 |
-|## Takeaways
+|Takeaways
 |
 |- Subagents are great for
-+boilerplate-heavy, spec-driven work
-+(like porting 500 lines of regex rules).
-+They saved me from having to manually copy
-+all 14 language definitions.
++  boilerplate-heavy, spec-driven work
++  (like porting 500 lines of regex rules).
++  They saved me from having to manually copy
++  all 14 language definitions.
 |- They're less reliable for architectural
-+decisions — the tables.ts agent didn't
-+understand how the formatting pipeline
-+should flow (wrap first, format during
-+assembly). That required domain
-+understanding of how Mnemo does it.
++  decisions — the tables.ts agent didn't
++  understand how the formatting pipeline
++  should flow (wrap first, format during
++  assembly). That required domain
++  understanding of how Mnemo does it.
 |- The orchestrator still needs to verify
-+everything. I wouldn't trust subagent
-+output without a compile check + visual
-+test. The build→verify loop caught real
-+bugs.
++  everything. I wouldn't trust subagent
++  output without a compile check + visual
++  test. The build→verify loop caught real
++  bugs.
 |- For code reviews, I should've just done it
-+myself from the start instead of waiting 2+
-+minutes for a timeout.
++  myself from the start instead of waiting
++  2+ minutes for a timeout.
 |
 |If I were doing it again, I'd use subagents
 +for the leaf modules (highlight.ts,
@@ -3408,40 +3430,40 @@ exports[`real conversation corpus and targeted cases renders every message withi
 +                              ⎝ √dₖ ⎠
 |
 |- The dot products QKᵀ give relevance
-+scores.
++  scores.
 |- The √dₖ scaling keeps scores from becoming
-+too sharp.
++  too sharp.
 |- The output is a weighted sum of values;
-+each output row lies in the convex hull of
-+the value vectors.
++  each output row lies in the convex hull of
++  the value vectors.
 |
 |    MultiHead(Q, K, V)
 +      = Concat(head₁, …, headₕ)Wᴼ
 |    headᵢ = Attention(QWᵢ^Q, KWᵢᴷ, VWᵢⱽ)
 |
 |- Masked / causal attention: used in
-+autoregressive decoders so a position cannot
-+attend to future tokens. This is implemented
-+by adding −∞ above the diagonal before
-+softmax.
++  autoregressive decoders so a position
++  cannot attend to future tokens. This is
++  implemented by adding −∞ above the
++  diagonal before softmax.
 |- The page also mentions older or
-+alternative forms such as
-+Bahdanau/additive attention,
-+Luong/multiplicative attention,
-+positional variants, and spatial/channel
-+attention in CNNs.
++  alternative forms such as
++  Bahdanau/additive attention,
++  Luong/multiplicative attention,
++  positional variants, and spatial/channel
++  attention in CNNs.
 |
-|### Computational tradeoffs
+|Computational tradeoffs
 |The big cost is that the attention matrix is
 +quadratic in sequence length (O(n²)
 +memory and compute), which becomes expensive
 +for long contexts. The page highlights two
 +optimizations:
 |- FlashAttention: computes attention in
-+blocks to reduce GPU memory use while
-+preserving exact results.
++  blocks to reduce GPU memory use while
++  preserving exact results.
 |- FlexAttention: a PyTorch/Meta kernel that
-+allows score modification before softmax and
-+selects efficient implementations
-+dynamically."
++  allows score modification before softmax
++  and selects efficient implementations
++  dynamically."
 `;

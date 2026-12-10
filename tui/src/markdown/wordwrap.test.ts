@@ -121,10 +121,10 @@ describe("markdown fenced code block wrapping", () => {
 
     expect(rendered).toEqual([
       "3. Build a local CLI tool",
-      "- Probably at:",
+      "   - Probably at:",
       "▎ bash",
       "▎ ~/Workspace/Exocortex/external-tools/router-cli",
-      "- Exposed as:",
+      "   - Exposed as:",
       "▎ bash",
       "▎ router",
     ]);
@@ -381,5 +381,61 @@ describe("markdown math rendering", () => {
       "Code literal \\(x^2\\)",
       "continues here, then y².",
     ]);
+  });
+});
+
+describe("markdown block shapes in replies", () => {
+  const plain = (text: string, width = 40) => markdownWordWrap(text, width, "\x1b[49m").lines.map(stripAnsi);
+
+  test("a heading drops its hashes and is bold", () => {
+    const result = markdownWordWrap("## Monday\nThe plan.", 40, "\x1b[49m");
+    expect(result.lines.map(stripAnsi)).toEqual(["Monday", "The plan."]);
+    expect(result.lines[0]).toContain("\x1b[1m");
+    expect(plain("#hashtag stays")).toEqual(["#hashtag stays"]);
+  });
+
+  test("list items keep their nesting, and wrapped items hang under their text", () => {
+    expect(plain([
+      "1. First",
+      "2. Second item long enough to wrap twice here",
+      "   - bring the HDMI cable to the lab",
+      "3. Third",
+    ].join("\n"), 30)).toEqual([
+      "1. First",
+      "2. Second item long enough to",
+      "   wrap twice here",
+      "   - bring the HDMI cable to",
+      "     the lab",
+      "3. Third",
+    ]);
+    expect(plain("- top\n  - nested")).toEqual(["- top", "  - nested"]);
+  });
+
+  test("a quote is drawn with a bar, also on its wrapped rows", () => {
+    expect(plain("> quoted line long enough to wrap around\n> second", 24)).toEqual([
+      "┃ quoted line long",
+      "┃ enough to wrap around",
+      "┃ second",
+    ]);
+    expect(plain("> > nested")).toEqual(["┃ ┃ nested"]);
+  });
+
+  test("copies leave the hanging indent and the bar out of wrapped rows", () => {
+    const result = markdownWordWrap("- an item long enough to wrap", 16, "\x1b[49m");
+    expect(result.lines.map(stripAnsi)).toEqual(["- an item long", "  enough to wrap"]);
+    expect(result.copy?.[1]).toMatchObject({ text: "enough to wrap", displayStart: 2 });
+    const quote = markdownWordWrap("> a quote long enough", 16, "\x1b[49m");
+    expect(quote.copy?.[1]).toMatchObject({ text: "enough", displayStart: 2 });
+  });
+
+  test("links inside list items and quotes keep the shape", () => {
+    expect(plain("- see https://example.com/a for it\n> and [this](https://example.com/b) too", 80)).toEqual([
+      "- see https://example.com/a for it",
+      "┃ and this too",
+    ]);
+  });
+
+  test("his own messages stay plain", () => {
+    expect(markdownWordWrap("## not a heading\n> not a quote", 40).lines).toEqual(["## not a heading", "> not a quote"]);
   });
 });

@@ -4,14 +4,14 @@ import { stripAnsi } from "../historymotions";
 import { formatMarkdownChunksWithLinks } from "./formatting";
 
 /** Format before wrapping: hidden destinations must not consume display width. */
-export function wrapLinkedParagraphs(paragraphs: string[], width: number, bgRestore: string) {
+export function wrapLinkedParagraphs(paragraphs: string[], width: number | readonly number[], bgRestore: string) {
   const formatted = formatMarkdownChunksWithLinks(paragraphs, paragraphs.map((_, i) => i ? "\n" : ""), bgRestore);
   const lines: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
   const links: LinkSpan[][] = [];
   for (let p = 0; p < formatted.lines.length; p++) {
-    const wrapped = wrapAnsiLine(formatted.lines[p], width);
+    const wrapped = wrapAnsiLine(formatted.lines[p], typeof width === "number" ? width : width[p]!);
     let offset = 0;
     for (let row = 0; row < wrapped.lines.length; row++) {
       offset += wrapped.joins[row].length;
