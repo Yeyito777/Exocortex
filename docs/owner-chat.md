@@ -251,6 +251,10 @@ Four depths, each a superset of the one before:
   provider; with none chosen, those not signed in). Once that provider signs in
   or he switches to a signed-in model, it goes from that bubble, where he sent
   it, and the notice goes (`pendingauth.ts`).
+- A new conversation has no name until its title lands: the daemon's
+  placeholder title `pending` shows as nothing in the top bar and the sidebar
+  (`messages.ts` `isPendingTitle`). While its draft is open, nothing in the
+  sidebar list is marked current; the cursor shows again in the sidebar.
 - Chat view, scrolled up: each message to him that lands below (a reply, a
   sent message: the same events that ping) is counted in one accent row over
   the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`

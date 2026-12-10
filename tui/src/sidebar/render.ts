@@ -29,6 +29,7 @@ import { conversationWorkCounts, shouldDisplayConversationTask } from "../taskvi
 import { padRightToWidth, termWidth, truncateToWidth } from "../textwidth";
 import { sanitizeUntrustedLabel } from "../terminaltext";
 import type { ConversationSummary, ConversationTaskSummary, FolderSummary } from "../messages";
+import { isPendingTitle } from "../messages";
 import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarListVersion } from "./version";
 import type { DisplayUpdateStatus } from "../update-status";
 
@@ -358,7 +359,8 @@ export function renderSidebar(
 
     // Entry row
     const item = dr.item ?? null;
-    const isSelected = sameItem(sidebar.selectedItem, item);
+    // A new conversation's draft is current: nothing in the list is, until it is sent.
+    const isSelected = (focused || currentConvId !== null) && sameItem(sidebar.selectedItem, item);
     const itemVisualKey = item?.type === "up" ? null : itemKey(item);
     const isVisual = itemVisualKey !== null && visualItemKeys.has(itemVisualKey);
     const isPendingDelete = itemVisualKey !== null && pendingDeleteKeys.has(itemVisualKey);
@@ -438,7 +440,7 @@ export function renderSidebar(
       starIcon = conv.marked ? "★ " : "";
       const mark = getMarkFromTitle(conv.title);
       emojiIcon = mark ? mark.emoji + " " : "";
-      rawTitle = getSearchableConversationTitle(conv) || "(empty)";
+      rawTitle = getSearchableConversationTitle(conv) || (isPendingTitle(conv.title) ? "" : "(empty)");
       itemFg = (isSelected || isCurrent) ? theme.text : theme.muted;
     }
 

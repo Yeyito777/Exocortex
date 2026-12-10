@@ -32,6 +32,19 @@ describe("topbar rendering", () => {
     expect(visibleLength(rendered)).toBe(40);
   });
 
+  test("a new conversation shows no name until its title lands", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    state.sidebar.conversations = [{
+      id: "conv-1", provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false, createdAt: 1, updatedAt: 1,
+      messageCount: 0, title: "pending", marked: false, pinned: false, streaming: false, unread: false, sortOrder: 1,
+    }];
+    expect(stripAnsi(renderTopbar(state, 80))).toMatch(/^ Exocortex +/);
+    expect(stripAnsi(renderTopbar(state, 80))).not.toContain("pending");
+    state.sidebar.conversations[0].title = "Flights to Panama";
+    expect(stripAnsi(renderTopbar(state, 80))).toContain("Exocortex — Flights to Panama");
+  });
+
   test("leaves goal state to the task panel", () => {
     const state = createInitialState();
     state.hasChosenProvider = true;
