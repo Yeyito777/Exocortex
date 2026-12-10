@@ -81,16 +81,39 @@ export function formatFinishTime(
   if (typeof endedAt !== "number" || !Number.isFinite(endedAt)) return null;
   const then = clockParts(endedAt, timeZone);
   const current = clockParts(now, timeZone);
-  const minute = String(then.minute).padStart(2, "0");
-  const time = clock === "24h"
-    ? `${String(then.hour).padStart(2, "0")}:${minute}`
-    : `${then.hour % 12 || 12}:${minute}${then.hour < 12 ? "am" : "pm"}`;
+  const time = formatClockTime(endedAt, timeZone, clock);
   const dayDiff = Math.round((Date.UTC(current.year, current.month - 1, current.day)
     - Date.UTC(then.year, then.month - 1, then.day)) / 86_400_000);
   if (dayDiff === 0) return time;
   if (dayDiff === 1) return `yesterday ${time}`;
   const year = then.year === current.year ? "" : ` ${then.year}`;
   return `${MONTHS[then.month - 1]} ${then.day}${year} ${time}`;
+}
+
+/** The clock alone (`2:03pm`, `14:03`): the chat view's day rows carry the day. */
+export function formatClockTime(at: number, timeZone?: string, clock: ClockFormat = "12h"): string {
+  const then = clockParts(at, timeZone);
+  const minute = String(then.minute).padStart(2, "0");
+  return clock === "24h"
+    ? `${String(then.hour).padStart(2, "0")}:${minute}`
+    : `${then.hour % 12 || 12}:${minute}${then.hour < 12 ? "am" : "pm"}`;
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/**
+ * The chat view's day row, like a messaging app's: `Today`, `Yesterday`, the
+ * weekday within the last week, `Dec 8`, `Dec 8 2025` in another year.
+ */
+export function formatDayLabel(at: number, now: number, timeZone?: string): string {
+  const then = clockParts(at, timeZone);
+  const current = clockParts(now, timeZone);
+  const thenDay = Date.UTC(then.year, then.month - 1, then.day);
+  const dayDiff = Math.round((Date.UTC(current.year, current.month - 1, current.day) - thenDay) / 86_400_000);
+  if (dayDiff === 0) return "Today";
+  if (dayDiff === 1) return "Yesterday";
+  if (dayDiff > 1 && dayDiff < 7) return WEEKDAYS[new Date(thenDay).getUTCDay()]!;
+  return `${MONTHS[then.month - 1]} ${then.day}${then.year === current.year ? "" : ` ${then.year}`}`;
 }
 
 // One formatter for every call: Number#toLocaleString builds a new one each
@@ -173,7 +196,7 @@ export function chatModelName(model: string): string {
 
 /**
  * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
- * `Opus-5.5 | 6m 34s | 8:17am`. A reply's time working is its turn's
+ * `Opus-5.5 | 6m 34s | 8:17am`, the clock without its day (the day rows above carry it). A reply's time working is its turn's
  * duration and the clock its finish; a sent message (`sent`) reads
  * `↗ Opus-5.5 | 2m 5s | 8:29am | phone`, its time working from its turn's start
  * (`workStartedAt`, left out when unknown) to the send.
@@ -197,15 +220,15 @@ export function renderChatMetadata(
     const sentAt = metadata.startedAt;
     const from = options.sent.workStartedAt;
     if (from != null && from <= sentAt) parts.push(formatDuration(sentAt - from));
-    const time = formatFinishTime(sentAt, now, options.timeZone, options.clock);
-    if (time) parts.push(time);
+    if (Number.isFinite(sentAt)) parts.push(formatClockTime(sentAt, options.timeZone, options.clock));
     if (options.sent.route === "phone") parts.push("phone");
   } else {
     const end = options.active ? now : metadata.endedAt ?? now;
     // The turn's own time, not the run's work timer (which carries on across chained turns).
     parts.push(formatDuration(end - metadata.startedAt));
-    const time = options.active ? null : formatFinishTime(metadata.endedAt, now, options.timeZone, options.clock);
-    if (time) parts.push(time);
+    if (!options.active && typeof metadata.endedAt === "number" && Number.isFinite(metadata.endedAt)) {
+      parts.push(formatClockTime(metadata.endedAt, options.timeZone, options.clock));
+    }
   }
   const line = truncateToWidth(`  ${options.sent ? "↗ " : ""}${parts.join(" | ")}`, options.width ?? Infinity);
   return [`${theme.dim}${line}${theme.reset}`];

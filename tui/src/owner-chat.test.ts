@@ -341,6 +341,88 @@ describe("the chat view", () => {
     expect(shortRows.at(-1)).toMatch(/ ok$/);
   });
 
+  test("a centred day row leads each day's first visible message; the clock drops its day", () => {
+    const at = (daysAgo: number, minutes: number) => {
+      const day = new Date();
+      day.setHours(0, 0, 0, 0);
+      day.setDate(day.getDate() - daysAgo);
+      return day.getTime() + minutes * 60_000;
+    };
+    const said = (text: string, time: number): Message => ({ role: "user", text, metadata: { ...meta(time), endedAt: time, tokens: 0 } });
+    const answered = (text: string, time: number, ownerReply?: boolean): Message => ({ role: "assistant", blocks: [{ type: "text", text }], metadata: { ...meta(time - 30_000), endedAt: time, ...(ownerReply === undefined ? {} : { ownerReply }) } });
+    const quietWake = (time: number): Message => ({ role: "user", text: "[chrono wake: chrono:1] sweep", metadata: { ...meta(time), endedAt: time, tokens: 0, automation: { kind: "chrono_wake" } } });
+    const state = chatState();
+    state.messages.push(
+      said("three days back", at(3, 600)), answered("reply three", at(3, 601), true),
+      quietWake(at(2, 600)), answered("quiet two", at(2, 601), false),
+      said("yesterday's question", at(1, 600)), answered("yesterday's answer", at(1, 601), true),
+      said("today's question", 0), answered("today's answer", 0, true),
+    );
+    state.messages[6]!.metadata!.startedAt = state.messages[6]!.metadata!.endedAt = at(0, 0) + 5_000;
+    state.messages[7]!.metadata!.startedAt = at(0, 0) + 6_000;
+    state.messages[7]!.metadata!.endedAt = at(0, 0) + 7_000;
+    const built = buildMessageLines(state, 100);
+    const plain = built.lines.map(line => stripAnsi(line));
+    const headers = plain.flatMap((row, index) => built.lineAnchors[index]!.segment === "day_separator" ? [row] : []);
+    const weekday = new Date(at(3, 600)).toLocaleDateString("en-US", { weekday: "long" });
+    expect(headers.map(row => row.trim())).toEqual([weekday, "Yesterday", "Today"]);
+    // Centred, with a blank row on each side.
+    const today = plain.findIndex(row => row.trim() === "Today");
+    expect(Math.abs((plain[today]!.length - plain[today]!.trimStart().length) - (100 - plain[today]!.trimEnd().length))).toBeLessThanOrEqual(1);
+    expect([plain[today - 1]!.trim(), plain[today + 1]!.trim()]).toEqual(["", ""]);
+    expect(plain[today + 2]).toContain("today's question");
+    // The clock under each reply no longer repeats the day.
+    expect(plain.some(row => /yesterday|\w{3} \d{1,2} \d/.test(row) && row.includes("|"))).toBe(false);
+    expect(plain[plain.findIndex(row => row.includes("yesterday's answer")) + 1]).toMatch(/^  GPT-6-Astra \| 30s \| 10:01am$/);
+
+    // The messages view keeps its rows as they were.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    const messages = buildMessageLines(state, 100);
+    expect(messages.lineAnchors.some(anchor => anchor.segment === "day_separator")).toBe(false);
+    expect(messages.lines.some(line => stripAnsi(line).includes("yesterday 10:01am"))).toBe(true);
+  });
+
+  test("day rows stay right as older pages come in above and new messages below", () => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const t = (daysAgo: number, minutes: number) => { const d = new Date(today); d.setDate(d.getDate() - daysAgo); return d.getTime() + minutes * 1_000; };
+    const turn = (text: string, at: number): Message[] => [
+      { role: "user", text: `${text}?`, metadata: { ...meta(at), endedAt: at, tokens: 0 } },
+      { role: "assistant", blocks: [{ type: "tool_call", toolCallId: `c-${text}`, toolName: "bash", input: { command: "ls" }, summary: "ls" }, { type: "tool_result", toolCallId: `c-${text}`, toolName: "bash", output: "ok", isError: false }], metadata: { ...meta(at + 1_000), endedAt: at + 1_500 } },
+      { role: "assistant", blocks: [{ type: "text", text: `${text}.` }], metadata: { ...meta(at + 2_000), endedAt: at + 3_000, ownerReply: true } },
+    ];
+    const headers = (state: RenderState) => {
+      const built = buildMessageLines(state, 100, { reuseArrays: true });
+      return built.lines.flatMap((line, index) => built.lineAnchors[index]!.segment === "day_separator" ? [stripAnsi(line).trim()] : []);
+    };
+    const state = chatState();
+    state.messages.push(...turn("a", t(0, 5)), ...turn("b", t(0, 6)), ...turn("c", t(0, 7)));
+    expect(headers(state)).toEqual(["Today"]);
+    // An older page from the same day: still one Today, now at the top.
+    state.messages.unshift(...turn("z", t(0, 1)), ...turn("y", t(0, 2)));
+    expect(headers(state)).toEqual(["Today"]);
+    // A page from yesterday above that.
+    state.messages.unshift(...turn("x", t(1, 1)));
+    expect(headers(state)).toEqual(["Yesterday", "Today"]);
+    // A new message below: no new row.
+    state.messages.push(...turn("d", t(0, 9)));
+    expect(headers(state)).toEqual(["Yesterday", "Today"]);
+
+    // A window that opens on quiet work: its first shown message (a sent one) is in the rows kept below a prepend.
+    const quiet = chatState();
+    const wakeAt = (at: number): Message => ({ role: "user", text: "[chrono wake: chrono:1] w", metadata: { ...meta(at), endedAt: at, tokens: 0, automation: { kind: "chrono_wake" } } });
+    const sentAt = (text: string, at: number): Message => ({ role: "system", text, color: "muted", metadata: { ...meta(at), endedAt: at, kind: "sent_message", sent: { route: "terminal" } } } as Message);
+    quiet.messages.push(
+      wakeAt(t(0, 5)),
+      { role: "assistant", blocks: [{ type: "text", text: "sweeping" }], metadata: { ...meta(t(0, 5)), endedAt: t(0, 6) } },
+      sentAt("The grade is up.", t(0, 6)),
+      { role: "assistant", blocks: [{ type: "text", text: "told him" }], metadata: { ...meta(t(0, 6)), endedAt: t(0, 7), ownerReply: false } },
+      ...turn("e", t(0, 8)),
+    );
+    expect(headers(quiet)).toEqual(["Today"]);
+    quiet.messages.unshift(...turn("v", t(0, 1)));
+    expect(headers(quiet)).toEqual(["Today"]);
+  });
+
   test("the chat's metadata row: model, time working, finish; a sent one from its turn's start", () => {
     const at = Date.parse("2026-12-09T13:17:00Z");
     const opts = { now: at + 60_000, timeZone: "America/Toronto" };
@@ -571,7 +653,7 @@ describe("sending while a turn runs", () => {
           { type: "tool_result", toolCallId: "t1", toolName: "bash", output: "done", isError: false },
         ],
         metadata: meta(turnStart),
-      }, user("like did it work?"));
+      }, { ...user("like did it work?"), metadata: { ...meta(Date.now()), endedAt: Date.now(), tokens: 0 } } as Message);
       delivered.pendingAI = createPendingAI(turnStart, MODEL);
       return delivered;
     }

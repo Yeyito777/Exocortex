@@ -190,6 +190,11 @@ Four depths, each a superset of the one before:
   8:29am | phone` (`| phone` when pushed), its time working from its turn's
   start to the send. A reply's time is its own turn's, not the run's work
   timer. No throughput or token counts (`metadata.ts` `renderChatMetadata`).
+  The clock has no day: a centred dim day row (`Today`, `Yesterday`, the
+  weekday within the week, `Dec 8`, `Dec 8 2025`), a blank row on each side,
+  leads the first shown message of each local day, the top of the loaded
+  history included; a day of only quiet work gets none. A reply counts on the
+  day of its clock. The other views keep `yesterday 9:12pm` on their rows.
 - Chat view, live turn: a turn answering him shows one dim row,
   `⠋ Working · 16s` (its own time), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing; the sidebar's busy

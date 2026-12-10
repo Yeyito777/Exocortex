@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
+import { formatDayLabel, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { theme } from "./theme";
@@ -285,6 +285,8 @@ export type RenderLineSegment =
   | "compaction_margin_bottom"
   | "compaction_margin_top"
   | "compaction_spinner"
+  | "day_margin"
+  | "day_separator"
   | "connection_wait_margin_top"
   | "connection_wait_spinner"
   | "history_loading"
@@ -381,6 +383,29 @@ export function sentWorkStartedAt(messages: readonly Message[], index: number): 
   return start;
 }
 
+/**
+ * When a message shows in the chat, for its day row: his and sent messages by
+ * when they were sent, a reply by its clock (the end of its run of the agent's
+ * messages). Null when the history doesn't say.
+ */
+function chatMessageTime(messages: readonly Message[], index: number): number | null {
+  const msg = messages[index]!;
+  if (msg.role !== "assistant") return msg.metadata?.startedAt ?? null;
+  let at: number | null = null;
+  for (let i = index; i < messages.length && messages[i]!.role === "assistant"; i++) {
+    const metadata = messages[i]!.metadata;
+    if (metadata) at = metadata.endedAt ?? metadata.startedAt;
+  }
+  return at;
+}
+
+/** The chat view's day row: the day's name, centred and dim. */
+function dayRow(at: number, now: number, availableWidth: number): string {
+  const label = formatDayLabel(at, now);
+  const pad = Math.max(0, Math.floor((availableWidth - termWidth(label)) / 2));
+  return `${" ".repeat(pad)}${theme.dim}${label}${theme.reset}`;
+}
+
 /** The row under a sent message outside the chat view: `↗ 3:41pm`, and `· phone` when it was pushed there. */
 export function sentMessageLine(metadata: MessageMetadata | null, now: number, clock: RenderState["clock"], width: number): string {
   const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
@@ -463,6 +488,8 @@ interface CommittedHistoryCache {
   sourceRefEnds: number[];
   /** Rendered row count before each message, and before any loading row above it. */
   lineStarts: number[];
+  /** Chat view: the local day of the last shown message after each message (null before any). */
+  dayStates: Array<string | null>;
   /** Rows after the last committed message. */
   committedLines: number;
   erroredToolCallIds: Set<string>;
@@ -673,6 +700,9 @@ export function buildMessageLines(
   let copyLines: Array<WrapCopyLine | null> = [];
   let messageBounds: MessageBound[] = [];
   let lineAnchors: RenderLineAnchor[] = [];
+  /** Chat view: the local day of the last message shown, and the day of the message being built until its first row. */
+  let shownDay: string | null = null;
+  let pendingDay: { key: string; at: number } | null = null;
   const durableSleepAssistant = activeDurableSleepAssistant(state);
   const startMessageIndex = Math.max(0, Math.min(options.startMessageIndex ?? 0, state.messages.length));
   // Tool calls whose result failed; filled once the committed rows are planned.
@@ -712,13 +742,22 @@ export function buildMessageLines(
     subIndex: number,
     copyLine: WrapCopyLine | null = null,
   ) => {
-    // A sent message's ↗ row closes it: whatever follows stands one blank row apart.
-    if (lineAnchors.length > 0 && lineAnchors[lineAnchors.length - 1]!.segment === "sent_metadata" && !isVisuallyBlankLine(line)) {
-      lines.push("");
-      wrapContinuation.push(false);
-      wrapJoiners.push("");
-      copyLines.push(null);
-      lineAnchors.push({ owner, segment: "sent_margin_bottom", index: 0, subIndex: 0 });
+    if (!isVisuallyBlankLine(line)) {
+      // Chat view: the first shown row of a new day comes under that day's row, a blank row on each side.
+      if (pendingDay) {
+        const day = pendingDay;
+        pendingDay = null;
+        if (day.key !== shownDay) {
+          if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushChromeRow("", owner, "day_margin");
+          pushChromeRow(dayRow(day.at, now, availableWidth), owner, "day_separator");
+          pushChromeRow("", owner, "day_margin");
+        }
+        shownDay = day.key;
+      }
+      // A sent message's ↗ row closes it: whatever follows stands one blank row apart.
+      if (lineAnchors.length > 0 && lineAnchors[lineAnchors.length - 1]!.segment === "sent_metadata") {
+        pushChromeRow("", owner, "sent_margin_bottom");
+      }
     }
     lines.push(line);
     wrapContinuation.push(cont);
@@ -726,6 +765,15 @@ export function buildMessageLines(
     copyLines.push(copyLine);
     lineAnchors.push({ owner, segment, index, subIndex });
   };
+
+  /** A row the layout adds between messages (a margin, a day row): yanks and copies skip it. */
+  function pushChromeRow(line: string, owner: object, segment: RenderLineSegment): void {
+    lines.push(line);
+    wrapContinuation.push(false);
+    wrapJoiners.push("");
+    copyLines.push(line ? DISPLAY_ONLY_ROW : null);
+    lineAnchors.push({ owner, segment, index: 0, subIndex: 0 });
+  }
 
   /** Append block result (lines + continuation flags). */
   const pushBlock = (owner: object, segment: RenderLineSegment, br: WrapResult) => {
@@ -923,6 +971,7 @@ export function buildMessageLines(
   let sourceRefs: unknown[] = [];
   let sourceRefEnds: number[] = [];
   let lineStarts: number[] = [];
+  let dayStates: Array<string | null> = [];
   let carriedImages: HistoryImage[] = [];
   let committedErroredToolCallIds: Set<string> | undefined;
   /** Unchanged trailing messages whose rows are appended after rebuilding the front. */
@@ -1026,6 +1075,9 @@ export function buildMessageLines(
       sourceRefEnds.length = kept;
       lineStarts = cached.lineStarts;
       lineStarts.length = kept;
+      dayStates = cached.dayStates;
+      dayStates.length = kept;
+      shownDay = kept > 0 ? dayStates[kept - 1]! : null;
     }
   }
 
@@ -1045,10 +1097,24 @@ export function buildMessageLines(
   let segmentImages: HistoryImage[] = carriedImages;
   /** Whether the assistant segment being built has shown any row (a rebuild starts at a segment's start). */
   let segmentShown = false;
-  for (let messageIndex = rebuildFrom; messageIndex < rebuildTo; messageIndex++) {
+  for (let messageIndex = rebuildFrom; ; messageIndex++) {
+    if (messageIndex >= rebuildTo) {
+      // The kept rows below were built after the day the front now ends on; when it changed (an older
+      // page brought the same day in above), their first day row is wrong, so they are built too.
+      if (!reusedSuffix || !chatView) break;
+      const before = reusedSuffix.oldStart - startMessageIndex - 1;
+      if ((before >= 0 ? reusedSuffix.cached.dayStates[before] : null) === shownDay) break;
+      reusedSuffix = null;
+      rebuildTo = messageCount;
+      if (messageIndex >= rebuildTo) break;
+    }
     // The loading row counts as the first row of the message below it, so a
     // rebuild from that message drops the old frame instead of keeping it.
     lineStarts.push(lines.length);
+    if (chatView) {
+      const at = chatMessageTime(messages, messageIndex);
+      pendingDay = at === null ? null : { key: localDayKey(at), at };
+    }
     if (state.historyLoadingOlder && messageIndex === historyLoadingInsertIndex) {
       pushHistoryLoadingLine();
     }
@@ -1061,6 +1127,8 @@ export function buildMessageLines(
       // Folded away: no rows, or only the blank row before the reply it led to.
       if (messagePlan.spacer && userMessageNeedsTopMargin(state.messages, messageIndex)) pushLine("", msg, "user_margin_top");
       pushMessageBound(msg.role, start, lines.length, lines.length);
+      pendingDay = null;
+      dayStates.push(shownDay);
       continue;
     }
     if (messagePlan?.kind === "merged") {
@@ -1173,6 +1241,9 @@ export function buildMessageLines(
       if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
       pushMessageBound(msg.role, start, start, lines.length);
     }
+    // A message that showed nothing leaves the day as it was.
+    pendingDay = null;
+    dayStates.push(shownDay);
   }
 
   if (reusedSuffix) {
@@ -1199,6 +1270,7 @@ export function buildMessageLines(
       lineAnchors = patch(previous.lineAnchors, lineAnchors, previous.committedLines);
       messageBounds = patch(previous.messageBounds, messageBounds, committedBounds);
       lineStarts = patch(previous.lineStarts, lineStarts, committedBounds);
+      dayStates = patch(previous.dayStates, dayStates, committedBounds);
       sourceRefEnds = patch(previous.sourceRefEnds, sourceRefEnds, committedBounds);
       sourceRefs = patch(previous.sourceRefs, sourceRefs, previous.sourceRefs.length);
     } else {
@@ -1219,11 +1291,13 @@ export function buildMessageLines(
           contentEnd: bound.contentEnd + lineShift,
         });
         lineStarts.push(previous.lineStarts[i] + lineShift);
+        dayStates.push(previous.dayStates[i]!);
         sourceRefEnds.push(previous.sourceRefEnds[i] + refShift);
       }
       for (let i = oldRef; i < previous.sourceRefs.length; i++) sourceRefs.push(previous.sourceRefs[i]);
     }
     segmentImages = previous.carriedImages;
+    shownDay = dayStates.length > 0 ? dayStates[dayStates.length - 1]! : null;
   }
 
   if (cacheable) {
@@ -1234,6 +1308,7 @@ export function buildMessageLines(
       sourceRefs,
       sourceRefEnds,
       lineStarts,
+      dayStates,
       committedLines: lines.length,
       erroredToolCallIds,
       liveChronoTexts,
@@ -1280,6 +1355,8 @@ export function buildMessageLines(
   );
   const pushSentBubble = (qm: (typeof queued)[number]) => {
     if (!followsBubble()) pushLine("", qm, "user_margin_top");
+    // Not in the history yet: sent today, for the day rows.
+    pendingDay = { key: localDayKey(now), at: now };
     const text = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null) ?? qm.text;
     const contentStart = lines.length;
     pushBlock(qm, "user_content", renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg));
@@ -1294,6 +1371,7 @@ export function buildMessageLines(
     }
     pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
     pushLine("", qm, "user_margin_bottom");
+    pendingDay = null;
   };
   if (chatView) for (const qm of queued) pushSentBubble(qm);
 
