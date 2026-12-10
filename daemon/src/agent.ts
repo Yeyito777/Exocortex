@@ -218,6 +218,12 @@ export async function runAgentLoop(
     workingDirectory?: string;
     /** Queued next-turn messages, for providers that take them into their own agent loop. */
     queuedInput?: QueuedInputSource;
+    /**
+     * Take the queued next-turn messages before the first request: the turn
+     * answers them with its own prompt (his messages left waiting when a turn
+     * was stopped or ended), rather than at its first boundary or one turn each.
+     */
+    drainQueuedFirst?: boolean;
     /** Mutable state for abort recovery — caller reads on catch. */
     state?: AgentState;
     /** Test seam for provider streaming. Production always uses streamMessage. */
@@ -253,6 +259,17 @@ export async function runAgentLoop(
     state.contextMessages = [...messages];
     state.contextCompacted = false;
     state.tokens = 0;
+  }
+
+  if (options.drainQueuedFirst) {
+    const waiting = await callbacks.drainNextTurnMessages?.() ?? [];
+    messages.push(...waiting);
+    newMessages.push(...waiting);
+    if (state && waiting.length > 0) {
+      state.completedMessages = [...newMessages];
+      state.contextMessages = [...messages];
+    }
+    if (waiting.length > 0) log("info", `agent: took ${waiting.length} waiting queued message(s) into the turn's first request`);
   }
 
   for (let round = 0; ; round++) {

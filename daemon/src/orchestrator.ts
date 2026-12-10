@@ -292,6 +292,12 @@ interface AssistantTurnOptions {
   manualCompaction?: boolean;
   /** This turn is the daemon-owned successor in an already-active stream chain. */
   streamChainHandoff?: boolean;
+  /**
+   * The turn starts from the owner's queued message: his other messages still
+   * waiting to steer (next-turn) join its first request, so one turn answers
+   * them together, in order (docs/owner-chat.md; after Ctrl+Q, A3/F7).
+   */
+  takesWaitingMessages?: boolean;
   /** Called once the turn's user message is in the transcript (direct-send.ts). */
   onUserMessageCommitted?: () => void;
 }
@@ -2089,6 +2095,7 @@ async function orchestrateAdmittedAssistantTurn(
     } else {
       const result = await runAgentLoop(apiMessages, conv.provider, conv.model, callbacks, {
         system: systemPrompt,
+        ...(options.takesWaitingMessages ? { drainQueuedFirst: true } : {}),
         ...(requestSurface.claudeCodeApp ? { claudeCodeApp: requestSurface.claudeCodeApp } : {}),
         signal: ac.signal,
         tools: toolDefs,
@@ -2578,6 +2585,7 @@ async function orchestrateAdmittedAssistantTurn(
           queueEntryId: first.id,
           automation: first.automation,
           streamChainHandoff: true,
+          ...(isOwnerPrompt(first.text, { automation: first.automation }) ? { takesWaitingMessages: true } : {}),
         })).ok;
       } catch (err) {
         // A throwing successor preflight must not replace this turn's outcome

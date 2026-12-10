@@ -225,6 +225,12 @@ Four depths, each a superset of the one before:
   have it wait and start the next turn instead. A turn asleep in a long Chrono
   call is woken either way, as before. Ctrl+O's view keeps the queue rows,
   their timing and the choice.
+- Ctrl+Q with his messages still waiting to steer (Claude Code waits for a
+  tool boundary): the turn stops, and the next turn, started from the first
+  of them, takes the others into its first request (`runAgentLoop`
+  `drainQueuedFirst`, set by the orchestrator when the queued successor is his
+  own message), so one turn answers them together, in order, never one turn
+  each. The same holds for messages that came too late for a turn that ended.
 - Chat view, a send the daemon refuses (idle or mid-turn, typed or voice): his
   bubble stays where he sent it, marked `✗ not delivered: <reason>`, and the
   text goes back to the prompt (mid-turn only into an empty one). It is a

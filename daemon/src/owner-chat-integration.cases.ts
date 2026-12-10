@@ -254,3 +254,35 @@ test("his own message still joins any turn, and automated input still joins a qu
   expect(userTexts(owner)).toContain("also check the mail");
   expect(lastAssistant(owner)?.metadata?.ownerReply).toBe(true);
 });
+
+test("Ctrl+Q with his messages waiting: the turn stops, and one next turn answers them together, in order", async () => {
+  const id = newConversation("abort-waiting");
+  const requests: string[][] = [];
+  let call = 0;
+  const callbacks: OrchestrationCallbacks = {
+    onHeaders() {}, onComplete() {},
+    streamMessageFn: (async (_provider: unknown, messages: any[]) => {
+      requests.push(messages.filter(message => message.role === "user").map(message => typeof message.content === "string" ? message.content : JSON.stringify(message.content)));
+      if (call++ === 0) {
+        // Sent while the first turn works; then he presses Ctrl+Q.
+        conversations.pushQueuedMessage(id, "first follow-up", "next-turn");
+        conversations.pushQueuedMessage(id, "second follow-up", "next-turn");
+        conversations.getActiveJob(id)!.abort();
+        throw new Error("aborted");
+      }
+      return reply("Both answered.");
+    }) as any,
+  };
+  const events: any[] = [];
+  await orchestrateSendMessage(fakeServer(events), null, undefined, id, "check my mac", Date.now(), callbacks, undefined, {});
+  // Two requests: the stopped one, and one for both waiting messages.
+  expect(requests).toHaveLength(2);
+  expect(requests[1]!.slice(-2)).toEqual([expect.stringContaining("first follow-up"), expect.stringContaining("second follow-up")]);
+  const transcript = conversations.get(id)!.messages;
+  const texts = transcript.map(message => message.role === "assistant" ? "assistant" : typeof message.content === "string" ? message.content : "");
+  const interrupted = texts.indexOf("✗ Interrupted");
+  expect(interrupted).toBeGreaterThan(texts.indexOf("check my mac"));
+  expect(texts.slice(interrupted + 1)).toEqual(["first follow-up", "second follow-up", "assistant"]);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
+  expect(conversations.getQueuedMessages(id)).toEqual([]);
+});
