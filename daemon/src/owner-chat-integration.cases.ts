@@ -105,6 +105,22 @@ test("a message an interrupted turn never answered is answered by the next turn 
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(true);
 });
 
+test("a turn that fails keeps its error with the turn's times, so the chat can show when it failed", async () => {
+  const id = newConversation("failed");
+  const events: any[] = [];
+  const startedAt = Date.now();
+  const outcome = await orchestrateSendMessage(
+    fakeServer(events), null, undefined, id, "what's on today?", startedAt,
+    { onHeaders() {}, onComplete() {}, streamMessageFn: (async () => { throw new Error("DeepSeek API error (500): Internal server error"); }) as any },
+  );
+  expect(outcome.ok).toBe(false);
+  const error = conversations.get(id)!.messages.findLast(message => message.role === "system");
+  expect(error?.content).toBe("✗ DeepSeek API error (500): Internal server error");
+  expect(error?.metadata).toMatchObject({ startedAt, model: "gpt-6-sol" });
+  expect(error!.metadata!.endedAt).toBeGreaterThanOrEqual(startedAt);
+  expect(events.find(event => event.type === "system_message" && event.color === "error")?.metadata).toEqual(error!.metadata);
+});
+
 test("subagents keep their final response as the report: no stamp, no tool", async () => {
   const parent = newConversation("parent");
   const child = newConversation("child");

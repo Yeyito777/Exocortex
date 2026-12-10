@@ -14,7 +14,8 @@ import { olderHistoryDue } from "./historypagination";
 import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId, turnRequestId } from "./request-ids";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
-import { chatPingsFor } from "./ping";
+import { chatPingsFor, chatUnansweredPingDue } from "./ping";
+import { theme } from "./theme";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
 import { applyChatConversationScroll } from "./conversationscroll/chat";
@@ -239,6 +240,74 @@ describe("the chat view", () => {
     expect(shows(inline, "Working")).toBe(false);
   });
 
+  test("errors read as the turn's outcome: a red ✗, dim words and the turn's row; his own stop is all dim; retries show on Working", () => {
+    const now = Date.now();
+    // Retrying: the Working row says so, and the retry notice stays folded.
+    const retrying = chatState();
+    retrying.messages.push(user("hi"), reply("hello", true), user("and now?"),
+      { role: "system", text: "⟳ HTTP 500: Internal server error — retrying in 4s (2/7)…", color: theme.warning, metadata: null } as Message);
+    retrying.pendingAI = createPendingAI(now - 12_000, MODEL);
+    expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s · retrying \(2\/7\)$/);
+    expect(shows(retrying, "HTTP 500")).toBe(false);
+    // The retry got through: plain Working again.
+    retrying.pendingAI.blocks.push({ type: "thinking", text: "ok" });
+    expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s$/);
+
+    const at = Date.parse("2026-12-10T11:52:00Z");
+    const failed = (text: string) => {
+      const state = chatState();
+      state.messages.push(user("hi"), reply("hello", true), user("and now?"),
+        { role: "system", text, color: theme.error, metadata: { startedAt: at - 65_000, endedAt: at, model: MODEL, tokens: 0 } } as Message);
+      const built = buildMessageLines(state, 100);
+      const at0 = built.lines.findIndex(line => stripAnsi(line).includes(text));
+      return { raw: built.lines[at0]!, row: stripAnsi(built.lines[at0]!), below: stripAnsi(built.lines[at0 + 1] ?? ""), above: stripAnsi(built.lines[at0 - 1] ?? "") };
+    };
+    const error = failed("✗ DeepSeek API error (500): Internal server error (fake)");
+    expect(error.row).toBe("  ✗ DeepSeek API error (500): Internal server error (fake)");
+    expect(error.raw).toContain(`${theme.error}✗`);
+    expect(error.raw).toContain(`${theme.muted}`);
+    expect(error.below).toMatch(/^  GPT-6-Astra \| 1m 5s \| \d{1,2}:52(am|pm)$/);
+    expect(error.above).toBe("");
+    const stopped = failed("✗ Interrupted");
+    expect(stopped.row).toBe("  ✗ Interrupted");
+    expect(stopped.raw).not.toContain(theme.error);
+    expect(stopped.below).toBe("");
+  });
+
+  test("his relayed messages read as his: no /ai command, the chat they came from, | between parts", () => {
+    const relayed = (text: string) => user(text, { kind: "external_notification" });
+    const state = chatState();
+    state.messages.push(
+      relayed("[notification] WhatsApp · owner /ai\nMom [chat:5071234@s.whatsapp.net]\n\n→ Owner <5079999@s.whatsapp.net> [owner] ↳ [reply-to:ABCD]:\n/ai tell her I land at 6:40pm on the 19th\n[msg:XYZ]\n\nAction: do what he asks."),
+      reply("Told her.", true),
+      relayed("[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord."),
+      reply("Here.", true),
+    );
+    const shown = rows(state);
+    const bubble = shown.findIndex(row => row.includes("tell her I land at 6:40pm"));
+    expect(shown[bubble]!.trim()).toBe("tell her I land at 6:40pm on the 19th");
+    expect(shown[bubble + 1]!.trim()).toBe("via WhatsApp | Mom");
+    const dm = shown.findIndex(row => row.includes("are you there?"));
+    expect(shown[dm + 1]!.trim()).toBe("via Discord/paramount | DM");
+  });
+
+  test("his stopped turn keeps its ✗ Interrupted under his message after he sends again", () => {
+    const state = chatState();
+    const stop = { role: "system", text: "✗ Interrupted", color: theme.error, metadata: null } as Message;
+    state.messages.push(user("summarize my week"), { role: "assistant", blocks: [{ type: "text", text: "Half a summ" }], metadata: meta(1_000) }, stop);
+    expect(shows(state, "✗ Interrupted")).toBe(true);
+    state.messages.push(user("never mind, what's due?"), reply("PS8 on Friday.", true));
+    // What he got stays (turncollapse continuesRun), and so does the mark that it was cut off.
+    const shown = rows(state);
+    const asked = shown.findIndex(row => row.includes("summarize my week"));
+    const next = shown.findIndex(row => row.includes("never mind"));
+    expect(shown.slice(asked + 1, next).filter(row => !row.includes("GPT-6-Astra"))).toEqual(["  Half a summ", "  ✗ Interrupted"]);
+    // A stop in quiet work stays folded with it.
+    const quiet = chatState();
+    quiet.messages.push(user("hi"), reply("hello", true), wake("sweep"), reply("sweeping", undefined, 3_000), stop, user("next"), reply("ok", true));
+    expect(shows(quiet, "✗ Interrupted")).toBe(false);
+  });
+
   test("a new conversation is a chat from the first frame: no messages-view row before the daemon's summary", () => {
     // handleSubmit from a draft: the echo, the pending reply and the sidebar row the TUI adds before the daemon answers.
     const newChat = (daemonHasChat: boolean) => {
@@ -307,7 +376,7 @@ describe("the chat view", () => {
     const aborted = live([user("q"), { role: "system", text: "✗ Interrupted", color: "muted", metadata: null } as Message], state => {
       state.suppressPendingAIMetadataStartedAt = state.pendingAI!.metadata!.startedAt;
     });
-    expect(rows(aborted).at(-1)).toEndWith(" q");
+    expect(rows(aborted).slice(-2)).toEqual([expect.stringMatching(/ q$/), "  ✗ Interrupted"]);
     expect(shows(aborted, "Working")).toBe(false);
     expect(shows(aborted, "tokens/s")).toBe(false);
   });
@@ -993,5 +1062,18 @@ describe("pings", () => {
     expect(chatPingsFor({}, view)).toBe(false);
     expect(chatPingsFor({ ownerChat: true }, { ...view, showAllMessages: true })).toBe(false);
     expect(chatPingsFor({ ownerChat: true }, { ...view, showTurnWork: true })).toBe(false);
+  });
+
+  test("his turn that ends without an answer (an error) pings once, like a reply; a turn that answered him doesn't ping again", () => {
+    const update = (id: string, flags: { ownerReply?: true; ownerTurnFinished?: true }) => ({ summary: { id }, ...flags });
+    // Answered, then the chain ends: the reply pinged, the end doesn't.
+    expect(chatUnansweredPingDue(update("a", { ownerReply: true }))).toBe(false);
+    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(false);
+    // Failed: the chain ends with nothing sent his way.
+    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(true);
+    // Another conversation's reply doesn't count for this one.
+    expect(chatUnansweredPingDue(update("b", { ownerReply: true }))).toBe(false);
+    expect(chatUnansweredPingDue(update("c", { ownerTurnFinished: true }))).toBe(true);
+    expect(chatUnansweredPingDue(update("b", {}))).toBe(false);
   });
 });

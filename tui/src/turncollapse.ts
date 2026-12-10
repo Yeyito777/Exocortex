@@ -363,6 +363,7 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   planGutter(messages, start, pendingContinues ? liveTurnStart(messages, start) : count, plans, signatures, input.active ?? null);
   if (!pendingAI) revealStandingInterrupt(messages, start, plans, signatures);
   if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true, pendingAI?.metadata?.startedAt);
+  if (input.chat) revealOwnerInterrupts(messages, start, plans, signatures, input.startsTranscript === true);
   return { collapse, messages: plans, signatures, pending };
 }
 
@@ -490,6 +491,21 @@ function revealStandingInterrupt(messages: readonly Message[], start: number, pl
     plans[index - start] = null;
     signatures[index - start] = NO_SIGNATURE;
     return;
+  }
+}
+
+/**
+ * Chat view: a stop that cut off a turn answering him stays under his message
+ * for good, also once he sends again, so it never reads as ignored. A stop in
+ * quiet work folds with it.
+ */
+function revealOwnerInterrupts(messages: readonly Message[], start: number, plans: MessagePlan[], signatures: string[], startsTranscript: boolean): void {
+  for (let index = start; index < messages.length; index++) {
+    const msg = messages[index]!;
+    if (msg.role !== "system" || msg.text !== "✗ Interrupted" || plans[index - start] === null) continue;
+    if (!ownerAwaitsReply(messages, index, ownerReplyMark, startsTranscript)) continue;
+    plans[index - start] = null;
+    signatures[index - start] = NO_SIGNATURE;
   }
 }
 

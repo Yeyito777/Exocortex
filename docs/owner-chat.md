@@ -278,6 +278,19 @@ Four depths, each a superset of the one before:
   chain-end ping. Sent messages ping in every view.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed.
+- Chat view, errors: while a turn answering him waits to retry a failed
+  request, its Working row says so (`⠋ Working · 32s · retrying (3/7)`; the
+  `⟳` notice itself stays folded). An error that ends a turn reads as that
+  turn's outcome: a red `✗`, the words dim, a blank row above, and the turn's
+  row under it (`DeepSeek V4 Pro | 1m 5s | 6:52am`; the daemon stores the
+  turn's times and model on the `✗` entry). A stop he made himself
+  (`✗ Interrupted`) is all dim with no row under it, and a stop that cut off a
+  turn answering him stays under his message after he sends again
+  (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet work folds with it.
+- Chat view, his relayed messages: the bubble drops WhatsApp's `/ai` command
+  word, and the row under it names the chat it came from when that isn't a DM
+  (`via WhatsApp | Mom`, `via Discord/paramount | DM`), its parts set apart
+  with `|` like the metadata rows.
 
 ## Data and protocol
 

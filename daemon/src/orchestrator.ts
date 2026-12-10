@@ -2353,7 +2353,9 @@ async function orchestrateAdmittedAssistantTurn(
           providerData: undefined,
         });
       }
-      salvageTail.push({ role: "system", content: outcomeError, metadata: null });
+      // The turn's times and model, so the chat shows the error like the reply it replaced (docs/owner-chat.md).
+      const outcomeMetadata = createMessageMetadata(startedAt, conv.model, { endedAt });
+      salvageTail.push({ role: "system", content: outcomeError, metadata: outcomeMetadata });
       if (!convStore.appendMessages(convId, salvageTail, { updatedAt: endedAt })) {
         throw new Error(`Conversation ${convId} disappeared while committing interrupted stream recovery`);
       }
@@ -2365,6 +2367,7 @@ async function orchestrateAdmittedAssistantTurn(
         streamSeq: convStore.nextStreamSeq(convId),
         text: outcomeError,
         color: "error",
+        metadata: outcomeMetadata,
       });
     }
 

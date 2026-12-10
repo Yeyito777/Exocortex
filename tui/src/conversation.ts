@@ -95,6 +95,29 @@ function rightAlignedProvenanceLabel(label: string, availableWidth: number): str
   return `${padding}${theme.muted}${theme.italic}${text}${theme.reset}`;
 }
 
+/** WhatsApp's command word in front of his relayed words: how he addressed the agent, not what he said. */
+const RELAY_COMMAND = /^\/ai(?:\s+|$)/i;
+
+/** His relayed words as his bubble shows them: without the `/ai` he typed to address the agent. */
+function relayBubbleText(text: string): string {
+  const words = text.replace(RELAY_COMMAND, "");
+  return words.trim() ? words : text;
+}
+
+/**
+ * Where his relayed message came from: `via Discord/paramount | DM`, or, from a
+ * chat with others in it, the app and that chat (`via WhatsApp | Mom`) rather
+ * than the notification source's name. The chat is the notification's first
+ * line (`Mom [chat:…]`). Its parts are set apart with `|`, like the metadata
+ * row under the reply.
+ */
+function relayProvenance(text: string, source: string): string {
+  const [app, kind, ...rest] = source.split(" · ");
+  const chat = /^[^\n]*\n([^\n[]+?)[ \t]*\[(?:chat|ch):[^\]\n]*\][ \t]*(?:\n|$)/.exec(text)?.[1]?.trim();
+  const parts = chat && kind && !/\bDM$/.test(kind) ? [app, chat] : [app, kind, ...rest];
+  return `via ${parts.filter(Boolean).join(" | ")}`;
+}
+
 /** The line under a folder agents notice shown in full (Ctrl+I). */
 const FOLDER_AGENTS_PROVENANCE = "⚙ Agents in this folder";
 
@@ -258,10 +281,33 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
 }
 
 /** The chat view's working row for a reply on its way: `⠋ Working · 16s` (this turn's time), styled like the messages view's. */
-function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now()): string {
+function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retrying: string | null = null): string {
   const startedAt = metadata?.startedAt ?? now;
   const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
-  return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
+  return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${formatDuration(Math.max(0, now - startedAt))}${retrying ? ` · ${retrying}` : ""}${theme.reset}`;
+}
+
+/**
+ * `retrying (2/7)` while the live turn waits to retry a failed request: its
+ * newest entry is the retry notice (`⟳ … (2/7)…`, folded in the chat) and
+ * nothing of the next attempt has come in yet.
+ */
+function chatRetryLabel(state: RenderState): string | null {
+  const last = state.messages[state.messages.length - 1];
+  if (last?.role !== "system" || !last.text.startsWith("⟳ ") || (state.pendingAI?.blocks.length ?? 0) > 0) return null;
+  const attempt = /\((\d+)\/(\d+)\)…?$/.exec(last.text);
+  return attempt ? `retrying (${attempt[1]}/${attempt[2]})` : "retrying";
+}
+
+/**
+ * The chat view's row for an error that ended a turn: a red ✗ and the words
+ * dim, all dim for a stop he made himself (`✗ Interrupted`).
+ */
+function chatNoticeBlock(text: string, availableWidth: number): WrapResult {
+  const stop = text === "✗ Interrupted";
+  const rendered = renderSystemMessage(text, availableWidth, theme.muted);
+  if (stop || !text.startsWith("✗")) return stop ? renderSystemMessage(text, availableWidth, theme.dim) : rendered;
+  return { ...rendered, lines: rendered.lines.map((line, index) => index === 0 ? line.replace(`${theme.muted}✗`, `${theme.error}✗${theme.reset}${theme.muted}`) : line) };
 }
 
 /**
@@ -337,6 +383,7 @@ export type RenderLineSegment =
   | "sent_margin_top"
   | "sent_message"
   | "sent_metadata"
+  | "notice_metadata"
   | "system_message"
   | "automation_label"
   | "turn_working"
@@ -793,7 +840,8 @@ export function buildMessageLines(
         shownDay = day.key;
       }
       // A sent message's ↗ row closes it: whatever follows stands one blank row apart.
-      if (lineAnchors.length > 0 && lineAnchors[lineAnchors.length - 1]!.segment === "sent_metadata") {
+      const closing = lineAnchors.length > 0 ? lineAnchors[lineAnchors.length - 1]!.segment : null;
+      if (closing === "sent_metadata" || closing === "notice_metadata") {
         pushChromeRow("", owner, "sent_margin_bottom");
       }
     }
@@ -1188,7 +1236,7 @@ export function buildMessageLines(
       // Only the owner's words get that background; a parent conversation's prompt and a
       // notification shown in full (Ctrl+I) are automated, with why they are there below.
       const relay = ownerRelay(msg);
-      const text = relay?.text ?? msg.text;
+      const text = relay ? relayBubbleText(relay.text) : msg.text;
       const from = messagePlan?.kind === "from" ? messagePlan.label
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
@@ -1205,7 +1253,7 @@ export function buildMessageLines(
           lineAnchors[contentStart + row].userFlowText = flow.texts[row];
         }
       }
-      const provenance = relay ? `via ${relay.source}` : from ?? automationProvenance(msg.metadata?.automation);
+      const provenance = relay ? relayProvenance(msg.text, relay.source) : from ?? automationProvenance(msg.metadata?.automation);
       if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
       // Sent while the link was down (sendecho.ts): pending until it is back.
       else if (isOfflineSend(state, msg)) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), msg, "automation_label");
@@ -1280,6 +1328,16 @@ export function buildMessageLines(
     } else if (msg.role === "system_instructions") {
       // Instructions are read and edited in /instructions, never in the history.
       pushMessageBound(msg.role, start, start, lines.length);
+    } else if (chatView && msg.role === "system" && (isTerminalStreamNotice(msg) || msg.text === "✗ Interrupted")) {
+      // An error that ended a turn reads as that turn's outcome: apart from what is above it, with the turn's row under it.
+      if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
+      const contentStart = lines.length;
+      pushBlock(msg, "system_message", chatNoticeBlock(msg.text, availableWidth));
+      const contentEnd = lines.length;
+      // His own stop needs no clock (and the TUI's local copy of it has none).
+      const meta = msg.metadata?.model && msg.text !== "✗ Interrupted" ? renderChatMetadata(msg.metadata, chatMetadataOptions)[0] : undefined;
+      if (meta) pushLine(meta, msg, "notice_metadata");
+      pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else {
       pushBlock(msg, "system_message", renderSystemMessage(msg.text, availableWidth, msg.color));
       const provenance = automationProvenance(msg.metadata?.automation);
@@ -1402,7 +1460,8 @@ export function buildMessageLines(
     if (!followsBubble()) pushLine("", qm, "user_margin_top");
     // Not in the history yet: sent today, for the day rows.
     pendingDay = { key: localDayKey(now), at: now };
-    const text = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null) ?? qm.text;
+    const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
+    const text = relayed === null ? qm.text : relayBubbleText(relayed);
     const contentStart = lines.length;
     pushBlock(qm, "user_content", renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg));
     const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg);
@@ -1432,7 +1491,7 @@ export function buildMessageLines(
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingPlan?.chat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(state.pendingAI.metadata) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(state.pendingAI.metadata, now, chatRetryLabel(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));
@@ -1509,7 +1568,7 @@ export function buildMessageLines(
     const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm, Date.now(), state.provider)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
-    const queuedText = relayed ?? qm.text;
+    const queuedText = relayed === null ? qm.text : relayBubbleText(relayed);
     const background = ownerWords(qm.text, qm.automation) ? theme.userBg : theme.automatedUserBg;
     const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background);
     const queuedContentStart = lines.length;

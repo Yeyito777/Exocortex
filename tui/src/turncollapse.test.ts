@@ -912,7 +912,7 @@ describe("the owner's own relayed messages", () => {
       const built = buildMessageLines(state, 100);
       expect(bubbleBackgrounds(built, delivered), view).toEqual(["owner"]);
       expect(bubbleBackgrounds(built, queued), view).toEqual(["owner"]);
-      expect(built.lines.some(line => stripAnsi(line).trim() === "via Discord/paramount · DM"), view).toBe(true);
+      expect(built.lines.some(line => stripAnsi(line).trim() === "via Discord/paramount | DM"), view).toBe(true);
     }
   });
 
@@ -920,7 +920,7 @@ describe("the owner's own relayed messages", () => {
     const state = createInitialState();
     state.messages.push(relay("did the tasks panel land?\nalso remind me"), assistant([{ type: "text", text: "Yes." }]));
     const shown = rows(state).map(line => line.trim()).filter(Boolean);
-    expect(shown.slice(0, 3)).toEqual(["did the tasks panel land?", "also remind me", "via Discord/paramount · DM"]);
+    expect(shown.slice(0, 3)).toEqual(["did the tasks panel land?", "also remind me", "via Discord/paramount | DM"]);
     expect(notificationLabel(state.messages[0] as Extract<Message, { role: "user" }>)).toBeNull();
   });
 
@@ -937,9 +937,9 @@ describe("the owner's own relayed messages", () => {
     };
     expect(bubble("[message]\n[attachment:1] voice-message.ogg")[0]).toBe("🎤 voice message");
     expect(bubble("[message]\n[attachment:1] IMG_1181.png")[0]).toBe("📎 IMG_1181.png");
-    expect(bubble("explain this\n[attachment:1] image.png")).toEqual(["explain this", "📎 image.png", "via Discord/paramount · DM"]);
+    expect(bubble("explain this\n[attachment:1] image.png")).toEqual(["explain this", "📎 image.png", "via Discord/paramount | DM"]);
     expect(bubble("[message]")[0]).toBe("📎 attachment");
-    expect(bubble("🎤 so I was thinking\nabout the panel")).toEqual(["🎤 so I was thinking", "about the panel", "via Discord/paramount · DM"]);
+    expect(bubble("🎤 so I was thinking\nabout the panel")).toEqual(["🎤 so I was thinking", "about the panel", "via Discord/paramount | DM"]);
   });
 });
 
