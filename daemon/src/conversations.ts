@@ -3037,6 +3037,11 @@ function parentConversationIdOf(id: string): string | null {
   return summaries.get(id)?.parentConversationId ?? null;
 }
 
+/** Whether a conversation has an owner chat's shape (top level, not an app), read without loading it. */
+export function hasOwnerChatShape(id: string): boolean {
+  return hasConversation(id) && ownerChatShape(id, parentConversationIdOf(id));
+}
+
 function ownerChatSummaryField(id: string, enabled: boolean): { ownerChat?: true } {
   return enabled && ownerChatShape(id, parentConversationIdOf(id)) ? { ownerChat: true } : {};
 }

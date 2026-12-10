@@ -16,6 +16,6 @@ test("real asynchronous admission, queues, compaction, rewrites and cancellation
   const output = child.stdout.toString() + child.stderr.toString();
   expect(child.exitCode, output).toBe(0);
   expect(output).toContain("0 fail");
-  expect(output).toContain("12 pass");
-  // A child process running every case, each with its own limit: 12 x 5 s would be the budget in place.
+  expect(output).toContain("13 pass");
+  // A child process running every case, each with its own limit: 13 x 5 s would be the budget in place.
 }, 30_000);

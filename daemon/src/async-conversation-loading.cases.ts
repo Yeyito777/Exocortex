@@ -191,3 +191,15 @@ test("cold sidebar mutations, clones and undo do not hydrate canonical archives"
   convStore.markDirty(id, "messages");
   convStore.flush(id);
 });
+
+test("a cold owner chat opens for a client that sizes its window by the chat", async () => {
+  const { createHandler } = await import("./handler");
+  const id = seed();
+  const sent: Array<Record<string, unknown>> = [];
+  const handle = createHandler({ ...server(), sendTo: (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, subscribe() {}, unsubscribe() {} } as never);
+  const client = { capabilities: new Set<string>(["history-block-pagination"]) };
+  await handle(client as never, { type: "load_conversation", convId: id, viewport: { rows: 40, cols: 50, folded: true, chat: true } });
+  expect(sent.find(event => event.type === "error")).toBeUndefined();
+  expect(sent[0]).toMatchObject({ type: "conversation_loaded", convId: id });
+  expect(convStore.getCached(id)).toBeUndefined();
+});

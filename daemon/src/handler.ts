@@ -1,5 +1,5 @@
 import { fastModeServiceTier, isFastMode, runsOwnAgentLoop, type FastMode } from "@exocortex/shared/messages";
-import { forgetClientPresence, ownerChatPrompt, qualifiesForOwnerChat, setClientPresence } from "./owner-chat";
+import { forgetClientPresence, ownerChatEnabled, ownerChatPrompt, setClientPresence } from "./owner-chat";
 import { daybreakSelectionError } from "./providers/registry";
 /**
  * Command handler for exocortexd.
@@ -1312,7 +1312,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // A byte-budgeted client's viewport sizes the window in rendered rows.
     if (viewport && windowOptions.byteBudget !== undefined) {
       // A client that shows owner chats as the chat sends chat for every open; only an owner chat is shown so.
-      windowOptions.viewport = viewport.chat && !qualifiesForOwnerChat(convId, convStore.get(convId))
+      windowOptions.viewport = viewport.chat && !(ownerChatEnabled() && convStore.hasOwnerChatShape(convId))
         ? { ...viewport, chat: false }
         : viewport;
       if (viewport.folded) windowOptions.isOwnSubagent = convStore.ownSubagentTest(convId);
