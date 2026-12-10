@@ -29,7 +29,8 @@ import { loadSidebarFolderViewPreference } from "./sidebar/folderview";
 import type { VimState } from "./vim";
 import { createVimState } from "./vim";
 import type { HistoryCursor } from "./historycursor";
-import type { UnconfirmedSend } from "./sendecho";
+import type { FailedSend, UnconfirmedSend } from "./sendecho";
+import type { ChatNewBelow } from "./chatnewbelow";
 import { createHistoryCursor } from "./historycursor";
 import type { SearchDirection } from "./search";
 import type { UndoState } from "./undo";
@@ -298,6 +299,8 @@ export interface RenderState {
   scrollOffset: number;
   /** TUI-local per-conversation position memory and response-scroll policy. */
   conversationScroll: ConversationScrollState;
+  /** Chat view: messages to him that landed below while he reads further up (chatnewbelow.ts). */
+  chatNewBelow: ChatNewBelow | null;
   /** Whether each provider currently has configured credentials. */
   authByProvider: Record<ProviderId, boolean>;
   /** Rich auth metadata for each provider, reported by the daemon. */
@@ -444,11 +447,12 @@ export interface RenderState {
   /** Messages queued for delivery at a specific timing. */
   queuedMessages: QueuedMessage[];
   /**
-   * Messages sent from the chat view that the daemon refused: their bubbles
-   * stay where they were, marked not delivered, until the next send in that
-   * conversation (the text goes back to an empty prompt to retry).
+   * Messages the daemon refused in the chat view: each is a local entry in
+   * the history where he sent it (sendecho.ts FailedSend), marked not
+   * delivered, until his next send in that conversation (the text goes back
+   * to the prompt to retry).
    */
-  failedSends: Array<{ convId: string; text: string; images?: ImageAttachment[]; reason: string; restored: boolean }>;
+  failedSends: FailedSend[];
   /** Optimistic unqueues awaiting an authoritative settled snapshot. */
   pendingQueueRemovalIds: Set<string>;
   /** Queued entries the daemon delivers at once (their turn sleeps in Chrono): shown as sent until their echo arrives. */
@@ -901,6 +905,7 @@ export function createInitialState(): RenderState {
     rows: process.stdout.rows || 24,
     scrollOffset: 0,
     conversationScroll: createConversationScrollState(),
+    chatNewBelow: null,
     authByProvider: {
       openai: false,
       deepseek: false,

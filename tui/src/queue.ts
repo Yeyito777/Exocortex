@@ -30,6 +30,7 @@ import { isStreaming } from "./state";
 import { conversationById } from "./sidebar/state";
 import { clearPrompt } from "./promptstate";
 import { queueIdFromRequestId, unqueueIdFromRequestId } from "./request-ids";
+import { noteOwnerSend, recordFailedSend } from "./sendecho";
 
 export const GLOBAL_IDLE_QUEUE_LABEL = "queued: global idle";
 
@@ -205,13 +206,12 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   if (!rejected) return false;
   state.queuedMessages = state.queuedMessages.filter(message => message !== rejected);
   if (!rejected.fromChat) return true;
-  // Shown as delivered in the chat: its bubble stays, marked, and the text returns to an empty prompt.
-  const restored = state.convId === rejected.convId && state.inputBuffer.trim() === "";
-  if (restored) {
+  // Shown as delivered in the chat: its bubble stays where he sent it, marked, and the text returns to an empty prompt.
+  if (state.convId === rejected.convId && state.inputBuffer.trim() === "") {
     state.inputBuffer = rejected.text;
     state.cursorPos = rejected.text.length;
   }
-  state.failedSends = [...state.failedSends, { convId: rejected.convId, text: rejected.text, ...(rejected.images ? { images: rejected.images } : {}), reason, restored }];
+  recordFailedSend(state, { convId: rejected.convId, text: rejected.text, images: rejected.images, reason, at: rejected.createdAt ?? Date.now() });
   return "chat";
 }
 
@@ -346,7 +346,7 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   const queueId = randomUUID();
   const queued: QueuedMessage = { id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(), ...(qp.fromChat ? { fromChat: true as const } : {}) };
   if (images?.length) state.pendingImages = [];
-  if (qp.fromChat) state.failedSends = state.failedSends.filter(failed => failed.convId !== convId);
+  noteOwnerSend(state, convId);
   state.queuedMessages.push(queued);
   noteImmediateQueuedDeliveries(state);
   state.queuePrompt = null;

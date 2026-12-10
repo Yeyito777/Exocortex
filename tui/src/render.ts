@@ -15,6 +15,7 @@ import { chatViewActive, isActiveConversationLoading, type RenderState } from ".
 import type { ImageAttachment, UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
+import { chatNewBelowRow } from "./chatnewbelow";
 import { smoothScrollerFor, type ScrollRect } from "./smoothscroll";
 import { shouldHoldOpeningFrame } from "./historypagination";
 import {
@@ -1954,6 +1955,9 @@ export function render(state: RenderState): boolean {
     vAnchor, vCursor, vStartRow, vEndRow,
     hlFirst, hlLast, searchQuery, lineAnchors,
   );
+  // Chat view, read further up: a message to him landed below.
+  const newBelow = messageAreaHeight > 1 ? chatNewBelowRow(state, chatW) : null;
+  if (newBelow) appendRowWrite(ctx, messageAreaStart + messageAreaHeight - 1, chatCol, ctx.bgLine(newBelow));
 
   // ── Right-hand column: Tasks, Subscriptions, Scratchpad (top-right float, one right edge) ──
   state.layout.taskPanelMaxScroll = taskPanel?.maxScroll ?? 0;

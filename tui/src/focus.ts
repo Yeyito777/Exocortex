@@ -17,7 +17,7 @@ import type { RenderState } from "./state";
 import { focusBtw, offersChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
 import { resolveAction, sidebarTopShortcutIndex } from "./keybinds";
 import { handleChatKey } from "./chat";
-import { preserveViewportAcrossHistoryMutation, toggleSidebarPreservingViewport, toggleToolOutputPreservingViewport } from "./chatscroll";
+import { preserveViewportAcrossViewChange, toggleSidebarPreservingViewport, toggleToolOutputPreservingViewport } from "./chatscroll";
 import {
   focusConversationAt,
   focusConversationById,
@@ -416,7 +416,7 @@ export function handleFocusedKey(
       if (!unfolded && !offersChatView(state)) return { type: "handled" };
       state.unfoldAfterElidedLoad = null;
       state.showToolOutputAfterLoad = false;
-      preserveViewportAcrossHistoryMutation(state, () => {
+      preserveViewportAcrossViewChange(state, () => {
         state.showAllMessages = unfolded ? false : !state.showAllMessages;
         state.showTurnWork = false;
         state.showToolOutput = false;
@@ -440,7 +440,7 @@ export function handleFocusedKey(
         state.unfoldAfterElidedLoad = "turn_work";
         return { type: "handled" };
       }
-      preserveViewportAcrossHistoryMutation(state, () => {
+      preserveViewportAcrossViewChange(state, () => {
         state.showTurnWork = !state.showTurnWork && !state.showToolOutput;
         state.showToolOutput = false;
         // Folded again: the history the unfold dropped above the view comes back.
@@ -462,7 +462,7 @@ export function handleFocusedKey(
         // Collapse, or cancel an expansion still waiting for its bodies.
         state.showToolOutputAfterLoad = false;
         if (state.showToolOutput) {
-          preserveViewportAcrossHistoryMutation(state, () => {
+          preserveViewportAcrossViewChange(state, () => {
             state.showToolOutput = false;
             restoreHistoryAboveView(state);
           });

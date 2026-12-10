@@ -56,7 +56,7 @@ import {
   mergeSnapshotBlocksPreservingLocalDetails,
   subtractLoadedAssistantPrefix,
 } from "./streaming-snapshot";
-import { restoreUnconfirmedSends } from "../sendecho";
+import { restoreFailedSends, restoreUnconfirmedSends } from "../sendecho";
 import type { DaemonActions } from "./types";
 import {
   beginConversationScrollRestore,
@@ -461,6 +461,7 @@ export function handleConversationLoaded(
 
   // A send made while this load was in flight is not in it yet.
   restoreUnconfirmedSends(state, event.convId);
+  restoreFailedSends(state, event.convId);
 
   const preservedToolOutputResult = preservedToolOutputs.size > 0
     ? applyPreservedToolResultOutputs(state, preservedToolOutputs)

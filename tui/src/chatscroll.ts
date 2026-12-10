@@ -193,6 +193,13 @@ function findAnchorRow(index: AnchorIndex, anchor: RenderLineAnchor | undefined)
  * Exact line anchors are preferred. If the exact line vanished (for example,
  * a tool_result line that was just hidden), walk outward to find the nearest
  * still-rendered neighbor so the viewport stays near the same content.
+ *
+ * `sameObjects`: the two renders show the same message objects at another
+ * depth (Chat, Messages, Ctrl+I, Ctrl+Shift+I). The anchor walk then comes
+ * before the content match, whose row distance is the old render's: across a
+ * view that folds hundreds of rows of work it lands far from the place, at the
+ * top or bottom of history. The content match is for a canonical rebuild,
+ * whose new objects no anchor finds.
  */
 function remapRenderedRow(
   oldRow: number,
@@ -201,14 +208,17 @@ function remapRenderedRow(
   newLines: string[],
   newAnchorIndex: AnchorIndex,
   newLineIndex: RenderedLineIndex,
+  sameObjects = false,
 ): number {
   if (oldAnchors.length === 0) return Math.max(0, Math.min(oldRow, newLines.length - 1));
   const clamped = Math.max(0, Math.min(oldRow, oldAnchors.length - 1));
   const exact = findAnchorRow(newAnchorIndex, oldAnchors[clamped]);
   if (exact !== -1) return exact;
 
-  const contentMatch = findRenderedLineRow(clamped, oldLines, newLines, newLineIndex);
-  if (contentMatch !== -1) return contentMatch;
+  if (!sameObjects) {
+    const contentMatch = findRenderedLineRow(clamped, oldLines, newLines, newLineIndex);
+    if (contentMatch !== -1) return contentMatch;
+  }
 
   for (let row = clamped + 1; row < oldAnchors.length; row++) {
     const mapped = findAnchorRow(newAnchorIndex, oldAnchors[row]);
@@ -217,6 +227,10 @@ function remapRenderedRow(
   for (let row = clamped - 1; row >= 0; row--) {
     const mapped = findAnchorRow(newAnchorIndex, oldAnchors[row]);
     if (mapped !== -1) return mapped;
+  }
+  if (sameObjects) {
+    const contentMatch = findRenderedLineRow(clamped, oldLines, newLines, newLineIndex);
+    if (contentMatch !== -1) return contentMatch;
   }
   return Math.max(0, Math.min(clamped, newLines.length - 1));
 }
@@ -232,7 +246,7 @@ export function mapHistoryRow(from: RenderedHistory, to: RenderedHistory, row: n
   const anchors = buildAnchorIndex(to.lineAnchors);
   const exact = findAnchorRow(anchors, from.lineAnchors[row]);
   if (exact !== -1) return { row: exact, exact: true };
-  return { row: remapRenderedRow(row, from.lines, from.lineAnchors, to.lines, anchors, buildRenderedLineIndex(to.lines)), exact: false };
+  return { row: remapRenderedRow(row, from.lines, from.lineAnchors, to.lines, anchors, buildRenderedLineIndex(to.lines), true), exact: false };
 }
 
 /** The history as it renders under Ctrl+I, at the width it is laid out at now. */
@@ -378,6 +392,16 @@ export function preserveViewportAcrossHistoryMutation(state: RenderState, mutate
   preserveViewportAcrossHistoryMutationFromRow(state, mutate, (oldViewStart) => oldViewStart);
 }
 
+/**
+ * Switch the view's depth (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeping the place:
+ * a top row or cursor in work the new view folds away lands on the nearest
+ * row it still shows, after it (else before it).
+ */
+export function preserveViewportAcrossViewChange(state: RenderState, mutate: () => void): void {
+  markRelayout(state);
+  preserveViewportAcrossHistoryMutationFromRow(state, mutate, (oldViewStart) => oldViewStart, false, true);
+}
+
 type HistoryMutationViewportAnchor = (
   oldViewStart: number,
   oldRender: Pick<ReturnType<typeof buildMessageLines>, "lines" | "lineAnchors">,
@@ -389,6 +413,7 @@ function preserveViewportAcrossHistoryMutationFromRow(
   mutate: () => void,
   selectViewportAnchorRow: HistoryMutationViewportAnchor,
   useRenderedHistory = false,
+  sameObjects = false,
 ): void {
   const { messageAreaHeight } = state.layout;
   if (messageAreaHeight <= 0) {
@@ -428,6 +453,7 @@ function preserveViewportAcrossHistoryMutationFromRow(
       newRender.lines,
       newAnchorIndex,
       newLineIndex,
+      sameObjects,
     );
     const newViewStart = newViewportAnchorRow - oldViewportAnchorOffset;
     state.scrollOffset = getScrollOffsetForViewStart(newRender.lines.length, messageAreaHeight, newViewStart);
@@ -435,11 +461,11 @@ function preserveViewportAcrossHistoryMutationFromRow(
 
   state.historyCursor = {
     ...state.historyCursor,
-    row: remapRenderedRow(oldCursorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
+    row: remapRenderedRow(oldCursorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex, sameObjects),
   };
   state.historyVisualAnchor = {
     ...state.historyVisualAnchor,
-    row: remapRenderedRow(oldVisualAnchorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex),
+    row: remapRenderedRow(oldVisualAnchorRow, oldRender.lines, oldRender.lineAnchors, newRender.lines, newAnchorIndex, newLineIndex, sameObjects),
   };
 
   // Prime render caches so the next frame doesn't apply the generic
@@ -506,7 +532,7 @@ export function preserveViewportAcrossTurnEnd(state: RenderState, mutate: () => 
 
 /** Toggle tool output while preserving the user's semantic position in history. */
 export function toggleToolOutputPreservingViewport(state: RenderState): void {
-  preserveViewportAcrossHistoryMutation(state, () => {
+  preserveViewportAcrossViewChange(state, () => {
     state.showToolOutput = !state.showToolOutput;
   });
 }

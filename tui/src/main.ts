@@ -85,7 +85,7 @@ import {
   removeNewConversationQueuedMessage,
   removeQueuedMessageByReference,
 } from "./queue";
-import { noteResentDirectSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { noteOwnerSend, noteResentDirectSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
 import {
   applyOptimisticEditMessageUnwind,
   cancelEditMessage,
@@ -106,6 +106,7 @@ import { editItemLooksLikePendingVoiceSubmission, pendingVoicePreviewTextsMatch,
 import { startReplayConversation } from "./replay";
 import { startManualCompaction } from "./compact";
 import { chatPingsFor, runStreamFinishedPing, shouldPingForStreamCompletion } from "./ping";
+import { noteChatMessageBelow } from "./chatnewbelow";
 import { stripStartupLaunchEcho } from "./startupinput";
 import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverChanged } from "./activitypanel";
 import { hasInProgressModelWork } from "./taskvisibility";
@@ -955,6 +956,7 @@ function onDaemonEvent(event: Event): void {
   // reply (even with queued quiet turns after it) or a sent message, never at
   // the end of the quiet work a chain carried on with (docs/owner-chat.md).
   const chatPings = event.type === "conversation_updated" && chatPingsFor(event.summary, state);
+  if (event.type === "conversation_updated") noteChatMessageBelow(state, event);
   if (event.type === "conversation_updated" && chatPings && event.ownerReply === true) {
     renderImmediately();
     runStreamFinishedPing({
@@ -1509,6 +1511,7 @@ function handleSubmit(): void {
       const convId = state.convId ?? generateClientConversationId();
       const folderId = state.draftFolderId;
       const waitTarget = inlineCommands.queue;
+      noteOwnerSend(state, state.convId);
       const queued = enqueueGlobalIdleMessage(state, convId, messageText, images, queueingDraftConversation ? {
         target: "new-conversation",
         ...newConversationSelection(state),
@@ -1649,6 +1652,7 @@ function confirmPendingVoiceQueuePrompt(): boolean {
 
   if (state.convId && isStreaming(state)) {
     const queueId = randomUUID();
+    noteOwnerSend(state, state.convId);
     state.queuedMessages.push({ id: queueId, optimistic: true, convId: state.convId, text: messageText, timing, images, source: "daemon", createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}) });
     noteImmediateQueuedDeliveries(state);
     clearPrompt(state);
@@ -1706,6 +1710,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   }
 
   const startedAt = options.startedAt ?? Date.now();
+  noteOwnerSend(state, state.convId);
   let echo: UserMessage;
   if (options.echoMessage) {
     echo = options.echoMessage;
@@ -1806,8 +1811,9 @@ function submitPendingVoiceTranscription(
   };
   const queueTiming = options.queueTiming ?? (state.convId && isStreaming(state) ? streamingSendTiming() : undefined);
   const queuedMessage = queueTiming && state.convId
-    ? { convId: state.convId, text: placeholderText, timing: queueTiming, images }
+    ? { convId: state.convId, text: placeholderText, timing: queueTiming, images, ...(chatViewActive(state) ? { fromChat: true as const } : {}) }
     : undefined;
+  noteOwnerSend(state, state.convId);
   if (queuedMessage) {
     state.queuedMessages.push(queuedMessage);
   } else {

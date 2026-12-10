@@ -215,9 +215,24 @@ Four depths, each a superset of the one before:
   turn"): it steers into the running turn at its next boundary, so a quiet
   turn it joins becomes his reply. Flip that one constant to "message-end" to
   have it wait and start the next turn instead. A turn asleep in a long Chrono
-  call is woken either way, as before. If the daemon refuses it, the bubble stays,
-  marked `✗ not delivered: <reason>`, and the text returns to an empty prompt.
-  Ctrl+O's view keeps the queue rows, their timing and the choice.
+  call is woken either way, as before. Ctrl+O's view keeps the queue rows,
+  their timing and the choice.
+- Chat view, a send the daemon refuses (idle or mid-turn, typed or voice): his
+  bubble stays where he sent it, marked `✗ not delivered: <reason>`, and the
+  text goes back to the prompt (mid-turn only into an empty one). It is a
+  client-only entry in the history at the time he sent it (`sendecho.ts`
+  `FailedSend`), so the reply that lands later and his next messages come
+  after it, and a history snapshot puts it back in the same place. His next
+  send in that conversation removes it (a resend replaces it).
+- Any send (every view) goes to the newest message, as in a messaging app.
+- Chat view, scrolled up: each message to him that lands below (a reply, a
+  sent message: the same events that ping) is counted in one accent row over
+  the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`
+  (`chatnewbelow.ts`). It goes when he reaches the bottom.
+- Switching views (Ctrl+O, Ctrl+I, Ctrl+Shift+I) keeps the place: a top row
+  or cursor in work the new view folds away lands on the nearest row it
+  still shows, after it, else before it (`chatscroll.ts`
+  `preserveViewportAcrossViewChange`).
 - Only conversations whose summary has `ownerChat: true` (top-level, not an
   app's, owner chat on) open as a chat. Elsewhere Ctrl+O only folds the work
   and detailed views back. A conversation he starts is a chat from its first

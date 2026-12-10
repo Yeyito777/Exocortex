@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, type RenderState } from "./state";
-import { createPendingAI, type Message, type MessageMetadata } from "./messages";
+import { createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
 import { handleFocusedKey } from "./focus";
 import { beginOptimisticConversation } from "./events/conversations";
 import { parseInput } from "./input";
@@ -12,9 +12,11 @@ import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from 
 import type { ClientPresenceCommand } from "./protocol";
 import { olderHistoryDue } from "./historypagination";
 import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
-import { queueRequestId } from "./request-ids";
+import { queueRequestId, turnRequestId } from "./request-ids";
+import { noteOwnerSend, restoreFailedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
 import { chatPingsFor } from "./ping";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
+import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -415,6 +417,63 @@ describe("the chat view", () => {
   });
 });
 
+describe("switching views keeps the place", () => {
+  /** Owner exchanges with long quiet runs of work between them. */
+  function longDay(): RenderState {
+    const state = chatState();
+    for (let block = 1; block <= 4; block++) {
+      state.messages.push(user(`owner message #${block}`), reply(`answer #${block}`, true));
+      for (let quiet = 1; quiet <= 6; quiet++) {
+        state.messages.push(wake(`quiet b${block} q${quiet}`), {
+          role: "assistant",
+          blocks: [
+            { type: "text", text: `Checking ${quiet}` },
+            { type: "tool_call", toolCallId: `t${block}-${quiet}`, toolName: "bash", input: { command: "true" }, summary: "true" },
+            { type: "tool_result", toolCallId: `t${block}-${quiet}`, toolName: "bash", output: "ok", isError: false },
+            { type: "text", text: `quiet result for quiet b${block} q${quiet}` },
+          ],
+          metadata: meta(1_000, { ownerReply: false }),
+        });
+      }
+    }
+    state.messages.push(user("owner message #5"), reply("answer #5", true));
+    state.layout.messageAreaHeight = 10;
+    return state;
+  }
+  const lines = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+  /** Scroll so the first row showing `text` is the top row. */
+  function topAt(state: RenderState, text: string): void {
+    const all = lines(state);
+    state.layout.totalLines = all.length;
+    const row = all.findIndex(line => line.includes(text));
+    state.scrollOffset = all.length - state.layout.messageAreaHeight - row;
+  }
+  function topRow(state: RenderState): string {
+    const all = lines(state);
+    const start = Math.max(0, all.length - state.layout.messageAreaHeight - state.scrollOffset);
+    return all.slice(start).find(line => line.trim() !== "") ?? "";
+  }
+
+  test("leaving the work view from inside quiet work opens the chat at the next message it shows", () => {
+    const state = longDay();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    topAt(state, "quiet result for quiet b2 q3");
+    state.historyCursor = { row: lines(state).findIndex(line => line.includes("quiet result for quiet b2 q3")), col: 0 };
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    expect(chatViewActive(state)).toBe(true);
+    expect(topRow(state)).toContain("owner message #3");
+    // The cursor too: on the message, or the blank row that leads it.
+    expect(lines(state).slice(state.historyCursor.row, state.historyCursor.row + 2).join("\n")).toContain("owner message #3");
+
+    // Ctrl+O from the work view folds back the same way.
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    topAt(state, "quiet result for quiet b3 q5");
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    expect(chatViewActive(state)).toBe(true);
+    expect(topRow(state)).toContain("owner message #4");
+  });
+});
+
 describe("presence", () => {
   test("focus reports parse apart from Ctrl+I", () => {
     expect(parseInput("\x1b[I")).toEqual([{ type: "focus-in" }]);
@@ -569,7 +628,7 @@ describe("sending while a turn runs", () => {
     expect(t).toBeLessThan(done);
   });
 
-  test("a refused message stays on its bubble, marked, and goes back to an empty prompt", () => {
+  test("a refused message stays where he sent it, marked, and goes back to an empty prompt", () => {
     const state = running();
     openQueuePrompt(state, "book the Copa one");
     state.queuePrompt!.selection = CHAT_SEND_TIMING;
@@ -579,16 +638,60 @@ describe("sending while a turn runs", () => {
     expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "queue full")).toBe("chat");
     expect(state.queuedMessages).toEqual([]);
     expect(state.inputBuffer).toBe("book the Copa one");
+    let chat = rows(state);
+    let bubble = chat.findIndex(row => row.includes("book the Copa one"));
+    expect(chat[bubble + 1]?.trim()).toBe("✗ not delivered: queue full");
+    // Above the Working row, after what he sent before.
+    expect(bubble).toBeGreaterThan(chat.findIndex(row => row.includes("and the flights?")));
+    expect(chat.at(-1)).toMatch(/^  . Working · \ds$/);
+
+    // The reply lands after it, and a history snapshot keeps it there.
+    state.messages.push(reply("Flights are booked.", true, state.pendingAI!.metadata!.startedAt));
+    (state.messages.at(-1)!.metadata as MessageMetadata).endedAt = Date.now() + 5_000;
+    state.pendingAI = null;
+    const canonical = state.messages.filter(message => message.role !== "system");
+    state.messages = canonical;
+    restoreFailedSends(state, state.convId!);
+    chat = rows(state);
+    bubble = chat.findIndex(row => row.includes("book the Copa one"));
+    expect(bubble).toBeGreaterThan(chat.findIndex(row => row.includes("and the flights?")));
+    expect(bubble).toBeLessThan(chat.findIndex(row => row.includes("Flights are booked.")));
+
+    // His next send, idle this time, clears it; a voice or typed send goes through the same step.
+    state.inputBuffer = "";
+    noteOwnerSend(state, state.convId);
+    expect(state.failedSends).toEqual([]);
+    expect(shows(state, "book the Copa one")).toBe(false);
+  });
+
+  test("a refused send while idle is the same bubble, in place, not a red line under the reply", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true));
+    const startedAt = Date.now();
+    const echo: UserMessage = { role: "user", text: "book the Copa one", metadata: { ...meta(startedAt), endedAt: startedAt, tokens: 0 } };
+    state.messages.push(echo);
+    state.pendingAI = createPendingAI(startedAt, MODEL);
+    trackDirectSend(state, state.convId!, echo);
+    expect(settleRejectedDirectSend(state, {}, turnRequestId(startedAt, 1), "provider unavailable")).toBe("chat");
+    expect(state.inputBuffer).toBe("book the Copa one");
     const chat = rows(state);
     const bubble = chat.findIndex(row => row.includes("book the Copa one"));
-    expect(chat[bubble + 1]?.trim()).toBe("✗ not delivered: queue full · back in the prompt");
+    expect(bubble).toBeGreaterThan(chat.findIndex(row => row.includes("hello")));
+    expect(chat[bubble + 1]?.trim()).toBe("✗ not delivered: provider unavailable");
+    expect(chat.some(row => row.includes("Message not sent"))).toBe(false);
+    // Another refusal replaces it rather than stacking.
+    noteOwnerSend(state, state.convId);
+    expect(rows(state).filter(row => row.includes("not delivered"))).toHaveLength(0);
+  });
 
-    // The next send clears it.
-    state.inputBuffer = "";
-    openQueuePrompt(state, "retry");
+  test("sending while scrolled up goes to the newest message", () => {
+    const state = running();
+    state.scrollOffset = 40;
+    openQueuePrompt(state, "book the Copa one");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     confirmQueueMessage(state);
-    expect(state.failedSends).toEqual([]);
+    expect(state.scrollOffset).toBe(0);
   });
 
   test("outside the chat a refusal settles as before: the row goes and the caller says so", () => {
@@ -599,6 +702,48 @@ describe("sending while a turn runs", () => {
     if (result.action !== "queue") throw new Error("not queued");
     expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "nope")).toBe(true);
     expect(state.failedSends).toEqual([]);
+  });
+});
+
+describe("a message to him below while he reads further up", () => {
+  const update = (state: RenderState, extra: { ownerReply?: boolean; ownerMessage?: boolean }) =>
+    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ...extra });
+
+  test("one accent row counts what landed below, with no key hint, and goes at the bottom", () => {
+    const state = chatState();
+    state.messages.push(...day());
+    update(state, { ownerReply: true });
+    expect(chatNewBelowRow(state, 60)).toBeNull();
+
+    state.scrollOffset = 12;
+    update(state, { ownerReply: true });
+    expect(stripAnsi(chatNewBelowRow(state, 60)!).trim()).toBe("↓ 1 new message");
+    update(state, { ownerMessage: true });
+    // A quiet turn's end is not a message to him.
+    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } });
+    const row = chatNewBelowRow(state, 60)!;
+    expect(stripAnsi(row).trim()).toBe("↓ 2 new messages");
+    expect(stripAnsi(row)).toHaveLength(60);
+
+    // Ctrl+O's view counts nothing and shows nothing.
+    state.showAllMessages = true;
+    expect(chatNewBelowRow(state, 60)).toBeNull();
+    state.showAllMessages = false;
+
+    state.scrollOffset = 0;
+    expect(chatNewBelowRow(state, 60)).toBeNull();
+    state.scrollOffset = 12;
+    expect(chatNewBelowRow(state, 60)).toBeNull();
+  });
+
+  test("another conversation's message, or one left behind, shows nothing here", () => {
+    const state = chatState();
+    state.scrollOffset = 5;
+    noteChatMessageBelow(state, { summary: { id: "elsewhere", ownerChat: true }, ownerReply: true });
+    expect(chatNewBelowRow(state, 60)).toBeNull();
+    update(state, { ownerReply: true });
+    state.convId = "other";
+    expect(chatNewBelowRow(state, 60)).toBeNull();
   });
 });
 

@@ -114,6 +114,7 @@ import { mathImageLayout, type HistoryImageLayout } from "./historyimages";
 import { mathImageGeneration } from "./mathimages";
 import type { LinkSpan } from "./links";
 import { isDeliveringQueuedMessage, isNewConversationQueuedMessage, queuedMessagesInDisplayOrder, queueTimingLabel } from "./queue";
+import { FAILED_SEND_KIND, failedSendFor } from "./sendecho";
 
 export { wordWrap, type WrapResult } from "./textwrap";
 
@@ -1145,6 +1146,17 @@ export function buildMessageLines(
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
       pushSentMessage(msg, () => sentWorkStartedAt(messages, messageIndex));
+    } else if (msg.role === "system" && msg.metadata?.kind === FAILED_SEND_KIND) {
+      // His message the daemon refused (sendecho.ts): his bubble where he sent it, marked.
+      const failed = failedSendFor(state, msg);
+      if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
+      const contentStart = lines.length;
+      pushBlock(msg, "user_content", renderUserMessageCached(msg, msg.text, availableWidth, failed?.images, theme.userBg));
+      const contentEnd = lines.length;
+      pushLine(rightAlignedErrorLabel(`✗ not delivered: ${failed?.reason ?? "refused"}`, availableWidth), msg, "automation_label");
+      pushImages(pastedImages(msg, failed?.images, state.convId), "user_image");
+      pushLine("", msg, "user_margin_bottom");
+      pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && msg.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) {
       pushLine("", msg, "compaction_margin_top");
       const contentStart = lines.length;
@@ -1388,17 +1400,6 @@ export function buildMessageLines(
     }
     // Timing label — right-aligned, muted italic
     if (timingLabel) pushLine(rightAlignedProvenanceLabel(timingLabel, availableWidth), qm, "queued_label");
-  }
-
-  // Chat view: messages the daemon refused stay on screen as he wrote them, marked.
-  if (chatView) {
-    for (const failed of state.failedSends) {
-      if (failed.convId !== state.convId) continue;
-      if (!followsBubble()) pushLine("", failed, "queued_margin_top");
-      const rendered = renderUserMessageCached(failed, failed.text, availableWidth, failed.images, theme.userBg);
-      for (let i = 0; i < rendered.lines.length; i++) pushLine(rendered.lines[i]!, failed, "queued_content", i);
-      pushLine(rightAlignedErrorLabel(`✗ not delivered: ${failed.reason || "refused"}${failed.restored ? " · back in the prompt" : ""}`, availableWidth), failed, "queued_label");
-    }
   }
 
   return {

@@ -17,7 +17,7 @@ import { findAllCaseInsensitiveMatchStarts, findCaseInsensitiveMatches, findNext
 import { getViewportByWidth, padRightToWidth } from "./textwidth";
 import { resetPending } from "./vim/types";
 import { activeHistorySurface } from "./historysurface";
-import { historyWithTurnWork, mapHistoryRow, preserveViewportAcrossHistoryMutation } from "./chatscroll";
+import { historyWithTurnWork, mapHistoryRow, preserveViewportAcrossViewChange } from "./chatscroll";
 import { saveTurnWorkPreference } from "./diagnostics";
 import { hasElidedBlocks } from "./events/elided-blocks";
 
@@ -100,7 +100,7 @@ function showFoldedMatch(state: RenderState, query: string, cursor: { row: numbe
   const match = findNextMatch(fullIndex.buffer, query, rowColToPos(fullIndex, from, cursor.col), direction);
   if (match == null) return false;
   if (mapHistoryRow(full, folded, posToRowCol(fullIndex, match).row).exact) return false;
-  preserveViewportAcrossHistoryMutation(state, () => {
+  preserveViewportAcrossViewChange(state, () => {
     state.showTurnWork = true;
   });
   saveTurnWorkPreference(true);

@@ -22,12 +22,13 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { ImageAttachment, UserMessage } from "./messages";
+import type { ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
 import type { Command } from "./protocol";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
-import { clearPendingAI } from "./state";
+import { chatViewActive, clearPendingAI } from "./state";
 import { turnRequestStartedAt } from "./request-ids";
+import { markScrollIntent } from "./smoothscroll";
 
 export interface UnconfirmedSend {
   convId: string;
@@ -42,6 +43,17 @@ export const UNCONFIRMED_SEND_TTL_MS = 60_000;
 
 /** The daemon's answer when a turn was already running at admission. */
 export const ALREADY_STREAMING = "Already streaming";
+
+/**
+ * He sent a message (typed, voice, from the chat or the queue prompt): like a
+ * messaging app, the view goes to the newest message, and what the daemon
+ * refused before in that conversation goes (the send retried or replaced it).
+ */
+export function noteOwnerSend(state: RenderState, convId: string | null): void {
+  markScrollIntent(state);
+  state.scrollOffset = 0;
+  if (convId) clearFailedSends(state, convId);
+}
 
 export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, now = Date.now()): void {
   const startedAt = message.metadata?.startedAt;
@@ -170,7 +182,7 @@ export function settleRejectedDirectSend(
   daemon: QueueRejectedSendActions,
   reqId: string | undefined,
   message: string,
-): "queued" | "restored" | null {
+): "queued" | "restored" | "chat" | null {
   const send = takeRejectedDirectSend(state, reqId);
   if (!send) return null;
   const { text, images } = send.message;
@@ -181,5 +193,90 @@ export function settleRejectedDirectSend(
     return "queued";
   }
   restoreToPrompt(state, send.message);
-  return "restored";
+  if (!chatViewActive(state) || send.convId !== state.convId) return "restored";
+  // The chat keeps his bubble where he sent it, marked, as for a send while a turn runs.
+  recordFailedSend(state, { convId: send.convId, text, images, reason: message, at: send.startedAt });
+  return "chat";
+}
+
+// ── Refused sends in the chat ─────────────────────────────────────
+
+/** A local history entry: his message the daemon refused, shown where he sent it. */
+export const FAILED_SEND_KIND = "failed_send";
+
+/**
+ * His message the daemon refused, in the chat view (docs/owner-chat.md): a
+ * client-only entry in the history at the time he sent it, so the reply that
+ * lands later and his next messages come after it, as in a messaging app. A
+ * history snapshot (which never has it) gets it back at the same place.
+ */
+export interface FailedSend {
+  convId: string;
+  /** When he sent it. */
+  at: number;
+  reason: string;
+  images?: ImageAttachment[];
+  /** The entry in the history. */
+  message: SystemMessage;
+}
+
+export function failedSendFor(state: Pick<RenderState, "failedSends">, message: Message): FailedSend | undefined {
+  if (message.role !== "system" || message.metadata?.kind !== FAILED_SEND_KIND) return undefined;
+  return state.failedSends.find(failed => failed.message === message);
+}
+
+/** When a history entry happened, for placing a refused send among them; null when it doesn't say. */
+function happenedAt(message: Message): number | null {
+  const metadata = message.metadata;
+  if (!metadata) return null;
+  // A reply lands when it ends; one still running ends after anything sent now.
+  if (message.role === "assistant") return metadata.endedAt ?? Number.POSITIVE_INFINITY;
+  return metadata.startedAt;
+}
+
+function insertFailedSend(state: RenderState, failed: FailedSend): void {
+  let index = state.messages.length;
+  while (index > 0) {
+    const previous = state.messages[index - 1]!;
+    if (previous.role === "system_instructions") break;
+    const at = happenedAt(previous);
+    if (at !== null && at <= failed.at) break;
+    index--;
+  }
+  state.messages.splice(index, 0, failed.message);
+}
+
+export function recordFailedSend(
+  state: RenderState,
+  send: { convId: string; text: string; images?: ImageAttachment[]; reason: string; at: number },
+): FailedSend {
+  const failed: FailedSend = {
+    convId: send.convId,
+    at: send.at,
+    reason: send.reason || "refused",
+    ...(send.images?.length ? { images: send.images } : {}),
+    message: {
+      role: "system",
+      text: send.text,
+      metadata: { kind: FAILED_SEND_KIND, startedAt: send.at, endedAt: send.at, model: "", tokens: 0 },
+      localOnly: true,
+    },
+  };
+  if (send.convId === state.convId) insertFailedSend(state, failed);
+  state.failedSends = [...state.failedSends, failed];
+  return failed;
+}
+
+/** A snapshot replaced the history: the refused sends of this conversation go back where they were. */
+export function restoreFailedSends(state: RenderState, convId: string): void {
+  for (const failed of state.failedSends) {
+    if (failed.convId === convId && !state.messages.includes(failed.message)) insertFailedSend(state, failed);
+  }
+}
+
+export function clearFailedSends(state: RenderState, convId: string): void {
+  if (!state.failedSends.some(failed => failed.convId === convId)) return;
+  const cleared = new Set(state.failedSends.filter(failed => failed.convId === convId).map(failed => failed.message));
+  state.failedSends = state.failedSends.filter(failed => failed.convId !== convId);
+  state.messages = state.messages.filter(message => !cleared.has(message as SystemMessage));
 }

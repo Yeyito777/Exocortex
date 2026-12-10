@@ -70,7 +70,7 @@ import type { DaemonActions } from "./events/types";
 import { accountsMayHaveChanged, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
 import { failBtwRequest, handleBtwEvent } from "./btw/events";
 import { noteImmediateQueuedDeliveries, settleRejectedQueueRequest } from "./queue";
-import { confirmDirectSendRequest, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
+import { confirmDirectSendRequest, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
 import { formatChronoResult } from "./chronoschedule";
 import { turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
@@ -196,7 +196,8 @@ export function handleEvent(
       failBtwRequest(state, event.reqId, event.message);
       // A rejected send never stays on screen looking sent.
       const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message);
-      if (rejectedSend === "queued") break;
+      // Sent from the chat: its bubble stays where he sent it, marked not delivered.
+      if (rejectedSend === "queued" || rejectedSend === "chat") break;
       if (rejectedSend === "restored") {
         pushSystemMessage(state, `✗ Message not sent: ${event.message}. It is back in the prompt.`, theme.error);
         break;
@@ -543,6 +544,7 @@ export function handleEvent(
         }
         // A send the daemon has not seen yet is not in this snapshot.
         restoreUnconfirmedSends(state, event.convId);
+        restoreFailedSends(state, event.convId);
         // A call-status/history refresh can race a locally echoed direct send.
         // If pagination preserves that optimistic row while the incoming window
         // already contains its canonical replacement, keep the rightmost
