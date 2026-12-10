@@ -288,3 +288,20 @@ export function externalToolsTrashDir(): string {
 export function worktreeName(): string | null {
   return detectWorktree();
 }
+
+/**
+ * True only for the install's own daemon: the checkout's default config dir,
+ * not a linked worktree and not a test process. Anything else (a demo or e2e
+ * daemon on a private EXOCORTEX_CONFIG_DIR, a worktree daemon) is secondary
+ * and must not take over shared resources such as supervised tool daemons.
+ */
+export function isPrimaryInstance(): boolean {
+  return !isTestProcess()
+    && resolve(CONFIG_DIR) === resolve(DEFAULT_CONFIG_DIR)
+    && detectWorktree() === null;
+}
+
+/** Stable identity of this daemon instance across its restarts: its runtime dir. */
+export function instanceIdentity(): string {
+  return resolve(runtimeDir());
+}

@@ -8,7 +8,7 @@
 
 import { mkdirSync } from "fs";
 import { join } from "path";
-import { externalToolsDir as getExternalToolsDir, repoRoot, worktreeName } from "@exocortex/shared/paths";
+import { externalToolsDir as getExternalToolsDir, isPrimaryInstance, repoRoot } from "@exocortex/shared/paths";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import type { ExternalToolStyle } from "@exocortex/shared/messages";
 import { log } from "./log";
@@ -43,17 +43,20 @@ let onToolsUpdate: (() => void) | undefined;
 const daemonSupervisor = new ExternalToolDaemonSupervisor(setExternalNotificationToolOnline);
 
 /**
- * Linked worktrees share the canonical external-tools directories through
- * symlinks. Starting another supervisor there makes dev/test instances fight
- * the main daemon over the same PID files, sockets, and authenticated sessions.
+ * Supervised tool daemons talk to the owner's real accounts, and their PID
+ * files live in the shared external-tools directories (linked worktrees reach
+ * main's through symlinks; a demo daemon run from the main checkout on a
+ * private EXOCORTEX_CONFIG_DIR reaches them directly). Only the install's
+ * primary instance runs them; a secondary one (worktree, demo, e2e or test
+ * daemon) leaves them to it unless EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=1.
  */
 export function shouldSuperviseExternalToolDaemons(
-  linkedWorktree: string | null = worktreeName(),
+  primary: boolean = isPrimaryInstance(),
   override = process.env.EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS,
 ): boolean {
   if (override === "1") return true;
   if (override === "0") return false;
-  return linkedWorktree === null;
+  return primary;
 }
 
 function updatePath(loadedTools: LoadedTool[]): void {
@@ -130,7 +133,7 @@ export function initExternalTools(onUpdate?: () => void): void {
   if (daemonTools.length > 0 && daemonSupervisionEnabled) {
     log("info", `external-tools: supervising ${daemonTools.length} daemon(s): ${daemonTools.map((tool) => tool.manifest.name).join(", ")}`);
   } else if (daemonTools.length > 0) {
-    log("info", `external-tools: linked worktree instance — leaving ${daemonTools.length} shared daemon(s) to the main instance`);
+    log("info", `external-tools: secondary instance — leaving ${daemonTools.length} shared daemon(s) to the primary one (EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=1 opts in)`);
   }
 
   // Watch for changes. Keep watches shallow so tool runtime artifacts
@@ -167,7 +170,7 @@ export async function stopExternalToolsAsync(): Promise<void> {
 export async function manageExternalToolDaemon(toolName: string, action: ExternalToolDaemonAction): Promise<ExternalToolDaemonStatus> {
   if (!daemonSupervisionEnabled) {
     throw new Error(
-      `External-tool daemon management is disabled in linked worktree instances; use the main Exocortex instance`
+      `External-tool daemon management is disabled in secondary instances (worktree, demo, test daemons); use the primary Exocortex instance or set EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=1`
     );
   }
   return await daemonSupervisor.manage(toolName, action);

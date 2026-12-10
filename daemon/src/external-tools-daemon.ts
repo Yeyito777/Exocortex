@@ -1,9 +1,12 @@
-import { closeSync, mkdirSync, openSync } from "fs";
+import { closeSync, mkdirSync, openSync, readFileSync } from "fs";
 import { spawn, type ChildProcess } from "child_process";
 import { log } from "./log";
+import { isPrimaryInstance } from "@exocortex/shared/paths";
 import {
   buildDaemonSpawnSpec,
   clearDaemonPidFile,
+  currentDaemonOwner,
+  type DaemonOwner,
   getDaemonStatePaths,
   killProcessGroup,
   reapStaleManagedDaemonPid,
@@ -22,11 +25,38 @@ interface ManagedDaemon {
   lastStartTime: number;
   stopping: boolean;
   starting: boolean;
+  /** Another live exocortexd instance runs this tool's daemon; we leave it be. */
+  foreignOwner: DaemonOwner | null;
 }
 
 /** Restart backoff schedule (ms). Resets after 5 min of stable uptime. */
 const BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
 const BACKOFF_RESET_MS = 5 * 60_000;
+/** How often the primary instance looks again at a daemon another instance runs. */
+const FOREIGN_RECHECK_MS = 60_000;
+/** A clean exit this soon after start is usually "another copy is already running". */
+const QUICK_EXIT_MS = 15_000;
+
+function lastLogLine(logPath: string): string | null {
+  try {
+    const text = readFileSync(logPath, "utf-8");
+    const lines = text.slice(-4096).split("\n").map((line) => line.trim()).filter(Boolean);
+    const last = lines.at(-1);
+    return last ? (last.length > 300 ? `${last.slice(0, 300)}…` : last) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface DaemonSupervisorOptions {
+  /** Identity recorded in pid files and compared when reaping. Default: this process. */
+  owner?: DaemonOwner;
+  /**
+   * Keep checking a daemon another instance runs and take it over once that
+   * instance lets go. Default: the primary instance does; a secondary gives up.
+   */
+  recheckForeign?: boolean;
+}
 
 function daemonSignature(daemon: ManifestDaemon | undefined): string {
   return JSON.stringify(daemon ?? null);
@@ -44,7 +74,25 @@ export class ExternalToolDaemonSupervisor {
   private readonly daemons = new Map<string, ManagedDaemon>();
   private tools: LoadedTool[] = [];
 
-  constructor(private readonly onRunningChange?: (toolName: string, running: boolean) => void) {}
+  private ownerIdentity: DaemonOwner | null;
+  private readonly recheckForeign: boolean | undefined;
+
+  constructor(
+    private readonly onRunningChange?: (toolName: string, running: boolean) => void,
+    options: DaemonSupervisorOptions = {},
+  ) {
+    this.ownerIdentity = options.owner ?? null;
+    this.recheckForeign = options.recheckForeign;
+  }
+
+  private get owner(): DaemonOwner {
+    this.ownerIdentity ??= currentDaemonOwner();
+    return this.ownerIdentity;
+  }
+
+  private get shouldRecheckForeign(): boolean {
+    return this.recheckForeign ?? isPrimaryInstance();
+  }
 
   get count(): number {
     return this.daemons.size;
@@ -111,7 +159,9 @@ export class ExternalToolDaemonSupervisor {
           action,
           wasRunning
             ? `Supervised daemon '${toolName}' is running${before?.child?.pid ? ` (pid ${before.child.pid})` : ""}`
-            : `Supervised daemon '${toolName}' is not running`,
+            : before?.foreignOwner
+              ? this.foreignMessage(toolName, before.foreignOwner)
+              : `Supervised daemon '${toolName}' is not running`,
           tool,
         );
 
@@ -121,14 +171,7 @@ export class ExternalToolDaemonSupervisor {
         if (wasRunning) {
           return this.buildStatus(toolName, action, `Supervised daemon '${toolName}' is already running`, tool);
         }
-        return this.buildStatus(
-          toolName,
-          action,
-          this.daemons.get(toolName)?.child?.pid
-            ? `Started supervised daemon '${toolName}' (pid ${this.daemons.get(toolName)?.child?.pid})`
-            : `Requested start for supervised daemon '${toolName}'`,
-          tool,
-        );
+        return this.buildStatus(toolName, action, this.startMessage(toolName, "Started", "start"), tool);
 
       case "stop":
         if (!this.daemons.has(toolName)) {
@@ -144,15 +187,19 @@ export class ExternalToolDaemonSupervisor {
         }
         await this.startToolDaemon(tool);
         await this.waitForDaemonStateToSettle(toolName);
-        return this.buildStatus(
-          toolName,
-          action,
-          this.daemons.get(toolName)?.child?.pid
-            ? `Restarted supervised daemon '${toolName}' (pid ${this.daemons.get(toolName)?.child?.pid})`
-            : `Requested restart for supervised daemon '${toolName}'`,
-          tool,
-        );
+        return this.buildStatus(toolName, action, this.startMessage(toolName, "Restarted", "restart"), tool);
     }
+  }
+
+  private foreignMessage(toolName: string, owner: DaemonOwner): string {
+    return `Supervised daemon '${toolName}' is run by another exocortexd (instance ${owner.instance}, pid ${owner.pid}); not starting a second copy`;
+  }
+
+  private startMessage(toolName: string, done: string, verb: string): string {
+    const managed = this.daemons.get(toolName);
+    if (managed?.child?.pid) return `${done} supervised daemon '${toolName}' (pid ${managed.child.pid})`;
+    if (managed?.foreignOwner) return this.foreignMessage(toolName, managed.foreignOwner);
+    return `Requested ${verb} for supervised daemon '${toolName}'`;
   }
 
   stopAll(): Promise<void> {
@@ -161,6 +208,7 @@ export class ExternalToolDaemonSupervisor {
   }
 
   private spawnDaemonProcess(managed: ManagedDaemon): void {
+    if (managed.child) return; // never a second copy of our own daemon
     const spec = buildDaemonSpawnSpec(managed.config.command);
     if (!spec) {
       log("warn", `external-tools: empty daemon command for '${managed.toolName}'`);
@@ -185,7 +233,7 @@ export class ExternalToolDaemonSupervisor {
       managed.lastStartTime = Date.now();
 
       if (child.pid) {
-        writeDaemonPidFile(managed.toolDir, child.pid);
+        writeDaemonPidFile(managed.toolDir, child.pid, this.owner);
       }
 
       log("info", `external-tools: started daemon '${managed.toolName}' (pid ${child.pid})`);
@@ -193,25 +241,28 @@ export class ExternalToolDaemonSupervisor {
 
       child.on("error", (err) => {
         log("warn", `external-tools: daemon '${managed.toolName}' spawn error: ${err.message}`);
+        if (managed.child !== child) return;
         managed.child = null;
-        clearDaemonPidFile(managed.toolDir);
+        if (child.pid) clearDaemonPidFile(managed.toolDir, child.pid);
         this.onRunningChange?.(managed.toolName, false);
         this.scheduleDaemonRestart(managed);
       });
 
       child.on("exit", (code, signal) => {
         const exitedPid = child.pid;
-        managed.child = null;
-        clearDaemonPidFile(managed.toolDir);
-        this.onRunningChange?.(managed.toolName, false);
+        const current = managed.child === child;
+        if (current) managed.child = null;
+        if (exitedPid) clearDaemonPidFile(managed.toolDir, exitedPid);
+        if (current) this.onRunningChange?.(managed.toolName, false);
 
-        if (managed.stopping) return;
+        if (managed.stopping || !current) return;
 
         log("warn", `external-tools: daemon '${managed.toolName}' exited (code=${code}, signal=${signal})`);
 
         const policy = managed.config.restart ?? "on-failure";
         const shouldRestart =
           policy === "always" || (policy === "on-failure" && code !== 0);
+        if (!shouldRestart) this.logLeftStopped(managed, code, signal, policy);
 
         // A shell/package-manager wrapper can exit while descendants in its
         // detached process group keep running. Clean the whole group before a
@@ -230,13 +281,30 @@ export class ExternalToolDaemonSupervisor {
     }
   }
 
+  /**
+   * A daemon its restart policy leaves down must not be down silently: say so,
+   * with the last line it logged, and flag the usual cause of a quick clean
+   * exit (another copy, e.g. one some other instance started, already runs).
+   */
+  private logLeftStopped(managed: ManagedDaemon, code: number | null, signal: NodeJS.Signals | null, policy: string): void {
+    const uptimeMs = Date.now() - managed.lastStartTime;
+    const quickClean = code === 0 && uptimeMs < QUICK_EXIT_MS;
+    const last = lastLogLine(getDaemonStatePaths(managed.toolDir).logPath);
+    log(
+      "warn",
+      `external-tools: daemon '${managed.toolName}' is left stopped: exited (code=${code}, signal=${signal}) after ${(uptimeMs / 1000).toFixed(1)}s and restart policy '${policy}' does not restart it`
+        + (quickClean ? "; a clean exit this soon usually means another copy is already running" : "")
+        + (last ? `; its last log line: ${last}` : "")
+        + `; start it with manage_external_tool_daemon`,
+    );
+  }
+
   private trySpawnDaemonProcess(managed: ManagedDaemon): void {
     try {
       this.spawnDaemonProcess(managed);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       managed.child = null;
-      clearDaemonPidFile(managed.toolDir);
       this.onRunningChange?.(managed.toolName, false);
       log("warn", `external-tools: failed to start daemon '${managed.toolName}': ${msg}`);
       if (!managed.stopping) {
@@ -257,11 +325,45 @@ export class ExternalToolDaemonSupervisor {
 
     log("info", `external-tools: restarting daemon '${managed.toolName}' in ${delay / 1000}s (attempt ${managed.restartCount})`);
 
+    this.scheduleLaunch(managed, delay);
+  }
+
+  private scheduleLaunch(managed: ManagedDaemon, delay: number): void {
+    if (managed.restartTimer) clearTimeout(managed.restartTimer);
     managed.restartTimer = setTimeout(() => {
       managed.restartTimer = null;
-      if (!managed.stopping) this.trySpawnDaemonProcess(managed);
+      if (!managed.stopping) void this.launch(managed);
     }, delay);
     managed.restartTimer.unref?.();
+  }
+
+  /** Reap our own stale copy, defer to another live instance's, or spawn. */
+  private async launch(managed: ManagedDaemon): Promise<void> {
+    if (managed.child || managed.starting || managed.stopping) return;
+    managed.starting = true;
+    try {
+      const stale = await reapStaleManagedDaemonPid(managed.toolDir, managed.toolName, this.owner);
+      if (managed.stopping || managed.child) return;
+      if (stale.kind === "foreign") {
+        if (!managed.foreignOwner) {
+          log(
+            "warn",
+            `external-tools: daemon '${managed.toolName}' (pid ${stale.pid}) is supervised by another live exocortexd (instance ${stale.owner.instance}, pid ${stale.owner.pid}); leaving it alone`
+              + (this.shouldRecheckForeign ? " and taking over once it lets go" : ""),
+          );
+        }
+        managed.foreignOwner = stale.owner;
+        if (this.shouldRecheckForeign) this.scheduleLaunch(managed, FOREIGN_RECHECK_MS);
+        return;
+      }
+      if (managed.foreignOwner) {
+        log("info", `external-tools: daemon '${managed.toolName}' is no longer run by another instance; starting it here`);
+        managed.foreignOwner = null;
+      }
+      this.trySpawnDaemonProcess(managed);
+    } finally {
+      managed.starting = false;
+    }
   }
 
   private async startToolDaemon(tool: LoadedTool): Promise<void> {
@@ -281,6 +383,7 @@ export class ExternalToolDaemonSupervisor {
         lastStartTime: 0,
         stopping: false,
         starting: false,
+        foreignOwner: null,
       };
       this.daemons.set(tool.manifest.name, managed);
     } else {
@@ -289,15 +392,17 @@ export class ExternalToolDaemonSupervisor {
       managed.stopping = false;
     }
 
-    managed.starting = true;
+    // A manual start replaces a pending backoff restart; left armed, that
+    // timer would later start a second copy beside this one.
+    if (managed.restartTimer) {
+      clearTimeout(managed.restartTimer);
+      managed.restartTimer = null;
+    }
+
     try {
-      await reapStaleManagedDaemonPid(managed.toolDir, managed.toolName);
-      if (!managed.stopping) {
-        this.trySpawnDaemonProcess(managed);
-      }
+      await this.launch(managed);
     } finally {
-      managed.starting = false;
-      if (managed.stopping && !managed.child) {
+      if (managed.stopping && !managed.child && this.daemons.get(tool.manifest.name) === managed) {
         this.daemons.delete(tool.manifest.name);
       }
     }
@@ -315,7 +420,6 @@ export class ExternalToolDaemonSupervisor {
     }
 
     if (!managed.child || !managed.child.pid) {
-      clearDaemonPidFile(managed.toolDir);
       this.daemons.delete(name);
       this.onRunningChange?.(name, false);
       return Promise.resolve();
@@ -330,7 +434,7 @@ export class ExternalToolDaemonSupervisor {
         if (settled) return;
         settled = true;
         managed.child = null;
-        clearDaemonPidFile(managed.toolDir);
+        clearDaemonPidFile(managed.toolDir, pid);
         this.daemons.delete(name);
         this.onRunningChange?.(name, false);
         resolve();

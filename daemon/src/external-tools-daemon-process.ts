@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
+import { instanceIdentity } from "@exocortex/shared/paths";
 import { log } from "./log";
 
 export function buildDaemonSpawnSpec(command: string): { cmd: string; args: string[] } | null {
@@ -40,13 +41,61 @@ export function rotateDaemonLog(logPath: string, limit = DAEMON_LOG_LIMIT_BYTES)
   }
 }
 
-export function clearDaemonPidFile(toolDir: string): void {
+/**
+ * Remove the tool's pid file. With `pid`, only when it still records that pid:
+ * the file may meanwhile name a copy another start (or another instance) owns.
+ */
+export function clearDaemonPidFile(toolDir: string, pid?: number): void {
   const { pidPath } = getDaemonStatePaths(toolDir);
+  if (pid !== undefined && readDaemonPidFile(toolDir)?.pid !== pid) return;
   try {
     unlinkSync(pidPath);
   } catch {
     // already gone / best-effort cleanup
   }
+}
+
+/**
+ * The exocortexd that started a supervised daemon. `instance` names the
+ * daemon instance across its restarts (its runtime dir, unique per config dir
+ * and worktree); `pid` is that run's process.
+ */
+export interface DaemonOwner {
+  instance: string;
+  pid: number;
+}
+
+export function currentDaemonOwner(): DaemonOwner {
+  return { instance: instanceIdentity(), pid: process.pid };
+}
+
+export interface DaemonPidRecord {
+  pid: number;
+  /** Null for files written before owners were recorded. */
+  owner: DaemonOwner | null;
+}
+
+/** service.pid: the daemon's pid on the first line, its owner as JSON on the second. */
+export function readDaemonPidFile(toolDir: string): DaemonPidRecord | null {
+  const { pidPath } = getDaemonStatePaths(toolDir);
+  let lines: string[];
+  try {
+    lines = readFileSync(pidPath, "utf-8").split("\n");
+  } catch {
+    return null;
+  }
+  const pid = Number.parseInt(lines[0]?.trim() ?? "", 10);
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  let owner: DaemonOwner | null = null;
+  try {
+    const parsed = JSON.parse(lines[1] ?? "") as { owner?: Partial<DaemonOwner> };
+    if (typeof parsed.owner?.instance === "string" && Number.isInteger(parsed.owner.pid)) {
+      owner = { instance: parsed.owner.instance, pid: parsed.owner.pid as number };
+    }
+  } catch {
+    // legacy pid-only file
+  }
+  return { pid, owner };
 }
 
 function resolveExistingPath(path: string): string {
@@ -57,10 +106,80 @@ function resolveExistingPath(path: string): string {
   }
 }
 
-export function writeDaemonPidFile(toolDir: string, pid: number): void {
+export function writeDaemonPidFile(toolDir: string, pid: number, owner: DaemonOwner = currentDaemonOwner()): void {
   const { configDir, pidPath } = getDaemonStatePaths(toolDir);
   mkdirSync(configDir, { recursive: true });
-  writeFileSync(pidPath, `${pid}\n`);
+  writeFileSync(pidPath, `${pid}\n${JSON.stringify({ owner })}\n`);
+}
+
+/** What the reaper may learn about a process; /proc on Linux, null where unknown. */
+export interface ProcessProbe {
+  alive(pid: number): boolean;
+  parentPid(pid: number): number | null;
+  commandLine(pid: number): string[] | null;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export const procProbe: ProcessProbe = {
+  alive: processAlive,
+  parentPid(pid) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf-8");
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).trim().split(/\s+/);
+      const ppid = Number.parseInt(fields[1] ?? "", 10); // state, ppid
+      return Number.isInteger(ppid) ? ppid : null;
+    } catch {
+      return null;
+    }
+  },
+  commandLine(pid) {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf-8").split("\0").filter(Boolean);
+    } catch {
+      return null;
+    }
+  },
+};
+
+/** An exocortexd: labelled `exocortexd-…` (scripts/setup/run-daemon.sh) or running daemon/src/main.ts. */
+export function looksLikeExocortexd(args: string[]): boolean {
+  return Boolean(args[0]?.startsWith("exocortexd")) || args.some((arg) => /(^|\/)daemon\/src\/main\.ts$/.test(arg));
+}
+
+/**
+ * The live exocortexd of ANOTHER instance that owns the daemon recorded in a
+ * pid file, or null when it is ours, an orphan or gone. Supervised daemons are
+ * direct children of their exocortexd, so where the parent is known (Linux) it
+ * decides: a live exocortexd parent other than this process owns it. Elsewhere
+ * the recorded owner decides. A previous run of this same instance never owns
+ * it: after a crash or restart its stale children are still reaped.
+ */
+export function findForeignDaemonOwner(
+  record: DaemonPidRecord,
+  self: DaemonOwner,
+  probe: ProcessProbe = procProbe,
+): DaemonOwner | null {
+  if (!probe.alive(record.pid)) return null;
+  if (record.owner?.instance === self.instance) return null;
+
+  const ppid = probe.parentPid(record.pid);
+  if (ppid !== null) {
+    if (ppid === self.pid || ppid <= 1) return null;
+    const args = probe.commandLine(ppid);
+    if (!args || !looksLikeExocortexd(args)) return null;
+    return record.owner?.pid === ppid ? record.owner : { instance: "(unrecorded)", pid: ppid };
+  }
+
+  if (!record.owner || record.owner.pid === self.pid) return null;
+  return probe.alive(record.owner.pid) ? record.owner : null;
 }
 
 export function isLikelyManagedDaemonPid(pid: number, toolDir: string): boolean {
@@ -153,24 +272,42 @@ export function killProcessGroup(pid: number, label: string, timings: KillProces
   });
 }
 
-export async function reapStaleManagedDaemonPid(toolDir: string, toolName: string): Promise<boolean> {
+export type StaleDaemonOutcome =
+  | { kind: "none" }
+  | { kind: "reaped"; pid: number }
+  | { kind: "foreign"; pid: number; owner: DaemonOwner };
+
+/**
+ * Before starting a tool's daemon: reap a stale copy left by a previous run of
+ * this instance, but never one another live exocortexd instance supervises
+ * (its pid file shares the tool dir); that one is reported as foreign and left
+ * alone, pid file included.
+ */
+export async function reapStaleManagedDaemonPid(
+  toolDir: string,
+  toolName: string,
+  self: DaemonOwner = currentDaemonOwner(),
+  probe: ProcessProbe = procProbe,
+): Promise<StaleDaemonOutcome> {
   const { pidPath } = getDaemonStatePaths(toolDir);
-  if (!existsSync(pidPath)) return false;
+  if (!existsSync(pidPath)) return { kind: "none" };
 
-  let pid: number | null = null;
-  try {
-    pid = Number.parseInt(readFileSync(pidPath, "utf-8").trim(), 10);
-  } catch {
-    // Treat unreadable/corrupt files as stale.
+  const record = readDaemonPidFile(toolDir);
+  if (!record) {
+    clearDaemonPidFile(toolDir); // unreadable/corrupt
+    return { kind: "none" };
   }
 
-  if (!pid || !isLikelyManagedDaemonPid(pid, toolDir)) {
-    clearDaemonPidFile(toolDir);
-    return false;
+  const owner = findForeignDaemonOwner(record, self, probe);
+  if (owner) return { kind: "foreign", pid: record.pid, owner };
+
+  if (!isLikelyManagedDaemonPid(record.pid, toolDir)) {
+    clearDaemonPidFile(toolDir, record.pid);
+    return { kind: "none" };
   }
 
-  log("warn", `external-tools: reaping stale daemon '${toolName}' from previous exocortexd run (pgid ${pid})`);
-  await killProcessGroup(pid, `stale daemon '${toolName}'`);
-  clearDaemonPidFile(toolDir);
-  return true;
+  log("warn", `external-tools: reaping stale daemon '${toolName}' from previous exocortexd run (pgid ${record.pid})`);
+  await killProcessGroup(record.pid, `stale daemon '${toolName}'`);
+  clearDaemonPidFile(toolDir, record.pid);
+  return { kind: "reaped", pid: record.pid };
 }

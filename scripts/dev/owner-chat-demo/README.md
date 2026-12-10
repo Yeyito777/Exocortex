@@ -28,7 +28,8 @@ Views: before `default`, `ctrl-o`, `ctrl-i`; after `chat`, `messages` (Ctrl+O),
   `send_user_message` calls with their `sent_message` entries
   (`sentMessageEntry`, the one place that shape lives). Paramount is pinned and
   marked unread in both (the TUI opens on it, so the mark clears on view).
-- `daemon.sh`: the worktree's daemon on a private `EXOCORTEX_CONFIG_DIR` with an
+- `daemon.sh`: the worktree's daemon on a private `EXOCORTEX_CONFIG_DIR` (no
+  supervised tool daemons, `EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=0`) with an
   empty `secrets/` (no borrowed marker) and a cleared environment, so no
   real login is reachable (anthropic=✗); stopped by its recorded PID only.
 - `capture.ts`: text frames in a pty that answers like his st (adapted from

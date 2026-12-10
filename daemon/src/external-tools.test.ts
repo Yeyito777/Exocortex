@@ -3,7 +3,7 @@ import { spawn } from "child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { repoRoot } from "@exocortex/shared/paths";
+import { isPrimaryInstance, repoRoot, runtimeDir, worktreeName } from "@exocortex/shared/paths";
 import type { LoadedTool, Manifest } from "./external-tools";
 import {
   buildDaemonSpawnSpec,
@@ -17,7 +17,14 @@ import {
   shouldSuperviseExternalToolDaemons,
 } from "./external-tools";
 import { ExternalToolDaemonSupervisor } from "./external-tools-daemon";
-import { rotateDaemonLog } from "./external-tools-daemon-process";
+import {
+  findForeignDaemonOwner,
+  readDaemonPidFile,
+  rotateDaemonLog,
+  writeDaemonPidFile,
+  type DaemonOwner,
+  type ProcessProbe,
+} from "./external-tools-daemon-process";
 
 function makeTool(overrides: {
   manifest?: Partial<Manifest>;
@@ -113,17 +120,39 @@ describe("buildDaemonSpawnSpec", () => {
 });
 
 describe("external-tool daemon supervision scope", () => {
-  test("main instance supervises daemons by default", () => {
-    expect(shouldSuperviseExternalToolDaemons(null, undefined)).toBe(true);
+  test("the primary instance supervises daemons by default", () => {
+    expect(shouldSuperviseExternalToolDaemons(true, undefined)).toBe(true);
   });
 
-  test("linked worktrees leave shared daemons to the main instance", () => {
-    expect(shouldSuperviseExternalToolDaemons("feature-preview", undefined)).toBe(false);
+  test("a secondary instance leaves shared daemons to the primary one", () => {
+    expect(shouldSuperviseExternalToolDaemons(false, undefined)).toBe(false);
   });
 
   test("explicit environment override wins", () => {
-    expect(shouldSuperviseExternalToolDaemons("feature-preview", "1")).toBe(true);
-    expect(shouldSuperviseExternalToolDaemons(null, "0")).toBe(false);
+    expect(shouldSuperviseExternalToolDaemons(false, "1")).toBe(true);
+    expect(shouldSuperviseExternalToolDaemons(true, "0")).toBe(false);
+  });
+
+  test("a daemon on a private config dir is secondary even from the main checkout", () => {
+    // Dec 10 2026: a demo daemon run from the main checkout with its own
+    // EXOCORTEX_CONFIG_DIR (not a linked worktree) took over the owner's
+    // cal/discord/gmail/twitter/whatsapp daemons.
+    const probe = (configDir: string) => {
+      const env: Record<string, string> = { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", EXOCORTEX_CONFIG_DIR: configDir };
+      const result = Bun.spawnSync(["bun", "-e", `import { isPrimaryInstance } from ${JSON.stringify(join(repoRoot(), "shared/src/paths.ts"))}; process.stdout.write(String(isPrimaryInstance()))`], { env });
+      return result.stdout.toString().trim();
+    };
+    const privateConfig = mkdtempSync(join(tmpdir(), "exo-private-config-"));
+    try {
+      expect(probe(privateConfig)).toBe("false");
+      // The checkout's own config dir is primary unless this is a linked worktree.
+      expect(probe(join(repoRoot(), "config"))).toBe(String(worktreeName() === null));
+    } finally {
+      rmSync(privateConfig, { recursive: true, force: true });
+    }
+    // Test processes are never primary.
+    expect(isPrimaryInstance()).toBe(false);
+    expect(shouldSuperviseExternalToolDaemons()).toBe(false);
   });
 });
 
@@ -163,7 +192,7 @@ describe("managed daemon state", () => {
     writeFileSync(pidPath, `${pid}\n`);
 
     try {
-      expect(await reapStaleManagedDaemonPid(root, "discord")).toBe(true);
+      expect(await reapStaleManagedDaemonPid(root, "discord")).toEqual({ kind: "reaped", pid });
       expect(existsSync(pidPath)).toBe(false);
       await waitForPidExit(pid);
     } finally {
@@ -233,6 +262,259 @@ describe("managed daemon state", () => {
       const descendantPid = Number.parseInt(readFileSync(childPidPath, "utf-8").trim(), 10);
       await waitForPidExit(descendantPid, 2_000);
       expect(() => process.kill(descendantPid, 0)).toThrow();
+    } finally {
+      await supervisor.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+const SELF: DaemonOwner = { instance: "/tmp/exo-test-instances/self/runtime", pid: process.pid };
+const OTHER_INSTANCE = "/tmp/exo-test-instances/demo/runtime";
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A stand-in for another exocortexd: labelled like one (argv[0] exocortexd-…),
+ * it starts a detached daemon in `root` (its own process group, cwd root, its
+ * direct child) and either stays alive or exits at once, orphaning it.
+ */
+async function spawnFakeExocortexd(root: string, stay: boolean): Promise<{ ownerPid: number; daemonPid: number }> {
+  writeFileSync(join(root, "fake-exocortexd.sh"), [
+    "setsid sleep 30 &",
+    'echo $! > "$PWD/fake-daemon.pid"',
+    stay ? "wait" : "exit 0",
+  ].join("\n"));
+  const owner = spawn("bash", ["-c", "exec -a exocortexd-test:fake bash fake-exocortexd.sh"], { cwd: root, stdio: "ignore", detached: true });
+  if (!owner.pid) throw new Error("failed to spawn fake exocortexd");
+  const pidFile = join(root, "fake-daemon.pid");
+  const deadline = Date.now() + 3_000;
+  while (!existsSync(pidFile) || !readFileSync(pidFile, "utf-8").trim()) {
+    if (Date.now() > deadline) throw new Error("fake exocortexd never started its daemon");
+    await Bun.sleep(10);
+  }
+  const daemonPid = Number.parseInt(readFileSync(pidFile, "utf-8").trim(), 10);
+  // setsid execs into sleep; wait until it leads its own group in root.
+  for (let i = 0; i < 200 && !isLikelyManagedDaemonPid(daemonPid, root); i++) await Bun.sleep(10);
+  if (!stay) await waitForPidExit(owner.pid);
+  return { ownerPid: owner.pid, daemonPid };
+}
+
+async function killFake(root: string, fake: { ownerPid: number; daemonPid: number } | null): Promise<void> {
+  if (fake) {
+    try { process.kill(-fake.daemonPid, "SIGKILL"); } catch { /* gone */ }
+    try { process.kill(-fake.ownerPid, "SIGKILL"); } catch { /* gone */ }
+    try { await waitForPidExit(fake.daemonPid); } catch { /* best-effort */ }
+  }
+  rmSync(root, { recursive: true, force: true });
+}
+
+describe("supervised daemon ownership", () => {
+  test("pid files record the owning instance", () => {
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-owner-file-"));
+    try {
+      writeDaemonPidFile(root, 4242, SELF);
+      expect(readDaemonPidFile(root)).toEqual({ pid: 4242, owner: SELF });
+      writeFileSync(getDaemonStatePaths(root).pidPath, "4243\n");
+      expect(readDaemonPidFile(root)).toEqual({ pid: 4243, owner: null });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("never reaps a daemon another live instance supervises", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-foreign-"));
+    let fake: { ownerPid: number; daemonPid: number } | null = null;
+    try {
+      fake = await spawnFakeExocortexd(root, true);
+      writeDaemonPidFile(root, fake.daemonPid, { instance: OTHER_INSTANCE, pid: fake.ownerPid });
+
+      const outcome = await reapStaleManagedDaemonPid(root, "cal", SELF);
+      expect(outcome).toEqual({ kind: "foreign", pid: fake.daemonPid, owner: { instance: OTHER_INSTANCE, pid: fake.ownerPid } });
+      await Bun.sleep(100);
+      expect(isAlive(fake.daemonPid)).toBe(true);
+      expect(readDaemonPidFile(root)?.pid).toBe(fake.daemonPid);
+    } finally {
+      await killFake(root, fake);
+    }
+  });
+
+  test("a legacy pid-only file still protects a daemon whose live parent is another exocortexd", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-foreign-legacy-"));
+    let fake: { ownerPid: number; daemonPid: number } | null = null;
+    try {
+      fake = await spawnFakeExocortexd(root, true);
+      mkdirSync(getDaemonStatePaths(root).configDir, { recursive: true });
+      writeFileSync(getDaemonStatePaths(root).pidPath, `${fake.daemonPid}\n`);
+
+      const outcome = await reapStaleManagedDaemonPid(root, "cal", SELF);
+      expect(outcome.kind).toBe("foreign");
+      await Bun.sleep(100);
+      expect(isAlive(fake.daemonPid)).toBe(true);
+    } finally {
+      await killFake(root, fake);
+    }
+  });
+
+  test("still reaps stale daemons a previous run of the same instance left", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-same-instance-"));
+    let fake: { ownerPid: number; daemonPid: number } | null = null;
+    try {
+      fake = await spawnFakeExocortexd(root, false); // the previous run crashed
+      writeDaemonPidFile(root, fake.daemonPid, { instance: SELF.instance, pid: fake.ownerPid });
+
+      expect(await reapStaleManagedDaemonPid(root, "cal", SELF)).toEqual({ kind: "reaped", pid: fake.daemonPid });
+      await waitForPidExit(fake.daemonPid);
+      expect(existsSync(getDaemonStatePaths(root).pidPath)).toBe(false);
+    } finally {
+      await killFake(root, fake);
+    }
+  });
+
+  test("reaps an orphan whose other-instance owner is gone", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-orphan-"));
+    let fake: { ownerPid: number; daemonPid: number } | null = null;
+    try {
+      fake = await spawnFakeExocortexd(root, false);
+      writeDaemonPidFile(root, fake.daemonPid, { instance: OTHER_INSTANCE, pid: fake.ownerPid });
+
+      expect(await reapStaleManagedDaemonPid(root, "cal", SELF)).toEqual({ kind: "reaped", pid: fake.daemonPid });
+      await waitForPidExit(fake.daemonPid);
+    } finally {
+      await killFake(root, fake);
+    }
+  });
+
+  test("without process parents (macOS), the recorded live owner decides", () => {
+    const alive = new Set([100, 200]);
+    const probe: ProcessProbe = { alive: (pid) => alive.has(pid), parentPid: () => null, commandLine: () => null };
+    const other = { instance: OTHER_INSTANCE, pid: 200 };
+    expect(findForeignDaemonOwner({ pid: 100, owner: other }, SELF, probe)).toEqual(other);
+    expect(findForeignDaemonOwner({ pid: 100, owner: { instance: OTHER_INSTANCE, pid: 300 } }, SELF, probe)).toBeNull();
+    expect(findForeignDaemonOwner({ pid: 100, owner: { instance: SELF.instance, pid: 200 } }, SELF, probe)).toBeNull();
+    expect(findForeignDaemonOwner({ pid: 100, owner: null }, SELF, probe)).toBeNull();
+    expect(findForeignDaemonOwner({ pid: 999, owner: other }, SELF, probe)).toBeNull();
+  });
+
+  test("the supervisor leaves another instance's daemon running and does not start a second copy", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-supervisor-foreign-"));
+    let fake: { ownerPid: number; daemonPid: number } | null = null;
+    const startedMarker = join(root, "second-copy-started");
+    const supervisor = new ExternalToolDaemonSupervisor(undefined, { owner: SELF, recheckForeign: false });
+    try {
+      fake = await spawnFakeExocortexd(root, true);
+      writeDaemonPidFile(root, fake.daemonPid, { instance: OTHER_INSTANCE, pid: fake.ownerPid });
+      const tool = makeTool({
+        toolDir: root,
+        manifest: { name: "cal", daemon: { command: `touch "${startedMarker}"; exec sleep 30` } },
+      });
+      supervisor.setInitialTools([tool]);
+      const status = await supervisor.manage("cal", "start");
+
+      expect(status.running).toBe(false);
+      expect(status.message).toContain("another exocortexd");
+      await Bun.sleep(200);
+      expect(isAlive(fake.daemonPid)).toBe(true);
+      expect(existsSync(startedMarker)).toBe(false);
+      expect(readDaemonPidFile(root)).toEqual({ pid: fake.daemonPid, owner: { instance: OTHER_INSTANCE, pid: fake.ownerPid } });
+
+      // Stopping our (non-running) entry must not touch the other instance's daemon or its pid file.
+      await supervisor.manage("cal", "stop");
+      expect(isAlive(fake.daemonPid)).toBe(true);
+      expect(readDaemonPidFile(root)?.pid).toBe(fake.daemonPid);
+    } finally {
+      await supervisor.stopAll();
+      await killFake(root, fake);
+    }
+  });
+
+  test("the supervisor records itself as the owner of daemons it starts", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-supervisor-owner-"));
+    const supervisor = new ExternalToolDaemonSupervisor(undefined, { owner: SELF });
+    try {
+      supervisor.setInitialTools([makeTool({ toolDir: root, manifest: { name: "cal", daemon: { command: "sleep 30" } } })]);
+      const status = await supervisor.manage("cal", "start");
+      expect(status.running).toBe(true);
+      expect(readDaemonPidFile(root)).toEqual({ pid: status.pid!, owner: SELF });
+    } finally {
+      await supervisor.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("supervisor start vs a pending restart", () => {
+  test("a manual start cancels the pending backoff restart instead of racing it", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-start-race-"));
+    // Run 1 crashes (exit 1, so a 1 s backoff restart is pending). Any later
+    // run takes a lock and stays up; a run that finds the lock taken exits 1
+    // as "already running", like cald.
+    writeFileSync(join(root, "run.sh"), [
+      "n=$(cat runs 2>/dev/null || echo 0); echo $((n+1)) > runs",
+      '[ "$n" -eq 0 ] && exit 1',
+      "mkdir lock 2>/dev/null || { echo already running; exit 1; }",
+      "exec sleep 30",
+    ].join("\n"));
+    const command = "bash run.sh";
+    const supervisor = new ExternalToolDaemonSupervisor(undefined, { owner: SELF });
+    try {
+      supervisor.setInitialTools([makeTool({ toolDir: root, manifest: { name: "cal", daemon: { command } } })]);
+      supervisor.startConfiguredDaemons();
+      const runs = () => { try { return Number.parseInt(readFileSync(join(root, "runs"), "utf-8"), 10); } catch { return 0; } };
+      const deadline = Date.now() + 3_000;
+      while ((runs() < 1 || (await supervisor.manage("cal", "status")).running) && Date.now() < deadline) await Bun.sleep(10);
+      await Bun.sleep(100); // the crash's backoff restart is now armed
+
+      const started = await supervisor.manage("cal", "start");
+      expect(started.running).toBe(true);
+      const pid = started.pid!;
+
+      await Bun.sleep(1_600); // past the 1 s backoff
+      const status = await supervisor.manage("cal", "status");
+      expect(runs()).toBe(2);
+      expect(status.running).toBe(true);
+      expect(status.pid).toBe(pid);
+      expect(isAlive(pid)).toBe(true);
+    } finally {
+      await supervisor.stopAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("supervisor exits its policy leaves down", () => {
+  test("a quick clean exit is logged as left stopped, with the daemon's last log line", async () => {
+    if (process.platform !== "linux") return;
+    const root = mkdtempSync(join(tmpdir(), "exo-daemon-clean-exit-"));
+    const supervisor = new ExternalToolDaemonSupervisor(undefined, { owner: SELF });
+    const logFile = join(runtimeDir(), "exocortex.log");
+    try {
+      supervisor.setInitialTools([makeTool({
+        toolDir: root,
+        manifest: { name: "twitter-clean-exit", daemon: { command: "echo 'notify daemon already running (pid 4242)'; exit 0" } },
+      })]);
+      supervisor.startConfiguredDaemons();
+      const read = () => { try { return readFileSync(logFile, "utf-8"); } catch { return ""; } };
+      const deadline = Date.now() + 3_000;
+      while (!read().includes("'twitter-clean-exit' is left stopped") && Date.now() < deadline) await Bun.sleep(20);
+      const line = read().split("\n").find((entry) => entry.includes("'twitter-clean-exit' is left stopped")) ?? "";
+      expect(line).toContain("restart policy 'on-failure'");
+      expect(line).toContain("another copy is already running");
+      expect(line).toContain("notify daemon already running (pid 4242)");
     } finally {
       await supervisor.stopAll();
       rmSync(root, { recursive: true, force: true });

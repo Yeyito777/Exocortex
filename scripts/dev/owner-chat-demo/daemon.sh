@@ -14,8 +14,9 @@ LOG="$CFG/demo-daemon.log"
 
 clean_env() {
   # DEMO_DEEPSEEK_KEY (live.sh): a made-up key for the fake model, never a real one from the environment.
+  # EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=0: never the owner's tool daemons (cald, mail, WhatsApp, ...), even run from the main checkout.
   env -i HOME="$HOME" USER="$USER" PATH="$PATH" LANG=C.UTF-8 TERM="${TERM:-xterm-256color}" \
-    EXOCORTEX_CONFIG_DIR="$CFG" ${DEMO_DEEPSEEK_KEY:+DEEPSEEK_API_KEY="$DEMO_DEEPSEEK_KEY"} "$@"
+    EXOCORTEX_CONFIG_DIR="$CFG" EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=0 ${DEMO_DEEPSEEK_KEY:+DEEPSEEK_API_KEY="$DEMO_DEEPSEEK_KEY"} "$@"
 }
 socket() { (cd "$WT" && clean_env bun -e 'import { socketPath } from "./shared/src/paths"; process.stdout.write(socketPath())'); }
 

@@ -65,6 +65,25 @@ replaces `config/secrets/` with its own directory without the marker; the
 scripts leave such a directory alone. Claude Code's own logins (`~/.claude*`)
 are Claude Code's and are not part of this store.
 
+## Supervised tool daemons belong to the primary instance
+
+Tool daemons (manifest `daemon`: cald, Discord, Gmail, Twitter, WhatsApp
+notifiers) talk to the owner's real accounts, and their `config/service.pid`
+sits in the shared `external-tools/<tool>/` directory. Only the primary
+instance runs them: the checkout's default config dir, not a linked worktree,
+not a test. A worktree daemon, a demo or e2e daemon on a private
+`EXOCORTEX_CONFIG_DIR` (even one run from the main checkout), and test
+processes leave them alone and log `secondary instance — leaving N shared
+daemon(s) to the primary one`. A harness that really needs them sets
+`EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=1` (and gets the real accounts);
+`EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS=0` turns them off for any instance.
+
+As a second guard, `service.pid` records its owner (instance runtime dir and
+exocortexd pid). An instance reaps a stale daemon left by its own earlier run
+(crash or restart), but never one whose live parent is another exocortexd, and
+then starts no second copy beside it. The primary instance checks again every
+minute and takes over once the other instance lets go.
+
 ## If the main daemon is stopped by mistake
 
 On Linux the unit is `Restart=always`: any exit other than `exocortexd stop`

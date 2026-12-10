@@ -206,7 +206,10 @@ The daemon auto-discovers it, spawns the process, and supervises it
 - **env**: Additional environment variables (merged with process env).
 
 Stdout/stderr are captured to `config/service.log`. When a tool is removed,
-its daemon is stopped automatically.
+its daemon is stopped automatically. Only the install's primary Exocortex
+instance runs tool daemons; worktree, demo and test daemons leave them alone
+(docs/dev-daemons.md). A daemon that exits 0 is not restarted under
+`on-failure`; the Exocortex log says so, with its last `service.log` line.
 
 The daemon runs in its own process group, and stopping it signals the whole
 group (SIGTERM, then SIGKILL after 5 s). A daemon may therefore supervise child
