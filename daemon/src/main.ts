@@ -30,7 +30,9 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, isSqliteConversationStore, prepareConversationStoreSchema } from "./persistence";
+import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema } from "./persistence";
+import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
+import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
 import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
 import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
@@ -318,6 +320,19 @@ async function startDaemon(): Promise<void> {
   // Load persisted conversations; app conversations' records first, so hidden ones stay hidden.
   loadAppRegistry();
   const conversationLoadStats = convStore.loadFromDisk();
+  // Once, before any turn resumes: replies a steered-in automated input took over.
+  try {
+    runOwnerReplyRestampOnce({
+      candidates: () => convStore.listAllSummaries()
+        .filter(summary => summary.updatedAt >= OWNER_CHAT_SINCE && ownerChatShape(summary.id, summary.parentConversationId))
+        .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, "assistant"))
+        .map(summary => summary.id),
+      load: id => convStore.get(id),
+      save: id => { convStore.markDirty(id, "messages"); convStore.flush(id); },
+    });
+  } catch (err) {
+    log("error", `exocortexd: owner-reply restamp failed: ${formatFatal(err)}`);
+  }
   convStore.requireAsyncConversationLoading();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {

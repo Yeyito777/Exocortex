@@ -74,6 +74,17 @@ quiet turn his. One exception: a turn waiting in a long Chrono sleep or wait
 still wakes on automated input, since that is what it waits for (a subagent he
 asked for reporting back), and the turn's end stays his reply.
 
+Turns stamped before that fix are repaired once at daemon start
+(`owner-reply-restamp.ts`, run from `main.ts` before any turn resumes): where
+automated input joined his turn right after a finished answer (text, no tool
+call), that answer becomes his reply (`ownerReply: true`) and the turn's end,
+which answered the input, goes quiet (`ownerReply: false`). Input that came in
+mid-work is left alone. The run's report is `config/data/owner-reply-restamp-v1.json`
+(its presence stops later runs; a failed conversation leaves no marker, so the
+next start retries) and the old stamps are kept under
+`config/data/repair-backups/owner-reply-restamp-*/`.
+`scripts/dev/owner-reply-restamp-dryrun.ts` lists what it would change, read-only.
+
 ### Why not Claude Code's brief mode
 
 Claude Code has `SendUserMessage` (brief mode: every reply goes through the
