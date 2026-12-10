@@ -66,7 +66,7 @@ import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste,
 import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, isStaleCopyMarked, STALE_COPY_MARK_DELAY_MS, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
-import { loginPromptProviders } from "./providerselection";
+import { showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleEvent } from "./events";
 import { showStoppedLocally } from "./localstop";
 import { beginConversationLoad, beginOptimisticConversation } from "./events/conversations";
@@ -1129,37 +1129,11 @@ function selectedEditItemLooksLikePendingVoice(): boolean {
   return pendingVoicePreviewTextsMatch(selectedEditItem.text, state.voiceMessage?.message.text);
 }
 
-function removePendingAuthEcho(echoStartedAt: number): void {
-  const idx = state.messages.findIndex((message) => (
-    message.role === "user"
-    && message.metadata?.startedAt === echoStartedAt
-  ));
-  if (idx !== -1) state.messages.splice(idx, 1);
-}
-
 function maybeFlushPendingAuthQueue(): boolean {
-  if (state.pendingAuthQueue.length === 0) return false;
-  if (isStreaming(state)) return false;
-  if (!state.authByProvider[state.provider]) return false;
-
-  const next = state.pendingAuthQueue.shift();
+  const next = takePendingAuthSend(state, isStreaming(state));
   if (!next) return false;
-  removePendingAuthEcho(next.echoStartedAt);
-  sendDirectly(next.text, next.images);
+  sendDirectly(next.text, next.images, next.echo ? { echoMessage: next.echo } : {});
   return true;
-}
-
-function showLoginRequiredPrompt(): void {
-  const options = loginPromptProviders(state)
-    .map((provider) => `  /login ${provider}`)
-    .join("\n");
-  const msg = [
-    state.hasChosenProvider ? `You're not authenticated for ${state.provider}.` : "You're not authenticated.",
-    state.pendingAuthQueue.length > 0 ? "Sign in to send the queued message:" : "Sign in with:",
-    options,
-  ].join("\n");
-
-  pushSystemMessage(state, msg);
 }
 
 function canSendImages(images?: ImageAttachment[]): boolean {
@@ -1583,7 +1557,7 @@ function handleSubmit(): void {
     clearPrompt(state);
     state.pendingImages = [];
     enqueuePendingAuthMessage(messageText, images);
-    showLoginRequiredPrompt();
+    showLoginRequired(state);
     scheduleRender();
     return;
   }
@@ -1701,10 +1675,12 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   if (!state.authByProvider[state.provider]) {
     if (options.echoMessage && typeof options.startedAt === "number") {
       state.pendingAuthQueue.push({ text: messageText, images, echoStartedAt: options.startedAt });
+      // A new metadata object repaints the bubble with its waiting label.
+      if (options.echoMessage.metadata) options.echoMessage.metadata = { ...options.echoMessage.metadata };
     } else {
       enqueuePendingAuthMessage(messageText, images);
     }
-    showLoginRequiredPrompt();
+    showLoginRequired(state);
     scheduleRender();
     return;
   }

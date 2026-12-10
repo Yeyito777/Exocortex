@@ -245,6 +245,12 @@ Four depths, each a superset of the one before:
   moment, so Working and the reply's time leave the outage out
   (`sendecho.ts` `holdOfflineSend`/`flushOfflineSends`). A send the link
   dropped before the daemon answered is replayed by the client as before.
+- A message sent while the model's provider isn't signed in shows at once
+  with a dim `waiting for sign-in` under it, and one notice: `<provider> isn't
+  signed in.` / `Sign in to send it:` / `/login <provider>` (only the chosen
+  provider; with none chosen, those not signed in). Once that provider signs in
+  or he switches to a signed-in model, it goes from that bubble, where he sent
+  it, and the notice goes (`pendingauth.ts`).
 - Chat view, scrolled up: each message to him that lands below (a reply, a
   sent message: the same events that ping) is counted in one accent row over
   the bottom of the history pane, `↓ 1 new message` / `↓ 2 new messages`

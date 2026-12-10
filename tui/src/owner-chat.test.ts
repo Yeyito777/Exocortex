@@ -16,6 +16,7 @@ import { queueRequestId, turnRequestId } from "./request-ids";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
 import { chatPingsFor, chatUnansweredPingDue } from "./ping";
 import { theme } from "./theme";
+import { loginRequiredNotice, showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
 import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
 import { applyChatConversationScroll } from "./conversationscroll/chat";
@@ -990,6 +991,44 @@ describe("sending while a turn runs", () => {
     expect(chat.some(row => row.includes("sending…"))).toBe(false);
     expect(chat.at(-1)).toMatch(/^  . Working · 0s$/);
     expect(flushOfflineSends(state, () => { throw new Error("sent twice"); })).toBe(0);
+  });
+
+  test("a message to a model not signed in waits in place, says what to sign in to, and goes from there", () => {
+    const state = chatState();
+    state.provider = "anthropic";
+    state.hasChosenProvider = true;
+    state.authByProvider = { ...state.authByProvider, anthropic: false, openai: true, deepseek: true };
+    state.messages.push(user("hi"), reply("hello", true));
+    const typedAt = Date.now() - 30_000;
+    const echo: UserMessage = { role: "user", text: "hello on opus", metadata: { ...meta(typedAt), endedAt: typedAt, tokens: 0 } };
+    state.pendingAuthQueue.push({ text: echo.text, echoStartedAt: typedAt });
+    state.messages.push(echo);
+    const notice = loginRequiredNotice(state).split("\n");
+    expect(notice.slice(0, 2)).toEqual(["anthropic isn't signed in.", "Sign in to send it:"]);
+    expect(notice.some(line => /queued/.test(line))).toBe(false);
+    expect(notice.slice(2)).toEqual(["  /login anthropic"]);
+    // No provider chosen yet: any not signed in, never one that is.
+    expect(loginRequiredNotice({ ...state, hasChosenProvider: false }).split("\n").some(line => /openai|deepseek/.test(line))).toBe(false);
+    showLoginRequired(state);
+    state.messages.push({ role: "system", text: "Model set to deepseek-v4-pro", color: "muted", metadata: null } as Message);
+    let chat = rows(state);
+    expect(chat[chat.findIndex(row => row.includes("hello on opus")) + 1]?.trim()).toBe("waiting for sign-in");
+
+    // Nothing goes while the model still isn't signed in.
+    expect(takePendingAuthSend(state, false)).toBeNull();
+    state.provider = "deepseek";
+    expect(takePendingAuthSend(state, true)).toBeNull();
+    const next = takePendingAuthSend(state, false);
+    expect(next?.echo).toBe(echo);
+    // main.ts sends it from that bubble (sendDirectly's echoMessage): it stays where he sent it.
+    next!.echo!.metadata = { ...next!.echo!.metadata!, startedAt: Date.now() };
+    chat = rows(state);
+    const bubble = chat.findIndex(row => row.includes("hello on opus"));
+    expect(bubble).toBeLessThan(chat.findIndex(row => row.includes("Model set to")));
+    expect(chat.some(row => row.includes("waiting for sign-in"))).toBe(false);
+    // The sign-in notice has done its job and goes.
+    expect(chat.some(row => row.includes("isn't signed in"))).toBe(false);
+    expect(state.messages.filter(message => message.role === "user" && message.text === "hello on opus")).toHaveLength(1);
   });
 
   test("sending while scrolled up goes to the newest message", () => {

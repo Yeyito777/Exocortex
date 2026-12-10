@@ -1,13 +1,9 @@
 import { DEFAULT_PROVIDER_ORDER, type ProviderId } from "./messages";
 import type { RenderState } from "./state";
 
-export function availableProviders(state: RenderState): ProviderId[] {
+export function availableProviders(state: Pick<RenderState, "providerRegistry">): ProviderId[] {
   const ids = state.providerRegistry.map((provider) => provider.id);
   return ids.length > 0 ? ids : [...DEFAULT_PROVIDER_ORDER];
-}
-
-export function loginPromptProviders(state: RenderState): ProviderId[] {
-  return availableProviders(state);
 }
 
 /** A provider selection is conversation/draft state, not a locally saved default. */
