@@ -981,6 +981,23 @@ describe("sending while a turn runs", () => {
     expect(messagesView.some(row => row.includes("queued: next turn"))).toBe(true);
   });
 
+  test("a message sent mid-turn while the link is down says sending… until the daemon has it", () => {
+    const state = running();
+    state.daemonLinkDown = true;
+    openQueuePrompt(state, "and the Copa one?");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const queued = confirmQueueMessage(state);
+    if (queued.action !== "queue") throw new Error("not queued");
+    let shown = rows(state);
+    expect(shown[shown.findIndex(row => row.endsWith("and the Copa one?")) + 1]).toMatch(/^\s+sending…$/);
+
+    // The link is back and the daemon's snapshot has it: delivered, no mark.
+    state.daemonLinkDown = false;
+    shown = rows(state);
+    expect(shown.some(row => row.endsWith("sending…"))).toBe(false);
+  });
+
   test("a message the agent sends mid-turn sits in time order above the Working row, and stays there", () => {
     const state = running();
     state.pendingAI!.blocks.push(

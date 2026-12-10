@@ -232,6 +232,8 @@ export interface RenderState {
   contextCompactionStartedAt: number | null;
   /** When the streaming turn started waiting for the network to return (see network-wait.ts). */
   connectionWaitStartedAt: number | null;
+  /** The link to the daemon is down (between a lost connection and the reconnect). */
+  daemonLinkDown: boolean;
   connectionWaitLabel: string | null;
   /** The daemon's shared connectivity monitor: offline since when, or null while online. */
   daemonOfflineSince: number | null;
@@ -874,6 +876,7 @@ export function createInitialState(): RenderState {
     pendingAI: null,
     contextCompactionStartedAt: null,
     connectionWaitStartedAt: null,
+    daemonLinkDown: false,
     connectionWaitLabel: null,
     daemonOfflineSince: null,
     pendingAIHydratedFromSnapshot: false,

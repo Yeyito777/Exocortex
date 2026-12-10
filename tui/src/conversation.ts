@@ -1594,6 +1594,8 @@ export function buildMessageLines(
         lineAnchors[contentStart + row].userFlowText = flow.texts[row];
       }
     }
+    // Queued while the link is down: the daemon doesn't have it yet.
+    if (state.daemonLinkDown && qm.optimistic) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), qm, "automation_label");
     pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
     pushLine("", qm, "user_margin_bottom");
     pendingDay = null;

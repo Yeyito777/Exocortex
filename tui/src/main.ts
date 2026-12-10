@@ -2478,6 +2478,7 @@ async function reconnectToDaemon(): Promise<void> {
     failedReconnectAttempts = 0;
     clearReconnectTimer();
     restoreDaemonSessionAfterReconnect(conversationWillReload, bootstrapAlreadyRequested);
+    state.daemonLinkDown = false;
     // What he sent while the link was down goes now, its time starting now.
     flushOfflineSends(state, (convId, text, startedAt, images) => {
       firstTextUX.start(convId, startedAt);
@@ -2501,6 +2502,7 @@ async function reconnectToDaemon(): Promise<void> {
 }
 
 function handleDaemonConnectionLost(shutdownMode: DaemonShutdownMode | null): void {
+  state.daemonLinkDown = true;
   remoteFileLinks?.cancel();
   // The daemon's senders went with the connection.
   localVideo?.stopAll();
