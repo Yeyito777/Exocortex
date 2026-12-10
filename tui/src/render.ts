@@ -601,7 +601,10 @@ function wrapRenderedHistoryLine(line: string, width: number): { lines: string[]
 
 function isRightAlignedHistorySegment(segment: RenderLineSegment | undefined): boolean {
   return segment === "automation_label"
-    || segment === "queued_label";
+    || segment === "queued_label"
+    // Above and below his bubble, aligned to its right edge.
+    || segment === "reply_quote"
+    || segment === "reaction_chip";
 }
 
 /** Rows whose leading spaces express viewport alignment rather than semantic indentation. */
@@ -610,6 +613,19 @@ function shiftsWithNarrowHistory(segment: RenderLineSegment | undefined): boolea
     || segment === "user_image"
     || segment === "queued_content"
     || isRightAlignedHistorySegment(segment);
+}
+
+/**
+ * Whether a row keeps the width of the bubble row next to it: a reaction chip
+ * its bubble's last row, his bubble's first row the reply quote above it
+ * (which, beside the panel, is narrow).
+ */
+function followsNarrowNeighbour(lineAnchors: BuildMessageLinesResult["lineAnchors"], lineIndex: number): boolean {
+  const anchor = lineAnchors[lineIndex];
+  const previous = lineAnchors[lineIndex - 1];
+  if (!anchor || !previous || anchor.owner !== previous.owner) return false;
+  return anchor.segment === "reaction_chip"
+    || (previous.segment === "reply_quote" && (anchor.segment === "user_content" || anchor.segment === "queued_content"));
 }
 
 function continuationIndent(line: string, segment: RenderLineSegment | undefined): string {
@@ -699,8 +715,11 @@ function composeViewportFrom(
 ): ViewportHistoryRow[] {
   const rows: ViewportHistoryRow[] = [];
   const panelEndOffset = panelTopOffset + panelHeight;
+  // Whether the last row was laid out beside the panel.
+  let lastNarrow = false;
 
   for (let lineIndex = start.lineIndex; lineIndex < endLineIndex; lineIndex++) {
+    const inNarrowRun: boolean = lastNarrow && lineIndex > start.lineIndex && followsNarrowNeighbour(lineAnchors, lineIndex);
     const userRows = composeSemanticUserRows(
       lineAnchors,
       start,
@@ -708,12 +727,14 @@ function composeViewportFrom(
       endLineIndex,
       (rowOffset) => {
         const screenOffset = rows.length + rowOffset;
-        return screenOffset >= panelTopOffset && screenOffset < panelEndOffset
+        return (inNarrowRun && rowOffset === 0) || (screenOffset >= panelTopOffset && screenOffset < panelEndOffset)
           ? narrowWidth
           : fullWidth;
       },
     );
     if (userRows) {
+      const lastOffset = rows.length + userRows.rows.length - 1;
+      lastNarrow = (inNarrowRun && userRows.rows.length === 1) || (lastOffset >= panelTopOffset && lastOffset < panelEndOffset);
       rows.push(...userRows.rows);
       lineIndex = userRows.requestedEnd - 1;
       continue;
@@ -723,10 +744,12 @@ function composeViewportFrom(
     let startCol = lineIndex === start.lineIndex ? start.startCol : 0;
     let isReflowContinuation = startCol > 0;
     const indent = continuationIndent(allLines[lineIndex], lineAnchors[lineIndex]?.segment);
+    const firstRowOfLine = rows.length;
 
     for (;;) {
       const screenOffset = rows.length;
-      const overlapsPanel = screenOffset >= panelTopOffset && screenOffset < panelEndOffset;
+      const overlapsPanel: boolean = (inNarrowRun && rows.length === firstRowOfLine) || (screenOffset >= panelTopOffset && screenOffset < panelEndOffset);
+      lastNarrow = overlapsPanel;
       const width = overlapsPanel ? narrowWidth : fullWidth;
       const segment = lineAnchors[lineIndex]?.segment;
       if (overlapsPanel
@@ -1179,8 +1202,13 @@ function composeFloatingHistoryViewport(
 
   // Preserve the newest canonical full-width rows. Narrow wrapping above this
   // boundary is presentation-only and cannot displace the tail near the prompt.
-  const fullStartIndex = Math.max(viewStart, endLineIndex - fullRowCount);
-  const narrowSourceStartIndex = Math.max(viewStart, fullStartIndex - narrowRowCount);
+  const panelEdgeIndex = Math.max(viewStart, endLineIndex - fullRowCount);
+  const narrowSourceStartIndex = Math.max(viewStart, panelEdgeIndex - narrowRowCount);
+  // A row the panel's bottom edge would part from its bubble row stays narrow with it.
+  const fullStartIndex = panelEdgeIndex > viewStart && panelEdgeIndex < endLineIndex && followsNarrowNeighbour(lineAnchors, panelEdgeIndex)
+    ? panelEdgeIndex + 1
+    : panelEdgeIndex;
+  const narrowRowsShown = narrowRowCount + (fullStartIndex - panelEdgeIndex);
 
   const narrowProbe = narrowSourceStartIndex < fullStartIndex
     ? composeFixedWidthRows(
@@ -1192,7 +1220,7 @@ function composeFloatingHistoryViewport(
         fullWidth,
       )
     : [];
-  const narrowStart = narrowProbe[narrowProbe.length - narrowRowCount];
+  const narrowStart = narrowProbe[narrowProbe.length - narrowRowsShown];
   const narrowRows = narrowStart
     ? composeFixedWidthRows(
         allLines,
@@ -1201,7 +1229,7 @@ function composeFloatingHistoryViewport(
         fullStartIndex,
         narrowWidth,
         fullWidth,
-      ).slice(0, narrowRowCount)
+      ).slice(0, narrowRowsShown)
     : narrowProbe;
   const fullRows = composeFixedWidthRows(
     allLines,

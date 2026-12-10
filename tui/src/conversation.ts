@@ -433,6 +433,7 @@ export type RenderLineSegment =
   | "sent_metadata"
   | "chat_notice"
   | "sent_quote"
+  | "reply_quote"
   | "reaction_chip"
   | "system_message"
   | "automation_label"
@@ -1373,7 +1374,7 @@ export function buildMessageLines(
       const repliesTo = msg.metadata?.replyTo;
       if (repliesTo && !relay) {
         pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
-          Math.max(0, ...rendered.lines.map(line => visibleLength(line)))), msg, "sent_quote");
+          Math.max(0, ...rendered.lines.map(line => visibleLength(line)))), msg, "reply_quote");
       }
       const contentStart = lines.length;
       pushBlock(msg, "user_content", rendered);
@@ -1613,7 +1614,7 @@ export function buildMessageLines(
     const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
     if (repliesTo) {
       pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
-        Math.max(0, ...bubble.lines.map(line => visibleLength(line)))), qm, "sent_quote");
+        Math.max(0, ...bubble.lines.map(line => visibleLength(line)))), qm, "reply_quote");
     }
     const contentStart = lines.length;
     pushBlock(qm, "user_content", bubble);

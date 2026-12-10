@@ -1646,3 +1646,62 @@ describe("reply navigation in the chat", () => {
     expect(state.historyCursor.row).toBe(rowOf("Reply two."));
   });
 });
+
+describe("beside the Tasks panel", () => {
+  function screen(state: RenderState): string[] {
+    let out = "";
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      invalidateFrame(state);
+      render(state);
+    } finally {
+      process.stdout.write = write as typeof process.stdout.write;
+    }
+    const terminal = new TerminalScreen(state.rows, state.cols);
+    terminal.feed(out);
+    return terminal.plainRows().map(row => row.trimEnd());
+  }
+
+  test("his message and its reaction chip stay together and right-aligned where the panel narrows the pane", () => {
+    const state = chatState();
+    state.cols = 180;
+    state.rows = 40;
+    state.sidebar.open = false;
+    state.sidebar.conversations[0]!.tasks = Array.from({ length: 4 }, (_, index) => ({
+      id: `child-${index}`, kind: "subagent" as const, title: `Lane ${index} with a fairly long title`, startedAt: Date.now() - 2_000,
+    }));
+    const long = Array.from({ length: 40 }, (_, index) => `Line ${index} of the long answer.`).join("\n\n");
+    state.messages = [
+      at(sent("I've noted in the plan that you're applying."), 400),
+      { ...typed("can you do it for me", "k3f9a"), metadata: { ...meta(500), endedAt: 500, tokens: 0, messageId: "k3f9a", replyTo: { id: "s1", author: "agent", excerpt: "noted in the plan", at: 400 } } } as Message,
+      reaction("👍", { id: "k3f9a", excerpt: "can you do it for me" }),
+      at(sent(long), 1_500),
+      reply("Asked him for the files.", false),
+    ];
+    focusHistory(state);
+    for (const view of ["chat", "messages", "chat"] as const) {
+      state.showAllMessages = view === "messages";
+      // Each scroll position that puts his message beside the panel, or across its bottom edge.
+      for (let offset = 0; offset < 80; offset++) {
+        state.scrollOffset = offset;
+        const shown = screen(state);
+        const bubble = shown.findIndex(row => row.includes("can you do it for me"));
+        if (bubble < 0 || bubble + 1 >= shown.length) continue;
+        const chip = shown.findIndex(row => row.includes("👍"));
+        if (chip < 0) continue;
+        if (bubble > 2 && !shown[bubble - 1]!.includes("noted in the plan")) expect({ view, offset, above: shown[bubble - 1] }).toEqual({ view, offset, above: expect.stringContaining("noted in the plan") });
+        expect({ view, offset, gap: chip - bubble }).toEqual({ view, offset, gap: 1 });
+        const bubbleRight = shown[bubble]!.indexOf("can you do it for me") + "can you do it for me".length;
+        // His reply's quote: right above, ending at the bubble's right edge.
+        const pane = (row: string) => row.split(/[│╭╰]/)[0]!.trimEnd();
+        if (bubble > 2) expect(Math.abs(pane(shown[bubble - 1]!).length - bubbleRight)).toBeLessThanOrEqual(2);
+        // The chip's right edge is the bubble's: right-aligned under it.
+        expect(Math.abs(shown[chip]!.indexOf("👍") - bubbleRight)).toBeLessThanOrEqual(4);
+      }
+    }
+  });
+});
