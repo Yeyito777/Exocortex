@@ -101,15 +101,18 @@ export function moveToActiveConversation(sidebar: SidebarState, delta: 1 | -1, i
 
 /**
  * The nearest conversation row below (delta=1) or above (delta=-1) showing the
- * green finished-and-unread indicator, wrapping around. Counts from the sidebar
- * cursor's row, or the open conversation's when the cursor is on no listed row,
- * and never returns the open conversation. Rows in collapsed folders are not listed.
+ * green finished-and-unread indicator, wrapping around. In the chat view
+ * (`chatView`) it is the red unread badge instead, which shows whether or not
+ * the conversation is working. Counts from the sidebar cursor's row, or the
+ * open conversation's when the cursor is on no listed row, and never returns
+ * the open conversation. Rows in collapsed folders are not listed.
  */
 export function finishedUnreadConversationFrom(
   sidebar: SidebarState,
   currentConvId: string | null,
   delta: 1 | -1,
   inputs: SidebarActivityInputs,
+  chatView = false,
 ): string | null {
   const entries = buildDisplayRows(sidebar).filter(row => row.type === "entry" && row.item);
   const count = entries.length;
@@ -127,7 +130,10 @@ export function finishedUnreadConversationFrom(
     const listed = sidebar.conversations[entries[index].convIdx ?? -1];
     const conv = listed?.id === item.id ? listed : sidebar.conversations.find(c => c.id === item.id);
     if (!conv) continue;
-    if (conversationActivityState(conv, sidebarConversationActivityContext(sidebar, conv, inputs)) === "unread") return conv.id;
+    const context = sidebarConversationActivityContext(sidebar, conv, inputs);
+    // As sidebar/render.ts draws them: the chat view's badge, the other views' green dot.
+    const shown = chatView ? conv.unread && !context.notificationsMuted : conversationActivityState(conv, context) === "unread";
+    if (shown) return conv.id;
   }
   return null;
 }

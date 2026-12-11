@@ -70,6 +70,16 @@ describe("finishedUnreadConversationFrom", () => {
     expect(finishedUnreadConversationFrom(sidebar, "p1", -1, inputs)).toBe("c");
   });
 
+  test("in the chat view it follows the red count: a working conversation with unread messages counts, a muted one still doesn't", () => {
+    const sidebar = treeSidebar();
+    // f is streaming and g waits on the global idle gate: no green dot, but both show their count in the chat view.
+    expect(finishedUnreadConversationFrom(sidebar, "c", 1, inputs, true)).toBe("f");
+    expect(finishedUnreadConversationFrom(sidebar, "f", 1, inputs, true)).toBe("g");
+    expect(finishedUnreadConversationFrom(sidebar, "g", 1, inputs, true)).toBe("p1");
+    // e is muted and d sits in a collapsed folder, in either view.
+    expect(finishedUnreadConversationFrom(sidebar, "f", -1, inputs, true)).toBe("c");
+  });
+
   test("a queued global-idle message is the only thing keeping g from being a target", () => {
     expect(finishedUnreadConversationFrom(treeSidebar(), "c", 1, noActivity)).toBe("g");
   });

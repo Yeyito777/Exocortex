@@ -14,7 +14,7 @@
 import type { KeyEvent } from "./input";
 import type { MoveSidebarItemsOptions, SidebarItemRef } from "./protocol";
 import type { RenderState } from "./state";
-import { focusBtw, offersChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
+import { chatViewActive, focusBtw, offersChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
 import { clearReplyTarget, startReplyAtHistoryCursor } from "./chatreply";
 import { resolveAction, sidebarTopShortcutIndex } from "./keybinds";
 import { handleChatKey } from "./chat";
@@ -172,9 +172,13 @@ function focusSidebarShortcutTarget(state: RenderState, focus: () => boolean): K
   return focus() ? loadSelectedConversation(state) : { type: "handled" };
 }
 
-/** t / Shift+T: open the next finished, unread conversation below / above the sidebar cursor. */
+/**
+ * t / Shift+T: open the next conversation below / above the sidebar cursor that
+ * the sidebar marks unread: the green dot (finished, unread) in the Ctrl+O and
+ * Ctrl+I views, the red count in the chat view.
+ */
 function loadFinishedUnreadConversation(state: RenderState, delta: 1 | -1): KeyResult {
-  const convId = finishedUnreadConversationFrom(state.sidebar, state.convId, delta, sidebarActivityInputs(state));
+  const convId = finishedUnreadConversationFrom(state.sidebar, state.convId, delta, sidebarActivityInputs(state), chatViewActive(state));
   if (!convId) return { type: "handled" };
   focusSidebarItem(state.sidebar, { type: "conversation", id: convId });
   return loadSelectedConversation(state);
