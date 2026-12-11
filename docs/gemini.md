@@ -177,7 +177,9 @@ of returning the refusal as its text. A refusal that does come as an ACP error
   from Exocortex's checkpoint.
 - **Steering** a running turn interrupts it (the CLI takes no input mid-turn)
   and sends the steer with the rest as the next prompt.
-- **Images** go to the CLI as ACP image blocks.
+- **Images** go to the CLI as ACP image blocks, also in one-shot requests:
+  an app conversation without tools runs as one (a throwaway session in an
+  empty directory, as titles and summaries do).
 
 ## Sign-in
 

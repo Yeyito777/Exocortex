@@ -15,8 +15,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ApiContentBlock, ApiMessage } from "../../messages";
-import { renderMessageContent, renderTranscript, trailingUserMessages } from "../anthropic/prompt";
-import { handoffTranscript } from "../handoff";
+import { trailingUserMessages } from "../anthropic/prompt";
+import { handoffTranscript, renderHandoffParts, type HandoffPart } from "../handoff";
 import { log } from "../../log";
 import type { GeminiAssistantProviderData } from "./types";
 
@@ -125,17 +125,27 @@ export function buildGeminiPromptContent(pending: ApiMessage[]): AcpContentBlock
   const parts: AcpContentBlock[][] = [];
   const transcript = handoffTranscript(history);
   if (transcript.length > 0) {
-    parts.push(transcript.map((part): AcpContentBlock => part.type === "text"
-      ? { type: "text", text: part.text }
-      : { type: "image", mimeType: part.mediaType, data: part.data }));
+    parts.push(transcript.map(fromHandoff));
   }
   for (const message of tail) parts.push(toAcp(message.content));
   if (tail.length === 0) parts.push([{ type: "text", text: INTERRUPTED_TURN_PROMPT }]);
   return join_(parts).filter(block => block.type !== "text" || block.text.length > 0);
 }
 
-/** A one-shot helper request (title, summary, compaction) as one prompt. */
-export function buildGeminiHelperPrompt(messages: ApiMessage[]): string {
-  if (messages.length === 1 && messages[0].role === "user") return renderMessageContent(messages[0].content) || "Hello.";
-  return renderTranscript(messages) || "Hello.";
+function fromHandoff(part: HandoffPart): AcpContentBlock {
+  return part.type === "text" ? { type: "text", text: part.text } : { type: "image", mimeType: part.mediaType, data: part.data };
+}
+
+/**
+ * A one-shot request as one prompt: helper calls (title, summary, compaction)
+ * and app conversations without tools, which run this way too (api.ts). A
+ * single user message goes natively; more as a transcript. Images stay
+ * images, as in a conversation turn.
+ */
+export function buildGeminiHelperPrompt(messages: ApiMessage[]): AcpContentBlock[] {
+  const blocks = messages.length === 1 && messages[0].role === "user"
+    ? toAcp(messages[0].content)
+    : renderHandoffParts(messages).parts.map(fromHandoff);
+  const out = blocks.filter(block => block.type !== "text" || block.text.trim().length > 0);
+  return out.length > 0 ? out : [{ type: "text", text: "Hello." }];
 }

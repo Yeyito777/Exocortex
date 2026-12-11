@@ -24,6 +24,10 @@ import type { AgyTranscriptReader } from "./transcript";
 import { streamMessage } from "./api";
 import { clearUsage, GeminiQuotaError, geminiQuotaLimits, geminiResetIn, geminiUsageAvailability, getLastUsage, lastGeminiQuota, noteGeminiQuotaRefusal, parseUsageScreen, reloadGeminiQuotaRefusalForTest, setGeminiQuotaForTest } from "./usage";
 import { isUsageLimitError } from "../../usage-limit-wait";
+import { registerAppConversation, removeAppConversationRecord } from "../../app-registry";
+import { buildConversationRequestSurface } from "../../conversation-request-surface";
+import { buildUserContent, createConversation } from "../../messages";
+import type { ImageAttachment } from "@exocortex/shared/messages";
 
 const FAKE_AGY = join(import.meta.dir, "test-fixtures", "fake-agy.ts");
 let dir: string;
@@ -754,5 +758,48 @@ describe("generation rate", () => {
     now = base + 90_000;
     pushGeminiUpdate(state, { sessionUpdate: "tool_call_update", toolCallId: "t2", status: "completed", rawOutput: { output: "built" } });
     expect(rates).toEqual([130, 200]);
+  });
+});
+
+describe("app conversations", () => {
+  // A real 1x1 PNG, so image validation keeps it.
+  const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  // As the app API's `images` field carries it (docs/app-api.md).
+  const attachment: ImageAttachment = { mediaType: "image/png", base64: PNG, sizeBytes: 70 };
+
+  /** A turn as the orchestrator runs it for an app conversation without tools (no `tools` given at create). */
+  async function appTurn(convId: string, messages: ApiMessage[]): Promise<string> {
+    registerAppConversation({ convId, app: "bench", lifetime: "ephemeral", createdAt: 1, lastActivityAt: 1, system: { text: "Answer tersely.", base: "none" }, builtin: [], appTools: [] });
+    try {
+      const surface = buildConversationRequestSurface(createConversation(convId, "gemini", "gemini-4-neon"), { conversationId: convId, workingDirectory: dir });
+      expect(surface.tools).toEqual([]);
+      const text: string[] = [];
+      await streamMessage(messages, "gemini-4-neon", callbacks([], text), {
+        system: surface.system,
+        tools: surface.tools,
+        workingDirectory: dir,
+        tracking: { source: "conversation", conversationId: convId },
+      });
+      return text.join("");
+    } finally {
+      removeAppConversationRecord(convId);
+    }
+  }
+
+  test("images sent without tools reach the CLI as image blocks", async () => {
+    const reply = await appTurn("app-image-1", [{ role: "user", content: buildUserContent("Describe the picture.", [attachment]) }]);
+    expect(reply).toContain("images=1");
+    expect(reply).toEndWith(": Describe the picture.");
+    expect(reply).not.toContain("[image attached]");
+  });
+
+  test("a later turn carries the earlier image in its transcript", async () => {
+    const reply = await appTurn("app-image-2", [
+      { role: "user", content: buildUserContent("Describe the picture.", [attachment]) },
+      { role: "assistant", content: [{ type: "text", text: "A dot." }] },
+      { role: "user", content: "What colour is it?" },
+    ]);
+    expect(reply).toContain("images=1");
+    expect(reply).not.toContain("[image attached]");
   });
 });

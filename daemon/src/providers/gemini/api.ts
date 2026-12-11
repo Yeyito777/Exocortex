@@ -33,7 +33,10 @@ import { fingerprintOf, getGeminiProcess, openGeminiProcess, translateAcpError }
 import { createGeminiStreamState } from "./stream";
 import { GeminiQuotaError, geminiQuotaError, isGeminiQuotaText, noteGeminiQuotaRefusal } from "./usage";
 
-/** Conversation turns carry Exocortex's tool surface; helper calls do not. */
+/**
+ * Conversation turns carry Exocortex's tool surface; helper calls do not. An
+ * app conversation without tools runs as a helper call too.
+ */
 function isAgentTurn(options: StreamOptions): boolean {
   return Array.isArray(options.tools) && options.tools.length > 0;
 }
@@ -100,7 +103,7 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
   return proc.prompt(state, buildGeminiPromptContent(pending), options.toolExecutor, signal);
 }
 
-/** One-shot helper request: a throwaway session in an empty directory, no Exocortex tools. */
+/** One-shot helper request: a throwaway session in an empty directory, no tools; images go as image blocks. */
 async function runHelper(messages: ApiMessage[], model: ModelId, callbacks: StreamCallbacks, options: StreamOptions): Promise<StreamResult> {
   const { signal } = options;
   const cwd = join(tmpdir(), "exocortex-gemini-helper");
@@ -141,7 +144,7 @@ async function runHelper(messages: ApiMessage[], model: ModelId, callbacks: Stre
     if (!offered.some(option => option.id === "model")) throw new GeminiUnreachableError("the session came up without its model list");
     await acp.request("session/set_config_option", { sessionId, configId: "model", value: model });
     await acp.request("session/set_config_option", { sessionId, configId: "thought_level", value: agyModelLevel(getModelInfo("gemini", model), options.effort ?? "low") }).catch(() => {});
-    const result = await acp.request<Record<string, unknown>>("session/prompt", { sessionId, prompt: [{ type: "text", text: buildGeminiHelperPrompt(messages) }] });
+    const result = await acp.request<Record<string, unknown>>("session/prompt", { sessionId, prompt: buildGeminiHelperPrompt(messages) });
     if (signal?.aborted) throw createAbortError();
     const usage = (result.usage ?? {}) as Record<string, number>;
     const text = output.trim();
