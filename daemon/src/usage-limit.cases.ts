@@ -4,6 +4,7 @@ import { load } from "./persistence";
 import { orchestrateSendMessage, setUsageLimitRetryFloorForTest, type OrchestrationCallbacks } from "./orchestrator";
 import type { streamMessage } from "./api";
 import { AuthError, ClaudeAccountFailoverError } from "./providers/errors";
+import { ClaudeOverageError } from "./providers/anthropic/stream";
 import { beginPendingSubagentNotification, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 
 const ids: string[] = [];
@@ -64,6 +65,36 @@ test("real turn keeps committed partial output and continues without error or re
   const history = load(id)!.messages;
   expect(history.filter(row => JSON.stringify(row.content).includes("Before the limit."))).toHaveLength(1);
   expect(history.filter(row => JSON.stringify(row.content).includes("After the limit."))).toHaveLength(1);
+  expect(events.some(event => event.type === "error")).toBe(false);
+});
+
+test("a turn Claude Code moves onto extra usage runs on instead of ending with an error", async () => {
+  const id = conversation();
+  const events: any[] = [];
+  let calls = 0;
+  let completed = 0;
+  const fake = (async (_provider, messages, _model, callbacks) => {
+    if (++calls === 1) {
+      callbacks.onText("Before the overage.");
+      callbacks.onProviderRound?.({
+        blocks: [{ type: "text", text: "Before the overage." }],
+        messages: [{ role: "assistant", content: [{ type: "text", text: "Before the overage." }] }],
+        outputTokens: 4,
+      });
+      throw new ClaudeOverageError("Claude Code moved this turn onto extra usage: the account's Claude subscription is at a usage limit.", Date.now() + 3_600_000);
+    }
+    expect(JSON.stringify(messages)).toContain("Before the overage.");
+    return answer("After the overage.");
+  }) as typeof streamMessage;
+  const ext: OrchestrationCallbacks = {
+    onHeaders() {}, onComplete() { completed++; }, streamMessageFn: fake,
+    usageAvailability: () => ({ ready: true, resetAt: null }),
+  };
+  const result = await orchestrateSendMessage(server(events) as never, null, undefined, id, "continue", Date.now(), ext);
+  expect(result.ok).toBe(true);
+  expect(completed).toBe(1);
+  expect(calls).toBe(2);
+  expect(load(id)!.messages.filter(row => JSON.stringify(row.content).includes("After the overage."))).toHaveLength(1);
   expect(events.some(event => event.type === "error")).toBe(false);
 });
 

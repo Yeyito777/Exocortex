@@ -444,8 +444,12 @@ describe("Claude Code stream translation", () => {
     pushClaudeMessage(otherState, { type: "rate_limit_event", rate_limit_info: info });
     expect(other.headers[0].get(CLAUDE_ACCOUNT_HEADER)).toBe("max2");
 
-    expect(() => pushClaudeMessage(state, { type: "rate_limit_event", rate_limit_info: { ...info, isUsingOverage: true } }))
-      .toThrow(ClaudeOverageError);
+    let overage: unknown = null;
+    try { pushClaudeMessage(state, { type: "rate_limit_event", rate_limit_info: { ...info, isUsingOverage: true, resetsAt: 1791619200 } }); } catch (error) { overage = error; }
+    expect(overage).toBeInstanceOf(ClaudeOverageError);
+    expect((overage as ClaudeOverageError).resetAt).toBe(1791619200000);
+    // A usage limit like any other: the turn runs again on another account, API credits or after the reset.
+    expect(isUsageLimitError(overage)).toBe(true);
   });
 });
 
@@ -548,7 +552,7 @@ describe("a Fable turn that runs out of Fable allowance", () => {
     expect(thrown(() => pushClaudeMessage(fableState().state, result("API Error: Usage credits required for 1M context · run /usage-credits to turn them on")))).not.toBeInstanceOf(ClaudeFableLimitError);
   });
 
-  test("Fable billed to paid extra usage stops the turn as a Fable limit; any other overage stops it for good", () => {
+  test("Fable billed to paid extra usage stops the turn as a Fable limit; any other overage as a plan limit", () => {
     const { state, headers } = fableState();
     try {
       const overage = { ...REFUSAL, overageStatus: "allowed", isUsingOverage: true };
@@ -562,6 +566,7 @@ describe("a Fable turn that runs out of Fable allowance", () => {
       const other = thrown(() => pushClaudeMessage(fableState("test-fable-stream-2").state, { type: "rate_limit_event", rate_limit_info: plan }));
       expect(other).toBeInstanceOf(ClaudeOverageError);
       expect(other).not.toBeInstanceOf(ClaudeFableLimitError);
+      expect(isUsageLimitError(other)).toBe(true);
     } finally {
       clearUsage("test-fable-stream");
     }

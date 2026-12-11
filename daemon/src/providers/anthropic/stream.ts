@@ -32,7 +32,19 @@ import { MAIN_ACCOUNT_ID } from "./accounts";
 
 type SdkRecord = Record<string, unknown>;
 
-export class ClaudeOverageError extends Error {}
+/**
+ * Claude Code moved the turn onto paid extra usage: the account's subscription
+ * is at a limit. Exocortex stops the request and the turn runs again like at
+ * any usage limit: on another account, on API credits, or after the reset (the
+ * rate limit event has already kept the account out of routing). `resetAt`:
+ * when the limit resets (ms), if said.
+ */
+export class ClaudeOverageError extends Error {
+  override readonly name = "ClaudeOverageError";
+  constructor(message: string, readonly resetAt: number | null = null) {
+    super(message);
+  }
+}
 
 /**
  * A Fable turn was refused for lack of Fable allowance (or was about to draw
@@ -596,10 +608,10 @@ function handleRateLimit(state: ClaudeStreamState, info: SdkRecord): void {
     return;
   }
   if (info.status === "rejected") state.planLimited = true;
-  // Exocortex only draws on the Claude subscription. Stop instead of running
-  // a turn on paid extra usage.
+  // Exocortex only draws on the Claude subscription: stop instead of running
+  // on paid extra usage. The turn runs again elsewhere, as at a usage limit.
   if (overage) {
-    throw new ClaudeOverageError("Claude Code started drawing on extra usage (overage) instead of the Claude subscription, so Exocortex stopped this turn. Wait for the subscription limit to reset.");
+    throw new ClaudeOverageError("Claude Code moved this turn onto extra usage: the account's Claude subscription is at a usage limit.", epochSecondsToMs(info.resetsAt));
   }
 }
 

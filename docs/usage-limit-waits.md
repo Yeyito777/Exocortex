@@ -3,7 +3,9 @@
 Claude usage refusals are handled inside the active orchestrator turn, outside
 the outage/watchdog retry loops (`daemon/src/usage-limit-wait.ts`). The provider
 records the rejected account before the retry; a result without a preceding
-rate-limit event also records a refusal. Machine reset metadata wins; daily
+rate-limit event also records a refusal. A turn Claude Code moves onto paid
+extra usage is stopped (`ClaudeOverageError`) and counts as a refusal too, so it
+runs on rather than ending: agents never see a limit they would schedule around. Machine reset metadata wins; daily
 text hints with an explicit timezone are understood, and otherwise an unknown
 refusal gets a conservative one-minute retry deadline.
 

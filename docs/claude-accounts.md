@@ -164,7 +164,11 @@ still keeps them in place.
 - A `rate_limit_event` with `status: "rejected"` (or a turn that moved onto
   extra usage, which Exocortex stops) marks the account limited until the
   reported reset. An allowed request clears it. A limited account takes no
-  turns but still counts in the usage bars at its full share.
+  turns but still counts in the usage bars at its full share. A turn stopped
+  for extra usage runs on like a turn refused at a limit
+  ([usage-limit waits](usage-limit-waits.md)): on another account, on API
+  credits, or after the reset; it never ends in an error for the agent to
+  plan around.
 - A turn that fails authentication on an account keeps that account out of
   routing for 15 minutes when there are other accounts, then its sign-in is
   checked again. If another account is signed in, the failed turn runs again

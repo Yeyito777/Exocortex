@@ -21,6 +21,8 @@ export function isUsageLimitError(error: unknown): boolean {
   if (error.name === "ApiCreditExhaustedError") return true;
   // A Fable turn out of Fable allowance: the retry runs on an account that has some, or on the fallback model.
   if (error.name === "ClaudeFableLimitError") return true;
+  // Moved onto paid extra usage: the subscription is at a limit, so the turn runs on elsewhere.
+  if (error.name === "ClaudeOverageError") return true;
   return /you['’]ve hit your .*limit|usage.limit.reached|usage limit|rate.limit|API error[: ]*\(?429\b|HTTP 429/i.test(error.message);
 }
 
