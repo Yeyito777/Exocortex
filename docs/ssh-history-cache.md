@@ -9,7 +9,7 @@ neither can leave a stale transcript on screen.
 
 `tui/src/viewcache.ts` keeps, per SSH alias, the opening page, initial
 backfill and a running turn's live part (its pendingAI, without tool output)
-of the 64 most recently opened conversations (64 MiB at most, 8 MiB per
+of the 256 most recently opened conversations (64 MiB at most, 8 MiB per
 conversation, least recently opened out first) in
 `config/runtime/ssh-view-cache/<alias>/`, as the daemon last sent them, with
 the history revision they were built at. The directory is the index: a file's
@@ -63,6 +63,22 @@ background 1.5 s after the last change, two at a time, with
 `load_conversation { peek: true }`: the same pages, as a delta against the
 copy, with no subscription, unread change, prewarm or catch-up.
 
+**Prefetching the sidebar selection.** A conversation with no copy opens to
+an empty chat until its answer, a round trip later (the chat's loading
+spinner waits 500 ms, so as not to flash). So when the sidebar selection
+rests on one (the pointer over it, which moves the selection, or the
+keyboard) for 60 ms, its copy is fetched with a peek, one at a time, the
+newest selection next. That peek is not watched (the daemon's 16 watched
+copies per connection belong to opened ones) and its copy is kept as just
+used. A click that lands before the copy paints the copy when it comes, if
+the open's own answer has not come first.
+
+The TUI logs every switch that took 100 ms or more to show its conversation
+(all of them with `diagnostics.performanceProfiling`): `perf:
+conversation_switch {convId, input, copy, paintMs, messages}`, `copy` being
+what painted it: `current` or `stale` copy, one `prefetched` after the click,
+`none` (the answer) or `local`.
+
 **Pushes** (`history-push`, protocol `HistoryPushEvent`). Every open and peek
 asks with `watch`: the daemon then keeps a record of the copy it sent that
 connection (its page, backfill and live blocks, by hash; the 16 most recently
@@ -101,7 +117,7 @@ content (`~/Workspace/research/ssh-open-cache-20261029/measure.ts`):
 | Cached, unchanged | 106–110 ms (placeholder) | 2–4 ms, answer confirms it at ~107 ms, no redraw |
 | Cached, last turn removed 0.5 s earlier | 110 ms (placeholder) | 2–3 ms, delta snaps in at ~107 ms |
 | Cached, changed and refreshed in the background | 108 ms (placeholder) | 2 ms, already current |
-| Never opened | 107–111 ms (placeholder) | 108–116 ms (unchanged path) |
+| Never opened | 107–111 ms (placeholder) | 108–116 ms (unchanged path); Dec 11: 5–9 ms when the pointer rested on it 250 ms or more first (prefetch), 113 ms clicked 90 ms after, 123 ms with no hover |
 | After a TUI restart (cache on disk) | 106–111 ms | 2–6 ms, every one opened before |
 | After a daemon restart, before the refresh | 106–111 ms | 5 ms, confirmed by the answer |
 | Streaming (live turn, read-only tap of a real daemon) | 114–124 ms | 4–7 ms; the live turn joins at ~115 ms |

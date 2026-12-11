@@ -49,7 +49,9 @@ export interface ViewCacheLimits {
 }
 
 export const DEFAULT_VIEW_CACHE_LIMITS: ViewCacheLimits = {
-  maxEntries: 64,
+  // A few days of the owner's switching held 62 conversations: 64 kept barely
+  // more than that, so one not opened since lost its copy. Bytes still bound it.
+  maxEntries: 256,
   maxBytes: 64 * 1024 * 1024,
   maxEntryBytes: 8 * 1024 * 1024,
 };
@@ -331,6 +333,8 @@ export interface ViewCacheContext {
   request(convId: string): Pick<LoadCommand, "turns" | "viewport"> & { backfillTurns: number };
   /** The sidebar's summary flags; a conversation it does not list is not refreshed. */
   summary(convId: string): { streaming: boolean } | null;
+  /** A copy fetched for the sidebar selection was kept: its open, if already waiting, can paint it. */
+  prefetched?(convId: string): void;
 }
 
 /** Background refreshes in flight at once. */
@@ -341,6 +345,8 @@ const WARM_SET = 12;
 const REFRESH_DELAY_MS = 1_500;
 /** A peek unanswered this long (its answer was dropped) no longer holds its conversation back. */
 const PEEK_TIMEOUT_MS = 30_000;
+/** How long the sidebar selection rests on a conversation before its copy is fetched: passing over rows fetches nothing. */
+const PREFETCH_DWELL_MS = 60;
 
 interface TrackedLoad {
   convId: string;
@@ -390,11 +396,16 @@ export class ViewCache {
   /** Conversations just left: their copy is from when they were opened until the daemon's next push confirms it. */
   private awaitingPush = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** The conversation the sidebar selection rests on, while its copy is still to fetch. */
+  private prefetchWanted: string | null = null;
+  private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The conversation whose prefetch is in flight (one at a time). */
+  private prefetching: string | null = null;
   private nextReqId = 0;
   private context: (() => ViewCacheContext) | null = null;
   private send: ((command: Command) => void) | null = null;
 
-  constructor(readonly store: ViewCacheStore, private readonly refreshDelayMs = REFRESH_DELAY_MS) {}
+  constructor(readonly store: ViewCacheStore, private readonly refreshDelayMs = REFRESH_DELAY_MS, private readonly prefetchDwellMs = PREFETCH_DWELL_MS) {}
 
   setContext(context: (() => ViewCacheContext) | null): void {
     this.context = context;
@@ -429,9 +440,57 @@ export class ViewCache {
     this.awaitingPush.clear();
     for (const peek of this.peeks.values()) this.loads.delete(peek.reqId);
     this.peeks.clear();
+    this.prefetching = null;
     this.send = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+  }
+
+  /**
+   * The sidebar selection rests on `convId` (the pointer over it, or the
+   * keyboard on it). A conversation with no copy to paint is fetched now, so
+   * clicking it paints at once instead of a round trip later: a copy-less
+   * open shows an empty chat until its answer. One at a time; the newest
+   * selection waits for the one in flight. Not watched: the daemon keeps 16
+   * copies current per connection, and the opened ones need those slots.
+   */
+  selected(convId: string | null): void {
+    if (convId === this.prefetchWanted) return;
+    this.prefetchWanted = convId;
+    if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
+    this.prefetchTimer = null;
+    if (!convId) return;
+    this.prefetchTimer = setTimeout(() => {
+      this.prefetchTimer = null;
+      this.prefetch();
+    }, this.prefetchDwellMs);
+    this.prefetchTimer.unref?.();
+  }
+
+  private prefetch(): void {
+    const convId = this.prefetchWanted;
+    const send = this.send;
+    const context = this.context?.();
+    if (!convId || !send || !context || this.supported !== true || this.prefetching !== null) return;
+    if (convId === context.openConvId || this.peeks.has(convId) || !context.summary(convId)) return;
+    const request = context.request(convId);
+    if (this.view(convId, request.viewport?.folded === true)) return;
+    const { watch: _watch, ...command } = this.peekCommand(convId, request);
+    this.prefetching = convId;
+    this.peeks.set(convId, { reqId: command.reqId!, at: Date.now() });
+    send(command);
+  }
+
+  private peekCommand(convId: string, request: ReturnType<ViewCacheContext["request"]>): LoadCommand {
+    return this.prepare({
+      type: "load_conversation",
+      reqId: `view_peek_${++this.nextReqId}_${Date.now()}`,
+      convId,
+      peek: true,
+      ...(request.turns !== undefined ? { turns: request.turns } : {}),
+      ...(request.viewport ? { viewport: request.viewport } : {}),
+      ...(request.backfillTurns > 0 ? { initialBackfill: { reqId: `view_peek_${++this.nextReqId}_${Date.now()}`, turns: request.backfillTurns } } : {}),
+    });
   }
 
   /** The cached view of `convId` for a page folded like `folded`, if any. */
@@ -706,8 +765,11 @@ export class ViewCache {
   }
 
   private keep(view: CachedView, load: TrackedLoad | undefined, copySeq: number | undefined): void {
+    // The click beat its prefetch: the open's answer, kept since, is newer and watched.
+    if (load?.peek && this.prefetching === view.convId && this.copySeqs.has(view.convId)) return;
     // A refresh is not a use: it must not keep a conversation nobody opens.
-    const usedAt = load?.peek ? 0 : Date.now();
+    // A prefetch is about to be one: kept as used, or a full cache would drop it at once.
+    const usedAt = load?.peek && this.prefetching !== view.convId ? 0 : Date.now();
     const kept = this.store.put(view, usedAt);
     if (kept && copySeq !== undefined) this.copySeqs.set(view.convId, copySeq);
     else this.copySeqs.delete(view.convId);
@@ -716,6 +778,11 @@ export class ViewCache {
 
   private peekDone(convId: string): void {
     this.peeks.delete(convId);
+    if (this.prefetching === convId) {
+      this.prefetching = null;
+      if (this.store.has(convId)) this.context?.().prefetched?.(convId);
+      this.prefetch();
+    }
     this.schedule();
   }
 
@@ -748,6 +815,7 @@ export class ViewCache {
       if (now - peek.at > PEEK_TIMEOUT_MS) {
         this.peeks.delete(convId);
         this.loads.delete(peek.reqId);
+        if (this.prefetching === convId) this.prefetching = null;
       }
     }
     for (const convId of this.store.ids().slice(0, WARM_SET)) {
@@ -755,18 +823,8 @@ export class ViewCache {
       if (this.peeks.has(convId) || convId === context.openConvId) continue;
       const summary = context.summary(convId);
       if (!summary || !this.wantsPeek(convId, summary)) continue;
-      const request = context.request(convId);
-      const reqId = `view_peek_${++this.nextReqId}_${Date.now()}`;
-      const command = this.prepare({
-        type: "load_conversation",
-        reqId,
-        convId,
-        peek: true,
-        ...(request.turns !== undefined ? { turns: request.turns } : {}),
-        ...(request.viewport ? { viewport: request.viewport } : {}),
-        ...(request.backfillTurns > 0 ? { initialBackfill: { reqId: `view_peek_${++this.nextReqId}_${Date.now()}`, turns: request.backfillTurns } } : {}),
-      });
-      this.peeks.set(convId, { reqId, at: now });
+      const command = this.peekCommand(convId, context.request(convId));
+      this.peeks.set(convId, { reqId: command.reqId!, at: now });
       send(command);
     }
   }

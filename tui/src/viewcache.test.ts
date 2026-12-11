@@ -177,6 +177,54 @@ describe("view cache session", () => {
     expect(store.ids()).toEqual(before);
   });
 
+  test("fetches the copy of the conversation the sidebar selection rests on: once it rests, one at a time, unwatched, kept as used", async () => {
+    const store = new ViewCacheStore(tempDir(), { maxEntries: 2, maxBytes: 64 * 1024 * 1024, maxEntryBytes: 8 * 1024 * 1024 });
+    const cache = new ViewCache(store, 1, 5);
+    const sent: Command[] = [];
+    const prefetched: string[] = [];
+    cache.setContext(() => ({
+      openConvId: "open",
+      request: () => ({ turns: 5, viewport: { rows: 40, cols: 100, folded: true }, backfillTurns: 10 }),
+      summary: id => id === "gone" ? null : { streaming: false },
+      prefetched: id => prefetched.push(id),
+    }));
+    const send = (command: Command) => { sent.push(command); cache.sent(command); };
+    // A full cache of current copies: nothing to refresh.
+    store.put(view("old1", "e.1"), 1);
+    store.put(view("old2", "e.1"), 2);
+    cache.connected(send);
+    const ask = sent[0] as Extract<Command, { type: "get_history_revisions" }>;
+    cache.receive({ type: "history_revisions", reqId: ask.reqId, revs: { old1: "e.1", old2: "e.1" } });
+    const loads = () => sent.filter(command => command.type === "load_conversation") as Array<Extract<Command, { type: "load_conversation" }>>;
+    // The open conversation, one with a copy, or one the sidebar no longer lists: nothing to fetch.
+    for (const id of ["open", "old2", "gone"]) cache.selected(id);
+    await Bun.sleep(20);
+    expect(loads()).toHaveLength(0);
+    // Passed over on the way to another: only where it rests is fetched.
+    cache.selected("x");
+    cache.selected("y");
+    await until(() => loads().length === 1);
+    const peekY = loads()[0]!;
+    expect(peekY).toMatchObject({ convId: "y", peek: true, viewport: { folded: true } });
+    expect(peekY).not.toHaveProperty("watch");
+    // The next waits for the one in flight.
+    cache.selected("z");
+    await Bun.sleep(20);
+    expect(loads()).toHaveLength(1);
+    expect(cache.receive(loaded("y", peekY.reqId!, "e.3", [entry("y")], { initialBackfillReqId: peekY.initialBackfill!.reqId }))).toBe(true);
+    expect(cache.receive(page("y", peekY.initialBackfill!.reqId, "e.3"))).toBe(true);
+    // Kept as just used, so a full cache drops its oldest copy instead.
+    expect(cache.view("y", true)!.loaded.entries).toEqual([entry("y")]);
+    expect(store.has("old1")).toBe(false);
+    expect(prefetched).toEqual(["y"]);
+    await until(() => loads().length === 2);
+    expect(loads()[1]!.convId).toBe("z");
+    // Selected again with its copy kept: no second fetch.
+    cache.selected("y");
+    await Bun.sleep(20);
+    expect(loads()).toHaveLength(2);
+  });
+
   test("an older daemon gets no peeks and its copies are never current", async () => {
     const { cache, store, sent, send } = session();
     store.put(view("a", null));

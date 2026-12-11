@@ -470,6 +470,10 @@ function performRender(): number {
   if (olderHistoryDueAfterLayout(state)) requestOlderHistory(olderHistoryPageTurns(state));
   if (STALL_PROFILE) stallMark(`${framePresented ? "frame" : "held"} ${state.convId} msgs=${state.messages.length}${isActiveConversationLoading(state) ? " loading" : ""}${state.provisionalOpen ? isProvisionalStale(state) ? " cached-stale" : " cached" : ""} live=${state.pendingAI?.blocks.length ?? "-"} off=${state.scrollOffset} lines=${state.layout.totalLines}/${state.layout.messageAreaHeight} w=${state.layout.chatWidth} view=${state.showToolOutput ? "detail" : state.showTurnWork ? "work" : "folded"}`);
   if (!framePresented) return renderMs;
+  noteSwitchPainted();
+  // The conversation the sidebar selection rests on: its copy is fetched ahead of a click (viewcache.ts).
+  const selected = state.sidebar.open && state.sidebar.selectedItem?.type === "conversation" ? state.sidebar.selectedItem.id : null;
+  daemon?.viewCache?.selected(selected);
   // Scrolling, streaming and overlays move what is under a still pointer.
   refreshMouseCursor(state);
   const startedAt = state.pendingAI?.metadata?.startedAt;
@@ -1151,6 +1155,7 @@ function attachTerminalClipboardImage(image: ImageAttachment): void {
 }
 
 function openConversation(convId: string, input: "keyboard" | "mouse"): void {
+  const switchedAt = performance.now();
   prepareConversationOpen(state, convId);
   const viewCache = daemon.viewCache;
   // The conversation being left: its copy is brought up to date by the daemon's next push (or a peek).
@@ -1163,20 +1168,67 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
   const reqId = loadConversationWindow(convId);
-  if (cached) paintCachedView(cached, reqId, viewCache!.isCurrent(cached));
+  const current = cached ? viewCache!.isCurrent(cached) : false;
+  switchPaint = { convId, input, startedAt: switchedAt, copy: !daemon.remoteAlias ? "local" : cached ? current ? "current" : "stale" : "none" };
+  if (cached) paintCachedView(cached, reqId, current);
   viewCache?.opened(convId);
   const renderMs = renderAfterLocalUiMutation();
-  if (cached) {
-    noteProvisionalPlacement(state);
-    maybeRequestOlderHistory();
-    // Marked as updating if the answer is not here by then.
-    if (isProvisionalStale(state)) {
-      setTimeout(() => { if (isStaleCopyMarked(state)) scheduleRender(0); }, STALE_COPY_MARK_DELAY_MS).unref?.();
-    }
-  }
+  if (cached) afterCachedViewPainted();
   if (PERFORMANCE_PROFILING_ENABLED && renderMs >= 100) {
     log("warn", `perf: conversation_open tui_request_render ${JSON.stringify({ reqId, convId, renderMs, input })}`);
   }
+}
+
+function afterCachedViewPainted(): void {
+  noteProvisionalPlacement(state);
+  maybeRequestOlderHistory();
+  // Marked as updating if the answer is not here by then.
+  if (isProvisionalStale(state)) {
+    setTimeout(() => { if (isStaleCopyMarked(state)) scheduleRender(0); }, STALE_COPY_MARK_DELAY_MS).unref?.();
+  }
+}
+
+/**
+ * A copy prefetched for the sidebar selection (viewcache.ts) landed after the
+ * click: while that open still shows nothing, paint the copy as an open of it
+ * would have. The open's answer then confirms or replaces it as usual.
+ */
+function paintPrefetchedCopy(convId: string): void {
+  const open = state.conversationOpenRequest;
+  const viewCache = daemon.viewCache;
+  if (!viewCache || state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen
+      || open?.convId !== convId || !open.reqId) return;
+  const view = viewCache.view(convId, openingViewport(state).folded === true);
+  if (!view) return;
+  if (switchPaint?.convId === convId) switchPaint.copy = "prefetched";
+  paintCachedView(view, open.reqId, viewCache.isCurrent(view));
+  renderAfterLocalUiMutation();
+  afterCachedViewPainted();
+}
+
+/**
+ * The last switch, until a frame shows its conversation: time from the input
+ * to that frame, and what painted it (`copy`: a current or stale cached copy,
+ * one prefetched after the click, none (the answer), or a local load). Slow
+ * ones are logged without profiling, so the owner's TUI shows them.
+ */
+let switchPaint: { convId: string; input: "keyboard" | "mouse"; startedAt: number; copy: "current" | "stale" | "prefetched" | "none" | "local" } | null = null;
+const SLOW_SWITCH_PAINT_MS = 100;
+
+function noteSwitchPainted(): void {
+  const pending = switchPaint;
+  if (!pending) return;
+  if (state.convId !== pending.convId) {
+    switchPaint = null;
+    return;
+  }
+  if (isActiveConversationLoading(state)) return;
+  switchPaint = null;
+  const paintMs = Math.round((performance.now() - pending.startedAt) * 10) / 10;
+  if (paintMs < SLOW_SWITCH_PAINT_MS && !PERFORMANCE_PROFILING_ENABLED) return;
+  log(paintMs >= SLOW_SWITCH_PAINT_MS ? "warn" : "info", `perf: conversation_switch ${JSON.stringify({
+    convId: pending.convId, input: pending.input, copy: pending.copy, paintMs, messages: state.messages.length,
+  })}`);
 }
 
 /**
@@ -2671,6 +2723,8 @@ async function main(): Promise<void> {
       const summary = state.sidebar.conversations.find(conversation => conversation.id === convId);
       return summary ? { streaming: summary.streaming } : null;
     },
+    // After the answer being parsed: the open's own answer may be right behind it.
+    prefetched: convId => queueMicrotask(() => paintPrefetchedCopy(convId)),
   }));
   remotePathCompletion = new RemotePathCompletionController(
     (directory, prefix) => daemon.requestPathDirectory(directory, prefix),
