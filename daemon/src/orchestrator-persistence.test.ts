@@ -21,9 +21,9 @@ describe("DB-first orchestrator persistence", () => {
     });
     const output = `${child.stdout.toString()}${child.stderr.toString()}`;
     expect(child.exitCode, output).toBe(0);
-    expect(output).toContain("105 pass");
+    expect(output).toContain("106 pass");
     expect(output).toContain("0 fail");
-    // 105 cases in one child, each with its own 5 s limit: the default 5 s for
+    // 106 cases in one child, each with its own 5 s limit: the default 5 s for
     // all of them ran out under a loaded check.
   }, 30_000);
 });

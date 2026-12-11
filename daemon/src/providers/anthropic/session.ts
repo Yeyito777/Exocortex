@@ -351,6 +351,12 @@ class TurnInput {
   /** Sent and neither taken in nor dropped yet, by uuid. */
   private readonly sent = new Map<string, QueuedInput>();
   private readonly withdrawing = new Set<string>();
+  /**
+   * Queue entries Claude Code took in, by entry id. The entry stays queued
+   * until its user message is committed, which can take seconds; a sync in
+   * that window must not send it again, or it joins the turn twice.
+   */
+  private readonly taken = new Set<string>();
   private readonly unsubscribe: () => void;
   private syncScheduled = false;
   private ended = false;
@@ -377,6 +383,7 @@ class TurnInput {
   /** Claude Code took in the message sent as `uuid`; null if it is not one of this turn's. */
   take(uuid: string): QueuedInput | null {
     const input = this.sent.get(uuid) ?? null;
+    if (input) this.taken.add(input.id);
     this.forget(uuid);
     return input;
   }
@@ -418,6 +425,7 @@ class TurnInput {
       });
     }
     for (const input of pending) {
+      if (this.taken.has(input.id)) continue;
       // Sent already, or an earlier version is still being withdrawn: Claude Code may take that in instead.
       if ([...this.sent.values()].some(sent => sent.id === input.id)) continue;
       const uuid = randomUUID();

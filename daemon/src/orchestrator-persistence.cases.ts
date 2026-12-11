@@ -676,6 +676,48 @@ describe("instant steering", () => {
     expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-staging", text: "use the staging config" }));
   });
 
+  test("a queued message the provider takes in twice joins the turn once", async () => {
+    const convId = id("provider-input-once");
+    create(convId, "anthropic", "claude-opus-5-5");
+    const events: Array<Record<string, unknown>> = [];
+    const fakeStream = (async (_provider, _messages, _model, streamCallbacks, options) => {
+      const queued = options!.queuedInput!;
+      const unsubscribe = queued.subscribe(() => {});
+      try {
+        streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: "claude-sleep", toolName: "bash", input: {}, summary: "sleep" });
+        pushQueuedMessage(convId, "I mean the general issue", "next-turn", undefined, undefined, undefined, "burst-1");
+        streamCallbacks.onToolResult?.({ type: "tool_result", toolCallId: "claude-sleep", toolName: "bash", output: "slept", isError: false });
+        streamCallbacks.onProviderRound?.({
+          blocks: [],
+          messages: [
+            { role: "assistant", content: [{ type: "tool_use", id: "claude-sleep", name: "bash", input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "claude-sleep", content: "slept" }] },
+          ],
+          outputTokens: 1,
+        });
+        const [input] = queued.pending();
+        // Taken in twice: once while the first take is still being committed, once after.
+        const [first, overlapping] = await Promise.all([streamCallbacks.onQueuedInput!([input!]), streamCallbacks.onQueuedInput!([input!])]);
+        expect(first).toMatchObject([{ role: "user", content: input!.text }]);
+        expect(overlapping).toEqual([]);
+        expect(await streamCallbacks.onQueuedInput!([input!])).toEqual([]);
+        return finalAnswer("got it");
+      } finally {
+        unsubscribe();
+      }
+    }) as typeof streamMessage;
+
+    const outcome = await orchestrateSendMessage(
+      server(events) as never, null, undefined, convId, "wait for me", Date.now(), callbacks(fakeStream),
+    );
+
+    expect(outcome.ok).toBe(true);
+    const persisted = loadPersisted(convId)!.messages;
+    expect(persisted.filter(message => message.metadata?.queueEntryId === "burst-1")).toHaveLength(1);
+    expect(events.filter(event => event.type === "user_message" && event.queueId === "burst-1")).toHaveLength(1);
+    expect(getQueuedMessages(convId)).toEqual([]);
+  });
+
   test("a steer that arrives before the request is sent joins it without a wasted request", async () => {
     const convId = id("steer-before-request");
     create(convId, "openai", "gpt-5.6-sol");

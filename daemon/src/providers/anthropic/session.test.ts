@@ -842,6 +842,64 @@ describe("queued next-turn messages", () => {
     expect(rounds[0].messages[0]).toMatchObject({ role: "assistant", providerData: { anthropic: { sessionId: SESSION, resumeAt: "a1" } } });
   });
 
+  test("one Claude Code took in is not sent again while it is being committed, whatever else is queued meanwhile", async () => {
+    const { session, runtime } = open();
+    const queue = new FakeQueue();
+    const events: string[] = [];
+    // Committing taken input takes a while (a long transcript), and the entry
+    // stays queued until it is committed.
+    const commits: Array<() => void> = [];
+    const taking: StreamCallbacks = {
+      ...takingCallbacks(events),
+      onQueuedInput: (inputs) => new Promise((resolve) => {
+        events.push(`input:${inputs.map(input => input.text).join(",")}`);
+        commits.push(() => {
+          queue.set(...queue.entries.filter(entry => !inputs.some(input => input.id === entry.id)));
+          resolve(inputs.map(input => ({ role: "user", content: input.text })));
+        });
+      }),
+    };
+    const turn = session.run(createClaudeStreamState(taking, "/work", "p1"), [{ type: "text", text: "wait" }], undefined, undefined, [], queue);
+    await tick();
+    runtime().emit(lifecycle("p1", "started"), init, call("a1", "t1", "sleep 60"));
+    await tick();
+    queue.set({ id: "q1", text: "no no" }, { id: "q2", text: "I mean the other issue" });
+    await tick();
+    const [first, second] = sentInput(runtime());
+
+    runtime().emit(output("u1", "t1", "interrupted"), lifecycle(String(first.uuid), "started"));
+    await tick();
+    expect(commits).toHaveLength(1);
+    // Any queue change while q1 is committed: another message, or another conversation's queue.
+    queue.set(...queue.entries, { id: "q3", text: "like this" });
+    await tick();
+    expect(sentInput(runtime()).map(sent => sent.message.content)).toEqual([
+      [{ type: "text", text: "no no" }],
+      [{ type: "text", text: "I mean the other issue" }],
+      [{ type: "text", text: "like this" }],
+    ]);
+    commits.shift()!();
+    await tick();
+    expect(sentInput(runtime())).toHaveLength(3);
+
+    runtime().emit(lifecycle(String(second.uuid), "started"));
+    await tick();
+    queue.set(...queue.entries);
+    await tick();
+    expect(sentInput(runtime())).toHaveLength(3);
+    commits.shift()!();
+    await tick();
+    const third = sentInput(runtime())[2];
+    runtime().emit(lifecycle(String(third.uuid), "started"));
+    await tick();
+    commits.shift()!();
+    await tick();
+    runtime().emit(text("a2", "Got it."), answered("p1", String(first.uuid), String(second.uuid), String(third.uuid)));
+    expect((await turn).text).toBe("Got it.");
+    expect(events).toEqual(["round:assistant,user", "input:no no", "input:I mean the other issue", "input:like this"]);
+    expect(sentInput(runtime())).toHaveLength(3);
+  });
+
   test("one edited or unqueued before Claude Code takes it in is withdrawn", async () => {
     const { session, runtime } = open();
     const queue = new FakeQueue();

@@ -738,6 +738,7 @@ async function orchestrateAdmittedAssistantTurn(
   let admittedText = userMessage?.text ?? "";
   let admittedImages = userMessage?.images;
   let admittedReplyTo = options.replyTo;
+  let admittedQueuedAt: number | undefined;
   if (userMessage) {
     try {
       const handoffCancelled = () => {
@@ -771,6 +772,7 @@ async function orchestrateAdmittedAssistantTurn(
       if (options.queueEntryId) {
         const current = convStore.getQueuedMessageById(options.queueEntryId);
         if (!current) return buildErrorOutcome("Queued message was withdrawn before its turn started.");
+        admittedQueuedAt = current.createdAt;
         if (!current.command) {
           admittedText = current.text;
           admittedImages = current.images;
@@ -783,6 +785,7 @@ async function orchestrateAdmittedAssistantTurn(
       acceptedUserMessage = createStoredUserMessage(admittedText, conv.model, startedAt, admittedImages, {
         subagentNotificationId: options.subagentNotificationId,
         queueEntryId: options.queueEntryId,
+        ...(admittedQueuedAt !== undefined ? { queuedAt: admittedQueuedAt } : {}),
         automation,
         contextCheckpoint,
         ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
@@ -843,6 +846,7 @@ async function orchestrateAdmittedAssistantTurn(
       startedAt,
       images: imagesForEcho(admittedImages),
       ...(options.queueEntryId ? { queueId: options.queueEntryId } : {}),
+      ...(acceptedUserMessage?.metadata?.queuedAt !== undefined ? { queuedAt: acceptedUserMessage.metadata.queuedAt } : {}),
       ...(automation ? { automation } : {}),
       ...(acceptedUserMessage?.metadata?.messageId ? { messageId: acceptedUserMessage.metadata.messageId } : {}),
       ...(acceptedUserMessage?.metadata?.replyTo ? { replyTo: acceptedUserMessage.metadata.replyTo } : {}),
@@ -1160,6 +1164,11 @@ async function orchestrateAdmittedAssistantTurn(
   // When true, the success path sends history_updated so the TUI
   // rebuilds its display with correct interleaving.
   let hadNextTurnInjections = false;
+  // Queue entries a drain is committing or has committed into this turn. Two
+  // drains can overlap (the provider taking input in while the loop drains at
+  // a boundary), and an entry stays queued until its drain commits it: each
+  // entry joins the turn once.
+  const claimedQueueIds = new Set<string>();
 
   // Status markers are tracked with their position (number of completed
   // messages at the time) so retries and compaction boundaries remain in
@@ -1971,10 +1980,16 @@ async function orchestrateAdmittedAssistantTurn(
       // Peek first. Queue entries are removed only after their user messages are
       // durably committed below, preventing a crash between dequeue and history.
       // Input the provider already took is committed as it was sent.
-      const drained = taken
+      const drained = (taken
         ? taken.map(takenQueueEntry)
-        : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn" && joinsTurn(message));
+        : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn" && joinsTurn(message)))
+        .filter(message => !claimedQueueIds.has(message.id));
+      if (taken && drained.length < taken.length) {
+        log("warn", `orchestrator: ${convId}: provider took ${taken.length - drained.length} queued message(s) already in the turn; not injecting again`);
+      }
       if (drained.length === 0) return [];
+      for (const qm of drained) claimedQueueIds.add(qm.id);
+      const release = () => { for (const qm of drained) claimedQueueIds.delete(qm.id); };
 
       hadNextTurnInjections = true;
       const apiMsgs: import("./messages").ApiMessage[] = [];
@@ -1993,7 +2008,7 @@ async function orchestrateAdmittedAssistantTurn(
       );
       for (const qm of drained) {
         await prepareArchiveHashes(checkpointTranscript);
-        if (ac.signal.aborted) return [];
+        if (ac.signal.aborted) { release(); return []; }
         const injectedStartedAt = Date.now();
         const contextCheckpoint = createStoredUserContextCheckpoint(
           liveConv,
@@ -2004,6 +2019,7 @@ async function orchestrateAdmittedAssistantTurn(
         const storedUser = createStoredUserMessage(prompt.text, conv.model, injectedStartedAt, qm.images, {
           subagentNotificationId: qm.subagentNotificationId,
           queueEntryId: qm.id,
+          queuedAt: qm.createdAt,
           automation: qm.automation,
           contextCheckpoint,
           ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
@@ -2023,7 +2039,10 @@ async function orchestrateAdmittedAssistantTurn(
 
       // Commit the accepted user prompts before removing their durable queue
       // copies or broadcasting them.
-      if (ac.signal.aborted || (!taken && drained.some(qm => !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) return [];
+      if (ac.signal.aborted || (!taken && drained.some(qm => !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
+        release();
+        return [];
+      }
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);
       persistCompletedTurnPrefix(injectedStored);
       // The footer above a human prompt is final: abort metadata stamps only
@@ -2059,6 +2078,7 @@ async function orchestrateAdmittedAssistantTurn(
           startedAt: storedUser.metadata?.startedAt ?? Date.now(),
           images: imagesForEcho(qm.images),
           queueId: qm.id,
+          ...(storedUser.metadata?.queuedAt !== undefined ? { queuedAt: storedUser.metadata.queuedAt } : {}),
           ...(qm.automation ? { automation: qm.automation } : {}),
           ...(storedUser.metadata?.messageId ? { messageId: storedUser.metadata.messageId } : {}),
           ...(storedUser.metadata?.replyTo ? { replyTo: storedUser.metadata.replyTo } : {}),
