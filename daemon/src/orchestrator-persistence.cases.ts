@@ -186,9 +186,8 @@ describe("sending never reorders the sidebar", () => {
   for (const delivery of ["direct", "queued"] as const) {
     test(`${delivery} human input keeps sidebar order`, async () => {
       const { convId, originalOrder } = targetBelowNewerConversation(delivery);
-      const queueEntryId = delivery === "queued"
-        ? pushQueuedMessage(convId, "human prompt", "next-turn").id
-        : undefined;
+      const entry = delivery === "queued" ? pushQueuedMessage(convId, "human prompt", "next-turn") : undefined;
+      const queueEntryId = entry?.id;
       const fakeStream = (async () => {
         expect(loadPersisted(convId)!.sortOrder).toBe(originalOrder);
         expect(getSummary(convId)!.sortOrder).toBe(originalOrder);
@@ -204,6 +203,8 @@ describe("sending never reorders the sidebar", () => {
       expect(outcome.ok).toBe(true);
       expect(loadPersisted(convId)!.sortOrder).toBe(originalOrder);
       expect(getQueuedMessages(convId)).toEqual([]);
+      // A queued message records when it was queued; a direct one has nothing to add.
+      expect(loadPersisted(convId)!.messages.findLast(message => message.role === "user")?.metadata?.queuedAt).toBe(entry?.createdAt);
     });
   }
 
@@ -340,6 +341,11 @@ describe("instant steering", () => {
     const persisted = loadPersisted(convId)!.messages;
     expect(persisted.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant"]);
     expect(persisted[2]?.metadata?.queueEntryId).toBe("steer-ducks");
+    // When he sent it (the queue entry's time), for the chat's order (docs/owner-chat.md).
+    const queuedAt = persisted[2]?.metadata?.queuedAt;
+    expect(typeof queuedAt).toBe("number");
+    expect(queuedAt!).toBeLessThanOrEqual(persisted[2]!.metadata!.startedAt);
+    expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-ducks", queuedAt }));
     expect(persisted[3]?.content).toEqual([{ type: "text", text: "Three ducks it is!" }]);
     expect(getQueuedMessages(convId)).toEqual([]);
     expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-ducks" }));
