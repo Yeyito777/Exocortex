@@ -276,7 +276,7 @@ Four depths, each a superset of the one before:
   stack, each with its own background (a steered or queued one too); on the
   agent's side only the group's last message carries the info line. A day
   divider, a message with a reply quote (it opens a group), an error or
-  notice row, the long-sleep row, a relayed message of his (even folded),
+  notice row, a relayed message of his (even folded),
   and a bubble with its own status or provenance row end a group. Reaction
   chips and quote rows stay with their bubble. The Working row doesn't
   break one: the info line moves to the newest member
@@ -288,9 +288,8 @@ Four depths, each a superset of the one before:
   meanwhile goes in above the Working row, in time order with his own, where
   it stays when the turn ends (the TUI splits the live turn there, as the
   daemon stores it). His turn asleep in a long Chrono call (suspended, or
-  Claude Code sleeping inside the call) shows one row instead:
-  `◉ Waiting for the TA's reply · 1m of 6m`, the call's `what` and its time,
-  the glyph in the sidebar's sleeping yellow.
+  Claude Code sleeping inside the call) shows no row, not even Working: the
+  sidebar's sleeping marker covers it.
 - Chat view, a reply (`reply_to`) has one dim quote row right above it,
   `▎ <excerpt…>`, the bar in the quoted author's colour (his accent, the
   agent's muted). No name is written, since chats are one-to-one (owner,

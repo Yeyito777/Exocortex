@@ -27,9 +27,7 @@ import { conversationById } from "./sidebar/state";
 import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
-import { chronoCallLine, formatChronoProgress } from "@exocortex/shared/chrono";
-import { inlineLongSleepStartedAt, isDurablySleeping } from "./taskvisibility";
-import { ACTIVITY_GLYPH } from "./sidebar/activityindicator";
+import { inlineLongSleepStartedAt } from "./taskvisibility";
 import { theme } from "./theme";
 import { DEFAULT_BUBBLE_SIDE, type BubbleSide } from "./chatbubbles";
 import {
@@ -54,7 +52,7 @@ export function workingRowVisible(state: RenderState): boolean {
   return state.pendingAI !== null && isStreaming(state) && !state.showTurnWork && !state.showToolOutput
     && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt
     // The chat shows nothing of a quiet turn.
-    && (!chatViewActive(state) || liveTurnAwaitsOwner(state.messages, !state.historyHasOlder));
+    && (!chatViewActive(state) || (liveTurnAwaitsOwner(state.messages, !state.historyHasOlder) && !chatTurnSleepsInline(state)));
 }
 
 export function compactionSpinnerText(startedAt: number, now = Date.now()): string {
@@ -365,35 +363,13 @@ function chatNoticeBlock(msg: Extract<Message, { role: "system" }>, availableWid
 }
 
 /**
- * The chat view's row for his turn asleep in a long Chrono call (suspended, or
- * Claude Code's sleeping inside the call): `◉ Waiting for the TA's reply · 1m of 6m`,
- * the call's `what` and its time, the glyph in the sidebar's sleeping colour.
- * Null when the live turn isn't in one.
+ * Whether his live turn is asleep inside a long Chrono call (Claude Code
+ * sleeping inside the call). The chat view shows no row for it, as for a
+ * turn suspended in one: the sidebar's sleeping marker covers both.
  */
-function chatSleepRow(state: RenderState, now = Date.now()): string | null {
+function chatTurnSleepsInline(state: RenderState): boolean {
   const conversation = focusedConversation(state);
-  if (!conversation) return null;
-  const inline = state.pendingAI !== null && inlineLongSleepStartedAt(conversation) !== null;
-  if (!inline && (state.pendingAI !== null || !isDurablySleeping(conversation))) return null;
-  const calls = liveChronoCalls(state);
-  if (calls.size === 0) return null;
-  // The turn's own call: the newest one among its latest blocks.
-  const blocks = [...(state.pendingAI?.blocks ?? [])].reverse();
-  for (let index = state.messages.length - 1; index >= 0 && state.messages[index]!.role !== "user"; index--) {
-    const msg = state.messages[index]!;
-    if (msg.role === "assistant") blocks.push(...[...msg.blocks].reverse());
-  }
-  for (const block of blocks) {
-    if (block.type !== "tool_call" || block.toolName !== "chrono") continue;
-    const call = calls.get(block.toolCallId);
-    if (!call) continue;
-    const progress = { ...call, now };
-    const line = chronoCallLine(block.input, { subject: block.presentation?.subject, progress });
-    const what = line?.what.trim() || (block.input.action === "wait" ? "Waiting" : "Sleeping");
-    const text = `${what.charAt(0).toUpperCase()}${what.slice(1)} · ${formatChronoProgress(progress)}`;
-    return `  ${theme.warning}${ACTIVITY_GLYPH}${theme.reset} ${theme.muted}${sanitizeUntrustedText(text).replace(/[\r\n\t]/g, " ")}${theme.reset}`;
-  }
-  return null;
+  return !!conversation && state.pendingAI !== null && inlineLongSleepStartedAt(conversation) !== null;
 }
 
 /** Chrome rows (the Working row): yanks and copies skip them. */
@@ -610,7 +586,7 @@ export const CHAT_GROUP_WINDOW_MS = 7 * 60_000;
 /** How a message takes part in the chat's message groups. */
 type ChatGroupRole =
   | { kind: "member"; side: "owner" | "agent"; at: number | null; opensGroup: boolean }
-  /** A row that is not a member (an error, a relay, the long-sleep row): it ends any group. */
+  /** A row that is not a member (an error, a relay): it ends any group. */
   | { kind: "break" }
   /** No rows (folded quiet work, a reaction): a group runs across it. */
   | { kind: "none" };
@@ -1808,20 +1784,14 @@ export function buildMessageLines(
     pendingDay = null;
   };
   if (chatView) queued.forEach(pushSentBubble);
-  // His turn suspended in a long Chrono call: one row for it where the Working row would be.
-  if (chatView && !state.pendingAI && liveTurnAwaitsOwner(state.messages, !state.historyHasOlder)) {
-    const sleepRow = chatSleepRow(state, now);
-    if (sleepRow) pushChromeLine(sleepRow, state, "turn_working");
-  }
-
   // Currently streaming AI message — no margins. The chat view shows a reply on
   // its way as one working row and nothing of a quiet turn.
   if (state.pendingAI && !(chatView && plan.pending?.chat === "quiet")) {
     const start = lines.length;
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingPlan?.chat === "owner";
-    if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt) {
-      pushChromeLine(chatTyping ? chatSleepRow(state, now) ?? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+    if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt && !(chatTyping && chatTurnSleepsInline(state))) {
+      pushChromeLine(chatTyping ? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));

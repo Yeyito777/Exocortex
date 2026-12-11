@@ -226,7 +226,7 @@ describe("the chat view", () => {
     expect(shows(answering, "tokens/s")).toBe(true);
   });
 
-  test("his turn asleep in a long Chrono call shows one row: what it waits for and how long", () => {
+  test("his turn asleep in a long Chrono call shows no row: the sidebar's sleeping marker covers it", () => {
     const now = Date.now();
     const sleeping = (head: Message, streaming = false) => {
       const state = chatState();
@@ -241,18 +241,19 @@ describe("the chat view", () => {
       state.messages.push(user("hi"), reply("hello", true), head, call);
       return state;
     };
-    // Suspended (the stream closed): his message gets the row.
+    // Suspended (the stream closed): no row.
     const suspended = sleeping(user("ping me when the TA answers"));
-    expect(rows(suspended).at(-1)).toBe("  ◉ Waiting for the TA's reply · 1m of 6m");
+    expect(shows(suspended, "TA's reply")).toBe(false);
+    expect(shows(suspended, "of 6m")).toBe(false);
     // A quiet turn's sleep shows nothing.
     const quiet = sleeping(wake("check later"));
     expect(shows(quiet, "TA's reply")).toBe(false);
-    // Claude Code sleeps inside the call, still streaming: the same row instead of Working.
+    // Claude Code sleeps inside the call, still streaming: no row, not even Working.
     const inline = sleeping(user("ping me when the TA answers"), true);
     inline.pendingAI = createPendingAI(now - 62_000, MODEL);
     inline.messages.splice(3, 1);
     inline.pendingAI.blocks.push({ type: "tool_call", toolCallId: "c1", toolName: "chrono", input: { action: "sleep", duration: "6m", what: "waiting for the TA's reply" }, summary: "" });
-    expect(rows(inline).at(-1)).toBe("  ◉ Waiting for the TA's reply · 1m of 6m");
+    expect(shows(inline, "TA's reply")).toBe(false);
     expect(shows(inline, "Working")).toBe(false);
   });
 
