@@ -322,8 +322,8 @@ Four depths, each a superset of the one before:
   `▎ <excerpt…>`, the bar in the quoted author's colour (his accent, the
   agent's muted). No name is written, since chats are one-to-one (owner,
   Dec 11). It's always one row, no wider than a
-  bubble. A reaction is a chip ` 👍 ` under his bubble at its right edge, on
-  the muted bubble background, never a row of its own (every view); a
+  bubble. A reaction is the bare emoji under his bubble at its right edge,
+  with no background (owner, Dec 11), never a row of its own (every view); a
   skin-toned emoji draws as its base emoji (terminals split the tone off). A turn the tools answered is quiet: its
   final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,

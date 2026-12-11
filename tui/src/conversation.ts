@@ -562,13 +562,13 @@ function quoteRow(quote: MessageQuote, width: number, right?: number): string {
   return `${" ".repeat(indent)}${bar}▎${theme.reset}${theme.muted} ${excerpt}${theme.reset}`;
 }
 
-/** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's outer edge. */
+/** The agent's reaction under his bubble: the bare emoji, no background, at the bubble's outer edge. */
 function reactionChip(emoji: string, bubble: readonly string[], side: BubbleSide): string {
   const right = Math.max(0, ...bubble.map(line => visibleLength(line)));
   // Its base emoji: terminals draw a skin tone as a separate swatch.
   const chip = ` ${emoji.replace(/[\u{1F3FB}-\u{1F3FF}]/gu, "") || emoji} `;
   const pad = side === "left" ? USER_BUBBLE_MARGIN : Math.max(2, right - termWidth(chip));
-  return `${" ".repeat(pad)}${theme.automatedUserBg}${chip}${theme.reset}`;
+  return `${" ".repeat(pad)}${chip}`;
 }
 
 /** The files sent with a message (send_user_message attachments). */
