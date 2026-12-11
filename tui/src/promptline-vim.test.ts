@@ -45,7 +45,11 @@ describe("prompt j/k move by display rows", () => {
     expect(state.cursorPos).toBe(15);
     keys(state, "k");
     expect(state.cursorPos).toBe(5);
+    // k on the top row carries on up into the chat history; j off its last row comes back.
     keys(state, "k");
+    expect(state.chatFocus).toBe("history");
+    keys(state, "j");
+    expect(state.chatFocus).toBe("prompt");
     expect(state.cursorPos).toBe(5);
     keys(state, "jj");
     expect(state.cursorPos).toBe(25);

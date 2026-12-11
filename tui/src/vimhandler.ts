@@ -121,7 +121,14 @@ export function processVimKey(
         );
         // Like insert mode, Up/Down past the prompt's first/last row scroll the chat.
         if (!moved && arrowKey === "up") scrollUp(state);
-        if (!moved && arrowKey === "down") scrollDown(state);
+        else if (!moved && arrowKey === "down") scrollDown(state);
+        // A plain k on the prompt's first row carries on up into the chat history,
+        // at its visible bottom row (j on the history's last row comes back).
+        else if (!moved && result.motion === "line_up" && prevMode === "normal") {
+          focusHistory(state);
+          state.historyCursor = placeAtVisibleBottom(state);
+          state.historyCurswant = null;
+        }
       } else {
         state.cursorPos = result.cursor;
         resetPromptCurswant();
@@ -225,6 +232,15 @@ export function processVimKey(
   }
 }
 
+/** The prompt in normal mode, its cursor where it was: where j off the history's last row lands. */
+function focusPromptNormal(state: RenderState): void {
+  state.panelFocus = "chat";
+  state.chatFocus = "prompt";
+  state.vim.mode = "normal";
+  state.cursorPos = clampNormal(state.inputBuffer, state.cursorPos);
+  state.promptCurswant = null;
+}
+
 // ── Vim action dispatch ───────────────────────────────────────────
 
 /** Handle an action produced by the vim engine. */
@@ -240,9 +256,14 @@ function handleVimAction(action: string, state: RenderState): KeyResult {
       state.historyCursor = placeAtVisibleBottom(state);
       state.historyCurswant = null;
     }
+    // j on the chat history's last row carries on down into the prompt (k on
+    // the prompt's first row goes back up), staying in normal mode.
+    const downFromHistory = action === "history_down" && state.chatFocus === "history" && state.vim.mode === "normal";
+    const rowBefore = state.historyCursor.row;
     const result = handleHistoryCursorAction(action as Action, state);
     if (focusHistoryAfterMessageJump) focusHistory(state);
     if (action === "history_append_selection") focusPrompt(state);
+    if (downFromHistory && state.historyCursor.row === rowBefore) focusPromptNormal(state);
     return result;
   }
 
