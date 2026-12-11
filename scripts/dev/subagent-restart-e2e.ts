@@ -13,9 +13,10 @@
  * systemd does) while the child's second turn, the one answering the
  * parent's message, is in flight. The replayed turn then answers.
  *
- * Asserts: the parent gets exactly one notice, "completed" with the replayed
- * turn's reply (never the first turn's), and the parent's wait does not
- * finish before that reply exists.
+ * The child never messages its parent (report contract 2), so this is the
+ * safety net across a restart. Asserts: the parent gets exactly one notice,
+ * "finished without a report" with the replayed turn's work log (never the
+ * first turn's), and the parent's wait does not finish before it exists.
  *
  * Usage: bun scripts/dev/subagent-restart-e2e.ts [--keep]
  */
@@ -80,7 +81,7 @@ function respond(input: Item[], session: Session = { child: false, followUp: fal
     return { item: message(REPLY_B) };
   }
   if (output) return { item: message(`tool said: ${String(output.output).trim()}`) };
-  if (last.includes("SPAWN")) return { item: call("exo", { subagent: CHILD_PROMPT }) };
+  if (last.includes("SPAWN")) return { item: call("exo", { subagent: CHILD_PROMPT, args: { model: "astra" } }) };
   if (last.includes("MESSAGE")) return { item: call("exo", { message: { conversation: childId, text: FOLLOW_UP, delivery: "after_turn" } }) };
   if (last.includes("WAIT")) {
     chronoWaitIssued = true;
@@ -286,11 +287,11 @@ try {
   const rows = history(parentId);
   const got = notices(rows).map(row => JSON.parse(row.content) as string);
   assert.equal(got.length, 1, `expected 1 notice, got ${got.length}:\n${got.join("\n---\n")}`);
-  assert.match(got[0], /Subagent completed/);
+  assert.match(got[0], /Subagent finished without a report/);
   assert.match(got[0], /Woken by: your message/);
   assert.match(got[0], new RegExp(REPLY_B));
   assert.doesNotMatch(got[0], new RegExp(REPLY_A));
-  log("✓ exactly one notice: the replayed turn (completed, its own reply); the held first turn was replaced, never sent");
+  log("✓ exactly one notice: the replayed turn (finished without a report, its own work log); the held first turn was replaced, never sent");
 
   // The parent's long wait is suspended across the restart; the replayed
   // turn's notice is what wakes it, with no earlier wake in between.

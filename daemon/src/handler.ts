@@ -968,8 +968,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (!policy || !upstreamId || upstreamId === convId || policy.subagentPolicy?.detached) return;
     if (!isQueuedObligation(automation) && automation.kind !== "goal_continuation") return;
     if (!convStore.getPolicyMetadata(upstreamId)) return;
-    // The parent's own message asks for this turn's answer.
-    const asked = automation.kind === "exo_send" && automation.sourceId === upstreamId;
+    // The parent's own message asks for this turn's answer; a daemon note sent
+    // in its name (`[exo] … moved these subagents under you`) asks nothing.
+    const asked = automation.kind === "exo_send" && automation.sourceId === upstreamId && !text.startsWith("[exo] ");
     // A running record (its task, or an exo message's own record) already reports this turn.
     if (listPendingSubagentNotifications({ childConvId: convId, state: "running" }).length > 0) {
       // A later message from the parent joined the turn; the task's own prompt

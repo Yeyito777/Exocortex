@@ -170,7 +170,16 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)[0]).toContain("Tests pass.");
   });
 
-  test("a wake that finds nothing new sends nothing", () => {
+  test("a daemon note in the parent's name (a reparent notice) asks nothing", () => {
+    const { top, child, runtime } = family();
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, text("Reported."));
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "[exo] exo:x moved these subagents under you.", 3);
+    runtime.complete(child, text("Noted the move."));
+    expect(noticesTo(top)).toEqual([]);
+  });
+
+    test("a wake that finds nothing new sends nothing", () => {
     const { top, child, runtime } = family();
     markSubagentNotificationsReported(child, top);
     runtime.complete(child, text("Reported."));

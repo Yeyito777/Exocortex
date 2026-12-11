@@ -1,18 +1,23 @@
 #!/usr/bin/env bun
 /**
- * End-to-end test of peer messages, quiet parent notices and reparenting,
- * on one isolated daemon from this checkout against a mock OpenAI upstream
- * (no real model requests).
+ * End-to-end test of report contract 2 (children report by exo message; the
+ * daemon's notices are the safety net), peer messages, held notices and
+ * reparenting, on one isolated daemon from this checkout against a mock
+ * OpenAI upstream (no real model requests).
  *
  * A top-level parent P spawns, in one project folder:
- * - lanes B and A. A messages its sibling B and finishes; B answers the note.
- *   P hears each finish; A hears nothing back from B (no ping-pong).
- * - H, which schedules a one-hour wake and ends its turn. Its notice is held:
- *   P hears nothing and still lists H as running, also after a daemon restart.
- *   Cancelling the wake leaves nothing to wake H, so the held notice reaches
- *   P exactly once.
- * - manager M. P reparents A under M; M is told and messages A, whose next
- *   turn is told its new parent and reports to M, not to P.
+ * - lane B, which reports to "parent" by message: P gets it with the
+ *   provenance header and no notice; B's transcript records the message.
+ * - lane A, which messages its sibling B and ends WITHOUT reporting: P gets
+ *   "finished without a report" with A's work log. B's turn for the note owes
+ *   nothing, so P hears nothing of it and A hears nothing back.
+ * - H, which schedules a wake in ten minutes and ends its turn unreported. Its
+ *   notice is held: P hears nothing and still lists H as running, also after
+ *   a daemon restart. Cancelling the wake leaves nothing to wake H, so the
+ *   held notice reaches P exactly once.
+ * - manager M, which reports by message. P reparents A under M; the reparent
+ *   note asks M nothing. M messages A, whose next turn knows its new parent
+ *   and answers M by message, not P.
  *
  * Usage: bun scripts/dev/exo-peers-e2e.ts [--keep]
  */
@@ -69,7 +74,7 @@ function respond(body: Record<string, unknown>, session: { role: Role | null }):
     case "P": {
       if (output) return message(`tool said: ${String(output.output)}`);
       const spawn = (marker: string, title: string, task: string) =>
-        call("exo", { subagent: `${task} ${marker}`, args: { folder: FOLDER, title } });
+        call("exo", { subagent: `${task} ${marker}`, args: { folder: FOLDER, title, model: "astra" } });
       if (last.includes("SPAWN_B")) return spawn("LANEB_MARK", "lane b", "Wait for notes from your sibling.");
       if (last.includes("SPAWN_A")) return spawn("LANEA_MARK", "lane a", `Tell ${ids.B} PEER, then finish.`);
       if (last.includes("SPAWN_H")) return spawn("HOLD_MARK", "holder", "Schedule a wake and wait for it.");
@@ -78,20 +83,29 @@ function respond(body: Record<string, unknown>, session: { role: Role | null }):
       return message("ack");
     }
     case "A":
-      if (last.includes("PINGFROMM")) return message("A answers M");
+      if (last.includes("PINGFROMM")) {
+        if (output) return message("A answered M (log)");
+        return call("exo", { message: { conversation: "parent", text: "A answers M" } });
+      }
+      // Its task ends without a report: the safety net tells P.
       if (output) return message("A done");
       return call("exo", { message: { conversation: /Tell (\S+) PEER/.exec(userTexts(input).join("\n"))?.[1], text: "PEERNOTE hello from a" } });
     case "B":
-      return message(last.includes("PEERNOTE") ? "B got the note" : "B started");
+      if (last.includes("PEERNOTE")) return message("B got the note");
+      if (output) return message("B started (log)");
+      return call("exo", { message: { conversation: "parent", text: "B started" } });
     case "H":
       if (output) return message("H waiting for wake");
       if (last.includes("HWAKE")) return message("H woke");
-      return call("chrono", { action: "wake", after_seconds: 3600, message: "HWAKE" });
+      return call("chrono", { action: "wake", after_seconds: 600, message: "HWAKE" });
     case "M":
-      if (output) return message("M pinged");
-      if (last.includes("moved these subagents under you")) return call("exo", { message: { conversation: ids.A, text: "PINGFROMM" } });
+      if (last.includes("moved these subagents under you")) {
+        if (output) return message("M pinged");
+        return call("exo", { message: { conversation: ids.A, text: "PINGFROMM" } });
+      }
       if (last.includes("A answers M")) return message("M got the answer");
-      return message("M ready");
+      if (output) return message("M ready (log)");
+      return call("exo", { message: { conversation: "parent", text: "M ready" } });
     default:
       return message("ack");
   }
@@ -250,6 +264,16 @@ function userMessages(convId: string): string[] {
 }
 const noticesFrom = (parent: string, child: string) =>
   userMessages(parent).filter(text => text.startsWith("[notification] Subagent") && text.includes(`exo:${child}\n`));
+/** A child's messages to its parent, as the parent stored them (header first). */
+const messagesFrom = (parent: string, child: string) =>
+  userMessages(parent).filter(text => text.startsWith(`[message from exo:${child} `));
+/** The display-only agent_message entries in a conversation's own transcript. */
+function agentMessages(convId: string): Array<{ content: string; metadata: Record<string, any> }> {
+  const file = join(configDir, "data", "instances", INSTANCE, "conversations", `${convId}.json`);
+  if (!existsSync(file)) return [];
+  const conv = JSON.parse(readFileSync(file, "utf-8")) as { messages: Array<{ role: string; content: string; metadata?: Record<string, any> }> };
+  return conv.messages.filter(message => message.role === "system" && message.metadata?.kind === "agent_message") as never;
+}
 async function runningTasks(ipc: Ipc, convId: string): Promise<string[]> {
   const reply = await ipc.request({ type: "list_tasks", convId });
   return ((reply.tasks ?? []) as Array<{ id: string }>).map(task => task.id);
@@ -271,42 +295,54 @@ try {
   ipc.send({ type: "send_message", convId: P, text: "P_START hello", startedAt: Date.now() });
   await first;
 
-  // Peers: A messages its sibling B, which answers the note; nothing reports back to A.
+  // Reports are messages: B reports to "parent"; P gets it with its header, no notice.
   const B = ids.B = spawnedId(await parentTurn(ipc, P, "SPAWN_B"));
-  await until(() => noticesFrom(P, B).length === 1, "B's first notice");
+  await until(() => messagesFrom(P, B).length === 1 && settled(B), "B's report");
+  assert.equal(messagesFrom(P, B)[0], `[message from exo:${B} (lane b), your subagent; woken by: its task]\n\nB started`);
+  await Bun.sleep(1000);
+  assert.equal(noticesFrom(P, B).length, 0, "B reported, yet P got a notice");
+  assert.deepEqual(agentMessages(B).map(entry => [entry.content, entry.metadata.agentMessage]), [["B started", { to: P, relation: "parent" }]]);
+  assert(!(await runningTasks(ipc, P)).includes(B), "B still listed as running after its report");
+  log("✓ B reported by message: P got it with its provenance header and no notice; B's transcript records it");
+
+  // Safety net and peers: A notes its sibling B and ends without reporting.
   const A = ids.A = spawnedId(await parentTurn(ipc, P, "SPAWN_A"));
-  await until(() => noticesFrom(P, A).length === 1 && noticesFrom(P, B).length === 2, "A's notice and B's answer to the note");
+  await until(() => noticesFrom(P, A).length === 1, "A's safety-net notice");
+  assert.match(noticesFrom(P, A)[0], /^\[notification\] Subagent finished without a report: exo:/);
+  assert.match(noticesFrom(P, A)[0], /Work log:\nA done/);
+  await until(() => userMessages(B).some(text => text.includes("PEERNOTE")) && settled(B), "B's turn for the note");
   const peerNote = userMessages(B).find(text => text.includes("PEERNOTE"));
   assert(peerNote?.startsWith(`[message from exo:${A} (lane a), your sibling subagent; answer with exo message if it needs a reply]`), peerNote);
-  assert.match(noticesFrom(P, B)[1], /Subagent completed/);
-  assert.match(noticesFrom(P, B)[1], new RegExp(`Woken by: a message from exo:${A}`));
-  assert.match(noticesFrom(P, B)[1], /B got the note/);
   await Bun.sleep(1500);
+  assert.equal(noticesFrom(P, B).length + messagesFrom(P, B).length, 1, "B's turn for a sibling's note reached P");
   assert.deepEqual(userMessages(A).filter(text => text.includes("[notification]")), [], "B's turn reported back to A");
-  log("✓ A messaged its sibling B; B's answer went to their parent, never back to A");
+  log("✓ A ended without reporting: P got \"finished without a report\" with its work log; B's note turn stayed quiet");
 
-  // Hold: H ends its turn waiting on a wake; P hears nothing and lists it as running.
+  // Hold: H ends its turn waiting on a wake, unreported; P hears nothing and lists it as running.
   const H = ids.H = spawnedId(await parentTurn(ipc, P, "SPAWN_H"));
   await until(() => requests.H.some(body => body.includes("function_call_output")), "H's wake scheduled");
   await Bun.sleep(2000);
   assert.equal(noticesFrom(P, H).length, 0, "H's progress turn was reported");
   assert((await runningTasks(ipc, P)).includes(H), "H left P's Tasks while it still waits");
-  log("✓ H's progress turn (waiting on a wake) was held: no notice, still running in P's Tasks");
+  log("✓ H's unreported turn (waiting on a wake) was held: no notice, still running in P's Tasks");
 
-  // Reparent: A moves under the manager M, which is told and follows up; A reports to M now.
+  // Reparent: A moves under the manager M; the note asks M nothing; M messages A, which answers M.
   const M = ids.M = spawnedId(await parentTurn(ipc, P, "SPAWN_M"));
-  await until(() => noticesFrom(P, M).length === 1, "M's first notice");
+  await until(() => messagesFrom(P, M).length === 1, "M's report");
   const moved = await parentTurn(ipc, P, "REPARENT");
   assert.match(moved, /"status": "moved"/, moved);
-  await until(() => noticesFrom(M, A).length === 1, "A's answer to M");
-  assert.match(noticesFrom(M, A)[0], /Woken by: your message/);
-  assert.match(noticesFrom(M, A)[0], /A answers M/);
+  await until(() => messagesFrom(M, A).length === 1, "A's answer to M");
+  assert.equal(messagesFrom(M, A)[0], `[message from exo:${A} (lane a), your subagent; woken by: your message]\n\nA answers M`);
   assert(userMessages(M).some(text => text.includes("moved these subagents under you") && text.includes(`exo:${A} (lane a)`)), "M was not told");
   const pinged = requests.A.find(body => body.includes("PINGFROMM"))!;
   assert(pinged.includes(`your parent conversation is now ${M}`), "A's turn was not told its new parent");
   assert(pinged.includes(`(parent conversation ${M})`), "A's Delegation section does not name M");
-  assert.equal(noticesFrom(P, A).length, 1, "A still reported to P after the move");
-  log("✓ reparented A under M: M was told and followed up; A's turn knew its new parent and reported to M only");
+  await until(() => settled(M), "M to settle");
+  await Bun.sleep(1500);
+  assert.equal(noticesFrom(M, A).length, 0, "A answered M, yet M got a notice");
+  assert.equal(noticesFrom(P, M).length, 0, "the reparent note made M owe P a report");
+  assert.equal(noticesFrom(P, A).length + messagesFrom(P, A).length, 1, "A still reported to P after the move");
+  log("✓ reparented A under M: M was told (owing nothing) and followed up; A answered M by message, not P");
 
   // Restart while H's notice is held: still running, still quiet.
   ipc.close();
@@ -323,15 +359,15 @@ try {
   assert.equal(cancelled.type, "chrono_result", JSON.stringify(cancelled));
   await until(() => noticesFrom(P, H).length >= 1, "H's held notice after its wake was cancelled", 45_000);
   const [late] = noticesFrom(P, H);
-  assert.match(late, /^\[notification\] Subagent replied: exo:/);
-  assert.match(late, /sent late/);
+  assert.match(late, /^\[notification\] Subagent finished without a report: exo:/);
+  assert.match(late, /nothing has woken it since/);
   assert.match(late, /H waiting for wake/);
   assert(!(await runningTasks(ipc, P)).includes(H), "H still listed as running after its notice was sent");
   // Another sweep (every 30 s) must not send it again.
   await Bun.sleep(32_000);
   assert.equal(noticesFrom(P, H).length, 1, "the held notice was sent twice");
   log("✓ wake cancelled: H's held notice reached P exactly once, after the restart, and H left P's Tasks");
-  console.log("PASS: peer messages, held notices across a restart, and reparenting work end to end.");
+  console.log("PASS: reports by message, the safety net, peer messages, held notices across a restart, and reparenting work end to end.");
 } catch (error) {
   failed = true;
   console.error("FAIL:", error instanceof Error ? error.stack ?? error.message : error);
