@@ -4,7 +4,7 @@ Exocortex subagents are the default delegation path for real work. The native
 tool prompt routes to them building, fixing, or research that takes more than a
 few minutes, and anything that should survive daemon restarts, model changes or
 network outages, that the user may open or continue in the TUI, that reports
-back via parent notification, or that commits to a repo. Trivial or quick work
+back to its parent by message, or that commits to a repo. Trivial or quick work
 stays with the caller; a user's prohibition always wins. There is no
 user-permission gate in code.
 
@@ -83,63 +83,73 @@ whole daemon at any depth. Finished subagents stop counting.
   `folder-agents.ts`: the same folder, not the top level and not the default
   `subagents` folder); never anyone else further up. `chrono wait` from any
   subagent is limited to its own tasks. No subagent can restart the daemon.
-- **Messaging the parent and peers.** `exo message` to the caller's parent
-  (whose id its prompt states), a sibling or a folder peer queues an
-  automated `exo_send` prompt tagged with the sender, the same as a child's
-  `exo queue` report: a busy receiver takes it at its next tool boundary (or
-  after its turn, with `after_turn`), an idle one starts a turn from the
-  queue. It requests no reply: no record reports the receiver's turn back to
-  the sender, so the two cannot ping-pong. A peer's message starts with
-  `[message from exo:<id> (<title>), your sibling subagent | an agent in this
-  project folder; answer with exo message if it needs a reply]`, so the
-  receiver knows whom to answer; clients label it like other agent messages
-  (`⚙ Exo delegation · from <title>`). A receiver that is itself a subagent
-  reports that turn to its own parent under the rules below (it is not the
-  parent asking). The child's prompt says when its final reply reaches the
-  parent, so messages are for news the parent needs before then: questions,
-  handoffs, progress.
-- **Notifications.** A grandchild reports to its own parent, never past it.
-  A non-detached subagent's turn is reported to its parent when it
-  finishes (nothing of its own left that will wake it), when it fails or is
-  stopped, and when the turn answers the parent: the parent's own message
-  started it or joined it at a tool boundary (also a top-level caller's
-  message to an idle non-child, whose reply goes to that caller). A turn the
-  parent did not ask for that ends while the child still waits on its own
-  non-detached subagents, a one-shot wake due within 30 min
-  (`SUBAGENT_WAKE_SOON_MS`), queued input or a report to it not yet
-  delivered is **held**: its notice is kept, not sent, and the child stays
-  listed as running in its parent's Tasks (so the parent's `chrono wait` on it
-  keeps waiting and it counts against the caps). Background tasks alone never
-  hold a notice, since one may be a server that never ends, nor do wakes
-  hours away (a monitor's next check): that turn reports as
-  `Subagent replied (still working)` and lists them, as does an asked turn
-  with work pending. A detached subagent never wakes its parent, so it does
-  not count as pending.
-  The invariant: a child that stops working never ends silently, and its
-  latest result reaches the parent exactly once. The child's next turn for
-  the same parent replaces the held notice (the newer reply supersedes it,
-  so it is never sent too). If instead what it waited on ends without waking
-  it soon (a wake cancelled, its subagent aborted by someone else, queued
-  input withdrawn, only wakes hours away left), the held notice is sent as
-  `Subagent replied`, saying it was sent late, and its Tasks entry ends. The
-  handler checks a child shortly after any of its tasks ends and sweeps all
-  held notices every 30 s; it never releases one while the child has a turn
-  in flight or anything above still pending. Held notices are durable
-  (`subagent-notifications.json`, state `held`): after a restart the child is
-  listed as running again and the sweep applies; only `running` records are
-  replayed. A parent's `exo abort` drops a held notice with the rest;
-  `exocortexd stop` drops all records, as before.
-  Input joining a turn that already has a record adds none, and a turn whose
-  sender awaits the reply itself (a foreground `exo send`) is not reported.
-  Restart notices carry on a turn already accounted for. Turns the owner
-  starts by typing into the child are theirs: no notice, but the child shows
-  as running in its parent's Tasks while they run (and a held child stays
-  listed). A notice's `Result` (or a stopped turn's `Partial output`) is the
-  turn's final message, its text after the last tool call, falling back to
-  its last non-empty text block; the progress lines before it stay in the
-  child's conversation. A follow-up notice names what woke the child. A child
-  started with `detach: true` never reports. `exo status` on an idle child
-  lists what it still waits on (`waiting_on`).
+- **Reports are messages (contract 2, Dec 11 2026).** An agent's final text
+  is a private work log in every conversation but an app's; agents talk only
+  through message tools. Every subagent's prompt says it once
+  (`subagent-policy.ts` `SUBAGENT_REPORTING_RULE`): "Your final text is a
+  private work log. To report, message your parent: exo message
+  {conversation: "parent", text}. To answer the user when they talk to you,
+  use send_user_message." `"parent"` names the caller's own parent; from a
+  top-level conversation it is refused ("You have no parent conversation …
+  To reach the user, use send_user_message.").
+- **Messaging the parent and peers.** `exo message` to the caller's parent, a
+  sibling or a folder peer queues an automated `exo_send` prompt tagged with
+  the sender: a busy receiver takes it at its next tool boundary (or after its
+  turn, with `after_turn`), an idle one starts a turn from the queue. It
+  requests no reply, so the two cannot ping-pong. The receiver reads a
+  header line first (`shared/src/messages.ts` `agentMessageHeader`):
+  - to its parent: `[message from exo:<id> (<title>), your subagent; woken by:
+    its task | your message | a wake it scheduled | the user talking to it | …]`
+  - to a conversation that asked it (below): `[reply from exo:<id> (<title>) to
+    your message]`
+  - to a peer: `[message from exo:<id> (<title>), your sibling subagent | an
+    agent in this project folder; answer with exo message if it needs a reply]`
+  A report or reply also adds a display-only `agent_message` entry to the
+  sender's own transcript (`metadata.agentMessage = {to, relation: "parent" |
+  "reply"}`), so its chat shows what it sent. Interim updates are fine; a wake
+  that finds nothing new sends nothing.
+- **Asking a conversation you don't parent.** `exo message` to an idle
+  conversation that is not the caller's child starts a turn whose prompt
+  opens with `[message from exo:<caller> (<title>); it waits for your answer:
+  reply with exo message {conversation: "<caller>"}. Your final text is a
+  private work log it does not see.]`. Its `exo message` back to the caller
+  is a reply (queued, asks nothing in return).
+- **The safety net (notices).** Each child turn has a durable record
+  (`subagent-notifications.ts`, `subagent-notifications.json`) with
+  `contract: 2`. A turn **owes a report** when it is the task, a turn the
+  parent asked for (its message started or joined the turn; a later question
+  asks again even after a report), or carries a debt from a held record. Any
+  `exo message` from the child to that parent marks the turn **reported**.
+  At the turn's end:
+  - failure, stop, API error: `Subagent failed` / `Subagent stopped` with the
+    error or partial output, as before, even if the turn reported;
+  - reported, or owed nothing (a wake, a background task, a sibling's note):
+    no notice;
+  - owed and unreported: `[notification] Subagent finished without a report:
+    exo:<id>` (`Conversation finished without a reply` for an asked non-child)
+    with `Task`, `Woken by`, anything still pending and its **work log** (the
+    turn's final text, capped like a result: `maxChars`, default 6000).
+  An owed report from a turn the parent did not ask for that ends while the
+  child still waits on its own non-detached subagents, a one-shot wake due
+  within 30 min (`SUBAGENT_WAKE_SOON_MS`), queued input or a report to it not
+  yet delivered is **held**: kept, the child stays listed as running in its
+  parent's Tasks (so `chrono wait` on it keeps waiting). Its next turn for
+  that parent carries the debt; a message to the parent pays it (the held
+  record is dropped). If what it waited on ends without waking it soon, the
+  held notice is sent (`… while it still waited on …, and nothing has woken
+  it since`). Background tasks alone and wakes hours away never hold. The
+  handler checks a child shortly after any of its tasks ends and sweeps held
+  notices every 30 s; held records survive a restart. A parent's `exo abort`
+  drops them; `exocortexd stop` drops all records.
+  The invariant: the parent never silently misses an outcome. Turns the
+  owner starts by typing into the child are his: no notice, the child shows
+  as running in its parent's Tasks meanwhile. A child started with `detach:
+  true` never reports. `exo status` on an idle child lists `waiting_on`.
+- **Migration.** Records without `contract: 2` (turns begun under an older
+  daemon, and held or ready notices it left in `subagent-notifications.json`)
+  settle and deliver as before: the final text is the report (`Subagent
+  completed/replied … Result:`). A legacy held notice superseded by a new
+  turn becomes that turn's debt.
 - **Reparent.** `exo reparent {conversations: [ids], parent: id}` moves
   subagents, with everything under them, under another parent in one call.
   A top-level conversation may move any subagent; a subagent only its own
@@ -172,12 +182,14 @@ whole daemon at any depth. Finished subagents stop counting.
   of dropping the child from its Tasks panel silently. A child that finishes
   normally, or a stop from the TUI, leaves its running children alone; they
   report to it as above.
-- **Display.** In a top-level conversation the TUI and phone fold everything
-  its own subagents send it (their notices and `exo message`/`exo queue`
-  reports) out of the default view, as they fold other notifications; the
-  parent's reply stays. `Ctrl+I`/`Ctrl+Shift+I` show them as automated bubbles
-  labelled `⚙ <reason> · from <child title>`. A subagent's conversation keeps
-  its parent's prompts in view. Clients tell a child by the
+- **Display.** A parent's Chat view (owner chat) never shows what its
+  subagents send it: Chat is the owner's conversation. In Messages, Work and
+  Detail, a child's message (one with the header) reads as a message from it:
+  a dim `← <child title> | woken by: <…>` (or `| reply`) row, then the body;
+  notices keep the notification look (`⚙ <reason> · from <child title>`). A
+  subagent opens as a chat too: his messages and its sends to him are bubbles,
+  and its messages to its parent show muted with `→ <parent title>` (never
+  unread, never a ping, never a reply to him). Clients tell a child by the
   `parentConversationId` of its conversation summary.
 
 - **Agents in the same folder.** A conversation in a project folder (not the

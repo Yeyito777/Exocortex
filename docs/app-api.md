@@ -519,6 +519,16 @@ its last tool round). Without `awaitResult` the send behaves as for any
 client: events only, and the owner still gets the `turn_result`. A send that
 is refused before its turn starts (for example `Already streaming`) is
 answered `error` instead. `awaitResult` works on ordinary conversations too.
+
+App conversations are the one place a turn's final text is its answer, read
+here and in `message_complete`. In every other conversation (top level and
+subagents, since Dec 11 2026) the final text is the agent's private work
+log: it talks to the owner with `send_user_message` and to other agents with
+`exo message` (docs/owner-chat.md, docs/delegation-models.md). So
+`awaitResult` on an ordinary conversation returns its work log. An app
+agent is never offered `send_user_message` or `react_to_message`; one given
+`exo` reaches other conversations by message, while its own final text stays
+the app's answer.
 On an app conversation the same send again (same `startedAt`) is answered from
 its turn and never runs twice (see "Sessions, reconnecting and restarts").
 

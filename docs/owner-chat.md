@@ -17,7 +17,9 @@ much less, much better.
 
 ## The model
 
-A top-level conversation is a chat between the owner and the agent.
+Every conversation but an app's is a chat between the owner and the agent:
+top-level ones and, since Dec 11 2026, subagents too. An agent's final text is
+never a message; agents talk only through message tools.
 
 1. **Turn origin.** A turn his own message started or joined (one he typed, in
    a terminal or the phone app) is an *owner turn*. The agent answers him with
@@ -41,9 +43,33 @@ A top-level conversation is a chat between the owner and the agent.
    `paramount`). Both act in the Exocortex chat only; reactions are never
    pushed.
 
-Subagents and app conversations are unchanged: a subagent's final response is
-its report to its parent (exo notify-parent), and an app reads final responses
-through the app API. Neither is offered the tool nor gets quiet turns.
+### Subagents
+
+A subagent's final text is a work log too (stamped, quiet). It reports to its
+parent with `exo message {conversation: "parent"}` (docs/delegation-models.md:
+the report contract, the "finished without a report" safety net, migration).
+It talks to the owner only to answer him in conversation:
+
+- It is offered `send_user_message` and `react_to_message` like any chat (its
+  tool list never changes, so the prompt cache holds), but they work only in a
+  turn his typed message started or joined (the orchestrator's `ownerInTurn`,
+  `owner-chat.ts` `ownerMaySend`); a replay of his turn counts. Anywhere else
+  they send nothing and answer `Nothing was sent: the user isn't talking to
+  you in this turn. Your final text is a private work log; report to your
+  parent with exo message {conversation: "parent", text}.`
+- **Push.** His turn in a subagent pushes to his phone like a top-level one
+  when he is away (`[<subagent title>]` in front, from his push script). Since
+  a subagent can send only in his turns, it pushes only messages that answer
+  him: a dozen agents never ping his phone with their own news; that goes to
+  their parents, which decide what reaches him. This is the default; the
+  owner may change it.
+- His messages there get chat ids, replies (`r`) and reactions; the summary
+  has `ownerChat: true`, so it opens as a chat. Its messages to its parent show
+  in its Chat view as muted `→ <parent title>` rows (`agent_message` entries:
+  never unread, never a ping, never a reply to him).
+
+App conversations are unchanged: an app reads final responses through the app
+API, is never offered the tools and gets no quiet turns (docs/app-api.md).
 
 ### Who answered the owner (`ownerReply`)
 
@@ -109,7 +135,7 @@ send_user_message(message: string, attachments?: string[], reply_to?: string)
 react_to_message(message_id: string, emoji: string)
 ```
 
-- **Ids.** His typed message in a top-level conversation ends, as the model
+- **Ids.** His typed message in a conversation with a chat ends, as the model
   reads it, with an id line `[msg:k3f9a]` (5 base-36 characters; stored in the
   content and in `metadata.messageId`). Relayed notifications keep their own
   Discord/WhatsApp `[msg:…]`, which the tools don't take. Views never show it: the display
@@ -129,8 +155,7 @@ react_to_message(message_id: string, emoji: string)
 
 - Allowed in any turn of a top-level, non-app conversation (owner turns too:
   progress on a long job he walked away from).
-- Not offered to subagents (their surface leaves it out; a call that slips
-  through after a reparent is refused with a pointer to their parent).
+- In a subagent, allowed only in his turns (above).
 - Effects: a display-only transcript entry (system role, `kind:
   "sent_message"`, its own timestamp and route) that renders as the agent's
   message in every view; the conversation is marked unread unless a client is
@@ -184,9 +209,9 @@ Results the model sees:
 - `Reacted 👍 to their message.`
 - `Nothing was sent: no message with id X here. Ids are the [msg:ID] after their messages and the ids your sends returned.`
 - `Nothing was sent: emoji must be one emoji.`
-- In a subagent: `Nothing was sent: this conversation doesn't talk to the user
-  directly. As a subagent, your final response is your report to your parent
-  conversation; use exo message to reach it sooner.`
+- In a subagent's turn he isn't part of: `Nothing was sent: the user isn't
+  talking to you in this turn. Your final text is a private work log; report
+  to your parent with exo message {conversation: "parent", text}.`
 - Bad input: `Nothing was sent.` with one `- <problem>` line per problem
   (empty message, over 20,000 characters, unreadable or too many attachments).
 
@@ -395,8 +420,8 @@ Four depths, each a superset of the one before:
   or cursor in work the new view folds away lands on the nearest row it
   still shows, after it, else before it (`chatscroll.ts`
   `preserveViewportAcrossViewChange`).
-- Only conversations whose summary has `ownerChat: true` (top-level, not an
-  app's, owner chat on) open as a chat. Elsewhere Ctrl+O only folds the work
+- Only conversations whose summary has `ownerChat: true` (not an app's, owner
+  chat on; subagents too) open as a chat. Elsewhere Ctrl+O only folds the work
   and detailed views back. A conversation he starts is a chat from its first
   frame: the sidebar row the TUI adds before the daemon's summary arrives
   carries `ownerChat` when any listed conversation does, so its first turn
@@ -445,7 +470,11 @@ Four depths, each a superset of the one before:
 - `message_complete` carries `ownerReply`; `system_message` carries the entry's
   metadata so live clients render it like history.
 - Command `client_presence { focused: boolean | null, lastInputAt: number }`.
-- `ConversationSummary.ownerChat?: true` (live, not persisted).
+- `ConversationSummary.ownerChat?: true` (live, not persisted): every non-app
+  conversation while owner chat is on, subagents included.
+- `MessageMetadata.kind = "agent_message"` on a system entry in a sender's
+  transcript, `metadata.agentMessage = { to, relation: "parent" | "reply" }`:
+  an `exo message` it sent its parent or a conversation that asked it.
 - `conversation_updated.ownerMessage?: true` when a message was sent (not a reaction);
 - `user_message.messageId?` names his chat message's id;
   `conversation_updated.ownerReply?: true` when a turn ended as his reply.

@@ -1110,8 +1110,8 @@ export interface ConversationSummary {
   /**
    * The daemon splits this conversation's turns into replies to the owner and
    * quiet work (MessageMetadata.ownerReply) and offers send_user_message:
-   * clients may show it as a chat. Absent for subagents, apps and daemons
-   * without owner chat.
+   * clients may show it as a chat. Subagents have it too (since Dec 11
+   * 2026); absent for apps and daemons without owner chat.
    */
   ownerChat?: true;
   /** Ephemeral number of child subagent turns currently running for this conversation. */
