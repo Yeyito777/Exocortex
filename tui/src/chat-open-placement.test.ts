@@ -1,3 +1,4 @@
+import { formatDividerDate } from "./metadata";
 import { describe, expect, test } from "bun:test";
 import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
@@ -87,14 +88,14 @@ describe("opening a chat", () => {
     state.historyLoadingStartedAt = Date.now();
     renderSilently(state);
     expect(visibleRows(state).some(row => row.includes("Loading"))).toBe(false);
-    expect(visibleRows(state).some(row => row.includes("Yesterday"))).toBe(false);
+    expect(visibleRows(state).some(row => row.includes(formatDividerDate(yesterday)))).toBe(false);
 
     state.historyLoadingStartedAt = Date.now() - 2_000;
     renderSilently(state);
     const rows = visibleRows(state);
     const loading = rows.findIndex(row => row.includes("Loading"));
     expect(loading).toBeGreaterThanOrEqual(0);
-    expect(rows.some(row => row.includes("Yesterday"))).toBe(false);
+    expect(rows.some(row => row.includes(formatDividerDate(yesterday)))).toBe(false);
   });
 });
 
@@ -127,6 +128,7 @@ describe("the history cursor across an open", () => {
 });
 
 describe("day rows while older pages are still to come", () => {
+  const isTodayDivider = (row: string) => row.includes("─") && row.includes(formatDividerDate(Date.now()));
   test("the oldest loaded message gets no day row until the page before it shows where its day starts", () => {
     const state = chat();
     const morning = Date.now() - 3_600_000;
@@ -134,20 +136,20 @@ describe("day rows while older pages are still to come", () => {
     state.historyHasOlder = true;
     state.historyStartIndex = 40;
     renderSilently(state);
-    expect(visibleRows(state).some(row => row.trim() === "Today")).toBe(false);
+    expect(visibleRows(state).some(isTodayDivider)).toBe(false);
 
     // The older page is the same day: still no row above the first message.
     state.messages = [user("morning check", morning - 60_000), reply("All fine.", true, morning - 50_000), ...state.messages];
     state.historyStartIndex = 38;
     renderSilently(state);
-    expect(visibleRows(state).some(row => row.trim() === "Today")).toBe(false);
+    expect(visibleRows(state).some(isTodayDivider)).toBe(false);
 
     // The start of the history: the day row is above the first message.
     state.historyHasOlder = false;
     state.historyStartIndex = 0;
     renderSilently(state);
     const rows = visibleRows(state);
-    const today = rows.findIndex(row => row.trim() === "Today");
+    const today = rows.findIndex(isTodayDivider);
     expect(today).toBeGreaterThanOrEqual(0);
     expect(today).toBeLessThan(rows.findIndex(row => row.includes("morning check")));
   });

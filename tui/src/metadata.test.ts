@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatFinishTime, localDayKey, msUntilLocalMidnight, renderMetadata } from "./metadata";
+import { formatChatTime, formatDividerDate, formatFinishTime, localDayKey, msUntilLocalMidnight, renderMetadata } from "./metadata";
 import { visibleLength } from "./textwidth";
 import { theme } from "./theme";
 
@@ -347,5 +347,35 @@ describe("finish time", () => {
     expect(at_(prefix.length + "2:03pm".length - 1)).toBe(prefix + "2:03…");
     expect(at_(prefix.length)).toBe(prefix.slice(0, -1) + "…");
     expect(at_(prefix.length + "2:03pm".length + 3, { ...finished, tokens: 1234 }, { diagnostics: true })).toBe(prefix + "2:03pm |…");
+  });
+});
+
+describe("the chat's times, as Discord's", () => {
+  const at = (iso: string) => Date.parse(iso);
+  const now = at("2026-12-11T14:30:00Z");
+
+  test("the info line names the day: the clock today, Yesterday, the weekday within a week, then the date", () => {
+    const f = (iso: string, clock: "12h" | "24h" = "12h") => formatChatTime(at(iso), now, "UTC", clock);
+    expect(f("2026-12-11T09:14:00Z")).toBe("9:14am");
+    expect(f("2026-12-10T15:03:00Z")).toBe("Yesterday 3:03pm");
+    expect(f("2026-12-10T00:00:00Z")).toBe("Yesterday 12:00am");
+    expect(f("2026-12-08T14:10:00Z")).toBe("Tuesday 2:10pm");
+    expect(f("2026-12-05T14:10:00Z")).toBe("Saturday 2:10pm");
+    expect(f("2026-12-04T14:10:00Z")).toBe("Dec 4 2:10pm");
+    expect(f("2025-12-08T14:10:00Z")).toBe("Dec 8 2025 2:10pm");
+    expect(f("2026-12-10T15:03:00Z", "24h")).toBe("Yesterday 15:03");
+    expect(f("2026-12-08T09:05:00Z", "24h")).toBe("Tuesday 09:05");
+  });
+
+  test("it rolls over at local midnight, in the viewer's zone", () => {
+    const sent = at("2026-12-11T04:50:00Z"); // 11:50pm Dec 10 in Toronto
+    expect(formatChatTime(sent, at("2026-12-11T04:59:00Z"), "America/Toronto")).toBe("11:50pm");
+    expect(formatChatTime(sent, at("2026-12-11T05:01:00Z"), "America/Toronto")).toBe("Yesterday 11:50pm");
+  });
+
+  test("the divider is always the full date", () => {
+    expect(formatDividerDate(at("2026-12-10T15:00:00Z"), "UTC")).toBe("December 10, 2026");
+    expect(formatDividerDate(now, "UTC")).toBe("December 11, 2026");
+    expect(formatDividerDate(at("2026-12-11T04:50:00Z"), "America/Toronto")).toBe("December 10, 2026");
   });
 });

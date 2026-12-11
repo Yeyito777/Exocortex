@@ -146,7 +146,7 @@ typed or one the agent sent him, makes his next message a reply to it, as in
 Record. The prompt's top separator carries it,
 `────↩ Replying: Paramount: Chapters 3 and 4.────` (`you` for his own);
 Backspace at the start of the prompt (after any pasted images) or Esc in the
-prompt's normal mode drops it. Other rows (quiet work, notices, day rows)
+prompt's normal mode drops it. Other rows (quiet work, notices, day dividers)
 don't take `r`; his message the daemon hasn't taken yet (no chat id) answers
 `That message isn't sent yet.` The reply stays with its conversation.
 
@@ -255,11 +255,32 @@ Four depths, each a superset of the one before:
   Model names as everywhere else: `Opus-5.5`, `GPT-5.4`, `DeepSeek V4 Pro`
   (`shared/src/model-display.ts`). Short of room the row drops the model,
   then the time working; the clock stays.
-  The clock has no day: a centred dim day row (`Today`, `Yesterday`, the
-  weekday within the week, `Dec 8`, `Dec 8 2025`), a blank row on each side,
-  leads the first shown message of each local day, the top of the loaded
-  history included; a day of only quiet work gets none. A reply counts on the
-  day of its clock. The other views keep `yesterday 9:12pm` on their rows.
+  The clock names the day as Discord's header does: today the bare clock
+  (`9:14am`), then `Yesterday 3:03pm`, the weekday within the week
+  (`Tuesday 2:10pm`), `Dec 8 2:10pm`, `Dec 8 2025 2:10pm` (24-hour clock when
+  set; error rows' clocks too; `metadata.ts` `formatChatTime`). It rolls over
+  at local midnight without a restart (`main.ts` repaints then, and the
+  history cache is keyed by the local day).
+  A day divider, a blank row on each side, leads the first shown message of
+  each local day, the top of the loaded history included: a dim rule across
+  the content width with the full date centred in it, the label dim and the
+  rule dimmer (`──── December 10, 2026 ────`, always the full date;
+  `conversation.ts` `dayDivider`, re-laid narrow beside the Tasks panel). A
+  day of only quiet work gets none. A reply counts on the day of its clock.
+  The history cursor never parks on a divider: it steps past it the way it
+  was going (`render.ts` `offDayDivider`). The other views keep
+  `yesterday 9:12pm` on their rows.
+- Chat view, message groups (Discord's): consecutive messages from the same
+  side, each within 7 minutes of the one before (`CHAT_GROUP_WINDOW_MS`) on
+  the same local day, stand with no blank row between them. His bubbles
+  stack, each with its own background (a steered or queued one too); on the
+  agent's side only the group's last message carries the info line. A day
+  divider, a message with a reply quote (it opens a group), an error or
+  notice row, the long-sleep row, a relayed message of his (even folded),
+  and a bubble with its own status or provenance row end a group. Reaction
+  chips and quote rows stay with their bubble. The Working row doesn't
+  break one: the info line moves to the newest member
+  (`conversation.ts` `chatGroups`). Chat view only.
 - Chat view, live turn: a turn answering him shows one dim row,
   `⠋ Working · 16s` (since his message), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing, not even a blank
@@ -279,7 +300,8 @@ Four depths, each a superset of the one before:
   final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
   its text left-aligned inside (every view). A sent message's row closes
-  it: what follows stands one blank row below.
+  it: what follows stands one blank row below (in Chat, unless the next
+  message joins its group).
 - Chat view, only his own words are his bubbles: an automated prompt (a wake,
   another conversation's message, a restart's replay note) never shows, even
   when its turn ends as his reply. When his message joins a run already going
@@ -343,7 +365,7 @@ Four depths, each a superset of the one before:
   window is short (its older turns quiet work) draws the newest messages where
   they stay and the older ones fill in above. The older-history spinner shows
   only once a page has taken 500 ms (`CHAT_HISTORY_LOADING_DELAY_MS`), never
-  under a day row of its own.
+  under a day divider of its own.
 - Opening one: the TUI sends `viewport.chat` and the daemon sizes an owner
   chat's opening window by what the chat shows (`history-pagination.ts`
   `estimateChatEntryRows`: his messages, sent messages, errors and replies of
@@ -353,7 +375,7 @@ Four depths, each a superset of the one before:
   as an open's answer does (`main.ts` `holdOpeningUntilFilled`). The history
   cursor starts on the newest row of the conversation opened. Its
   "Loading conversation" spinner waits 500 ms too, and while older pages are
-  still to come the oldest loaded message gets no day row (where its day
+  still to come the oldest loaded message gets no day divider (where its day
   starts is not known yet).
 - `[` / `]` stop on sent messages (the replies), and a sent message taller
   than the pane lands at its first row, also while its turn goes on.

@@ -100,20 +100,35 @@ export function formatClockTime(at: number, timeZone?: string, clock: ClockForma
 }
 
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const FULL_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 
-/**
- * The chat view's day row, like a messaging app's: `Today`, `Yesterday`, the
- * weekday within the last week, `Dec 8`, `Dec 8 2025` in another year.
- */
-export function formatDayLabel(at: number, now: number, timeZone?: string): string {
+/** Whole local days from `at`'s day to `now`'s (0 today, 1 yesterday). */
+function localDayDiff(at: number, now: number, timeZone?: string): { then: ClockParts; current: ClockParts; days: number; thenDay: number } {
   const then = clockParts(at, timeZone);
   const current = clockParts(now, timeZone);
   const thenDay = Date.UTC(then.year, then.month - 1, then.day);
-  const dayDiff = Math.round((Date.UTC(current.year, current.month - 1, current.day) - thenDay) / 86_400_000);
-  if (dayDiff === 0) return "Today";
-  if (dayDiff === 1) return "Yesterday";
-  if (dayDiff > 1 && dayDiff < 7) return WEEKDAYS[new Date(thenDay).getUTCDay()]!;
-  return `${MONTHS[then.month - 1]} ${then.day}${then.year === current.year ? "" : ` ${then.year}`}`;
+  return { then, current, thenDay, days: Math.round((Date.UTC(current.year, current.month - 1, current.day) - thenDay) / 86_400_000) };
+}
+
+/** The chat view's day divider label, as Discord's: always the full date, `December 10, 2026`. */
+export function formatDividerDate(at: number, timeZone?: string): string {
+  const then = clockParts(at, timeZone);
+  return `${FULL_MONTHS[then.month - 1]} ${then.day}, ${then.year}`;
+}
+
+/**
+ * When a chat message was sent or finished, as Discord's message header: the
+ * clock today (`9:14am`), `Yesterday 3:03pm`, the weekday within the last week
+ * (`Tuesday 2:10pm`), then `Dec 8 2:10pm`, `Dec 8 2025 2:10pm` in another year.
+ * 24h: `Yesterday 15:03`.
+ */
+export function formatChatTime(at: number, now: number, timeZone?: string, clock: ClockFormat = "12h"): string {
+  const time = formatClockTime(at, timeZone, clock);
+  const { then, current, days, thenDay } = localDayDiff(at, now, timeZone);
+  if (days <= 0) return time;
+  if (days === 1) return `Yesterday ${time}`;
+  if (days < 7) return `${WEEKDAYS[new Date(thenDay).getUTCDay()]} ${time}`;
+  return `${MONTHS[then.month - 1]} ${then.day}${then.year === current.year ? "" : ` ${then.year}`} ${time}`;
 }
 
 // One formatter for every call: Number#toLocaleString builds a new one each
@@ -196,7 +211,7 @@ export function chatModelName(model: string): string {
 
 /**
  * The chat view's one dim row under a message to the owner (docs/owner-chat.md):
- * `Opus-5.5 | 6m 34s | 8:17am`, the clock without its day (the day rows above carry it). A reply's time working is its turn's
+ * `Opus-5.5 | 6m 34s | 8:17am`, its time as Discord's header names it (`Yesterday 3:03pm`, formatChatTime). A reply's time working is its turn's
  * duration and the clock its finish; a sent message (`sent`) reads
  * `Opus-5.5 | 2m 5s | 8:29am | phone` (every agent message in Chat is a send,
  * so no `↗` marks it), its time working from its turn's start
@@ -222,7 +237,7 @@ export function renderChatMetadata(
     const sentAt = metadata.startedAt;
     const from = options.sent.workStartedAt;
     if (from != null && from <= sentAt) duration = formatDuration(sentAt - from);
-    if (Number.isFinite(sentAt)) rest.push(formatClockTime(sentAt, options.timeZone, options.clock));
+    if (Number.isFinite(sentAt)) rest.push(formatChatTime(sentAt, now, options.timeZone, options.clock));
     if (options.sent.route === "phone") rest.push("phone");
     else if (options.sent.pushFailed) rest.push("phone failed");
   } else {
@@ -230,7 +245,7 @@ export function renderChatMetadata(
     // The turn's own time, not the run's work timer (which carries on across chained turns).
     duration = formatDuration(end - metadata.startedAt);
     if (!options.active && typeof metadata.endedAt === "number" && Number.isFinite(metadata.endedAt)) {
-      rest.push(formatClockTime(metadata.endedAt, options.timeZone, options.clock));
+      rest.push(formatChatTime(metadata.endedAt, now, options.timeZone, options.clock));
     }
   }
   // Short of room the model goes first, then the time working: the clock stays.

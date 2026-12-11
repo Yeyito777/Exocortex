@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
-import { chatModelName, renderChatMetadata } from "./metadata";
+import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
 import { handleFocusedKey } from "./focus";
@@ -269,7 +269,8 @@ describe("the chat view", () => {
     retrying.pendingAI.blocks.push({ type: "thinking", text: "ok" });
     expect(rows(retrying).at(-1)).toMatch(/^  . Working · 1[23]s$/);
 
-    const failedAt = Date.parse("2026-12-10T11:52:00Z");
+    // Today, so its clock shows bare.
+    const failedAt = new Date().setHours(0, 52, 0, 0);
     const failed = (text: string) => {
       const state = chatState();
       state.messages.push(user("hi"), reply("hello", true), user("and now?"),
@@ -450,6 +451,8 @@ describe("the chat view", () => {
   });
 
   test("replies and sent messages carry the same one row under them; other views keep theirs", () => {
+    // The fixture is from Dec 9: read it on Dec 10, so it is yesterday's.
+    setSystemTime(new Date("2026-12-10T15:00:00Z"));
     const state = chatState();
     const turnStart = Date.parse("2026-12-09T13:10:00Z");
     state.messages.push(
@@ -462,21 +465,23 @@ describe("the chat view", () => {
     );
     const all = rows(state);
     const replyAt = all.findIndex(row => row.includes("PS8 Friday."));
-    expect(all[replyAt + 1]).toMatch(/^  GPT-6-Astra \| 6m 34s \| (yesterday )?\d{1,2}:\d{2}(am|pm)$/);
+    expect(all[replyAt + 1]).toMatch(/^  GPT-6-Astra \| 6m 34s \| Yesterday \d{1,2}:\d{2}(am|pm)$/);
     const sentAt = all.findIndex(row => row.includes("84 on the midterm."));
-    expect(all[sentAt + 1]).toMatch(/^  GPT-6-Astra \| 2m 5s \| (yesterday )?\d{1,2}:\d{2}(am|pm) \| phone$/);
+    expect(all[sentAt + 1]).toMatch(/^  GPT-6-Astra \| 2m 5s \| Yesterday \d{1,2}:\d{2}(am|pm) \| phone$/);
     expect(all.some(row => row.includes("tokens/s"))).toBe(false);
 
     handleFocusedKey({ type: "ctrl-o" }, state);
     const messages = rows(state);
     expect(messages.some(row => row.includes("tokens/s"))).toBe(true);
-    expect(messages[messages.findIndex(row => row.includes("84 on the midterm.")) + 1]).toMatch(/^  ↗ (yesterday )?\d{1,2}:\d{2}(am|pm) · phone$/);
+    expect(messages[messages.findIndex(row => row.includes("84 on the midterm.")) + 1]).toMatch(/^  ↗ yesterday \d{1,2}:\d{2}(am|pm) · phone$/);
+    setSystemTime();
   });
 
   test("a sent message stands apart from what follows it: one blank row after its row", () => {
     const plain = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
     const state = chatState();
-    state.messages.push(user("book it"), sent("Booked: Copa, seat 14C."), reply("Done: booked Copa 14C.", true));
+    // Ten minutes apart: separate messages (within seven they would stack as one group).
+    state.messages.push(user("book it"), sent("Booked: Copa, seat 14C."), reply("Done: booked Copa 14C.", true, 601_500));
     for (const view of ["chat", "messages"]) {
       const all = plain(state);
       const arrow = all.findIndex(row => row.includes("Booked: Copa, seat 14C.")) + 1;
@@ -485,9 +490,9 @@ describe("the chat view", () => {
       expect([view, all[arrow + 2]]).toEqual([view, expect.stringContaining("Done: booked Copa 14C.")]);
       handleFocusedKey({ type: "ctrl-o" }, state);
     }
-    // Two sends in a row keep one blank row between them, not two.
+    // Two sends apart in time keep one blank row between them, not two.
     const two = chatState();
-    two.messages.push(wake("w"), sent("one"), sent("two"), reply("q", false));
+    two.messages.push(wake("w"), sent("one"), at(sent("two"), 601_500), reply("q", false, 602_000));
     const all = plain(two);
     const first = all.findIndex(row => row.trim() === "one") + 1;
     expect(all.slice(first + 1, first + 3)).toEqual(["", expect.stringContaining("two")]);
@@ -513,7 +518,7 @@ describe("the chat view", () => {
     expect(shortRows.at(-1)).toMatch(/ ok$/);
   });
 
-  test("a centred day row leads each day's first visible message; the clock drops its day", () => {
+  test("a dated divider leads each day's first visible message, as Discord's; the info line names the day", () => {
     const at = (daysAgo: number, minutes: number) => {
       const day = new Date();
       day.setHours(0, 0, 0, 0);
@@ -537,15 +542,25 @@ describe("the chat view", () => {
     const plain = built.lines.map(line => stripAnsi(line));
     const headers = plain.flatMap((row, index) => built.lineAnchors[index]!.segment === "day_separator" ? [row] : []);
     const weekday = new Date(at(3, 600)).toLocaleDateString("en-US", { weekday: "long" });
-    expect(headers.map(row => row.trim())).toEqual([weekday, "Yesterday", "Today"]);
-    // Centred, with a blank row on each side.
-    const today = plain.findIndex(row => row.trim() === "Today");
-    expect(Math.abs((plain[today]!.length - plain[today]!.trimStart().length) - (100 - plain[today]!.trimEnd().length))).toBeLessThanOrEqual(1);
+    // Always the full date, never Today or Yesterday: `December 11, 2026`.
+    const fullDate = (time: number) => new Date(time).toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+    expect(headers.map(row => row.replace(/─/g, "").trim())).toEqual([fullDate(at(3, 600)), fullDate(at(1, 600)), fullDate(at(0, 0))]);
+    // A rule across the content width (two columns in from each edge), the date in its middle, a blank row on each side.
+    const today = plain.findIndex(row => row.includes(fullDate(at(0, 0))));
+    expect(plain[today]).toMatch(/^  ─+  [A-Z][a-z]+ \d{1,2}, \d{4}  ─+$/);
+    expect(plain[today]!.length).toBe(98);
+    const label = plain[today]!.indexOf(fullDate(at(0, 0)));
+    expect(Math.abs(label - (100 - label - fullDate(at(0, 0)).length))).toBeLessThanOrEqual(1);
+    // The date is dim; the rule dimmer still.
+    const raw = built.lines[today]!;
+    expect(raw).toContain(`${theme.dim}  ${fullDate(at(0, 0))}  ${theme.reset}`);
+    expect(raw).toContain(`${theme.dim}${theme.muted}─`);
     expect([plain[today - 1]!.trim(), plain[today + 1]!.trim()]).toEqual(["", ""]);
     expect(plain[today + 2]).toContain("today's question");
-    // The clock under each reply no longer repeats the day.
-    expect(plain.some(row => /yesterday|\w{3} \d{1,2} \d/.test(row) && row.includes("|"))).toBe(false);
-    expect(plain[plain.findIndex(row => row.includes("yesterday's answer")) + 1]).toMatch(/^  GPT-6-Astra \| 1m 0s \| 10:01am$/);
+    // The info line names the day as Discord's header does.
+    expect(plain[plain.findIndex(row => row.includes("yesterday's answer")) + 1]).toMatch(/^  GPT-6-Astra \| 1m 0s \| Yesterday 10:01am$/);
+    expect(plain[plain.findIndex(row => row.includes("reply three")) + 1]).toMatch(new RegExp(`^  GPT-6-Astra \\| 1m 0s \\| ${weekday} 10:01am$`));
+    expect(plain[plain.findIndex(row => row.includes("today's answer")) + 1]).toMatch(/^  GPT-6-Astra \| \d+s \| 12:00am$/);
 
     // The messages view keeps its rows as they were.
     handleFocusedKey({ type: "ctrl-o" }, state);
@@ -564,20 +579,22 @@ describe("the chat view", () => {
     ];
     const headers = (state: RenderState) => {
       const built = buildMessageLines(state, 100, { reuseArrays: true });
-      return built.lines.flatMap((line, index) => built.lineAnchors[index]!.segment === "day_separator" ? [stripAnsi(line).trim()] : []);
+      return built.lines.flatMap((line, index) => built.lineAnchors[index]!.segment === "day_separator" ? [stripAnsi(line).replace(/─/g, "").trim()] : []);
     };
+    const Today = formatDividerDate(t(0, 0));
+    const Yesterday = formatDividerDate(t(1, 0));
     const state = chatState();
     state.messages.push(...turn("a", t(0, 5)), ...turn("b", t(0, 6)), ...turn("c", t(0, 7)));
-    expect(headers(state)).toEqual(["Today"]);
+    expect(headers(state)).toEqual([Today]);
     // An older page from the same day: still one Today, now at the top.
     state.messages.unshift(...turn("z", t(0, 1)), ...turn("y", t(0, 2)));
-    expect(headers(state)).toEqual(["Today"]);
+    expect(headers(state)).toEqual([Today]);
     // A page from yesterday above that.
     state.messages.unshift(...turn("x", t(1, 1)));
-    expect(headers(state)).toEqual(["Yesterday", "Today"]);
+    expect(headers(state)).toEqual([Yesterday, Today]);
     // A new message below: no new row.
     state.messages.push(...turn("d", t(0, 9)));
-    expect(headers(state)).toEqual(["Yesterday", "Today"]);
+    expect(headers(state)).toEqual([Yesterday, Today]);
 
     // A window that opens on quiet work: its first shown message (a sent one) is in the rows kept below a prepend.
     const quiet = chatState();
@@ -590,9 +607,9 @@ describe("the chat view", () => {
       { role: "assistant", blocks: [{ type: "text", text: "told him" }], metadata: { ...meta(t(0, 6)), endedAt: t(0, 7), ownerReply: false } },
       ...turn("e", t(0, 8)),
     );
-    expect(headers(quiet)).toEqual(["Today"]);
+    expect(headers(quiet)).toEqual([Today]);
     quiet.messages.unshift(...turn("v", t(0, 1)));
-    expect(headers(quiet)).toEqual(["Today"]);
+    expect(headers(quiet)).toEqual([Today]);
   });
 
   test("the chat's metadata row: model, time working, finish; a sent one from its turn's start", () => {
@@ -1704,4 +1721,230 @@ describe("beside the Tasks panel", () => {
       }
     }
   });
+});
+
+// ── Message groups, as Discord's (docs/owner-chat.md) ──
+
+describe("message groups", () => {
+  const base = new Date(2026, 11, 11, 9, 20).getTime();
+  const min = 60_000;
+  const said = (text: string, time: number, extra: Partial<MessageMetadata> = {}): Message =>
+    ({ role: "user", text, metadata: { ...meta(time), endedAt: time, tokens: 0, ...extra } });
+  const sentAt = (text: string, time: number, extra: Record<string, unknown> = {}): Message =>
+    ({ role: "system", text, color: "muted", metadata: meta(time, { kind: "sent_message", sent: { route: "terminal", ...extra } }) } as Message);
+  const quiet = (time: number): Message => ({ role: "assistant", blocks: [{ type: "text", text: "worked" }], metadata: { ...meta(time), ownerReply: false } });
+  const lines = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+  const rowOf = (all: string[], text: string) => all.findIndex(row => row.includes(text));
+  afterEach(() => setSystemTime());
+
+  test("his messages in succession stack with no blank row between them, each its own bubble", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const state = chatState();
+    state.messages.push(
+      said("I don't like that the chat", base), quiet(base + 20_000),
+      said("or wait idk", base + 1 * min),
+      said("thing is that like", base + 2 * min),
+      said("it kind of looks out of place atm", base + 4 * min),
+      said("show me some designs", base + 9 * min), quiet(base + 10 * min),
+    );
+    const built = buildMessageLines(state, 100);
+    const all = built.lines.map(line => stripAnsi(line).trimEnd());
+    const rows = ["I don't like that the chat", "or wait idk", "thing is that like", "it kind of looks out of place atm"].map(text => rowOf(all, text));
+    expect(rows).toEqual([rows[0], rows[0]! + 1, rows[0]! + 2, rows[0]! + 3]);
+    // Each keeps its own background, ending at its own text.
+    for (const row of rows) expect(built.lines[row]).toContain(theme.userBg);
+    // 5 minutes after the one before: still the group.
+    const last = rowOf(all, "show me some designs");
+    expect(last).toBe(rows[3]! + 1);
+
+    // More than 7 minutes after: a new group, one blank row apart.
+    state.messages.push(said("hello?", base + 17 * min));
+    const later = lines(state);
+    expect(later[rowOf(later, "hello?") - 1]).toBe("");
+    expect(rowOf(later, "hello?")).toBe(rowOf(later, "show me some designs") + 2);
+
+    // The messages view keeps each message apart.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    const messages = lines(state);
+    expect(rowOf(messages, "or wait idk")).toBeGreaterThan(rowOf(messages, "I don't like that the chat") + 1);
+  });
+
+  test("the agent's messages in succession: one info line, under the last", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const state = chatState();
+    state.messages.push(
+      said("plan my day", base),
+      quiet(base + 10_000), sentAt("ECO short answers at 10.", base + 1 * min),
+      sentAt("Office hours at 4:30.", base + 3 * min),
+      quiet(base + 4 * min),
+    );
+    const all = lines(state);
+    const first = rowOf(all, "ECO short answers");
+    expect(all[first + 1]).toContain("Office hours at 4:30.");
+    expect(all[first + 2]).toMatch(/^  GPT-6-Astra \| .* \| 9:23am$/);
+    expect(all.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(1);
+    // Ten minutes apart: each its own info line.
+    state.messages.push(sentAt("Reminder: gym.", base + 14 * min));
+    const apart = lines(state);
+    expect(apart.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(2);
+    expect(apart[rowOf(apart, "Reminder: gym.") - 1]).toBe("");
+  });
+
+  test("a reply quote, an error row, the other side or another day starts a new group", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const quoted = chatState();
+    quoted.messages.push(said("one", base, { messageId: "k3f9a" }), said("two", base + min, { replyTo: { id: "s1", author: "agent", excerpt: "earlier", at: base - min } }));
+    const q = lines(quoted);
+    expect(q[rowOf(q, "two") - 1]).toMatch(/▎ /);
+    expect(q[rowOf(q, "two") - 2]).toBe("");
+
+    const errored = chatState();
+    errored.messages.push(
+      said("one", base),
+      { role: "system", text: "✗ DeepSeek API error (500): boom", color: theme.error, metadata: { startedAt: base + 10_000, endedAt: base + 20_000, model: MODEL, tokens: 0 } } as Message,
+      said("two", base + min),
+    );
+    const e = lines(errored);
+    expect(e[rowOf(e, "two") - 1]).toBe("");
+
+    // His Discord message between two of the agent's, folded away in the chat: two exchanges, two info lines.
+    const relayed = chatState();
+    relayed.messages.push(
+      sentAt("Say OK and I'll send it.", base),
+      said("[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nok\n[msg:5]\n\nAction: answer on Discord.", base + min, { automation: { kind: "external_notification" } }),
+      quiet(base + min + 10_000),
+      sentAt("Sent.", base + 2 * min),
+    );
+    const r = lines(relayed);
+    expect(r[rowOf(r, "Say OK") + 1]).toMatch(/^  GPT-6-Astra \| /);
+
+    const days = chatState();
+    const midnight = new Date(2026, 11, 11).getTime();
+    days.messages.push(said("late", midnight - 2 * min), said("early", midnight + 2 * min));
+    const d = lines(days);
+    expect(d.slice(rowOf(d, "late") + 1, rowOf(d, "early"))).toEqual(["", expect.stringContaining("December 11, 2026"), ""]);
+  });
+
+  test("a reaction chip stays under its own bubble inside a group", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const state = chatState();
+    state.messages.push(said("one", base, { messageId: "k3f9a" }), reaction("👍", { id: "k3f9a", excerpt: "one" }, base + 20_000), said("two", base + min));
+    const all = lines(state);
+    expect(all[rowOf(all, "one") + 1]).toMatch(/^\s+👍$/);
+    expect(rowOf(all, "two")).toBe(rowOf(all, "one") + 2);
+  });
+
+  test("a message joining the group re-lays the one above it; his waiting message joins too", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const state = chatState();
+    state.messages.push(said("one", base), quiet(base + 10_000));
+    const build = () => buildMessageLines(state, 100, { reuseArrays: true }).lines.map(line => stripAnsi(line).trimEnd());
+    expect(build().at(-1)).toBe("");
+    state.messages.push(said("two", base + min));
+    const two = build();
+    expect(rowOf(two, "two")).toBe(rowOf(two, "one") + 1);
+    // Sent while the turn runs: at the bottom, stacked under his last.
+    state.queuedMessages = [{ id: "q1", convId: state.convId!, text: "three", timing: "next-turn", createdAt: base + 2 * min } as never];
+    const three = build();
+    expect(rowOf(three, "three")).toBe(rowOf(three, "two") + 1);
+  });
+});
+
+describe("day dividers on screen", () => {
+  const day = (daysAgo: number, hour: number) => { const d = new Date(); d.setHours(hour, 0, 0, 0); d.setDate(d.getDate() - daysAgo); return d.getTime(); };
+  const said = (text: string, time: number): Message => ({ role: "user", text, metadata: { ...meta(time), endedAt: time, tokens: 0 } });
+  const answer = (text: string, time: number): Message => ({ role: "assistant", blocks: [{ type: "text", text }], metadata: { ...meta(time), ownerReply: true } });
+  function frame(state: RenderState): string[] {
+    let out = "";
+    const write = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      invalidateFrame(state);
+      render(state);
+    } finally {
+      process.stdout.write = write as typeof process.stdout.write;
+    }
+    const terminal = new TerminalScreen(state.rows, state.cols);
+    terminal.feed(out);
+    return terminal.plainRows().map(row => row.trimEnd());
+  }
+  function days(): RenderState {
+    const state = chatState();
+    state.cols = 180;
+    state.rows = 30;
+    state.sidebar.open = false;
+    for (let d = 3; d >= 0; d--) {
+      for (let i = 0; i < 3; i++) state.messages.push(said(`question ${d}.${i}`, day(d, 9 + i)), answer(`answer ${d}.${i}\n\nwith a second paragraph`, day(d, 9 + i) + 60_000));
+    }
+    focusHistory(state);
+    return state;
+  }
+
+  test("beside the Tasks panel a divider is drawn at the narrower width, one row, never wrapped", () => {
+    const state = days();
+    state.sidebar.conversations[0]!.tasks = Array.from({ length: 4 }, (_, index) => ({
+      id: `child-${index}`, kind: "subagent" as const, title: `Lane ${index} with a fairly long title`, startedAt: Date.now() - 2_000,
+    }));
+    let besidePanel = 0;
+    for (let offset = 0; offset < 60; offset++) {
+      state.scrollOffset = offset;
+      const shown = frame(state);
+      const pane = shown.map(row => row.split(/[│╭╰]/)[0]!.trimEnd());
+      pane.forEach((row, index) => {
+        // The header's and the composer's separators span the whole row.
+        if (!row.includes("──") || /^─+$/.test(row)) return;
+        // Every rule row carries its date, and fits the pane beside the panel.
+        expect({ offset, row }).toEqual({ offset, row: expect.stringMatching(/^  ─+  [A-Z][a-z]+ \d{1,2}, \d{4}  ─+$/) });
+        if (shown[index]!.includes("│")) besidePanel++;
+      });
+    }
+    expect(besidePanel).toBeGreaterThan(0);
+  });
+
+  test("the history cursor never rests on a divider: j/k across it, gg/G, after Ctrl+O twice", () => {
+    const state = days();
+    frame(state);
+    const onDivider = () => state.historyLineAnchors[state.historyCursor.row]?.segment === "day_separator";
+    const press = (char: string) => { handleFocusedKey({ type: "char", char }, state); frame(state); };
+    expect(onDivider()).toBe(false);
+    press("g"); press("g");
+    expect(onDivider()).toBe(false);
+    const seen = new Set<number>();
+    for (let i = 0; i < state.historyLines.length + 5; i++) {
+      press("j");
+      seen.add(state.historyCursor.row);
+      expect(onDivider()).toBe(false);
+    }
+    // It passed every divider going down, and does going up.
+    const dividers = state.historyLineAnchors.flatMap((anchor, row) => anchor.segment === "day_separator" ? [row] : []);
+    expect(dividers.length).toBeGreaterThan(1);
+    expect(Math.max(...seen)).toBeGreaterThan(dividers.at(-1)!);
+    expect(Math.min(...seen)).toBeLessThan(dividers[1]!);
+    for (let i = 0; i < state.historyLines.length + 5; i++) {
+      press("k");
+      expect(onDivider()).toBe(false);
+    }
+    press("G");
+    expect(onDivider()).toBe(false);
+    // Placed on a divider some other way (a view switch keeping its row): moved off it.
+    state.historyCursor = { row: dividers.at(-1)!, col: 0 };
+    handleFocusedKey({ type: "ctrl-o" }, state); frame(state);
+    handleFocusedKey({ type: "ctrl-o" }, state); frame(state);
+    expect(onDivider()).toBe(false);
+  });
+});
+
+test("at local midnight today's info lines become Yesterday's, without a restart", () => {
+  const sentTime = new Date(2026, 11, 10, 23, 50).getTime();
+  setSystemTime(new Date(2026, 11, 10, 23, 58));
+  const state = chatState();
+  state.messages.push({ role: "system", text: "Goodnight.", color: "muted", metadata: meta(sentTime, { kind: "sent_message", sent: { route: "terminal" } }) } as Message);
+  const info = () => { const all = buildMessageLines(state, 100, { reuseArrays: true }).lines.map(line => stripAnsi(line)); return all[all.findIndex(row => row.includes("Goodnight.")) + 1]; };
+  expect(info()).toMatch(/\| 11:50pm$/);
+  setSystemTime(new Date(2026, 11, 11, 0, 1));
+  expect(info()).toMatch(/\| Yesterday 11:50pm$/);
+  setSystemTime();
 });

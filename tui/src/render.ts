@@ -30,7 +30,7 @@ import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { steersInstantly } from "./queue";
 import { renderPromptSeparator } from "./chatreply";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
-import { buildMessageLines, olderHistoryUnloaded, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { buildMessageLines, dayDivider, olderHistoryUnloaded, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptline";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
@@ -739,6 +739,14 @@ function composeViewportFrom(
       lineIndex = userRows.requestedEnd - 1;
       continue;
     }
+    const divider = lineAnchors[lineIndex]?.divider;
+    if (divider !== undefined) {
+      // A day divider spans the row it lands on: drawn again at that width, never wrapped.
+      const besidePanel = rows.length >= panelTopOffset && rows.length < panelEndOffset;
+      rows.push(dividerRow(divider, lineIndex, besidePanel ? narrowWidth : fullWidth));
+      lastNarrow = besidePanel;
+      continue;
+    }
 
     let remainder = lineIndex === start.lineIndex ? start.sourceRemainder : allLines[lineIndex];
     let startCol = lineIndex === start.lineIndex ? start.startCol : 0;
@@ -782,6 +790,36 @@ function composeViewportFrom(
   }
 
   return rows;
+}
+
+/** The history cursor's row at the last frame: which way it was going when it reached a divider. */
+const lastCursorRows = new WeakMap<RenderState, number>();
+
+/**
+ * The history cursor never rests on a day divider (chrome, like Discord's):
+ * one row on in the way it was moving (down from a frame with no motion), or
+ * the other way at the history's edge.
+ */
+export function offDayDivider(
+  cursor: { row: number; col: number },
+  lineAnchors: readonly RenderLineAnchor[],
+  lines: string[],
+  previousRow: number | undefined,
+): { row: number; col: number } {
+  const isDivider = (row: number) => lineAnchors[row]?.segment === "day_separator";
+  if (!isDivider(cursor.row)) return cursor;
+  const step = previousRow !== undefined && previousRow > cursor.row ? -1 : 1;
+  for (const direction of [step, -step]) {
+    const row = cursor.row + direction;
+    if (row >= 0 && row < lines.length && !isDivider(row)) return clampCursor({ row, col: cursor.col }, lines);
+  }
+  return cursor;
+}
+
+/** A day divider's row at `width` (conversation.ts dayDivider). */
+function dividerRow(label: string, lineIndex: number, width: number): ViewportHistoryRow {
+  const line = dayDivider(label, width);
+  return { line, lineIndex, startCol: 0, displayPrefixWidth: 0, sourceRemainder: line };
 }
 
 function canonicalSourceState(allLines: string[], lineIndex: number): ViewportSourceState {
@@ -835,6 +873,10 @@ function composeFixedWidthRows(
     if (userRows) {
       rows.push(...userRows.rows);
       lineIndex = userRows.requestedEnd - 1;
+      continue;
+    }
+    if (anchor?.divider !== undefined) {
+      rows.push(dividerRow(anchor.divider, lineIndex, safeWidth));
       continue;
     }
 
@@ -1864,7 +1906,8 @@ export function render(state: RenderState): boolean {
   state.historyCopyLines = copyLines;
   state.historyMessageBounds = messageBounds;
   state.historyLineAnchors = lineAnchors;
-  state.historyCursor = clampCursor(state.historyCursor, allLines);
+  state.historyCursor = offDayDivider(clampCursor(state.historyCursor, allLines), lineAnchors, allLines, lastCursorRows.get(state));
+  lastCursorRows.set(state, state.historyCursor.row);
 
   // Pin scroll position: if user is scrolled up and content changes,
   // adjust offset so the viewport stays on the same content.

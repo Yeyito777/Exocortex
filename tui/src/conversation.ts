@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatClockTime, formatDayLabel, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
+import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { chronoCallLine, formatChronoProgress } from "@exocortex/shared/chrono";
@@ -340,7 +340,7 @@ function chatNoticeBlock(msg: Extract<Message, { role: "system" }>, availableWid
   const rendered = renderSystemMessage(stop ? "Interrupted" : msg.text, inner + 2, theme.dim);
   if (!stop && typeof at === "number" && Number.isFinite(at) && rendered.lines.length > 0) {
     // The clock ends the last row, never on a row of its own unless that row is full.
-    const suffix = ` | ${formatClockTime(at, undefined, clock)}`;
+    const suffix = ` | ${formatChatTime(at, Date.now(), undefined, clock)}`;
     const last = rendered.lines.length - 1;
     if (visibleLength(rendered.lines[last]!) - 2 + suffix.length <= inner) {
       rendered.lines[last] = rendered.lines[last]!.replace(new RegExp(`${theme.reset.replace(/[[\]\\^$.|?*+()]/g, "\\$&")}$`), `${suffix}${theme.reset}`);
@@ -468,6 +468,8 @@ export interface RenderLineAnchor {
   openImages?: InlineImageHit[];
   /** A videos' caption row: where each caption sits. */
   videoCaptions?: VideoCaptionSlot[];
+  /** A day divider's date: the row is drawn again at the width it lands on (dayDivider). */
+  divider?: string;
 }
 
 /** An image to draw in history, with the object that owns its placement. */
@@ -593,11 +595,123 @@ function chatMessageTime(messages: readonly Message[], index: number): number | 
   return at;
 }
 
-/** The chat view's day row: the day's name, centred and dim. */
-function dayRow(at: number, now: number, availableWidth: number): string {
-  const label = formatDayLabel(at, now);
-  const pad = Math.max(0, Math.floor((availableWidth - termWidth(label)) / 2));
-  return `${" ".repeat(pad)}${theme.dim}${label}${theme.reset}`;
+/** Discord's grouping window: a message joins the one before it within 7 minutes. */
+export const CHAT_GROUP_WINDOW_MS = 7 * 60_000;
+
+/** How a message takes part in the chat's message groups. */
+type ChatGroupRole =
+  | { kind: "member"; side: "owner" | "agent"; at: number | null; opensGroup: boolean }
+  /** A row that is not a member (an error, a relay, the long-sleep row): it ends any group. */
+  | { kind: "break" }
+  /** No rows (folded quiet work, a reaction): a group runs across it. */
+  | { kind: "none" };
+
+export interface ChatGroups {
+  /** By message index from the window's start: it stacks under the group member before it. */
+  joinsPrev: boolean[];
+  /** By message index from the window's start: the next member joins the group running here. */
+  continues: boolean[];
+  /** His queued bubbles at the bottom, in display order. */
+  queued: Array<{ prev: boolean; next: boolean }>;
+}
+
+/**
+ * The chat view's message groups, as Discord's (docs/owner-chat.md): his
+ * bubbles in a row, or the agent's messages in a row, each at most 7 minutes
+ * after the one before on the same local day, with nothing shown between but
+ * folded work. A message with a reply quote starts a group; a bubble with a
+ * line under it (a relay's source, `sending…`) is a group of one; an error or
+ * notice row ends one, as does his message from another channel even when the
+ * chat folds it away. Inside a group no blank row parts the messages, and of
+ * the agent's only the last keeps its info line.
+ */
+export function chatGroups(
+  messages: readonly Message[],
+  start: number,
+  plan: HistoryPlan,
+  queued: ReadonlyArray<{ createdAt?: number; text: string; automation?: UserMessageAutomation; optimistic?: boolean }>,
+  durableSleepAssistant: Message | null,
+  state: Pick<RenderState, "unconfirmedSends" | "pendingAuthQueue" | "daemonLinkDown">,
+): ChatGroups {
+  const roles: ChatGroupRole[] = [];
+  for (let index = start; index < messages.length; index++) {
+    const msg = messages[index]!;
+    const messagePlan = plan.messages[index - start];
+    if (msg.role === "user" && ownerRelay(msg) !== null) {
+      // His message from another channel, shown or folded away: the agent's messages either side of it are two exchanges.
+      roles.push({ kind: "break" });
+    } else if (messagePlan?.kind === "hidden" || messagePlan?.kind === "merged" || msg.role === "system_instructions") {
+      roles.push({ kind: "none" });
+    } else if (msg.role === "user") {
+      const plain = messagePlan === null || messagePlan === undefined;
+      const labelled = !plain || ownerRelay(msg) !== null || !ownerWords(msg.text, msg.metadata?.automation)
+        || automationProvenance(msg.metadata?.automation) !== null
+        || isOfflineSend(state, msg) || isPendingAuthEcho(state, msg);
+      roles.push(labelled ? { kind: "break" } : {
+        kind: "member", side: "owner", at: msg.metadata?.startedAt ?? null, opensGroup: Boolean(msg.metadata?.replyTo),
+      });
+    } else if (msg.role === "assistant") {
+      const hidden = messagePlan?.kind === "assistant" ? messagePlan.hidden : null;
+      const shows = msg.blocks.some((_, blockIndex) => !hidden?.[blockIndex]);
+      roles.push(msg === durableSleepAssistant ? { kind: "break" }
+        : !shows ? { kind: "none" }
+        : { kind: "member", side: "agent", at: chatMessageTime(messages, index), opensGroup: false });
+    } else if (msg.role === "system" && isSentMessageEntry(msg)) {
+      roles.push({ kind: "member", side: "agent", at: msg.metadata?.startedAt ?? null, opensGroup: Boolean(msg.metadata?.sent?.replyTo) });
+    } else if (msg.role === "system" && isReactionEntry(msg)) {
+      roles.push({ kind: "none" });
+    } else {
+      roles.push({ kind: "break" });
+    }
+  }
+  for (const qm of queued) {
+    roles.push(state.daemonLinkDown && qm.optimistic ? { kind: "break" } : {
+      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: false,
+    });
+  }
+
+  const joins: boolean[] = new Array(roles.length).fill(false);
+  const continues: boolean[] = new Array(roles.length).fill(false);
+  /** The last member seen, while no break followed it. */
+  let last: { index: number; side: "owner" | "agent"; at: number } | null = null;
+  for (let index = 0; index < roles.length; index++) {
+    const role = roles[index]!;
+    if (role.kind === "none") continue;
+    if (role.kind === "break") { last = null; continue; }
+    const at = role.at;
+    const joined = last !== null && at !== null && !role.opensGroup && role.side === last.side
+      && at - last.at <= CHAT_GROUP_WINDOW_MS && localDayKey(at) === localDayKey(last.at);
+    if (joined) {
+      joins[index] = true;
+      for (let between = last!.index; between < index; between++) continues[between] = true;
+    }
+    last = at === null ? null : { index, side: role.side, at };
+  }
+  const count = messages.length - start;
+  return {
+    joinsPrev: joins.slice(0, count),
+    continues: continues.slice(0, count),
+    queued: queued.map((_, i) => ({ prev: joins[count + i]!, next: continues[count + i]! })),
+  };
+}
+
+/**
+ * The chat view's day divider, as Discord's: a rule across the content width
+ * with the full date in its middle (`──  December 10, 2026  ──`), the date dim
+ * and the rule dimmer. Re-drawn at the width of the row it lands on (beside
+ * the Tasks panel the pane is narrower: render.ts).
+ */
+export function dayDivider(label: string, width: number): string {
+  const inner = Math.max(0, width - 4);
+  const text = `  ${label}  `;
+  const textWidth = termWidth(text);
+  if (inner <= textWidth) {
+    const pad = Math.max(0, Math.floor((width - termWidth(label)) / 2));
+    return `${" ".repeat(pad)}${theme.dim}${truncateToWidth(label, Math.max(1, width))}${theme.reset}`;
+  }
+  const left = Math.floor((inner - textWidth) / 2);
+  const rule = `${theme.dim}${theme.muted}`;
+  return `  ${rule}${"─".repeat(left)}${theme.reset}${theme.dim}${text}${theme.reset}${rule}${"─".repeat(inner - textWidth - left)}${theme.reset}`;
 }
 
 /** The row under a sent message outside the chat view: `↗ 3:41pm`, and `· phone` when it was pushed there. */
@@ -946,7 +1060,9 @@ export function buildMessageLines(
         pendingDay = null;
         if (day.key !== shownDay && !(shownDay === null && dayStartUnknown)) {
           if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushChromeRow("", owner, "day_margin");
-          pushChromeRow(dayRow(day.at, now, availableWidth), owner, "day_separator");
+          const label = formatDividerDate(day.at);
+          pushChromeRow(dayDivider(label, availableWidth), owner, "day_separator");
+          lineAnchors[lineAnchors.length - 1]!.divider = label;
           pushChromeRow("", owner, "day_margin");
         }
         shownDay = day.key;
@@ -1070,15 +1186,20 @@ export function buildMessageLines(
    * agent's, the files sent with it, and one dim row with when it was sent and
    * whether it also went to his phone. Every view shows it.
    */
-  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null) => {
+  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null, grouped: { prev: boolean; next: boolean } = { prev: false, next: false }) => {
     const start = lines.length;
-    if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
+    if (!grouped.prev && lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
     const contentStart = lines.length;
     const quote = msg.metadata?.sent?.replyTo;
     if (quote) pushLine(quoteRow(quote, conversationTitle(state.convId ?? "") ?? "agent", availableWidth), msg, "sent_quote");
     pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
+    // In a group only the last message has the info line.
+    if (grouped.next) {
+      pushMessageBound(msg.role, start, contentStart, contentEnd);
+      return;
+    }
     const meta = chatView
       ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { route: msg.metadata?.sent?.route, pushFailed: msg.metadata?.sent?.pushFailed, workStartedAt: workStartedAt() } })[0]!
       : sentMessageLine(msg.metadata, now, state.clock, availableWidth);
@@ -1141,6 +1262,22 @@ export function buildMessageLines(
     chat: chatView,
     startsTranscript: !state.historyHasOlder,
   });
+  // Queued messages — dimmed user bubbles with timing label (after pendingAI)
+  // Folded history hides queued notifications too: only prompts (the owner's own,
+  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
+  // The chat view shows only his own, as sent (docs/owner-chat.md): a plain bubble
+  // right after his last one, above the Working row, where it stays once delivered.
+  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
+    ? ownerWords(qm.text, qm.automation)
+    : !collapse
+      || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
+      || ownerWords(qm.text, qm.automation);
+  const queued = queuedMessagesInDisplayOrder(
+    (state.convId
+      ? state.queuedMessages.filter(qm => qm.convId === state.convId)
+      : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
+      .filter(ownQueued),
+  );
   // A reaction re-renders the message it reacts to: its chip is part of that message's rows.
   const reactions = chatReactions(messages);
   let signatures = plan.signatures;
@@ -1151,6 +1288,20 @@ export function buildMessageLines(
       if (emoji) signatures[index - startMessageIndex] = `${signatures[index - startMessageIndex]}|r${emoji}`;
     }
   }
+  // Chat view: messages in succession stack as one group (chatGroups); a message's rows
+  // depend on whether its neighbours join it, so that is part of its signature.
+  const groups = chatView
+    ? chatGroups(messages, startMessageIndex, plan, queued, durableSleepAssistant, state)
+    : null;
+  if (groups) {
+    if (signatures === plan.signatures) signatures = signatures.slice();
+    for (let index = startMessageIndex; index < messageCount; index++) {
+      const k = index - startMessageIndex;
+      if (groups.joinsPrev[k] || groups.continues[k]) signatures[k] = `${signatures[k]}|g${groups.joinsPrev[k] ? 1 : 0}${groups.continues[k] ? 1 : 0}`;
+    }
+  }
+  const joinsPrev = (index: number) => groups?.joinsPrev[index - startMessageIndex] === true;
+  const continuesGroup = (index: number) => groups?.continues[index - startMessageIndex] === true;
   const cacheKey: unknown[] = [
     state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatView, state.showDiagnostics, state.toolRegistry,
     state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
@@ -1344,7 +1495,7 @@ export function buildMessageLines(
     const messagePlan = plan.messages[messageIndex - startMessageIndex];
     if (messagePlan?.kind === "hidden") {
       // Folded away: no rows, or only the blank row before the reply it led to.
-      if (messagePlan.spacer && userMessageNeedsTopMargin(state.messages, messageIndex)) pushLine("", msg, "user_margin_top");
+      if (messagePlan.spacer && !continuesGroup(messageIndex) && userMessageNeedsTopMargin(state.messages, messageIndex)) pushLine("", msg, "user_margin_top");
       pushMessageBound(msg.role, start, lines.length, lines.length);
       pendingDay = null;
       dayStates.push(shownDay);
@@ -1359,7 +1510,7 @@ export function buildMessageLines(
       if (!chatView && state.messages[messageIndex + 1]?.role !== "user" && userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
       pushMessageBound(msg.role, start, lines.length, lines.length);
     } else if (msg.role === "user") {
-      if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
+      if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble() && !joinsPrev(messageIndex)) pushLine("", msg, "user_margin_top");
       // The owner's own Discord/WhatsApp message reads as theirs: their words in their bubble.
       // Only the owner's words get that background; a parent conversation's prompt and a
       // notification shown in full (Ctrl+I) are automated, with why they are there below.
@@ -1396,7 +1547,8 @@ export function buildMessageLines(
       else if (isOfflineSend(state, msg)) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), msg, "automation_label");
       else if (isPendingAuthEcho(state, msg)) pushLine(rightAlignedProvenanceLabel("waiting for sign-in", availableWidth), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
-      pushLine("", msg, "user_margin_bottom");
+      // In a group the next bubble stacks right under this one.
+      if (!continuesGroup(messageIndex)) pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "assistant") {
       // AI messages: content blocks, then metadata
@@ -1417,7 +1569,8 @@ export function buildMessageLines(
         : assistantSegmentMetadata(state.messages, messageIndex) ?? assistantRunMetadata(state.messages, messageIndex);
       // Folded work that shows nothing (a turn a notice split, its first part all folded) leaves no lone metadata line.
       const foldedAway = assistantPlan?.hidden != null && !segmentShown && segmentImages.length === 0;
-      const metadataLines = nextContinuesAssistantSegment || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
+      // A group's info line is its last message's.
+      const metadataLines = nextContinuesAssistantSegment || continuesGroup(messageIndex) || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
         ? []
         : chatView
           ? renderChatMetadata(chatTurnMetadata(state.messages, messageIndex, metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
@@ -1449,7 +1602,7 @@ export function buildMessageLines(
         const start = sentWorkStartedAt(messages, messageIndex);
         const since = ownerWaitingSince(messages, messageIndex);
         return start === null ? since : since === null ? start : Math.max(start, since);
-      });
+      }, { prev: joinsPrev(messageIndex), next: continuesGroup(messageIndex) });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
       // A chip under the message it reacts to, never a row of its own.
       pushMessageBound(msg.role, start, start, lines.length);
@@ -1588,24 +1741,9 @@ export function buildMessageLines(
     pushHistoryLoadingLine();
   }
 
-  // Queued messages — dimmed user bubbles with timing label (after pendingAI)
-  // Folded history hides queued notifications too: only prompts (the owner's own,
-  // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
-  // The chat view shows only his own, as sent (docs/owner-chat.md): a plain bubble
-  // right after his last one, above the Working row, where it stays once delivered.
-  const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
-    ? ownerWords(qm.text, qm.automation)
-    : !collapse
-      || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
-      || ownerWords(qm.text, qm.automation);
-  const queued = queuedMessagesInDisplayOrder(
-    (state.convId
-      ? state.queuedMessages.filter(qm => qm.convId === state.convId)
-      : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
-      .filter(ownQueued),
-  );
-  const pushSentBubble = (qm: (typeof queued)[number]) => {
-    if (!followsBubble()) pushLine("", qm, "user_margin_top");
+  const pushSentBubble = (qm: (typeof queued)[number], queuedIndex: number) => {
+    const grouped = groups?.queued[queuedIndex];
+    if (!followsBubble() && !grouped?.prev) pushLine("", qm, "user_margin_top");
     // Not in the history yet: sent today, for the day rows.
     pendingDay = { key: localDayKey(now), at: now };
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
@@ -1630,10 +1768,10 @@ export function buildMessageLines(
     // Queued while the link is down: the daemon doesn't have it yet.
     if (state.daemonLinkDown && qm.optimistic) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), qm, "automation_label");
     pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
-    pushLine("", qm, "user_margin_bottom");
+    if (!grouped?.next) pushLine("", qm, "user_margin_bottom");
     pendingDay = null;
   };
-  if (chatView) for (const qm of queued) pushSentBubble(qm);
+  if (chatView) queued.forEach(pushSentBubble);
   // His turn suspended in a long Chrono call: one row for it where the Working row would be.
   if (chatView && !state.pendingAI && liveTurnAwaitsOwner(state.messages, !state.historyHasOlder)) {
     const sleepRow = chatSleepRow(state, now);
