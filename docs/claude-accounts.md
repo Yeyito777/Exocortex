@@ -387,8 +387,9 @@ requests (titles, summaries, compaction) fall back too. Code:
   ledger as `anthropic-credits:<secret>`; /tokens shows this cycle's.
 - **Accounts screen**: a Credits column per account: the balance, then the
   time until each grant expires, soonest first (`$688 13d · 171d`), bold blue
-  with `◀` while a turn spends it, red under a tenth of what was granted,
-  with a leading `≈` while it is only an estimate.
+  with `◀` while a turn spends it, red under a tenth of what was granted
+  (a red `$0` once none is left, so a spent account doesn't look like one
+  without credits), with a leading `≈` while it is only an estimate.
 - **Real balances** come from the Claude Console (`credit-sync.ts`). The Admin
   API is not offered to individual organizations and an ordinary key cannot
   read the balance, so the daemon asks the way the Console's billing page

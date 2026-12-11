@@ -460,7 +460,7 @@ test("Credits cells: coarse countdowns, expired grants dropped, red when low", (
   const cell = creditCell({ balanceUsd: 15, grantedUsd: 700, expiresAt: [NOW - H, NOW + 30 * 60_000, NOW + 2 * 24 * H], active: false }, NOW)!;
   expect(cell.expiries).toBe("<1h · 2d");
   expect(cell.amount).toEqual([theme.error, "$15"]);
-  expect(creditCell({ balanceUsd: 100, grantedUsd: 200, expiresAt: [NOW - H], active: false }, NOW)).toBeNull();
+  expect(creditCell({ balanceUsd: 100, grantedUsd: 200, expiresAt: [NOW - H], active: false }, NOW)).toEqual({ amount: [theme.error, "$0"], expiries: "", active: false });
   expect(creditCell(null, NOW)).toBeNull();
   expect(openAICredits({ amountUsd: 1000, since: "2026-10-20", expires: "2027-10-20", asOf: "2026-10-29", usedUsd: 65, firstTrackedDay: null, paceUsd: 0, paceDays: 0 }))
     .toEqual({ balanceUsd: 935, grantedUsd: 1000, expiresAt: [new Date(2027, 9, 21).getTime()], active: false, approximate: true });
@@ -473,7 +473,8 @@ test("Credits cells: ≈ for an estimate, a muted sign-in note, credits that nev
   expect(creditCell({ ...synced, approximate: true, signInNeeded: true }, NOW)).toMatchObject({ amount: [theme.success, "≈$200"], signInNeeded: true });
   // Bought credits without an expiry still show; a section whose grants all expired does not.
   expect(creditCell({ balanceUsd: 12, grantedUsd: 12, expiresAt: [], active: false }, NOW)).toEqual({ amount: [theme.success, "$12"], expiries: "", active: false });
-  expect(creditCell({ balanceUsd: 0, grantedUsd: 0, expiresAt: [], active: false }, NOW)).toBeNull();
+  // Synced with no grant left (spent): a red $0, not a blank that reads as "no credits".
+  expect(creditCell({ balanceUsd: 0, grantedUsd: 0, expiresAt: [], active: false }, NOW)).toEqual({ amount: [theme.error, "$0"], expiries: "", active: false });
 
   const snap = snapshot({}, [
     claude("main", { credits: { ...synced, balanceUsd: 688.4, grantedUsd: 700, active: true } }),

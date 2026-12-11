@@ -13,7 +13,7 @@
  * API credits (a Claude plan's, through the API-credit fallback; OpenAI's
  * `providers.openai.credit`): the balance, then the time until each grant
  * expires, the balance in bold blue with a ◀ while turns spend it, red under
- * a tenth of what was granted, with a leading ≈ while it is only an estimate
+ * a tenth of what was granted (a red $0 once none is left), with a leading ≈ while it is only an estimate
  * (never synced from the console, or synced hours ago), and a muted
  * "sign-in needed" when the console session it is read through is signed
  * out. The account this conversation runs on (OpenAI:
@@ -246,12 +246,23 @@ export interface CreditCell {
 /** Share of the granted credits under which the balance shows red. */
 const LOW_CREDIT_SHARE = 0.1;
 
-/** The Credits cell for these credits; null when none is left unexpired. */
+/**
+ * The Credits cell for these credits; null without any configured. With none
+ * left unexpired (spent, or every grant past its expiry) it is a red `$0`, so
+ * an account out of credits doesn't read as one without them.
+ */
 export function creditCell(credits: AccountCredits | null | undefined, now: number): CreditCell | null {
   if (!credits) return null;
   const expiries = credits.expiresAt.filter(at => at > now).sort((a, b) => a - b);
   // Nothing that expires later, and no grant that never does.
-  if (expiries.length === 0 && !(credits.grantedUsd > 0 && credits.expiresAt.length === 0)) return null;
+  if (expiries.length === 0 && !(credits.grantedUsd > 0 && credits.expiresAt.length === 0)) {
+    return {
+      amount: [theme.error, `${credits.approximate ? "≈" : ""}$0`],
+      expiries: "",
+      active: credits.active,
+      ...(credits.signInNeeded ? { signInNeeded: true } : {}),
+    };
+  }
   const color = credits.active ? theme.bold + theme.accent
     : credits.balanceUsd < credits.grantedUsd * LOW_CREDIT_SHARE ? theme.error
     : theme.success;
