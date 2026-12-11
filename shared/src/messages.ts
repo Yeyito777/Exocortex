@@ -371,6 +371,59 @@ export const REACT_TO_MESSAGE_TOOL = "react_to_message";
 /** The tools a conversation with a chat talks to the owner with. */
 export const OWNER_CHAT_TOOLS: readonly string[] = [SEND_USER_MESSAGE_TOOL, REACT_TO_MESSAGE_TOOL];
 
+/**
+ * A message an agent sent another conversation with `exo message` (its report
+ * to its parent, or its reply to a conversation that asked it something): a
+ * display-only system entry in the SENDER's transcript whose text is the
+ * message. It never marks anything unread or pings. Chat views show those to
+ * the parent as muted `→ parent` messages (docs/delegation-models.md).
+ */
+export const AGENT_MESSAGE_KIND = "agent_message";
+
+/** Who an agent message went to: its parent, or a conversation it answers. */
+export type AgentMessageRelation = "parent" | "reply";
+
+export interface AgentMessageInfo {
+  /** The receiving conversation's id. */
+  to: string;
+  relation: AgentMessageRelation;
+}
+
+/**
+ * The header line a receiving conversation reads above an agent's message:
+ * `[message from exo:ID (title), your subagent; woken by: its task]` or
+ * `[reply from exo:ID (title) to your message]`. Clients split it off
+ * (splitAgentMessageHeader) and show it as the message's provenance.
+ */
+export function agentMessageHeader(info: { from: string; title?: string; relation: AgentMessageRelation; wokenBy?: string }): string {
+  const title = info.title?.replace(/\s+/g, " ").replace(/[()\]]/g, "").trim().slice(0, 80);
+  const who = title ? `exo:${info.from} (${title})` : `exo:${info.from}`;
+  if (info.relation === "reply") return `[reply from ${who} to your message]`;
+  return `[message from ${who}, your subagent${info.wokenBy ? `; woken by: ${info.wokenBy.replace(/\]/g, "")}` : ""}]`;
+}
+
+export interface AgentMessageHeader {
+  from: string;
+  title?: string;
+  relation: AgentMessageRelation;
+  wokenBy?: string;
+}
+
+const AGENT_MESSAGE_HEADER = /^\[(message|reply) from exo:([^\s,()\]]+)(?: \(([^()\]]*)\))?(?:, your subagent(?:; woken by: ([^\]]*))?| to your message)\]\n*/;
+
+/** An agent message's prompt split into its header (null when it has none) and the message. */
+export function splitAgentMessageHeader(text: string): { header: AgentMessageHeader | null; body: string } {
+  const match = AGENT_MESSAGE_HEADER.exec(text);
+  if (!match) return { header: null, body: text };
+  const header: AgentMessageHeader = {
+    from: match[2]!,
+    relation: match[1] === "reply" ? "reply" : "parent",
+    ...(match[3] ? { title: match[3] } : {}),
+    ...(match[4] ? { wokenBy: match[4] } : {}),
+  };
+  return { header, body: text.slice(match[0].length) };
+}
+
 export interface ReactionInfo {
   emoji: string;
   target: MessageQuote;
@@ -755,18 +808,20 @@ export interface MessageMetadata {
   /** Set when the turn ran on API credits instead of a Claude subscription. */
   billing?: MessageBilling;
   /**
-   * On a turn's final assistant message in a top-level conversation (owner
-   * chat, DESIGN in docs/owner-chat.md): true when the turn answered the
-   * owner's message, false when nothing of the owner's was waiting (a quiet
-   * turn: its final response is a work-log entry). Absent on history from
-   * before, on interrupted or suspended turns, and in subagent and app
-   * conversations: those read as before.
+   * On a turn's final assistant message in a non-app conversation (owner
+   * chat, docs/owner-chat.md): false, its final response is a work-log entry
+   * (true only on history from before chat-through-tools). Absent on history
+   * from before, on interrupted or suspended turns, in app conversations, and
+   * in subagents' turns from before Dec 11 2026 (their final text was then
+   * their report).
    */
   ownerReply?: boolean;
   /** On a sent_message entry: how it reached the owner. */
   sent?: SentMessageInfo;
   /** On a reaction entry: the emoji and the message it reacts to. */
   reaction?: ReactionInfo;
+  /** On an agent_message entry: where the agent's exo message went. */
+  agentMessage?: AgentMessageInfo;
   /** On a message the owner typed in a chat: its id (the `[msg:…]` line the model sees). */
   messageId?: string;
   /** On his chat message that replies to an earlier one (r in the TUI): what it answers, as sent. */
