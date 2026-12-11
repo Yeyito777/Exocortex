@@ -47,7 +47,8 @@ import { handleFocusedKey, toggleSidebar, type KeyResult } from "./focus";
 import { resolveAction } from "./keybinds";
 import { modelLadderFrameDelay, pressModelLadder } from "./modelladder";
 import { handleModifierEvent, handleMouseEvent, isInsideResourcesBlock, refreshMouseCursor, trackMouseCursor } from "./mouse";
-import { clearPrompt } from "./promptstate";
+import { clearPrompt, replacePrompt } from "./promptstate";
+import { PromptDraftStore } from "./promptdrafts";
 import { MACRO_COMMAND, MACRO_ERROR_DELAY_MS, tryCommand } from "./commands";
 import { isMacroCommandText } from "./usermacros/parse";
 import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } from "./usermacros/controller";
@@ -179,6 +180,13 @@ state.scratchpads = new ScratchpadStore(join(runtimeDir(), "scratchpad-cache.jso
 const routeViews = new RouteViewStates(savedStartingState);
 let activeRouteKey = daemonRouteKey(null);
 if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeViews);
+// The prompt a restart or crash left unsent comes back (promptdrafts.ts).
+const promptDrafts = new PromptDraftStore(join(runtimeDir(), "prompt-drafts"));
+const restoredPromptDraft = promptDrafts.claim();
+if (restoredPromptDraft) {
+  replacePrompt(state, restoredPromptDraft.text);
+  state.cursorPos = restoredPromptDraft.cursor;
+}
 /** The resources block's last shape per route, so it draws at its final width from the first frame. */
 const resourcesShapes = new ResourcesShapes();
 state.machineResourcesShape = resourcesShapes.forRoute(daemonRouteKey(launchOptions.sshAlias ?? null));
@@ -465,6 +473,7 @@ function performRender(): number {
   scheduleInstructionsPrefetch();
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
+  promptDrafts.observe(state.inputBuffer, state.cursorPos);
   const renderMs = performance.now() - renderStartedAt;
   // A page that landed before the history had a layout keeps paging from its first frame.
   if (olderHistoryDueAfterLayout(state)) requestOlderHistory(olderHistoryPageTurns(state));
@@ -2973,6 +2982,8 @@ function cleanup(): void {
   remoteFileLinks?.cancel();
   daemon?.flushViewCaches();
   state.scratchpads.flushSync();
+  promptDrafts.observe(state.inputBuffer, state.cursorPos);
+  promptDrafts.flushSync();
   daemon?.disconnect();
   restoreTerminal();
   process.exit(0);
@@ -2996,6 +3007,8 @@ function persistStartingStateOnce(): void {
 
 process.on("exit", () => {
   persistStartingStateOnce();
+  promptDrafts.observe(state.inputBuffer, state.cursorPos);
+  promptDrafts.flushSync();
   restoreTerminal();
 });
 process.on("SIGINT", cleanup);
