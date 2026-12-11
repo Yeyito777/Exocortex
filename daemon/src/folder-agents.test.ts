@@ -70,12 +70,12 @@ describe("what the model is told", () => {
     expect(folderAgentsNotice([boss, peer], [{ ...peer, title: "Renamed" }, boss])).toBeNull();
   });
 
-  test("an update says who joined and who finished", () => {
+  test("an update says who joined and who went idle, never that an idle agent is gone", () => {
     expect(folderAgentsNotice([boss, peer], [boss, late])?.text).toBe(
-      "[info] The other agents working in this project changed. Joined: {1795739999999-zzzzzz: Docs pass (working in /home/me/wt)}. Finished: {1795737888601-33vb1t: Fix the sidebar cards}.",
+      "[info] The other agents working in this project changed. Joined: {1795739999999-zzzzzz: Docs pass (working in /home/me/wt)}. Went idle: {1795737888601-33vb1t: Fix the sidebar cards}; idle agents still receive exo messages.",
     );
     expect(folderAgentsNotice([boss], [])?.text).toBe(
-      "[info] The other agents working in this project changed. Finished: {1791667824123-k14mhj: Paramount (your parent)}. No other agents are working in this project now.",
+      "[info] The other agents working in this project changed. Went idle: {1791667824123-k14mhj: Paramount (your parent)}; idle agents still receive exo messages. No other agent is active in this project right now.",
     );
     expect(folderAgentsNotice([], [peer])?.text).toBe(
       "[info] The other agents working in this project changed. Joined: {1795737888601-33vb1t: Fix the sidebar cards}.",

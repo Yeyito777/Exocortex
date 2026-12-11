@@ -1109,9 +1109,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
 
   /**
-   * Whether something will surely wake the child again: its own subagents, a
-   * one-shot wake, queued input, or a report to it that is ready but not yet
-   * delivered (its subagent's, a background task's).
+   * Whether something will surely wake the child again soon: its own
+   * subagents, a one-shot wake due within SUBAGENT_WAKE_SOON_MS, queued input,
+   * or a report to it that is ready but not yet delivered (its subagent's, a
+   * background task's).
    */
   const childAwaitsWake = (convId: string): boolean => subagentAwaitsWake(convId)
     || listPendingSubagentNotifications({ state: "ready" }).some((record) => record.parentConvId === convId)
@@ -1119,8 +1120,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
   /**
    * Send the held notices of children that stopped working without a new
-   * turn: idle, with nothing left that will wake them (a wake or subagent
-   * cancelled or aborted, queued input withdrawn). Never sends one twice: the
+   * turn: idle, with nothing left that will wake them soon (a wake or subagent
+   * cancelled or aborted, queued input withdrawn, or only wakes hours away,
+   * also on records an older daemon held for those). Never sends one twice: the
    * record leaves "held" before delivery, and a newer turn replaces it.
    */
   const releaseHeldNotifications = (childConvId?: string): void => {
@@ -1130,7 +1132,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
       if (childAwaitsWake(convId)) continue;
       const released = releaseHeldSubagentNotifications(convId);
-      log("info", `handler: releasing ${released.length} held subagent notice(s) for ${convId}; nothing is left to wake it`);
+      log("info", `handler: releasing ${released.length} held subagent notice(s) for ${convId}; nothing will wake it soon`);
       for (const record of released) {
         if (record.trackAsSubagent && setSubagentActive(record.parentConvId, convId, false)) {
           broadcastConversationUpdated(server, record.parentConvId);

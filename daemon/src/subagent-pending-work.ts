@@ -5,14 +5,19 @@
  * notice says the child is not done yet. A repeating wake never ends, and a
  * detached subagent never reports to it, so neither counts.
  *
- * subagentAwaitsWake is the narrower question the notice rule asks: will
- * something surely wake it again? Its subagents, wakes and queued input will;
- * a background task might never end (a server), so it does not count there.
+ * subagentAwaitsWake is the narrower question the notice rule asks: is it
+ * mid-work, with something sure to wake it again soon? Its subagents, queued
+ * input and a wake due within SUBAGENT_WAKE_SOON_MS are; a wake hours away
+ * (a monitor's next check) is not, and a background task might never end (a
+ * server), so neither counts there.
  */
 
 import { listChronoSchedules } from "./chrono-service";
 import { getConversationTasks } from "./conversation-activity";
 import * as convStore from "./conversations";
+
+/** A one-shot wake due within this long means the child is mid-work (waiting on a build, a short sleep). */
+export const SUBAGENT_WAKE_SOON_MS = 30 * 60_000;
 
 function plural(count: number, noun: string): string {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -45,10 +50,10 @@ function pendingWork(convId: string) {
   };
 }
 
-/** Whether its subagents, a one-shot wake or queued input will wake the conversation again. */
-export function subagentAwaitsWake(convId: string): boolean {
+/** Whether its subagents, a one-shot wake due soon or queued input will wake the conversation again. */
+export function subagentAwaitsWake(convId: string, now = Date.now()): boolean {
   const { subagents, wakes, queued } = pendingWork(convId);
-  return subagents.length > 0 || wakes.length > 0 || queued > 0;
+  return subagents.length > 0 || queued > 0 || wakes.some(wake => wake.nextAt - now <= SUBAGENT_WAKE_SOON_MS);
 }
 
 /** One line per kind of pending work, empty when the child is done. */

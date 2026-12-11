@@ -2,7 +2,8 @@
  * Quiet parent notices: a subagent's parent hears when the child finishes,
  * fails or is stopped, and when a turn answers its message. A turn the parent
  * did not ask for that ends while the child still waits on its subagents, a
- * wake or queued input is held, not sent. The invariant: a child that stops
+ * wake due soon or queued input is held, not sent (a wake hours away is not
+ * mid-work: that turn's report goes out). The invariant: a child that stops
  * working never ends silently; its latest result reaches the parent exactly
  * once, also when what it waited on ends without waking it, and across a
  * daemon restart.
@@ -16,7 +17,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications,
-  reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest,
+  reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 /** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
@@ -184,8 +185,8 @@ describe("quiet subagent notices", () => {
 
   test("a cancelled wake releases it on the sweep, not while a turn is in flight", async () => {
     const { top, child, runtime } = family();
-    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 3600, message: "check the replay" }).schedule!;
-    runtime.complete(child, text("Checking back in an hour."));
+    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 600, message: "check the replay" }).schedule!;
+    runtime.complete(child, text("Checking back in ten minutes."));
     expect(held(child)).toHaveLength(1);
     await Bun.sleep(60);
     expect(noticesTo(top)).toEqual([]);
@@ -196,7 +197,7 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toEqual([]);
     clearActiveJob(child);
     await until(() => noticesTo(top).length === 1);
-    expect(noticesTo(top)[0]).toContain("Checking back in an hour.");
+    expect(noticesTo(top)[0]).toContain("Checking back in ten minutes.");
     await Bun.sleep(60);
     expect(noticesTo(top)).toHaveLength(1);
   });
@@ -230,8 +231,8 @@ describe("quiet subagent notices", () => {
 
   test("a held notice survives a daemon restart: still listed as working, then sent once", async () => {
     const { top, child, runtime, server: s } = family();
-    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 3600, message: "next step" }).schedule!;
-    runtime.complete(child, text("Next step in an hour."));
+    const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 600, message: "next step" }).schedule!;
+    runtime.complete(child, text("Next step in ten minutes."));
     expect(held(child)).toHaveLength(1);
 
     // A new daemon: in-memory Tasks are gone, the sidecar is read back.
@@ -244,7 +245,46 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toEqual([]);
     cancelChronoSchedule(wake.id);
     await until(() => noticesTo(top).length === 1);
-    expect(noticesTo(top)[0]).toContain("Next step in an hour.");
+    expect(noticesTo(top)[0]).toContain("Next step in ten minutes.");
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    await Bun.sleep(60);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("a wake due soon holds the turn's notice; wakes hours away do not, and the notice names them", () => {
+    const { top, child, runtime } = family();
+    createChronoSchedule({ ownerConversationId: child, afterSeconds: 17 * 3600, message: "daily check" });
+    createChronoSchedule({ ownerConversationId: child, afterSeconds: 40 * 3600, message: "next check" });
+    runtime.complete(child, text("Logged today's run."));
+    expect(held(child)).toEqual([]);
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied (still working): exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("Still waiting on: 2 scheduled wakes (next in 17 h).");
+    expect(noticesTo(top)[0]).toContain("Logged today's run.");
+
+    // A wake within the window is mid-work: that turn's notice is held.
+    runtime.relayFollowUp!(child, { kind: "chrono_wake", sourceId: "w" }, "[wake]", 3);
+    createChronoSchedule({ ownerConversationId: child, afterSeconds: 25 * 60, message: "build done?" });
+    runtime.complete(child, text("Build started."));
+    expect(held(child)).toHaveLength(1);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  test("after a restart, the sweep sends a notice held only for wakes hours away", async () => {
+    const { top, child, server: s } = family();
+    createChronoSchedule({ ownerConversationId: child, afterSeconds: 17 * 3600, message: "daily check" });
+    // Held by an older daemon that counted any one-shot wake.
+    settlePendingSubagentNotifications(child, { ...text("Game Awards result."), pendingWork: ["1 scheduled wake (next in 17 h)"], awaitsWake: true });
+    expect(held(child)).toHaveLength(1);
+    expect(noticesTo(top)).toEqual([]);
+
+    resetConversationActivityForTest();
+    reloadPendingSubagentNotifications();
+    createHandler(s as never);
+    recoverInterruptedStreams(s as never);
+    await until(() => noticesTo(top).length === 1);
+    expect(noticesTo(top)[0]).toContain("Game Awards result.");
+    expect(held(child)).toEqual([]);
     expect(getConversationActivityCounts(top).subagentCount).toBe(0);
     await Bun.sleep(60);
     expect(noticesTo(top)).toHaveLength(1);

@@ -4,7 +4,9 @@
  * before shared-state actions (commits, git stash, daemon restarts).
  *
  * A conversation is told the whole set on its first turn-starting message
- * that has one, then only who joined and who finished when the set changes.
+ * that has one, then only who joined and who went idle when the set changes.
+ * An idle agent is not gone: it still receives exo messages, and the notice
+ * says so.
  * Catch-all places are skipped: the top level and the default subagents
  * folder. The set each notice left the model with is kept on the notice
  * (metadata.folderAgents), so what the model was told is read from history.
@@ -110,11 +112,11 @@ export function folderAgentsNotice(told: readonly FolderAgentRef[] | null, curre
   const before = new Set(told.map(agent => agent.id));
   const now = new Set(current.map(agent => agent.id));
   const joined = current.filter(agent => !before.has(agent.id));
-  const finished = told.filter(agent => !now.has(agent.id));
-  if (joined.length === 0 && finished.length === 0) return null;
+  const idle = told.filter(agent => !now.has(agent.id));
+  if (joined.length === 0 && idle.length === 0) return null;
   const parts = ["[info] The other agents working in this project changed."];
   if (joined.length) parts.push(`Joined: ${list(joined)}.`);
-  if (finished.length) parts.push(`Finished: ${list(finished)}.`);
-  if (current.length === 0) parts.push("No other agents are working in this project now.");
+  if (idle.length) parts.push(`Went idle: ${list(idle)}; idle agents still receive exo messages.`);
+  if (current.length === 0) parts.push("No other agent is active in this project right now.");
   return { kind: FOLDER_AGENTS_NOTICE_KIND, text: parts.join(" "), metadata };
 }

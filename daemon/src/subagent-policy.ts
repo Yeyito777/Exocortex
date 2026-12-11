@@ -68,7 +68,7 @@ export function subagentDelegationNote(
   const parentId = conversation.subagentPolicy?.parentConversationId;
   const position = `You are already a subagent, at depth ${depth} of ${max}${parentId ? ` (parent conversation ${parentId})` : ""}.`;
   const reporting = parentId
-    ? `Your final reply reaches your parent as a notice when you finish, fail or are stopped, and when a turn answers its message; a turn that ends while you still wait on your own subagents, wakes or queued input does not. For news it needs before then (a question, a handoff, progress), use exo message with conversation ${parentId}; that requests no reply, so don't repeat your final report there. You may also message your siblings and agents in your project folder.`
+    ? `Your final reply reaches your parent as a notice when you finish, fail or are stopped, and when a turn answers its message; a turn that ends while you still wait on your own subagents, a wake due soon or queued input does not. For news it needs before then (a question, a handoff, progress), use exo message with conversation ${parentId}; that requests no reply, so don't repeat your final report there. You may also message your siblings and agents in your project folder.`
     : "";
   if (depth >= max) {
     return [`## Delegation\n${position} You cannot start subagents of your own: exo refuses them at this depth. Do the work yourself.`, reporting]

@@ -67,7 +67,7 @@ export interface SubagentNotificationOutcome {
   daemonRestart?: boolean;
   /** What the child still waits on when the turn ends (see subagent-pending-work). */
   pendingWork?: string[];
-  /** Something pending will wake the child again (its subagents, a wake, queued input). */
+  /** Something pending will wake the child again soon (its subagents, a wake due soon, queued input). */
   awaitsWake?: boolean;
   /** The turn's finalizer already settled its records (see AssistantTurnOutcome). */
   notificationsSettled?: boolean;
@@ -96,7 +96,7 @@ export interface SubagentNotificationRuntime {
   /** The owner's own prompt started or joined a subagent's turn: show it under its parent, unreported. */
   trackOwnerTurn?(convId: string, startedAt: number): void;
   /**
-   * Send held notices whose child is idle with nothing left to wake it (all
+   * Send held notices whose child is idle with nothing left to wake it soon (all
    * children when omitted). Runs on a timer, when a task ends and at boot.
    */
   releaseHeld?(childConvId?: string): void;
@@ -305,7 +305,7 @@ function capText(text: string, maxChars: number): string {
 
 /**
  * Whether a turn's notice is held rather than sent: it ended normally while
- * something pending will wake the child again, and the parent did not ask.
+ * something pending will wake the child again soon, and the parent did not ask.
  */
 export function holdsSubagentNotification(record: Pick<PendingSubagentNotification, "asked">, outcome: SubagentNotificationOutcome): boolean {
   return outcome.ok && !outcome.aborted && outcome.awaitsWake === true && record.asked !== true;

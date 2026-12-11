@@ -97,7 +97,7 @@ describe("agents working in the same folder", () => {
     expect(entries).toContainEqual(expect.objectContaining({ type: "system", text: expected, metadata: expect.objectContaining({ kind: FOLDER_AGENTS_NOTICE_KIND }) }));
   });
 
-  test("nothing more while the set is unchanged, then who joined and who finished", async () => {
+  test("nothing more while the set is unchanged, then who joined and who went idle", async () => {
     const project = folder("proj");
     const peer = id("peer");
     create(peer, "openai", "gpt-5.6-sol", "Peer work", undefined, false, project);
@@ -116,8 +116,8 @@ describe("agents working in the same folder", () => {
     // Past the working window nobody else has done anything.
     setSystemTime(new Date(Date.now() + 31 * 60_000));
     await send(convId, "fourth");
-    const finished = [peer, joiner].sort().map(agent => `${agent}: ${agent === peer ? "Peer work" : "Joiner"}`).join(", ");
-    expect(notices(convId).at(-1)).toBe(`[info] The other agents working in this project changed. Finished: {${finished}}. No other agents are working in this project now.`);
+    const idle = [peer, joiner].sort().map(agent => `${agent}: ${agent === peer ? "Peer work" : "Joiner"}`).join(", ");
+    expect(notices(convId).at(-1)).toBe(`[info] The other agents working in this project changed. Went idle: {${idle}}; idle agents still receive exo messages. No other agent is active in this project right now.`);
     await send(convId, "fifth");
     expect(notices(convId)).toHaveLength(3);
   });

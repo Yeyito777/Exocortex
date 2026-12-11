@@ -105,20 +105,22 @@ whole daemon at any depth. Finished subagents stop counting.
   started it or joined it at a tool boundary (also a top-level caller's
   message to an idle non-child, whose reply goes to that caller). A turn the
   parent did not ask for that ends while the child still waits on its own
-  non-detached subagents, a one-shot wake, queued input or a report to it not
-  yet delivered is **held**: its notice is kept, not sent, and the child stays
+  non-detached subagents, a one-shot wake due within 30 min
+  (`SUBAGENT_WAKE_SOON_MS`), queued input or a report to it not yet
+  delivered is **held**: its notice is kept, not sent, and the child stays
   listed as running in its parent's Tasks (so the parent's `chrono wait` on it
   keeps waiting and it counts against the caps). Background tasks alone never
-  hold a notice, since one may be a server that never ends: that turn reports
-  as `Subagent replied (still working)` and lists them, as does an asked turn
+  hold a notice, since one may be a server that never ends, nor do wakes
+  hours away (a monitor's next check): that turn reports as
+  `Subagent replied (still working)` and lists them, as does an asked turn
   with work pending. A detached subagent never wakes its parent, so it does
   not count as pending.
   The invariant: a child that stops working never ends silently, and its
   latest result reaches the parent exactly once. The child's next turn for
   the same parent replaces the held notice (the newer reply supersedes it,
   so it is never sent too). If instead what it waited on ends without waking
-  it (a wake cancelled, its subagent aborted by someone else, queued input
-  withdrawn), the held notice is sent as
+  it soon (a wake cancelled, its subagent aborted by someone else, queued
+  input withdrawn, only wakes hours away left), the held notice is sent as
   `Subagent replied`, saying it was sent late, and its Tasks entry ends. The
   handler checks a child shortly after any of its tasks ends and sweeps all
   held notices every 30 s; it never releases one while the child has a turn
@@ -185,8 +187,8 @@ whole daemon at any depth. Finished subagents stop counting.
   (a prompt or an automated wake, never a tool result) that has any gets
   `[info] There are other agents working in this project: {<id>: <title>, ...}`,
   marking `(your parent)`/`(your subagent)`, and an app's working directory
-  when it differs; later ones get who joined and who finished, only when the
-  set changed. It is a turn notice (`daemon/src/turn-notices.ts`,
+  when it differs; later ones get who joined and who went idle (noting that idle agents
+  still receive exo messages), only when the set changed. It is a turn notice (`daemon/src/turn-notices.ts`,
   `daemon/src/folder-agents.ts`): a stored model-visible notice of kind
   `folder_agents` just before the message, whose `metadata.folderAgents` is
   the set it left the model with, repeated in full after a compaction. Every
