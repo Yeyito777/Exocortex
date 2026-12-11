@@ -8,7 +8,7 @@ import { setLoadedExternalToolsForTest } from "../external-tools";
 import { latestClaudeModel, latestSizeModel } from "../delegation-models";
 import { getProvider } from "../providers/registry";
 import { MAX_ACTIVE_EXO_SUBAGENTS_GLOBAL, MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT, MAX_EXO_SUBAGENT_DEPTH } from "../messages";
-import { maxSubagentDepth, SUBAGENT_TASK_LABEL_MAX_CHARS, subagentDelegationNote, subagentDepth, subagentTaskLabel } from "../subagent-policy";
+import { maxSubagentDepth, SUBAGENT_REPORTING_RULE, SUBAGENT_TASK_LABEL_MAX_CHARS, subagentDelegationNote, subagentDepth, subagentTaskLabel } from "../subagent-policy";
 import { pendingTurnNotices, turnNoticeMessages } from "../turn-notices";
 import { readRequestedRestart, resetRequestedRestartForTest, RESTART_MIN_UPTIME_MS } from "../requested-restart";
 import { exo } from "./exo";
@@ -176,9 +176,9 @@ describe("minimal native exo", () => {
       const options = { workingDirectory: "/tmp", conversationId: p.id };
       const rootSurface = buildConversationRequestSurface(p, options);
       const childSurface = buildConversationRequestSurface(child, { ...options, conversationId: child.id });
-      // All of the root's tools but send_user_message and react_to_message: a child reports to its parent.
+      // All of the root's tools, send_user_message and react_to_message too (for the owner's own turns).
       expect(rootSurface.toolNames).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
-      expect(childSurface.tools).toEqual(rootSurface.tools.filter(tool => tool.name !== "send_user_message" && tool.name !== "react_to_message"));
+      expect(childSurface.tools).toEqual(rootSurface.tools);
       expect(childSurface.toolNames).toContain("exec_command");
       expect(childSurface.toolNames).toContain("apply_patch");
       expect(childSurface.system).toContain("Fixture external hint");
@@ -356,15 +356,16 @@ describe("minimal native exo", () => {
       expect(system(grandchild)).toContain("at depth 2 of 2");
       expect(system(grandchild)).toContain("You cannot start subagents of your own");
       expect(system(grandchild)).not.toContain("You may start subagents");
-      // Every subagent learns its replies reach its parent and how to message it mid-task.
-      for (const [conv, parentId] of [[child, p.id], [grandchild, child.id]] as const) {
-        expect(system(conv)).toContain("Your final reply reaches your parent as a notice when you finish, fail or are stopped, and when a turn answers its message;");
+      // Every subagent learns the report contract once: final text is a work log, reports go by message.
+      for (const conv of [child, grandchild]) {
+        expect(system(conv)).toContain(`\n\n## Reporting\n${SUBAGENT_REPORTING_RULE}\n`);
+        expect(system(conv).split("Your final text is a private work log").length).toBe(2);
         expect(system(conv)).toContain("You may also message your siblings and agents in your project folder.");
-        expect(system(conv)).toContain(`use exo message with conversation ${parentId}; that requests no reply`);
+        expect(system(conv)).toContain("your parent is told you finished without a report");
       }
-      expect(system(p)).not.toContain("your final reply reaches your parent");
-      expect(exo.systemHint).toContain("a child notifies you when it finishes, fails or is stopped, and when a turn answers your message");
-      expect(exo.systemHint).toContain("A subagent may also message its parent, its siblings and agents in its project folder");
+      expect(system(p)).not.toContain("## Reporting");
+      expect(exo.systemHint).toContain("a child reports to you by message; you are also told when it fails, is stopped, or ends its task");
+      expect(exo.systemHint).toContain('A subagent may also message its parent ("parent"), its siblings and agents in its project folder');
       expect(exo.systemHint).toContain("reparent moves subagents");
       setMaxDepth(3);
       expect(system(child)).toContain("up to 2 more levels deep");
@@ -717,7 +718,8 @@ describe("minimal native exo", () => {
       expect(idleBody).toMatchObject({ conversation_id: p.id, status: "queued", target_status: "idle" });
       expect(idleBody.note).toContain("No reply is requested");
       expect(queued(p.id)).toMatchObject([{
-        id: idleBody.queue_id, text: "need the Mac set up", timing: "next-turn", automation: { kind: "exo_send", sourceId: child.id },
+        id: idleBody.queue_id, text: `[message from exo:${child.id} (Inspect the specified file), your subagent]\n\nneed the Mac set up`,
+        timing: "next-turn", automation: { kind: "exo_send", sourceId: child.id },
       }]);
       expect(h.beginParentNotification).not.toHaveBeenCalled();
       // Busy parent: joins its turn at the next tool boundary, or waits for its end with after_turn.
@@ -739,6 +741,74 @@ describe("minimal native exo", () => {
         conversations.removeQueuedMessagesById(queued(p.id).map(entry => entry.id));
       }
       expect(h.beginParentNotification).not.toHaveBeenCalled();
+    });
+
+    test("\"parent\" names the caller's parent; a top-level caller has none", async () => {
+      const h = harness({ runTurn: () => new Promise(() => {}) });
+      const p = parent();
+      const child = await spawn(h.runtime, p.id);
+      const sent: unknown[] = [];
+      const result = await h.runtime.execute({ message: { conversation: "parent", text: "Merged: 3 commits." } }, child.id, undefined, undefined,
+        (text, info) => sent.push({ text, info }));
+      expect(result.isError).toBe(false);
+      expect(JSON.parse(result.output)).toMatchObject({ conversation_id: p.id, status: "queued" });
+      expect(queued(p.id).at(-1)?.text).toEndWith("\n\nMerged: 3 commits.");
+      // The child's own transcript records it as its message to the parent.
+      expect(sent).toEqual([{ text: "Merged: 3 commits.", info: { to: p.id, relation: "parent" } }]);
+      conversations.removeQueuedMessagesById(queued(p.id).map(entry => entry.id));
+
+      const top = await h.runtime.execute({ message: { conversation: "parent", text: "hi" } }, p.id);
+      expect(top.isError).toBe(true);
+      expect(JSON.parse(top.output).error).toBe("You have no parent conversation: this is a top-level conversation. To reach the user, use send_user_message.");
+    });
+
+    test("a report marks the turn reported; the header says what woke the child", async () => {
+      const { beginPendingSubagentNotification, listPendingSubagentNotifications, resetPendingSubagentNotificationsForTest } = await import("../subagent-notifications");
+      resetPendingSubagentNotificationsForTest();
+      try {
+        const h = harness({ runTurn: () => new Promise(() => {}) });
+        const p = parent();
+        const child = await spawn(h.runtime, p.id);
+        beginPendingSubagentNotification({ convId: p.id }, child.id, "status?", 5, 0, true, "your message", true);
+        await h.runtime.execute({ message: { conversation: "parent", text: "Two lanes left." } }, child.id);
+        expect(queued(p.id).at(-1)?.text).toStartWith(`[message from exo:${child.id} (Inspect the specified file), your subagent; woken by: your message]`);
+        expect(listPendingSubagentNotifications({ childConvId: child.id })).toMatchObject([{ contract: 2, owesReport: true, reported: true }]);
+        conversations.removeQueuedMessagesById(queued(p.id).map(entry => entry.id));
+      } finally {
+        resetPendingSubagentNotificationsForTest();
+      }
+    });
+
+    test("an idle conversation the caller doesn't parent is asked to answer by message; its answer is a reply", async () => {
+      const { beginPendingSubagentNotification, resetPendingSubagentNotificationsForTest, listPendingSubagentNotifications } = await import("../subagent-notifications");
+      resetPendingSubagentNotificationsForTest();
+      try {
+        const runTurn = mock((..._args: unknown[]) => new Promise<never>(() => {}));
+        const h = harness({
+          runTurn: runTurn as never,
+          beginParentNotification: (target, childId, task, startedAt, depth, track, trigger, asked) =>
+            beginPendingSubagentNotification(target, childId, task, startedAt, depth, track, trigger, asked),
+        });
+        const asker = parent();
+        const other = parent();
+        const ask = JSON.parse((await h.runtime.execute({ message: { conversation: other.id, text: "What's the replay status?" } }, asker.id)).output);
+        expect(ask).toMatchObject({ status: "delivered" });
+        const prompt = runTurn.mock.calls[0]?.[1] as string;
+        expect(prompt).toStartWith(`[message from exo:${asker.id} (parent); it waits for your answer: reply with exo message {conversation: "${asker.id}"}.`);
+        expect(prompt).toEndWith("\n\nWhat's the replay status?");
+        // Its answer goes back as a reply: queued, no new turn owed in return.
+        const sent: unknown[] = [];
+        const reply = await h.runtime.execute({ message: { conversation: asker.id, text: "Replay is at 40%." } }, other.id, undefined, undefined,
+          (text, info) => sent.push(info));
+        expect(JSON.parse(reply.output)).toMatchObject({ status: "queued" });
+        expect(queued(asker.id).at(-1)?.text).toBe(`[reply from exo:${other.id} (parent) to your message]\n\nReplay is at 40%.`);
+        expect(sent).toEqual([{ to: asker.id, relation: "reply" }]);
+        expect(listPendingSubagentNotifications({ childConvId: other.id })).toMatchObject([{ reported: true }]);
+        expect(listPendingSubagentNotifications({ childConvId: asker.id })).toEqual([]);
+        conversations.removeQueuedMessagesById(queued(asker.id).map(entry => entry.id));
+      } finally {
+        resetPendingSubagentNotificationsForTest();
+      }
     });
 
     test("a streaming target gets a durable automated queue entry and is steered", async () => {

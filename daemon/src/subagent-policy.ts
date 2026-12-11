@@ -12,8 +12,11 @@ export const SCOPED_SUBAGENT_WRAPPER_NOTE = [
   "Do only the assigned task.",
   "Start with explicitly named files or symbols. Do not inventory repositories or broaden scope unless directly necessary. Use targeted tool calls and stop once you have enough evidence.",
   "Do not modify files or external state unless explicitly requested. If blocked, report the blocker instead of exploring indefinitely.",
-  "Return only: conclusion, path:line evidence, and unresolved uncertainty.",
+  "Report only: conclusion, path:line evidence, and unresolved uncertainty.",
 ].join("\n");
+
+/** The report contract (docs/delegation-models.md), said once to every subagent. */
+export const SUBAGENT_REPORTING_RULE = "Your final text is a private work log. To report, message your parent: exo message {conversation: \"parent\", text}. To answer the user when they talk to you, use send_user_message.";
 
 /** Longest Tasks-panel label kept from a subagent's prompt; clients clip it further to fit. */
 export const SUBAGENT_TASK_LABEL_MAX_CHARS = 200;
@@ -68,7 +71,10 @@ export function subagentDelegationNote(
   const parentId = conversation.subagentPolicy?.parentConversationId;
   const position = `You are already a subagent, at depth ${depth} of ${max}${parentId ? ` (parent conversation ${parentId})` : ""}.`;
   const reporting = parentId
-    ? `Your final reply reaches your parent as a notice when you finish, fail or are stopped, and when a turn answers its message; a turn that ends while you still wait on your own subagents, a wake due soon or queued input does not. For news it needs before then (a question, a handoff, progress), use exo message with conversation ${parentId}; that requests no reply, so don't repeat your final report there. You may also message your siblings and agents in your project folder.`
+    ? [
+      `\n## Reporting\n${SUBAGENT_REPORTING_RULE}`,
+      "Send your result when you finish, and progress or questions sooner when they help. A wake that finds nothing new needs no message. If your task (or a turn your parent asked for) ends without a message to it, your parent is told you finished without a report and gets your work log instead. You may also message your siblings and agents in your project folder.",
+    ].join("\n")
     : "";
   if (depth >= max) {
     return [`## Delegation\n${position} You cannot start subagents of your own: exo refuses them at this depth. Do the work yourself.`, reporting]
@@ -79,7 +85,7 @@ export function subagentDelegationNote(
     "## Delegation",
     `${position} You may start subagents with exo, ${remaining === 1 ? "and they cannot delegate further" : `up to ${remaining} more levels deep`}.`,
     "Delegate only clearly separable work that would take hours; do everything else yourself. Never hand off your whole task, never delegate a task back to your parent or anyone above it, and never start a subagent only to have it start another.",
-    "Your subagents report to you, not to the top-level conversation. Before ending your turn, wait for each one (chrono wait with task_id set to its conversation id and what naming its job) and include its results in your own report.",
+    "Your subagents report to you, not to the top-level conversation. Before ending your turn, wait for each one (chrono wait with task_id set to its conversation id and what naming its job) and put what they found in your own message to your parent.",
     reporting,
   ].filter(Boolean).join("\n");
 }

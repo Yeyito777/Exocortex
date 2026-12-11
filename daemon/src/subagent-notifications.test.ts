@@ -20,6 +20,16 @@ import {
   settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
+/**
+ * Records from before report contract 2 (a child's final text is its report):
+ * this suite pins how they settle, since records a daemon held at deploy time
+ * still deliver this way. Contract 2 is in subagent-reports.test.ts.
+ */
+function beginLegacy(...args: Parameters<typeof beginPendingSubagentNotification>) {
+  const [parent, child, task, startedAt, depth, track = true, trigger, asked = false] = args;
+  return beginPendingSubagentNotification(parent, child, task, startedAt, depth, track, trigger, asked, 1);
+}
+
 const IDS: string[] = [];
 
 function conversation(suffix: string): string {
@@ -40,7 +50,7 @@ describe("durable subagent notifications", () => {
   test("full-details guidance points to direct daemon IPC, not removed native actions", () => {
     const parentId = conversation("hint-parent");
     const childId = conversation("hint-child");
-    const record = beginPendingSubagentNotification({ convId: parentId }, childId, "task", 42, 0);
+    const record = beginLegacy({ convId: parentId }, childId, "task", 42, 0);
     const text = buildSubagentNotificationText(record, { ok: true, blocks: [{ type: "text", text: "done" }] });
     expect(text).toContain(childId);
     expect(text).toContain("load_conversation/load_conversation_history");
@@ -50,7 +60,7 @@ describe("durable subagent notifications", () => {
   test("completed and failed notices end with the exo message follow-up line", () => {
     const parentId = conversation("followup-parent");
     const childId = conversation("followup-child");
-    const record = beginPendingSubagentNotification({ convId: parentId }, childId, "task", 42, 0);
+    const record = beginLegacy({ convId: parentId }, childId, "task", 42, 0);
     const line = `Follow up: exo message {conversation: "${childId}", text}`;
     const ok = buildSubagentNotificationText(record, { ok: true, blocks: [{ type: "text", text: "done" }] });
     const failed = buildSubagentNotificationText(record, { ok: false, error: "boom", blocks: [] });
@@ -60,7 +70,7 @@ describe("durable subagent notifications", () => {
   test("the Result is the turn's final message, without the progress lines before it", () => {
     const parentId = conversation("final-parent");
     const childId = conversation("final-child");
-    const record = beginPendingSubagentNotification({ convId: parentId }, childId, "task", 42, 0);
+    const record = beginLegacy({ convId: parentId }, childId, "task", 42, 0);
     const call = { type: "tool_call" as const, toolCallId: "c1", toolName: "bash", input: {}, summary: "bash" };
     const result = { type: "tool_result" as const, toolCallId: "c1", toolName: "bash", output: "ok", isError: false };
     const final = buildSubagentNotificationText(record, { ok: true, blocks: [
@@ -82,7 +92,7 @@ describe("durable subagent notifications", () => {
     const parentConvId = conversation("parent");
     const childConvId = conversation("child");
 
-    const created = beginPendingSubagentNotification(
+    const created = beginLegacy(
       { convId: parentConvId, maxChars: 1234 },
       childConvId,
       "inspect the restart path",
@@ -109,7 +119,7 @@ describe("durable subagent notifications", () => {
     const parentConvId = conversation("regular-send-parent");
     const targetConvId = conversation("regular-send-target");
 
-    beginPendingSubagentNotification(
+    beginLegacy(
       { convId: parentConvId },
       targetConvId,
       "send an update",
@@ -130,7 +140,7 @@ describe("durable subagent notifications", () => {
   test("keeps restart-aborted work running, then makes its successful replay ready", () => {
     const parentConvId = conversation("restart-parent");
     const childConvId = conversation("restart-child");
-    beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "resume me", 100, 0);
+    beginLegacy({ convId: parentConvId }, childConvId, "resume me", 100, 0);
 
     settlePendingSubagentNotifications(childConvId, {
       ok: false,
@@ -161,7 +171,7 @@ describe("durable subagent notifications", () => {
   test("a stopped child tells its parent it was stopped, with any partial output", () => {
     const parentConvId = conversation("abort-parent");
     const childConvId = conversation("abort-child");
-    beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "stop me", 200, 0);
+    beginLegacy({ convId: parentConvId }, childConvId, "stop me", 200, 0);
 
     const { ready } = settlePendingSubagentNotifications(childConvId, {
       ok: false,
@@ -182,7 +192,7 @@ describe("durable subagent notifications", () => {
   test("a parent's own abort cancels the notice instead", () => {
     const parentConvId = conversation("cancel-parent");
     const childConvId = conversation("cancel-child");
-    beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "cancel me", 200, 0);
+    beginLegacy({ convId: parentConvId }, childConvId, "cancel me", 200, 0);
 
     expect(cancelRunningSubagentNotifications(childConvId)).toHaveLength(1);
     settlePendingSubagentNotifications(childConvId, { ok: false, blocks: [], aborted: true });
@@ -194,7 +204,7 @@ describe("durable subagent notifications", () => {
   test("a turn that leaves work pending says so; a follow-up names what woke it", () => {
     const parentConvId = conversation("pending-parent");
     const childConvId = conversation("pending-child");
-    beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "[background done]", 200, 0, true,
+    beginLegacy({ convId: parentConvId }, childConvId, "[background done]", 200, 0, true,
       followUpTrigger({ kind: "background_task_completion", sourceId: "t1" }, parentConvId));
 
     const { ready } = settlePendingSubagentNotifications(childConvId, {
@@ -215,7 +225,7 @@ describe("durable subagent notifications", () => {
     test("a turn the parent did not ask for that ends while something will wake the child is held, not sent", () => {
       const parentConvId = conversation("held-parent");
       const childConvId = conversation("held-child");
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 1, 0);
       const { ready } = settlePendingSubagentNotifications(childConvId, working);
       expect(ready).toEqual([]);
       const [held] = listPendingSubagentNotifications({ childConvId, state: "held" });
@@ -229,20 +239,20 @@ describe("durable subagent notifications", () => {
     test("asked turns, failures, stops and finished children report at once", () => {
       const parentConvId = conversation("asked-parent");
       const childConvId = conversation("asked-child");
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "status?", 1, 0, true, "your message", true);
+      beginLegacy({ convId: parentConvId }, childConvId, "status?", 1, 0, true, "your message", true);
       expect(settlePendingSubagentNotifications(childConvId, working).ready[0].text).toStartWith("[notification] Subagent replied (still working)");
       // Joined by the parent's message mid-turn.
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 2, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 2, 0);
       markSubagentNotificationsAsked(childConvId, "someone-else");
       expect(listPendingSubagentNotifications({ childConvId, state: "running" })[0].asked).toBeUndefined();
       markSubagentNotificationsAsked(childConvId, parentConvId);
       expect(settlePendingSubagentNotifications(childConvId, working).ready).toHaveLength(1);
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 3, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 3, 0);
       expect(settlePendingSubagentNotifications(childConvId, { ...working, ok: false, error: "boom" }).ready[0].text).toContain("Subagent failed");
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 4, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 4, 0);
       expect(settlePendingSubagentNotifications(childConvId, { ...working, aborted: true }).ready[0].text).toContain("Subagent stopped");
       // Only background work pending (it may be a server that never ends): still working, sent now.
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 5, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 5, 0);
       expect(settlePendingSubagentNotifications(childConvId, { ...working, awaitsWake: false, pendingWork: ["1 background task (dev server)"] })
         .ready[0].text).toContain("Still waiting on: 1 background task (dev server)");
       expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([]);
@@ -252,15 +262,15 @@ describe("durable subagent notifications", () => {
       const parentConvId = conversation("supersede-parent");
       const otherParentId = conversation("supersede-other");
       const childConvId = conversation("supersede-child");
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 1, 0);
       settlePendingSubagentNotifications(childConvId, working);
       const first = listPendingSubagentNotifications({ childConvId, state: "held" })[0];
       // A turn reporting to someone else (a top-level caller's message) leaves it held.
-      beginPendingSubagentNotification({ convId: otherParentId }, childConvId, "hi", 2, 0, false, undefined, true);
+      beginLegacy({ convId: otherParentId }, childConvId, "hi", 2, 0, false, undefined, true);
       expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([first]);
       settlePendingSubagentNotifications(childConvId, { ok: true, blocks: [] });
       // Its next turn for the same parent replaces it.
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "[report from lane a]", 3, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "[report from lane a]", 3, 0);
       expect(listPendingSubagentNotifications({ childConvId, state: "held" })).toEqual([]);
       settlePendingSubagentNotifications(childConvId, { ...working, blocks: [{ type: "text", text: "Lane a merged." }] });
       const second = listPendingSubagentNotifications({ childConvId, state: "held" });
@@ -276,7 +286,7 @@ describe("durable subagent notifications", () => {
     test("a parent's abort drops held notices; a daemon stop keeps them", () => {
       const parentConvId = conversation("cancel-parent");
       const childConvId = conversation("cancel-child");
-      beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "task", 1, 0);
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 1, 0);
       settlePendingSubagentNotifications(childConvId, working);
       expect(cancelRunningSubagentNotifications(childConvId, { keepHeld: true })).toEqual([]);
       expect(cancelRunningSubagentNotifications(childConvId)).toEqual([expect.objectContaining({ state: "held" })]);
@@ -288,9 +298,9 @@ describe("durable subagent notifications", () => {
       const newParentId = conversation("retarget-new");
       const childConvId = conversation("retarget-child");
       const other = conversation("retarget-other");
-      beginPendingSubagentNotification({ convId: oldParentId }, childConvId, "task", 1, 1);
+      beginLegacy({ convId: oldParentId }, childConvId, "task", 1, 1);
       settlePendingSubagentNotifications(childConvId, working);
-      const running = beginPendingSubagentNotification({ convId: oldParentId }, other, "mid-turn", 2, 1);
+      const running = beginLegacy({ convId: oldParentId }, other, "mid-turn", 2, 1);
       expect(retargetSubagentNotifications(childConvId, oldParentId, newParentId, 0).map(record => [record.state, record.parentConvId, record.subagentMaxDepth]))
         .toEqual([["held", newParentId, 0]]);
       expect(retargetSubagentNotifications(other, oldParentId, newParentId, 0)).toEqual([expect.objectContaining({ id: running.id, state: "running", parentConvId: newParentId })]);
@@ -316,7 +326,7 @@ describe("durable subagent notifications", () => {
   test("deduplicates the crash window after the parent accepted the notification", () => {
     const parentConvId = conversation("dedupe-parent");
     const childConvId = conversation("dedupe-child");
-    const pending = beginPendingSubagentNotification({ convId: parentConvId }, childConvId, "finish", 300, 0);
+    const pending = beginLegacy({ convId: parentConvId }, childConvId, "finish", 300, 0);
     settlePendingSubagentNotifications(childConvId, { ok: true, blocks: [] });
     get(parentConvId)!.messages.push({
       role: "user",

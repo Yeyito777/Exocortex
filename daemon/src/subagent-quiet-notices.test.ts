@@ -1,6 +1,8 @@
 /**
- * Quiet parent notices: a subagent's parent hears when the child finishes,
- * fails or is stopped, and when a turn answers its message. A turn the parent
+ * Quiet parent notices (report contract 2: a child reports by exo message;
+ * these notices are the safety net): a parent hears when a turn that owed it a
+ * report (the task, a turn it asked for) ends without one, and when the child
+ * fails or is stopped; a turn that messaged it, or owed nothing, sends nothing. A turn the parent
  * did not ask for that ends while the child still waits on its subagents, a
  * wake due soon or queued input is held, not sent (a wake hours away is not
  * mid-work: that turn's report goes out). The invariant: a child that stops
@@ -17,7 +19,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications,
-  reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
+  markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 /** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
@@ -104,7 +106,7 @@ afterEach(() => {
 });
 
 describe("quiet subagent notices", () => {
-  test("a progress turn is held; the next turn replaces it; the parent hears once, with the final result", async () => {
+  test("an unreported task stays owed across turns; the parent hears once, with the latest work log", async () => {
     const { top, child, grandchild, runtime } = family();
     // The task's own prompt (an exo_send from the parent, admitted at the record's start) is not the parent asking.
     runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "run the round", 1);
@@ -121,8 +123,8 @@ describe("quiet subagent notices", () => {
     expect(held(child)).toEqual([]);
     runtime.complete(child, text("Round merged."));
     expect(noticesTo(top)).toHaveLength(1);
-    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent completed: exo:${child}`);
-    expect(noticesTo(top)[0]).toContain("Round merged.");
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent finished without a report: exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("Work log:\nRound merged.");
     expect(noticesTo(top)[0]).not.toContain("Lane started.");
     expect(getConversationActivityCounts(top).subagentCount).toBe(0);
     // Nothing is left to send later.
@@ -131,23 +133,74 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toHaveLength(1);
   });
 
-  test("a turn the parent's message started or joined answers it even while the child still works", () => {
+  test("a turn the parent's message started or joined owes it an answer even while the child still works", () => {
     const { top, child, grandchild, runtime } = family();
     setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
     // Joined: the parent's message reached the running task turn at a tool boundary.
     runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 2);
     runtime.complete(child, text("Two lanes left."));
     expect(noticesTo(top)).toHaveLength(1);
-    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied (still working): exo:${child}`);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent finished without a report: exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("(still waiting on: 1 subagent");
     // Started: the parent's message woke the idle child.
     runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "and now?", 3);
     runtime.complete(child, text("One lane left."));
     expect(noticesTo(top)).toHaveLength(2);
-    // A sibling's message is not the parent asking.
+    // A sibling's message is not the parent asking: that turn owes nothing.
     runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: "sibling" }, "fyi", 4);
     runtime.complete(child, text("Noted."));
     expect(noticesTo(top)).toHaveLength(2);
+    expect(held(child)).toEqual([]);
+  });
+
+  test("a turn that messaged its parent ends with no notice; a later question needs a new answer", () => {
+    const { top, child, runtime } = family();
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, text("Done, reported."));
+    expect(noticesTo(top)).toEqual([]);
+    expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+
+    // The parent asks; the child reports, then the parent asks again mid-turn.
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 5);
+    markSubagentNotificationsReported(child, top);
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "and the tests?", 6);
+    runtime.complete(child, text("Tests pass."));
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toContain("Tests pass.");
+  });
+
+  test("a wake that finds nothing new sends nothing", () => {
+    const { top, child, runtime } = family();
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, text("Reported."));
+    runtime.relayFollowUp!(child, { kind: "chrono_wake", sourceId: "w" }, "[wake]", 3);
+    runtime.complete(child, text("Nothing new."));
+    expect(noticesTo(top)).toEqual([]);
+  });
+
+  test("a failure is reported even after the turn messaged its parent", () => {
+    const { top, child, runtime } = family();
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, { ok: false, blocks: [], error: "API error (529)" } as never);
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent failed: exo:${child}`);
+  });
+
+  test("a report pays a held debt: no notice follows when the child goes idle", async () => {
+    const { top, child, grandchild, runtime } = family();
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    runtime.complete(child, text("Lane started."));
     expect(held(child)).toHaveLength(1);
+    // The lane's report wakes it; it messages the parent.
+    setSubagentActive(child, grandchild, false);
+    runtime.relayFollowUp!(child, { kind: "subagent_completion", sourceId: grandchild }, "[lane done]", 3);
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, text("Reported the merge."));
+    runtime.releaseHeld!();
+    await Bun.sleep(30);
+    expect(noticesTo(top)).toEqual([]);
+    expect(getConversationActivityCounts(top).subagentCount).toBe(0);
   });
 
   test("background work alone, or a detached subagent, does not hold a notice", () => {
@@ -155,15 +208,16 @@ describe("quiet subagent notices", () => {
     setBackgroundTaskActive(child, "server", true, { title: "dev server", startedAt: 2 });
     runtime.complete(child, text("Server up."));
     expect(noticesTo(top)).toHaveLength(1);
-    expect(noticesTo(top)[0]).toContain("Still waiting on: 1 background task (dev server).");
+    expect(noticesTo(top)[0]).toContain("(still waiting on: 1 background task (dev server))");
     setBackgroundTaskActive(child, "server", false);
 
     setSubagentPolicy(grandchild, { parentConversationId: child, allowEdits: true, parentSystemInstructions: "", depth: 2, detached: true });
     setSubagentActive(child, grandchild, true, { title: "detached", startedAt: 3 });
     runtime.relayFollowUp!(child, { kind: "chrono_wake", sourceId: "w" }, "[wake]", 3);
     runtime.complete(child, text("Handed off."));
-    expect(noticesTo(top)).toHaveLength(2);
-    expect(noticesTo(top)[1]).toStartWith(`[notification] Subagent completed: exo:${child}`);
+    // The wake's turn owed nothing (the task's notice went out), and nothing holds.
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(held(child)).toEqual([]);
   });
 
   test("a held notice is sent once when its subagent ends without waking it (aborted by someone else)", async () => {
@@ -174,9 +228,9 @@ describe("quiet subagent notices", () => {
     // Another conversation aborts the grandchild: its entry ends, no notice reaches the child.
     setSubagentActive(child, grandchild, false);
     await until(() => noticesTo(top).length === 1);
-    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied: exo:${child}`);
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent finished without a report: exo:${child}`);
     expect(noticesTo(top)[0]).toContain("Waiting on the lane.");
-    expect(noticesTo(top)[0]).toContain("sent late");
+    expect(noticesTo(top)[0]).toContain("nothing has woken it since");
     expect(getConversationActivityCounts(top).subagentCount).toBe(0);
     runtime.releaseHeld!();
     await Bun.sleep(40);
@@ -258,12 +312,12 @@ describe("quiet subagent notices", () => {
     runtime.complete(child, text("Logged today's run."));
     expect(held(child)).toEqual([]);
     expect(noticesTo(top)).toHaveLength(1);
-    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent replied (still working): exo:${child}`);
-    expect(noticesTo(top)[0]).toContain("Still waiting on: 2 scheduled wakes (next in 17 h).");
+    expect(noticesTo(top)[0]).toStartWith(`[notification] Subagent finished without a report: exo:${child}`);
+    expect(noticesTo(top)[0]).toContain("(still waiting on: 2 scheduled wakes (next in 17 h))");
     expect(noticesTo(top)[0]).toContain("Logged today's run.");
 
-    // A wake within the window is mid-work: that turn's notice is held.
-    runtime.relayFollowUp!(child, { kind: "chrono_wake", sourceId: "w" }, "[wake]", 3);
+    // An unreported task with a wake within the window is mid-work: held.
+    runtime.begin({ convId: top }, child, "next task", 3, 1, true);
     createChronoSchedule({ ownerConversationId: child, afterSeconds: 25 * 60, message: "build done?" });
     runtime.complete(child, text("Build started."));
     expect(held(child)).toHaveLength(1);

@@ -324,7 +324,7 @@ async function startDaemon(): Promise<void> {
   try {
     runOwnerReplyRestampOnce({
       candidates: () => convStore.listAllSummaries()
-        .filter(summary => summary.updatedAt >= OWNER_CHAT_SINCE && ownerChatShape(summary.id, summary.parentConversationId))
+        .filter(summary => summary.updatedAt >= OWNER_CHAT_SINCE && !summary.parentConversationId && ownerChatShape(summary.id))
         .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, "assistant"))
         .map(summary => summary.id),
       load: id => convStore.get(id),

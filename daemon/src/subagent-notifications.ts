@@ -8,6 +8,15 @@
  * message is durably present in the parent's transcript. Historical API names
  * retain "subagent", while `trackAsSubagent` distinguishes actual child work
  * from sends to ordinary existing conversations.
+ *
+ * Report contract 2 (Dec 11 2026, docs/delegation-models.md): an agent's final
+ * text is a private work log. A child reports by messaging its parent (exo
+ * message); these records are the safety net. A turn that owes a report (its
+ * task, or a turn its parent asked for) and ends without one tells the parent
+ * "finished without a report" with its work log; any other turn that ends
+ * cleanly sends nothing. Failures and stops are reported as before. Records
+ * without `contract: 2` (turns begun before the change) report their final
+ * text as they always did.
  */
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
@@ -37,6 +46,12 @@ export interface PendingSubagentNotification {
    * the turn reports even when the child is still waiting on more work.
    */
   asked?: boolean;
+  /** 2: the child reports by message and this record is the safety net. Absent: its final text is its report. */
+  contract?: 2;
+  /** Contract 2: this turn owes its parent a report (its task, a turn the parent asked for, or a debt a held record carried over). */
+  owesReport?: boolean;
+  /** Contract 2: the child messaged the parent during this turn. */
+  reported?: boolean;
   /**
    * running: the turn is in flight. held: it ended while the child still waits
    * on something that will wake it (its subagents, a wake, queued input) and
@@ -148,6 +163,9 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     trackAsSubagent: record.trackAsSubagent !== false,
     ...(typeof record.trigger === "string" && record.trigger ? { trigger: record.trigger } : {}),
     ...(record.asked === true ? { asked: true } : {}),
+    ...(record.contract === 2 ? { contract: 2 as const } : {}),
+    ...(record.contract === 2 && record.owesReport === true ? { owesReport: true } : {}),
+    ...(record.contract === 2 && record.reported === true ? { reported: true } : {}),
     state: record.state,
     ...(record.state !== "running" ? { text: record.text! } : {}),
     createdAt: Number(record.createdAt),
@@ -217,10 +235,13 @@ export function beginPendingSubagentNotification(
   trackAsSubagent = true,
   trigger?: string,
   asked = false,
+  contract: 1 | 2 = 2,
 ): PendingSubagentNotification {
   ensureLoaded();
   // A held notice is superseded by the child's next turn for the same parent:
   // that turn's reply is the newer result, so the held one is never sent.
+  // Under contract 2 the held record is a report still owed: the next turn
+  // carries the debt.
   const superseded = [...notifications.values()].filter((record) =>
     record.childConvId === childConvId && record.state === "held" && record.parentConvId === parent.convId
   );
@@ -248,6 +269,10 @@ export function beginPendingSubagentNotification(
     trackAsSubagent,
     ...(trigger ? { trigger } : {}),
     ...(asked ? { asked: true } : {}),
+    ...(contract === 2 ? {
+      contract: 2 as const,
+      ...(asked || !trigger || superseded.length > 0 ? { owesReport: true } : {}),
+    } : {}),
     state: "running",
     createdAt: now,
     updatedAt: now,
@@ -346,6 +371,54 @@ export function buildSubagentNotificationText(
 }
 
 /**
+ * The safety net's notice (contract 2): a turn that owed its parent a report
+ * ended without messaging it. Its work log (final text) goes along, capped as
+ * a result is.
+ */
+export function buildUnreportedNotificationText(
+  record: PendingSubagentNotification,
+  outcome: SubagentNotificationOutcome,
+): string {
+  // An ask's prompt starts with a header naming who asks (exocortex-tool-runtime askHeader); the task is what follows.
+  const task = record.task.replace(/^\[message from [^\n]*\]\n+/, "");
+  const title = (convStore.getIndexedSummary(record.childConvId)?.title || task.split("\n")[0] || "subagent task").trim();
+  const held = holdsSubagentNotification(record, outcome);
+  const pending = outcome.pendingWork ?? [];
+  const text = finalTextFromBlocks(outcome.blocks);
+  const child = record.trackAsSubagent;
+  return [
+    child
+      ? `[notification] Subagent finished without a report: exo:${record.childConvId}`
+      : `[notification] Conversation finished without a reply: exo:${record.childConvId}`,
+    `Task: ${capText(title, 160)}`,
+    ...(record.trigger ? [`Woken by: ${record.trigger}`] : []),
+    "",
+    held
+      ? `Its turn ended without messaging you while it still waited on ${pending.join(", ")}, and nothing has woken it since.`
+      : `Its turn ended without messaging you${pending.length > 0 ? ` (still waiting on: ${pending.join(", ")})` : ""}.`,
+    "Below is its work log (its final text, not written for you).",
+    "",
+    "Work log:",
+    text ? capText(text, record.maxChars ?? 6000) : "(no text)",
+    "",
+    "Full details:",
+    `Inspect conversation ${record.childConvId} through daemon IPC (load_conversation/load_conversation_history); read shared/src/protocol.ts for fields.`,
+    `Follow up: exo message {conversation: "${record.childConvId}", text}`,
+  ].join("\n");
+}
+
+/**
+ * How a contract-2 record settles: a failure or stop is reported as before;
+ * a turn that reported, or owed nothing, ends silently (null); a turn that
+ * owed a report and sent none gets the safety net's notice.
+ */
+function settleContract2(record: PendingSubagentNotification, outcome: SubagentNotificationOutcome): "failure" | "unreported" | null {
+  if (!outcome.ok || outcome.aborted) return "failure";
+  if (record.reported || !record.owesReport) return null;
+  return "unreported";
+}
+
+/**
  * Atomically settle every running notification associated with one child.
  * Daemon-restart aborts deliberately remain running for replay by the next
  * process, and an outcome its turn already settled is not applied again (it
@@ -369,12 +442,23 @@ export function settlePendingSubagentNotifications(
   }
 
   const now = Date.now();
-  const settled = running.map((record): PendingSubagentNotification => ({
-    ...record,
-    state: holdsSubagentNotification(record, outcome) ? "held" : "ready",
-    text: buildSubagentNotificationText(record, outcome),
-    updatedAt: now,
-  }));
+  const removed: PendingSubagentNotification[] = [];
+  const settled: PendingSubagentNotification[] = [];
+  for (const record of running) {
+    const contract2 = record.contract === 2 ? settleContract2(record, outcome) : undefined;
+    if (contract2 === null) {
+      notifications.delete(record.id);
+      removed.push({ ...record });
+      continue;
+    }
+    settled.push({
+      ...record,
+      // A failure is sent at once; a missing report waits like a held reply.
+      state: contract2 !== "failure" && holdsSubagentNotification(record, outcome) ? "held" : "ready",
+      text: contract2 === "unreported" ? buildUnreportedNotificationText(record, outcome) : buildSubagentNotificationText(record, outcome),
+      updatedAt: now,
+    });
+  }
   for (const record of settled) notifications.set(record.id, record);
   // One held notice per child and parent: the newest replaces an older one.
   for (const record of settled.filter((candidate) => candidate.state === "held")) {
@@ -386,8 +470,40 @@ export function settlePendingSubagentNotifications(
   save();
   return {
     ready: settled.filter((record) => record.state === "ready").map((record) => ({ ...record })),
-    removed: [],
+    removed,
   };
+}
+
+/**
+ * The child messaged `parentConvId` (contract 2): its running records for that
+ * parent have reported, and a held one (a report owed from an earlier turn) is
+ * paid and dropped. Returns the dropped held records.
+ */
+export function markSubagentNotificationsReported(childConvId: string, parentConvId: string): PendingSubagentNotification[] {
+  ensureLoaded();
+  const dropped: PendingSubagentNotification[] = [];
+  let changed = false;
+  for (const record of [...notifications.values()]) {
+    if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.contract !== 2) continue;
+    if (record.state === "running" && !record.reported) {
+      notifications.set(record.id, { ...record, reported: true, updatedAt: Date.now() });
+      changed = true;
+    } else if (record.state === "held") {
+      notifications.delete(record.id);
+      dropped.push({ ...record });
+      changed = true;
+    }
+  }
+  if (changed) save();
+  return dropped;
+}
+
+/** The running record reporting `childConvId`'s turn to `parentConvId`, if any. */
+export function runningSubagentNotification(childConvId: string, parentConvId: string): PendingSubagentNotification | null {
+  ensureLoaded();
+  const record = [...notifications.values()].find((candidate) =>
+    candidate.childConvId === childConvId && candidate.parentConvId === parentConvId && candidate.state === "running");
+  return record ? { ...record } : null;
 }
 
 /** Send a child's held notices: nothing it waited on is left to wake it. */
@@ -411,9 +527,13 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
   ensureLoaded();
   let changed = false;
   for (const record of notifications.values()) {
-    if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running" || record.asked) continue;
+    if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running") continue;
+    // A legacy record asked once is asked; under contract 2 each question resets the report.
+    if (record.asked && (record.contract !== 2 || !record.reported)) continue;
     if (messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
-    notifications.set(record.id, { ...record, asked: true, updatedAt: Date.now() });
+    // Contract 2: the question needs an answer, even if the turn reported before it came.
+    const owes = record.contract === 2 ? { owesReport: true, reported: false } : {};
+    notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });
     changed = true;
   }
   if (changed) save();

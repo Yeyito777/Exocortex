@@ -1,7 +1,8 @@
 /**
- * Owner chat (docs/owner-chat.md): in a top-level conversation every turn's
+ * Owner chat (docs/owner-chat.md): in every non-app conversation each turn's
  * final response is its work log (no unread, no ping), and the agent talks to
- * the owner only with send_user_message and react_to_message. This module
+ * the owner only with send_user_message and react_to_message (a subagent only
+ * in his turns; it reports to its parent with exo message). This module
  * decides which conversations qualify and whether his message still waits,
  * gives his messages their chat ids, resolves replies and reactions, tracks
  * whether he is at a terminal, and runs the push command that carries a
@@ -29,20 +30,35 @@ export function ownerChatEnabled(): boolean {
 }
 
 /**
- * A conversation whose turns split into replies and quiet work, and whose
- * model gets send_user_message: a top-level conversation that is not an app's.
- * A subagent's final response is its report to its parent; an app reads final
- * responses through the app API. Both stay as they were.
+ * A conversation whose turns are quiet work logs and whose model gets
+ * send_user_message: every conversation that is not an app's. A subagent's
+ * final text is a work log too: it reports to its parent with exo message,
+ * and talks to the owner only in turns he started (ownerMaySend). An app
+ * reads final responses through the app API and stays as it was.
  */
 export function qualifiesForOwnerChat(convId: string, conv: Pick<Conversation, "subagentPolicy"> | null | undefined): boolean {
   if (!conv || !ownerChatEnabled()) return false;
-  return ownerChatShape(convId, conv.subagentPolicy?.parentConversationId);
+  return ownerChatShape(convId);
 }
 
 /** qualifiesForOwnerChat without the config read, for callers that hold it. */
-export function ownerChatShape(convId: string, parentConversationId: string | null | undefined): boolean {
-  return !parentConversationId && !isAppConversation(convId);
+export function ownerChatShape(convId: string): boolean {
+  return !isAppConversation(convId);
 }
+
+/**
+ * Whether the agent may message (or react to) the owner now. A top-level
+ * conversation may in any turn. A subagent may only answer him in
+ * conversation: in a turn his typed message started or joined, so a dozen
+ * agents never ping his phone with their own news; everything else goes to
+ * its parent.
+ */
+export function ownerMaySend(conv: Pick<Conversation, "subagentPolicy">, ownerInTurn: boolean): boolean {
+  return !conv.subagentPolicy || ownerInTurn;
+}
+
+/** What send_user_message and react_to_message answer in a subagent's turn he isn't part of. */
+export const SUBAGENT_OWNER_REFUSAL = "Nothing was sent: the user isn't talking to you in this turn. Your final text is a private work log; report to your parent with exo message {conversation: \"parent\", text}.";
 
 function storedText(message: StoredMessage): string {
   if (typeof message.content === "string") return message.content;

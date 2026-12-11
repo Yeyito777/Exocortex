@@ -26,7 +26,7 @@ export const exo: Tool = {
       message: {
         type: "object",
         properties: {
-          conversation: { type: "string", description: "Exact conversation ID; never the current conversation. A subagent may message its parent, its children, its siblings and agents in its project folder." },
+          conversation: { type: "string", description: "Exact conversation ID, or \"parent\" for your own parent; never the current conversation. A subagent may message its parent, its children, its siblings and agents in its project folder." },
           text: { type: "string", description: "Message, delivered as a prompt from you." },
           delivery: { type: "string", enum: ["now", "after_turn"], description: "now (default): join an active turn at its next tool boundary. after_turn: start a new turn once the active one ends. Either starts a turn on an idle conversation." },
         },
@@ -59,6 +59,7 @@ export const exo: Tool = {
     if (!context?.exocortex) {
       return { output: "The native Exocortex runtime is unavailable in this tool context.", isError: true };
     }
-    return context.exocortex.execute(input, context.conversationId, signal, context.subagentMaxDepth);
+    return context.exocortex.execute(input, context.conversationId, signal, context.subagentMaxDepth,
+      context.addAgentMessage ? (text, info) => context.addAgentMessage!(text, info, context.toolCallId) : undefined);
   },
 };

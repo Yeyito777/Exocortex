@@ -2633,7 +2633,7 @@ describe("handler subagent completion delivery", () => {
     expect(server.broadcast).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_updated", summary: expect.objectContaining({ folderId: subagents.id }) }));
   });
 
-  test("native exo message: a streaming target takes it from the durable queue once idle; an idle one starts and reports back", async () => {
+  test("native exo message: a streaming target takes it from the durable queue once idle; an idle one is asked, and silence is reported", async () => {
     const parentId = mkId("exo-message-parent");
     const targetId = mkId("exo-message-target");
     create(parentId, "openai", "gpt-6-astra");
@@ -2665,12 +2665,15 @@ describe("handler subagent completion delivery", () => {
       const delivered = JSON.parse((await runtime.execute({ message: { conversation: targetId, text: "while idle" } }, parentId)).output);
       expect(delivered).toMatchObject({ status: "delivered", target_status: "idle" });
       expect(sendsTo(targetId)).toHaveLength(2);
-      expect(sendsTo(targetId)[1][4]).toBe("while idle");
+      expect(sendsTo(targetId)[1][4]).toStartWith(`[message from exo:${parentId}`);
+      expect(sendsTo(targetId)[1][4]).toEndWith("\n\nwhile idle");
       expect(sendsTo(targetId)[1][8]).toEqual({ subagentMaxDepth: null, automation: { kind: "exo_send", sourceId: parentId } });
       await new Promise(resolve => setTimeout(resolve, 50));
-      // The reply reaches the caller as a completion notification.
+      // Its turn ended without answering by message: the caller hears so.
       expect(sendsTo(parentId).at(-1)?.[8]).toMatchObject({ automation: { kind: "subagent_completion", sourceId: targetId } });
-      expect(listPendingSubagentNotifications({ childConvId: targetId })[0]?.text).toContain("Task: while idle");
+      const notice = listPendingSubagentNotifications({ childConvId: targetId })[0]?.text;
+      expect(notice).toStartWith(`[notification] Conversation finished without a reply: exo:${targetId}`);
+      expect(notice).toContain("Task: while idle");
     } finally {
       setQueuePumpDelayForTest(null);
       for (const entry of [...getQueuedMessages(targetId), ...getQueuedMessages(parentId)]) removeQueuedMessageById(entry.id);
@@ -2756,7 +2759,7 @@ describe("handler subagent completion delivery", () => {
 
   // A grandchild reports to its own parent. If that child already reported its
   // task, the turn the notification starts is relayed to the child's parent.
-  test("a grandchild's late completion wakes its parent, whose reply is relayed up", async () => {
+  test("a grandchild's late completion wakes its parent; that turn owes nothing, so nothing goes up", async () => {
     const topId = mkId("relay-top");
     const childId = mkId("relay-child");
     const grandchildId = mkId("relay-grandchild");
@@ -2791,9 +2794,8 @@ describe("handler subagent completion delivery", () => {
       // The orchestrator completes the child's notifications when its turn ends.
       runtime.complete(childId, makeAssistantOutcome({ blocks: [{ type: "text", text: "merged the grandchild's fix" }] as never }));
       await Promise.resolve();
-      expect(sendsTo(topId)).toHaveLength(1);
-      expect(sendsTo(topId)[0][4]).toContain(`exo:${childId}`);
-      expect(sendsTo(topId)[0][4]).toContain("merged the grandchild's fix");
+      expect(sendsTo(topId)).toHaveLength(0);
+      expect(listPendingSubagentNotifications({ childConvId: childId })).toEqual([]);
       expect(getConversationActivityCounts(topId).subagentCount).toBe(0);
 
       // A child started with detach:true still hears from its own subagent, but nothing goes up.
@@ -2895,22 +2897,20 @@ describe("handler subagent completion delivery", () => {
       setBackgroundTaskActive(childId, "build", true, { title: "make build", startedAt: Date.now() });
       runtime.complete(childId, done);
       const [working] = getQueuedMessages(topId);
-      expect(working.text).toStartWith(`[notification] Subagent replied (still working): exo:${childId}`);
-      expect(working.text).toContain("Still waiting on: 1 background task (make build).");
+      expect(working.text).toStartWith(`[notification] Subagent finished without a report: exo:${childId}`);
+      expect(working.text).toContain("(still waiting on: 1 background task (make build))");
       expect(working.automation).toEqual({ kind: "subagent_completion", sourceId: childId });
 
+      // The task's notice went out; the build's completion wakes a turn that owes nothing.
       setBackgroundTaskActive(childId, "build", false);
       runtime.relayFollowUp!(childId, { kind: "background_task_completion", sourceId: "build" }, "[build done]", 2);
       runtime.complete(childId, done);
-      const final = getQueuedMessages(topId)[1];
-      expect(final.text).toStartWith(`[notification] Subagent completed: exo:${childId}`);
-      expect(final.text).toContain("Woken by: one of its background tasks finishing");
-      expect(final.text).not.toContain("Still waiting on");
+      expect(getQueuedMessages(topId)).toHaveLength(1);
 
       runtime.relayFollowUp!(childId, { kind: "exo_send", sourceId: "sibling" }, "please redo it", 3);
       expect(getConversationActivityCounts(topId).subagentCount).toBe(1);
       runtime.complete(childId, { ok: false, aborted: true, blocks: [] });
-      const stopped = getQueuedMessages(topId)[2];
+      const stopped = getQueuedMessages(topId)[1];
       expect(stopped.text).toStartWith(`[notification] Subagent stopped: exo:${childId}`);
       // Stopped, not vanished: the notice replaces its Tasks entry.
       expect(getConversationActivityCounts(topId).subagentCount).toBe(0);
@@ -2919,8 +2919,8 @@ describe("handler subagent completion delivery", () => {
       runtime.relayFollowUp!(childId, { kind: "exo_send", sourceId: "sibling" }, "one more", 4);
       beginDaemonShutdown("stop");
       runtime.complete(childId, { ok: false, aborted: true, blocks: [] });
-      expect(getQueuedMessages(topId)).toHaveLength(3);
-      expect(listPendingSubagentNotifications({ childConvId: childId })).toHaveLength(3);
+      expect(getQueuedMessages(topId)).toHaveLength(2);
+      expect(listPendingSubagentNotifications({ childConvId: childId })).toHaveLength(2);
       expect(listPendingSubagentNotifications({ childConvId: childId, state: "running" })).toEqual([]);
     } finally {
       resetDaemonShutdownModeForTest();

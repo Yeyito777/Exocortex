@@ -3040,12 +3040,11 @@ export function hasRunningTurn(id: string): boolean {
 }
 
 /**
- * For a top-level conversation, whether a conversation is one of its
- * subagents (folded clients show no row for their messages); undefined for a
- * subagent, whose parent's messages are its prompts.
+ * Whether a conversation is one of this one's subagents (folded clients show
+ * no row for their messages). A subagent has subagents too; its parent's
+ * messages are its prompts and stay rows.
  */
 export function ownSubagentTest(id: string): ((senderId: string) => boolean) | undefined {
-  if (parentConversationIdOf(id) !== null) return undefined;
   return (senderId) => parentConversationIdOf(senderId) === id;
 }
 
@@ -3055,13 +3054,13 @@ function parentConversationIdOf(id: string): string | null {
   return summaries.get(id)?.parentConversationId ?? null;
 }
 
-/** Whether a conversation has an owner chat's shape (top level, not an app), read without loading it. */
+/** Whether a conversation has an owner chat's shape (not an app's), read without loading it. */
 export function hasOwnerChatShape(id: string): boolean {
-  return hasConversation(id) && ownerChatShape(id, parentConversationIdOf(id));
+  return hasConversation(id) && ownerChatShape(id);
 }
 
 function ownerChatSummaryField(id: string, enabled: boolean): { ownerChat?: true } {
-  return enabled && ownerChatShape(id, parentConversationIdOf(id)) ? { ownerChat: true } : {};
+  return enabled && ownerChatShape(id) ? { ownerChat: true } : {};
 }
 
 function pendingModelSummaryField(id: string): { pendingModel?: PendingModelSelection } {

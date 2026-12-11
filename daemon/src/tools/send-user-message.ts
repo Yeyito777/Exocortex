@@ -7,7 +7,8 @@
  * the configured push command while he is away from every terminal (his
  * phone).
  * The orchestrator does the delivery (ToolExecutionContext.sendUserMessage); a
- * conversation that doesn't talk to him (a subagent, an app) has none.
+ * conversation that doesn't talk to him (an app) has none, and a subagent's
+ * turn he isn't part of is refused (owner-chat.ts ownerMaySend).
  */
 
 import type { ImageRef } from "../messages";
@@ -78,7 +79,7 @@ export const sendUserMessage: Tool = {
     }
     if (!context?.sendUserMessage) {
       return {
-        output: "Nothing was sent: this conversation doesn't talk to the user directly. As a subagent, your final response is your report to your parent conversation; use exo message to reach it sooner.",
+        output: "Nothing was sent: this conversation doesn't talk to the user directly.",
         isError: true,
       };
     }
@@ -112,6 +113,7 @@ export const sendUserMessage: Tool = {
       ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}),
       ...(typeof replyTo === "string" ? { replyTo: chatIdArgument(replyTo) } : {}),
     });
+    if ("refused" in sent) return { output: sent.refused, isError: true };
     if ("unknownTarget" in sent) return { output: unknownTargetText(sent.unknownTarget), isError: true };
     return { output: receipt(sent), isError: false };
   },

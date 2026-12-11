@@ -9,9 +9,9 @@ import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/message
  */
 
 import { log } from "./log";
-import { findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
-import type { OutgoingReaction, OutgoingUserMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
-import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
+import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
+import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
+import { AGENT_MESSAGE_KIND, REACTION_KIND, SENT_MESSAGE_KIND, type AgentMessageInfo, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { planCodexPrompt } from "./providers/openai/codex/prompt";
@@ -732,6 +732,9 @@ async function orchestrateAdmittedAssistantTurn(
   // ── Start stream and broadcast initial state ──────────────────────
 
   let acceptedUserMessage: StoredMessage | null = null;
+  // His typed message started or joined this turn (or the replayed turn was
+  // his): a subagent may talk to him only then (owner-chat.ts ownerMaySend).
+  let ownerInTurn = false;
   let admittedText = userMessage?.text ?? "";
   let admittedImages = userMessage?.images;
   let admittedReplyTo = options.replyTo;
@@ -800,6 +803,7 @@ async function orchestrateAdmittedAssistantTurn(
     if (automation) {
       if (!options.replyAwaited) getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
     } else {
+      ownerInTurn = true;
       convStore.noteOwnerTurnInChain(convId);
       getSubagentNotificationRuntime(server)?.trackOwnerTurn?.(convId, startedAt);
     }
@@ -812,6 +816,7 @@ async function orchestrateAdmittedAssistantTurn(
     // its latest prompt started: the owner waits on it if they wrote that prompt.
     const resumedPrompt = manualCompaction ? undefined : conv.messages.findLast(isRealUserMessage);
     if (resumedPrompt && !resumedPrompt.metadata?.automation) {
+      ownerInTurn = true;
       convStore.noteOwnerTurnInChain(convId);
       getSubagentNotificationRuntime(server)?.trackOwnerTurn?.(convId, resumedPrompt.metadata?.startedAt ?? startedAt);
     }
@@ -1207,6 +1212,7 @@ async function orchestrateAdmittedAssistantTurn(
       sendUserMessage: (message) => deliverUserMessage(message),
       reactToMessage: (reaction) => reactToOwnerMessage(reaction),
     } : {}),
+    addAgentMessage: (text, info, toolCallId) => addAgentMessageEntry(text, info, toolCallId),
     registerBackgrounder: (backgrounder) => {
       if (!backgrounder) {
         convStore.clearActiveToolBackgrounder(convId);
@@ -1277,7 +1283,8 @@ async function orchestrateAdmittedAssistantTurn(
    * and while he is away from every terminal the push command takes it to
    * his phone (owner-chat.ts).
    */
-  const deliverUserMessage = async (message: OutgoingUserMessage): Promise<SentUserMessage | UnknownChatTarget> => {
+  const deliverUserMessage = async (message: OutgoingUserMessage): Promise<SentUserMessage | UnknownChatTarget | RefusedOwnerMessage> => {
+    if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
     const target = message.replyTo !== undefined ? findChatTarget(transcriptSoFar(), message.replyTo) : null;
     if (message.replyTo !== undefined && !target) return { unknownTarget: message.replyTo };
     const id = chatMessageId();
@@ -1309,8 +1316,22 @@ async function orchestrateAdmittedAssistantTurn(
     log("info", `orchestrator: ${convId} sent the owner a message ${id} (${route}${target ? `, reply to ${target.id}` : ""}${pushError ? `, push failed: ${pushError}` : ""})`);
     return { route, id, ...(pushError ? { pushError } : {}) };
   };
+  /**
+   * exo message to its parent (or a conversation that asked it): a
+   * display-only agent_message entry, shown in its own chat as `→ parent`.
+   * Not a message to the owner: it marks nothing unread and never pings.
+   */
+  const addAgentMessageEntry = (text: string, info: AgentMessageInfo, toolCallId: string | undefined): void => {
+    const now = Date.now();
+    addOwnerChatEntry(text, {
+      ...createMessageMetadata(now, liveConv.model, { endedAt: now }),
+      kind: AGENT_MESSAGE_KIND,
+      agentMessage: info,
+    }, toolCallId, false);
+  };
   /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed, marks nothing unread and doesn't ping. */
-  const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget> => {
+  const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget | RefusedOwnerMessage> => {
+    if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
     const target = findChatTarget(transcriptSoFar(), reaction.messageId, true);
     if (!target) return { unknownTarget: reaction.messageId };
     const now = Date.now();
@@ -2009,6 +2030,7 @@ async function orchestrateAdmittedAssistantTurn(
       // what follows it. The work timer runs on; the prompt arrived mid-turn.
       if (latestHuman) {
         lastCanonicalTurnAssistant = null;
+        ownerInTurn = true;
         convStore.noteOwnerTurnInChain(convId);
         getSubagentNotificationRuntime(server)?.trackOwnerTurn?.(convId, latestHuman.metadata?.startedAt ?? Date.now());
       }

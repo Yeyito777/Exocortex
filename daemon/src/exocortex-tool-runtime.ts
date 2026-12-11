@@ -3,7 +3,12 @@ import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
 import { listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
-import { acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications } from "./subagent-notifications";
+import {
+  acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
+  markSubagentNotificationsReported, runningSubagentNotification,
+} from "./subagent-notifications";
+import { agentMessageHeader, type AgentMessageRelation } from "@exocortex/shared/messages";
+import { isRealUserMessage } from "./messages";
 import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
@@ -134,6 +139,23 @@ function peerRelation(caller: Pick<Conversation, "id" | "subagentPolicy">, targe
 function conversationLabel(id: string): string {
   const title = convStore.getIndexedSummary(id)?.title?.replace(/\s+/g, " ").trim();
   return title ? `exo:${id} (${title.slice(0, 80)})` : `exo:${id}`;
+}
+
+/**
+ * What woke the caller's current turn, as its parent reads it in the header of
+ * a report: the reporting record's trigger, else its task (or the parent's
+ * message); a turn the owner started is "the user talking to it".
+ */
+function reportWokenBy(caller: Pick<Conversation, "id" | "messages">, parentId: string): string | undefined {
+  const record = runningSubagentNotification(caller.id, parentId);
+  if (record) return record.trigger ?? (record.asked ? "your message" : "its task");
+  const prompt = caller.messages.findLast(isRealUserMessage);
+  return prompt && !prompt.metadata?.automation ? "the user talking to it" : undefined;
+}
+
+/** A message to an idle conversation the caller doesn't parent: who asks, and how it answers. */
+function askHeader(senderId: string): string {
+  return `[message from ${conversationLabel(senderId)}; it waits for your answer: reply with exo message {conversation: "${senderId}"}. Your final text is a private work log it does not see.]`;
 }
 
 /** The first line of a peer's message: who sent it, so the receiver can answer. */
@@ -285,7 +307,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (const item of moved) {
       // One mid-turn hears now; an idle one is told at its next turn (turn notice and Delegation section).
       if (convStore.isStreaming(item.id)) {
-        queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Your final reply reports to it, and exo message to it reaches it.`, callerId);
+        queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`, callerId);
       }
     }
     if (toId !== callerId) {
@@ -310,7 +332,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   };
 
   const runtime: ExocortexToolRuntime = {
-    async execute(input, parentId, signal, callerMaxDepth) {
+    async execute(input, parentId, signal, callerMaxDepth, onAgentMessage) {
       try {
         validateCommandArgs(exo.inputSchema, input, "exo");
         const spawning = input.subagent !== undefined;
@@ -365,11 +387,16 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
 
         if (input.message !== undefined) {
           const message = input.message as { conversation: string; text: string; delivery?: "now" | "after_turn" };
-          const convId = message.conversation.trim();
+          const named = message.conversation.trim();
           const text = message.text.trim();
-          if (!convId) throw new Error("message requires an exact conversation ID.");
+          if (!named) throw new Error("message requires an exact conversation ID.");
           if (!text) throw new Error("message requires non-empty text.");
           if (!parentId || !parent) throw new Error("message requires an active conversation.");
+          // "parent": the caller's own parent.
+          if (named === "parent" && !parent.subagentPolicy?.parentConversationId) {
+            throw new Error("You have no parent conversation: this is a top-level conversation. To reach the user, use send_user_message.");
+          }
+          const convId: string = named === "parent" ? parent.subagentPolicy!.parentConversationId! : named;
           if (convId === parentId) throw new Error("Cannot message the conversation currently executing this tool.");
           const target = convStore.getPolicyMetadata(convId);
           if (!target) throw new Error(`Conversation ${convId} not found`);
@@ -384,7 +411,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           }
           const delivery = message.delivery ?? "now";
           const automation: UserMessageAutomation = { kind: "exo_send", sourceId: parentId };
-          if (toOwnParent || peer) {
+          // Answering a conversation that asked this one something (its turn reports to it).
+          const replying = !toOwnParent && !toOwnChild && !peer && runningSubagentNotification(parentId, convId) !== null;
+          if (toOwnParent || peer || replying) {
             // A report up or a note to a peer, labelled with its sender. It asks
             // for no reply: nothing reports the receiver's turn back to the
             // sender, so the two cannot ping-pong. An idle receiver starts a turn
@@ -393,20 +422,29 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             const streaming = convStore.isStreaming(convId);
             const timing = streaming && delivery === "after_turn" && convStore.getActiveBackgroundableToolName(convId) !== "chrono"
               ? "message-end" : "next-turn";
-            const body = peer ? `${peerMessageHeader(parentId, peer)}\n\n${text}` : text;
-            const entry = convStore.pushQueuedMessage(convId, body, timing, undefined, target.subagentMaxDepth ?? null,
+            const relation: AgentMessageRelation | null = toOwnParent ? "parent" : replying ? "reply" : null;
+            const header = peer ? peerMessageHeader(parentId, peer)
+              : agentMessageHeader({
+                from: parentId,
+                title: convStore.getIndexedSummary(parentId)?.title,
+                relation: relation!,
+                ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
+              });
+            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
             if (streaming && timing === "next-turn") convStore.steerActiveTurn(convId);
-            const whom = peer ? "it" : "your parent";
+            // A report or an answer pays what this turn owes the receiver.
+            markSubagentNotificationsReported(parentId, convId);
+            if (relation) onAgentMessage?.(text, { to: convId, relation });
+            const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: streaming ? "streaming" : "idle",
               delivers: !streaming ? `starts a turn in ${whom} now`
-                : timing === "next-turn" ? `at ${peer ? "its" : "your parent's"} next tool boundary` : `as a new turn after ${peer ? "its" : "your parent's"} active one ends`,
-              note: peer
-                ? "No reply is requested, and none comes back automatically; it can answer with exo message."
-                : "No reply is requested. Your final reply still reports to your parent when your turn ends; don't repeat it here.",
+                : timing === "next-turn" ? `at ${toOwnParent ? "your parent's" : "its"} next tool boundary` : `as a new turn after ${toOwnParent ? "your parent's" : "its"} active one ends`,
+              note: "No reply is requested, and none comes back automatically.",
             });
           }
+          markSubagentNotificationsReported(parentId, convId);
           if (convStore.isStreaming(convId)) {
             // The same durable queue as a prompt queued in the TUI or by `exo queue`.
             // A turn only sleeping or waiting in chrono takes it now either way.
@@ -421,7 +459,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             });
           }
           // An idle conversation starts its turn now, as a subagent does, and
-          // the reply is reported back to the caller when that turn ends.
+          // it answers the caller by message; the caller hears if that turn ends without one.
           if (!(deps.hasCredentials ?? hasConfiguredCredentials)(target.provider)) throw new Error(`Not authenticated for provider ${target.provider}`);
           const blocked = deps.cannotStart?.(target.provider);
           if (blocked) throw new Error(blocked);
@@ -436,8 +474,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
               .some(record => record.parentConvId === parentId);
           // A follow-up notice names what woke the child, as a queued message's does.
           // Its reply answers this caller, so it reports even if the child is still working.
-          if (!continuesSleepingTask) deps.beginParentNotification?.({ convId: parentId }, convId, text, startedAt, maxDepth, ownChild,
+          // A conversation it doesn't parent learns who asks and how to answer; a child knows its parent.
+          const prompt = ownChild ? text : `${askHeader(parentId)}\n\n${text}`;
+          if (!continuesSleepingTask) deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
             ownChild ? "your message" : undefined, true);
+          else markSubagentNotificationsAsked(convId, parentId);
           const title = convStore.subagentTaskTitle(convId) || "Subagent task";
           if (ownChild) track(parentId, convId, true, { title, startedAt });
           let finished = false;
@@ -447,11 +488,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             finished = true;
             if (ownChild) track(parentId, convId, false);
             if (deps.completeParentNotification) deps.completeParentNotification(convId, outcome);
-            else deps.notifyParent?.(parentId, convId, text, outcome);
+            else deps.notifyParent?.(parentId, convId, prompt, outcome);
           };
           // Admission is synchronous, so no other turn can start in between.
           let turn: Promise<AssistantTurnOutcome>;
-          try { turn = deps.runTurn(convId, text, maxDepth, startedAt, automation); }
+          try { turn = deps.runTurn(convId, prompt, maxDepth, startedAt, automation); }
           catch (error) { turn = Promise.reject(error); }
           void turn.then(finish).catch(error => {
             log("error", `exo message to ${convId} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -460,7 +501,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           });
           return result({
             conversation_id: convId, status: "delivered", target_status: "idle",
-            delivers: "started a new turn now; its reply is reported to you when it ends",
+            delivers: ownChild
+              ? "started a new turn now; it answers with a message to you, and you hear if it ends without one"
+              : "started a new turn now; it is asked to answer with exo message, and you hear if it ends without one",
           });
         }
 

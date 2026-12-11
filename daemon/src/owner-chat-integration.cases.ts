@@ -137,21 +137,50 @@ test("a turn that fails keeps its error with the turn's times, so the chat can s
   expect(finished[0].ownerTurnFailed).toBeUndefined();
 });
 
-test("subagents keep their final response as the report: no stamp, no tool", async () => {
+test("a subagent's final text is a work log too, and it is offered the tools (for his turns)", async () => {
   const parent = newConversation("parent");
   const child = newConversation("child");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
   const seen: { tools?: string[][] } = {};
-  await turn(child, "task from parent", [reply("Report: done.")], { automation: { kind: "exo_send", sourceId: parent }, seen });
-  expect(lastAssistant(child)?.metadata?.ownerReply).toBeUndefined();
-  expect(seen.tools?.[0]).not.toContain("send_user_message");
-
-  const top: { tools?: string[][] } = {};
-  await turn(parent, "hello", [reply("hi")], { seen: top });
-  expect(top.tools?.[0]).toContain("send_user_message");
+  await turn(child, "task from parent", [reply("Did the work.")], { automation: { kind: "exo_send", sourceId: parent }, seen });
+  expect(lastAssistant(child)?.metadata?.ownerReply).toBe(false);
+  expect(seen.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
 });
 
-test("a subagent that calls send_user_message anyway is refused", async () => {
+test("in a subagent, his own turn talks to him like top level: id, message, reaction, push when away", async () => {
+  const parent = newConversation("parent-owner");
+  const child = newConversation("child-owner");
+  conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
+  const pushed: string[] = [];
+  setPushRunnerForTest(async (_command, request) => { pushed.push(request.message); return { ok: true }; });
+  const seen: { messages?: any[][] } = {};
+  await turn(child, "how far along are you?", [reply("ok")], { seen });
+  const his = conversations.get(child)!.messages.findLast(message => message.role === "user")!;
+  const id = his.metadata?.messageId;
+  expect(id).toBeString();
+  mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
+  writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { push: { command: ["discord", "send", "123"] } } }));
+  try {
+    await turn(child, "and the tests?", [
+      toolRound("r1", "react_to_message", { message_id: id, emoji: "👍" }),
+      toolRound("m1", "send_user_message", { message: "Two lanes left; tests pass." }),
+      reply("Answered him."),
+    ]);
+    // A quiet turn of the same subagent may not reach him at all.
+    await turn(child, "task from parent", [toolRound("m2", "send_user_message", { message: "fyi" }), reply("done")],
+      { automation: { kind: "exo_send", sourceId: parent } });
+  } finally {
+    rmSync(exocortexConfigPath(), { force: true });
+  }
+  const transcript = conversations.get(child)!.messages;
+  expect(transcript.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND).map(message => message.content)).toEqual(["Two lanes left; tests pass."]);
+  expect(transcript.some(message => message.metadata?.kind === REACTION_KIND)).toBe(true);
+  expect(lastAssistant(child)?.metadata?.ownerReply).toBe(false);
+  // Only what answers him reaches his phone, under the subagent's own title.
+  expect(pushed).toEqual(["Two lanes left; tests pass."]);
+});
+
+test("a subagent that calls send_user_message outside his turns is refused, pointed at its parent", async () => {
   const parent = newConversation("parent-refuse");
   const child = newConversation("child-refuse");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
@@ -161,6 +190,10 @@ test("a subagent that calls send_user_message anyway is refused", async () => {
   const result = transcript.flatMap(message => Array.isArray(message.content) ? message.content : [])
     .find(block => block.type === "tool_result" && block.tool_use_id === "m1") as { is_error?: boolean } | undefined;
   expect(result?.is_error).toBe(true);
+  const output = transcript.flatMap(message => Array.isArray(message.content) ? message.content : [])
+    .find(block => block.type === "tool_result" && block.tool_use_id === "m1") as { content?: unknown } | undefined;
+  expect(JSON.stringify(output?.content)).toContain("the user isn't talking to you in this turn");
+  expect(JSON.stringify(output?.content)).toContain('exo message {conversation: \\"parent\\"');
 });
 
 test("send_user_message from a quiet turn: a sent entry, unread, a ping event, and the route in the receipt", async () => {
@@ -239,15 +272,15 @@ test("away with a push that fails: kept in the chat and marked, so it doesn't re
   expect(sent).toEqual({ route: "chat", id: expect.any(String), pushFailed: true });
 });
 
-test("summaries say which conversations show as a chat: top-level ones, while owner chat is on", () => {
+test("summaries say which conversations show as a chat: every non-app one, while owner chat is on", () => {
   const parent = newConversation("summary-parent");
   const child = newConversation("summary-child");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
   expect(conversations.getSummary(parent)?.ownerChat).toBe(true);
-  expect(conversations.getSummary(child)?.ownerChat).toBeUndefined();
+  expect(conversations.getSummary(child)?.ownerChat).toBe(true);
   const listed = new Map(conversations.listSummaries().map(summary => [summary.id, summary]));
   expect(listed.get(parent)?.ownerChat).toBe(true);
-  expect(listed.get(child)?.ownerChat).toBeUndefined();
+  expect(listed.get(child)?.ownerChat).toBe(true);
 
   mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
   writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { enabled: false } }));
@@ -460,7 +493,7 @@ test("his WhatsApp /ai relay is a notification, not a chat message: answered on 
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
 });
 
-test("react_to_message is offered where send_user_message is, and only there", async () => {
+test("react_to_message is offered where send_user_message is", async () => {
   const parent = newConversation("tools-parent");
   const child = newConversation("tools-child");
   conversations.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "" });
@@ -469,7 +502,7 @@ test("react_to_message is offered where send_user_message is, and only there", a
   await turn(parent, "hello", [reply("hi")], { seen: top });
   await turn(child, "task", [reply("done")], { automation: { kind: "exo_send", sourceId: parent }, seen: sub });
   expect(top.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
-  expect(sub.tools?.[0]).not.toContain("react_to_message");
+  expect(sub.tools?.[0]).toEqual(expect.arrayContaining(["send_user_message", "react_to_message"]));
 });
 
 // ── His replies (r on a chat message) ──────────────────────────────

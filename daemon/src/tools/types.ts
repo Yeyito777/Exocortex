@@ -27,6 +27,8 @@ export interface ExocortexToolRuntime {
     signal?: AbortSignal,
     /** Remaining nesting budget for the active turn; null/undefined is a root turn. */
     subagentMaxDepth?: number | null,
+    /** The caller sent its parent (or a conversation that asked it) a message: record it in its transcript. */
+    onAgentMessage?: (text: string, info: import("@exocortex/shared/messages").AgentMessageInfo) => void,
   ): Promise<ToolResult>;
 }
 
@@ -99,17 +101,28 @@ export interface ToolExecutionContext {
   /** Register the currently executing tool as user-backgroundable. */
   registerBackgrounder?: (backgrounder: ActiveToolBackgrounder | null) => void;
   /**
-   * Show a message to the owner (send_user_message). Present only in a turn of
-   * a conversation that talks to him (owner-chat.ts qualifiesForOwnerChat).
+   * Show a message to the owner (send_user_message). Present in every turn of
+   * a conversation that talks to him (owner-chat.ts qualifiesForOwnerChat); a
+   * subagent's turn he isn't part of refuses (ownerMaySend).
    */
-  sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage | UnknownChatTarget>;
+  sendUserMessage?: (message: OutgoingUserMessage) => Promise<SentUserMessage | UnknownChatTarget | RefusedOwnerMessage>;
+  /**
+   * Record an exo message this conversation sent its parent (or a conversation
+   * that asked it): a display-only agent_message entry after the call.
+   */
+  addAgentMessage?: (text: string, info: import("@exocortex/shared/messages").AgentMessageInfo, toolCallId?: string) => void;
   /** React to one of the owner's messages (react_to_message); present with sendUserMessage. */
-  reactToMessage?: (reaction: OutgoingReaction) => Promise<SentReaction | UnknownChatTarget>;
+  reactToMessage?: (reaction: OutgoingReaction) => Promise<SentReaction | UnknownChatTarget | RefusedOwnerMessage>;
 }
 
 /** reply_to or message_id names no message here. */
 export interface UnknownChatTarget {
   unknownTarget: string;
+}
+
+/** Nothing was sent: this turn may not talk to the owner (a subagent's turn he isn't part of). */
+export interface RefusedOwnerMessage {
+  refused: string;
 }
 
 export interface OutgoingReaction {

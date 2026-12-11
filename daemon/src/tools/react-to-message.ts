@@ -39,11 +39,12 @@ export const reactToMessage: Tool = {
     if (!isSingleEmoji(emoji)) return { output: "Nothing was sent: emoji must be one emoji.", isError: true };
     if (!context?.reactToMessage) {
       return {
-        output: "Nothing was sent: this conversation doesn't talk to the user directly. As a subagent, your final response is your report to your parent conversation; use exo message to reach it sooner.",
+        output: "Nothing was sent: this conversation doesn't talk to the user directly.",
         isError: true,
       };
     }
     const reacted = await context.reactToMessage({ messageId: id, emoji, ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}) });
+    if ("refused" in reacted) return { output: reacted.refused, isError: true };
     if ("unknownTarget" in reacted) return { output: unknownTargetText(reacted.unknownTarget), isError: true };
     return { output: `Reacted ${emoji} to their message.`, isError: false };
   },
