@@ -2233,7 +2233,7 @@ describe("chat order: his queued messages before what the agent sent after them"
   function burst(): RenderState {
     const state = chatState();
     state.messages = [
-      { ...typed("why is it broken", "a1b2c"), metadata: { ...meta(T), endedAt: T, tokens: 0, messageId: "a1b2c" } },
+      { ...typed("why is it broken", "a1b2c"), metadata: { ...meta(T), endedAt: T, tokens: 0, messageId: "a1b2c" } } as Message,
       work(T),
       sentAt("On it: the build broke.", T + 50_000),
       work(T),
@@ -2314,7 +2314,7 @@ describe("chat order: his queued messages before what the agent sent after them"
     state.queuePrompt!.fromChat = true;
     const queued = confirmQueueMessage(state);
     if (queued.action !== "queue") throw new Error("not queued");
-    const queuedAt = state.queuedMessages[0]!.createdAt;
+    const queuedAt = state.queuedMessages[0]!.createdAt!;
     state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: {}, summary: "" });
     handleSystemMessage({ type: "system_message", convId: state.convId!, text: "On it: the build broke.", color: "muted", metadata: { ...meta(queuedAt + 1), endedAt: queuedAt + 1, kind: "sent_message", sent: { route: "terminal", id: "l9lxp" } } }, state);
     const live = (texts: string[]) => {
