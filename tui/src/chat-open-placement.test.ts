@@ -61,12 +61,11 @@ describe("opening a chat", () => {
     expect(rowOf(state, "About $2,319.")).toBe(first);
   });
 
-  test("a whole chat shorter than the pane sits above the prompt too; the messages view keeps short histories at the top", () => {
+  test("a whole chat shorter than the pane starts at the top, like the messages view", () => {
     const state = chat();
     state.messages = [user("hi"), reply("hello", true)];
     renderSilently(state);
-    const height = state.layout.historyViewportRows.length;
-    expect(rowOf(state, "hello")).toBeGreaterThan(height / 2);
+    expect(rowOf(state, "hello")).toBeLessThan(8);
 
     const other = chat(false);
     other.messages = [user("hi"), reply("hello")];

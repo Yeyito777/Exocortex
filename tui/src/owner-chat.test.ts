@@ -926,7 +926,7 @@ describe("on screen", () => {
     return screen.plainRows().map(row => row.trimEnd());
   }
 
-  test("a short chat sits right above the composer, the empty rows above it", () => {
+  test("a short chat starts at the top, as in the messages view", () => {
     const state = chatState();
     state.cols = 80;
     state.rows = 30;
@@ -935,17 +935,22 @@ describe("on screen", () => {
     const rowsOnScreen = screenOf(state);
     const separator = rowsOnScreen.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
     const hello = rowsOnScreen.findIndex(row => row.includes("hello"));
-    // The reply and its metadata row end just above the composer's separator.
-    expect(rowsOnScreen[separator - 1]).toContain("GPT-6-Astra");
-    expect(hello).toBe(separator - 2);
-    // Nothing but empty rows from the header down to the exchange (and its day row).
-    const firstShown = rowsOnScreen.findIndex((row, index) => index > 1 && row !== "");
-    expect(firstShown).toBeGreaterThan(separator - 10);
+    // The exchange (and its day row) sits under the header, the empty rows below it.
+    expect(hello).toBeGreaterThan(0);
+    expect(hello).toBeLessThan(10);
+    expect(rowsOnScreen.slice(hello + 2, separator).every(row => row === "")).toBe(true);
 
-    // The messages view keeps it at the top.
+    // The messages view keeps it at the top too.
     state.showAllMessages = true;
     const messages = screenOf(state);
     expect(messages.findIndex(row => row.includes("hello"))).toBeLessThan(10);
+
+    // While older pages are still to come in, a short window sits above the composer.
+    state.showAllMessages = false;
+    state.historyHasOlder = true;
+    const loading = screenOf(state);
+    const loadingSeparator = loading.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
+    expect(loading.findIndex(row => row.includes("hello"))).toBe(loadingSeparator - 2);
   });
 
   test("scrolled up, the new-message row covers the history pane's last row", () => {
