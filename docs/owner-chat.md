@@ -309,7 +309,9 @@ Four depths, each a superset of the one before:
 - Chat view, live turn: a turn answering him shows one dim row,
   `⠋ Working · 16s` (since his message), and none of its work or streaming text: the
   reply appears when it is in. A quiet turn shows nothing, not even a blank
-  row; the sidebar's busy marker covers it. A message the turn sends him
+  row; the sidebar's busy marker covers it. Once he queues a message on it,
+  it shows the Working row at once (clock from his message), before the turn
+  takes the message; its work stays hidden. A message the turn sends him
   meanwhile goes in above the Working row, in time order with his own, where
   it stays when the turn ends (the TUI splits the live turn there, as the
   daemon stores it). His turn asleep in a long Chrono call (suspended, or
@@ -377,10 +379,10 @@ Four depths, each a superset of the one before:
   provider; with none chosen, those not signed in). Once that provider signs in
   or he switches to a signed-in model, it goes from that bubble, where he sent
   it, and the notice goes (`pendingauth.ts`).
-- A new conversation has no name until its title lands: the daemon's
-  placeholder title `pending` shows as nothing in the top bar and the sidebar
-  (`messages.ts` `isPendingTitle`). While its draft is open, nothing in the
-  sidebar list is marked current; the cursor shows again in the sidebar.
+- A new conversation shows the daemon's placeholder title `pending` in the
+  top bar and the sidebar until its title lands (owner Dec 11: a blank name
+  read as broken). While its draft is open, nothing in the sidebar list is
+  marked current; the cursor shows again in the sidebar.
 - Chat view, scrolled up: each message to him that lands below (a reply, a
   sent message, an error ending his turn: the same events that ping) is
   counted in one accent row over the bottom of the history pane,

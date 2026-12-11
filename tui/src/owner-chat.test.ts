@@ -196,6 +196,24 @@ describe("the chat view", () => {
     }
   });
 
+  test("his message queued on a quiet turn shows the Working row at once, its clock from his message; the work stays hidden", () => {
+    const state = chatState();
+    state.messages.push(user("hi"), reply("hello", true), wake("sweep"));
+    state.pendingAI = createPendingAI(Date.now() - 300_000, MODEL);
+    state.pendingAI.blocks.push({ type: "text", text: "sweeping the inbox" });
+    expect(shows(state, "Working")).toBe(false);
+    state.queuedMessages = [{ id: "q1", convId: state.convId!, text: "are you there?", timing: "next-turn", createdAt: Date.now() - 5_000 } as never];
+    const shown = rows(state);
+    expect(shown.at(-1)).toMatch(/^  . Working · [56]s$/);
+    expect(shows(state, "are you there?")).toBe(true);
+    expect(shows(state, "sweeping the inbox")).toBe(false);
+    expect(workingRowVisible(state)).toBe(true);
+    // An automated message queued there doesn't.
+    state.queuedMessages = [{ id: "auto", convId: state.convId!, text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } } as never];
+    expect(shows(state, "Working")).toBe(false);
+    expect(workingRowVisible(state)).toBe(false);
+  });
+
   test("a live quiet turn shows nothing; a reply on its way shows one dim working row and none of its work", () => {
     const state = chatState();
     state.messages.push(user("hi"), reply("hello", true), wake("sweep"));

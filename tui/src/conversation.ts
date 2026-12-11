@@ -51,8 +51,17 @@ const COMPACTION_SPINNER_INTERVAL_MS = 80;
 export function workingRowVisible(state: RenderState): boolean {
   return state.pendingAI !== null && isStreaming(state) && !state.showTurnWork && !state.showToolOutput
     && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt
-    // The chat shows nothing of a quiet turn.
-    && (!chatViewActive(state) || (liveTurnAwaitsOwner(state.messages, !state.historyHasOlder) && !chatTurnSleepsInline(state)));
+    // The chat shows nothing of a quiet turn, unless his queued message waits on it.
+    && (!chatViewActive(state) || ((liveTurnAwaitsOwner(state.messages, !state.historyHasOlder) || ownerQueuedHere(state)) && !chatTurnSleepsInline(state)));
+}
+
+/**
+ * His own message queued in the open conversation while it works: the chat
+ * shows the Working row from the moment he sends it, not only once the turn
+ * takes it (a quiet turn otherwise shows nothing).
+ */
+function ownerQueuedHere(state: RenderState): boolean {
+  return state.convId !== null && state.queuedMessages.some(qm => qm.convId === state.convId && ownerWords(qm.text, qm.automation));
 }
 
 export function compactionSpinnerText(startedAt: number, now = Date.now()): string {
@@ -1847,13 +1856,21 @@ export function buildMessageLines(
   };
   if (chatView) queued.forEach(pushSentBubble);
   // Currently streaming AI message — no margins. The chat view shows a reply on
-  // its way as one working row and nothing of a quiet turn.
-  if (state.pendingAI && !(chatView && plan.pending?.chat === "quiet")) {
+  // its way as one working row and nothing of a quiet turn; a quiet turn his
+  // queued message waits on shows the Working row (its work stays hidden).
+  const waitsOnQueue = chatView && plan.pending?.chat === "quiet" && queued.length > 0;
+  const pendingChat = waitsOnQueue ? "owner" : plan.pending?.chat;
+  // Its clock runs from his oldest queued message, as it does from his message once taken.
+  const queuedSince = waitsOnQueue ? Math.min(...queued.map(qm => qm.createdAt ?? Infinity)) : Infinity;
+  if (state.pendingAI && !(chatView && pendingChat === "quiet")) {
     const start = lines.length;
     const pendingPlan = plan.pending;
-    const chatTyping = chatView && pendingPlan?.chat === "owner";
+    const chatTyping = chatView && pendingChat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt && !(chatTyping && chatTurnSleepsInline(state))) {
-      pushChromeLine(chatTyping ? chatWorkingRow(chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata), now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      const chatMetadata = Number.isFinite(queuedSince) && state.pendingAI.metadata
+        ? { ...state.pendingAI.metadata, startedAt: queuedSince }
+        : chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata);
+      pushChromeLine(chatTyping ? chatWorkingRow(chatMetadata, now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));
