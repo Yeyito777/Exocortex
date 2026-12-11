@@ -12,6 +12,7 @@ import {
   parseScratchpad,
   renderScratchpadPanel,
   scratchpadHeaderCount,
+  scratchpadRuns,
   scratchpadOpenCount,
   toggleScratchpadExpansion,
   truncateRuns,
@@ -120,6 +121,23 @@ describe("scratchpad markdown subset", () => {
     expect(panel.lines[1]).toContain(theme.bold);
     expect(panel.lines[12]).toContain(`${theme.muted}Claude main`);
     expect(panel.lines.every(line => termWidth(stripAnsi(line)) === 50)).toBe(true);
+  });
+
+  test("~~text~~ is struck through, nested with **text** either way; an unpaired marker stays", () => {
+    expect(scratchpadRuns("~~VIC186~~ done Thu Dec 10")).toEqual([{ text: "VIC186", urgent: false, struck: true }, { text: " done Thu Dec 10", urgent: false }]);
+    expect(scratchpadRuns("~~**ECO101** final~~")).toEqual([{ text: "ECO101", urgent: true, struck: true }, { text: " final", urgent: false, struck: true }]);
+    expect(scratchpadRuns("**~~ECO101~~ final**")).toEqual([{ text: "ECO101", urgent: true, struck: true }, { text: " final", urgent: true }]);
+    expect(scratchpadRuns("a ~~b~~ c ~~d")).toEqual([{ text: "a ", urgent: false }, { text: "b", urgent: false, struck: true }, { text: " c ~~d", urgent: false }]);
+    expect(scratchpadRuns("x ~ y")).toEqual([{ text: "x ~ y", urgent: false }]);
+
+    const struck = [{ text: "struck words here", urgent: false, struck: true }, { text: " plain", urgent: false }];
+    expect(wrapRuns(struck, 12)).toEqual([[{ text: "struck words", urgent: false, struck: true }], [{ text: "here", urgent: false, struck: true }, { text: " plain", urgent: false }]]);
+    expect(truncateRuns(struck, 8)).toEqual([{ text: "struck", urgent: false, struck: true }, { text: "…", urgent: false }]);
+
+    const panel = renderScratchpadPanel(stateWith("- ~~VIC186~~ done"), 40, 20)!;
+    expect(panel.lines[1]).toContain("\x1b[9mVIC186");
+    expect(panel.lines[1]).not.toContain("\x1b[9m done");
+    expect(plain(panel.lines)[1]).toStartWith("│ • VIC186 done");
   });
 
   test("a header without checkboxes has no count", () => {

@@ -6,7 +6,8 @@
  * Subscriptions cards (or at its top without them).
  *
  * A small markdown subset: `#` headings, `- [ ]` and `- [x]` to-dos, `-`
- * bullets and plain notes, with `**text**` in the warning colour. Blank lines
+ * bullets and plain notes, with `**text**` in the warning colour and
+ * `~~text~~` struck through. Blank lines
  * are dropped. The header counts open to-dos (none shown without checkboxes).
  *
  * It behaves like the Tasks card: collapsed, one truncated row per line,
@@ -43,13 +44,16 @@ export const SCRATCHPAD_TITLE = "Scratchpad";
 /** The collapsed card's cap, as for Tasks. */
 export const MAX_SCRATCHPAD_PANEL_HEIGHT = MAX_TASK_PANEL_HEIGHT;
 const HEADING_HEX = "#b4bac4";
+/** SGR 9: struck-through text, ended by the run's reset. */
+const STRIKE = "\x1b[9m";
 
 export type ScratchpadLineKind = "heading" | "open" | "done" | "bullet" | "note";
 
-/** Part of a line; `urgent` text was `**bold**` in the file. */
+/** Part of a line; `urgent` text was `**bold**` in the file, `struck` text `~~struck~~` (set only when true). */
 export interface ScratchpadRun {
   text: string;
   urgent: boolean;
+  struck?: boolean;
 }
 
 export interface ScratchpadLine {
@@ -70,17 +74,41 @@ export interface ScratchpadRender {
   toggleable: boolean;
 }
 
-/** `**text**` → urgent runs; an unpaired `**` stays as written. */
+/**
+ * `**text**` → urgent runs, `~~text~~` → struck runs, nested either way; a
+ * marker left without a partner (the last of its kind when there are an odd
+ * number) stays as written.
+ */
 export function scratchpadRuns(text: string): ScratchpadRun[] {
-  const runs: ScratchpadRun[] = [];
-  let last = 0;
-  for (const match of text.matchAll(/\*\*(.+?)\*\*/g)) {
-    if (match.index > last) runs.push({ text: text.slice(last, match.index), urgent: false });
-    runs.push({ text: match[1], urgent: true });
-    last = match.index + match[0].length;
+  const markers = [...text.matchAll(/\*\*|~~/g)].map(match => ({ index: match.index, kind: match[0] }));
+  for (const kind of ["**", "~~"]) {
+    const ofKind = markers.filter(marker => marker.kind === kind);
+    if (ofKind.length % 2 === 1) markers.splice(markers.indexOf(ofKind.at(-1)!), 1);
   }
-  if (last < text.length) runs.push({ text: text.slice(last), urgent: false });
+  const runs: ScratchpadRun[] = [];
+  let urgent = false;
+  let struck = false;
+  let last = 0;
+  const push = (end: number) => {
+    if (end <= last) return;
+    const piece = text.slice(last, end);
+    const previous = runs.at(-1);
+    if (previous && previous.urgent === urgent && !!previous.struck === struck) previous.text += piece;
+    else runs.push(struck ? { text: piece, urgent, struck } : { text: piece, urgent });
+  };
+  for (const marker of markers) {
+    push(marker.index);
+    if (marker.kind === "**") urgent = !urgent;
+    else struck = !struck;
+    last = marker.index + 2;
+  }
+  push(text.length);
   return runs;
+}
+
+/** A run like `run` with `text`: its styling kept. */
+function withText(run: ScratchpadRun, text: string): ScratchpadRun {
+  return run.struck ? { text, urgent: run.urgent, struck: true } : { text, urgent: run.urgent };
 }
 
 function cleanLine(line: string): string {
@@ -200,13 +228,13 @@ export function truncateRuns(runs: readonly ScratchpadRun[], width: number): Scr
   for (const run of runs) {
     if (room <= 0) break;
     const [head] = sliceByWidth(run.text, room);
-    if (head) out.push({ text: head, urgent: run.urgent });
+    if (head) out.push(withText(run, head));
     room -= termWidth(head);
     if (head.length < run.text.length) break;
   }
   const last = out.at(-1);
   if (last) last.text = last.text.trimEnd();
-  out.push({ text: "…", urgent: last?.urgent ?? false });
+  out.push({ text: "…", urgent: last?.urgent ?? false });  // the ellipsis is never struck
   return out;
 }
 
@@ -214,11 +242,11 @@ export function truncateRuns(runs: readonly ScratchpadRun[], width: number): Scr
 export function wrapRuns(runs: readonly ScratchpadRun[], width: number): ScratchpadRun[][] {
   const rows: ScratchpadRun[][] = [[]];
   let used = 0;
-  const push = (text: string, urgent: boolean) => {
+  const push = (text: string, run: ScratchpadRun) => {
     const row = rows[rows.length - 1];
     const previous = row.at(-1);
-    if (previous && previous.urgent === urgent) previous.text += text;
-    else row.push({ text, urgent });
+    if (previous && previous.urgent === run.urgent && !!previous.struck === !!run.struck) previous.text += text;
+    else row.push(withText(run, text));
     used += termWidth(text);
   };
   const newRow = () => {
@@ -235,17 +263,17 @@ export function wrapRuns(runs: readonly ScratchpadRun[], width: number): Scratch
       if (/^\s+$/.test(token)) {
         // Spaces never start a row; at a row's end they become the break.
         if (used === 0) continue;
-        if (used + tokenWidth < width) push(token, run.urgent);
+        if (used + tokenWidth < width) push(token, run);
         else newRow();
         continue;
       }
-      if (used + tokenWidth <= width) { push(token, run.urgent); continue; }
-      if (used > 0 && tokenWidth <= width) { newRow(); push(token, run.urgent); continue; }
+      if (used + tokenWidth <= width) { push(token, run); continue; }
+      if (used > 0 && tokenWidth <= width) { newRow(); push(token, run); continue; }
       let rest = token;
       while (rest) {
         if (used >= width) newRow();
         const [head, tail] = sliceByWidth(rest, Math.max(1, width - used));
-        push(head || rest.slice(0, 1), run.urgent);
+        push(head || rest.slice(0, 1), run);
         rest = head ? tail : rest.slice(1);
       }
     }
@@ -272,7 +300,7 @@ function lineRows(palette: PanelPalette, line: ScratchpadLine, innerWidth: numbe
     const prefix = index === 0 && style.glyph
       ? `${" ".repeat(line.indent)}${style.glyphColor}${style.glyph}${theme.reset}`
       : " ".repeat(leadWidth);
-    const text = runs.map(run => `${run.urgent ? style.urgent : style.text}${run.text}${theme.reset}`).join("");
+    const text = runs.map(run => `${run.urgent ? style.urgent : style.text}${run.struck ? STRIKE : ""}${run.text}${theme.reset}`).join("");
     const padding = " ".repeat(Math.max(0, textWidth - runsWidth(runs)));
     return palette.withPanelBg(`${palette.outline}│${theme.reset} ${prefix}${text}${padding} ${palette.outline}│`);
   });

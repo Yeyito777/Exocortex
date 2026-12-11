@@ -37,7 +37,8 @@ A small markdown subset, one item per line:
 | anything else | a muted note |
 
 `**text**` anywhere is shown in the warning colour, without the asterisks: use
-it for urgent bits such as due times. Indented list items are nested. Blank
+it for urgent bits such as due times. `~~text~~` is struck through (e.g. a
+finished exam left in a list); the two nest either way. Indented list items are nested. Blank
 lines are dropped. The card's header counts the open `- [ ]` items, and shows
 no count when the file has no checkboxes.
 
