@@ -63,6 +63,12 @@ export interface RenderFrame {
    */
   graphics?: string | ((regionScrolled: boolean) => string);
   /**
+   * Sent first inside the synchronized update, before the region scroll:
+   * app-driven smooth scrolling's rectangles when they changed (smoothscroll.ts
+   * declare), so st keeps what the scroll pushes out of their edges.
+   */
+  beforeScroll?: () => string;
+  /**
    * Sent last inside the same synchronized update, given how far the region
    * scroll moved the content (up positive, 0 without one) and whether every
    * row it moved arrived intact (nothing else changed): app-driven smooth
@@ -363,6 +369,8 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
   /** Every row the region scroll supplied matches this frame (near the bottom edge aside). */
   let scrolledIntact = scrollRegion !== null;
 
+  const declared = nextFrame.beforeScroll?.();
+  if (declared) out.push(declared);
   if (scrollRegion) {
     out.push(scrollRegionBy(scrollRegion, scrollShift, regions && terminalHasScrollSequences()));
     hasDrawingUpdates = true;
@@ -431,5 +439,6 @@ export function flushFrame(owner: object, nextFrame: RenderFrame): void {
 
   next.graphics = undefined;
   next.afterScroll = undefined;
+  next.beforeScroll = undefined;
   lastRenderedFrames.set(owner, next);
 }

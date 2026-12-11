@@ -6,7 +6,8 @@
 # secrets, a made-up key and a localhost baseUrl.
 #
 #   live.sh LABEL WT 'VIEWKEYS'   e.g. live.sh before <main worktree> ''   live.sh after <this worktree> ''
-#   OUT=/path (default ~/Workspace/research/owner-chat-20261209/live), HOLD=25, PORT=18734
+#   OUT=/path (default ~/Workspace/research/owner-chat-20261209/live), HOLD=25, PORT=18734,
+#   CHAT_DELAY=S (the quiz answer's send_user_message held back S s)
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LABEL="${1:?label}"; WT="$(cd "${2:?worktree}" && pwd)"; VIEWKEYS="${3:-}"
@@ -29,7 +30,7 @@ c.setdefault("defaults", {})["conversation"] = {"provider": "deepseek", "model":
 json.dump(c, open(f"{cfg}/config.json", "w"), indent=2)
 PY
 
-bun "$HERE/fake-model.ts" --port "$PORT" --hold "$HOLD" --tool "${TOOL:-30}" > "$CFG/fake-model.log" 2>&1 &
+bun "$HERE/fake-model.ts" --port "$PORT" --hold "$HOLD" --tool "${TOOL:-30}" --chat-delay "${CHAT_DELAY:-0}" > "$CFG/fake-model.log" 2>&1 &
 MODEL_PID=$!
 # Not in $(…): the daemon inherits the script's stdout, so a substitution would wait for it to exit.
 "$HERE/daemon.sh" start "$WT" "$CFG" > "$CFG/start.out"

@@ -8,7 +8,10 @@
  * "thanks" and a question about the quiz answer through the chat tools
  * (react_to_message, send_user_message with reply_to).
  *
- *   bun fake-model.ts --port 18734 [--hold 25] [--tool 30]
+ * --chat-delay S holds a chat tool call back S seconds (a message to him that
+ * lands while he scrolls).
+ *
+ *   bun fake-model.ts --port 18734 [--hold 25] [--tool 30] [--chat-delay 0]
  */
 const arg = (name: string, fallback: string) => {
   const at = process.argv.indexOf(name);
@@ -17,6 +20,7 @@ const arg = (name: string, fallback: string) => {
 const port = Number(arg("--port", "18734"));
 const holdMs = Number(arg("--hold", "25")) * 1000;
 const toolSeconds = Number(arg("--tool", "30"));
+const chatDelayMs = Number(arg("--chat-delay", "0")) * 1000;
 
 /** The round runs the slow bash call: his "check the build" prompt, before its result is in. */
 function wantsTool(body: any): boolean {
@@ -86,6 +90,7 @@ Bun.serve({
           return;
         }
         if (chatTool) {
+          if (chatDelayMs > 0) await Bun.sleep(chatDelayMs);
           send(chunk({ role: "assistant", tool_calls: [{ index: 0, id: `call_${Date.now()}`, type: "function", function: { name: chatTool.name, arguments: JSON.stringify(chatTool.args) } }] }));
           send(`data: ${JSON.stringify({ id: "demo", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1200, completion_tokens: 20, total_tokens: 1220 } })}\n\n`);
           send("data: [DONE]\n\n");

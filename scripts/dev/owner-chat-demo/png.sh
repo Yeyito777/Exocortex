@@ -6,6 +6,7 @@
 # cropped to it.
 #
 #   png.sh WT CFG FOCUS OUTDIR PREFIX 'name=HEX+HEX;name=...' [ENV_NAME]
+#   ST_BIN=path runs another st build (default /usr/local/bin/st).
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WT="$(cd "$1" && pwd)"; CFG="$(cd "$2" && pwd)"; FOCUS="$3"; OUT="$4"; PREFIX="$5"; VIEWS="$6"; ENVNAME="${7:-ocdemo}"
@@ -37,7 +38,7 @@ mkfifo "$RUN/keys"
 dwm start "$ENVNAME" >/dev/null
 # Only one TUI window, so the tiled st gets the whole screen.
 if dwm -e "$ENVNAME" windows | awk '$4 == "ocdemo-tui"' | grep -q .; then echo "an ocdemo-tui st is already open in $ENVNAME" >&2; exit 1; fi
-LAUNCH="$(dwm -e "$ENVNAME" run -- /usr/local/bin/st -t ocdemo-tui -e env RELAY_SAVE="$RUN/relay" python3 -I "$HERE/inject-relay.py" "$RUN/keys" "$COLS" "$ROWS" "$RUN/cell" -- "$RUN/tui.sh")"
+LAUNCH="$(dwm -e "$ENVNAME" run -- "${ST_BIN:-/usr/local/bin/st}" -t ocdemo-tui -e env RELAY_SAVE="$RUN/relay" python3 -I "$HERE/inject-relay.py" "$RUN/keys" "$COLS" "$ROWS" "$RUN/cell" -- "$RUN/tui.sh")"
 ST_PID="$(sed -n 's/.*(PID \([0-9]*\))$/\1/p' <<< "$LAUNCH")"
 [[ -n "$ST_PID" ]] || { echo "no st pid in: $LAUNCH" >&2; exit 1; }
 cleanup() { kill "$ST_PID" 2>/dev/null || true; }

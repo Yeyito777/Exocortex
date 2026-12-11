@@ -2076,9 +2076,13 @@ export function render(state: RenderState): boolean {
     vAnchor, vCursor, vStartRow, vEndRow,
     hlFirst, hlLast, searchQuery, lineAnchors,
   );
-  // Chat view, read further up: a message to him landed below.
+  // Chat view, read further up: a message to him landed below. Its row stays
+  // put while the history glides under it: the moving rectangles, image clip
+  // regions and images stop at the row above it (paneBottom).
   const newBelow = messageAreaHeight > 1 ? chatNewBelowRow(state, chatW) : null;
-  if (newBelow) appendRowWrite(ctx, messageAreaStart + messageAreaHeight - 1, chatCol, ctx.bgLine(newBelow));
+  const newBelowRow = newBelow ? messageAreaStart + messageAreaHeight - 1 : null;
+  if (newBelow) appendRowWrite(ctx, newBelowRow!, chatCol, ctx.bgLine(newBelow));
+  const paneBottom = newBelowRow !== null ? newBelowRow - 1 : messageAreaStart + messageAreaHeight - 1;
 
   // ── Right-hand column: Tasks, Subscriptions, Scratchpad (top-right float, one right edge) ──
   state.layout.taskPanelMaxScroll = taskPanel?.maxScroll ?? 0;
@@ -2238,7 +2242,7 @@ export function render(state: RenderState): boolean {
   // open (its placement is anchored in the pane).
   const imageClips = smooth?.imageClipSupported && messageAreaHeight > 0 && !modal
     ? smoothScrollRects(
-      { start: messageAreaStart, end: messageAreaStart + messageAreaHeight - 1 },
+      { start: messageAreaStart, end: paneBottom },
       chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight,
     )
     : [];
@@ -2247,7 +2251,7 @@ export function render(state: RenderState): boolean {
   const covers = [...imageCovers, modal?.rect, queuePromptOverlay?.rect, editMessageOverlay?.rect, sidebarMenuOverlay?.rect, accountsOverlay?.rect, instructionsOverlay?.rect, resourcesOverlay?.rect].filter((rect): rect is ScreenRect => !!rect);
   const collectedImages = kittyHistory || mathImagesActive()
     ? collectHistoryImages({
-      viewportRows: state.layout.historyViewportRows,
+      viewportRows: newBelowRow !== null ? state.layout.historyViewportRows.slice(0, paneBottom - messageAreaStart + 1) : state.layout.historyViewportRows,
       lineAnchors,
       messageAreaStart,
       chatCol,
@@ -2260,7 +2264,7 @@ export function render(state: RenderState): boolean {
       // Only while gliding: at rest images are cropped exactly as without it,
       // unless st clips them to the conversation pane (image clip regions):
       // then they stay placed whole past it and slide in and out uncropped.
-      extendBelow: smooth?.busy() || imageClips.length > 0 ? messageAreaStart + messageAreaHeight - 1 : undefined,
+      extendBelow: smooth?.busy() || imageClips.length > 0 ? paneBottom : undefined,
       videoImage: inlineVideoImage,
     })
     : { placements: [], notices: [], visible: [], videoCaptions: [] };
@@ -2326,10 +2330,14 @@ export function render(state: RenderState): boolean {
     ? freeMessageBand(messageAreaStart, messageAreaStart + messageAreaHeight - 1, floatRows)
     : legacyScrollRegion;
 
-  const smoothRects = smooth && scrollRegion
-    ? smoothScrollRects(scrollRegion, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
+  const movingBand = scrollRegion && Math.min(scrollRegion.end, paneBottom) >= scrollRegion.start
+    ? { start: scrollRegion.start, end: Math.min(scrollRegion.end, paneBottom) }
+    : null;
+  const smoothRects = smooth && movingBand
+    ? smoothScrollRects(movingBand, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
     : [];
   flushFrame(state, {
+    beforeScroll: smooth ? () => smooth.declare(smoothRects, imageClips) : undefined,
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,
     pinned: ctx.pinnedRows,

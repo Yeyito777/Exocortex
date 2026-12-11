@@ -36,7 +36,13 @@ on exit). `tui/src/smoothscroll.ts` then:
 - declares the moving rectangles (`OSC 2032 ; r`): the history columns of the
   band, and with the Tasks panel open, the columns left of it for the full
   height plus the panel's columns from the row below it. The sidebar and the
-  panel never move;
+  panel never move, nor does the chat's `↓ N new messages` row
+  (`tui/src/chatnewbelow.ts`): while it shows over the pane's last row, the
+  rectangles, image clip regions and images stop at the row above it, so the
+  history glides under it. Changed rectangles go before the frame's region
+  scroll, so st keeps the lines leaving their new edges (and, for a
+  rectangle that stops short of a row mid-glide, the rows it let go);
+  `tui/src/smoothscroll-newbelow.test.ts`;
 - while a glide runs, places images that reach the band's last row
   uncropped below it, so the part leaving at the bottom keeps showing (st
   clips images to the moving rectangles while they move), and crops them

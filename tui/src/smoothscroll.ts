@@ -298,6 +298,18 @@ export class SmoothScroller {
       this.unsent = [];
       this.pendingEase = 0;
     }
+    return this.declare(rects, imageClips) + this.takeMotion();
+  }
+
+  /**
+   * The moving rectangles and image clip regions, if they changed since last
+   * sent (else ""). Sent before a frame's region scroll (frame.ts
+   * beforeScroll), st keeps the lines that scroll pushes out of the new
+   * rectangles' edges: a rectangle that changes mid-glide (the chat's
+   * new-message row appearing below it) shows the right lines in the strip
+   * the glide uncovers.
+   */
+  declare(rects: readonly ScrollRect[], imageClips: readonly ScrollRect[] = []): string {
     let out = "";
     const rectKey = rectsPayload(rects);
     if (rectKey !== this.sentRects) {
@@ -311,7 +323,7 @@ export class SmoothScroller {
         this.sentClip = clipKey;
       }
     }
-    return out + this.takeMotion();
+    return out;
   }
 
   private takeMotion(): string {
