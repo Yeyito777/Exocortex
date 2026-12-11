@@ -29,7 +29,6 @@ import { conversationWorkCounts, shouldDisplayConversationTask } from "../taskvi
 import { padRightToWidth, termWidth, truncateToWidth } from "../textwidth";
 import { sanitizeUntrustedLabel } from "../terminaltext";
 import type { ConversationSummary, ConversationTaskSummary, FolderSummary } from "../messages";
-import { isPendingTitle } from "../messages";
 import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarListVersion } from "./version";
 import type { DisplayUpdateStatus } from "../update-status";
 
@@ -464,7 +463,7 @@ export function renderSidebar(
       starIcon = conv.marked ? "★ " : "";
       const mark = getMarkFromTitle(conv.title);
       emojiIcon = mark ? mark.emoji + " " : "";
-      rawTitle = getSearchableConversationTitle(conv) || (isPendingTitle(conv.title) ? "" : "(empty)");
+      rawTitle = getSearchableConversationTitle(conv) || "(empty)";
       itemFg = (isSelected || isCurrent) ? theme.text : theme.muted;
     }
 

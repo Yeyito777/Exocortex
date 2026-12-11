@@ -14,23 +14,12 @@ export * from "@exocortex/shared/model-display";
 
 import { createMessageMetadata, type AIMessage, type Block, type ModelId, type ConversationSummary } from "@exocortex/shared/messages";
 import { sanitizeUntrustedLabel } from "./terminaltext";
-import { stripMark } from "./marks";
-import { PENDING_TITLE } from "./titlegen";
-
-/**
- * The daemon's title while it generates one (daemon titlegen.ts): `pending`,
- * after his mark if any. It is not a name, so nothing shows until the title lands.
- */
-export function isPendingTitle(title: string): boolean {
-  return stripMark(title.trim()) === PENDING_TITLE;
-}
 
 /** Resolve the display name for a conversation: title or fallback. */
 export function convDisplayName(
   conv: Pick<ConversationSummary, "title">,
   fallback = "",
 ): string {
-  if (conv.title && isPendingTitle(conv.title)) return "";
   let name = conv.title || fallback;
   const nl = name.indexOf("\n");
   if (nl !== -1) name = name.slice(0, nl);

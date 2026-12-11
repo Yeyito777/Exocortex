@@ -35,13 +35,13 @@ function conversation(id: string, sortOrder: number, overrides: Partial<Conversa
 const greenDot = new RegExp(`${theme.success.replace(/[[\]]/g, "\\$&")}\\d*◉`);
 
 describe("sidebar rendering", () => {
-  test("a new conversation's draft and its placeholder title show nothing as current or as its name", () => {
+  test("a new conversation's draft marks nothing current; its placeholder title shows as pending", () => {
     const sidebar = createSidebarState("navigate");
     sidebar.conversations = [conversation("Paramount", 0), conversation("pending-id", 1, { title: "pending" }), conversation("marked-id", 2, { title: "🔥 pending" })];
     sidebar.selectedItem = { type: "conversation", id: "Paramount" };
     const draft = renderSidebar(sidebar, 12, false, null).join("\n");
     expect(draft).not.toContain("▸");
-    expect(draft).not.toMatch(/pending/);
+    expect(draft).toMatch(/pending/);
     // In the sidebar, or with a conversation open, the cursor is where it was.
     expect(renderSidebar(sidebar, 12, true, null).join("\n")).toContain("▸ Paramount");
     expect(renderSidebar(sidebar, 12, false, "Paramount").join("\n").replace(/\x1b\[[0-9;]*m/g, "")).toContain("▸ Paramount");
