@@ -987,6 +987,8 @@ export function createStoredUserMessage(
   options: {
     subagentNotificationId?: string;
     queueEntryId?: string;
+    /** When its queue entry was made (QueuedMessageInfo.createdAt): when he sent it, if it waited. */
+    queuedAt?: number;
     automation?: UserMessageAutomation;
     contextCheckpoint?: StoredUserContextCheckpoint;
     /** The chat id its text ends with (ownerChatPrompt). */
@@ -1000,6 +1002,7 @@ export function createStoredUserMessage(
   if (options.replyTo) metadata.replyTo = { ...options.replyTo };
   if (options.subagentNotificationId) metadata.subagentNotificationId = options.subagentNotificationId;
   if (options.queueEntryId) metadata.queueEntryId = options.queueEntryId;
+  if (options.queuedAt !== undefined) metadata.queuedAt = options.queuedAt;
   if (options.automation) metadata.automation = { ...options.automation };
   return {
     role: "user",

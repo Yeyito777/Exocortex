@@ -2216,3 +2216,122 @@ describe("agent messages", () => {
     expect(shows(state, "[message from exo:")).toBe(false);
   });
 });
+
+// ── His messages sit where he sent them (chatorder.ts) ─────────────
+
+describe("chat order: his queued messages before what the agent sent after them", () => {
+  const T = Date.now() - 60_000;
+  function sentAt(text: string, startedAt: number, id = "l9lxp"): Message {
+    return { role: "system", text, color: "muted", metadata: { ...meta(startedAt), endedAt: startedAt, kind: "sent_message", sent: { route: "terminal", id } } } as Message;
+  }
+  /** His message as the daemon stores it: delivered at `startedAt`, queued at `queuedAt`. */
+  function delivered(text: string, messageId: string, queuedAt: number, startedAt: number): Message {
+    return { role: "user", text, metadata: { ...meta(startedAt), endedAt: startedAt, tokens: 0, messageId, queueEntryId: `q-${messageId}`, queuedAt } };
+  }
+  const work = (startedAt: number): Message => ({ role: "assistant", blocks: [{ type: "tool_call", toolCallId: `c${startedAt}`, toolName: "bash", input: {}, summary: "ls" }, { type: "tool_result", toolCallId: `c${startedAt}`, toolName: "bash", output: "ok", isError: false }], metadata: meta(T) });
+  /** The Dec 11 case: he queued "like wtf" before the agent's send, the turn took it after. */
+  function burst(): RenderState {
+    const state = chatState();
+    state.messages = [
+      { ...typed("why is it broken", "a1b2c"), metadata: { ...meta(T), endedAt: T, tokens: 0, messageId: "a1b2c" } },
+      work(T),
+      sentAt("On it: the build broke.", T + 50_000),
+      work(T),
+      delivered("like wtf that's my job", "o6kmn", T + 43_000, T + 54_000),
+      reply("Logged.", false, T),
+    ];
+    return state;
+  }
+  const order = (state: RenderState, texts: string[]) => {
+    const shown = rows(state);
+    return texts.map(text => shown.findIndex(row => row.includes(text)));
+  };
+
+  test("stored order agent-first: the chat shows his message first, then the agent's", () => {
+    const state = burst();
+    const [first, second, agent] = order(state, ["why is it broken", "like wtf", "On it:"]);
+    expect(first).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(second);
+    expect(second).toBeLessThan(agent);
+    // The transcript keeps its order.
+    expect(state.messages[2]!.role).toBe("system");
+    // His two bubbles stack as one group: no blank row between them.
+    const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+    const a = shown.findIndex(row => row.includes("why is it broken"));
+    const b = shown.findIndex(row => row.includes("like wtf"));
+    expect(b).toBe(a + 1);
+  });
+
+  test("a message he sent after the agent's stays below it", () => {
+    const state = burst();
+    state.messages[4] = delivered("like wtf that's my job", "o6kmn", T + 51_000, T + 54_000);
+    const [agent, his] = order(state, ["On it:", "like wtf"]);
+    expect(agent).toBeLessThan(his);
+  });
+
+  test("several queued together keep his order; one sent after the agent's stays below it", () => {
+    const state = burst();
+    state.messages.splice(5, 0,
+      delivered("second", "p1p1p", T + 45_000, T + 54_000),
+      delivered("third, after", "p2p2p", T + 52_000, T + 54_000));
+    const [first, wtf, second, agent, third] = order(state, ["why is it broken", "like wtf", "second", "On it:", "third, after"]);
+    expect([first, wtf, second, agent, third]).toEqual([...[first, wtf, second, agent, third]].sort((x, y) => x - y));
+    expect(first).toBeGreaterThan(-1);
+  });
+
+  test("Ctrl+O keeps the transcript order", () => {
+    const state = burst();
+    state.showAllMessages = true;
+    const [agent, his] = order(state, ["On it:", "like wtf"]);
+    expect(agent).toBeGreaterThan(-1);
+    expect(agent).toBeLessThan(his);
+  });
+
+  test("r on the moved bubble and on the agent's message quotes each", () => {
+    const state = burst();
+    const built = buildMessageLines(state, 100);
+    state.historyLines = built.lines;
+    state.historyLineAnchors = built.lineAnchors;
+    const rowOf = (text: string) => built.lines.findIndex(line => stripAnsi(line).includes(text));
+    expect(chatMessageQuote(state, built.lineAnchors[rowOf("like wtf")]!.owner)).toMatchObject({ id: "o6kmn", author: "owner" });
+    expect(chatMessageQuote(state, built.lineAnchors[rowOf("On it:")]!.owner)).toMatchObject({ id: "l9lxp", author: "agent" });
+  });
+
+  test("the agent's message keeps its own time working, from his first message to the send", () => {
+    const state = burst();
+    const shown = rows(state);
+    const agent = shown.findIndex(row => row.includes("On it:"));
+    expect(shown[agent + 1]).toMatch(/\| 50s \|/);
+  });
+
+  test("live: a send after his queued message waits below its bubble, and stays there once the turn takes it", () => {
+    const state = chatState();
+    const start = Date.now() - 10_000;
+    state.messages = [at(user("why is it broken"), start)];
+    state.pendingAI = createPendingAI(start, MODEL);
+    openQueuePrompt(state, "like wtf that's my job");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    const queued = confirmQueueMessage(state);
+    if (queued.action !== "queue") throw new Error("not queued");
+    const queuedAt = state.queuedMessages[0]!.createdAt;
+    state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: {}, summary: "" });
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: "On it: the build broke.", color: "muted", metadata: { ...meta(queuedAt + 1), endedAt: queuedAt + 1, kind: "sent_message", sent: { route: "terminal", id: "l9lxp" } } }, state);
+    const live = (texts: string[]) => {
+      const shown = rows(state);
+      return texts.map(text => text === "Working" ? shown.findIndex(row => /^  . Working/.test(row)) : shown.findIndex(row => row.includes(text)));
+    };
+    let [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
+    expect(first).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(agent);
+    expect(agent).toBeLessThan(working);
+    // The turn takes it: the echo carries when he queued it.
+    handleUserMessage({ type: "user_message", convId: state.convId!, text: "like wtf that's my job", queueId: queued.queueId, startedAt: queuedAt + 4_000, queuedAt, messageId: "o6kmn" }, state);
+    expect(state.queuedMessages).toEqual([]);
+    expect(state.messages.at(-1)!.metadata?.queuedAt).toBe(queuedAt);
+    [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
+    expect(first).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(agent);
+    expect(agent).toBeLessThan(working);
+  });
+});

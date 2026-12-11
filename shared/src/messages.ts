@@ -794,6 +794,12 @@ export interface MessageMetadata {
   subagentNotificationId?: string;
   /** Durable id used to deduplicate a user message accepted from the persistent queue. */
   queueEntryId?: string;
+  /**
+   * On a user message accepted from the queue: when its entry was queued
+   * (when he sent it), where `startedAt` is when it was delivered. The chat
+   * view places his message by it (docs/owner-chat.md).
+   */
+  queuedAt?: number;
   /** Provenance for a non-human prompt intentionally represented as a user turn. */
   automation?: UserMessageAutomation;
   /**

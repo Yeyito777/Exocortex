@@ -405,6 +405,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
     ? createMessageMetadata(event.startedAt, state.model, { endedAt: event.startedAt })
     : null;
   if (metadata && event.queueId) metadata.queueEntryId = event.queueId;
+  if (metadata && event.queuedAt !== undefined) metadata.queuedAt = event.queuedAt;
   if (metadata && event.automation) metadata.automation = { ...event.automation };
   if (metadata && event.messageId) metadata.messageId = event.messageId;
   if (metadata && event.replyTo) metadata.replyTo = { ...event.replyTo };

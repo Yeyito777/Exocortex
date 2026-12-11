@@ -2610,6 +2610,8 @@ export interface UserMessageEvent {
   images?: ImageAttachment[];
   /** Queue identity when this user message was accepted from the daemon-owned queue. */
   queueId?: string;
+  /** With queueId: when it was queued (MessageMetadata.queuedAt). */
+  queuedAt?: number;
   /** Present when the user-shaped turn was authored by Exocortex automation. */
   automation?: UserMessageAutomation;
   /** His chat message's id (MessageMetadata.messageId); its id line is already out of `text`. */
