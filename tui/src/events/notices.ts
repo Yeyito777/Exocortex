@@ -1,6 +1,6 @@
 import type { DaemonShutdownMode, Event, SystemMessageEvent } from "../protocol";
 import type { RenderState } from "../state";
-import { REACTION_KIND, SENT_MESSAGE_KIND, type MessageMetadata } from "../messages";
+import { AGENT_MESSAGE_KIND, REACTION_KIND, SENT_MESSAGE_KIND, type MessageMetadata } from "../messages";
 import { resolveSystemMessageColor } from "../state";
 import { commitPendingAISegment } from "./pending-ai";
 
@@ -18,10 +18,11 @@ export function pushInlineSystemNotice(
   // Retry notices still arrive after their completed prefix was explicitly
   // committed, so their pending block list is empty and they remain inline.
   // A message the agent sent the owner (send_user_message) or a reaction
-  // (react_to_message) comes while its tool call runs, so no block is half
-  // done: it splits the turn there like a steered message does, and stays in
-  // time order above the live turn (as the daemon stores it).
-  const ownerChatEntry = metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND;
+  // (react_to_message), or a message to another conversation (exo message),
+  // comes while its tool call runs, so no block is half done: it splits the
+  // turn there like a steered message does, and stays in time order above the
+  // live turn (as the daemon stores it).
+  const ownerChatEntry = metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND || metadata?.kind === AGENT_MESSAGE_KIND;
   if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && !ownerChatEntry) {
     state.streamingTailMessages.push(notice);
     return;
@@ -63,6 +64,6 @@ export function shouldReconcileInlineSystemNoticeOnStop(event: SystemMessageEven
   // failures (timeouts, interrupts, hard errors) and for ordinary notices.
   // Only the durable failure class should claim the pending assistant slot
   // and get its final blocks reconciled when streaming_stopped arrives.
-  if (event.metadata?.kind === SENT_MESSAGE_KIND) return false;
+  if (event.metadata?.kind === SENT_MESSAGE_KIND || event.metadata?.kind === AGENT_MESSAGE_KIND) return false;
   return event.color === "error" || event.text.startsWith("✗");
 }

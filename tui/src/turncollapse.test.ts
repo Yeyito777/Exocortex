@@ -1420,3 +1420,70 @@ describe("a tool call in the folded view takes one row", () => {
     freshMatchesIncremental(state, 60);
   });
 });
+
+describe("agent messages (exo message with a header)", () => {
+  const TOP = "wren";
+  const sidebar = (state: RenderState) => {
+    state.convId = TOP;
+    state.sidebar.conversations = [
+      { id: TOP, title: "rebuild twitter iphone app" },
+      { id: "timeline", title: "Timeline agent", parentConversationId: TOP },
+    ] as never;
+  };
+  const header = "[message from exo:timeline (timeline old title), your subagent; woken by: the feed task]";
+  const report = () => user(`${header}\n\nTimeline feed done; merged as 3f2a1c.\n\n- tests pass`, { kind: "exo_send", sourceId: "timeline" });
+  const answer = () => user("[reply from exo:timeline (timeline old title) to your message]\n\nYes, rebased.", { kind: "exo_send", sourceId: "timeline" });
+  const shownRows = (built: BuildMessageLinesResult) => built.lines.map(line => stripAnsi(line).trim()).filter(Boolean);
+
+  test("every view but the chat shows it from the child: provenance above, the body in full, the header stripped", () => {
+    for (const [view, open] of VIEWS) {
+      const state = createInitialState();
+      sidebar(state);
+      const sent = report();
+      state.messages.push(user("build the app"), assistant([{ type: "text", text: "Delegated." }]), sent, assistant([{ type: "text", text: "Noted." }]));
+      open(state);
+      const built = buildMessageLines(state, 100);
+      const shown = shownRows(built);
+      const body = shown.indexOf("Timeline feed done; merged as 3f2a1c.");
+      expect(body, view).toBeGreaterThan(0);
+      expect(shown[body - 1], view).toBe("← Timeline agent | woken by: the feed task");
+      expect(shown.some(row => row.includes("tests pass")), view).toBe(true);
+      expect(shown.some(row => row.includes("[message from")), view).toBe(false);
+      expect(shown.some(row => row.includes("⚙ Exo delegation")), view).toBe(false);
+      // A message from another agent, not an automated bubble on his side.
+      expect(bubbleBackgrounds(built, sent), view).toEqual([]);
+      expect(shown.includes("Noted."), view).toBe(true);
+      freshMatchesIncremental(state);
+    }
+  });
+
+  test("a reply says so; an unknown sender falls back to the header's title", () => {
+    const state = createInitialState();
+    sidebar(state);
+    state.messages.push(user("build the app"), answer(), assistant([{ type: "text", text: "ok" }]));
+    let shown = shownRows(buildMessageLines(state, 100));
+    expect(shown[shown.indexOf("Yes, rebased.") - 1]).toBe("← Timeline agent | reply");
+    state.sidebar.conversations = [{ id: TOP, title: "rebuild twitter iphone app" }] as never;
+    shown = shownRows(buildMessageLines(state, 100));
+    expect(shown[shown.indexOf("Yes, rebased.") - 1]).toBe("← timeline old title | reply");
+  });
+
+  test("the live title wins when the sidebar learns it", () => {
+    const state = createInitialState();
+    sidebar(state);
+    state.messages.push(user("build the app"), report(), assistant([{ type: "text", text: "ok" }]));
+    expect(shownRows(buildMessageLines(state, 100, { reuseArrays: true }))).toContain("← Timeline agent | woken by: the feed task");
+    state.sidebar.conversations = state.sidebar.conversations.map(conv => conv.id === "timeline" ? { ...conv, title: "Timeline v2" } : conv) as never;
+    expect(shownRows(buildMessageLines(state, 100, { reuseArrays: true }))).toContain("← Timeline v2 | woken by: the feed task");
+    freshMatchesIncremental(state);
+  });
+
+  test("a failure notice keeps the notification look", () => {
+    const state = createInitialState();
+    sidebar(state);
+    state.showTurnWork = true;
+    state.messages.push(user("[notification] Subagent failed: exo:timeline\nTask: timeline\n\nError: boom", { kind: "subagent_completion", sourceId: "timeline" }), assistant([{ type: "text", text: "ok" }]));
+    const shown = shownRows(buildMessageLines(state, 100));
+    expect(shown).toContain("⚙ Subagent completion · from Timeline agent");
+  });
+});

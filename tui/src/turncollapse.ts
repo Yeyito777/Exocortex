@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { AGENT_MESSAGE_KIND, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -196,7 +196,21 @@ export interface FromPlan {
   label: string;
 }
 
-export type MessagePlan = AssistantPlan | HiddenPlan | MergedPlan | NotificationPlan | FromPlan | null;
+/**
+ * A message another agent sent with `exo message` (a subagent's report, or a
+ * reply to a message this conversation sent), outside the chat: it reads as
+ * from that agent, a provenance row above its body in full, the header the
+ * model reads stripped (docs/delegation-models.md).
+ */
+export interface AgentMessagePlan {
+  kind: "agent_message";
+  /** `← <sender title> | woken by: <its task>`, or `← <sender title> | reply`. */
+  provenance: string;
+  /** The message without its header line. */
+  body: string;
+}
+
+export type MessagePlan = AssistantPlan | HiddenPlan | MergedPlan | NotificationPlan | FromPlan | AgentMessagePlan | null;
 
 export interface PendingPlan {
   /** Per pending block: true when folded behind the Working row. */
@@ -280,6 +294,28 @@ const MERGED: MergedPlan = { kind: "merged" };
 /** A subagent's message in its top-level parent, folded: it leads its turn like a notification. */
 const SUBAGENT_MESSAGE: NotificationPlan = { kind: "notification", label: AUTOMATION_LABELS.exo_send };
 
+/** A prompt's agent-message header split off, kept while its text is. */
+const agentHeaders = new WeakMap<object, { text: string; split: ReturnType<typeof splitAgentMessageHeader>; plan?: AgentMessagePlan }>();
+
+/** One plain line of text another conversation wrote (a title, a task). */
+function plainLine(text: string): string {
+  return sanitizeUntrustedText(text).replace(/\s+/g, " ").trim();
+}
+
+/** An agent's message (its prompt carries the agent-message header) as from that agent; null for any other prompt. */
+function agentMessagePlan(msg: UserMessage, conversationTitle: ((id: string) => string | null) | undefined): AgentMessagePlan | null {
+  let memo = agentHeaders.get(msg);
+  if (!memo || memo.text !== msg.text) agentHeaders.set(msg, memo = { text: msg.text, split: splitAgentMessageHeader(msg.text) });
+  const { header, body } = memo.split;
+  if (!header) return null;
+  const sender = msg.metadata?.automation?.sourceId ?? header.from;
+  const title = plainLine(conversationTitle?.(sender) || header.title || header.from);
+  const why = header.relation === "reply" ? "reply" : header.wokenBy ? `woken by: ${plainLine(header.wokenBy)}` : null;
+  const provenance = `← ${title}${why ? ` | ${why}` : ""}`;
+  if (memo.plan?.provenance !== provenance) memo.plan = { kind: "agent_message", provenance, body };
+  return memo.plan;
+}
+
 /** An informational transcript notice: it folds with its turn's work. */
 function isFoldedNotice(msg: Message | undefined): boolean {
   return msg?.role === "system" && isInformationalNotice(msg);
@@ -294,9 +330,22 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
 
   for (let index = start; index < count; index++) {
     const msg = messages[index];
+    if (msg.role === "system" && msg.metadata?.kind === AGENT_MESSAGE_KIND) {
+      // Its `→ <title>` row names the receiver by its live title: a rename rebuilds it.
+      const to = msg.metadata.agentMessage?.to;
+      signatures[index - start] = `t${to ? input.conversationTitle?.(to) ?? "" : ""}`;
+      continue;
+    }
     if (msg.role !== "user") continue;
     const automation = msg.metadata?.automation;
     if (automation?.kind === "exo_send") {
+      // An agent's message reads as from it, outside the chat; in the chat it stays out with the other automated input.
+      const agent = input.chat ? null : agentMessagePlan(msg, input.conversationTitle);
+      if (agent) {
+        plans[index - start] = agent;
+        signatures[index - start] = `g${agent.provenance}`;
+        continue;
+      }
       if (collapse && automation.sourceId && input.isOwnSubagent?.(automation.sourceId)) {
         plans[index - start] = SUBAGENT_MESSAGE;
         signatures[index - start] = "n";
@@ -697,8 +746,9 @@ function gutterMemoValid(
   for (let index = start; index < liveFrom; index++) {
     const at = index - start;
     if (memo.messages[at] !== messages[index]) return false;
-    // planTurn reuses its plan objects while a turn is unchanged; other plans compare by signature.
-    if (memo.inPlans[at] !== plans[at] && (messages[index].role === "assistant" || memo.inSignatures[at] !== signatures[at])) return false;
+    // planTurn reuses its plan objects while a turn is unchanged; other plans compare by signature
+    // (an agent message's carries its receiver's title, with no plan).
+    if (messages[index].role === "assistant" ? memo.inPlans[at] !== plans[at] : memo.inSignatures[at] !== signatures[at]) return false;
   }
   return true;
 }
@@ -780,6 +830,8 @@ function gutterSignature(plan: MessagePlan): string {
       return "n";
     case "from":
       return `f${plan.label}`;
+    case "agent_message":
+      return `g${plan.provenance}`;
     case "merged":
       return "m";
   }

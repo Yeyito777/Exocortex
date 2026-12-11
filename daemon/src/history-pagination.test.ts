@@ -413,6 +413,26 @@ describe("viewport-sized opening windows", () => {
     expect(estimateChatEntryRows({ ...sent, metadata: { ...sent.metadata!, sent: { route: "terminal", id: "a1b2c", replyTo: quote } } } as DisplayEntry, 100, false, false)).toBe(sentRows + 1);
   });
 
+  test("in the chat a subagent's message to its parent counts, in quiet work too: its text and the → row", () => {
+    const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
+    const text = "Done: three commits on agent-messages.";
+    const agent: DisplayEntry = { type: "system", text, metadata: { ...meta, kind: "agent_message", agentMessage: { to: "p", relation: "parent" } } };
+    const sent: DisplayEntry = { type: "system", text, metadata: { ...meta, kind: "sent_message", sent: { route: "terminal", id: "a1b2c" } } };
+    expect(estimateChatEntryRows(agent, 100, false, true)).toBe(estimateChatEntryRows(sent, 100, false, true));
+    expect(estimateChatEntryRows(agent, 100, false, true)).toBeGreaterThan(1);
+  });
+
+  test("folded (not the chat), an own subagent's message with the agent-message header shows: provenance row and body", () => {
+    const own = (id: string) => id === "child";
+    const body = "Timeline feed done.";
+    const headed: DisplayEntry = { type: "user", text: `[message from exo:child (Timeline), your subagent; woken by: feed]\n\n${body}`, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "child" } } };
+    const plain: DisplayEntry = { type: "user", text: body, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "child" } } };
+    expect(estimateFoldedEntryRows(plain, 100, false, own)).toBe(0);
+    expect(estimateFoldedEntryRows(headed, 100, false, own)).toBe(estimateBlockRows({ type: "text", text: body }, 100) + 1);
+    // In the chat it stays out.
+    expect(estimateChatEntryRows(headed, 100, false, false)).toBe(0);
+  });
+
   test("validates the viewport a client sends", () => {
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: true })).toBe(true);
     expect(isValidHistoryViewport({ rows: 50, cols: 200, folded: "yes" })).toBe(false);

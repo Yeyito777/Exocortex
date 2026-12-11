@@ -1,7 +1,7 @@
 import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent } from "./protocol";
-import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { AGENT_MESSAGE_KIND, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -271,7 +271,8 @@ export function estimateEntryRows(entry: DisplayEntry, cols: number): number {
  * turn, which folds under one row or into a run of background turns with
  * others, so it counts nothing; a notification never has a row of its own, nor
  * does a message from one of a top-level conversation's own subagents
- * (`isOwnSubagent`). Like the unfolded estimate it errs low: work and run rows
+ * (`isOwnSubagent`) unless it carries the agent-message header (it then reads
+ * as from that agent). Like the unfolded estimate it errs low: work and run rows
  * and margins are not counted.
  */
 export function estimateFoldedEntryRows(
@@ -284,6 +285,10 @@ export function estimateFoldedEntryRows(
     case "user": {
       const automation = entry.metadata?.automation;
       if (automation?.kind === "exo_send") {
+        // An agent's message (exo message, with its header) reads as from that
+        // agent: a provenance row and its body as text (tui turncollapse.ts).
+        const { header, body } = splitAgentMessageHeader(entry.text);
+        if (header) return estimateBlockRows({ type: "text", text: body }, cols) + 1;
         return automation.sourceId && isOwnSubagent?.(automation.sourceId) ? 0 : estimateEntryRows(entry, cols);
       }
       // Prompts another conversation sent (above) read as prompts.
@@ -307,7 +312,8 @@ export function estimateFoldedEntryRows(
 /**
  * Rows the owner chat shows for an entry (tui/src/turncollapse.ts planChat):
  * his own messages; of a turn the daemon stamped quiet (ownerReply: false, on
- * its newest assistant entry) only sent messages and errors; reactions are a
+ * its newest assistant entry) only sent messages, agent messages (exo message,
+ * in the sender's transcript) and errors; reactions are a
  * chip under his message. Other turns read as in the folded view.
  */
 export function estimateChatEntryRows(
@@ -325,6 +331,8 @@ export function estimateChatEntryRows(
     case "system": {
       const message = { role: "system", metadata: entry.metadata };
       if (isReactionEntry(message)) return 0;
+      // An agent's message to another conversation: its text and its `→ <title>` info row, in quiet work too.
+      if (entry.metadata?.kind === AGENT_MESSAGE_KIND) return estimateEntryRows(entry, cols);
       // A sent message, or an error, stays in view in quiet work too (chatKeeps).
       if (isSentMessageEntry(message)) return estimateEntryRows(entry, cols) + (entry.metadata?.sent?.replyTo ? 1 : 0);
       // Notices that fold with the work (a compaction, the folder's agents) show in no chat.

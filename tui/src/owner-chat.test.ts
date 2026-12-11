@@ -23,7 +23,7 @@ import { applyChatConversationScroll } from "./conversationscroll/chat";
 import { render } from "./render";
 import { invalidateFrame } from "./frame";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
-import { renderPromptSeparator, takeReplyTarget } from "./chatreply";
+import { chatMessageQuote, renderPromptSeparator, takeReplyTarget } from "./chatreply";
 
 // The chat view (docs/owner-chat.md): only the owner's messages, the replies to
 // them and what the agent sent him; Ctrl+O shows every turn's final response.
@@ -2073,5 +2073,128 @@ describe("his bubbles on the left (/chat-bubbles left)", () => {
     const bubble = chat.findIndex(row => row.includes("book the Copa one"));
     expect(chat[bubble]).toBe("   book the Copa one");
     expect(chat[bubble + 1]).toBe("  ✗ not delivered: queue full");
+  });
+});
+
+// ── Agents talk through message tools (docs/delegation-models.md) ──
+
+describe("agent messages", () => {
+  const PARENT = "paramount-id";
+  const CHILD = "child-id";
+  /** A subagent's chat: its parent and itself in the sidebar, both chats. */
+  function childChat(): RenderState {
+    const state = chatState();
+    state.convId = CHILD;
+    const base = state.sidebar.conversations[0]!;
+    state.sidebar.conversations = [
+      { ...base, id: PARENT, title: "Paramount" },
+      { ...base, id: CHILD, title: "TUI lane", parentConversationId: PARENT },
+    ];
+    return state;
+  }
+  /** A parent's chat with its subagent in the sidebar. */
+  function parentChat(): RenderState {
+    const state = chatState();
+    state.convId = PARENT;
+    const base = state.sidebar.conversations[0]!;
+    state.sidebar.conversations = [
+      { ...base, id: PARENT, title: "Paramount" },
+      { ...base, id: CHILD, title: "TUI lane", parentConversationId: PARENT },
+    ];
+    return state;
+  }
+  function agentMessage(text: string, startedAt = 1_500, to = PARENT, relation: "parent" | "reply" = "parent"): Message {
+    return { role: "system", text, color: "muted", metadata: { ...meta(startedAt), endedAt: startedAt, kind: "agent_message", agentMessage: { to, relation } } } as Message;
+  }
+  const fromChild = (body: string) => user(`[message from exo:${CHILD} (TUI lane), your subagent; woken by: build the chat view]\n\n${body}`, { kind: "exo_send", sourceId: CHILD });
+
+  test("in the subagent's chat its message to its parent shows, muted, marked → parent; its delegation and work log don't", () => {
+    const state = childChat();
+    state.messages = [
+      user("[exo delegation] build the chat view", { kind: "exo_send", sourceId: PARENT }),
+      reply("checking the files", false),
+      agentMessage("Done: three commits on agent-messages."),
+      reply("Reported to my parent.", false),
+    ];
+    const shown = rows(state);
+    expect(shows(state, "build the chat view")).toBe(false);
+    expect(shows(state, "Reported to my parent.")).toBe(false);
+    const body = shown.findIndex(row => row.includes("Done: three commits on agent-messages."));
+    expect(body).toBeGreaterThan(-1);
+    expect(shown.some(row => /→ Paramount/.test(row))).toBe(true);
+    // Muted: the text is drawn in the muted colour.
+    const built = buildMessageLines(state, 100);
+    const textRow = built.lines.find(line => stripAnsi(line).includes("Done: three commits"))!;
+    expect(textRow.includes(theme.muted)).toBe(true);
+    // Not a reply to him: not a sent message's row, so [ ] and the reply anchoring skip it.
+    expect(built.lineAnchors.some(anchor => anchor.segment === "sent_message")).toBe(false);
+  });
+
+  test("its marker names the parent by live title, else its id", () => {
+    const state = childChat();
+    state.messages = [agentMessage("hi parent")];
+    expect(shows(state, "→ Paramount")).toBe(true);
+    state.sidebar.conversations = state.sidebar.conversations.filter(conv => conv.id !== PARENT);
+    expect(shows(state, `→ ${PARENT}`)).toBe(true);
+  });
+
+  test("an agent message never counts as his reply: his message still waits, Working stays", () => {
+    const state = childChat();
+    state.messages = [at(user("how far along?"), Date.now() - 3_000), agentMessage("Progress: tests written.", Date.now() - 1_000)];
+    state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
+    expect(rows(state).some(row => /^  . Working/.test(row))).toBe(true);
+    expect(shows(state, "Progress: tests written.")).toBe(true);
+  });
+
+  test("live, it goes in above the Working row in time order and stays there", () => {
+    const state = childChat();
+    state.messages.push(at(user("status?"), Date.now() - 3_000));
+    state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
+    state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "e1", toolName: "exo", input: { message: { conversation: "parent", text: "x" } }, summary: "" });
+    const sentAt = Date.now();
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: "Halfway there.", color: "muted", metadata: { ...meta(sentAt), endedAt: sentAt, kind: "agent_message", agentMessage: { to: PARENT, relation: "parent" } } }, state);
+    const shown = rows(state);
+    const message = shown.findIndex(row => row.includes("Halfway there."));
+    const working = shown.findIndex(row => /^  . Working/.test(row));
+    expect(message).toBeGreaterThan(-1);
+    expect(message).toBeLessThan(working);
+    expect(state.messages.some(msg => msg.role === "system" && msg.text === "Halfway there.")).toBe(true);
+  });
+
+  test("r doesn't take one: it is not a chat message to him", () => {
+    const state = childChat();
+    const entry = agentMessage("FYI parent.");
+    state.messages = [entry];
+    expect(chatMessageQuote(state, entry)).toBeNull();
+  });
+
+  test("outside the chat a muted row says where it went: → parent | clock", () => {
+    const state = childChat();
+    state.showAllMessages = true;
+    state.messages = [user("go", { kind: "exo_send", sourceId: PARENT }), agentMessage("Done.", Date.now()), reply("Reported.", false)];
+    expect(chatViewActive(state)).toBe(false);
+    const shown = rows(state);
+    const done = shown.findIndex(row => row.includes("Done."));
+    expect(shown.slice(done - 1, done + 2).some(row => /^\s*→ Paramount \| \S+/.test(row))).toBe(true);
+  });
+
+  test("in the parent's chat a child's message stays out, as other automated input does", () => {
+    const state = parentChat();
+    state.messages = [user("build it"), sent("Delegated."), fromChild("Done: three commits."), reply("Noted.", false)];
+    expect(shows(state, "Done: three commits.")).toBe(false);
+    expect(shows(state, "TUI lane")).toBe(false);
+    expect(shows(state, "Delegated.")).toBe(true);
+  });
+
+  test("in the parent's Messages view it reads as from the child: provenance above, the body in full, no header", () => {
+    const state = parentChat();
+    state.showAllMessages = true;
+    state.messages = [user("build it"), sent("Delegated."), fromChild("Done: three commits.\n\nAll tests pass."), reply("Noted.", false)];
+    const shown = rows(state);
+    const body = shown.findIndex(row => row.includes("Done: three commits."));
+    expect(body).toBeGreaterThan(0);
+    expect(shown[body - 1]).toMatch(/^\s*← TUI lane \| woken by: build the chat view$/);
+    expect(shows(state, "All tests pass.")).toBe(true);
+    expect(shows(state, "[message from exo:")).toBe(false);
   });
 });

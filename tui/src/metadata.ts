@@ -227,6 +227,8 @@ export function renderChatMetadata(
     /** A live turn (a durable sleep): the duration runs and no finish time shows. */
     active?: boolean;
     sent?: { route?: string; pushFailed?: boolean; workStartedAt?: number | null };
+    /** An agent's message to another conversation: `→ <its title>` leads the row and always stays. */
+    to?: string;
   } = {},
 ): string[] {
   if (!metadata) return [];
@@ -252,7 +254,8 @@ export function renderChatMetadata(
   const lead = "  ";
   const width = options.width ?? Infinity;
   const withDuration = duration ? [duration, ...rest] : rest;
-  const choices = [[chatModelName(metadata.model), ...withDuration], withDuration, rest].filter(parts => parts.length > 0);
+  const to = options.to !== undefined ? [`→ ${options.to}`] : [];
+  const choices = [[...to, chatModelName(metadata.model), ...withDuration], [...to, ...withDuration], [...to, ...rest]].filter(parts => parts.length > 0);
   const fits = choices.find(parts => visibleLength(lead + parts.join(" | ")) <= width) ?? choices.at(-1) ?? [];
   const line = truncateToWidth(lead + fits.join(" | "), width);
   return [`${theme.dim}${line}${theme.reset}`];
