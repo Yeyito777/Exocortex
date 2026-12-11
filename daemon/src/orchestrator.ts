@@ -898,6 +898,17 @@ async function orchestrateAdmittedAssistantTurn(
   // next-turn messages into it at its own tool boundaries. While one is
   // subscribed, a steer waits for that boundary instead of preempting it.
   const queuedInputSubscriptions = new Set<() => void>();
+  const queuedInputListeners = new Set<() => void>();
+  // What joins the turn changes without the queue changing (a long sleep
+  // starts or is woken): offer the provider the entries again, or automated
+  // input that woke the sleep never reaches it and keeps waking every sleep.
+  let joinsTurnState = "false:false";
+  const reofferQueuedInput = () => {
+    const state = `${inlineLongSleeps.size > 0}:${inlineSleepWoken}`;
+    if (state === joinsTurnState) return;
+    joinsTurnState = state;
+    for (const listener of [...queuedInputListeners]) listener();
+  };
   /** Entries as last offered, to commit one taken before it changed or left the queue. */
   const offeredQueueEntries = new Map<string, QueuedMessage>();
   const queuedInput: QueuedInputSource = {
@@ -911,7 +922,12 @@ async function orchestrateAdmittedAssistantTurn(
         });
     },
     subscribe(listener) {
-      const unsubscribe = convStore.observeQueuedMessages(listener);
+      const stopObserving = convStore.observeQueuedMessages(listener);
+      queuedInputListeners.add(listener);
+      const unsubscribe = () => {
+        queuedInputListeners.delete(listener);
+        stopObserving();
+      };
       queuedInputSubscriptions.add(unsubscribe);
       return () => {
         queuedInputSubscriptions.delete(unsubscribe);
@@ -957,6 +973,7 @@ async function orchestrateAdmittedAssistantTurn(
     if (inlineLongSleeps.size > 0) {
       convStore.advanceAutomatedQueuedMessagesToNextTurn(convId);
       if (convStore.hasQueuedNextTurn(convId)) inlineSleepWoken = true;
+      reofferQueuedInput();
     }
     if (!hasQueuedSteer()) return;
     steerRequested = true;
@@ -1199,7 +1216,7 @@ async function orchestrateAdmittedAssistantTurn(
         // Automated input queued earlier would end a suspended sleep at once.
         queueMicrotask(steerTurn);
       }
-      if (!active) inlineLongSleeps.delete(taskId);
+      if (!active && inlineLongSleeps.delete(taskId)) reofferQueuedInput();
       if (!active && inlineTimerSleeps.delete(taskId) && inlineTimerSleeps.size === 0) {
         // As after a suspended turn's wake, work after a long sleep starts a
         // new timer, and after a short one the timer picks up where it stopped:
@@ -2085,6 +2102,7 @@ async function orchestrateAdmittedAssistantTurn(
         });
       }
       inlineSleepWoken = false;
+      reofferQueuedInput();
       steerRequested = hasQueuedSteer();
       preemptionsWithoutDelivery = 0;
       return apiMsgs;

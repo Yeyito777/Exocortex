@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
-import { appendMessages, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
+import { appendMessages, backgroundActiveTool, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
 import { load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
@@ -505,6 +505,62 @@ describe("instant steering", () => {
       expect(getQueuedMessages(convId)).toEqual([]);
     });
   }
+
+  test("automated input that wakes a long chrono sleep in his Claude Code turn is offered to the provider, so it wakes one sleep, not every one", async () => {
+    const convId = id("inline-sleep-reoffer");
+    create(convId, "anthropic", "claude-opus-5-5");
+    const sleepOutputs: string[] = [];
+    const offers: string[][] = [];
+    let offeredAfterWake = null as string[][] | null;
+    let requests = 0;
+    const fakeStream = (async (_provider, _messages, _model, streamCallbacks, options) => {
+      if (++requests > 1) return finalAnswer("done");
+      const queued = options!.queuedInput!;
+      // What Claude Code's input sender does: look at what joins the turn whenever told to.
+      const offer = () => offers.push(queued.pending().map(input => input.text));
+      const unsubscribe = queued.subscribe(offer);
+      try {
+        // A subagent's report waits: it does not join a turn answering him.
+        pushQueuedMessage(convId, "subagent report", "next-turn", undefined, undefined, undefined, "report-1",
+          undefined, { kind: "exo_send", sourceId: "child" });
+        const offeredBeforeSleep = offers.at(-1);
+        for (const [index, duration] of ["30m", "30m"].entries()) {
+          const call = { id: `toolu_wait_${index}`, name: "chrono", input: { action: "sleep", duration } };
+          streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: "sleep" });
+          const [result] = await (options as any).toolExecutor([call], options?.signal);
+          sleepOutputs.push(result.output);
+          streamCallbacks.onToolResult?.({ type: "tool_result", toolCallId: call.id, toolName: call.name, output: result.output, isError: false });
+          await new Promise(resolve => setTimeout(resolve, 0));
+          const offered = queued.pending();
+          if (index === 0) {
+            // The report woke the sleep; Claude Code takes in what it was offered.
+            offeredAfterWake = [offeredBeforeSleep ?? [], offers.at(-1) ?? []];
+            if (offered.length > 0) await streamCallbacks.onQueuedInput!(offered);
+          }
+        }
+        return { ...finalAnswer("done"), transcriptMessages: [{ role: "assistant", content: [{ type: "text", text: "done" }] }] };
+      } finally {
+        unsubscribe();
+      }
+    }) as typeof streamMessage;
+
+    const pending = orchestrateSendMessage(
+      server() as never, null, undefined, convId, "wait for the subagent", Date.now(), callbacks(fakeStream),
+    );
+    let settled = false;
+    void pending.finally(() => { settled = true; });
+    // The second sleep has nothing to wake it: end it by hand once it is running.
+    while (!settled && !getSummary(convId)?.tasks?.some(task => task.id === "chrono:sleep:toolu_wait_1")) await Bun.sleep(1);
+    if (!settled) expect(backgroundActiveTool(convId, "manual")).toBe("backgrounded");
+    const outcome = await pending;
+
+    expect(outcome.ok).toBe(true);
+    expect(requests).toBe(1);
+    expect(offeredAfterWake).toEqual([[], ["subagent report"]]);
+    expect(sleepOutputs[0]).toMatch(/^Sleep interrupted after .* the user sent a message/);
+    expect(sleepOutputs[1]).toMatch(/^Sleep interrupted after .* the user stopped waiting/);
+    expect(getQueuedMessages(convId)).toEqual([]);
+  });
 
   for (const operation of ["sleep", "wait"] as const) {
     for (const queuedBeforeSleep of [true, false]) {
