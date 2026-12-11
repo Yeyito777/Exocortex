@@ -858,7 +858,7 @@ function layoutUserMessageRows(
 }
 
 /**
- * Paint laid-out rows as a right-anchored bubble, text left-aligned inside it. Each run of rows that shares
+ * Paint laid-out rows as a right-anchored bubble, each row's text flush to its right edge. Each run of rows that shares
  * a width shares one bubble edge, sized from the complete message at that
  * width, so every row of the run gets the same alignment and background.
  */
@@ -887,11 +887,11 @@ function paintUserBubbleRows(
     );
     const inner = Math.max(0, bubbleWidth - USER_BUBBLE_PADDING * 2);
     const screenOffset = " ".repeat(Math.max(0, cols - bubbleWidth - USER_BUBBLE_MARGIN));
-    const padLeft = " ".repeat(USER_BUBBLE_PADDING);
+    const padRight = " ".repeat(USER_BUBBLE_PADDING);
 
     for (let index = runStart; index < runEnd; index++) {
       const row = rows[index];
-      const padRight = " ".repeat(Math.max(0, inner - termWidth(row.text)) + USER_BUBBLE_PADDING);
+      const padLeft = " ".repeat(Math.max(0, inner - termWidth(row.text)) + USER_BUBBLE_PADDING);
       const styledText = row.badge ? `${theme.dim}${row.text}${theme.reset}${background}` : row.text;
       lines.push(`${screenOffset}${background}${padLeft}${styledText}${padRight}${theme.reset}`);
       texts.push({ col: screenOffset.length + padLeft.length, length: row.text.length });

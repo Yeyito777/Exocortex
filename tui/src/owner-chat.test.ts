@@ -498,7 +498,7 @@ describe("the chat view", () => {
     expect(all.slice(first + 1, first + 3)).toEqual(["", expect.stringContaining("two")]);
   });
 
-  test("his long message is a right-anchored bubble at most ~70% wide, its text left-aligned inside", () => {
+  test("his long message is a right-anchored bubble at most ~70% wide, each row's text flush to its right edge", () => {
     const state = chatState();
     const long = "can you move my gym session tomorrow to the evening, and if the TA hasn't answered about the PS8 extension by noon ping them again";
     state.messages.push(user(long), reply("On it.", true));
@@ -506,10 +506,13 @@ describe("the chat view", () => {
     const bubble = built.lineAnchors.flatMap((anchor, row) => anchor.segment === "user_content" ? [stripAnsi(built.lines[row]!)] : []);
     expect(bubble.length).toBeGreaterThan(1);
     const textStart = (row: string) => row.length - row.trimStart().length;
-    // Every row starts its text at the same column and the block ends at the same edge.
-    expect(new Set(bubble.map(textStart)).size).toBe(1);
+    // Every row ends its text at the same column (the bubble's padding inside its right edge),
+    // so a shorter row starts further right: ragged left, flush right.
+    expect(new Set(bubble.map(row => row.trimEnd().length)).size).toBe(1);
+    expect(new Set(bubble.map(textStart)).size).toBeGreaterThan(1);
+    // One background block: every row is the same width.
     expect(new Set(bubble.map(row => row.length)).size).toBe(1);
-    expect(textStart(bubble[0]!)).toBeGreaterThanOrEqual(28);
+    expect(Math.min(...bubble.map(textStart))).toBeGreaterThanOrEqual(28);
     expect(bubble.map(row => row.trim()).join(" ")).toBe(long);
     // A short one stays a short bubble at the right.
     const short = chatState();

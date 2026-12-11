@@ -299,7 +299,7 @@ Four depths, each a superset of the one before:
   skin-toned emoji draws as its base emoji (terminals split the tone off). A turn the tools answered is quiet: its
   final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
-  its text left-aligned inside (every view). A sent message's row closes
+  each row's text flush to its right edge (every view). A sent message's row closes
   it: what follows stands one blank row below (in Chat, unless the next
   message joins its group).
 - Chat view, only his own words are his bubbles: an automated prompt (a wake,
