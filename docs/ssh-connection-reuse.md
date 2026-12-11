@@ -14,8 +14,10 @@ handshake (~0.37 s to the first frame).
   directory `$TMPDIR/exocortex-ssh-<uid>/` (mode 0700, checked to be ours)
   holds `<hash of runtime dir and alias>.sock` instead. If neither can be made
   private, the TUI connects without reuse.
-- **Lifetime**: `ControlPersist=10m`: the shared connection stays up ten minutes
-  after its last session closes, then exits. The first session to find no live
+- **Lifetime**: `ControlPersist=4h`: the shared connection stays up four hours
+  after its last session closes, then exits, so reopening the TUI after a break
+  skips the handshake too (it was ten minutes until Dec 2026). A dropped network
+  still ends it within about 45 s (`ServerAliveInterval=15`/`CountMax=3`). The first session to find no live
   master becomes one (`ControlMaster=auto`); the master runs in the background
   in its own session, so closing the terminal doesn't end it.
 - **Options**: the master is always created by Exocortex with its own options
@@ -34,7 +36,7 @@ handshake (~0.37 s to the first frame).
 
 ## Security tradeoff
 
-While a master runs (in use, or up to ten minutes after), **any process running
+While a master runs (in use, or up to four hours after), **any process running
 as the same local user** can open new sessions to that host through the
 socket without authenticating: no key, agent prompt or passphrase is asked
 again. The directory is private to the user (0700, owner checked), so other

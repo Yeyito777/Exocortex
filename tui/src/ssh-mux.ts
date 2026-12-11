@@ -18,7 +18,8 @@ import { join } from "node:path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { spawnSshProxy, type SshConnectionReuse, type SshProbeFallback, type SshProcess } from "@exocortex/shared/ssh-transport";
 
-export const SSH_CONTROL_PERSIST = "10m";
+/** Long enough that reopening the TUI after a break skips the handshake too; a lost network still ends the master within ~45 s (ServerAlive). */
+export const SSH_CONTROL_PERSIST = "4h";
 /** A session through an existing master without a pong by then also tries a fresh connection. */
 export const SSH_MASTER_FALLBACK_MS = 2_500;
 /**
