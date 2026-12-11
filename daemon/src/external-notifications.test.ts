@@ -19,6 +19,7 @@ import {
   subscribeExternalNotification,
   unsubscribeExternalNotification,
   updateExternalNotificationSubscription,
+  isExternalNotificationSourceActive,
 } from "./external-notifications";
 
 beforeEach(() => resetExternalNotificationsForTest());
@@ -268,6 +269,18 @@ describe("external notification registry", () => {
     const [reloaded] = listExternalNotificationSubscriptions();
     expect(reloaded).toEqual(expect.objectContaining({ id: subscription.id, name: "Fede DMs", sourceLabel: "New label" }));
     expect(getConversationExternalIntegrations("c2")[0]).toEqual(expect.objectContaining({ label: "Fede DMs", sourceLabel: "New label" }));
+  });
+
+  test("a persistent source (no process hosts it) stays active across a daemon reload; others read offline until they announce", () => {
+    registerExternalNotificationSource({ toolName: "awaiting", id: "replies", label: "Awaited replies", persistent: true });
+    registerExternalNotificationSource({ toolName: "whatsapp", id: "incoming", label: "Incoming messages" });
+    subscribeExternalNotification({ toolName: "awaiting", sourceId: "replies", convId: "c5" });
+    subscribeExternalNotification({ toolName: "whatsapp", sourceId: "incoming", convId: "c5" });
+
+    reloadExternalNotificationsForTest();
+    const status = Object.fromEntries(getConversationExternalIntegrations("c5").map(route => [route.toolName, route.status]));
+    expect(status).toEqual({ awaiting: "active", whatsapp: "offline" });
+    expect(isExternalNotificationSourceActive("awaiting", "replies")).toBe(true);
   });
 
   test("loads persisted routes written before names existed", () => {

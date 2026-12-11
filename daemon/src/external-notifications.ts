@@ -165,7 +165,7 @@ function normalizeSource(raw: unknown): ExternalNotificationSource | null {
     const label = cleanRequired(value.label ?? "", "source.label", MAX_LABEL_LENGTH);
     const description = cleanOptional(value.description, "source.description", MAX_DESCRIPTION_LENGTH);
     const registeredAt = Number.isFinite(value.registeredAt) ? Number(value.registeredAt) : Date.now();
-    return { toolName, id, label, ...(description ? { description } : {}), registeredAt };
+    return { toolName, id, label, ...(description ? { description } : {}), registeredAt, ...(value.persistent === true ? { persistent: true } : {}) };
   } catch {
     return null;
   }
@@ -221,7 +221,10 @@ function ensureLoaded(): void {
     if (parsed.version !== FILE_VERSION) throw new Error(`unsupported version ${String(parsed.version)}`);
     for (const raw of parsed.sources ?? []) {
       const source = normalizeSource(raw);
-      if (source) sources.set(sourceKey(source.toolName, source.id), source);
+      if (!source) continue;
+      sources.set(sourceKey(source.toolName, source.id), source);
+      // No process announces it after a restart: it stays live.
+      if (source.persistent) activeSources.add(sourceKey(source.toolName, source.id));
     }
     for (const raw of parsed.subscriptions ?? []) {
       const subscription = normalizeSubscription(raw);
@@ -308,6 +311,7 @@ export function registerExternalNotificationSource(input: {
   id: string;
   label: string;
   description?: string;
+  persistent?: boolean;
 }): ExternalNotificationSource {
   ensureLoaded();
   const toolName = cleanRequired(input.toolName, "toolName");
@@ -322,6 +326,7 @@ export function registerExternalNotificationSource(input: {
     label,
     ...(description ? { description } : {}),
     registeredAt: Date.now(),
+    ...(input.persistent === true ? { persistent: true } : {}),
   };
   const affected: string[] = [];
   mutateRegistryDurably(() => {
@@ -340,7 +345,7 @@ export function registerExternalNotificationSource(input: {
       }
     }
   });
-  if (!previous || previous.label !== label || previous.description !== description || affected.length > 0) notifyChanged(affected);
+  if (!previous || previous.label !== label || previous.description !== description || previous.persistent !== source.persistent || affected.length > 0) notifyChanged(affected);
   return cloneSource(source);
 }
 

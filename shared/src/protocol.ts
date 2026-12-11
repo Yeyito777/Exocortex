@@ -755,6 +755,12 @@ export interface ExternalNotificationSource {
   description?: string;
   /** Last time the source announced itself to this daemon. */
   registeredAt: number;
+  /**
+   * No process hosts it (a helper publishes through it when something
+   * happens), so it is live from registration on, across daemon restarts,
+   * instead of reading offline until its next event.
+   */
+  persistent?: boolean;
 }
 
 /** JSON-compatible untrusted data published alongside an external event's text. */
@@ -807,6 +813,8 @@ export interface RegisterExternalNotificationSourceCommand {
     id: string;
     label: string;
     description?: string;
+    /** See ExternalNotificationSource.persistent. */
+    persistent?: boolean;
   };
 }
 
