@@ -1518,6 +1518,38 @@ describe("render caching and frame diffing", () => {
       }
     });
 
+    test("his bubbles on the left (/chat-bubbles left) stay at the left margin beside the panel and below it", () => {
+      const saved = theme.userBg;
+      // A terminal without truecolor draws the bubble in the default background: pin it apart.
+      theme.userBg = "\x1b[48;2;9;13;53m";
+      try {
+        for (const images of [true, false]) {
+          for (let cols = 110; cols <= 190; cols += 7) {
+            const state = bubbleState(cols, images ? 1 : 12, images, false);
+            state.chatBubbles = "left";
+            const rows = bubbleRows(state);
+            const label = `cols=${cols} images=${images}`;
+            expect(rows.filter(row => row.narrow).length, label).toBeGreaterThan(0);
+            for (const [run, width] of [[rows.filter(row => row.narrow), state.layout.historyWidth], [rows.filter(row => !row.narrow), cols]] as const) {
+              for (const row of run) {
+                const detail = `${label}: ${JSON.stringify(row.plain)}`;
+                // One contiguous background span from the history's left margin, the text one cell in,
+                expect(row.bgCols[0], detail).toBe(2);
+                expect(row.bgCols.at(-1)! - row.bgCols[0] + 1, detail).toBe(row.bgCols.length);
+                expect(row.plain.length - row.plain.trimStart().length, detail).toBe(3);
+                // never past the narrow history's edge, one width per run.
+                expect(row.bgCols.at(-1)!, detail).toBeLessThanOrEqual(width - 3);
+                expect(row.bgCols.length, detail).toBe(run[0]!.bgCols.length);
+              }
+            }
+            expect(rows.slice(0, images ? -2 : undefined).map(row => row.plain.trim()).join(" "), label).toBe(ownerText);
+          }
+        }
+      } finally {
+        theme.userBg = saved;
+      }
+    });
+
     test("realigns each side of a bubble that straddles the panel's bottom edge", () => {
       for (let cols = 120; cols <= 180; cols += 10) {
         const state = bubbleState(cols, 1, true, false);

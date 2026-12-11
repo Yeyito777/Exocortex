@@ -607,8 +607,13 @@ function isRightAlignedHistorySegment(segment: RenderLineSegment | undefined): b
     || segment === "reaction_chip";
 }
 
-/** Rows whose leading spaces express viewport alignment rather than semantic indentation. */
-function shiftsWithNarrowHistory(segment: RenderLineSegment | undefined): boolean {
+/**
+ * Rows whose leading spaces express viewport alignment rather than semantic indentation.
+ * His bubbles at the left (/chat-bubbles left) keep their margin: nothing to shift.
+ */
+function shiftsWithNarrowHistory(anchor: BuildMessageLinesResult["lineAnchors"][number] | undefined): boolean {
+  if (anchor?.bubbleLeft) return false;
+  const segment = anchor?.segment;
   return segment === "user_content"
     || segment === "user_image"
     || segment === "queued_content"
@@ -628,8 +633,8 @@ function followsNarrowNeighbour(lineAnchors: BuildMessageLinesResult["lineAnchor
     || (previous.segment === "reply_quote" && (anchor.segment === "user_content" || anchor.segment === "queued_content"));
 }
 
-function continuationIndent(line: string, segment: RenderLineSegment | undefined): string {
-  if (shiftsWithNarrowHistory(segment)) return "";
+function continuationIndent(line: string, anchor: BuildMessageLinesResult["lineAnchors"][number] | undefined): string {
+  if (shiftsWithNarrowHistory(anchor)) return "";
   return stripAnsi(line).match(/^ +(?=\S)/)?.[0] ?? "";
 }
 
@@ -676,6 +681,7 @@ function composeSemanticUserRows(
     sourceEnd,
     colsForRow,
     ownerWords(owner.text, automation) ? theme.userBg : theme.automatedUserBg,
+    anchor.bubbleLeft ? "left" : "right",
   );
   const rows: ViewportHistoryRow[] = [];
   let canonicalLineIndex = lineIndex;
@@ -751,7 +757,7 @@ function composeViewportFrom(
     let remainder = lineIndex === start.lineIndex ? start.sourceRemainder : allLines[lineIndex];
     let startCol = lineIndex === start.lineIndex ? start.startCol : 0;
     let isReflowContinuation = startCol > 0;
-    const indent = continuationIndent(allLines[lineIndex], lineAnchors[lineIndex]?.segment);
+    const indent = continuationIndent(allLines[lineIndex], lineAnchors[lineIndex]);
     const firstRowOfLine = rows.length;
 
     for (;;) {
@@ -759,10 +765,9 @@ function composeViewportFrom(
       const overlapsPanel: boolean = (inNarrowRun && rows.length === firstRowOfLine) || (screenOffset >= panelTopOffset && screenOffset < panelEndOffset);
       lastNarrow = overlapsPanel;
       const width = overlapsPanel ? narrowWidth : fullWidth;
-      const segment = lineAnchors[lineIndex]?.segment;
       if (overlapsPanel
         && startCol === 0
-        && shiftsWithNarrowHistory(segment)) {
+        && shiftsWithNarrowHistory(lineAnchors[lineIndex])) {
         const shifted = trimAnsiLeadingSpaces(remainder, Math.max(0, fullWidth - narrowWidth));
         remainder = shifted.line;
         startCol = shifted.removed;
@@ -881,13 +886,12 @@ function composeFixedWidthRows(
     }
 
     const canonicalLine = allLines[lineIndex] ?? "";
-    const indent = continuationIndent(canonicalLine, anchor?.segment);
+    const indent = continuationIndent(canonicalLine, anchor);
     let sourceLine = lineIndex === start.lineIndex ? start.sourceRemainder : canonicalLine;
     let sourceCol = lineIndex === start.lineIndex ? start.startCol : 0;
     const startsAsContinuation = sourceCol > 0;
-    const segment = anchor?.segment;
     if (!startsAsContinuation
-      && shiftsWithNarrowHistory(segment)) {
+      && shiftsWithNarrowHistory(anchor)) {
       const shifted = trimAnsiLeadingSpaces(sourceLine, Math.max(0, canonicalWidth - safeWidth));
       sourceLine = shifted.line;
       sourceCol = shifted.removed;

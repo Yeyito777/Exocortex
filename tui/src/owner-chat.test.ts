@@ -1951,3 +1951,121 @@ test("at local midnight today's info lines become Yesterday's, without a restart
   expect(info()).toMatch(/\| Yesterday 11:50pm$/);
   setSystemTime();
 });
+
+// ── /chat-bubbles: his bubbles at the right (default) or the left ──
+
+describe("his bubbles on the left (/chat-bubbles left)", () => {
+  const long = "can you move my gym session tomorrow to the evening, and if the TA hasn't answered about the PS8 extension by noon ping them again";
+  const left = (state: RenderState) => { state.chatBubbles = "left"; return state; };
+  const bubbleRows = (state: RenderState, segment = "user_content") => {
+    const built = buildMessageLines(state, 100);
+    return built.lineAnchors.flatMap((anchor, row) => anchor.segment === segment ? [{ raw: built.lines[row]!, plain: stripAnsi(built.lines[row]!), anchor }] : []);
+  };
+  const textStart = (row: string) => row.length - row.trimStart().length;
+
+  test("defaults to the right", () => {
+    expect(chatState().chatBubbles).toBe("right");
+  });
+
+  test("his bubble sits at the left edge, its text left-aligned; the agent's messages don't move", () => {
+    const state = left(chatState());
+    state.messages.push(user(long), reply("On it.", true));
+    const bubble = bubbleRows(state);
+    expect(bubble.length).toBeGreaterThan(1);
+    // The background starts at the history's left margin, the text one cell in, on every row.
+    for (const row of bubble) {
+      expect(row.raw.startsWith(`  ${theme.userBg}`)).toBe(true);
+      expect(textStart(row.plain)).toBe(3);
+    }
+    // One block (every row the same width), ragged on the right, at most ~70% wide.
+    expect(new Set(bubble.map(row => row.plain.length)).size).toBe(1);
+    expect(new Set(bubble.map(row => row.plain.trimEnd().length)).size).toBeGreaterThan(1);
+    expect(bubble[0]!.plain.length).toBeLessThanOrEqual(2 + 70);
+    expect(bubble.map(row => row.plain.trim()).join(" ")).toBe(long);
+    // Yank and the cursor read his text from where it is drawn.
+    for (const row of bubble) expect(row.anchor.userFlowText?.col).toBe(3);
+
+    const right = chatState();
+    right.messages.push(user(long), reply("On it.", true));
+    // The day's first bubble keeps its flow rows under the divider its first row brings in (either side).
+    const rightBubble = bubbleRows(right);
+    expect(rightBubble.length).toBe(bubble.length);
+    for (const row of rightBubble) expect(row.anchor.userFlowText?.col).toBe(row.plain.length - row.plain.trimStart().length);
+    const agentRows = (s: RenderState) => rows(s).filter(row => !row.includes("gym") && !row.includes("PS8") && !row.includes("noon"));
+    expect(agentRows(state)).toEqual(agentRows(right));
+
+    const short = left(chatState());
+    short.messages.push(user("ok"));
+    expect(rows(short).at(-1)).toBe("   ok");
+  });
+
+  test("switching sides redraws the bubbles at once", () => {
+    const state = chatState();
+    state.messages.push(user("ok"), reply("Done.", true));
+    expect(rows(state).find(row => row.includes("ok"))).toMatch(/^ {10,}ok$/);
+    state.chatBubbles = "left";
+    expect(rows(state).find(row => row.includes("ok"))).toBe("   ok");
+    state.chatBubbles = "right";
+    expect(rows(state).find(row => row.includes("ok"))).toMatch(/^ {10,}ok$/);
+  });
+
+  test("what hangs on his bubble's edge follows it: his reply's quote, the reaction chip, the provenance row", () => {
+    const state = left(chatState());
+    const quoted: Message = { role: "user", text: "yes do that", metadata: { ...meta(500), endedAt: 500, tokens: 0, messageId: "b2c4d", replyTo: { id: "s7k2q", author: "agent", excerpt: "Want me to book it?", at: 400 } } };
+    state.messages = [typed("great, thanks", "k3f9a"), reaction("👍", { id: "k3f9a", excerpt: "great, thanks" }), reply("Reacted.", false), quoted, reply("Booked.", true)];
+    const shown = rows(state);
+    const thanks = shown.findIndex(row => row.includes("great, thanks"));
+    expect(shown[thanks]).toBe("   great, thanks");
+    expect(shown[thanks + 1]).toBe("   👍");
+    const yes = shown.findIndex(row => row.includes("yes do that"));
+    expect(shown[yes - 1]).toBe("  ▎ Want me to book it?");
+    expect(shown[yes]).toBe("   yes do that");
+
+    const relayed = left(chatState());
+    relayed.showAllMessages = true;
+    relayed.messages.push(user("[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord.", { kind: "external_notification" }), reply("Here.", false));
+    const relayRows = rows(relayed);
+    const dm = relayRows.findIndex(row => row.includes("are you there?"));
+    expect(relayRows[dm]).toBe("   are you there?");
+    expect(relayRows[dm + 1]).toBe("  via Discord/paramount | DM");
+  });
+
+  test("a message sent mid-turn: the steer bubble, sending…, not delivered and the queue's label sit on the left", () => {
+    const running = () => {
+      const state = left(chatState());
+      state.messages.push(user("hi"), reply("hello", true), at(user("and the flights?"), Date.now() - 3_000));
+      state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
+      return state;
+    };
+    const state = running();
+    state.daemonLinkDown = true;
+    openQueuePrompt(state, "and the Copa one?");
+    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+    state.queuePrompt!.fromChat = true;
+    if (confirmQueueMessage(state).action !== "queue") throw new Error("not queued");
+    let shown = rows(state);
+    const copa = shown.findIndex(row => row.includes("and the Copa one?"));
+    expect(shown[copa]).toBe("   and the Copa one?");
+    expect(shown[copa + 1]).toBe("  sending…");
+    // Stacked with his message before it (one group), both on the left.
+    expect(shown[copa - 1]).toBe("   and the flights?");
+    // Ctrl+O: the queue row's label on the left too.
+    state.daemonLinkDown = false;
+    state.showAllMessages = true;
+    shown = rows(state);
+    const label = shown.find(row => /queued: (steer|next turn)/.test(row));
+    expect(label).toMatch(/^  queued: /);
+
+    const refused = running();
+    openQueuePrompt(refused, "book the Copa one");
+    refused.queuePrompt!.selection = CHAT_SEND_TIMING;
+    refused.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(refused);
+    if (result.action !== "queue") throw new Error("not queued");
+    settleRejectedQueueRequest(refused, queueRequestId(result.queueId), "queue full");
+    const chat = rows(refused);
+    const bubble = chat.findIndex(row => row.includes("book the Copa one"));
+    expect(chat[bubble]).toBe("   book the Copa one");
+    expect(chat[bubble + 1]).toBe("  ✗ not delivered: queue full");
+  });
+});

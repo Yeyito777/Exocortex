@@ -296,6 +296,46 @@ describe("/diagnostics", () => {
   });
 });
 
+describe("/chat-bubbles", () => {
+  test("defaults to right, switches explicitly, persists, and keeps other config", () => {
+    const original = { ...defaultExocortexConfig(), tui: { hideSensitiveInfo: true, clock: "24h" as const } };
+    writeExocortexConfig(original);
+    const state = createInitialState();
+    expect(state.chatBubbles).toBe("right");
+
+    state.inputBuffer = "/chat-bubbles left";
+    state.cursorPos = state.inputBuffer.length;
+    expect(tryCommand("/chat-bubbles left", state)).toEqual({ type: "handled" });
+    expect(state.chatBubbles).toBe("left");
+    expect(state.inputBuffer).toBe("");
+    expect(state.messages.at(-1)).toMatchObject({ text: "Your messages: left." });
+    expect(readExocortexConfig()).toEqual({ ...original, tui: { ...original.tui, chatBubbles: "left" } });
+    expect(createInitialState().chatBubbles).toBe("left");
+
+    expect(tryCommand("/chat-bubbles RIGHT", state)).toEqual({ type: "handled" });
+    expect(state.chatBubbles).toBe("right");
+    expect(readExocortexConfig().tui?.chatBubbles).toBe("right");
+    expect(createInitialState().chatBubbles).toBe("right");
+  });
+
+  test("bare /chat-bubbles shows the value; anything else shows the usage", () => {
+    writeExocortexConfig(defaultExocortexConfig());
+    const state = createInitialState();
+    const before = readExocortexConfig();
+    expect(tryCommand("/chat-bubbles", state)).toEqual({ type: "handled" });
+    expect(state.messages.at(-1)).toMatchObject({ text: "Your messages: right." });
+    expect(tryCommand("/chat-bubbles middle", state)).toEqual({ type: "handled" });
+    expect(state.messages.at(-1)).toMatchObject({ text: "Usage: /chat-bubbles [left|right]" });
+    expect(state.chatBubbles).toBe("right");
+    expect(readExocortexConfig()).toEqual(before);
+  });
+
+  test("completes left and right", () => {
+    expect(commandList().some(entry => entry.name === "/chat-bubbles")).toBe(true);
+    expect(getCommandArgs(createInitialState(), "/chat-bubbles")["/chat-bubbles"].map(item => item.name)).toEqual(["right", "left"]);
+  });
+});
+
 describe("/clock", () => {
   test("defaults to 12h, switches explicitly, persists, and keeps other config", () => {
     const original = { ...defaultExocortexConfig(), tui: { hideSensitiveInfo: true } };

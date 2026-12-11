@@ -318,6 +318,8 @@ export interface TuiConfig {
   showAllMessages?: boolean;
   /** Clock for the message finish time in AI metadata: "12h" (default, `2:03pm`) or "24h" (`14:03`). */
   clock?: "12h" | "24h";
+  /** Where the owner's message bubbles sit: "right" (default, text right-aligned) or "left" (text left-aligned). Set with /chat-bubbles. */
+  chatBubbles?: "left" | "right";
   /** How sidebar folders open: expand in place ("tree", default) or replace the list ("navigate"). */
   sidebarFolders?: "navigate" | "tree";
   /** Where sidebar rows draw their activity, task, star and mark icons: before the name, after it, or right-aligned (default "right" for both). */

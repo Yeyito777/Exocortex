@@ -16,6 +16,7 @@ import type { Message, AIMessage, SystemMessage, Block, ConversationSummary } fr
 import { conversationById, replaceConversationAt } from "./sidebar/state";
 import { loadHideSensitiveInfoPreference } from "./privacy";
 import { loadClockPreference, type ClockFormat } from "./clock";
+import { loadBubbleSidePreference, type BubbleSide } from "./chatbubbles";
 import { loadAllMessagesPreference, loadDiagnosticsPreference, loadTurnWorkPreference } from "./diagnostics";
 import { theme } from "./theme";
 import type { MessageBound, RenderLineAnchor } from "./conversation";
@@ -401,6 +402,8 @@ export interface RenderState {
   showDiagnostics: boolean;
   /** Clock style of the finish time in AI metadata. TUI-only /clock. */
   clock: ClockFormat;
+  /** Where his message bubbles sit. TUI-only /chat-bubbles. */
+  chatBubbles: BubbleSide;
   /** Whether a tool-output fetch is currently in flight for the active conversation. */
   toolOutputsLoading: boolean;
   /** Daemon reqId of the newest in-flight tool-output fetch (null when unknown or idle). */
@@ -975,6 +978,7 @@ export function createInitialState(): RenderState {
 	    hideSensitiveInfo,
 	    showDiagnostics: loadDiagnosticsPreference(),
 	    clock: loadClockPreference(),
+	    chatBubbles: loadBubbleSidePreference(),
     toolOutputsLoading: false,
     toolOutputsRequestId: null,
     requestedToolOutputIds: new Set(),

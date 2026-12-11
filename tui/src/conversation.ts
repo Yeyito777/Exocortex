@@ -31,10 +31,12 @@ import { chronoCallLine, formatChronoProgress } from "@exocortex/shared/chrono";
 import { inlineLongSleepStartedAt, isDurablySleeping } from "./taskvisibility";
 import { ACTIVITY_GLYPH } from "./sidebar/activityindicator";
 import { theme } from "./theme";
+import { DEFAULT_BUBBLE_SIDE, type BubbleSide } from "./chatbubbles";
 import {
   renderBlockCached,
   renderSystemMessage,
   renderUserMessageCached,
+  USER_BUBBLE_MARGIN,
   userBubbleMaxWidth,
   userMessageFlowMetadataCached,
   type UserMessageFlowDocument,
@@ -81,19 +83,23 @@ export function conversationLoadingSpinnerText(startedAt: number, now = Date.now
 }
 
 /** A right-aligned label in the error colour: a chat message that was not delivered. */
-function rightAlignedErrorLabel(label: string, availableWidth: number): string {
-  const width = Math.max(1, availableWidth - 3);
-  const text = truncateToWidth(sanitizeUntrustedText(label).replace(/[\r\n\t]/g, " "), width);
-  return `${" ".repeat(Math.max(0, width - termWidth(text)))}${theme.error}${text}${theme.reset}`;
+/** A label under a bubble, at its outer edge: right-aligned, or at the left margin for his bubbles on the left. */
+function edgeLabelPadding(text: string, width: number, side: BubbleSide): string {
+  return " ".repeat(side === "left" ? USER_BUBBLE_MARGIN : Math.max(0, width - termWidth(text)));
 }
 
-function rightAlignedProvenanceLabel(label: string, availableWidth: number): string {
+function edgeErrorLabel(label: string, availableWidth: number, side: BubbleSide = "right"): string {
+  const width = Math.max(1, availableWidth - 3);
+  const text = truncateToWidth(sanitizeUntrustedText(label).replace(/[\r\n\t]/g, " "), width - (side === "left" ? USER_BUBBLE_MARGIN : 0));
+  return `${edgeLabelPadding(text, width, side)}${theme.error}${text}${theme.reset}`;
+}
+
+function edgeProvenanceLabel(label: string, availableWidth: number, side: BubbleSide = "right"): string {
   // These are single terminal rows, not wrapped message content. Overflow can
   // autowrap into the next sidebar row, which retained-frame diffing may skip.
   const width = Math.max(1, availableWidth - 3);
-  const text = truncateToWidth(sanitizeUntrustedText(label).replace(/[\r\n\t]/g, " "), width);
-  const padding = " ".repeat(Math.max(0, width - termWidth(text)));
-  return `${padding}${theme.muted}${theme.italic}${text}${theme.reset}`;
+  const text = truncateToWidth(sanitizeUntrustedText(label).replace(/[\r\n\t]/g, " "), width - (side === "left" ? USER_BUBBLE_MARGIN : 0));
+  return `${edgeLabelPadding(text, width, side)}${theme.muted}${theme.italic}${text}${theme.reset}`;
 }
 
 /** WhatsApp's command word in front of his relayed words: how he addressed the agent, not what he said. */
@@ -470,6 +476,8 @@ export interface RenderLineAnchor {
   videoCaptions?: VideoCaptionSlot[];
   /** A day divider's date: the row is drawn again at the width it lands on (dayDivider). */
   divider?: string;
+  /** His bubble (or what hangs on it) at the left (/chat-bubbles left): it keeps its column beside the Tasks panel. */
+  bubbleLeft?: true;
 }
 
 /** An image to draw in history, with the object that owns its placement. */
@@ -532,7 +540,8 @@ function plainExcerpt(text: string): string {
  * The quote row above a reply: `▎ <excerpt…>`, the bar in the quoted author's
  * colour. Chats are one-to-one, so no name is written: the bar's colour says
  * whose it is (his accent, the agent's muted). An agent's (reply_to) starts at
- * the left; his own (r in the history) ends at his bubble's right edge, `right`.
+ * the left; his own (r in the history) ends at his bubble's right edge, `right`
+ * (none when his bubbles sit at the left: it starts at their edge).
  */
 function quoteRow(quote: MessageQuote, width: number, right?: number): string {
   const bar = quote.author === "owner" ? theme.accent : theme.muted;
@@ -543,12 +552,12 @@ function quoteRow(quote: MessageQuote, width: number, right?: number): string {
   return `${" ".repeat(indent)}${bar}▎${theme.reset}${theme.muted} ${excerpt}${theme.reset}`;
 }
 
-/** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's right edge. */
-function reactionChip(emoji: string, bubble: readonly string[]): string {
+/** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's outer edge. */
+function reactionChip(emoji: string, bubble: readonly string[], side: BubbleSide): string {
   const right = Math.max(0, ...bubble.map(line => visibleLength(line)));
   // Its base emoji: terminals draw a skin tone as a separate swatch.
   const chip = ` ${emoji.replace(/[\u{1F3FB}-\u{1F3FF}]/gu, "") || emoji} `;
-  const pad = Math.max(2, right - termWidth(chip));
+  const pad = side === "left" ? USER_BUBBLE_MARGIN : Math.max(2, right - termWidth(chip));
   return `${" ".repeat(pad)}${theme.automatedUserBg}${chip}${theme.reset}`;
 }
 
@@ -731,6 +740,10 @@ function pastedImages(owner: object, images: readonly ImageAttachment[] | undefi
 }
 
 const USER_IMAGE_RIGHT_MARGIN = 2;
+/** His bubble and what hangs on its edge: these move to the left with /chat-bubbles left. */
+const HIS_SIDE_SEGMENTS: ReadonlySet<RenderLineSegment> = new Set<RenderLineSegment>([
+  "user_content", "queued_content", "user_image", "reply_quote", "reaction_chip", "automation_label", "queued_label",
+]);
 const ASSISTANT_IMAGE_INDENT = 2;
 
 export interface BuildMessageLinesResult {
@@ -1002,6 +1015,26 @@ export function buildMessageLines(
   const metadataOptions = { width: availableWidth, diagnostics: state.showDiagnostics, clock: state.clock, showDuration: options.showDuration };
   /** The chat view's metadata row (renderChatMetadata): no throughput or token counts. */
   const chatMetadataOptions = { width: availableWidth, clock: state.clock };
+  /** Where his bubbles sit (/chat-bubbles); what hangs on their edge follows. */
+  const bubbleSide: BubbleSide = state.chatBubbles ?? DEFAULT_BUBBLE_SIDE;
+  /** The anchors from `from` on that belong to his bubble sit at the left with it. */
+  const onHisSide = (from: number) => {
+    if (bubbleSide !== "left") return;
+    for (let row = from; row < lineAnchors.length; row++) {
+      if (HIS_SIDE_SEGMENTS.has(lineAnchors[row]!.segment)) lineAnchors[row]!.bubbleLeft = true;
+    }
+  };
+  /**
+   * The first row of `segment` pushed since `from`: a bubble's first row, after
+   * the day divider its first row may have brought in with it.
+   */
+  const firstRowSince = (from: number, segment: RenderLineSegment) => {
+    let row = from;
+    while (row < lineAnchors.length && lineAnchors[row]!.segment !== segment) row++;
+    return row;
+  };
+  /** His reply's quote ends at his bubble's right edge; at the left it starts at the margin like the bubble. */
+  const hisQuoteRight = (bubble: readonly string[]) => bubbleSide === "left" ? undefined : Math.max(0, ...bubble.map(line => visibleLength(line)));
   let lines: string[] = [];
   let wrapContinuation: boolean[] = [];
   let wrapJoiners: string[] = [];
@@ -1140,7 +1173,7 @@ export function buildMessageLines(
     if (!inlineImagesActive() || images.length === 0) return;
     const owner = images[0].owner;
     const placeAt = (width: number) => segment === "user_image"
-      ? Math.max(0, availableWidth - USER_IMAGE_RIGHT_MARGIN - width)
+      ? bubbleSide === "left" ? USER_BUBBLE_MARGIN : Math.max(0, availableWidth - USER_IMAGE_RIGHT_MARGIN - width)
       : ASSISTANT_IMAGE_INDENT;
     pushLine("", owner, segment, images[0].index);
     const pushRows = (
@@ -1307,7 +1340,7 @@ export function buildMessageLines(
     state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
     inlineImagesActive(), imageCell.width, imageCell.height, userMessageNeedsTopMargin(messages, startMessageIndex),
     // Metadata finish times follow /clock and read "yesterday"/dates relative to the local day.
-    localDayKey(Date.now()), state.clock,
+    localDayKey(Date.now()), state.clock, bubbleSide,
     // The oldest loaded message's day row waits for the page before it.
     olderHistoryUnloaded(state),
   ];
@@ -1520,17 +1553,16 @@ export function buildMessageLines(
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
       const background = messagePlan?.kind !== "notification" && ownerWords(msg.text, msg.metadata?.automation) ? theme.userBg : theme.automatedUserBg;
-      const rendered = renderUserMessageCached(msg, text, availableWidth, msg.images, background);
+      const rendered = renderUserMessageCached(msg, text, availableWidth, msg.images, background, bubbleSide);
+      const sideStart = lines.length;
       // His reply (r in the history): what it answers, right above his bubble.
       const repliesTo = msg.metadata?.replyTo;
-      if (repliesTo && !relay) {
-        pushLine(quoteRow(repliesTo, availableWidth,
-          Math.max(0, ...rendered.lines.map(line => visibleLength(line)))), msg, "reply_quote");
-      }
-      const contentStart = lines.length;
+      if (repliesTo && !relay) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(rendered.lines)), msg, "reply_quote");
+      const pushedFrom = lines.length;
       pushBlock(msg, "user_content", rendered);
+      const contentStart = firstRowSince(pushedFrom, "user_content");
       const contentEnd = lines.length;
-      const flow = userMessageFlowMetadataCached(msg, text, availableWidth, msg.images, background);
+      const flow = userMessageFlowMetadataCached(msg, text, availableWidth, msg.images, background, bubbleSide);
       if (flow && flow.starts.length === contentEnd - contentStart) {
         for (let row = 0; row < flow.starts.length; row++) {
           lineAnchors[contentStart + row].userFlowDocument = flow.document;
@@ -1540,13 +1572,14 @@ export function buildMessageLines(
         }
       }
       const reacted = reactions.size > 0 ? reactions.get(chatIdOf(msg) ?? "") : undefined;
-      if (reacted) pushLine(reactionChip(reacted, rendered.lines), msg, "reaction_chip");
+      if (reacted) pushLine(reactionChip(reacted, rendered.lines, bubbleSide), msg, "reaction_chip");
       const provenance = relay ? relayProvenance(msg.text, relay.source) : from ?? automationProvenance(msg.metadata?.automation);
-      if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
+      if (provenance) pushLine(edgeProvenanceLabel(provenance, availableWidth, bubbleSide), msg, "automation_label");
       // Sent while the link was down (sendecho.ts): pending until it is back.
-      else if (isOfflineSend(state, msg)) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), msg, "automation_label");
-      else if (isPendingAuthEcho(state, msg)) pushLine(rightAlignedProvenanceLabel("waiting for sign-in", availableWidth), msg, "automation_label");
+      else if (isOfflineSend(state, msg)) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), msg, "automation_label");
+      else if (isPendingAuthEcho(state, msg)) pushLine(edgeProvenanceLabel("waiting for sign-in", availableWidth, bubbleSide), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
+      onHisSide(sideStart);
       // In a group the next bubble stacks right under this one.
       if (!continuesGroup(messageIndex)) pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
@@ -1591,9 +1624,10 @@ export function buildMessageLines(
       // (an informational notice), and under Ctrl+I an automated bubble, never the user's.
       if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
       const contentStart = lines.length;
-      pushBlock(msg, "system_message", renderUserMessageCached(msg, msg.text, availableWidth, undefined, theme.automatedUserBg));
+      pushBlock(msg, "system_message", renderUserMessageCached(msg, msg.text, availableWidth, undefined, theme.automatedUserBg, bubbleSide));
       const contentEnd = lines.length;
-      pushLine(rightAlignedProvenanceLabel(FOLDER_AGENTS_PROVENANCE, availableWidth), msg, "automation_label");
+      pushLine(edgeProvenanceLabel(FOLDER_AGENTS_PROVENANCE, availableWidth, bubbleSide), msg, "automation_label");
+      if (bubbleSide === "left") for (let row = contentStart; row < lineAnchors.length; row++) lineAnchors[row]!.bubbleLeft = true;
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
@@ -1610,11 +1644,13 @@ export function buildMessageLines(
       // His message the daemon refused (sendecho.ts): his bubble where he sent it, marked.
       const failed = failedSendFor(state, msg);
       if (userMessageNeedsTopMargin(state.messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
-      const contentStart = lines.length;
-      pushBlock(msg, "user_content", renderUserMessageCached(msg, msg.text, availableWidth, failed?.images, theme.userBg));
+      const pushedFrom = lines.length;
+      pushBlock(msg, "user_content", renderUserMessageCached(msg, msg.text, availableWidth, failed?.images, theme.userBg, bubbleSide));
+      const contentStart = firstRowSince(pushedFrom, "user_content");
       const contentEnd = lines.length;
-      pushLine(rightAlignedErrorLabel(`✗ not delivered: ${failed?.reason ?? "refused"}`, availableWidth), msg, "automation_label");
+      pushLine(edgeErrorLabel(`✗ not delivered: ${failed?.reason ?? "refused"}`, availableWidth, bubbleSide), msg, "automation_label");
       pushImages(pastedImages(msg, failed?.images, state.convId), "user_image");
+      onHisSide(contentStart);
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "system" && msg.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) {
@@ -1642,7 +1678,7 @@ export function buildMessageLines(
     } else {
       pushBlock(msg, "system_message", renderSystemMessage(msg.text, availableWidth, msg.color));
       const provenance = automationProvenance(msg.metadata?.automation);
-      if (provenance) pushLine(rightAlignedProvenanceLabel(provenance, availableWidth), msg, "automation_label");
+      if (provenance) pushLine(edgeProvenanceLabel(provenance, availableWidth), msg, "automation_label");
       pushMessageBound(msg.role, start, start, lines.length);
     }
     // A message that showed nothing leaves the day as it was.
@@ -1748,15 +1784,14 @@ export function buildMessageLines(
     pendingDay = { key: localDayKey(now), at: now };
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
     const text = relayed === null ? qm.text : relayBubbleText(relayed);
-    const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg);
+    const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
+    const sideStart = lines.length;
     const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
-    if (repliesTo) {
-      pushLine(quoteRow(repliesTo, availableWidth,
-        Math.max(0, ...bubble.lines.map(line => visibleLength(line)))), qm, "reply_quote");
-    }
-    const contentStart = lines.length;
+    if (repliesTo) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(bubble.lines)), qm, "reply_quote");
+    const pushedFrom = lines.length;
     pushBlock(qm, "user_content", bubble);
-    const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg);
+    const contentStart = firstRowSince(pushedFrom, "user_content");
+    const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
     if (flow && flow.starts.length === lines.length - contentStart) {
       for (let row = 0; row < flow.starts.length; row++) {
         lineAnchors[contentStart + row].userFlowDocument = flow.document;
@@ -1766,8 +1801,9 @@ export function buildMessageLines(
       }
     }
     // Queued while the link is down: the daemon doesn't have it yet.
-    if (state.daemonLinkDown && qm.optimistic) pushLine(rightAlignedProvenanceLabel("sending…", availableWidth), qm, "automation_label");
+    if (state.daemonLinkDown && qm.optimistic) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), qm, "automation_label");
     pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
+    onHisSide(sideStart);
     if (!grouped?.next) pushLine("", qm, "user_margin_bottom");
     pendingDay = null;
   };
@@ -1864,13 +1900,14 @@ export function buildMessageLines(
     // Render a dimmed user bubble
     const queuedText = relayed === null ? qm.text : relayBubbleText(relayed);
     const background = ownerWords(qm.text, qm.automation) ? theme.userBg : theme.automatedUserBg;
-    const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background);
-    const queuedContentStart = lines.length;
+    const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide);
+    const queuedPushedFrom = lines.length;
     for (let i = 0; i < qr.lines.length; i++) {
       pushLine(delivering ? qr.lines[i] : `${theme.muted}${qr.lines[i]}${theme.reset}`, qm, "queued_content", i);
       if (!delivering) lineAnchors[lines.length - 1].muted = true;
     }
-    const flow = userMessageFlowMetadataCached(qm, queuedText, availableWidth, qm.images, background);
+    const queuedContentStart = firstRowSince(queuedPushedFrom, "queued_content");
+    const flow = userMessageFlowMetadataCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide);
     if (flow && flow.starts.length === qr.lines.length) {
       for (let row = 0; row < flow.starts.length; row++) {
         lineAnchors[queuedContentStart + row].userFlowDocument = flow.document;
@@ -1880,7 +1917,8 @@ export function buildMessageLines(
       }
     }
     // Timing label — right-aligned, muted italic
-    if (timingLabel) pushLine(rightAlignedProvenanceLabel(timingLabel, availableWidth), qm, "queued_label");
+    if (timingLabel) pushLine(edgeProvenanceLabel(timingLabel, availableWidth, bubbleSide), qm, "queued_label");
+    onHisSide(queuedContentStart);
   }
 
   return {

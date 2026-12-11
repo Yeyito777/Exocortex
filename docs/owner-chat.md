@@ -300,7 +300,13 @@ Four depths, each a superset of the one before:
   skin-toned emoji draws as its base emoji (terminals split the tone off). A turn the tools answered is quiet: its
   final text folds, but his own message in it always shows.
 - Bubbles: his message is a right-anchored block at most ~70% of the pane wide,
-  each row's text flush to its right edge (every view). A sent message's row closes
+  each row's text flush to its right edge (every view). `/chat-bubbles left`
+  (`tui.chatBubbles`, TUI only) puts it at the left margin instead, text flush
+  left; what hangs on its edge goes with it (his reply's quote, the reaction
+  chip, the provenance, sending…, not-delivered and queue labels, his pasted
+  images), also beside the Tasks panel (`bubbleLeft` anchors keep their
+  column). The agent's messages don't move; the bubble background and the info
+  line tell them apart. A sent message's row closes
   it: what follows stands one blank row below (in Chat, unless the next
   message joins its group).
 - Chat view, only his own words are his bubbles: an automated prompt (a wake,

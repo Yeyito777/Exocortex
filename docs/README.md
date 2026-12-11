@@ -214,6 +214,7 @@ table in step with it.
 | `/time [n]` | Timestamp of the latest (or nth-latest) chat message |
 | `/diagnostics [on\|off]` | Show output-token counts in response metadata |
 | `/clock [12h\|24h]` | Show or set the clock that replaces a finished response's duration in its metadata (`2:03pm` by default, `14:03` for 24h; saved as `tui.clock`) |
+| `/chat-bubbles [left\|right]` | Show or set which side your messages sit on: at the right with their text right-aligned (default) or at the left with it left-aligned; quote rows, reaction chips and labels follow the bubble (saved as `tui.chatBubbles`) |
 | `/theme [name]` | Show or set the theme |
 | `/folders [tree\|navigate]` | Expand sidebar folders in place (`l` expands, `h` collapses, `Enter` toggles; the default) or open them as their own list. The folders left open come back on the next start (see `/ssh`) |
 | `/hide [on\|off]` | Censor emails in the UI |

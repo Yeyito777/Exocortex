@@ -7,6 +7,7 @@ import { COMPACT_COMMAND } from "./commands/compact";
 import { CONVO_COMMAND } from "./commands/convo";
 import { DEFAULT_MODEL_COMMAND } from "./commands/default-model";
 import { CLOCK_COMMAND } from "./commands/clock";
+import { CHAT_BUBBLES_COMMAND } from "./commands/chatbubbles";
 import { DIAGNOSTICS_COMMAND } from "./commands/diagnostics";
 import { EFFORT_COMMAND } from "./commands/effort";
 import { FAST_COMMAND } from "./commands/fast";
@@ -93,6 +94,7 @@ function allCommands(): SlashCommand[] {
     TIME_COMMAND,
     DIAGNOSTICS_COMMAND,
     CLOCK_COMMAND,
+    CHAT_BUBBLES_COMMAND,
     THEME_COMMAND,
     FOLDERS_COMMAND,
     HIDE_COMMAND,

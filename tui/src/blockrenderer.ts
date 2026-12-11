@@ -7,6 +7,7 @@
  * not leak into viewport/anchor bookkeeping.
  */
 
+import { DEFAULT_BUBBLE_SIDE, type BubbleSide } from "./chatbubbles";
 import { exoCallDetail, type Block, type ExternalToolStyle, type ImageAttachment, type ToolDisplayInfo } from "./messages";
 import { formatSize, imageLabel } from "./clipboard";
 import { markdownWordWrap } from "./markdown";
@@ -74,6 +75,7 @@ interface UserMessageCacheEntry {
   imagesKey: string;
   themeName: string;
   background: string;
+  side: BubbleSide;
   result: WrapResult;
   flowDocument: UserMessageFlowDocument;
   flow: { starts: UserMessageFlowCursor[]; end: UserMessageFlowCursor; texts: UserMessageRowText[] } | null;
@@ -640,7 +642,8 @@ function renderBlock(
 }
 
 const USER_BUBBLE_PADDING = 1;
-const USER_BUBBLE_MARGIN = 2;
+/** Blank columns between his bubble and the history's edge, on whichever side it sits. */
+export const USER_BUBBLE_MARGIN = 2;
 /** His bubble's widest share of the pane, like a messaging app's: a long message stays on his side. */
 const USER_BUBBLE_MAX_SHARE = 0.7;
 const adaptiveUserBubbleWidthCache = new WeakMap<UserMessageFlowDocument, Map<number, number>>();
@@ -858,7 +861,7 @@ function layoutUserMessageRows(
 }
 
 /**
- * Paint laid-out rows as a right-anchored bubble, each row's text flush to its right edge. Each run of rows that shares
+ * Paint laid-out rows as a bubble anchored on his side (`side`), each row's text flush to its outer edge. Each run of rows that shares
  * a width shares one bubble edge, sized from the complete message at that
  * width, so every row of the run gets the same alignment and background.
  */
@@ -866,6 +869,7 @@ function paintUserBubbleRows(
   document: UserMessageFlowDocument,
   rows: readonly UserBubbleRow[],
   background: string,
+  side: BubbleSide,
 ): { lines: string[]; texts: UserMessageRowText[] } {
   const lines: string[] = [];
   const texts: UserMessageRowText[] = [];
@@ -886,12 +890,15 @@ function paintUserBubbleRows(
       ),
     );
     const inner = Math.max(0, bubbleWidth - USER_BUBBLE_PADDING * 2);
-    const screenOffset = " ".repeat(Math.max(0, cols - bubbleWidth - USER_BUBBLE_MARGIN));
-    const padRight = " ".repeat(USER_BUBBLE_PADDING);
+    const screenOffset = " ".repeat(side === "left" ? USER_BUBBLE_MARGIN : Math.max(0, cols - bubbleWidth - USER_BUBBLE_MARGIN));
 
     for (let index = runStart; index < runEnd; index++) {
       const row = rows[index];
-      const padLeft = " ".repeat(Math.max(0, inner - termWidth(row.text)) + USER_BUBBLE_PADDING);
+      // The text sits flush against the bubble's outer edge: right at the right, left at the left.
+      const slack = " ".repeat(Math.max(0, inner - termWidth(row.text)));
+      const edge = " ".repeat(USER_BUBBLE_PADDING);
+      const padLeft = side === "left" ? edge : slack + edge;
+      const padRight = side === "left" ? slack + edge : edge;
       const styledText = row.badge ? `${theme.dim}${row.text}${theme.reset}${background}` : row.text;
       lines.push(`${screenOffset}${background}${padLeft}${styledText}${padRight}${theme.reset}`);
       texts.push({ col: screenOffset.length + padLeft.length, length: row.text.length });
@@ -938,10 +945,11 @@ export function renderAdaptiveUserMessageRows(
   sourceEnd: UserMessageFlowCursor,
   colsForRow: (rowIndex: number) => number,
   background = theme.userBg,
+  side: BubbleSide = DEFAULT_BUBBLE_SIDE,
 ): AdaptiveUserMessageRow[] {
   const document = typeof text === "string" ? createUserMessageFlowDocument(text) : text;
   const rows = layoutUserMessageRows(document, sourceStart, sourceEnd, colsForRow);
-  const { lines, texts } = paintUserBubbleRows(document, rows, background);
+  const { lines, texts } = paintUserBubbleRows(document, rows, background, side);
   return rows.map((row, index) => ({
     line: lines[index],
     sourceStart: row.sourceStart,
@@ -954,9 +962,10 @@ function renderUserMessageDocument(
   document: UserMessageFlowDocument,
   cols: number,
   background: string,
+  side: BubbleSide,
 ): { result: WrapResult; starts: UserMessageFlowCursor[]; texts: UserMessageRowText[] } {
   const rows = layoutUserMessageRows(document, { lineIndex: 0, offset: 0 }, userMessageFlowEnd(document), () => cols);
-  const { lines, texts } = paintUserBubbleRows(document, rows, background);
+  const { lines, texts } = paintUserBubbleRows(document, rows, background, side);
   return {
     result: {
       lines,
@@ -973,8 +982,9 @@ export function renderUserMessage(
   cols: number,
   images?: ImageAttachment[],
   background = theme.userBg,
+  side: BubbleSide = DEFAULT_BUBBLE_SIDE,
 ): WrapResult {
-  return renderUserMessageDocument(createUserMessageFlowDocument(text, images), cols, background).result;
+  return renderUserMessageDocument(createUserMessageFlowDocument(text, images), cols, background, side).result;
 }
 
 export function renderUserMessageCached(
@@ -983,8 +993,9 @@ export function renderUserMessageCached(
   cols: number,
   images?: ImageAttachment[],
   background = theme.userBg,
+  side: BubbleSide = DEFAULT_BUBBLE_SIDE,
 ): WrapResult {
-  return userMessageCacheEntry(owner, text, cols, images, background).result;
+  return userMessageCacheEntry(owner, text, cols, images, background, side).result;
 }
 
 function userMessageCacheEntry(
@@ -993,18 +1004,19 @@ function userMessageCacheEntry(
   cols: number,
   images: ImageAttachment[] | undefined,
   background: string,
+  side: BubbleSide,
 ): UserMessageCacheEntry {
   const imagesKey = imageAttachmentsKey(images);
   const cached = userMessageRenderCache.get(owner);
   if (cached && cached.text === text && cached.cols === cols && cached.imagesKey === imagesKey
-      && cached.themeName === theme.name && cached.background === background) {
+      && cached.themeName === theme.name && cached.background === background && cached.side === side) {
     return cached;
   }
 
   const flowDocument = createUserMessageFlowDocument(text, images);
-  const { result, starts, texts } = renderUserMessageDocument(flowDocument, cols, background);
+  const { result, starts, texts } = renderUserMessageDocument(flowDocument, cols, background, side);
   const entry: UserMessageCacheEntry = {
-    text, cols, imagesKey, themeName: theme.name, background, result, flowDocument,
+    text, cols, imagesKey, themeName: theme.name, background, side, result, flowDocument,
     flow: starts.length > 0 ? { starts, end: userMessageFlowEnd(flowDocument), texts } : null,
   };
   userMessageRenderCache.set(owner, entry);
@@ -1018,12 +1030,13 @@ export function userMessageFlowMetadataCached(
   cols: number,
   images?: ImageAttachment[],
   background = theme.userBg,
+  side: BubbleSide = DEFAULT_BUBBLE_SIDE,
 ): ({ document: UserMessageFlowDocument } & {
   starts: UserMessageFlowCursor[];
   end: UserMessageFlowCursor;
   texts: UserMessageRowText[];
 }) | null {
-  const cached = userMessageCacheEntry(owner, text, cols, images, background);
+  const cached = userMessageCacheEntry(owner, text, cols, images, background, side);
   return cached.flow ? { document: cached.flowDocument, ...cached.flow } : null;
 }
 
