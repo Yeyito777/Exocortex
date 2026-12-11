@@ -167,7 +167,7 @@ and 5?
 quote snapshot as `sent.replyTo`), which the `user_message` echo carries too.
 Views strip the line with the id line (`splitOwnerMessageId`); an id that names
 nothing leaves his message as typed. Chat and Ctrl+O draw the quote row
-`▎ Paramount  Chapters 3 and 4.` right above his bubble, ending at its right
+`▎ Chapters 3 and 4.` right above his bubble, ending at its right
 edge (`chatreply.ts`, `conversation.ts`).
 
 ### Model-facing text (the owner's OK)
@@ -292,8 +292,9 @@ Four depths, each a superset of the one before:
   `◉ Waiting for the TA's reply · 1m of 6m`, the call's `what` and its time,
   the glyph in the sidebar's sleeping yellow.
 - Chat view, a reply (`reply_to`) has one dim quote row right above it,
-  `▎ you  <excerpt…>`, the bar in the quoted author's colour (the agent's own
-  messages show the conversation's name), always one row, no wider than a
+  `▎ <excerpt…>`, the bar in the quoted author's colour (his accent, the
+  agent's muted). No name is written, since chats are one-to-one (owner,
+  Dec 11). It's always one row, no wider than a
   bubble. A reaction is a chip ` 👍 ` under his bubble at its right edge, on
   the muted bubble background, never a row of its own (every view); a
   skin-toned emoji draws as its base emoji (terminals split the tone off). A turn the tools answered is quiet: its

@@ -529,18 +529,18 @@ function plainExcerpt(text: string): string {
 }
 
 /**
- * The quote row above a reply: `▎ you  <excerpt…>`, the bar in the quoted
- * author's colour. An agent's (reply_to) starts at the left; his own (r in the
- * history) ends at his bubble's right edge, `right`.
+ * The quote row above a reply: `▎ <excerpt…>`, the bar in the quoted author's
+ * colour. Chats are one-to-one, so no name is written: the bar's colour says
+ * whose it is (his accent, the agent's muted). An agent's (reply_to) starts at
+ * the left; his own (r in the history) ends at his bubble's right edge, `right`.
  */
-function quoteRow(quote: MessageQuote, agentName: string, width: number, right?: number): string {
-  const author = quote.author === "owner" ? "you" : agentName;
+function quoteRow(quote: MessageQuote, width: number, right?: number): string {
   const bar = quote.author === "owner" ? theme.accent : theme.muted;
   // Within a bubble's width, as messaging apps keep a quote inside the reply.
-  const room = Math.max(1, userBubbleMaxWidth(width) - termWidth(`▎ ${author}  `));
+  const room = Math.max(1, userBubbleMaxWidth(width) - termWidth("▎ "));
   const excerpt = truncateToWidth(sanitizeUntrustedText(plainExcerpt(quote.excerpt)) || "(earlier message)", room);
-  const indent = right === undefined ? 2 : Math.max(2, right - termWidth(`▎ ${author}  ${excerpt}`));
-  return `${" ".repeat(indent)}${bar}▎${theme.reset}${theme.muted} ${author}  ${excerpt}${theme.reset}`;
+  const indent = right === undefined ? 2 : Math.max(2, right - termWidth(`▎ ${excerpt}`));
+  return `${" ".repeat(indent)}${bar}▎${theme.reset}${theme.muted} ${excerpt}${theme.reset}`;
 }
 
 /** The agent's reaction under his bubble: ` 👍 ` on the muted bubble background, at the bubble's right edge. */
@@ -1191,7 +1191,7 @@ export function buildMessageLines(
     if (!grouped.prev && lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
     const contentStart = lines.length;
     const quote = msg.metadata?.sent?.replyTo;
-    if (quote) pushLine(quoteRow(quote, conversationTitle(state.convId ?? "") ?? "agent", availableWidth), msg, "sent_quote");
+    if (quote) pushLine(quoteRow(quote, availableWidth), msg, "sent_quote");
     pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
@@ -1524,7 +1524,7 @@ export function buildMessageLines(
       // His reply (r in the history): what it answers, right above his bubble.
       const repliesTo = msg.metadata?.replyTo;
       if (repliesTo && !relay) {
-        pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
+        pushLine(quoteRow(repliesTo, availableWidth,
           Math.max(0, ...rendered.lines.map(line => visibleLength(line)))), msg, "reply_quote");
       }
       const contentStart = lines.length;
@@ -1751,7 +1751,7 @@ export function buildMessageLines(
     const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg);
     const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
     if (repliesTo) {
-      pushLine(quoteRow(repliesTo, conversationTitle(state.convId ?? "") ?? "agent", availableWidth,
+      pushLine(quoteRow(repliesTo, availableWidth,
         Math.max(0, ...bubble.lines.map(line => visibleLength(line)))), qm, "reply_quote");
     }
     const contentStart = lines.length;

@@ -1360,7 +1360,7 @@ function reaction(emoji: string, target: { id: string; excerpt: string }, starte
 }
 
 describe("replies and reactions", () => {
-  test("a reply quotes what it answers in one row right above it: the author, then the excerpt", () => {
+  test("a reply quotes what it answers in one row right above it: the excerpt, no name (chats are one-to-one)", () => {
     const state = chatState();
     state.messages = [
       typed("what's the quiz on?", "k3f9a"),
@@ -1370,12 +1370,12 @@ describe("replies and reactions", () => {
     ];
     const shown = rows(state);
     const answer = shown.findIndex(row => row.includes("Chapters 3 and 4."));
-    expect(shown[answer - 1]).toMatch(/^\s*▎ you {2}what's the quiz on\?$/);
+    expect(shown[answer - 1]).toMatch(/^\s*▎ what's the quiz on\?$/);
     // Narrow: still one row, cut with an ellipsis.
     state.messages[2] = replyingSent("ok", { id: "k3f9a", author: "owner", excerpt: "x".repeat(300) });
     const narrow = rows(state);
     const quote = narrow[narrow.findIndex(row => row.trim() === "ok") - 1]!;
-    expect(quote).toMatch(/^\s*▎ you {2}x+…$/);
+    expect(quote).toMatch(/^\s*▎ x+…$/);
     expect(quote.length).toBeLessThanOrEqual(100);
   });
 
@@ -1471,7 +1471,7 @@ describe("replies and reactions", () => {
       state.messages = [typed("x".repeat(300), "k3f9a"), replyingSent("ok", { id: "k3f9a", author: "owner", excerpt: "x".repeat(300) }), reply("done", false)];
       const shown = buildMessageLines(state, cols).lines.map(line => stripAnsi(line).trimEnd()).filter(Boolean);
       const quote = shown[shown.findIndex(row => row.trim() === "ok") - 1]!;
-      expect(quote).toMatch(/^\s*▎ you {2}x+…$/);
+      expect(quote).toMatch(/^\s*▎ x+…$/);
       expect(quote.length).toBeLessThanOrEqual(2 + Math.round(cols * 0.7));
     }
   });
@@ -1597,7 +1597,7 @@ describe("his replies", () => {
     expect(result).toMatchObject({ action: "queue", replyTo: "s7k2q" });
     expect(state.replyTarget).toBeNull();
     const shown = rows(state);
-    expect(shown[shown.findIndex(row => row.includes("and 5?")) - 1]).toMatch(/▎ Chat {2}Chapters 3 and 4\.$/);
+    expect(shown[shown.findIndex(row => row.includes("and 5?")) - 1]).toMatch(/▎ Chapters 3 and 4\.$/);
   });
 
   test("the turn ended before the queue was confirmed: the direct send keeps the reply", () => {
@@ -1631,7 +1631,7 @@ describe("his replies", () => {
       const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line));
       const bubble = shown.findIndex(row => row.includes("and 5?"));
       const quote = shown[bubble - 1]!;
-      expect(quote).toMatch(/^ +▎ Chat {2}Chapters 3 and 4\.$/);
+      expect(quote).toMatch(/^ +▎ Chapters 3 and 4\.$/);
       expect(quote.length).toBe(shown[bubble]!.length);
     }
   });
