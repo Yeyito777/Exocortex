@@ -461,15 +461,14 @@ Four depths, each a superset of the one before:
 - Chat view, errors: while a turn answering him waits to retry a failed
   request, its Working row says so (`⠋ Working · retrying · 32s`; the `⟳`
   notice itself stays folded; every provider posts one through `onRetry`). An
-  error that ends a turn reads as that turn's outcome: one centred dim row, a
-  red `✗`, the error and its clock (`✗ DeepSeek API error (500): … | 6:52am`;
-  the daemon stores the turn's times and model on the `✗` entry), a blank row
-  on each side. A stop he made himself reads `Interrupted`, centred and dim,
-  with no clock, and a stop that cut off a turn answering him stays under his
-  message after he sends again, one or more messages
-  (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet work folds with it.
-  A local notice that stays in the chat (`Model set to …`) stands a blank row
-  apart from the messages around it, like an error.
+  error or warning that ends a turn, his own stop (`✗ Interrupted`) and a local
+  notice that stays in the chat (`Model set to …`) read exactly as with Ctrl+O
+  (the same `renderSystemMessage` row: left-aligned, in the notice's own
+  colour, a red `✗ …` for an error), a blank row on each side. The daemon
+  still stores the turn's times and model on the `✗` entry. A stop that cut
+  off a turn answering him stays under his message after he sends again, one
+  or more messages (`turncollapse.ts` `revealOwnerInterrupts`); one in quiet
+  work folds with it.
 - His relayed messages (a Discord DM, a WhatsApp `/ai`) are notifications: they
   fold out of Chat like any other. With Ctrl+O the bubble drops WhatsApp's
   `/ai` command word, and the row under it names the chat it came from when

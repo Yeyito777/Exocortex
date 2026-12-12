@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
+import { formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { inlineLongSleepStartedAt } from "./taskvisibility";
@@ -340,36 +340,6 @@ function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retr
 function chatRetrying(state: RenderState): boolean {
   const last = state.messages[state.messages.length - 1];
   return last?.role === "system" && last.text.startsWith("⟳ ") && (state.pendingAI?.blocks.length ?? 0) === 0;
-}
-
-/**
- * The chat view's row for an error that ended a turn: centred and dim, a red ✗,
- * the error and its clock (`✗ DeepSeek API error (500): … | 6:52am`); a stop he
- * made himself reads `Interrupted`, all dim, without a clock.
- */
-function chatNoticeBlock(msg: Extract<Message, { role: "system" }>, availableWidth: number, clock: RenderState["clock"]): WrapResult {
-  const stop = msg.text === "✗ Interrupted";
-  const at = msg.metadata?.endedAt ?? msg.metadata?.startedAt;
-  const inner = Math.max(1, availableWidth - 8);
-  const rendered = renderSystemMessage(stop ? "Interrupted" : msg.text, inner + 2, theme.dim);
-  if (!stop && typeof at === "number" && Number.isFinite(at) && rendered.lines.length > 0) {
-    // The clock ends the last row, never on a row of its own unless that row is full.
-    const suffix = ` | ${formatChatTime(at, Date.now(), undefined, clock)}`;
-    const last = rendered.lines.length - 1;
-    if (visibleLength(rendered.lines[last]!) - 2 + suffix.length <= inner) {
-      rendered.lines[last] = rendered.lines[last]!.replace(new RegExp(`${theme.reset.replace(/[[\]\\^$.|?*+()]/g, "\\$&")}$`), `${suffix}${theme.reset}`);
-    } else {
-      rendered.lines.push(`  ${theme.dim}${suffix.slice(3)}${theme.reset}`);
-      rendered.cont.push(true);
-      rendered.join.push(" | ");
-    }
-  }
-  const lines = rendered.lines.map((line, index) => {
-    const body = line.replace(/^  /, "");
-    const centred = `${" ".repeat(Math.max(0, Math.floor((availableWidth - visibleLength(body)) / 2)))}${body}`;
-    return index === 0 && !stop ? centred.replace(`${theme.dim}✗`, `${theme.error}✗${theme.reset}${theme.dim}`) : centred;
-  });
-  return { ...rendered, lines };
 }
 
 /**
@@ -1772,14 +1742,8 @@ export function buildMessageLines(
     } else if (msg.role === "system_instructions") {
       // Instructions are read and edited in /instructions, never in the history.
       pushMessageBound(msg.role, start, start, lines.length);
-    } else if (chatView && msg.role === "system" && (isTerminalStreamNotice(msg) || msg.text === "✗ Interrupted")) {
-      // An error that ended a turn reads as that turn's outcome: one centred row, a blank row on each side.
-      if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
-      const contentStart = lines.length;
-      pushBlock(msg, "chat_notice", chatNoticeBlock(msg, availableWidth, state.clock));
-      pushMessageBound(msg.role, start, contentStart, lines.length);
     } else if (chatView && msg.role === "system" && !automationProvenance(msg.metadata?.automation)) {
-      // A local notice (`Model set to …`) stands a blank row apart from the messages around it.
+      // An error, a warning or a local notice (`Model set to …`) reads as it does with Ctrl+O, a blank row apart from the messages around it.
       if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
       const contentStart = lines.length;
       pushBlock(msg, "chat_notice", renderSystemMessage(msg.text, availableWidth, msg.color));
