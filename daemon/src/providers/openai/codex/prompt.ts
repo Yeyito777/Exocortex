@@ -86,9 +86,17 @@ export function resetThreadHeadsForTest(): void {
   heads = new Map();
 }
 
-/** What a thread is started with and keeps: its instructions and host tools. */
-export function codexFingerprint(system: string, tools: readonly ToolDef[]): string {
-  return createHash("sha256").update(system).update("\u0000").update(JSON.stringify(tools.map(t => [t.name, t.description, t.input_schema]))).digest("hex");
+/**
+ * What a thread is started with and keeps: its instructions and host tools,
+ * and, for a ChatGPT login, the account (`scope`). A thread's encrypted
+ * reasoning and compaction belong to the login that wrote them, so switching
+ * between the API key and a ChatGPT account starts a new thread with the
+ * history injected. API-key threads (no scope) keep their fingerprint.
+ */
+export function codexFingerprint(system: string, tools: readonly ToolDef[], scope?: string | null): string {
+  const hash = createHash("sha256").update(system).update("\u0000").update(JSON.stringify(tools.map(t => [t.name, t.description, t.input_schema])));
+  if (scope) hash.update("\u0000").update(scope);
+  return hash.digest("hex");
 }
 
 export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint?: string): CodexPromptPlan {

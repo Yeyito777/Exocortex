@@ -18,8 +18,28 @@ daemon). `EXOCORTEX_OPENAI_HARNESS=codex` (or `native`) in the daemon's
 environment overrides the config. `"native"`, the default, is Exocortex's own
 loop, which stays as the fallback.
 
-Codex runs on the OpenAI **API key** only (`/login openai key <api-key>`, or
-`OPENAI_API_KEY`). A turn on a ChatGPT login fails with a message saying so.
+Codex runs on whichever OpenAI login is current: the **ChatGPT account**
+(`/login openai`) or the **API key** (`/login openai key <api-key>`, or
+`OPENAI_API_KEY`). The API key stays the fallback when the ChatGPT session is
+unusable, as for the native loop. Under `/proxy`, turns stay on the native
+loop: the forwarder's token only works for Exocortex's own requests.
+
+On a ChatGPT login Exocortex stays the only owner of the refresh token. Codex
+signs in with `account/login/start` `{ type: "chatgptAuthTokens", accessToken,
+chatgptAccountId }` (externally managed auth): it gets the access token only,
+cannot refresh it, and keeps it in memory. When the backend rejects it, Codex
+sends `account/chatgptAuthTokens/refresh` and Exocortex answers from `auth.ts`:
+its stored token if that has changed already, otherwise a refresh Exocortex
+does itself. When Exocortex refreshes on its own, the next turn signs Codex in
+again with the new token. Switching between the API key and the ChatGPT
+account signs in again either way; from ChatGPT tokens to a key that needs an
+`account/logout` first, which revokes nothing for external tokens (checked in
+`codex-rs/login/src/auth/revoke.rs` at 0.177.3: only managed ChatGPT tokens are
+revoked; recheck on Codex bumps). A Codex thread is tied to the ChatGPT account
+it ran on (its fingerprint includes the account), so a switch starts a new
+thread with the history injected; API-key threads keep their fingerprint.
+ChatGPT turns are not counted in the API-key ledger; the plan usage bars
+refresh after each turn as on the native loop.
 
 ## The Codex CLI
 
@@ -33,7 +53,14 @@ each start: credentials in memory only, no update checks or analytics, Codex's
 own subagents, goals, memories, browser, apps and plugins off, and a
 `PreToolUse` hook that applies Exocortex's command safety rules to Codex's
 shell and patches. One app-server serves every conversation; it signs in with
-the key and starts again if it exits.
+the current login and starts again if it exits.
+
+The pin must be at least the `minimal_client_version` of the models in use: on
+a ChatGPT login the app-server reads the model catalog from
+`chatgpt.com/backend-api/codex/models` with its own version, and the server
+hides newer models from older clients (docs/codex-models.md). GPT-6.3 Astra
+needs 0.177.1 or later; the pin is 0.177.3 (from 0.175.0, Dec 12, 2026; the
+app-server protocol changes between them are additive).
 
 ## What runs where
 
@@ -60,7 +87,8 @@ the key and starts again if it exits.
   streamed so far is kept, and the next turn continues the same thread.
 - **Costs** are counted per model request from Codex's token reports, at
   published rates (including cache writes), into the same API-key ledger and
-  usage bars as the native loop.
+  usage bars as the native loop (API key only; a ChatGPT turn counts against
+  the plan's usage windows).
 - **Compaction** under Codex is the plaintext kind. Codex re-ids injected
   items, so OpenAI's encrypted compaction items can't be carried into a Codex
   thread. A conversation's existing native checkpoint is converted to plaintext

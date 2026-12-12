@@ -1,7 +1,13 @@
 /**
  * The Codex app-server (`codex app-server`, JSON-RPC over stdio) behind the
  * OpenAI Codex harness: one process per daemon, signed in with the OpenAI API
- * key (kept in Codex's memory only), holding one thread per conversation.
+ * key or with the ChatGPT login's tokens (both kept in Codex's memory only),
+ * holding one thread per conversation.
+ *
+ * On a ChatGPT login Exocortex stays the only owner of the refresh token:
+ * Codex gets the access token alone ("chatgptAuthTokens", externally managed
+ * auth), cannot refresh it itself, and asks Exocortex for a new one with
+ * `account/chatgptAuthTokens/refresh` when the backend rejects it.
  * Notifications and Codex's requests carry their thread id and go to the
  * turn running on that thread (turn.ts).
  */
@@ -27,9 +33,35 @@ export interface CodexServerOptions {
 
 const CLIENT_INFO = { name: "exocortex", title: "Exocortex", version: CODEX_CLI_VERSION };
 
-/** What a Codex process needs that differs between API keys: a new key signs in again. */
-function keyFingerprint(apiKey: string): string {
-  return createHash("sha256").update(apiKey).digest("hex");
+/** The tokens of a ChatGPT login, as Codex's externally managed auth takes them. */
+export interface CodexChatGPTTokens {
+  accessToken: string;
+  chatgptAccountId: string;
+  /** Null lets Codex read the plan from the access token's claims. */
+  chatgptPlanType: string | null;
+}
+
+/** What the app-server signs in with. */
+export type CodexAuth =
+  | { type: "apiKey"; apiKey: string }
+  | ({ type: "chatgptAuthTokens" } & CodexChatGPTTokens);
+
+/**
+ * Answers Codex's refresh request: Exocortex's current tokens for the login,
+ * refreshed by Exocortex if they are still the ones Codex was rejected with.
+ */
+export type CodexChatGPTRefresher = (rejectedAccessToken: string, previousAccountId: string | null) => Promise<CodexChatGPTTokens>;
+
+/** What a Codex process is signed in with: a different key or token signs in again. */
+export function codexAuthFingerprint(auth: CodexAuth): string {
+  const hash = createHash("sha256");
+  if (auth.type === "apiKey") hash.update("apiKey\u0000").update(auth.apiKey);
+  else hash.update("chatgpt\u0000").update(auth.chatgptAccountId).update("\u0000").update(auth.accessToken);
+  return hash.digest("hex");
+}
+
+function chatGPTLoginParams(tokens: CodexChatGPTTokens): Json {
+  return { type: "chatgptAuthTokens", accessToken: tokens.accessToken, chatgptAccountId: tokens.chatgptAccountId, chatgptPlanType: tokens.chatgptPlanType };
 }
 
 export class CodexAppServer {
@@ -37,7 +69,12 @@ export class CodexAppServer {
   private readonly listeners = new Map<string, CodexThreadListener>();
   /** Threads this process has started or resumed. */
   readonly loadedThreads = new Set<string>();
-  private keyFingerprint: string | null = null;
+  private authFingerprint: string | null = null;
+  /** The ChatGPT tokens Codex holds, when it is signed in with them. */
+  private chatGPTTokens: CodexChatGPTTokens | null = null;
+  /** Serializes sign-ins and refreshes so Codex never ends up on an older login. */
+  private authChain: Promise<void> = Promise.resolve();
+  private refresher: CodexChatGPTRefresher | null = null;
   private readyPromise: Promise<void> | null = null;
   closed = false;
 
@@ -54,9 +91,10 @@ export class CodexAppServer {
         ...process.env,
         ...options.env,
         CODEX_HOME: home,
-        // The key is given at sign-in; never let the environment pick another account.
+        // Credentials are given at sign-in; never let the environment pick another account.
         OPENAI_API_KEY: undefined,
         CODEX_API_KEY: undefined,
+        CODEX_ACCESS_TOKEN: undefined,
       },
       label: "Codex",
       onNotification: (method, params) => this.onNotification(method, params),
@@ -69,14 +107,60 @@ export class CodexAppServer {
     });
   }
 
-  /** Initialize the protocol and trust Exocortex's hook (once), then sign in with `apiKey` if it changed. */
-  async ready(apiKey: string): Promise<void> {
+  /**
+   * Initialize the protocol and trust Exocortex's hook (once), then sign in
+   * with `auth` if it differs from what Codex holds: another API key, the
+   * switch between an API key and the ChatGPT login (either way), or a ChatGPT
+   * token Exocortex has refreshed since.
+   */
+  async ready(auth: CodexAuth, refresher?: CodexChatGPTRefresher): Promise<void> {
     this.readyPromise ??= this.initialize();
     await this.readyPromise;
-    const fingerprint = keyFingerprint(apiKey);
-    if (this.keyFingerprint === fingerprint) return;
-    await this.rpc.request("account/login/start", { type: "apiKey", apiKey });
-    this.keyFingerprint = fingerprint;
+    if (refresher) this.refresher = refresher;
+    await this.withAuthLock(async () => {
+      const fingerprint = codexAuthFingerprint(auth);
+      if (this.authFingerprint === fingerprint) return;
+      if (auth.type === "apiKey") {
+        // Codex refuses an API-key sign-in over external ChatGPT auth until it
+        // is logged out. Its logout revokes only managed ChatGPT tokens
+        // (codex-rs/login/src/auth/revoke.rs, 0.177.3), never externally
+        // supplied ones, and Codex never holds Exocortex's refresh token.
+        if (this.chatGPTTokens) {
+          // No params: JSON.stringify drops the field, as the protocol wants.
+          await this.rpc.request("account/logout", undefined as never);
+          this.chatGPTTokens = null;
+        }
+        await this.rpc.request("account/login/start", { type: "apiKey", apiKey: auth.apiKey });
+        this.chatGPTTokens = null;
+      } else {
+        await this.rpc.request("account/login/start", chatGPTLoginParams(auth));
+        this.chatGPTTokens = { accessToken: auth.accessToken, chatgptAccountId: auth.chatgptAccountId, chatgptPlanType: auth.chatgptPlanType };
+      }
+      this.authFingerprint = fingerprint;
+    });
+  }
+
+  private withAuthLock<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.authChain.then(run);
+    this.authChain = result.then(() => {}, () => {});
+    return result;
+  }
+
+  /**
+   * Codex's `account/chatgptAuthTokens/refresh`: the backend rejected the
+   * access token. Exocortex answers with its own current tokens (refreshing
+   * them itself when needed); Codex never sees the refresh token.
+   */
+  private async refreshChatGPTTokens(params: Json): Promise<Json> {
+    const refresher = this.refresher;
+    const held = this.chatGPTTokens;
+    if (!refresher || !held) throw new Error("Codex is not signed in with Exocortex's ChatGPT login.");
+    const previousAccountId = typeof params.previousAccountId === "string" ? params.previousAccountId : held.chatgptAccountId;
+    const tokens = await refresher(held.accessToken, previousAccountId);
+    // Codex takes the answer as its new auth; later turns compare against it.
+    this.chatGPTTokens = tokens;
+    this.authFingerprint = codexAuthFingerprint({ type: "chatgptAuthTokens", ...tokens });
+    return { accessToken: tokens.accessToken, chatgptAccountId: tokens.chatgptAccountId, chatgptPlanType: tokens.chatgptPlanType };
   }
 
   private async initialize(): Promise<void> {
@@ -142,6 +226,7 @@ export class CodexAppServer {
       return { decision: "accept" };
     }
     if (method === "execCommandApproval" || method === "applyPatchApproval") return { decision: "approved" };
+    if (method === "account/chatgptAuthTokens/refresh") return this.refreshChatGPTTokens(params);
     throw new Error(`Exocortex does not support ${method}`);
   }
 }
@@ -156,15 +241,15 @@ export function setCodexServerFactoryForTest(next: (() => CodexAppServer) | null
   factory = next;
 }
 
-/** The running app-server, started if needed, signed in with `apiKey`. */
-export async function getCodexServer(apiKey: string): Promise<CodexAppServer> {
+/** The running app-server, started if needed, signed in with `auth`. */
+export async function getCodexServer(auth: CodexAuth, refresher?: CodexChatGPTRefresher): Promise<CodexAppServer> {
   if (!shared || shared.closed || shared.rpc.isClosed) {
     shared = factory ? factory() : new CodexAppServer();
     log("info", `codex: started app-server ${CODEX_CLI_VERSION} (pid ${shared.rpc.pid}, CODEX_HOME ${codexHome()})`);
   }
   const server = shared;
   try {
-    await server.ready(apiKey);
+    await server.ready(auth, refresher);
   } catch (error) {
     server.close("it failed to start");
     if (shared === server) shared = null;

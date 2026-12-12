@@ -13,6 +13,7 @@ import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
 import { codexHandlesRequest } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
+import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, planCodexPrompt, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
@@ -210,6 +211,14 @@ describe("Codex request routing and settings", () => {
     expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, compaction: true })).toBe(false);
     expect(codexHandlesRequest("gpt-6.2-astra", { ...turn, preferHttp: true })).toBe(false);
     expect(codexHandlesRequest("gpt-6.2-astra", { tools: toolDefs, tracking: { source: "title" as never, conversationId: "c1" } })).toBe(false);
+    // Under /proxy only Exocortex's own requests can use the forwarder: turns stay native.
+    setProviderProxyRoute("openai", { provider: "openai", alias: "mac", baseUrl: "http://127.0.0.1:1/openai", token: "fwd" });
+    try {
+      expect(codexHandlesRequest("gpt-6.3-astra", turn)).toBe(false);
+    } finally {
+      setProviderProxyRoute("openai", null);
+    }
+    expect(codexHandlesRequest("gpt-6.3-astra", turn)).toBe(true);
   });
 
   test("an OpenAI-native checkpoint is never replayed into Codex, which re-ids what it is given", () => {
@@ -258,7 +267,7 @@ describe("Codex turns on the app-server", () => {
     const rounds: ProviderRound[] = [];
     const result = await runCodexTurn("conv-1", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds), {
       system: "Be brief.", tools: toolDefs, workingDirectory: cwd, toolExecutor: executor, effort: "ultra", serviceTier: "fast",
-    }, { apiKey: "sk-test", accountKey: null });
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     expect(result.text).toContain("Done: hi.");
     expect(result.thinking).toBe("Wrapping up");
     expect(rounds).toHaveLength(2);
@@ -283,13 +292,52 @@ describe("Codex turns on the app-server", () => {
     ];
     const next = await runCodexTurn("conv-1", history, "gpt-6.2-astra", turnCallbacks([]), {
       system: "Be brief.", tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
-    }, { apiKey: "sk-test", accountKey: null });
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     expect(next.text).toContain("Done: hi.");
     const after = requests();
     expect(after.filter(r => r.method === "thread/start")).toHaveLength(1);
     expect(after.filter(r => r.method === "account/login/start")).toHaveLength(1);
     expect(after.filter(r => r.method === "turn/start").at(-1)?.params.input).toEqual([{ type: "text", text: "again", text_elements: [] }]);
   }, 10_000);
+
+  test("runs on the ChatGPT login's tokens, answers refreshes from Exocortex, and re-signs in across login switches", async () => {
+    useFakeServer("refresh");
+    resetApiKeyUsageForTest();
+    const refreshes: [string, string | null][] = [];
+    const refresher = async (rejected: string, previousAccountId: string | null) => {
+      refreshes.push([rejected, previousAccountId]);
+      return { accessToken: "at-2", chatgptAccountId: "acct-1", chatgptPlanType: null };
+    };
+    const chatgpt = (accessToken: string) => ({
+      auth: { type: "chatgptAuthTokens" as const, accessToken, chatgptAccountId: "acct-1", chatgptPlanType: null },
+      refresher, accountKey: null, threadScope: "chatgpt:acct-1",
+    });
+    const options = { system: "Be brief.", tools: toolDefs, workingDirectory: cwd, toolExecutor: executor };
+    const rounds: ProviderRound[] = [];
+    const first = await runCodexTurn("conv-gpt", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), options, chatgpt("at-1"));
+    expect(first.text).toContain("Done: hi.");
+    expect(requests().find(r => r.method === "account/login/start")?.params).toEqual({ type: "chatgptAuthTokens", accessToken: "at-1", chatgptAccountId: "acct-1", chatgptPlanType: null });
+    expect(refreshes).toEqual([["at-1", "acct-1"]]);
+    expect(requests().find(r => r.method === "fake/refreshAnswer")?.params).toEqual({ accessToken: "at-2", chatgptAccountId: "acct-1", chatgptPlanType: null });
+    // A ChatGPT turn is not API-key spend.
+    expect(apiKeyUsage("api-key:test", "test").today.requests).toBe(0);
+
+    const history: ApiMessage[] = [{ role: "user", content: "go" }, ...rounds.flatMap(round => round.messages), ...first.transcriptMessages!, { role: "user", content: "again" }];
+    // The refreshed token is what Codex holds: the next turn does not sign in again.
+    await runCodexTurn("conv-gpt", history, "gpt-6.3-astra", turnCallbacks([]), options, chatgpt("at-2"));
+    expect(requests().filter(r => r.method === "account/login/start")).toHaveLength(1);
+    expect(requests().filter(r => r.method === "thread/start")).toHaveLength(1);
+
+    // To the API key: sign in with it, and a new thread (the old one belongs to the ChatGPT account).
+    await runCodexTurn("conv-gpt", history, "gpt-6.3-astra", turnCallbacks([]), options, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(requests().filter(r => r.method === "account/login/start").at(-1)?.params).toEqual({ type: "apiKey", apiKey: "sk-test" });
+    expect(requests().filter(r => r.method === "account/logout")).toHaveLength(1);
+    expect(requests().filter(r => r.method === "thread/start")).toHaveLength(2);
+
+    // And back to the ChatGPT login.
+    await runCodexTurn("conv-gpt", history, "gpt-6.3-astra", turnCallbacks([]), options, chatgpt("at-2"));
+    expect(requests().filter(r => r.method === "account/login/start").map(r => r.params.type)).toEqual(["chatgptAuthTokens", "apiKey", "chatgptAuthTokens"]);
+  }, 15_000);
 
   test("a new thread gets earlier history injected, and a failed resume falls back to a new thread", async () => {
     useFakeServer();
@@ -301,7 +349,7 @@ describe("Codex turns on the app-server", () => {
       { role: "user", content: "what number?" },
     ];
     setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: "tools", FAKE_CODEX_RESUME_FAIL: "1" } }));
-    await runCodexTurn("conv-2", messages, "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { apiKey: "sk-test", accountKey: null });
+    await runCodexTurn("conv-2", messages, "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     const sent = requests();
     expect(sent.map(r => r.method)).toContain("thread/resume");
     const inject = sent.find(r => r.method === "thread/inject_items")!.params;
@@ -322,7 +370,7 @@ describe("Codex turns on the app-server", () => {
     }), {
       tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
       queuedInput: { pending: () => queue, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); } },
-    }, { apiKey: "sk-test", accountKey: null });
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     const deadline = Date.now() + 3000;
     while (!requests().some(r => r.method === "turn/start")) {
       if (Date.now() > deadline) throw new Error("turn never started");
@@ -344,7 +392,7 @@ describe("Codex turns on the app-server", () => {
     const controller = new AbortController();
     const turn = runCodexTurn("conv-4", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds), {
       tools: toolDefs, workingDirectory: cwd, toolExecutor: executor, signal: controller.signal,
-    }, { apiKey: "sk-test", accountKey: null });
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
     const deadline = Date.now() + 3000;
     while (!requests().some(r => r.method === "turn/start")) {
       if (Date.now() > deadline) throw new Error("turn never started");
@@ -366,7 +414,7 @@ describe("Codex turns on the app-server", () => {
     const retries: string[] = [];
     await expect(runCodexTurn("conv-5", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks([], {
       onRetry: (_attempt, _max, message) => { retries.push(message); },
-    }), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { apiKey: "sk-test", accountKey: null })).rejects.toBeInstanceOf(AuthError);
+    }), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toBeInstanceOf(AuthError);
     expect(retries).toEqual(["stream disconnected, retrying 1/5"]);
   }, 10_000);
 });

@@ -20,15 +20,22 @@ import { AuthError, NonRetryableProviderError, ContextWindowProviderError } from
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
 import { codexFingerprint, codexHistoryItems, planCodexPrompt, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
-import { getCodexServer, type CodexAppServer } from "./server";
+import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
 import { closeOpenTools, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
 type Json = Record<string, unknown>;
 
 export interface CodexTurnAuth {
-  apiKey: string;
-  /** API-key ledger account (api-key-usage.ts). */
+  auth: CodexAuth;
+  /** Answers Codex's token refresh requests on a ChatGPT login. */
+  refresher?: CodexChatGPTRefresher;
+  /** API-key ledger account (api-key-usage.ts); null on a ChatGPT login, which the ledger does not count. */
   accountKey: string | null;
+  /**
+   * Which login a thread belongs to, for the logins whose threads cannot carry
+   * over (a ChatGPT account); null keeps API-key threads' existing fingerprint.
+   */
+  threadScope?: string | null;
 }
 
 /** How a running turn is watched (see the Gemini equivalent in ../../gemini/session.ts). */
@@ -215,8 +222,8 @@ async function runTurn(
   const cwd = options.workingDirectory ?? process.cwd();
   const system = options.system ?? "";
   const tools = hostToolDefs(options.tools);
-  const fingerprint = codexFingerprint(system, tools);
-  const server = await getCodexServer(auth.apiKey);
+  const fingerprint = codexFingerprint(system, tools, auth.threadScope);
+  const server = await getCodexServer(auth.auth, auth.refresher);
   if (signal?.aborted) throw createAbortError();
   const choice = await openThread(server, messages, model, cwd, system, tools, fingerprint);
   const { threadId } = choice;

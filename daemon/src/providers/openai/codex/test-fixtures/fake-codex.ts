@@ -8,7 +8,10 @@
  * - steer: a command that runs until a turn/steer arrives, then the steered
  *   message is taken and the turn ends;
  * - hang: a command that runs until turn/interrupt;
- * - fail: the turn fails as unauthorized.
+ * - fail: the turn fails as unauthorized;
+ * - refresh: before the tools turn, the backend "rejects" the ChatGPT token and
+ *   Codex asks the client for a new one (the answer is logged as
+ *   `fake/refreshAnswer`).
  */
 
 import { appendFileSync } from "node:fs";
@@ -21,6 +24,7 @@ let nextId = 1000;
 const pending = new Map<number, (result: Json) => void>();
 const waiters = new Map<string, (params: Json) => void>();
 let threadCount = 0;
+let externalAuth = false;
 
 function send(message: Json): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);
@@ -61,6 +65,10 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
   item("item/started", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
   item("item/completed", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
+  if (scenario === "refresh") {
+    const answer = await request("account/chatgptAuthTokens/refresh", { reason: "unauthorized", previousAccountId: "acct-1" });
+    if (logFile) appendFileSync(logFile, `${JSON.stringify({ method: "fake/refreshAnswer", params: answer })}\n`);
+  }
   if (scenario === "fail") {
     notify("error", { threadId, turnId, willRetry: true, error: { message: "stream disconnected, retrying 1/5", codexErrorInfo: null } });
     notify("turn/completed", { threadId, turn: { id: turnId, status: "failed", error: { message: "Incorrect API key provided", codexErrorInfo: "unauthorized" } } });
@@ -128,7 +136,14 @@ async function handle(message: Json): Promise<void> {
   }
   switch (method) {
     case "initialize": return reply({ userAgent: "fake" });
-    case "account/login/start": return reply({ type: "apiKey" });
+    case "account/login/start":
+      // As the real app-server: an API key cannot replace external ChatGPT auth before a logout.
+      if (params.type === "apiKey" && externalAuth) return send({ id: message.id, error: { code: -32600, message: "External auth is active. Use account/login/start (chatgptAuthTokens) to update it or account/logout to clear it." } });
+      externalAuth = params.type === "chatgptAuthTokens";
+      return reply({ type: params.type });
+    case "account/logout":
+      externalAuth = false;
+      return reply({});
     case "hooks/list": return reply({ data: [{ cwd: "/", hooks: [{ key: "hook-key", command: process.env.FAKE_CODEX_HOOK_COMMAND ?? "", currentHash: "hash-1", trustStatus: "untrusted" }] }] });
     case "thread/start": return reply({ thread: { id: `thread-${++threadCount}` } });
     case "thread/resume":

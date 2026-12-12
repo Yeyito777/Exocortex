@@ -15,7 +15,7 @@ import { readExocortexConfig } from "@exocortex/shared/config";
 import { dataDir } from "@exocortex/shared/paths";
 
 /** The pinned Codex CLI version; daemon/package.json pins the same. */
-export const CODEX_CLI_VERSION = "0.175.0";
+export const CODEX_CLI_VERSION = "0.177.3";
 
 const PLATFORM_PACKAGES: Record<string, { pkg: string; triple: string }> = {
   "linux-x64": { pkg: "@openai/codex-linux-x64", triple: "x86_64-unknown-linux-musl" },
