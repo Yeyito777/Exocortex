@@ -37,13 +37,16 @@ import {
   fableAllowanceOpen,
   isAccountLimited,
   isFableLimited,
+  isSubscriptionEnded,
   routeConversation,
   routeNewWork,
   subscriptionsUsableAt,
   type AccountRouteState,
   type RouteDecision,
+  type RoutingPolicy,
 } from "./routing";
 import { applyDevRoutingOverrides } from "./routing-dev-overrides";
+import { accountSettings, claudeRoutingSettings, type ClaudeRoutingSettings } from "./routing-settings";
 import {
   API_CREDIT_ACCOUNT_KEY_PREFIX,
   apiCreditAccountCredits,
@@ -305,14 +308,26 @@ function isAvailable(account: ClaudeAccount, now: number): boolean {
   return account.id === MAIN_ACCOUNT_ID && hasConfiguredCredentials();
 }
 
-export function claudeAccountStates(now = Date.now()): AccountRouteState[] {
-  return listClaudeAccounts().map(account => ({
-    id: account.id,
-    available: isAvailable(account, now),
-    limitedUntil: getAccountLimitedUntil(account.id, now),
-    usage: withWebResets(getAccountUsage(account.id), account.id, now),
-    activeTurns: activeTurns.get(account.id) ?? 0,
-  }));
+export function claudeAccountStates(now = Date.now(), settings: ClaudeRoutingSettings = claudeRoutingSettings()): AccountRouteState[] {
+  return listClaudeAccounts().map(account => {
+    const { subscriptionEndsAt, paused } = accountSettings(settings, account.id);
+    return {
+      id: account.id,
+      // An ended subscription counts toward nothing, though its login may still work.
+      available: isAvailable(account, now) && (subscriptionEndsAt === null || subscriptionEndsAt > now),
+      limitedUntil: getAccountLimitedUntil(account.id, now),
+      usage: withWebResets(getAccountUsage(account.id), account.id, now),
+      activeTurns: activeTurns.get(account.id) ?? 0,
+      subscriptionEndsAt,
+      ...(paused ? { paused } : {}),
+    };
+  });
+}
+
+/** What routing decides over: the accounts and the policy with the owner's routing mode, dev overrides applied. */
+export function claudeRoutingView(now = Date.now()): { states: AccountRouteState[]; policy: RoutingPolicy } {
+  const settings = claudeRoutingSettings();
+  return applyDevRoutingOverrides(claudeAccountStates(now, settings), now, { ...DEFAULT_ROUTING_POLICY, mode: settings.mode });
 }
 
 /** Check the sign-in of every account whose cached status is stale. */
@@ -360,7 +375,7 @@ function subscriptionBlocked(account: string, now: number): boolean {
 export function noteAccountSubscriptionBlock(account: string, reason: string, convId?: string, now = Date.now()): boolean {
   noteClaudeAccountSubscriptionBlock(account, reason, now);
   log("warn", `anthropic: Claude account ${account} is out of routing for now: its organization refuses its Claude subscription (${reason})`);
-  const { states } = applyDevRoutingOverrides(claudeAccountStates(now), now);
+  const { states } = claudeRoutingView(now);
   if (states.some(state => state.id !== account && state.available && !isAccountLimited(state, now))) return true;
   return apiCreditFallbackEnabled() && conversationAllowsApiCredits(convId) && usableApiCreditKey(now) !== null;
 }
@@ -480,7 +495,7 @@ async function proxyDownCredit(convId: string | undefined, owner: string | undef
 /** Turns would go to API credits now: no subscription account can take them and a key can. */
 export function apiCreditFallbackActive(now = Date.now()): boolean {
   if (isProviderProxied("anthropic") || !apiCreditFallbackEnabled()) return false;
-  const { states } = applyDevRoutingOverrides(claudeAccountStates(now), now);
+  const { states } = claudeRoutingView(now);
   return subscriptionsExhausted(states, now) && usableApiCreditKey(now) !== null;
 }
 
@@ -540,7 +555,7 @@ export async function routeClaudeTurn(
     // Whether `main` is signed in decides between credits and a sign-in error: checked as for several accounts.
     if (fallback) await refreshClaudeAccountStatuses({ signal });
     const now = Date.now();
-    const states = applyDevRoutingOverrides(claudeAccountStates(now), now).states;
+    const states = claudeRoutingView(now).states;
     const route = { ...decision, ...(fallback ? apiCreditFor(decision, states, now, live, convId) : NO_CREDIT) };
     // Unchecked yet, `main` counts as signed in here, as it does for the turn itself.
     const main = states.map(state => state.id === MAIN_ACCOUNT_ID ? { ...state, available: true } : state);
@@ -548,7 +563,7 @@ export async function routeClaudeTurn(
   }
   await refreshClaudeAccountStatuses({ signal });
   const now = Date.now();
-  const { states: accounts, policy } = applyDevRoutingOverrides(claudeAccountStates(now), now);
+  const { states: accounts, policy } = claudeRoutingView(now);
   // With no Fable allowance anywhere the turn runs another model: routed as that model's would be.
   const byFable = fable && fableAllowanceOpen(accounts, now);
   let decision: RouteDecision;
@@ -676,7 +691,7 @@ export function getCombinedUsage(now = Date.now()): UsageData | null {
     : multipleClaudeAccounts() ? null : withWebResets(getAccountUsage(MAIN_ACCOUNT_ID), MAIN_ACCOUNT_ID, now);
   if (!usage || isProviderProxied("anthropic")) return usage;
   const active = activeCreditTurns.size > 0 || apiCreditFallbackActive(now);
-  const backAt = active ? subscriptionsUsableAt(applyDevRoutingOverrides(claudeAccountStates(now), now).states, now) : null;
+  const backAt = active ? subscriptionsUsableAt(claudeRoutingView(now).states, now) : null;
   const credits = apiCreditsUsage(active, now, new Set(activeCreditTurns.keys()), backAt !== null && backAt > now ? backAt : null);
   return credits ? { ...usage, apiCredits: credits } : usage;
 }
@@ -741,6 +756,10 @@ export interface ClaudeAccountReport {
   usage: UsageData | null;
   activeTurns: number;
   conversations: number;
+  /** When its subscription ends (ms), if it is set to (providers.anthropic.accounts). */
+  subscriptionEndsAt: number | null;
+  /** Kept out of new work by the owner (`/account claude pause`). */
+  paused: boolean;
 }
 
 /** Everything `/account claude` shows, after a fresh check of every account. */
@@ -766,11 +785,14 @@ export async function claudeAccountReports(): Promise<ClaudeAccountReport[]> {
       usage: state.usage,
       activeTurns: state.activeTurns,
       conversations: counts.get(account.id) ?? 0,
+      subscriptionEndsAt: state.subscriptionEndsAt ?? null,
+      paused: state.paused ?? false,
     };
   });
 }
 
-function accountState(report: Pick<ClaudeAccountReport, "status" | "block" | "limited">): { state: ClaudeAccountState; detail: string | null } {
+function accountState(report: Pick<ClaudeAccountReport, "status" | "block" | "limited"> & { ended: boolean }): { state: ClaudeAccountState; detail: string | null } {
+  if (report.ended) return { state: "ended", detail: null };
   if (report.block) return { state: "blocked", detail: report.block.reason };
   if (!report.status) return { state: "unchecked", detail: null };
   if (!report.status.loggedIn) return { state: "signed_out", detail: null };
@@ -785,8 +807,9 @@ function accountState(report: Pick<ClaudeAccountReport, "status" | "block" | "li
  * their real usage; where new work goes follows routing, dev overrides included.
  */
 export function claudeAccountsInfo(currentConvId: string | null = null, now = Date.now()): ClaudeAccountsInfo {
-  const states = claudeAccountStates(now);
-  const routed = applyDevRoutingOverrides(states, now);
+  const settings = claudeRoutingSettings();
+  const states = claudeAccountStates(now, settings);
+  const routed = applyDevRoutingOverrides(states, now, { ...DEFAULT_ROUTING_POLICY, mode: settings.mode });
   const warmSince = now - routed.policy.cacheTtlMs;
   const byAccount = new Map<string, AccountConversationInfo[]>();
   for (const [convId, entry] of loadAssignments()) {
@@ -803,7 +826,7 @@ export function claudeAccountsInfo(currentConvId: string | null = null, now = Da
     const state = states.find(entry => entry.id === account.id)!;
     const status = lastClaudeAuthStatus(account.id);
     const block = claudeAccountBlock(account.id, now);
-    const { state: accountStateName, detail } = accountState({ status, block, limited: isAccountLimited(state, now) });
+    const { state: accountStateName, detail } = accountState({ status, block, limited: isAccountLimited(state, now), ended: isSubscriptionEnded(state, now) });
     const signedIn = status !== null && isSubscriptionAuth(status);
     const updatedAt = getAccountUsageUpdatedAt(account.id);
     const webSession = webSessionProblem(account.id);
@@ -821,9 +844,11 @@ export function claudeAccountsInfo(currentConvId: string | null = null, now = Da
       usageUpdatedAt: updatedAt > 0 ? updatedAt : null,
       activeTurns: state.activeTurns,
       conversations: (byAccount.get(account.id) ?? []).sort((a, b) => Number(b.running) - Number(a.running) || b.lastUsedAt - a.lastUsedAt),
-      loginCommand: !signedIn && !block && !state.available ? claudeLoginCommand(account) : null,
+      loginCommand: !signedIn && !block && !state.available && !isSubscriptionEnded(state, now) ? claudeLoginCommand(account) : null,
       credits: apiCreditAccountCredits(account.id, new Set(activeCreditTurns.keys()), now),
       ...(webSession ? { webSession } : {}),
+      ...(state.subscriptionEndsAt != null ? { subscriptionEndsAt: state.subscriptionEndsAt } : {}),
+      ...(state.paused ? { paused: true } : {}),
       ...(account.token ? { token: { expiresAt: claudeTokenExpiresAt(account.token), ...(tokenProblem ? { problem: tokenProblem } : {}) } } : {}),
     };
   });

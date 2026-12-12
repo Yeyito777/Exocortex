@@ -792,6 +792,17 @@ test("an account's long-lived token shows only once it needs the owner", () => {
   expect(tokenNote(undefined, NOW)).toBeNull();
 });
 
+test("a subscription end, an ended subscription and a pause show on the account's row", () => {
+  const usage = { fiveHour: null, sevenDay: { utilization: 4, resetsAt: NOW + 150 * H }, noFiveHourLimit: true };
+  const row = (extra: Partial<ClaudeAccountInfo>) =>
+    screenText(openScreen(snapshot({}, [claude("main", { usage }), claude("max2", { usage, ...extra })])).state).find(line => line.includes("● max2"))!;
+  expect(row({ subscriptionEndsAt: NOW + 70 * H })).toContain("ends 2d22h");
+  expect(row({ paused: true })).toContain("paused");
+  const ended = row({ state: "ended", subscriptionEndsAt: NOW - H });
+  expect(ended).toContain("subscription ended");
+  expect(ended).not.toContain("ends ");
+});
+
 function gemini(extra: Partial<GeminiAccountInfo> = {}): GeminiAccountInfo {
   return {
     email: "gem@example.com",

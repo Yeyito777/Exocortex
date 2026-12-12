@@ -43,12 +43,19 @@ of effort and speed.
 `action: "add" | "remove"` and `target` registers or unregisters one (see
 [Several Claude accounts](claude-accounts.md)); the reply is an `auth_status`
 message. Claude accounts are chosen per conversation, never switched globally.
+These actions change how they are chosen, at once and across restarts
+([Changing routing](claude-accounts.md#changing-routing)):
+`action: "route"` with `mode: "pace" | "order" | "prefer"` (`prefer` names
+its account in `target`); `action: "ends"` with `target` and `endsAt` (ISO
+8601 with an offset, or `YYYY-MM-DD` for the end of that day; `null` clears);
+`action: "pause" | "resume"` with `target`. The reply is the account list
+headed by what changed, or an `error`.
 
 `accounts` answers with an `accounts` event carrying an `AccountsSnapshot`, the
 structured data behind the TUI's Accounts screen (`/accounts`, `g a`): each
 Claude account's sign-in state, plan, its own windows, running turns and the
 conversations on it (running or with a warm cache), the combined usage, the
-routing policy and where new work would go, plus the OpenAI account pool.
+routing policy (with its `mode`) and where new work would go, plus the OpenAI account pool.
 `enabled` says whether several accounts are set up. `convId` asks for that
 conversation's account (`claude.currentConversation`). With `watch: true` the
 daemon also pushes `accounts` events without a `reqId` whenever a sign-in,

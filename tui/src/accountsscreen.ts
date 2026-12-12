@@ -393,7 +393,14 @@ function claudeRow(account: ClaudeAccountInfo, claude: ClaudeAccountsInfo, now: 
       dot = theme.muted;
       note = [[theme.muted, "checking…"]];
       break;
+    case "ended":
+      dot = theme.muted;
+      note = [[theme.muted, "subscription ended"]];
+      break;
   }
+  if (account.paused) tags.push("paused");
+  const ends = account.subscriptionEndsAt;
+  if (account.state !== "ended" && ends != null && ends > now) tags.push(`ends ${formatDuration(ends - now)}`);
   // A Fable request was refused while the allowance still reads under 100%: the bar alone would not say.
   const fable = account.usage?.fable;
   if (fable?.limitedUntil != null && fable.limitedUntil > now && fable.utilization < 100) tags.push("Fable out");

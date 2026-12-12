@@ -94,14 +94,15 @@ function fableLimited(usage: UsageData | null, ms: number, now: number): UsageDa
   return { ...(usage ?? { fiveHour: null, sevenDay: null }), fable };
 }
 
-/** Routing's view of the accounts and its policy, with the dev overrides applied when the env var is set. */
+/** Routing's view of the accounts and its policy (`base`: the owner's), with the dev overrides applied when the env var is set. */
 export function applyDevRoutingOverrides(
   states: AccountRouteState[],
   now: number,
+  base: RoutingPolicy = DEFAULT_ROUTING_POLICY,
 ): { states: AccountRouteState[]; policy: RoutingPolicy } {
   const file = readOverrides();
-  if (!file) return { states, policy: DEFAULT_ROUTING_POLICY };
-  const policy = { ...DEFAULT_ROUTING_POLICY, ...file.policy };
+  if (!file) return { states, policy: base };
+  const policy = { ...base, ...file.policy };
   const overrides = file.accounts ?? {};
   return {
     policy,

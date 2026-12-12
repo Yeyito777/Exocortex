@@ -1459,7 +1459,15 @@ describe("/login", () => {
     expect(tryCommand("/account claude remove max2", state)).toEqual({ type: "account", provider: "anthropic", action: "remove", target: "max2" });
     expect(tryCommand("/account claude switch max2", state)).toEqual({ type: "handled" });
     expect((state.messages.at(-1) as { text?: string } | undefined)?.text).toContain("/account claude [add");
-    expect(getCommandArgs(state)["/account claude"].map((item) => item.name)).toEqual(["add", "remove"]);
+    expect(getCommandArgs(state)["/account claude"].map((item) => item.name)).toEqual(["add", "remove", "route", "ends", "pause", "resume"]);
+    expect(tryCommand("/account claude route prefer max2", state)).toEqual({ type: "account", provider: "anthropic", action: "route", mode: "prefer", target: "max2" });
+    expect(tryCommand("/account claude route pace", state)).toEqual({ type: "account", provider: "anthropic", action: "route", mode: "pace" });
+    expect(tryCommand("/account claude route order", state)).toEqual({ type: "account", provider: "anthropic", action: "route", mode: "order" });
+    expect(tryCommand("/account claude route prefer", state)).toEqual({ type: "handled" });
+    expect(tryCommand("/account claude ends max2 2026-12-15", state)).toEqual({ type: "account", provider: "anthropic", action: "ends", target: "max2", endsAt: "2026-12-15" });
+    expect(tryCommand("/account claude ends max2 clear", state)).toEqual({ type: "account", provider: "anthropic", action: "ends", target: "max2", endsAt: null });
+    expect(tryCommand("/account claude pause max2", state)).toEqual({ type: "account", provider: "anthropic", action: "pause", target: "max2" });
+    expect(tryCommand("/account claude resume max2", state)).toEqual({ type: "account", provider: "anthropic", action: "resume", target: "max2" });
   });
 
   test("autocompletes OpenAI account switching and censors emails when hide mode is enabled", () => {

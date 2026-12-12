@@ -1,8 +1,7 @@
-import { claudeAccountStates, proxyDownCreditInMs, refreshCombinedUsage } from "./account-pool";
+import { claudeRoutingView, proxyDownCreditInMs, refreshCombinedUsage } from "./account-pool";
 import { chooseAccountForNewWork, DEFAULT_ROUTING_POLICY, type AccountRouteState } from "./routing";
 import { isProviderProxied, proxiedClaudeAccounts } from "../../provider-proxy/route";
 import type { UsageAvailability } from "../../usage-limit-wait";
-import { applyDevRoutingOverrides } from "./routing-dev-overrides";
 import { apiCreditFallbackEnabled, apiCreditResetAt, knownApiCreditSecrets, refreshApiCreditSecrets, usableApiCreditKey } from "./api-credits";
 import { getClaudeCodeSession } from "./session";
 
@@ -36,7 +35,7 @@ export function claudeUsageAvailability(now = Date.now(), options: { apiCredits?
   if (options.apiCredits !== false && proxyDownCreditInMs(undefined, now) === 0) return { ready: true, resetAt: null };
   const remote = proxiedClaudeAccounts()?.pool;
   if (isProviderProxied("anthropic") && !remote) return { ready: true, resetAt: null };
-  const local = applyDevRoutingOverrides(claudeAccountStates(now), now);
+  const local = claudeRoutingView(now);
   const states: AccountRouteState[] = remote ? remote.accounts.map(account => ({
     id: account.id, available: account.state === "ready" || account.state === "limited",
     limitedUntil: account.limitedUntil, usage: account.usage, activeTurns: account.activeTurns,

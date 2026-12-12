@@ -112,6 +112,7 @@ import { appWorkingDirectoryGone } from "./app-workspaces";
 import { appToolBroker } from "./app-tools";
 import { addClaudeAccount, claudeLoginCommand, removeClaudeAccount } from "./providers/anthropic/accounts";
 import { claudeAccountReports } from "./providers/anthropic/account-pool";
+import { changeClaudeRouting, claudeRoutingSettings } from "./providers/anthropic/routing-settings";
 import { formatClaudeAccountReports } from "./providers/anthropic/account-report";
 import { createAccountsWatch } from "./accounts-watch";
 import { createMachineResourcesWatch } from "./machine-resources";
@@ -715,7 +716,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       void claudeAccountReports().then((reports) => {
         const usage = getLastUsage("anthropic");
         broadcastUsage("anthropic", usage);
-        const text = formatClaudeAccountReports(reports, usage);
+        const text = formatClaudeAccountReports(reports, usage, Date.now(), claudeRoutingSettings().mode);
         server.sendTo(client, { type: "auth_status", reqId: cmd.reqId, message: prefix ? `${prefix}\n\n${text}` : text });
       }).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
@@ -725,6 +726,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const target = cmd.target?.trim();
     if (!cmd.action) {
       sendList(target ? "Claude accounts are chosen per conversation automatically; there is nothing to switch." : "");
+      return;
+    }
+    if (cmd.action === "route" || cmd.action === "ends" || cmd.action === "pause" || cmd.action === "resume") {
+      const result = changeClaudeRouting({ action: cmd.action, target: cmd.target, mode: cmd.mode, endsAt: cmd.endsAt });
+      if ("error" in result) {
+        server.sendTo(client, { type: "error", reqId: cmd.reqId, message: result.error });
+        return;
+      }
+      log("info", `handler: Claude routing changed: ${result.done}`);
+      emitClaudeAccountsChanged();
+      sendList(result.done);
       return;
     }
     if (!target) {

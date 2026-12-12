@@ -124,6 +124,32 @@ export interface AnthropicProviderConfig {
    * Off by default.
    */
   webResets?: AnthropicWebResetsConfig;
+  /**
+   * How new work picks a Claude account (docs/claude-accounts.md, "Changing
+   * routing"). Read at every routing decision; `/account claude route`
+   * writes it. Unset: `pace`.
+   */
+  routing?: AnthropicRoutingConfig;
+  /** Per-account settings, by Claude account name (`main`, `max2`, …). `/account claude ends|pause|resume` write them. */
+  accounts?: Record<string, AnthropicAccountConfig>;
+}
+
+export interface AnthropicRoutingConfig {
+  /** `pace` (default): furthest behind its weekly pace; `order`: first account in order; `prefer`: the `prefer` account while it can take new work. */
+  mode?: "pace" | "order" | "prefer";
+  /** The account `prefer` mode sends new work to. */
+  prefer?: string;
+}
+
+export interface AnthropicAccountConfig {
+  /**
+   * When the account's Claude subscription ends (ISO 8601 with an offset),
+   * e.g. one set not to renew. Routing paces its weekly usage to be used up
+   * by then, and gives it no new turns after.
+   */
+  subscriptionEndsAt?: string;
+  /** Keep it out of new work; its conversations stay while their cache is warm. */
+  paused?: boolean;
 }
 
 export interface AnthropicWebResetsConfig {

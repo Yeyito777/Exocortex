@@ -459,3 +459,95 @@ describe("Fable turns are routed by the Fable allowance too", () => {
     expect(routeConversation(warm("main"), accounts, NOW)).toMatchObject({ account: "main", reason: "cache-warm" });
   });
 });
+
+describe("routing: a subscription that ends", () => {
+  // main: 50% left over 5 days (0.42/h). max2: 96% left, weekly reset in 6.5
+  // days (0.62/h), but its subscription ends in 3 days: 96/72 = 1.33/h.
+  const main = account("main", usage([10, 3 * HOUR], [50, 5 * DAY]));
+  const max2 = (extra: Partial<AccountRouteState> = {}) => account("max2", usage([0, null], [4, 6.5 * DAY]), extra);
+
+  test("no end set: the old behaviour", () => {
+    const even = [account("main", usage([10, 3 * HOUR], [20, 3 * DAY])), account("max2", usage([0, null], [20, 6 * DAY]))];
+    expect(chooseAccountForNewWork(even, NOW)?.id).toBe("main");
+    expect(chooseAccountForNewWork([even[0], { ...even[1], subscriptionEndsAt: null }], NOW)?.id).toBe("main");
+  });
+
+  test("an ending account counts its pace to the end, so it takes new work first", () => {
+    // Without the end, main (80% over 3 days, 1.11/h) beats max2 (80% over 6 days, 0.56/h).
+    const even = [account("main", usage([10, 3 * HOUR], [20, 3 * DAY])), account("max2", usage([0, null], [20, 6 * DAY]), { subscriptionEndsAt: NOW + 1 * DAY })];
+    expect(routeNewWork(even, NOW)).toEqual({
+      account: "max2",
+      detail: "it is furthest behind its weekly pace (80% left over 1 day until its subscription ends vs 80% over 3 days)",
+    });
+    expect(routeConversation(cold("main"), even, NOW)).toMatchObject({ account: "max2", reason: "cold-move", movedFrom: "main" });
+    expect(routeConversation(warm("main"), even, NOW)).toMatchObject({ account: "main", reason: "cache-warm" });
+  });
+
+  test("an end after the weekly reset changes nothing", () => {
+    const later = [main, max2({ subscriptionEndsAt: NOW + 10 * DAY })];
+    const none = [main, max2()];
+    expect(routeNewWork(later, NOW)).toEqual(routeNewWork(none, NOW));
+  });
+
+  test("the 5-hour damping still shares load with an ending account", () => {
+    const busy = [main, account("max2", usage([85, 2 * HOUR], [4, 6.5 * DAY]), { subscriptionEndsAt: NOW + 3 * DAY })];
+    expect(chooseAccountForNewWork(busy, NOW)?.id).toBe("main");
+  });
+
+  test("after the end it gets no new work, and its conversations move off", () => {
+    const ended = [main, max2({ subscriptionEndsAt: NOW - MIN })];
+    expect(routeNewWork(ended, NOW)).toEqual({ account: "main", detail: "\"max2\"'s subscription has ended" });
+    expect(routeConversation(warm("max2"), ended, NOW)).toMatchObject({
+      account: "main", reason: "account-unavailable", movedFrom: "max2", detail: "\"max2\"'s subscription has ended",
+    });
+    // Not even the below-floor fallback picks it.
+    expect(chooseAccountForNewWork([max2({ subscriptionEndsAt: NOW - MIN })], NOW)).toBeNull();
+  });
+});
+
+describe("routing modes", () => {
+  // By pace max2 wins: 80% over 1 day against main's 50% over 5 days.
+  const accounts = [account("main", usage([10, 3 * HOUR], [50, 5 * DAY])), account("max2", usage([10, 3 * HOUR], [20, 1 * DAY]))];
+  const policy = (mode: typeof DEFAULT_ROUTING_POLICY.mode) => ({ ...DEFAULT_ROUTING_POLICY, mode });
+
+  test("pace is the default", () => {
+    expect(chooseAccountForNewWork(accounts, NOW, policy({ kind: "pace" }))?.id).toBe("max2");
+    expect(chooseAccountForNewWork(accounts, NOW)?.id).toBe("max2");
+  });
+
+  test("order: the first account in order that can take it", () => {
+    expect(routeNewWork(accounts, NOW, policy({ kind: "order" }))).toEqual({ account: "main", detail: "first in account order (routing by order)" });
+    const mainLow = [account("main", usage([95, 3 * HOUR], [50, 5 * DAY])), accounts[1]];
+    expect(chooseAccountForNewWork(mainLow, NOW, policy({ kind: "order" }))?.id).toBe("max2");
+    expect(routeConversation(cold("max2"), accounts, NOW, policy({ kind: "order" }))).toMatchObject({ account: "main", reason: "cold-move" });
+  });
+
+  test("prefer: its account while it can take new work, else by pace", () => {
+    expect(routeNewWork(accounts, NOW, policy({ kind: "prefer", account: "main" }))).toEqual({ account: "main", detail: "routing prefers it" });
+    const mainLow = [account("main", usage([10, 3 * HOUR], [95, 5 * DAY])), accounts[1], account("max3", usage([10, 3 * HOUR], [50, 6 * DAY]))];
+    expect(routeNewWork(mainLow, NOW, policy({ kind: "prefer", account: "main" }))).toEqual({
+      account: "max2",
+      detail: "it is furthest behind its weekly pace (80% left over 1 day vs 50% over 6 days) (preferred \"main\" is below the weekly floor)",
+    });
+    expect(chooseAccountForNewWork(accounts, NOW, policy({ kind: "prefer", account: "nope" }))?.id).toBe("max2");
+  });
+
+  test("stickiness is the same in every mode", () => {
+    for (const mode of [{ kind: "pace" }, { kind: "order" }, { kind: "prefer", account: "main" }] as const) {
+      expect(routeConversation(warm("max2"), accounts, NOW, policy(mode))).toMatchObject({ account: "max2", reason: "cache-warm" });
+      expect(routeConversation(conversation({ account: "max2", backgroundWork: true }), accounts, NOW, policy(mode))).toMatchObject({ account: "max2", reason: "background-tasks" });
+      expect(routeConversation(conversation({ account: "max2", liveProcess: true, lastUsedAt: NOW - 2 * HOUR }), accounts, NOW, policy(mode))).toMatchObject({ account: "max2", reason: "live-process" });
+    }
+    expect(routeConversation(cold("max2"), accounts, NOW, policy({ kind: "prefer", account: "main" }))).toMatchObject({ account: "main", reason: "cold-move" });
+  });
+
+  test("a paused account takes no new work but keeps its warm conversations", () => {
+    const paused = [accounts[0], { ...accounts[1], paused: true }];
+    expect(routeNewWork(paused, NOW)).toEqual({ account: "main", detail: "\"max2\" is paused" });
+    expect(routeNewWork(paused, NOW, policy({ kind: "prefer", account: "max2" }))?.account).toBe("main");
+    expect(routeConversation(warm("max2"), paused, NOW)).toMatchObject({ account: "max2", reason: "cache-warm" });
+    expect(routeConversation(cold("max2"), paused, NOW)).toMatchObject({ account: "main", reason: "cold-move", detail: "its account is paused and its cache was cold" });
+    // Still runs rather than refuse when it is the only account.
+    expect(chooseAccountForNewWork([paused[1]], NOW)?.id).toBe("max2");
+  });
+});

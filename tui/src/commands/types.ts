@@ -9,6 +9,9 @@ import type { InstructionsView } from "./instructions";
 import type { MacroDraft } from "./macro";
 import type { UserMacro } from "@exocortex/shared/user-macros";
 
+/** `/account claude <action>`: manage accounts, or change how routing picks them. */
+export type ClaudeAccountAction = "add" | "remove" | "route" | "ends" | "pause" | "resume";
+
 export interface CompletionItem {
   name: string;
   desc: string;
@@ -48,7 +51,7 @@ type CommandAction =
   | { type: "rename_conversation"; title: string }
   | { type: "generate_title" }
   | { type: "login"; provider?: ProviderId; apiKey?: string; action?: "add" | "remove"; target?: string; method?: OpenAILoginMethod }
-  | { type: "account"; provider?: ProviderId; target?: string; action?: "add" | "remove"; configDir?: string }
+  | { type: "account"; provider?: ProviderId; target?: string; action?: ClaudeAccountAction; configDir?: string; mode?: "pace" | "order" | "prefer"; endsAt?: string | null }
   | { type: "open_accounts" }
   | { type: "usage_reset_requested"; provider: ProviderId }
   | { type: "logout"; provider?: ProviderId }

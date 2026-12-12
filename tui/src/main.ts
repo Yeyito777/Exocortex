@@ -1497,7 +1497,7 @@ function handleSubmit(): void {
           daemon.login(cmdResult.provider ?? state.provider, cmdResult.apiKey, cmdResult.action, cmdResult.target, cmdResult.method);
           break;
         case "account":
-          daemon.account(cmdResult.provider ?? "openai", cmdResult.target, cmdResult.action, cmdResult.configDir);
+          daemon.account(cmdResult.provider ?? "openai", cmdResult.target, cmdResult.action, cmdResult.configDir, { mode: cmdResult.mode, endsAt: cmdResult.endsAt });
           break;
         case "open_accounts":
           requestAccountsScreen(state, daemon);

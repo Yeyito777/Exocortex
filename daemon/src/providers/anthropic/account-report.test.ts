@@ -76,3 +76,20 @@ describe("/account claude and a long-lived token", () => {
     expect(text(report("main", verified))).not.toContain("long-lived token");
   });
 });
+
+describe("/account claude: subscription ends, pauses and the routing mode", () => {
+  const two = (max2: Partial<ClaudeAccountReport>) => [report("main", limited), { ...report("max2", limited), ...max2 }];
+
+  test("an end ahead says when, and what routing does about it", () => {
+    const text = formatClaudeAccountReports(two({ subscriptionEndsAt: NOW + 50 * H }), null, NOW);
+    expect(text).toMatch(/subscription ends .+ \(in 2d2h\): its weekly usage is paced to run out by then/);
+    expect(text).toContain("Routing: pace: new work goes to the account furthest behind its weekly pace.");
+  });
+
+  test("an ended subscription and a paused account say so; the mode is named", () => {
+    const ended = formatClaudeAccountReports(two({ subscriptionEndsAt: NOW - H, available: false }), null, NOW, { kind: "prefer", account: "main" });
+    expect(ended).toMatch(/max2 — max — subscription ended .+: no new turns/);
+    expect(ended).toContain("Routing: prefer main: new work goes to \"main\" while it can take it, otherwise by weekly pace.");
+    expect(formatClaudeAccountReports(two({ paused: true }), null, NOW)).toContain("max2 — max — ready, paused (no new work)");
+  });
+});

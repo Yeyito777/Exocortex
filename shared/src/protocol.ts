@@ -1383,12 +1383,29 @@ export interface AccountCommand {
   /**
    * Anthropic only: `add` registers Claude account `target` (a Claude Code
    * config directory to sign in to), `remove` unregisters it. Claude accounts
-   * are chosen per conversation automatically, never switched globally.
+   * are chosen per conversation automatically, never switched globally; these
+   * change how (docs/claude-accounts.md, "Changing routing"), at once and kept
+   * across restarts: `route` sets the routing mode (`mode`; `prefer` names its
+   * account in `target`), `ends` sets account `target`'s subscription end
+   * (`endsAt`; null clears it), `pause` keeps account `target` out of new work
+   * and `resume` lets it back.
    */
-  action?: "add" | "remove";
+  action?: "add" | "remove" | "route" | "ends" | "pause" | "resume";
   /** Anthropic `add`: the config directory (default `~/.claude-<target>`). */
   configDir?: string;
+  /** Anthropic `route`: the routing mode. */
+  mode?: ClaudeRoutingMode["kind"];
+  /** Anthropic `ends`: when the subscription ends (ISO 8601; a bare date is the end of that day, local time), null to clear. */
+  endsAt?: string | null;
 }
+
+/**
+ * How new Claude work picks an account. `pace` (default): the account
+ * furthest behind its weekly pace. `order`: the first account in order
+ * (`main`, then as added). `prefer`: `account` while it can take new work,
+ * else by pace. Conversations stay where their cache is warm in every mode.
+ */
+export type ClaudeRoutingMode = { kind: "pace" } | { kind: "order" } | { kind: "prefer"; account: string };
 
 /**
  * The Accounts screen's data: every Claude and OpenAI account as structured
@@ -1431,7 +1448,9 @@ export type ClaudeAccountState =
   /** Signed in, but not with a Claude subscription (`stateDetail` names the method). */
   | "not_subscription"
   /** Not checked yet. */
-  | "unchecked";
+  | "unchecked"
+  /** Its subscription has ended (`subscriptionEndsAt`): out of routing, whatever its login. */
+  | "ended";
 
 export interface AccountConversationInfo {
   convId: string;
@@ -1473,6 +1492,10 @@ export interface ClaudeAccountInfo {
   webSession?: ClaudeWebSessionProblem | null;
   /** Its long-lived token (`claude setup-token`), when it has one: when the year it was issued for ends, and why it is not in use if Anthropic refused it. */
   token?: { expiresAt: number; problem?: string } | null;
+  /** When its subscription ends (ms), when one is set (`/account claude ends`). */
+  subscriptionEndsAt?: number | null;
+  /** Kept out of new work (`/account claude pause`); its conversations stay while their cache is warm. */
+  paused?: boolean;
 }
 
 export type ClaudeWebSessionProblem = "missing" | "expired" | "other_account";
@@ -1505,6 +1528,8 @@ export interface ClaudeRoutingInfo {
   coldMoveRatio: number;
   /** New Fable work needs at least this much of the account's Fable allowance left (percent points). Omitted by older daemons. */
   fableFloor?: number;
+  /** How new work picks an account. Omitted by older daemons (pace). */
+  mode?: ClaudeRoutingMode;
 }
 
 export interface ClaudeAccountsInfo {

@@ -44,7 +44,12 @@ Code: `daemon/src/providers/anthropic/accounts.ts` (registry and directories),
 /account claude add max2              # create ~/.claude-max2 and register it
 /account claude add max2 <dir>        # use another directory
 /account claude remove max2           # unregister (the directory and login stay)
+/account claude route pace|order|prefer max2   # how new work picks an account
+/account claude ends max2 2026-12-15  # its subscription ends (clear: `ends max2 clear`)
+/account claude pause max2            # no new work for it (`resume max2` undoes)
 ```
+
+See [Changing routing](#changing-routing).
 
 `/accounts` (or `g a` in normal mode) opens the Accounts screen once more than
 one account is set up: a small card with one row per account, Claude's and
@@ -127,6 +132,18 @@ Decisions happen at turn boundaries, never mid-turn
    26% weekly resetting in 149 hours, `main` needs 100/154 = 0.65 points an
    hour and `max2` 74/149 = 0.50, so new work goes to `main` until the two
    paces meet, and from then on is shared between them.
+
+   An account whose subscription ends before its weekly reset (one set not
+   to renew, with `ends`) loses its headroom at the end, so its urgency
+   counts the hours until the end instead: `max2` at 4% weekly with 72 hours
+   left needs 96/72 = 1.33 points an hour, and takes new work first until
+   its pace meets the others'. The 5-hour damping still hands bursts off.
+   Once the end passes it takes no new turns, its conversations move off at
+   their next turn, and it counts toward nothing (bars, capacity), whatever
+   its login says.
+
+   This is the default mode, `pace`; [Changing routing](#changing-routing)
+   has the others.
 4. Subagents do not inherit their parent's account; each is placed by rule 3.
 
 A conversation that moves shows a notice in its transcript, for example
@@ -158,6 +175,48 @@ process stays the same and only the login attached on the remote changes.
 Rule 1's live-process and background-task pins do not apply to proxied
 conversations (moving does not touch the local process); the warm cache
 still keeps them in place.
+
+## Changing routing
+
+How new work picks an account can be changed while the daemon runs, with no
+restart. It applies from the next routing decision and is kept across
+restarts in `config/config.json` (`providers.anthropic.routing` and
+`providers.anthropic.accounts`, `routing-settings.ts`); editing the file
+directly works the same way, as it is read at every decision.
+
+```
+/account claude route pace            # default: furthest behind its weekly pace
+/account claude route order           # the first account in order (main, then as added) that can take it
+/account claude route prefer max2     # max2 while it can take new work, else by pace
+/account claude ends max2 2026-12-15  # subscription ends at the end of that day (local time)
+/account claude ends max2 2026-12-15T12:00:00-05:00
+/account claude ends max2 clear
+/account claude pause max2            # keep it out of new work
+/account claude resume max2
+```
+
+```json
+"anthropic": {
+  "routing": { "mode": "prefer", "prefer": "max2" },
+  "accounts": { "max2": { "subscriptionEndsAt": "2026-12-15T12:00:00-05:00", "paused": false } }
+}
+```
+
+- "Can take new work" is the same in every mode: signed in, not limited, not
+  paused, subscription not ended, above the 5-hour and weekly floors (and
+  the Fable floor for a Fable turn).
+- In `order` and `prefer` modes a conversation whose cache is cold moves to
+  the account new work goes to. Rule 1 holds in every mode: a warm cache, a
+  live process or background tasks keep a conversation where it is, so
+  changing the mode never costs a warm cache.
+- A paused account keeps its conversations while their cache is warm; a cold
+  one moves off. If no other account can take a turn, work still runs on it
+  rather than fail.
+- `/account claude` names the mode, each account's subscription end ("ends
+  Tue, Dec 15, 12:00 PM (in 2d21h)") and pauses; the Accounts screen tags an
+  account `paused` or `ends 2d21h`, and shows an ended one as "subscription
+  ended". The daemon's `account` command takes the same changes
+  ([direct daemon commands](daemon-ipc.md)).
 
 ## Limits and blocked accounts
 

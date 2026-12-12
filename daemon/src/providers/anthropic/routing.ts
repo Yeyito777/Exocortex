@@ -22,9 +22,21 @@
  * (`usage.fable`, a share of its weekly limit): an account out of it cannot
  * serve the turn though its other models go on, and its pace is that of the
  * tighter of the weekly limit and the allowance.
+ *
+ * An account whose subscription ends (`subscriptionEndsAt`, e.g. one set not
+ * to renew) loses its headroom then rather than at its weekly reset: its pace
+ * counts the time to whichever comes first, so new work goes to it first and
+ * uses its headroom up by the end. Once it has ended it takes no new turns.
+ *
+ * The owner can change how new work is placed while the daemon runs
+ * (`policy.mode`, routing-settings.ts): `pace` as above, `order` (the first
+ * account in order that can take it) or `prefer` one account while it can.
+ * A paused account takes no new work. Stickiness (rules for a conversation
+ * already on an account) is the same in every mode.
  */
 
 import type { UsageData, UsageWindow } from "../../messages";
+import type { ClaudeRoutingMode } from "@exocortex/shared/protocol";
 
 export interface AccountRouteState {
   id: string;
@@ -35,6 +47,10 @@ export interface AccountRouteState {
   usage: UsageData | null;
   /** Turns running on this account now (ties only). */
   activeTurns: number;
+  /** When its Claude subscription ends (ms), if it is set to: its weekly headroom is lost then. */
+  subscriptionEndsAt?: number | null;
+  /** The owner keeps it out of new work; its conversations stay while their cache is warm. */
+  paused?: boolean;
 }
 
 export interface ConversationRouteState {
@@ -63,6 +79,8 @@ export interface RoutingPolicy {
   coldMoveRatio: number;
   /** New Fable work needs at least this much of the account's Fable allowance left (percent points of the allowance). */
   fableFloor: number;
+  /** How new work picks an account. */
+  mode: ClaudeRoutingMode;
 }
 
 /**
@@ -80,6 +98,7 @@ export const DEFAULT_ROUTING_POLICY: RoutingPolicy = {
   scoreTie: 0.1,
   coldMoveRatio: 1.25,
   fableFloor: 10,
+  mode: { kind: "pace" },
 };
 
 const HOUR = 60 * 60_000;
@@ -130,8 +149,12 @@ interface AccountView {
   fableOut: boolean;
   /** The weekly headroom the pace counts: for a Fable turn no more than the allowance has left, in weekly points. */
   paceHeadroom: number;
-  /** Time left to use the weekly headroom: until its reset, or a full week from first use. */
+  /** Time left to use the weekly headroom: until its reset (or a full week from first use), or its subscription's end if sooner. */
   weeklySpan: number;
+  /** `weeklySpan` runs to the subscription's end, not the weekly reset. */
+  spanToSubscriptionEnd: boolean;
+  /** Its subscription has ended: no new turns. */
+  ended: boolean;
   /** Weekly headroom per hour left: the pace that uses it up right at its reset. */
   urgency: number;
   /** Urgency damped near the 5-hour floor; the highest takes new work. */
@@ -140,6 +163,11 @@ interface AccountView {
   usable: boolean;
   /** Usable and above both floors: can take new work. */
   eligible: boolean;
+}
+
+/** Whether the account's subscription has ended (`subscriptionEndsAt` passed). */
+export function isSubscriptionEnded(state: AccountRouteState, now: number): boolean {
+  return state.subscriptionEndsAt != null && state.subscriptionEndsAt <= now;
 }
 
 export function isAccountLimited(state: AccountRouteState, now: number): boolean {
@@ -222,28 +250,44 @@ function viewOf(state: AccountRouteState, index: number, now: number, policy: Ro
   const fiveHour = windowView(state.usage?.fiveHour, now);
   const weekly = windowView(state.usage?.sevenDay, now);
   const fable = forFable ? windowView(state.usage?.fable, now) : null;
-  const usable = state.available && !isAccountLimited(state, now) && !(forFable && isFableLimited(state, now));
-  const eligible = usable && fiveHour.headroom >= policy.fiveHourFloor && weekly.headroom >= policy.weeklyFloor
+  const ended = isSubscriptionEnded(state, now);
+  const usable = state.available && !ended && !isAccountLimited(state, now) && !(forFable && isFableLimited(state, now));
+  const eligible = usable && !state.paused && fiveHour.headroom >= policy.fiveHourFloor && weekly.headroom >= policy.weeklyFloor
     && (fable === null || fable.headroom >= policy.fableFloor);
   // The allowance is a share of the weekly limit: what it has left, in weekly points.
   const paceHeadroom = fable === null ? weekly.headroom
     : Math.min(weekly.headroom, fable.headroom * (state.usage?.fable?.allowanceOfWeekly ?? 100) / 100);
-  // A window not started yet begins a full week at first use; at least a
-  // minute, so an imminent reset ranks high without dividing by zero.
-  const weeklySpan = Math.max(60_000, weekly.resetsIn ?? WEEK);
+  // A window not started yet begins a full week at first use. A subscription
+  // ending before the reset takes the headroom with it, so the pace runs to
+  // its end. At least a minute, so an imminent end ranks high without
+  // dividing by zero.
+  const toReset = weekly.resetsIn ?? WEEK;
+  const toEnd = state.subscriptionEndsAt != null && !ended ? state.subscriptionEndsAt - now : null;
+  const spanToSubscriptionEnd = toEnd !== null && toEnd < toReset;
+  const weeklySpan = Math.max(60_000, spanToSubscriptionEnd ? toEnd : toReset);
   const urgency = paceHeadroom / (weeklySpan / HOUR);
   const score = urgency * fiveHourDamping(fiveHour.headroom, policy);
   const fableOut = forFable && state.available && !isAccountLimited(state, now) && isFableLimited(state, now);
-  return { state, index, fiveHour, weekly, fable, fableOut, paceHeadroom, weeklySpan, urgency, score, usable, eligible };
+  return { state, index, fiveHour, weekly, fable, fableOut, paceHeadroom, weeklySpan, spanToSubscriptionEnd, ended, urgency, score, usable, eligible };
 }
 
 /**
- * Rank candidates for new work: the highest score first, except that scores
- * within `scoreTie` of the best count as a tie, broken by the fewest running
- * turns (usage readings lag, so a burst would otherwise all land on one
- * account), then the higher score, then the account order.
+ * Rank candidates for new work. By pace: the highest score first, except that
+ * scores within `scoreTie` of the best count as a tie, broken by the fewest
+ * running turns (usage readings lag, so a burst would otherwise all land on
+ * one account), then the higher score, then the account order. In `order`
+ * mode, account order; in `prefer` mode, its account first, the rest by pace.
  */
 function rank(candidates: AccountView[], policy: RoutingPolicy): AccountView[] {
+  if (policy.mode.kind === "order") return [...candidates].sort((a, b) => a.index - b.index);
+  const paced = rankByPace(candidates, policy);
+  const mode = policy.mode;
+  if (mode.kind !== "prefer") return paced;
+  const preferred = paced.find(view => view.state.id === mode.account);
+  return preferred ? [preferred, ...paced.filter(view => view !== preferred)] : paced;
+}
+
+function rankByPace(candidates: AccountView[], policy: RoutingPolicy): AccountView[] {
   const byScore = [...candidates].sort((a, b) => b.score - a.score || a.index - b.index);
   const top = byScore[0]?.score ?? 0;
   const tied = byScore.filter(view => view.score >= top * (1 - policy.scoreTie))
@@ -254,19 +298,23 @@ function rank(candidates: AccountView[], policy: RoutingPolicy): AccountView[] {
 function best(views: AccountView[], policy: RoutingPolicy): AccountView | null {
   const eligible = views.filter(view => view.eligible);
   if (eligible.length > 0) return rank(eligible, policy)[0];
-  // Every usable account is below a floor: still run, on the one with the
-  // most headroom left (weekly first), rather than refuse.
+  // Every usable account is below a floor or paused: still run, on the one
+  // with the most headroom left (weekly first, unpaused before paused),
+  // rather than refuse.
   const usable = views.filter(view => view.usable);
   if (usable.length === 0) return null;
   return [...usable].sort((a, b) =>
-    Math.min(b.paceHeadroom, b.fiveHour.headroom) - Math.min(a.paceHeadroom, a.fiveHour.headroom)
+    Number(a.state.paused ?? false) - Number(b.state.paused ?? false)
+    || Math.min(b.paceHeadroom, b.fiveHour.headroom) - Math.min(a.paceHeadroom, a.fiveHour.headroom)
     || b.paceHeadroom - a.paceHeadroom || a.index - b.index)[0];
 }
 
 function whyUnfit(view: AccountView, policy: RoutingPolicy): string {
   const id = `"${view.state.id}"`;
+  if (view.ended) return `${id}'s subscription has ended`;
   if (!view.state.available) return `${id} is signed out or blocked`;
   if (!view.usable) return view.fable !== null && view.fableOut ? `${id} is out of Fable allowance` : `${id} is at a usage limit`;
+  if (view.state.paused) return `${id} is paused`;
   if (view.weekly.headroom < policy.weeklyFloor) return `${id} is below the weekly floor`;
   if (view.fable !== null && view.fable.headroom < policy.fableFloor) return `${id} is below the Fable floor`;
   return `${id} is below the 5-hour floor`;
@@ -288,7 +336,8 @@ function formatSpan(ms: number): string {
 function paceReason(ahead: AccountView, behind: AccountView, subject: string, fiveHourOf: string): string {
   if (ahead.urgency > behind.urgency) {
     const pace = (view: AccountView) => `${Math.round(view.paceHeadroom)}%`;
-    return `${subject} behind its weekly pace (${pace(ahead)} left over ${formatSpan(ahead.weeklySpan)} vs ${pace(behind)} over ${formatSpan(behind.weeklySpan)})`;
+    const span = (view: AccountView) => `${formatSpan(view.weeklySpan)}${view.spanToSubscriptionEnd ? " until its subscription ends" : ""}`;
+    return `${subject} behind its weekly pace (${pace(ahead)} left over ${span(ahead)} vs ${pace(behind)} over ${span(behind)})`;
   }
   return `${fiveHourOf} 5-hour usage is at ${Math.round(100 - behind.fiveHour.headroom)}%`;
 }
@@ -296,15 +345,24 @@ function paceReason(ahead: AccountView, behind: AccountView, subject: string, fi
 /** Why `chosen` won over the other accounts, for logs and notices. */
 function explainChoice(chosen: AccountView, views: AccountView[], policy: RoutingPolicy): string {
   const others = views.filter(view => view !== chosen);
-  if (!chosen.eligible) return `every account is below a usage floor; "${chosen.state.id}" has the most headroom`;
+  if (!chosen.eligible) return `every account is below a usage floor${views.some(view => view.state.paused) ? " or paused" : ""}; "${chosen.state.id}" has the most headroom`;
   const unfit = others.filter(view => !view.eligible).map(view => whyUnfit(view, policy));
   const runnerUp = rank(others.filter(view => view.eligible), policy)[0];
+  const mode = policy.mode;
   let why: string | null = null;
-  if (runnerUp) {
+  if (mode.kind === "order") why = "first in account order (routing by order)";
+  else if (mode.kind === "prefer" && mode.account === chosen.state.id) why = "routing prefers it";
+  else if (runnerUp) {
     const tie = runnerUp.score >= Math.max(chosen.score, runnerUp.score) * (1 - policy.scoreTie);
     if (tie && chosen.state.activeTurns < runnerUp.state.activeTurns) why = "it runs fewer turns (pace tie)";
     else if (chosen.score > runnerUp.score) why = paceReason(chosen, runnerUp, "it is furthest", `"${runnerUp.state.id}"'s`);
     else why = "first in account order (pace tie)";
+  }
+  // Preferred but unable to take it: by pace instead, and why.
+  if (mode.kind === "prefer" && mode.account !== chosen.state.id) {
+    const preferred = others.find(view => view.state.id === mode.account);
+    why = preferred ? `${why ?? "the only other account"} (preferred ${whyUnfit(preferred, policy)})` : `${why ?? "the only account"} (preferred "${mode.account}" is not an account)`;
+    return [why, ...unfit.filter(text => !preferred || !text.startsWith(`"${preferred.state.id}"`))].join("; ");
   }
   return [why, ...unfit].filter(Boolean).join("; ") || "the only account";
 }
@@ -377,8 +435,9 @@ export function routeConversation(
   });
 
   if (!current.usable) {
-    const reason: RouteReason = current.state.available ? "account-limited" : "account-unavailable";
-    const detail = !current.state.available ? `"${id}" is signed out or blocked`
+    const reason: RouteReason = current.state.available && !current.ended ? "account-limited" : "account-unavailable";
+    const detail = current.ended ? `"${id}"'s subscription has ended`
+      : !current.state.available ? `"${id}" is signed out or blocked`
       : current.fableOut ? `"${id}" is out of Fable allowance` : `"${id}" is at a usage limit`;
     if (!target || target.state.id === id) return stay("no-alternative", `${detail} and no other account can take it`);
     return move(target, reason, detail);
@@ -395,8 +454,14 @@ export function routeConversation(
   if (!target || target.state.id === id) return stay("sticky", "its account is still the best choice");
   if (!current.eligible) {
     if (!target.eligible) return stay("sticky", "no other account has more room");
-    return move(target, "cold-move", `${describeWindowLimit(current, policy)} and its cache was cold`);
+    const why = current.state.paused ? "its account is paused" : describeWindowLimit(current, policy);
+    return move(target, "cold-move", `${why} and its cache was cold`);
   }
+  // Order and prefer modes name the account new work goes to: a cold
+  // conversation follows it, as it costs nothing extra.
+  const mode = policy.mode;
+  if (mode.kind === "order") return move(target, "cold-move", "routing goes by account order, and the cache was cold");
+  if (mode.kind === "prefer" && target.state.id === mode.account) return move(target, "cold-move", `routing prefers "${mode.account}", and the cache was cold`);
   if (target.score > current.score && target.score >= policy.coldMoveRatio * current.score) {
     const why = paceReason(target, current, `"${target.state.id}" is further`, "its");
     return move(target, "cold-move", `${why}, and the cache was cold`);

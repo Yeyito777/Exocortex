@@ -1298,8 +1298,20 @@ export class DaemonClient {
     this.send({ type: "login", provider, apiKey, action, target, method });
   }
 
-  account(provider?: ProviderId, target?: string, action?: "add" | "remove", configDir?: string): void {
-    this.send({ type: "account", provider, target, ...(action ? { action } : {}), ...(configDir ? { configDir } : {}) });
+  account(
+    provider?: ProviderId,
+    target?: string,
+    action?: "add" | "remove" | "route" | "ends" | "pause" | "resume",
+    configDir?: string,
+    routing: { mode?: "pace" | "order" | "prefer"; endsAt?: string | null } = {},
+  ): void {
+    this.send({
+      type: "account", provider, target,
+      ...(action ? { action } : {}),
+      ...(configDir ? { configDir } : {}),
+      ...(routing.mode ? { mode: routing.mode } : {}),
+      ...(routing.endsAt !== undefined ? { endsAt: routing.endsAt } : {}),
+    });
   }
 
   /** Accounts screen data; `watch` keeps it coming while the screen is open. Returns the request id. */
