@@ -23,9 +23,9 @@ conversations:
   records them as `chrono` and `exo`. The server's instructions make `exo`
   subagents the default for real work and forbid Claude Code's Agent tool
   (see [delegation defaults](delegation-models.md)); `exo` from a Claude
-  conversation starts Claude Opus at high effort unless told otherwise. Chrono
-  sleeps and waits run inside the call for at most five minutes, since a Claude Code
-  turn cannot be suspended; longer delays use a wake with a message. Claude
+  conversation starts Claude Opus at high effort unless told otherwise (an
+  OpenAI conversation starts Astra). Chrono sleeps and waits run inside the
+  call for at most five minutes, since a Claude Code turn cannot be suspended; longer delays use a wake with a message. Claude
   Code's own schedulers (`ScheduleWakeup`, `CronCreate`, `CronDelete`,
   `CronList`) are disabled in favor of chrono, and the `Agent` (legacy `Task`)
   tool is disabled in favor of `exo`.

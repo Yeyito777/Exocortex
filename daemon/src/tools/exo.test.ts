@@ -92,22 +92,22 @@ describe("minimal native exo", () => {
     expect(exo.summarize!({ message: { conversation: "c1", text: long } }).detail).toBe(`message: c1\n${long}`);
     expect(exo.summarize!({ restart: "" }).detail).toBe("restart");
   });
-  test("non-Claude parents also default to Opus, independently of user defaults; Sol fast and Astra stay selectable", async () => {
-    saveConversationDefaults({ provider: "openai", model: "gpt-6-astra", effort: "high", fastMode: false });
+  test("OpenAI parents default to Astra at high effort, independently of user defaults; Sol fast and Opus stay selectable", async () => {
+    saveConversationDefaults({ provider: "anthropic", model: "claude-sonnet-5-5", effort: "low", fastMode: false });
     const p = parent();
     const h = harness();
-    const opus = await spawn(h.runtime, p.id);
-    expect([opus.provider, opus.model, opus.effort, opus.fastMode])
-      .toEqual(["anthropic", latestClaudeModel("opus", getProvider("anthropic")!.models.map(model => model.id))!, "high", false]);
-    expect(opus.subagentMaxDepth).toBe(1);
-    expect(opus.subagentPolicy?.depth).toBe(1);
-    expect(opus.toolPolicy).toBeFalsy();
+    const astra = await spawn(h.runtime, p.id);
+    expect([astra.provider, astra.model, astra.effort, astra.fastMode])
+      .toEqual(["openai", latestSizeModel("astra", getProvider("openai")!.models.map(model => model.id))!, "high", false]);
+    expect(astra.subagentMaxDepth).toBe(1);
+    expect(astra.subagentPolicy?.depth).toBe(1);
+    expect(astra.toolPolicy).toBeFalsy();
     const sol = await spawn(h.runtime, p.id, { model: "sol fast" });
     expect(sol.model).toBe(latestSizeModel("sol", getProvider("openai")!.models.map(model => model.id))!);
     expect(sol.fastMode).toBe(true);
-    const astra = await spawn(h.runtime, p.id, { model: "astra" });
-    expect(astra.model).toBe(latestSizeModel("astra", getProvider("openai")!.models.map(model => model.id))!);
-    expect(astra.fastMode).toBe(false);
+    const opus = await spawn(h.runtime, p.id, { model: "opus" });
+    expect([opus.provider, opus.model, opus.effort])
+      .toEqual(["anthropic", latestClaudeModel("opus", getProvider("anthropic")!.models.map(model => model.id))!, "high"]);
     await settle();
     expect(h.beginParentNotification).toHaveBeenCalledTimes(3);
     expect(h.completeParentNotification).toHaveBeenCalledTimes(3);

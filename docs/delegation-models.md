@@ -27,9 +27,10 @@ or `{restart: reason}`. `model` is one of:
 
 Other OpenAI sizes and ids, and Claude ids outside the provider catalog, are
 rejected. The default depends on the parent's provider, not `/default-model`:
-a Claude (`anthropic`) parent gets the latest Opus at `high` effort; every
-other parent gets Sol fast. `effort` must be one the selected model supports;
-omitted, it is `high` for Claude and the model's default for OpenAI. The
+an OpenAI parent gets the latest Astra at `high` effort; every other parent
+gets the latest Opus at `high`. `effort` must be one the selected model
+supports; omitted, it is `high` for Claude and Astra and the model's default
+for Sol fast. The
 selected provider must be signed in (or proxied) and startable, so either
 family works from any parent. Parents cannot choose tools or delegation
 depth. Children get the standard provider tools and all external hints.

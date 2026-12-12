@@ -88,12 +88,12 @@ function ensureFolderPath(names: string[]): string[] {
 interface SubagentModel { provider: ProviderId; model: string; effort: EffortLevel; fastMode: boolean }
 
 /**
- * Every parent defaults to Opus at high effort, whatever its own provider.
- * OpenAI offers only sol fast and astra; Claude accepts a catalog family or
- * exact id.
+ * The default follows the parent's family: astra for an OpenAI parent, Opus
+ * for every other one, both at high effort. OpenAI offers only sol fast and
+ * astra; Claude accepts a catalog family or exact id.
  */
-export function resolveSubagentModel(_parentProvider: ProviderId, requested?: string, effort?: EffortLevel): SubagentModel {
-  const choice = (requested ?? "opus").trim().toLowerCase();
+export function resolveSubagentModel(parentProvider: ProviderId, requested?: string, effort?: EffortLevel): SubagentModel {
+  const choice = (requested ?? (parentProvider === "openai" ? "astra" : "opus")).trim().toLowerCase();
   const catalog = (provider: ProviderId) => getProvider(provider)?.models.map(model => model.id) ?? [];
   let selection: Omit<SubagentModel, "effort">;
   if (choice === "sol fast" || choice === "astra") {
@@ -120,7 +120,7 @@ export function resolveSubagentModel(_parentProvider: ProviderId, requested?: st
     const supported = getSupportedEfforts(selection.provider, selection.model).map(info => info.effort);
     throw new Error(`${selection.model} does not support effort ${effort}. Supported: ${supported.join(", ") || "none"}.`);
   }
-  const fallback = selection.provider === "anthropic" ? "high" : undefined;
+  const fallback = selection.provider === "anthropic" || (selection.provider === "openai" && !selection.fastMode) ? "high" : undefined;
   return { ...selection, effort: normalizeEffort(selection.provider, selection.model, effort ?? fallback) };
 }
 
