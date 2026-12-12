@@ -1031,7 +1031,7 @@ describe("handler daemon-owned queue", () => {
 
   test.each(["sleep", "wait"] as const)("a person's message-end input waits out a suspended chrono %s; automated input behind it wakes it", async (operation) => {
     const id = mkId(`queue-suspended-${operation}`);
-    create(id, "openai", "gpt-6.2-astra");
+    create(id, "openai", "gpt-6.3-astra");
     const server = {
       sendTo: mock(() => {}), broadcast: mock(() => {}), sendToSubscribers: mock(() => {}),
       sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
@@ -2059,7 +2059,7 @@ describe("handler new_conversation defaults", () => {
     for (const [request, model] of [
       [{ delegation: true }, "gpt-6.2-sol"],
       [{ subagent: true }, "gpt-6.2-sol"],
-      [{ delegation: true, model: "ASTRA" }, "gpt-6.2-astra"],
+      [{ delegation: true, model: "ASTRA" }, "gpt-6.3-astra"],
       [{ delegation: true, model: "gpt-5.6-sol", legacy: true }, "gpt-5.6-sol"],
       [{}, "gpt-5.6-sol"],
     ] as const) {
@@ -2401,7 +2401,7 @@ describe("handler subagent folder placement", () => {
     expect(subagentsFolder).toBeTruthy();
     expect(subagentsFolder?.muted).toBe(true);
     expect(convId ? getSummary(convId)?.folderId : null).toBe(subagentsFolder?.id);
-    expect(created).toMatchObject({ model: "gpt-6.2-astra", effort: "low" });
+    expect(created).toMatchObject({ model: "gpt-6.3-astra", effort: "low" });
     expect(convId ? get(convId)?.subagentPolicy : null).toEqual({
       parentConversationId: null,
       allowEdits: false,

@@ -22,6 +22,18 @@ describe("model token pricing", () => {
     }
   });
 
+  test("prices GPT-6.3 Astra like GPT-6.2 Astra, without an Ultrafast rate", () => {
+    expect(resolveModelTokenPricing("gpt-6.3-astra")).toMatchObject({
+      basisModel: "gpt-6.3-astra", inputUsdPerMillion: 8, cachedInputUsdPerMillion: 0.4,
+      cacheMissInputUsdPerMillion: 10, outputUsdPerMillion: 40,
+    });
+    expect(resolveModelTokenPricing("gpt-6.3-astra", { serviceTier: "fast", inputTokens: 272_001 })).toMatchObject({
+      rateClass: "fast-long", inputUsdPerMillion: 32, cachedInputUsdPerMillion: 1.6,
+      cacheMissInputUsdPerMillion: 40, outputUsdPerMillion: 120,
+    });
+    expect(resolveModelTokenPricing("gpt-6.3-astra", { serviceTier: "ultrafast" })).toBeNull();
+  });
+
   test("uses exact published GPT-6 Astra standard, fast, and long-context rates", () => {
     expect(resolveModelTokenPricing("gpt-6-astra")).toEqual({
       provider: "openai",

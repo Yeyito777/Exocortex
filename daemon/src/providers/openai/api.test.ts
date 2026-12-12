@@ -589,6 +589,17 @@ describe("OpenAI replay input", () => {
     ]));
   });
 
+  test("GPT-6.3 Astra uses Responses Lite, low verbosity, and plain max for ultra", () => {
+    const body = buildRequestBodyForTest([{ role: "user", content: "hello" }], "gpt-6.3-astra", 1234, {
+      effort: "ultra", system: "test instructions", serviceTier: "fast",
+    });
+    expect(body.model).toBe("gpt-6.3-astra");
+    expect(body.reasoning).toMatchObject({ effort: "max" });
+    expect(body.text).toEqual({ verbosity: "low" });
+    expect(body.service_tier).toBe("priority");
+    expect(body.instructions).toBeUndefined();
+  });
+
   test("Ultrafast remains distinct on the wire and in reported billing", () => {
     const body = buildRequestBodyForTest([{ role: "user", content: "hello" }], "gpt-6-astra", 1234, {
       serviceTier: "ultrafast",

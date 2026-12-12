@@ -2,6 +2,28 @@ import { describe, expect, test } from "bun:test";
 import { selectOpenAIModelsForTest } from "./models";
 
 describe("OpenAI model selection", () => {
+  test("lists GPT-6.3 Astra as the ChatGPT catalog (client 0.177.3) advertises it", () => {
+    // Shape of the Pro 200 account's /backend-api/codex/models entry on 2026-12-12.
+    const models = selectOpenAIModelsForTest([
+      {
+        slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", context_window: 272_000,
+        visibility: "list", supported_in_api: true, priority: 1, default_reasoning_level: "medium",
+        supported_reasoning_levels: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+          .map(effort => ({ effort, description: effort })) as never,
+        service_tiers: [{ id: "priority", name: "fast" }],
+        available_access_programs: { cyber: ["standard"] },
+      },
+      { slug: "gpt-6.2-astra", context_window: 272_000, visibility: "list", priority: 3, default_reasoning_level: "low" },
+    ]);
+    expect(models[0]).toMatchObject({
+      id: "gpt-6.3-astra", label: "GPT-6.3-Astra", maxContext: 272_000, defaultEffort: "medium",
+      supportsFastMode: true, supportsUltrafastMode: false, supportsDaybreak: false, supportsStandardCyber: true,
+    });
+    // "persistent" reasoning has no Exocortex effort level; it is dropped, not mis-mapped.
+    expect(models[0]?.supportedEfforts.map(item => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[1]).toMatchObject({ id: "gpt-6.2-astra", defaultEffort: "low" });
+  });
+
   test("offers GPT-6.1 Sol with Codex limits, efforts, and account-gated Ultrafast", () => {
     const fallback = selectOpenAIModelsForTest([]).find(model => model.id === "gpt-6.1-sol")!;
     expect(fallback).toMatchObject({ label: "GPT-6.1-Sol", maxContext: 272_000, defaultEffort: "low" });
@@ -101,6 +123,7 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.3-astra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
       "gpt-6.1-terra",
@@ -117,17 +140,19 @@ describe("OpenAI model selection", () => {
       "gpt-5.3-codex-spark",
     ]);
     expect(models[0]).toMatchObject({
-      id: "gpt-6.2-astra",
-      label: "GPT-6.2-Astra",
+      id: "gpt-6.3-astra",
+      label: "GPT-6.3-Astra",
       maxContext: 272_000,
-      defaultEffort: "low",
+      defaultEffort: "medium",
       supportsImages: true,
       supportsFastMode: true,
     });
     expect(models[0]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[1]).toMatchObject({ id: "gpt-6.2-sol", maxContext: 500_000, defaultEffort: "low" });
-    expect(models[2]).toMatchObject({ id: "gpt-6.1-terra", maxContext: 500_000, defaultEffort: "low" });
-    expect(models[3]).toMatchObject({
+    expect(models[1]).toMatchObject({ id: "gpt-6.2-astra", maxContext: 272_000, defaultEffort: "low" });
+    expect(models[1]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[2]).toMatchObject({ id: "gpt-6.2-sol", maxContext: 500_000, defaultEffort: "low" });
+    expect(models[3]).toMatchObject({ id: "gpt-6.1-terra", maxContext: 500_000, defaultEffort: "low" });
+    expect(models[4]).toMatchObject({
       id: "gpt-6-astra",
       label: "GPT-6-Astra",
       maxContext: 272_000,
@@ -135,19 +160,19 @@ describe("OpenAI model selection", () => {
       supportsImages: true,
       supportsFastMode: true,
     });
-    expect(models[3]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[7]).toMatchObject({
+    expect(models[4]?.supportedEfforts.map((item) => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[8]).toMatchObject({
       id: "gpt-5.6-sol",
       maxContext: 372_000,
       defaultEffort: "medium",
       supportsImages: true,
     });
-    expect(models[7]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
     expect(models[8]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
-    expect(models[9]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
+    expect(models[9]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(models[10]?.supportedEfforts.map((item) => item.effort)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     expect(models.every(model => !model.id.startsWith("gpt-daybreak-"))).toBe(true);
-    expect(models[13]?.maxContext).toBe(128_000);
-    expect(models[13]?.supportsImages).toBe(false);
+    expect(models[14]?.maxContext).toBe(128_000);
+    expect(models[14]?.supportsImages).toBe(false);
   });
 
   test("does not re-add gpt-5.3-codex-spark when the Codex endpoint explicitly hides it", () => {
@@ -162,6 +187,7 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.3-astra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
       "gpt-6.1-terra",
@@ -325,7 +351,8 @@ describe("OpenAI model selection", () => {
 
     expect(models.map((model) => model.id)).not.toContain("gpt-6");
     expect(models.map((model) => model.id)).not.toContain("gpt-5.6");
-    expect(models.map((model) => model.id).slice(0, 10)).toEqual([
+    expect(models.map((model) => model.id).slice(0, 11)).toEqual([
+      "gpt-6.3-astra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
       "gpt-6.1-terra",
@@ -395,6 +422,7 @@ describe("OpenAI model selection", () => {
     ]);
 
     expect(models.map((model) => model.id)).toEqual([
+      "gpt-6.3-astra",
       "gpt-6.2-astra",
       "gpt-6.2-sol",
       "gpt-6.1-terra",

@@ -265,4 +265,10 @@ describe("API-key model list", () => {
     expect(models.every((model) => !model.supportsUltrafastMode && !model.supportsDaybreak && !model.supportsStandardCyber)).toBe(true);
     expect(models.find((model) => model.id === "gpt-6.1-sol")?.supportedEfforts.map((effort) => effort.effort)).toContain("max");
   });
+
+  test("gives GPT-6.3 Astra its Codex effort menu and medium default on an API key", () => {
+    const [model] = selectOpenAIApiKeyModels(["gpt-6.3-astra"]);
+    expect(model).toMatchObject({ id: "gpt-6.3-astra", maxContext: 272_000, defaultEffort: "medium", supportsUltrafastMode: false });
+    expect(model?.supportedEfforts.map((effort) => effort.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+  });
 });

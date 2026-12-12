@@ -65,6 +65,8 @@ function fallbackOpenAIModel(
 }
 
 export const FALLBACK_OPENAI_MODELS: ModelInfo[] = [
+  // Codex catalog 0.177.3 (2026-12-12): GPT-6.3 Astra defaults to medium effort.
+  fallbackOpenAIModel("gpt-6.3-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "medium"),
   // Codex catalog 0.175.0 (2026-12-09): GPT-6.2 (Nov 17) and GPT-6.1 Terra.
   fallbackOpenAIModel("gpt-6.2-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
   fallbackOpenAIModel("gpt-6.2-sol", GPT_6_2_CODEX_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
@@ -85,8 +87,9 @@ export const FALLBACK_OPENAI_MODELS: ModelInfo[] = [
   fallbackOpenAIModel("gpt-5.3-codex-spark", CODEX_SPARK_CONTEXT_TOKENS),
 ];
 
-const PRIMARY_OPENAI_MODEL_FAMILIES = ["gpt-6.2", "gpt-6.1", "gpt-6", "gpt-5.6", "gpt-5.5", "gpt-5.4"] as const;
+const PRIMARY_OPENAI_MODEL_FAMILIES = ["gpt-6.3", "gpt-6.2", "gpt-6.1", "gpt-6", "gpt-5.6", "gpt-5.5", "gpt-5.4"] as const;
 const PREFERRED_OPENAI_MODEL_ORDER = [
+  "gpt-6.3-astra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
   "gpt-6.1-terra",
@@ -161,12 +164,13 @@ function isPreferredOpenAIModel(model: OpenAICodexModel, preferredFamily: Primar
   );
 }
 
-/** GPT-6.2 and GPT-6.1 Terra share GPT-6 Astra's effort menu and low default. */
+/** GPT-6.2/6.3 and GPT-6.1 Terra share GPT-6 Astra's effort menu and low default (6.3 Astra: medium). */
 function isAstraLikeOpenAIModel(modelSlug: string): boolean {
-  return modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.1-sol" || modelSlug === "gpt-6.1-terra" || /^gpt-6\.2-/.test(modelSlug);
+  return modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.1-sol" || modelSlug === "gpt-6.1-terra" || /^gpt-6\.[23]-/.test(modelSlug);
 }
 
 function preferredDefaultEffort(modelSlug: string, apiDefaultEffort: EffortLevel | undefined): EffortLevel {
+  if (modelSlug === "gpt-6.3-astra") return apiDefaultEffort ?? "medium";
   if (isAstraLikeOpenAIModel(modelSlug)) return apiDefaultEffort ?? "low";
   if (modelSlug === "gpt-6.1-sol") return apiDefaultEffort ?? "low";
   if (modelSlug === "gpt-6-astra") return apiDefaultEffort ?? "low";
@@ -208,7 +212,7 @@ function supportedEffortsForModel(modelSlug: string, apiEfforts: ReasoningEffort
 }
 
 function fallbackContextWindow(modelSlug: string): number {
-  if (modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.2-astra") return GPT_6_ASTRA_CONTEXT_TOKENS;
+  if (modelSlug === "gpt-6-astra" || modelSlug === "gpt-6.2-astra" || modelSlug === "gpt-6.3-astra") return GPT_6_ASTRA_CONTEXT_TOKENS;
   if (modelSlug === "gpt-6.2-sol" || modelSlug === "gpt-6.1-terra") return GPT_6_2_CODEX_CONTEXT_TOKENS;
   if (isOpenAIModelInFamily(modelSlug, "gpt-5.6")) return GPT_5_6_CODEX_CONTEXT_TOKENS;
   if (modelSlug === "gpt-5.3-codex-spark") return CODEX_SPARK_CONTEXT_TOKENS;

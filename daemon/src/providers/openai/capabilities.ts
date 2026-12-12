@@ -26,6 +26,9 @@ const GPT_6_2_CAPABILITIES: OpenAIModelCapabilityOverride = {
 
 const OPENAI_MODEL_CAPABILITY_OVERRIDES = new Map<ModelId, OpenAIModelCapabilityOverride>([
   // Codex catalog 0.175.0 (2026-12-09): low…max plus ultra, Responses Lite, low verbosity.
+  // GPT-6.3 Astra (0.177.3, 2026-12-12) is the same, plus "persistent" reasoning
+  // that Exocortex does not offer.
+  ["gpt-6.3-astra", GPT_6_2_CAPABILITIES],
   ["gpt-6.2-astra", GPT_6_2_CAPABILITIES],
   ["gpt-6.2-sol", GPT_6_2_CAPABILITIES],
   ["gpt-6.1-terra", GPT_6_2_CAPABILITIES],

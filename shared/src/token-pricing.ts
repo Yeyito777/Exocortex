@@ -162,6 +162,20 @@ register(["gpt-6.2-astra"], {
   },
 });
 
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra (2026-12-12):
+// GPT-6.2 Astra's rates ($8 input, $0.40 cached, $10 cache writes, $40 output;
+// long context >272K doubles input/cache and makes output 1.5x; Fast is 2x).
+// GPT-6.3 Astra does not support Ultrafast, so no Ultrafast rate is registered.
+register(["gpt-6.3-astra"], {
+  provider: "openai",
+  basisModel: "gpt-6.3-astra",
+  standard: rates(8, 0.4, 10, 40),
+  standardLong: rates(16, 0.8, 20, 60),
+  fast: rates(16, 0.8, 20, 80),
+  fastLong: rates(32, 1.6, 40, 120),
+  longContextThresholdTokens: OPENAI_LONG_CONTEXT_THRESHOLD_TOKENS,
+});
+
 // https://developers.openai.com/api/docs/models/gpt-6.1-terra (2026-12-09):
 // long context (>272K) doubles input and cache rates and makes output 1.5x;
 // Fast is 2x Standard. No Ultrafast rate is published.

@@ -29,6 +29,42 @@ and the account's `/backend-api/codex/models` response.
   switch models. Modifiers are applied in textual order and invalid selections
   block submission without partially changing settings.
 
+## GPT-6.3 Astra and client 0.177.3 (December 12, 2026)
+
+Checked against Codex `219674a394` (`codex-rs/models-manager/models.json`,
+"Add GPT-6.3 Astra to the Codex model catalogs") and a Pro 200 ChatGPT
+account's `/backend-api/codex/models` response.
+
+- The ChatGPT catalog is gated by `client_version`, and the server's gate is
+  stricter than the bundled `minimal_client_version`. Visible models per
+  version on the Pro 200 account:
+  - `0.161.0` (the old default): GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna,
+    GPT-5.6. **No GPT-6.2**: Exocortex only showed GPT-6.2 through its
+    fallback list.
+  - `0.175.0` and `0.177.0`: adds GPT-6.2 Sol/Astra. No GPT-6.3 Astra, even
+    though `models.json` says `minimal_client_version: 0.177.0`.
+  - `0.177.1` onward (checked 0.177.1/2/3, 0.178.0, 0.180.0): adds
+    **GPT-6.3 Astra** at priority 1.
+- The default client version is now **0.177.3** (the latest stable Codex
+  release). `OPENAI_CODEX_CLIENT_VERSION` still overrides it.
+- GPT-6.3 Astra on the account: 272K context (872K configurable maximum, not
+  exposed), **medium** default effort (the bundled `models.json` says low; the
+  server wins), low…max + ultra + `persistent`, Responses Lite, low verbosity,
+  text/image/audio input. Exocortex shares GPT-6.2's request contract: ultra
+  is sent as plain `max`. `persistent` ("keep working on long-running tasks";
+  the public API omits the effort for it) has no Exocortex effort level and is
+  dropped from the menu rather than mis-mapped.
+- Service tiers: Priority (`/fast`) only. **No Ultrafast on Pro 200**, matching
+  the public API page ("supports Fast mode but doesn't support Ultrafast").
+  Cyber programs: `standard`; Daybreak is unavailable for the model.
+- Pricing (https://developers.openai.com/api/docs/models/gpt-6.3-astra):
+  GPT-6.2 Astra's rates ($8 / $0.40 cached / $10 cache writes / $40 output,
+  long context above 272K, Fast 2x). No Ultrafast rate.
+- GPT-6.3 Astra is now the latest Astra size, so the `astra` delegation alias
+  resolves to it and GPT-6.2 Astra counts as a legacy delegation model.
+- The Codex harness (`codex app-server`, API key only) stays pinned at 0.175.0;
+  it does not use this client version.
+
 ## Daybreak (October 6, 2026)
 
 Checked against Codex `0b863c69f5`, notably `tui/src/daybreak.rs`,

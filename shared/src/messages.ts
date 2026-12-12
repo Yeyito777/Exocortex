@@ -117,6 +117,7 @@ export const DEFAULT_EFFORT: EffortLevel = "high";
 /** Default effort fallback when the app only knows the provider/model ids. */
 export function defaultEffortForModelId(providerId: ProviderId, model: ModelId): EffortLevel {
   if (providerId === "openrouter") return model.startsWith("nousresearch/hermes-4-") ? "high" : "none";
+  if (providerId === "openai" && model === "gpt-6.3-astra") return "medium";
   if (providerId === "openai" && (model === "gpt-6-astra" || model === "gpt-6.1-sol" || model === "gpt-6.1-terra" || /^gpt-6\.2-/.test(model))) return "low";
   if (providerId === "openai" && (model === "gpt-6-sol" || model === "gpt-6-sol-daybreak" || model === "gpt-6-luna")) return "medium";
   if (providerId === "openai" && (/^gpt-5\.6-/.test(model) || /^gpt-5\.5(?:-|$)/.test(model))) return "medium";
@@ -152,6 +153,7 @@ export const MAX_CONTEXT: Record<string, number> = {
   // These OpenAI models run through the ChatGPT Codex backend. Their public
   // API and configurable maximum context windows differ and should be modeled
   // separately if Exocortex adds those modes.
+  "gpt-6.3-astra": 272_000,
   "gpt-6.2-astra": 272_000,
   "gpt-6.2-sol": 500_000,
   "gpt-6.1-terra": 500_000,
