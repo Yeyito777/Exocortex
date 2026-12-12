@@ -301,7 +301,10 @@ Four depths, each a superset of the one before:
   the same local day, stand with no blank row between them. His bubbles
   stack, each with its own background (a steered or queued one too); on the
   agent's side only the group's last message carries the info line. A day
-  divider, a message with a reply quote (it opens a group), an error or
+  divider, a message with a reply quote (it opens a group, unless it quotes
+  the same message as the member before it: then it joins and leaves its
+  quote off, so a run of replies to one message shows the quote once, on the
+  first; owner, Dec 12), an error or
   notice row, a relayed message of his (even folded),
   and a bubble with its own status or provenance row end a group. Reaction
   chips and quote rows stay with their bubble. The Working row doesn't

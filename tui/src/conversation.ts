@@ -620,7 +620,7 @@ export const CHAT_GROUP_WINDOW_MS = 7 * 60_000;
 
 /** How a message takes part in the chat's message groups. */
 type ChatGroupRole =
-  | { kind: "member"; side: "owner" | "agent"; at: number | null; opensGroup: boolean }
+  | { kind: "member"; side: "owner" | "agent"; at: number | null; opensGroup: boolean; quote: string | null }
   /** A row that is not a member (an error, a relay): it ends any group. */
   | { kind: "break" }
   /** No rows (folded quiet work, a reaction): a group runs across it. */
@@ -631,15 +631,19 @@ export interface ChatGroups {
   joinsPrev: boolean[];
   /** By message index from the window's start: the next member joins the group running here. */
   continues: boolean[];
+  /** By message index from the window's start: it quotes what the group member before it quotes, so its quote row is left off. */
+  repeatsQuote: boolean[];
   /** His queued bubbles at the bottom, in display order. */
-  queued: Array<{ prev: boolean; next: boolean }>;
+  queued: Array<{ prev: boolean; next: boolean; repeatsQuote: boolean }>;
 }
 
 /**
  * The chat view's message groups, as Discord's (docs/owner-chat.md): his
  * bubbles in a row, or the agent's messages in a row, each at most 7 minutes
  * after the one before on the same local day, with nothing shown between but
- * folded work. A message with a reply quote starts a group; a bubble with a
+ * folded work. A message with a reply quote starts a group, unless it quotes
+ * what the member before it quotes: then it joins, and its quote row is left
+ * off (one quote over a run of replies to one message); a bubble with a
  * line under it (a relay's source, `sending…`) is a group of one; an error or
  * notice row ends one, as does his message from another channel even when the
  * chat folds it away. Inside a group no blank row parts the messages, and of
@@ -649,7 +653,7 @@ export function chatGroups(
   messages: readonly Message[],
   start: number,
   plan: HistoryPlan,
-  queued: ReadonlyArray<{ createdAt?: number; text: string; automation?: UserMessageAutomation; optimistic?: boolean } | { sent: Message }>,
+  queued: ReadonlyArray<{ createdAt?: number; text: string; automation?: UserMessageAutomation; optimistic?: boolean; replyTo?: string } | { sent: Message }>,
   durableSleepAssistant: Message | null,
   state: Pick<RenderState, "unconfirmedSends" | "pendingAuthQueue" | "daemonLinkDown">,
 ): ChatGroups {
@@ -668,16 +672,16 @@ export function chatGroups(
         || automationProvenance(msg.metadata?.automation) !== null
         || isOfflineSend(state, msg) || isPendingAuthEcho(state, msg);
       roles.push(labelled ? { kind: "break" } : {
-        kind: "member", side: "owner", at: ownerSentAt(msg), opensGroup: Boolean(msg.metadata?.replyTo),
+        kind: "member", side: "owner", at: ownerSentAt(msg), opensGroup: Boolean(msg.metadata?.replyTo), quote: msg.metadata?.replyTo?.id ?? null,
       });
     } else if (msg.role === "assistant") {
       const hidden = messagePlan?.kind === "assistant" ? messagePlan.hidden : null;
       const shows = msg.blocks.some((_, blockIndex) => !hidden?.[blockIndex]);
       roles.push(msg === durableSleepAssistant ? { kind: "break" }
         : !shows ? { kind: "none" }
-        : { kind: "member", side: "agent", at: chatMessageTime(messages, index), opensGroup: false });
+        : { kind: "member", side: "agent", at: chatMessageTime(messages, index), opensGroup: false, quote: null });
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
-      roles.push({ kind: "member", side: "agent", at: msg.metadata?.startedAt ?? null, opensGroup: Boolean(msg.metadata?.sent?.replyTo) });
+      roles.push({ kind: "member", side: "agent", at: msg.metadata?.startedAt ?? null, opensGroup: Boolean(msg.metadata?.sent?.replyTo), quote: msg.metadata?.sent?.replyTo?.id ?? null });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
       roles.push({ kind: "none" });
     } else {
@@ -688,37 +692,41 @@ export function chatGroups(
     if ("sent" in qm) {
       // The agent's message that waits for his queued ones (chatorder.ts sendsAfterQueued).
       roles.push(isSentMessageEntry(qm.sent)
-        ? { kind: "member", side: "agent", at: qm.sent.metadata?.startedAt ?? null, opensGroup: Boolean(qm.sent.metadata?.sent?.replyTo) }
+        ? { kind: "member", side: "agent", at: qm.sent.metadata?.startedAt ?? null, opensGroup: Boolean(qm.sent.metadata?.sent?.replyTo), quote: qm.sent.metadata?.sent?.replyTo?.id ?? null }
         : { kind: "break" });
       continue;
     }
     roles.push(state.daemonLinkDown && qm.optimistic ? { kind: "break" } : {
-      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: false,
+      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: false, quote: qm.replyTo ?? null,
     });
   }
 
   const joins: boolean[] = new Array(roles.length).fill(false);
   const continues: boolean[] = new Array(roles.length).fill(false);
+  const repeats: boolean[] = new Array(roles.length).fill(false);
   /** The last member seen, while no break followed it. */
-  let last: { index: number; side: "owner" | "agent"; at: number } | null = null;
+  let last: { index: number; side: "owner" | "agent"; at: number; quote: string | null } | null = null;
   for (let index = 0; index < roles.length; index++) {
     const role = roles[index]!;
     if (role.kind === "none") continue;
     if (role.kind === "break") { last = null; continue; }
     const at = role.at;
-    const joined = last !== null && at !== null && !role.opensGroup && role.side === last.side
+    const sameQuote = role.quote !== null && role.quote === last?.quote;
+    const joined = last !== null && at !== null && (!role.opensGroup || sameQuote) && role.side === last.side
       && at - last.at <= CHAT_GROUP_WINDOW_MS && localDayKey(at) === localDayKey(last.at);
     if (joined) {
       joins[index] = true;
+      repeats[index] = sameQuote;
       for (let between = last!.index; between < index; between++) continues[between] = true;
     }
-    last = at === null ? null : { index, side: role.side, at };
+    last = at === null ? null : { index, side: role.side, at, quote: role.quote };
   }
   const count = messages.length - start;
   return {
     joinsPrev: joins.slice(0, count),
     continues: continues.slice(0, count),
-    queued: queued.map((_, i) => ({ prev: joins[count + i]!, next: continues[count + i]! })),
+    repeatsQuote: repeats.slice(0, count),
+    queued: queued.map((_, i) => ({ prev: joins[count + i]!, next: continues[count + i]!, repeatsQuote: repeats[count + i]! })),
   };
 }
 
@@ -1243,12 +1251,13 @@ export function buildMessageLines(
    * agent's, the files sent with it, and one dim row with when it was sent and
    * whether it also went to his phone. Every view shows it.
    */
-  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null, grouped: { prev: boolean; next: boolean } = { prev: false, next: false }) => {
+  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null, grouped: { prev: boolean; next: boolean; repeatsQuote?: boolean } = { prev: false, next: false }) => {
     const start = lines.length;
     if (!grouped.prev && lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
     const contentStart = lines.length;
     const quote = msg.metadata?.sent?.replyTo;
-    if (quote) pushLine(quoteRow(quote, availableWidth), msg, "sent_quote");
+    // A run of replies to one message in a group shows its quote once, on the first.
+    if (quote && !grouped.repeatsQuote) pushLine(quoteRow(quote, availableWidth), msg, "sent_quote");
     pushBlock(msg, "sent_message", renderAssistantBlock(sentTextBlock(msg)));
     pushImages(sentImages(msg), "assistant_image");
     const contentEnd = lines.length;
@@ -1418,11 +1427,12 @@ export function buildMessageLines(
     if (signatures === plan.signatures) signatures = signatures.slice();
     for (let index = startMessageIndex; index < messageCount; index++) {
       const k = index - startMessageIndex;
-      if (groups.joinsPrev[k] || groups.continues[k]) signatures[k] = `${signatures[k]}|g${groups.joinsPrev[k] ? 1 : 0}${groups.continues[k] ? 1 : 0}`;
+      if (groups.joinsPrev[k] || groups.continues[k]) signatures[k] = `${signatures[k]}|g${groups.joinsPrev[k] ? 1 : 0}${groups.continues[k] ? 1 : 0}${groups.repeatsQuote[k] ? 1 : 0}`;
     }
   }
   const joinsPrev = (index: number) => groups?.joinsPrev[index - startMessageIndex] === true;
   const continuesGroup = (index: number) => groups?.continues[index - startMessageIndex] === true;
+  const repeatsQuote = (index: number) => groups?.repeatsQuote[index - startMessageIndex] === true;
   const cacheKey: unknown[] = [
     state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatView, state.showDiagnostics, state.toolRegistry,
     state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
@@ -1654,7 +1664,7 @@ export function buildMessageLines(
       const sideStart = lines.length;
       // His reply (r in the history): what it answers, right above his bubble.
       const repliesTo = msg.metadata?.replyTo;
-      if (repliesTo && !relay) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(rendered.lines)), msg, "reply_quote");
+      if (repliesTo && !relay && !repeatsQuote(messageIndex)) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(rendered.lines)), msg, "reply_quote");
       const pushedFrom = lines.length;
       pushBlock(msg, "user_content", rendered);
       const contentStart = firstRowSince(pushedFrom, "user_content");
@@ -1733,7 +1743,7 @@ export function buildMessageLines(
         const start = sentWorkStartedAt(stored, storedIndex(messageIndex));
         const since = ownerWaitingSince(stored, storedIndex(messageIndex));
         return start === null ? since : since === null ? start : Math.max(start, since);
-      }, { prev: joinsPrev(messageIndex), next: continuesGroup(messageIndex) });
+      }, { prev: joinsPrev(messageIndex), next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
     } else if (msg.role === "system" && msg.metadata?.kind === AGENT_MESSAGE_KIND) {
       pushAgentMessage(msg, () => sentWorkStartedAt(stored, storedIndex(messageIndex)));
     } else if (msg.role === "system" && isReactionEntry(msg)) {
@@ -1886,7 +1896,7 @@ export function buildMessageLines(
     const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
     const sideStart = lines.length;
     const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
-    if (repliesTo) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(bubble.lines)), qm, "reply_quote");
+    if (repliesTo && !grouped?.repeatsQuote) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(bubble.lines)), qm, "reply_quote");
     const pushedFrom = lines.length;
     pushBlock(qm, "user_content", bubble);
     const contentStart = firstRowSince(pushedFrom, "user_content");

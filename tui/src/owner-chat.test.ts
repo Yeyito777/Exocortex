@@ -1889,6 +1889,45 @@ describe("message groups", () => {
     expect(d.slice(rowOf(d, "late") + 1, rowOf(d, "early"))).toEqual(["", expect.stringContaining("December 11, 2026"), ""]);
   });
 
+  test("replies in a row to the same message stack as one group under one quote; a reply to another message quotes it", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const dentist = { id: "a1b2c", author: "owner", excerpt: "is the dentist booked?", at: base };
+    const login = { id: "q7r8s", author: "owner", excerpt: "openai is logged out on your side?", at: base + min };
+    const state = chatState();
+    state.messages.push(
+      said("is the dentist booked?", base, { messageId: "a1b2c" }),
+      said("openai is logged out on your side?", base + min, { messageId: "q7r8s" }),
+      quiet(base + min + 5_000),
+      sentAt("Yes, it expired this morning.", base + 2 * min, { id: "s1", replyTo: login }),
+      sentAt("It's a device-code login, no QR.", base + 3 * min, { id: "s2", replyTo: login }),
+      sentAt("Enter WXYZ-1234 on your phone.", base + 4 * min, { id: "s3", replyTo: login }),
+      sentAt("The dentist is Thursday 10:30.", base + 5 * min, { id: "s4", replyTo: dentist }),
+      quiet(base + 6 * min),
+    );
+    const all = lines(state);
+    const first = rowOf(all, "Yes, it expired");
+    expect(all[first - 1]).toMatch(/^\s*▎ openai is logged out on your side\?$/);
+    expect(all.slice(first + 1, first + 3)).toEqual(["  It's a device-code login, no QR.", "  Enter WXYZ-1234 on your phone."]);
+    expect(all.filter(row => row.includes("▎ openai is logged out"))).toHaveLength(1);
+    // The reply to the other message opens its own group with its quote.
+    const other = rowOf(all, "The dentist is Thursday");
+    expect(all[other - 1]).toMatch(/^\s*▎ is the dentist booked\?$/);
+    expect(all.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(2);
+    expect(all[first + 3]).toMatch(/^  GPT-6-Astra \| /);
+
+    // His own replies in a row to one message: one quote too.
+    const his = chatState();
+    const plan = { id: "s9", author: "agent", excerpt: "Want me to book it?", at: base - min } as const;
+    his.messages.push(said("yes", base, { replyTo: plan }), said("thursday works", base + min, { replyTo: plan }));
+    const h = lines(his);
+    expect(h.filter(row => row.includes("▎ Want me to book it?"))).toHaveLength(1);
+    expect(rowOf(h, "thursday works")).toBe(rowOf(h, "yes") + 1);
+
+    // The Messages view keeps every quote.
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    expect(lines(state).filter(row => row.includes("▎ openai is logged out"))).toHaveLength(3);
+  });
+
   test("a reaction chip stays under its own bubble inside a group", () => {
     setSystemTime(new Date(base + 30 * min));
     const state = chatState();
