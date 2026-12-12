@@ -547,6 +547,18 @@ export function chatViewActive(state: RenderState): boolean {
   return !state.showTurnWork && !state.showToolOutput && !state.showAllMessages && offersChatView(state);
 }
 
+/**
+ * The sidebar follows the chat view (unread counts in place of the activity
+ * dots). The new-chat screen has no conversation yet: it follows the chat the
+ * new one opens as, which it is when the daemon gives chats
+ * (sidebar/optimisticconversations.ts).
+ */
+export function sidebarChatView(state: RenderState): boolean {
+  if (state.convId !== null) return chatViewActive(state);
+  return !state.showTurnWork && !state.showToolOutput && !state.showAllMessages
+    && state.sidebar.conversations.some(conv => conv.ownerChat === true);
+}
+
 /** The daemon's streaming bit also covers handoffs between ordinary turns. */
 export function isStreaming(state: RenderState): boolean {
   return state.pendingAI !== null || focusedConversation(state)?.streaming === true;

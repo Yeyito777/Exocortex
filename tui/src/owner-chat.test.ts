@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
-import { chatViewActive, createInitialState, focusHistory, type RenderState } from "./state";
+import { chatViewActive, createInitialState, focusHistory, resetDraftConversationState, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
 import { handleFocusedKey } from "./focus";
 import { beginOptimisticConversation } from "./events/conversations";
@@ -983,6 +983,43 @@ describe("on screen", () => {
     const shown = screenOf(state);
     const separator = shown.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
     expect(shown[separator - 1]!.trim()).toBe("↓ 1 new message");
+  });
+
+  test("the new-chat screen's sidebar keeps the chat view's unread counts, not the activity dots", () => {
+    const state = chatState();
+    state.cols = 100;
+    state.rows = 20;
+    state.sidebar.open = true;
+    const base = state.sidebar.conversations[0]!;
+    state.sidebar.conversations.push(
+      { ...base, id: "conv-busy", title: "Busy", streaming: true, sortOrder: 1 },
+      { ...base, id: "conv-unread", title: "Unread", unread: true, unreadCount: 2, sortOrder: 2 },
+    );
+    const sidebarRow = (screen: string[], title: string) => screen.find(row => row.includes(title))!.split("│")[0]!;
+
+    const chat = screenOf(state);
+    expect(sidebarRow(chat, "Busy")).not.toContain("◉");
+    expect(sidebarRow(chat, "Unread")).not.toContain("◉");
+    expect(sidebarRow(chat, "Unread")).toContain("2");
+
+    // Ctrl+P: no conversation is open, and the one he starts opens as a chat.
+    resetDraftConversationState(state);
+    expect(state.convId).toBeNull();
+    const draft = screenOf(state);
+    expect(sidebarRow(draft, "Busy")).not.toContain("◉");
+    expect(sidebarRow(draft, "Unread")).not.toContain("◉");
+    expect(sidebarRow(draft, "Unread")).toContain("2");
+
+    // With the messages view chosen (Ctrl+O, a saved preference) the dots come back.
+    state.showAllMessages = true;
+    const messages = screenOf(state);
+    expect(sidebarRow(messages, "Busy")).toContain("◉");
+    expect(sidebarRow(messages, "Unread")).toContain("◉");
+
+    // Without chats from the daemon the new-chat screen keeps the dots.
+    state.showAllMessages = false;
+    for (const conv of state.sidebar.conversations) delete conv.ownerChat;
+    expect(sidebarRow(screenOf(state), "Unread")).toContain("◉");
   });
 });
 

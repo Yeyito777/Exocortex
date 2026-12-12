@@ -11,7 +11,7 @@
  * functions can use them between render passes.
  */
 
-import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
+import { chatViewActive, isActiveConversationLoading, sidebarChatView, type RenderState } from "./state";
 import type { ImageAttachment, UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
@@ -1782,7 +1782,7 @@ export function render(state: RenderState): boolean {
       activity.optimisticStreamingConvId,
       state.sshRemote?.alias ?? null,
       undefined,
-      chatViewActive(state),
+      sidebarChatView(state),
     );
   }
 

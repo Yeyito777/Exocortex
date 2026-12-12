@@ -254,7 +254,8 @@ Four depths, each a superset of the one before:
   reaction none), `99+` past 99, summed on a collapsed folder; muted rows show
   none. The daemon keeps the count (summary `unreadCount`, persisted, cleared on
   read). Task counts (◆ ◷ $), star, mark and bell stay. Messages and Work keep
-  the dots.
+  the dots. The new-chat screen (Ctrl+P) shows the counts too, since the
+  conversation it starts opens as a chat (`state.ts` `sidebarChatView`).
 - Ctrl+O from Work/Detail folds back to Chat in one press. Ctrl+I/Ctrl+Shift+I
   toggle back to whichever of Chat/Messages you came from.
 - Keys on his path: the TUI pushes kitty keyboard flags (`CSI >27u`); his st
