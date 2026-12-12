@@ -18,6 +18,7 @@ import { chatPingsFor, chatUnansweredPingDue } from "./ping";
 import { theme } from "./theme";
 import { loginRequiredNotice, showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
+import { pushDisplayEntries } from "./events/display";
 import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
 import { applyChatConversationScroll } from "./conversationscroll/chat";
 import { render } from "./render";
@@ -2194,79 +2195,69 @@ describe("agent messages", () => {
     ];
     return state;
   }
-  function agentMessage(text: string, startedAt = 1_500, to = PARENT, relation: "parent" | "reply" = "parent"): Message {
-    return { role: "system", text, color: "muted", metadata: { ...meta(startedAt), endedAt: startedAt, kind: "agent_message", agentMessage: { to, relation } } } as Message;
-  }
   const fromChild = (body: string) => user(`[message from exo:${CHILD} (TUI lane), your subagent; woken by: build the chat view]\n\n${body}`, { kind: "exo_send", sourceId: CHILD });
+  /** The copy of an exo message to its parent a daemon before Dec 12 2026 left in the sender's transcript. */
+  const legacyAgentMeta = (startedAt = 1_500): MessageMetadata =>
+    ({ ...meta(startedAt), endedAt: startedAt, kind: "agent_message", agentMessage: { to: PARENT, relation: "parent" } });
+  /** A quiet turn that only reported to its parent: the exo call, then its work log. */
+  function reportTurn(text: string, startedAt = 1_000): Message {
+    return {
+      role: "assistant",
+      blocks: [
+        { type: "tool_call", toolCallId: "e1", toolName: "exo", input: { message: { conversation: "parent", text } }, summary: `message parent: ${text}` },
+        { type: "tool_result", toolCallId: "e1", toolName: "exo", output: "{\"status\":\"queued\"}", isError: false },
+        { type: "text", text: "Reported to my parent." },
+      ],
+      metadata: meta(startedAt, { ownerReply: false }),
+    } as Message;
+  }
+  /** Every row, blank ones too (rows() drops them), so a stray gap shows. */
+  const allRows = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
 
-  test("in the subagent's chat its message to its parent shows, muted, marked → parent; its delegation and work log don't", () => {
+  test("a legacy agent_message entry from history is dropped on load: Chat, Ctrl+O and Ctrl+I show nothing of it", () => {
     const state = childChat();
-    state.messages = [
-      user("[exo delegation] build the chat view", { kind: "exo_send", sourceId: PARENT }),
-      reply("checking the files", false),
-      agentMessage("Done: three commits on agent-messages."),
-      reply("Reported to my parent.", false),
-    ];
-    const shown = rows(state);
-    expect(shows(state, "build the chat view")).toBe(false);
-    expect(shows(state, "Reported to my parent.")).toBe(false);
-    const body = shown.findIndex(row => row.includes("Done: three commits on agent-messages."));
-    expect(body).toBeGreaterThan(-1);
-    expect(shown.some(row => /→ Paramount/.test(row))).toBe(true);
-    // Muted: the text is drawn in the muted colour.
-    const built = buildMessageLines(state, 100);
-    const textRow = built.lines.find(line => stripAnsi(line).includes("Done: three commits"))!;
-    expect(textRow.includes(theme.muted)).toBe(true);
-    // Not a reply to him: not a sent message's row, so [ ] and the reply anchoring skip it.
-    expect(built.lineAnchors.some(anchor => anchor.segment === "sent_message")).toBe(false);
+    pushDisplayEntries(state, [
+      { type: "user", text: "[exo delegation] build the chat view", metadata: { ...meta(500), automation: { kind: "exo_send", sourceId: PARENT } } },
+      { type: "system", text: "Done: three commits on agent-messages.", color: "muted", metadata: legacyAgentMeta() },
+    ]);
+    expect(state.messages.map(msg => msg.role)).toEqual(["user"]);
+    for (const view of [{}, { showAllMessages: true }, { showAllMessages: true, showTurnWork: true }]) {
+      Object.assign(state, view);
+      expect(shows(state, "Done: three commits")).toBe(false);
+      expect(shows(state, "→ Paramount")).toBe(false);
+    }
   });
 
-  test("its marker names the parent by live title, else its id", () => {
-    const state = childChat();
-    state.messages = [agentMessage("hi parent")];
-    expect(shows(state, "→ Paramount")).toBe(true);
-    state.sidebar.conversations = state.sidebar.conversations.filter(conv => conv.id !== PARENT);
-    expect(shows(state, `→ ${PARENT}`)).toBe(true);
-  });
-
-  test("an agent message never counts as his reply: his message still waits, Working stays", () => {
-    const state = childChat();
-    state.messages = [at(user("how far along?"), Date.now() - 3_000), agentMessage("Progress: tests written.", Date.now() - 1_000)];
-    state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
-    expect(rows(state).some(row => /^  . Working/.test(row))).toBe(true);
-    expect(shows(state, "Progress: tests written.")).toBe(true);
-  });
-
-  test("live, it goes in above the Working row in time order and stays there", () => {
+  test("live, a daemon from before still sends one: dropped, and the turn isn't split there", () => {
     const state = childChat();
     state.messages.push(at(user("status?"), Date.now() - 3_000));
     state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
     state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "e1", toolName: "exo", input: { message: { conversation: "parent", text: "x" } }, summary: "" });
-    const sentAt = Date.now();
-    handleSystemMessage({ type: "system_message", convId: state.convId!, text: "Halfway there.", color: "muted", metadata: { ...meta(sentAt), endedAt: sentAt, kind: "agent_message", agentMessage: { to: PARENT, relation: "parent" } } }, state);
-    const shown = rows(state);
-    const message = shown.findIndex(row => row.includes("Halfway there."));
-    const working = shown.findIndex(row => /^  . Working/.test(row));
-    expect(message).toBeGreaterThan(-1);
-    expect(message).toBeLessThan(working);
-    expect(state.messages.some(msg => msg.role === "system" && msg.text === "Halfway there.")).toBe(true);
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: "Halfway there.", color: "muted", metadata: legacyAgentMeta(Date.now()) }, state);
+    expect(state.messages).toHaveLength(1);
+    expect(state.pendingAI.blocks).toHaveLength(1);
+    expect(shows(state, "Halfway there.")).toBe(false);
   });
 
-  test("r doesn't take one: it is not a chat message to him", () => {
+  test("in the chat a turn whose only output was its report leaves nothing: no info row, no blank gap", () => {
     const state = childChat();
-    const entry = agentMessage("FYI parent.");
-    state.messages = [entry];
-    expect(chatMessageQuote(state, entry)).toBeNull();
+    state.messages = [sent("Earlier note.")];
+    const before = allRows(state);
+    state.messages = [sent("Earlier note."), user("[exo delegation] go on", { kind: "exo_send", sourceId: PARENT }), reportTurn("Done: three commits.", 2_000)];
+    expect(allRows(state)).toEqual(before);
+    expect(rows(state).some(row => row.includes(chatModelName(MODEL)))).toBe(true);
+    expect(rows(state).filter(row => row.includes(chatModelName(MODEL)))).toHaveLength(1);
   });
 
-  test("outside the chat a muted row says where it went: → parent | clock", () => {
+  test("Ctrl+O shows the turn's work log, not the message; Ctrl+I shows it through the exo call", () => {
     const state = childChat();
+    state.messages = [user("[exo delegation] go on", { kind: "exo_send", sourceId: PARENT }), reportTurn("Done: three commits.")];
     state.showAllMessages = true;
-    state.messages = [user("go", { kind: "exo_send", sourceId: PARENT }), agentMessage("Done.", Date.now()), reply("Reported.", false)];
-    expect(chatViewActive(state)).toBe(false);
-    const shown = rows(state);
-    const done = shown.findIndex(row => row.includes("Done."));
-    expect(shown.slice(done - 1, done + 2).some(row => /^\s*→ Paramount \| \S+/.test(row))).toBe(true);
+    expect(shows(state, "Reported to my parent.")).toBe(true);
+    expect(shows(state, "Done: three commits.")).toBe(false);
+    expect(shows(state, "→ Paramount")).toBe(false);
+    state.showTurnWork = true;
+    expect(shows(state, "Done: three commits.")).toBe(true);
   });
 
   test("in the parent's chat a child's message stays out, as other automated input does", () => {

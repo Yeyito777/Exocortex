@@ -918,6 +918,24 @@ describe("provider notices", () => {
   });
 });
 
+describe("legacy agent_message entries", () => {
+  test("show in no view: the turn reads as if the exo call had never been copied out", () => {
+    const turn = (copy: StoredMessage[]): StoredMessage[] => [
+      { role: "user", content: "go", metadata: META },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "exo", input: { message: { conversation: "parent", text: "Done: three commits." } } }], metadata: META },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "queued" }], metadata: null },
+      ...copy,
+      { role: "assistant", content: [{ type: "text", text: "Reported." }], metadata: META },
+    ];
+    const legacy = build(turn([
+      { role: "system", content: "Done: three commits.", metadata: { ...META, kind: "agent_message", agentMessage: { to: "p", relation: "parent" } } },
+    ]));
+
+    expect(legacy.entries.some(entry => entry.type === "system")).toBe(false);
+    expect(legacy.entries).toEqual(build(turn([])).entries);
+  });
+});
+
 describe("legacy call status markers", () => {
   test("renders stored call boundaries as muted system notices", () => {
     const result = build([

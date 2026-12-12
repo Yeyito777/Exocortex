@@ -7,7 +7,7 @@
  *
  * A top-level parent P spawns, in one project folder:
  * - lane B, which reports to "parent" by message: P gets it with the
- *   provenance header and no notice; B's transcript records the message.
+ *   provenance header and no notice; B's transcript keeps only the exo call.
  * - lane A, which messages its sibling B and ends WITHOUT reporting: P gets
  *   "finished without a report" with A's work log. B's turn for the note owes
  *   nothing, so P hears nothing of it and A hears nothing back.
@@ -267,7 +267,7 @@ const noticesFrom = (parent: string, child: string) =>
 /** A child's messages to its parent, as the parent stored them (header first). */
 const messagesFrom = (parent: string, child: string) =>
   userMessages(parent).filter(text => text.startsWith(`[message from exo:${child} `));
-/** The display-only agent_message entries in a conversation's own transcript. */
+/** Legacy agent_message entries in a conversation's own transcript (no longer written: the exo call shows the message). */
 function agentMessages(convId: string): Array<{ content: string; metadata: Record<string, any> }> {
   const file = join(configDir, "data", "instances", INSTANCE, "conversations", `${convId}.json`);
   if (!existsSync(file)) return [];
@@ -301,9 +301,9 @@ try {
   assert.equal(messagesFrom(P, B)[0], `[message from exo:${B} (lane b), your subagent; woken by: its task]\n\nB started`);
   await Bun.sleep(1000);
   assert.equal(noticesFrom(P, B).length, 0, "B reported, yet P got a notice");
-  assert.deepEqual(agentMessages(B).map(entry => [entry.content, entry.metadata.agentMessage]), [["B started", { to: P, relation: "parent" }]]);
+  assert.deepEqual(agentMessages(B), [], "B's report left an agent_message copy in its transcript");
   assert(!(await runningTasks(ipc, P)).includes(B), "B still listed as running after its report");
-  log("✓ B reported by message: P got it with its provenance header and no notice; B's transcript records it");
+  log("✓ B reported by message: P got it with its provenance header and no notice; B's transcript has only the exo call");
 
   // Safety net and peers: A notes its sibling B and ends without reporting.
   const A = ids.A = spawnedId(await parentTurn(ipc, P, "SPAWN_A"));

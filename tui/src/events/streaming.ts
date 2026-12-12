@@ -13,7 +13,7 @@ import {
 } from "../messages";
 import { syncChosenProvider } from "../providerselection";
 import type { Event } from "../protocol";
-import type { ImageAttachment } from "../messages";
+import { isLegacyAgentMessage, type ImageAttachment } from "../messages";
 import { removeLocalQueueEntry } from "../queue";
 import { confirmDirectSend, keepUnconfirmedSendsLast } from "../sendecho";
 import { formatStreamRetryNotice, pushInlineSystemNotice, shouldReconcileInlineSystemNoticeOnStop } from "./notices";
@@ -426,5 +426,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
 }
 
 export function handleSystemMessage(event: Extract<Event, { type: "system_message" }>, state: RenderState): void {
+  // A daemon from before Dec 12 2026 still sends an exo message's copy: the exo call shows it.
+  if (isLegacyAgentMessage(event.metadata)) return;
   pushInlineSystemNotice(state, event.text, event.color, shouldReconcileInlineSystemNoticeOnStop(event), event.metadata ?? null);
 }

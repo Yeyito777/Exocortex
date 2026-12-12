@@ -413,13 +413,12 @@ describe("viewport-sized opening windows", () => {
     expect(estimateChatEntryRows({ ...sent, metadata: { ...sent.metadata!, sent: { route: "terminal", id: "a1b2c", replyTo: quote } } } as DisplayEntry, 100, false, false)).toBe(sentRows + 1);
   });
 
-  test("in the chat a subagent's message to its parent counts, in quiet work too: its text and the → row", () => {
+  test("a legacy agent_message entry (from a display page built before they were dropped) counts no rows anywhere", () => {
     const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
-    const text = "Done: three commits on agent-messages.";
-    const agent: DisplayEntry = { type: "system", text, metadata: { ...meta, kind: "agent_message", agentMessage: { to: "p", relation: "parent" } } };
-    const sent: DisplayEntry = { type: "system", text, metadata: { ...meta, kind: "sent_message", sent: { route: "terminal", id: "a1b2c" } } };
-    expect(estimateChatEntryRows(agent, 100, false, true)).toBe(estimateChatEntryRows(sent, 100, false, true));
-    expect(estimateChatEntryRows(agent, 100, false, true)).toBeGreaterThan(1);
+    const agent: DisplayEntry = { type: "system", text: "Done: three commits on agent-messages.", metadata: { ...meta, kind: "agent_message", agentMessage: { to: "p", relation: "parent" } } };
+    expect(estimateChatEntryRows(agent, 100, false, true)).toBe(0);
+    expect(estimateChatEntryRows(agent, 100, false, false)).toBe(0);
+    expect(estimateEntryRows(agent, 100)).toBe(0);
   });
 
   test("folded (not the chat), an own subagent's message with the agent-message header shows: provenance row and body", () => {

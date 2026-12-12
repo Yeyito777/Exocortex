@@ -7,7 +7,7 @@
  * every other view shows it as stored.
  */
 
-import { AGENT_MESSAGE_KIND, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type Message } from "./messages";
+import { isOwnerPrompt, isReactionEntry, isSentMessageEntry, type Message } from "./messages";
 import type { HistoryPlan } from "./turncollapse";
 
 /** When he sent his message: when it was queued, else when it was delivered. */
@@ -15,9 +15,9 @@ export function ownerSentAt(msg: Message): number | null {
   return msg.metadata?.queuedAt ?? msg.metadata?.startedAt ?? null;
 }
 
-/** The agent's message to him (or to another conversation) that shows in the chat. */
+/** The agent's message to him that shows in the chat. */
 function agentSend(msg: Message): boolean {
-  return msg.role === "system" && (isSentMessageEntry(msg) || msg.metadata?.kind === AGENT_MESSAGE_KIND);
+  return msg.role === "system" && isSentMessageEntry(msg);
 }
 
 /** A message that shows nothing in the chat: his message may move up across it. */

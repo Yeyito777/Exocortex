@@ -7,7 +7,7 @@ import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
   markSubagentNotificationsReported, runningSubagentNotification,
 } from "./subagent-notifications";
-import { agentMessageHeader, type AgentMessageRelation } from "@exocortex/shared/messages";
+import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
 import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
@@ -332,7 +332,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   };
 
   const runtime: ExocortexToolRuntime = {
-    async execute(input, parentId, signal, callerMaxDepth, onAgentMessage) {
+    async execute(input, parentId, signal, callerMaxDepth) {
       try {
         validateCommandArgs(exo.inputSchema, input, "exo");
         const spawning = input.subagent !== undefined;
@@ -422,12 +422,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             const streaming = convStore.isStreaming(convId);
             const timing = streaming && delivery === "after_turn" && convStore.getActiveBackgroundableToolName(convId) !== "chrono"
               ? "message-end" : "next-turn";
-            const relation: AgentMessageRelation | null = toOwnParent ? "parent" : replying ? "reply" : null;
             const header = peer ? peerMessageHeader(parentId, peer)
               : agentMessageHeader({
                 from: parentId,
                 title: convStore.getIndexedSummary(parentId)?.title,
-                relation: relation!,
+                relation: toOwnParent ? "parent" : "reply",
                 ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
               });
             const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, target.subagentMaxDepth ?? null,
@@ -435,7 +434,6 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             if (streaming && timing === "next-turn") convStore.steerActiveTurn(convId);
             // A report or an answer pays what this turn owes the receiver.
             markSubagentNotificationsReported(parentId, convId);
-            if (relation) onAgentMessage?.(text, { to: convId, relation });
             const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: streaming ? "streaming" : "idle",

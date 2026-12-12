@@ -374,13 +374,17 @@ export const REACT_TO_MESSAGE_TOOL = "react_to_message";
 export const OWNER_CHAT_TOOLS: readonly string[] = [SEND_USER_MESSAGE_TOOL, REACT_TO_MESSAGE_TOOL];
 
 /**
- * A message an agent sent another conversation with `exo message` (its report
- * to its parent, or its reply to a conversation that asked it something): a
- * display-only system entry in the SENDER's transcript whose text is the
- * message. It never marks anything unread or pings. Chat views show those to
- * the parent as muted `→ parent` messages (docs/delegation-models.md).
+ * Legacy: until Dec 12 2026 an `exo message` an agent sent its parent (or a
+ * conversation that asked it) also left a display-only system entry with
+ * this kind in the SENDER's transcript. No longer written: the exo call shows
+ * the message. Old entries stay in transcripts; no view shows them.
  */
 export const AGENT_MESSAGE_KIND = "agent_message";
+
+/** A legacy agent_message entry's metadata: the daemon and clients drop it. */
+export function isLegacyAgentMessage(metadata: { kind?: string } | null | undefined): boolean {
+  return metadata?.kind === AGENT_MESSAGE_KIND;
+}
 
 /** Who an agent message went to: its parent, or a conversation it answers. */
 export type AgentMessageRelation = "parent" | "reply";
@@ -828,7 +832,7 @@ export interface MessageMetadata {
   sent?: SentMessageInfo;
   /** On a reaction entry: the emoji and the message it reacts to. */
   reaction?: ReactionInfo;
-  /** On an agent_message entry: where the agent's exo message went. */
+  /** On a legacy agent_message entry: where the agent's exo message went. */
   agentMessage?: AgentMessageInfo;
   /** On a message the owner typed in a chat: its id (the `[msg:…]` line the model sees). */
   messageId?: string;

@@ -8,7 +8,7 @@ import { splitOwnerMessageId } from "@exocortex/shared/messages";
  * reach into the tool layer.
  */
 
-import { AGENT_MESSAGE_KIND, CONTEXT_COMPACTION_FINISHED_KIND, SENT_MESSAGE_KIND, FOLDER_AGENTS_NOTICE_KIND, MODEL_ONLY_NOTICE_KINDS, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, combineMessageMetadata, type Block, type MessageMetadata, type ImageAttachment } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, isLegacyAgentMessage, SENT_MESSAGE_KIND, FOLDER_AGENTS_NOTICE_KIND, MODEL_ONLY_NOTICE_KINDS, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, combineMessageMetadata, type Block, type MessageMetadata, type ImageAttachment } from "./messages";
 import { isModelVisibleSystemNotice, isReplayHistoryMessage, userMessageUnwindFingerprints, type StoredMessage, type ApiContentBlock } from "./messages";
 import type { ProviderId, ModelId, EffortLevel } from "./messages";
 import type { DisplayEntry, ToolOutputInfo } from "@exocortex/shared/protocol";
@@ -150,14 +150,16 @@ export function buildDisplayData(
       entries.push({ type: "system_instructions", text });
       continue;
     }
+    // A legacy agent_message entry (an exo message's copy in the sender's
+    // transcript, written until Dec 12 2026): the exo call shows it, so no view does.
+    if (msg.role === "system" && isLegacyAgentMessage(msg.metadata)) continue;
     if (msg.role === "system") {
       flushAI();
       const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
       const isMutedStatus = msg.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND
         || msg.metadata?.kind === LEGACY_CALL_STATUS_KIND
         || msg.metadata?.kind === PROVIDER_NOTICE_KIND
-        || msg.metadata?.kind === SENT_MESSAGE_KIND
-        || msg.metadata?.kind === AGENT_MESSAGE_KIND;
+        || msg.metadata?.kind === SENT_MESSAGE_KIND;
       const color = isMutedStatus
         ? "muted"
         : text.startsWith("⟳") || text.startsWith("OpenAI usage limit reached") ? "warning" : "error";

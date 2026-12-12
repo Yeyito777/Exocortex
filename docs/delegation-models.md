@@ -104,10 +104,10 @@ whole daemon at any depth. Finished subagents stop counting.
     your message]`
   - to a peer: `[message from exo:<id> (<title>), your sibling subagent | an
     agent in this project folder; answer with exo message if it needs a reply]`
-  A report or reply also adds a display-only `agent_message` entry to the
-  sender's own transcript (`metadata.agentMessage = {to, relation: "parent" |
-  "reply"}`), so its chat shows what it sent. Interim updates are fine; a wake
-  that finds nothing new sends nothing.
+  The sender's own transcript keeps only the exo call: Ctrl+I shows what it
+  sent there, and no other view does (owner, Dec 12 2026; until then a
+  display-only `agent_message` entry copied it out, which clients now drop).
+  Interim updates are fine; a wake that finds nothing new sends nothing.
 - **Asking a conversation you don't parent.** `exo message` to an idle
   conversation that is not the caller's child starts a turn whose prompt
   opens with `[message from exo:<caller> (<title>); it waits for your answer:
@@ -187,9 +187,9 @@ whole daemon at any depth. Finished subagents stop counting.
   Detail, a child's message (one with the header) reads as a message from it:
   a dim `← <child title> | woken by: <…>` (or `| reply`) row, then the body;
   notices keep the notification look (`⚙ <reason> · from <child title>`). A
-  subagent opens as a chat too: his messages and its sends to him are bubbles,
-  and its messages to its parent show muted with `→ <parent title>` (never
-  unread, never a ping, never a reply to him). Clients tell a child by the
+  subagent opens as a chat too: his messages and its sends to him are bubbles;
+  its messages to its parent show only as their exo calls, under Ctrl+I.
+  Clients tell a child by the
   `parentConversationId` of its conversation summary.
 
 - **Agents in the same folder.** A conversation in a project folder (not the

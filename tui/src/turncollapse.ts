@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { AGENT_MESSAGE_KIND, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -330,12 +330,6 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
 
   for (let index = start; index < count; index++) {
     const msg = messages[index];
-    if (msg.role === "system" && msg.metadata?.kind === AGENT_MESSAGE_KIND) {
-      // Its `→ <title>` row names the receiver by its live title: a rename rebuilds it.
-      const to = msg.metadata.agentMessage?.to;
-      signatures[index - start] = `t${to ? input.conversationTitle?.(to) ?? "" : ""}`;
-      continue;
-    }
     if (msg.role !== "user") continue;
     const automation = msg.metadata?.automation;
     if (automation?.kind === "exo_send") {

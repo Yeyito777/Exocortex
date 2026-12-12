@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { AGENT_MESSAGE_KIND, CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -395,7 +395,6 @@ export type RenderLineSegment =
   | "sent_metadata"
   | "agent_message"
   | "agent_message_label"
-  | "agent_message_metadata"
   | "chat_notice"
   | "sent_quote"
   | "reply_quote"
@@ -474,17 +473,6 @@ function agentTextBlock(owner: object, text: string): Block {
   const block: Block = { type: "text", text };
   agentTextBlocks.set(owner, { text, block });
   return block;
-}
-
-/** Rendered rows drawn muted: an agent's message to another conversation, not to him. */
-const mutedWraps = new WeakMap<WrapResult, WrapResult>();
-function mutedWrap(result: WrapResult): WrapResult {
-  let muted = mutedWraps.get(result);
-  if (!muted) {
-    const lines = result.lines.map(line => line ? `${theme.muted}${line.split(theme.reset).join(theme.reset + theme.muted)}${theme.reset}` : line);
-    mutedWraps.set(result, muted = { ...result, lines });
-  }
-  return muted;
 }
 
 /**
@@ -724,12 +712,6 @@ export function sentMessageLine(metadata: MessageMetadata | null, now: number, c
   const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
   const route = metadata?.sent?.route === "phone" ? " · phone" : metadata?.sent?.pushFailed ? " · phone failed" : "";
   return `${theme.dim}${truncateToWidth(`  ↗ ${time ?? ""}${route}`, width)}${theme.reset}`;
-}
-
-/** The row under an agent's message to another conversation outside the chat view: `→ Paramount | 3:41pm`. */
-export function agentMessageLine(metadata: MessageMetadata | null, to: string, now: number, clock: RenderState["clock"], width: number): string {
-  const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
-  return `${theme.dim}${truncateToWidth(`  → ${to}${time ? ` | ${time}` : ""}`, width)}${theme.reset}`;
 }
 
 function pastedImages(owner: object, images: readonly ImageAttachment[] | undefined, convId: string | null): HistoryImage[] {
@@ -1104,7 +1086,7 @@ export function buildMessageLines(
       }
       // A sent message's ↗ row, or an error's row, closes it: whatever follows stands one blank row apart.
       const closing = lineAnchors.length > 0 ? lineAnchors[lineAnchors.length - 1]! : null;
-      if (closing && closing.owner !== owner && (closing.segment === "sent_metadata" || closing.segment === "agent_message_metadata" || closing.segment === "chat_notice")) {
+      if (closing && closing.owner !== owner && (closing.segment === "sent_metadata" || closing.segment === "chat_notice")) {
         pushChromeRow("", owner, "sent_margin_bottom");
       }
     }
@@ -1240,27 +1222,6 @@ export function buildMessageLines(
       ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { route: msg.metadata?.sent?.route, pushFailed: msg.metadata?.sent?.pushFailed, workStartedAt: workStartedAt() } })[0]!
       : sentMessageLine(msg.metadata, now, state.clock, availableWidth);
     pushLine(meta, msg, "sent_metadata");
-    pushMessageBound(msg.role, start, contentStart, contentEnd);
-  };
-
-  /**
-   * A message the agent sent another conversation with `exo message` (its
-   * report to its parent, a reply to one that asked it): its text muted, and
-   * one dim row saying where it went, `→ Paramount`, in the chat with the info
-   * line. It is not a message to him: it never pings or counts as a reply.
-   */
-  const pushAgentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null) => {
-    const start = lines.length;
-    if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
-    const contentStart = lines.length;
-    pushBlock(msg, "agent_message", mutedWrap(renderAssistantBlock(agentTextBlock(msg, msg.text))));
-    const contentEnd = lines.length;
-    const id = msg.metadata?.agentMessage?.to ?? "";
-    const to = (id && conversationTitle(id)) || id || "another conversation";
-    const meta = chatView
-      ? renderChatMetadata(msg.metadata, { ...chatMetadataOptions, sent: { workStartedAt: workStartedAt() }, to })[0] ?? agentMessageLine(msg.metadata, to, now, state.clock, availableWidth)
-      : agentMessageLine(msg.metadata, to, now, state.clock, availableWidth);
-    pushLine(meta, msg, "agent_message_metadata");
     pushMessageBound(msg.role, start, contentStart, contentEnd);
   };
 
@@ -1714,8 +1675,6 @@ export function buildMessageLines(
         const since = ownerWaitingSince(stored, storedIndex(messageIndex));
         return start === null ? since : since === null ? start : Math.max(start, since);
       }, { prev: joinsPrev(messageIndex), next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
-    } else if (msg.role === "system" && msg.metadata?.kind === AGENT_MESSAGE_KIND) {
-      pushAgentMessage(msg, () => sentWorkStartedAt(stored, storedIndex(messageIndex)));
     } else if (msg.role === "system" && isReactionEntry(msg)) {
       // A chip under the message it reacts to, never a row of its own.
       pushMessageBound(msg.role, start, start, lines.length);
@@ -1884,8 +1843,7 @@ export function buildMessageLines(
     if ("queued" in item) return pushSentBubble(item.queued, index);
     const at = item.sent.metadata?.startedAt;
     pendingDay = at === undefined ? null : { key: localDayKey(at), at };
-    if (item.sent.metadata?.kind === AGENT_MESSAGE_KIND) pushAgentMessage(item.sent, () => sentWorkStartedAt(stored, item.index));
-    else pushSentMessage(item.sent, () => {
+    pushSentMessage(item.sent, () => {
       const start = sentWorkStartedAt(stored, item.index);
       const since = ownerWaitingSince(stored, item.index);
       return start === null ? since : since === null ? start : Math.max(start, since);

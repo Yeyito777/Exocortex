@@ -747,14 +747,10 @@ describe("minimal native exo", () => {
       const h = harness({ runTurn: () => new Promise(() => {}) });
       const p = parent();
       const child = await spawn(h.runtime, p.id);
-      const sent: unknown[] = [];
-      const result = await h.runtime.execute({ message: { conversation: "parent", text: "Merged: 3 commits." } }, child.id, undefined, undefined,
-        (text, info) => sent.push({ text, info }));
+      const result = await h.runtime.execute({ message: { conversation: "parent", text: "Merged: 3 commits." } }, child.id);
       expect(result.isError).toBe(false);
       expect(JSON.parse(result.output)).toMatchObject({ conversation_id: p.id, status: "queued" });
       expect(queued(p.id).at(-1)?.text).toEndWith("\n\nMerged: 3 commits.");
-      // The child's own transcript records it as its message to the parent.
-      expect(sent).toEqual([{ text: "Merged: 3 commits.", info: { to: p.id, relation: "parent" } }]);
       conversations.removeQueuedMessagesById(queued(p.id).map(entry => entry.id));
 
       const top = await h.runtime.execute({ message: { conversation: "parent", text: "hi" } }, p.id);
@@ -797,12 +793,9 @@ describe("minimal native exo", () => {
         expect(prompt).toStartWith(`[message from exo:${asker.id} (parent); it waits for your answer: reply with exo message {conversation: "${asker.id}"}.`);
         expect(prompt).toEndWith("\n\nWhat's the replay status?");
         // Its answer goes back as a reply: queued, no new turn owed in return.
-        const sent: unknown[] = [];
-        const reply = await h.runtime.execute({ message: { conversation: asker.id, text: "Replay is at 40%." } }, other.id, undefined, undefined,
-          (text, info) => sent.push(info));
+        const reply = await h.runtime.execute({ message: { conversation: asker.id, text: "Replay is at 40%." } }, other.id);
         expect(JSON.parse(reply.output)).toMatchObject({ status: "queued" });
         expect(queued(asker.id).at(-1)?.text).toBe(`[reply from exo:${other.id} (parent) to your message]\n\nReplay is at 40%.`);
-        expect(sent).toEqual([{ to: asker.id, relation: "reply" }]);
         expect(listPendingSubagentNotifications({ childConvId: other.id })).toMatchObject([{ reported: true }]);
         expect(listPendingSubagentNotifications({ childConvId: asker.id })).toEqual([]);
         conversations.removeQueuedMessagesById(queued(asker.id).map(entry => entry.id));

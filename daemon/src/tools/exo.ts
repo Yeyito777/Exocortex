@@ -59,7 +59,6 @@ export const exo: Tool = {
     if (!context?.exocortex) {
       return { output: "The native Exocortex runtime is unavailable in this tool context.", isError: true };
     }
-    return context.exocortex.execute(input, context.conversationId, signal, context.subagentMaxDepth,
-      context.addAgentMessage ? (text, info) => context.addAgentMessage!(text, info, context.toolCallId) : undefined);
+    return context.exocortex.execute(input, context.conversationId, signal, context.subagentMaxDepth);
   },
 };

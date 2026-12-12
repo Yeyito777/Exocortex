@@ -64,9 +64,10 @@ It talks to the owner only to answer him in conversation:
   their parents, which decide what reaches him. This is the default; the
   owner may change it.
 - His messages there get chat ids, replies (`r`) and reactions; the summary
-  has `ownerChat: true`, so it opens as a chat. Its messages to its parent show
-  in its Chat view as muted `→ <parent title>` rows (`agent_message` entries:
-  never unread, never a ping, never a reply to him).
+  has `ownerChat: true`, so it opens as a chat. Its messages to its parent
+  (and replies to a conversation that asked it) show only as their `exo`
+  calls, under Ctrl+I: not in Chat, not in Ctrl+O (owner, Dec 12 2026). A
+  turn whose only output was such a message shows nothing in Chat.
 
 App conversations are unchanged: an app reads final responses through the app
 API, is never offered the tools and gets no quiet turns (docs/app-api.md).
@@ -365,7 +366,7 @@ Four depths, each a superset of the one before:
   from the queue (steered in or starting a turn) with `metadata.queuedAt`, the
   queue entry's `createdAt`, and the `user_message` echo carries it. The chat
   moves his message up, across folded work only, to right before the first of
-  the agent's messages (`sent_message`, `agent_message`) stamped after
+  the agent's messages to him (`sent_message`) stamped after
   `queuedAt`; it never crosses another prompt, a reply or an error. Live, such
   a send waits below his queued bubbles, by time, so nothing moves when the
   turn takes them (`chatorder.ts`). Groups and day rows read his time as
@@ -495,9 +496,11 @@ Four depths, each a superset of the one before:
 - `MessageMetadata.queuedAt?: number` on a user message taken from the queue
   (its entry's `createdAt`; `startedAt` is when it was delivered);
   `user_message.queuedAt?` carries it.
-- `MessageMetadata.kind = "agent_message"` on a system entry in a sender's
-  transcript, `metadata.agentMessage = { to, relation: "parent" | "reply" }`:
-  an `exo message` it sent its parent or a conversation that asked it.
+- Legacy: `MessageMetadata.kind = "agent_message"` (`metadata.agentMessage =
+  { to, relation }`) marked a system entry copying an `exo message` into the
+  sender's transcript. Not written since Dec 12 2026; the daemon leaves old
+  ones out of display history and clients drop any they still get
+  (`isLegacyAgentMessage`).
 - `conversation_updated.ownerMessage?: true` when a message was sent (not a reaction);
 - `user_message.messageId?` names his chat message's id;
   `conversation_updated.ownerReply?: true` when a turn ended as his reply.

@@ -11,7 +11,7 @@ import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/message
 import { log } from "./log";
 import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
-import { AGENT_MESSAGE_KIND, REACTION_KIND, SENT_MESSAGE_KIND, type AgentMessageInfo, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
+import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { planCodexPrompt } from "./providers/openai/codex/prompt";
@@ -1238,7 +1238,6 @@ async function orchestrateAdmittedAssistantTurn(
       sendUserMessage: (message) => deliverUserMessage(message),
       reactToMessage: (reaction) => reactToOwnerMessage(reaction),
     } : {}),
-    addAgentMessage: (text, info, toolCallId) => addAgentMessageEntry(text, info, toolCallId),
     registerBackgrounder: (backgrounder) => {
       if (!backgrounder) {
         convStore.clearActiveToolBackgrounder(convId);
@@ -1341,19 +1340,6 @@ async function orchestrateAdmittedAssistantTurn(
     addOwnerChatEntry(message.text, metadata, message.toolCallId);
     log("info", `orchestrator: ${convId} sent the owner a message ${id} (${route}${target ? `, reply to ${target.id}` : ""}${pushError ? `, push failed: ${pushError}` : ""})`);
     return { route, id, ...(pushError ? { pushError } : {}) };
-  };
-  /**
-   * exo message to its parent (or a conversation that asked it): a
-   * display-only agent_message entry, shown in its own chat as `→ parent`.
-   * Not a message to the owner: it marks nothing unread and never pings.
-   */
-  const addAgentMessageEntry = (text: string, info: AgentMessageInfo, toolCallId: string | undefined): void => {
-    const now = Date.now();
-    addOwnerChatEntry(text, {
-      ...createMessageMetadata(now, liveConv.model, { endedAt: now }),
-      kind: AGENT_MESSAGE_KIND,
-      agentMessage: info,
-    }, toolCallId, false);
   };
   /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed, marks nothing unread and doesn't ping. */
   const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget | RefusedOwnerMessage> => {

@@ -1,6 +1,7 @@
 import type { DisplayEntry } from "../protocol";
 import type { RenderState } from "../state";
 import { resolveSystemMessageColor } from "../state";
+import { isLegacyAgentMessage } from "../messages";
 
 /**
  * Map daemon display entries to TUI message objects and push them onto
@@ -27,6 +28,7 @@ export function pushDisplayEntries(state: RenderState, entries: DisplayEntry[]):
         });
         break;
       case "system":
+        if (isLegacyAgentMessage(entry.metadata)) break;
         state.messages.push({
           role: "system",
           text: entry.text,
