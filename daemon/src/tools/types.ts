@@ -67,6 +67,11 @@ export interface ToolExecutionContext {
   goalAtTurnStart?: import("../messages").ConversationGoal | null;
   /** Absolute cwd for this execution. Conversation turns always provide their isolated workspace. */
   cwd?: string;
+  /**
+   * A sandboxed app conversation's sandbox (app-sandbox.ts): the registry
+   * refuses file tool calls outside it and shell tools run under bubblewrap.
+   */
+  sandbox?: import("../app-sandbox").ResolvedAppSandbox;
   /** Whether a URL-reading tool may save direct downloads into cwd. Defaults to true. */
   allowDownloads?: boolean;
   /** Remaining native exo nesting budget; null/undefined means a root turn. */

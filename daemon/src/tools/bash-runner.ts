@@ -36,6 +36,8 @@ interface StartRequest {
   timeoutMs?: number;
   cwd: string;
   env?: NodeJS.ProcessEnv;
+  /** argv run before the shell: a sandboxed app conversation's bubblewrap launch (app-sandbox-bwrap.ts). */
+  wrap?: string[];
 }
 
 interface BackgroundRequest {
@@ -395,8 +397,13 @@ function start(request: StartRequest): void {
     // Keep the legacy non-login shell default; $SHELL/login profiles are not a
     // substitute for the daemon environment supplied in request.env. Apply that
     // same environment to both PTY and pipe execution (see shell-runner.ts).
-    const shell = request.shell ?? (request.windows ? "powershell" : "bash");
-    const args = request.windows ? ["-NoProfile", "-Command", request.command] : [request.login ? "-lc" : "-c", request.command];
+    const wrap = request.wrap ?? [];
+    const shell = wrap.length ? wrap[0]! : request.shell ?? (request.windows ? "powershell" : "bash");
+    const args = [
+      ...wrap.slice(1),
+      ...(wrap.length ? [request.shell ?? "bash"] : []),
+      ...(request.windows ? ["-NoProfile", "-Command", request.command] : [request.login ? "-lc" : "-c", request.command]),
+    ];
     if (request.tty) {
       if (request.windows) throw new Error("PTY execution is not supported on Windows by this runner");
       terminal = new Bun.Terminal({ cols: 120, rows: 30, data: (_term, data) => {

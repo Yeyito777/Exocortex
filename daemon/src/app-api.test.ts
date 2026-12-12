@@ -152,7 +152,7 @@ describe("creating app conversations", () => {
       [{ sandbox: { writable: "x" } }, /sandbox.writable/],
       [{ sandbox: { network: ["bad host"] } }, /sandbox.network/],
       [{ sandbox: { nope: 1 } }, /sandbox.nope/],
-      [{ sandbox: {}, tools: { builtin: ["bash"] } }, /only available on Claude/],
+      [{ sandbox: { network: ["api.example.com"] }, tools: { builtin: ["bash"] } }, /list of domains is only available on Claude/],
       [{ app: "other" }, /This connection is app demo/],
     ] as const) {
       const [answer] = await run(client, { type: "new_conversation", reqId: "bad", provider: "openai", model: "gpt-5.4", ...fields });
@@ -241,12 +241,13 @@ describe("creating app conversations", () => {
     convStore.clearQueuedMessages(convId);
   });
 
-  test("a sandbox needs Claude Code and tools that stay inside it; it is kept and reported", async () => {
+  test("a sandbox needs tools that stay inside it; it is kept and reported", async () => {
     const client = await asApp();
     const claude = { provider: "anthropic", model: "claude-haiku-5-5" };
     for (const [fields, pattern] of [
       [{ ...claude, sandbox: {}, tools: { builtin: "all" } }, /explicit tools.builtin/],
       [{ ...claude, sandbox: {}, tools: { builtin: ["bash", "exo"] } }, /exo is not available in a sandbox/],
+      [{ ...claude, sandbox: {}, tools: { builtin: ["bash", "chrono"] } }, /chrono is not available in a sandbox/],
     ] as const) {
       const [answer] = await run(client, { type: "new_conversation", reqId: "bad", ...fields });
       expect(answer).toMatchObject({ type: "error", reqId: "bad", message: expect.stringMatching(pattern) });

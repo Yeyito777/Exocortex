@@ -31,6 +31,7 @@ import { getClaudeCodeToolDisplayInfo, summarizeClaudeCodeTool } from "./claude-
 import { TOOL_BACKGROUND_SECONDS } from "../constants";
 import { formatToolAbortMessage, isToolTimeoutReason, raceAbort, toolTimeoutReason } from "../abort";
 import { evaluateToolCallSafety, formatSafetyBlock, evaluatePathSafety } from "../safety";
+import { appSandboxToolDenial } from "../app-sandbox";
 import { AbortableSemaphore } from "./semaphore";
 import { log } from "../log";
 import { providerToolNames } from "./provider-primitives";
@@ -360,6 +361,12 @@ async function executeSingleTool(
   // Match the denylist on the paths the call really touches, not just its text.
   const pathSafety = evaluatePathSafety(call.name, call.input, toolContext?.cwd ?? process.cwd());
   if (!pathSafety.allowed) return { toolCallId: call.id, toolName: call.name, output: formatSafetyBlock(pathSafety), isError: true };
+
+  // A sandboxed app conversation's file tools (its shell tools run under bubblewrap).
+  if (toolContext?.sandbox) {
+    const denial = appSandboxToolDenial(toolContext.sandbox, call.name, call.input, toolContext.cwd ?? process.cwd());
+    if (denial) return { toolCallId: call.id, toolName: call.name, output: denial, isError: true };
+  }
 
   const tool = getTool(call.name, toolContext?.conversationId);
   if (!tool) {

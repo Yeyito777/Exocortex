@@ -160,7 +160,7 @@ directory:
 | `readOnly` | `[]` | Paths inside writable ones that stay read-only (e.g. a reference tree in the working directory). |
 | `readable` | `[]` | More paths the tools may read inside the user's private directories (below). |
 | `hidden` | `[]` | Paths the tools may not read at all, wherever they are. |
-| `network` | `false` | For shell commands: `false` no network, `true` any host, or a list of domains (`"api.example.com"`, `"*.example.com"`). |
+| `network` | `false` | For shell commands: `false` no network, `true` any host, or a list of domains (`"api.example.com"`, `"*.example.com"`; Claude models only). |
 
 Paths are absolute or relative to the working directory; symlinks are
 resolved (each list holds at most 64 entries). `"sandbox": true` is the
@@ -189,9 +189,10 @@ interpreters installed there run as usual.
 **Temporary directory.** Each sandboxed conversation has a private
 temporary directory of its own (mode 0700, in the system temp directory,
 named after the conversation), never the one every Claude Code process of
-the user shares: Claude Code's `CLAUDE_CODE_TMPDIR`, so shell commands'
-`$TMPDIR` and background tasks' output files are in it, and nothing another
-conversation writes or reads. It is removed when the conversation is
+the user shares: Claude Code's `CLAUDE_CODE_TMPDIR` (on other providers
+its `claude-<uid>` subdirectory), so shell commands' `$TMPDIR` and
+background tasks' output files are in it, and nothing another conversation
+writes or reads. It is removed when the conversation is
 deleted (and at startup, for conversations that are gone). `/tmp` itself is
 an empty scratch space for each command.
 
@@ -206,14 +207,38 @@ an empty scratch space for each command.
   run and refused with a message the model sees (a `grep` or `glob` whose
   search covers a path it cannot read is refused too; search a narrower
   directory).
+- **Enforcement (OpenAI and the other API providers), Linux.** Here the
+  daemon runs the tools itself. Every shell command (`exec_command` and
+  `write_stdin` on OpenAI, `bash` elsewhere) runs under bubblewrap built from
+  the same paths: the system read-only; each private directory and `hidden`
+  directory an empty read-only directory (a `hidden` file reads as empty),
+  `/tmp` and `/var/tmp` an empty scratch directory for that command; the
+  working directory, `writable`, `readOnly`, `readable` and toolchain paths
+  bound back with the access their rules give, the most specific path
+  deciding. `$TMPDIR` is the conversation's own temporary directory. A
+  seccomp filter refuses every Unix socket (the daemon's socket, D-Bus, a
+  socket in the working directory) and io_uring; `network: false` gives the
+  command a network namespace of its own with nothing in it, `true` the
+  host's network. It runs in a PID namespace of its own (no other process,
+  nor its `/proc` environment, is visible) without Exocortex's
+  `EXOCORTEX_*` variables. Without `bwrap` the command is refused, never run
+  unconfined. `read`, `view_image`, `apply_patch` (or `write`/`edit`),
+  `glob` and `grep` are checked before they run, with the same rules and
+  messages as on Claude models; in a sandbox `glob` and `grep` cannot
+  `follow_symlinks` or use `sudo`.
 - **What it does not cover.** `web_fetch` and `web_search` are not network
   sandboxed (leave them out for no network). Your own app tools run in your
   program and are yours to confine.
-- **Refused at create:** other providers (their tools have no sandbox yet),
-  `tools.builtin: "all"`, and `exo` (its subagents would run unconfined).
+- **Refused at create:** `tools.builtin: "all"`, `exo` (its subagents would
+  run unconfined) and `chrono` (its command wakes would); Gemini (the
+  Antigravity CLI runs its own tools); on the other non-Claude providers, a
+  list of `network` domains and any machine but Linux with `bwrap` (macOS
+  Seatbelt is not used for them yet). A sandboxed conversation cannot be
+  switched to a provider that would refuse it.
 - The sandbox is kept with the conversation and reported in
-  `AppConversationInfo.sandbox`. It is applied when a Claude Code process
-  starts, so it holds for the conversation's whole life; a process started
+  `AppConversationInfo.sandbox`. On Claude models it is applied when a
+  Claude Code process starts, so it holds for the conversation's whole life
+  (elsewhere, on every tool call); a process started
   by an older daemon (before private directories and the private temporary
   directory) is replaced at the conversation's next turn.
 

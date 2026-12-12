@@ -1373,6 +1373,7 @@ async function orchestrateAdmittedAssistantTurn(
     workingDirectory,
     subagentMaxDepth,
   });
+  if (requestSurface.sandbox) toolContext.sandbox = requestSurface.sandbox;
   const systemPrompt = requestSurface.system;
   const toolDefs = requestSurface.tools;
   const allowedToolNames = requestSurface.toolNames;

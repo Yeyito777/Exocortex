@@ -15,7 +15,11 @@
  * false, failIfUnavailable: true); its file tools (Read, Write, Edit, Grep,
  * Glob…) are checked by the PreToolUse hook (safety-hooks.ts), because
  * permissions are bypassed and Claude Code's sandbox covers only Bash.
- * Other providers are refused at create until Exocortex's own tools have one.
+ * Where the daemon runs the tools itself (OpenAI and the other API
+ * providers), shell commands run under bubblewrap built from the same paths
+ * (app-sandbox-bwrap.ts) and the file tools are checked by the tool registry
+ * (appSandboxToolDenial); that needs Linux, and a domain allowlist is refused
+ * there for now. Gemini (the Antigravity CLI runs its own tools) is refused.
  */
 
 import { existsSync, realpathSync } from "node:fs";
@@ -23,6 +27,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { APP_SANDBOX_MAX_ENTRIES, type AppSandboxSpec } from "@exocortex/shared/app-api";
 import type { ProviderId } from "./messages";
+import { pathSafetyTargets } from "./safety";
 
 /** A sandbox with every path absolute and real (symlinks resolved), as a turn enforces it. */
 export interface ResolvedAppSandbox {
@@ -61,8 +66,8 @@ export const TOOLCHAIN_DIRS = [
   "Library/Java/JavaVirtualMachines",
 ];
 
-/** Built-in tools a sandboxed conversation may not have: they act outside it. */
-const UNSANDBOXED_TOOLS = ["exo"];
+/** Built-in tools a sandboxed conversation may not have: they act outside it (exo's subagents, chrono's command wakes). */
+const UNSANDBOXED_TOOLS = ["exo", "chrono"];
 
 function pathList(value: unknown, field: string): string[] | undefined {
   if (value === undefined) return undefined;
@@ -104,12 +109,61 @@ export function parseAppSandbox(value: unknown): AppSandboxSpec | undefined {
   };
 }
 
-/** Whether a conversation with these tools on this provider can have a sandbox; throws saying why not. */
-export function checkAppSandboxSurface(builtin: readonly string[] | "all", provider: ProviderId): void {
-  if (provider !== "anthropic") throw new Error(`sandbox is only available on Claude models (anthropic) for now, not ${provider}`);
+/**
+ * Whether a conversation with these tools on this provider can have this
+ * sandbox; throws saying why not. Claude Code enforces it itself; where the
+ * daemon runs the tools, it needs Linux with bubblewrap and no domain list.
+ */
+export function checkAppSandboxSurface(
+  builtin: readonly string[] | "all",
+  provider: ProviderId,
+  sandbox: AppSandboxSpec = {},
+  host: { platform?: NodeJS.Platform; bwrap?: string | null } = {},
+): void {
   if (builtin === "all") throw new Error("sandbox needs an explicit tools.builtin list: \"all\" includes tools that act outside it");
   const outside = builtin.find(name => UNSANDBOXED_TOOLS.includes(name));
   if (outside) throw new Error(`Built-in tool ${outside} is not available in a sandbox: it acts outside it`);
+  if (provider === "anthropic") return;
+  if (provider === "gemini") throw new Error("sandbox is not available on gemini: the Antigravity CLI runs its own tools");
+  const platform = host.platform ?? process.platform;
+  if (platform !== "linux") throw new Error(`sandbox on ${provider} needs Linux (bubblewrap); on ${platform} it is only available on Claude models (anthropic) for now`);
+  if (Array.isArray(sandbox.network)) throw new Error(`sandbox.network as a list of domains is only available on Claude models (anthropic) for now; use true or false on ${provider}`);
+  const bwrap = host.bwrap === undefined ? Bun.which("bwrap", { PATH: process.env.PATH ?? "" }) : host.bwrap;
+  if (!bwrap) throw new Error(`sandbox on ${provider} needs bubblewrap (bwrap), which is not installed on this machine`);
+}
+
+/** The file access a daemon-run tool makes on the paths pathSafetyTargets names. */
+const TOOL_ACCESS: Readonly<Record<string, "read" | "search" | "list" | "write">> = {
+  read: "read",
+  view_image: "read",
+  attach: "read",
+  write: "write",
+  edit: "write",
+  patch: "write",
+  apply_patch: "write",
+  grep: "search",
+  glob: "list",
+};
+
+/**
+ * Why the sandbox refuses a daemon-run tool call (read, view_image, attach,
+ * write, edit, patch, apply_patch, grep, glob), or null. The same rules and
+ * messages as Claude Code's file tools get (appSandboxDenial). Shell tools
+ * are confined by bubblewrap instead (app-sandbox-bwrap.ts).
+ */
+export function appSandboxToolDenial(sandbox: ResolvedAppSandbox, toolName: string, input: Record<string, unknown>, cwd: string): string | null {
+  const access = TOOL_ACCESS[toolName];
+  if (!access) return null;
+  if ((access === "search" || access === "list") && (input.follow_symlinks === true || input.sudo === true)) {
+    return `Blocked by this conversation's sandbox: ${toolName} cannot use ${input.sudo === true ? "sudo" : "follow_symlinks"} in it.`;
+  }
+  const targets = pathSafetyTargets(toolName, input, cwd);
+  if (!targets) return null;
+  for (const path of [...targets.files, ...targets.searchRoots]) {
+    const denial = appSandboxDenial(sandbox, access, path, cwd);
+    if (denial) return denial;
+  }
+  return null;
 }
 
 /** `path` with symlinks resolved, also when it (or its last parts) does not exist yet. */

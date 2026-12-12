@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # sandbox-e2e.sh — sandboxed app conversation end-to-end check (sandbox-e2e.ts) on a worktree's test
-# daemon, with real Claude Haiku calls. Starts the worktree's test daemon and stops it at the end.
+# daemon, with real Claude Haiku calls (PROVIDER=openai: GPT-6.3 Astra at high effort, the daemon's own
+# tools under bubblewrap). Starts the worktree's test daemon and stops it at the end.
 #
-# Usage: scripts/dev/app-api-e2e/sandbox-e2e.sh <worktree>
+# Usage: [PROVIDER=openai] scripts/dev/app-api-e2e/sandbox-e2e.sh <worktree>
 
 set -euo pipefail
 
@@ -23,4 +24,7 @@ trap '"$TESTD" stop "$NAME" >/dev/null 2>&1 || true' EXIT
 "$TESTD" stop "$NAME" >/dev/null 2>&1 || true
 "$TESTD" start "$NAME"
 sleep 2
+DATA_DIR="$WT/config/data/instances/$NAME"
+DAEMON_PID="$(cat "$WT/config/runtime/$NAME/exocortexd.pid")"
+export DATA_DIR DAEMON_PID
 timeout 1200 bun "$HERE/sandbox-e2e.ts"

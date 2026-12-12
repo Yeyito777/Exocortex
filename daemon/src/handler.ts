@@ -107,6 +107,7 @@ import { configureClaudeCodeSessions, getClaudeCodeSession } from "./providers/a
 import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
 import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, holdAppCommandUntilReady, listAppConversations, markAppApiReady, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
+import { checkAppSandboxSurface } from "./app-sandbox";
 import { getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
 import { appToolBroker } from "./app-tools";
@@ -3334,6 +3335,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (daybreakError) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: daybreakError });
           break;
+        }
+        // A sandboxed app conversation may move only to a provider that can enforce its sandbox.
+        const sandboxedApp = getAppRecord(cmd.convId);
+        if (sandboxedApp?.sandbox && nextProvider !== conv.provider) {
+          try { checkAppSandboxSurface(sandboxedApp.builtin, nextProvider, sandboxedApp.sandbox); } catch (error) {
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: error instanceof Error ? error.message : String(error) });
+            break;
+          }
         }
         if (!getProvider(nextProvider)) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Unknown provider: ${nextProvider}` });

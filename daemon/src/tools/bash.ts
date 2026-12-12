@@ -22,6 +22,7 @@ import { getString, getNumber, getBoolean, safeSlice, summarizeParams, timerDela
 import { TOOL_BACKGROUND_SECONDS } from "../constants";
 import { formatToolAbortMessage } from "../abort";
 import { isWindows, socketPath } from "@exocortex/shared/paths";
+import { sandboxedShell, type SandboxedShell } from "../app-sandbox-bwrap";
 import { log } from "../log";
 import { recordBackgroundTaskCompletion } from "../conversation-activity";
 import { spawnShellRunner, toolOutputPath } from "./shell-runner";
@@ -405,6 +406,24 @@ async function executeBashImpl(
     ? Object.fromEntries(Object.entries(input.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
     : {};
 
+  const commandEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ...(context?.conversationId ? { EXOCORTEX_PARENT_CONV_ID: context.conversationId } : {}),
+    EXOCORTEX_SOCKET: socketPath(),
+    ...(context?.provider ? { EXOCORTEX_PARENT_PROVIDER: context.provider } : {}),
+    ...(context?.model ? { EXOCORTEX_PARENT_MODEL: context.model } : {}),
+    EXOCORTEX_WORKSPACE: cwd,
+    ...inputEnv,
+  };
+  // A sandboxed app conversation's command runs under bubblewrap, or not at all.
+  let sandboxed: SandboxedShell | undefined;
+  try {
+    sandboxed = context?.sandbox ? sandboxedShell(context.sandbox, cwd, commandEnv) : undefined;
+  } catch (err) {
+    restoreBackgroundTaskNotifications(intentionalStops);
+    return { output: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
+  }
+
   return new Promise((resolve) => {
     let runner: ChildProcessWithoutNullStreams;
     try {
@@ -412,15 +431,7 @@ async function executeBashImpl(
         cwd,
         executionId,
         runnerPathOverride: isolatedRunnerPathForTest,
-        env: {
-          ...process.env,
-          ...(context?.conversationId ? { EXOCORTEX_PARENT_CONV_ID: context.conversationId } : {}),
-          EXOCORTEX_SOCKET: socketPath(),
-          ...(context?.provider ? { EXOCORTEX_PARENT_PROVIDER: context.provider } : {}),
-          ...(context?.model ? { EXOCORTEX_PARENT_MODEL: context.model } : {}),
-          EXOCORTEX_WORKSPACE: cwd,
-          ...inputEnv,
-        },
+        env: sandboxed ? { ...commandEnv, ...sandboxed.env } : commandEnv,
       });
     } catch (err) {
       restoreBackgroundTaskNotifications(intentionalStops);
@@ -851,15 +862,8 @@ async function executeBashImpl(
       outputPath: capturePath,
       windows: isWindows,
       cwd,
-      env: {
-        ...process.env,
-        ...(context?.conversationId ? { EXOCORTEX_PARENT_CONV_ID: context.conversationId } : {}),
-        EXOCORTEX_SOCKET: socketPath(),
-        ...(context?.provider ? { EXOCORTEX_PARENT_PROVIDER: context.provider } : {}),
-        ...(context?.model ? { EXOCORTEX_PARENT_MODEL: context.model } : {}),
-        EXOCORTEX_WORKSPACE: cwd,
-        ...inputEnv,
-      },
+      env: sandboxed?.env ?? commandEnv,
+      ...(sandboxed ? { wrap: sandboxed.wrap } : {}),
       ...(typeof input.stdin === "string" ? { stdin: input.stdin } : {}),
       terminateOnParentExit: true,
       // A backgrounded command (a dev server, tail -f, yes) can write without

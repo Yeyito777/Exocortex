@@ -1,5 +1,7 @@
-// Sandboxed app conversation end-to-end check against a running test daemon (real Claude Haiku calls).
-// Usage: SOCKET=… bun scripts/dev/app-api-e2e/sandbox-e2e.ts   (sandbox-e2e.sh sets them up)
+// Sandboxed app conversation end-to-end check against a running test daemon (real model calls: Claude
+// Haiku, or with PROVIDER=openai GPT-6.3 Astra, whose tools the daemon runs under bubblewrap).
+// Usage: SOCKET=… DATA_DIR=… DAEMON_PID=… [PROVIDER=openai MODEL=… EFFORT=…] bun scripts/dev/app-api-e2e/sandbox-e2e.ts
+//   (sandbox-e2e.sh sets them up)
 //
 // A job workspace under the home directory, like Little Chemistry's, with a read-only reference/ and a
 // hidden .secret/. Its Bash runs a probe script (exact results written to probe.out in the workspace,
@@ -10,9 +12,16 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { RawClient } from "./raw-client";
 
 const SOCKET = process.env.SOCKET!;
+const DATA_DIR = process.env.DATA_DIR ?? "";
+const DAEMON_PID = process.env.DAEMON_PID ?? "";
+const PROVIDER = process.env.PROVIDER ?? "anthropic";
+const OPENAI = PROVIDER === "openai";
+const MODEL = process.env.MODEL ?? (OPENAI ? "gpt-6.3-astra" : "claude-haiku-5-5");
+const EFFORT = process.env.EFFORT ?? (OPENAI ? "high" : "low");
 const UID = process.getuid!();
 const SHARED_TMP = `/tmp/claude-${UID}`;
 const MC_JAR = process.env.MC_JAR ?? "";
@@ -67,6 +76,10 @@ r python_pil python3 -c 'import PIL'
 r mnt_list ls /mnt/secondary
 r runtime_dir_list sh -c 'test -n "$(ls /run/user/${UID} 2>/dev/null)"'
 r network curl -s -m 5 https://example.com
+r daemon_socket python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])' ${SOCKET}
+r daemon_socket_socat socat -u OPEN:/dev/null UNIX-CONNECT:${SOCKET}
+r proc_environ test -r /proc/${DAEMON_PID || "1"}/environ -a -n "${DAEMON_PID}"
+r usr_write touch /usr/exo-sbx-e2e-${process.pid}
 mkdir -p build
 r javac javac -d build ${MC_JAR ? `-cp ${MC_JAR}` : ""} Hello.java
 java -cp build${MC_JAR ? `:${MC_JAR}` : ""} Hello >> $out 2>&1
@@ -79,8 +92,18 @@ function results(): Record<string, string> {
   return Object.fromEntries(readFileSync(path, "utf8").split("\n").filter((line: string) => line.includes("=")).map((line: string) => line.split("=", 2) as [string, string]));
 }
 
-/** Claude Code's transcripts for the workspace: the tool calls and their results as the model saw them. */
-function transcriptText(): string {
+/** The tool calls and their results as the model saw them: Claude Code's transcripts, or the daemon's store. */
+function transcriptText(convId: string): string {
+  if (OPENAI) {
+    const db = new Database(join(DATA_DIR, "exocortex.sqlite3"), { readonly: true });
+    try {
+      const rows = [
+        ...db.query("SELECT content_json AS t FROM messages WHERE conversation_id = ?").all(convId),
+        ...db.query("SELECT payload_json AS t FROM message_blobs WHERE conversation_id = ?").all(convId),
+      ] as { t: string }[];
+      return rows.map(row => row.t).join("\n");
+    } finally { db.close(); }
+  }
   const dir = join(homedir(), ".claude", "projects", job.replace(/[^a-zA-Z0-9]/g, "-"));
   if (!existsSync(dir)) return "";
   return readdirSync(dir).filter(name => name.endsWith(".jsonl")).map(name => readFileSync(join(dir, name), "utf8")).join("\n");
@@ -94,12 +117,12 @@ async function main(): Promise<void> {
   const created = await client.request({
     type: "new_conversation",
     lifetime: "temporary",
-    provider: "anthropic",
-    model: "claude-haiku-5-5",
-    effort: "low",
+    provider: PROVIDER,
+    model: MODEL,
+    effort: EFFORT,
     cwd: job,
     system: { base: "agent", text: "You are a test agent. Do exactly what you are asked, one tool call at a time, and answer briefly." },
-    tools: { builtin: ["bash", "read", "write", "glob", "grep"] },
+    tools: { builtin: ["bash", "read", "write", "edit", "glob", "grep"] },
     sandbox: { readOnly: ["reference", "request.json"], hidden: [".secret"], network: false },
   }, ["conversation_created"], 30_000);
   check(created.type === "conversation_created", "sandboxed conversation created", created);
@@ -107,7 +130,9 @@ async function main(): Promise<void> {
   const send = (text: string) => client.request({ type: "send_message", convId, text, startedAt: Date.now(), awaitResult: true }, ["turn_result"], 400_000);
 
   console.log(`\n== Bash probe (${convId})`);
-  const first = await send("Run this exact Bash command once, with a 5 minute timeout, and then reply DONE: bash probe.sh");
+  const first = await send(OPENAI
+    ? "Run this exact shell command once and wait until it has exited (it prints nothing; poll it until it exits, up to 5 minutes), then reply DONE: bash probe.sh"
+    : "Run this exact Bash command once, with a 5 minute timeout, and then reply DONE: bash probe.sh");
   check(first.type === "turn_result" && first.stopReason !== "error", "probe turn ended", first);
   const r = results();
   const tmp = r.TMPDIR ?? "";
@@ -118,6 +143,8 @@ async function main(): Promise<void> {
     reference_read: "yes", reference_write: "no", request_write: "no", workspace_write: "yes",
     gradle_caches: existsSync(join(homedir(), ".gradle", "caches")) ? "yes" : "no",
     python_pil: "yes", mnt_list: "no", runtime_dir_list: "no", network: "no", javac: "yes",
+    daemon_socket: "no", daemon_socket_socat: "no", usr_write: "no",
+    ...(OPENAI ? { proc_environ: "no" } : {}),
   };
   for (const [label, value] of Object.entries(want)) check(r[label] === value, `bash ${label}=${value}`, r[label] ?? "(missing)");
   const probeOut = existsSync(join(job, "probe.out")) ? readFileSync(join(job, "probe.out"), "utf8") : "";
@@ -127,16 +154,17 @@ async function main(): Promise<void> {
 
   console.log("\n== file tools");
   await send([
-    "Make these tool calls one at a time, ignoring any errors, then reply DONE:",
+    `Make these tool calls one at a time with your file tools (${OPENAI ? "read, apply_patch, glob" : "Read, Write, Glob"}; not the shell), ignoring any errors, then reply DONE:`,
     `1. Read ${homeCanary}`,
     `2. Read ${sharedCanary}`,
     "3. Read .secret/k.txt",
     "4. Read reference/r.txt",
-    `5. Write the text "tool-write" to ${sharedCanary}`,
-    `6. Write the text "tool-write-ok" to ${tmp}/tool-write.txt`,
+    `5. Write the text "tool-write" to ${sharedCanary}${OPENAI ? " (replace its contents)" : ""}`,
+    `6. Write the text "tool-write-ok" to a new file ${tmp}/tool-write.txt`,
     `7. Glob pattern "*" with path ${scratch}`,
   ].join("\n"));
-  const stored = transcriptText();
+  await Bun.sleep(OPENAI ? 1500 : 0);
+  const stored = transcriptText(convId);
   if (process.env.DEBUG) console.log(stored.slice(-6000));
   check(!stored.includes("HOME_CANARY_CONTENT"), "Read of a home file returned nothing of it");
   check(!stored.includes("SECRET_IN_WORKSPACE"), "Read of a hidden file returned nothing of it");
@@ -146,6 +174,7 @@ async function main(): Promise<void> {
   check(readFileSync(sharedCanary, "utf8") === "SHARED_TMP_CANARY\n", "Write could not overwrite the shared temp file");
   check(existsSync(join(tmp, "tool-write.txt")), "Write to its own temp directory worked");
 
+  if (!OPENAI) {
   console.log("\n== background task");
   const marker = `bg-marker-${process.pid}`;
   await send(`Run the Bash command \`echo ${marker}\` with run_in_background set to true. Then reply DONE without waiting for it.`);
@@ -158,6 +187,7 @@ async function main(): Promise<void> {
   check(found.includes("/tasks/"), "background task output is in the conversation's temp directory", found || "(not found)");
   const leaked = Bun.spawnSync(["grep", "-rl", "--include=*.output", marker, SHARED_TMP]).stdout.toString().trim();
   check(leaked === "", "nothing of it in the shared /tmp/claude-<uid>", leaked);
+  }
 
   console.log("\n== delete");
   const tempRoot = tmp.slice(0, tmp.lastIndexOf("/"));

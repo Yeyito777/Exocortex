@@ -9,6 +9,7 @@ import { randomInt, randomUUID } from "crypto";
 import { open } from "fs/promises";
 import { resolve } from "path";
 import { socketPath } from "@exocortex/shared/paths";
+import { sandboxedShell } from "../app-sandbox-bwrap";
 import { backgroundTaskRecordPath, removeBackgroundTaskRecord } from "../background-task-state";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
 import { safeSlice } from "./util";
@@ -226,8 +227,10 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
       ...(context?.provider ? { EXOCORTEX_PARENT_PROVIDER: context.provider } : {}),
       ...(context?.model ? { EXOCORTEX_PARENT_MODEL: context.model } : {}),
     };
+    // A sandboxed app conversation's command runs under bubblewrap, or not at all.
+    const sandboxed = context?.sandbox ? sandboxedShell(context.sandbox, cwd, env, { tty: input.tty === true }) : undefined;
     const runner = spawnShellRunner({
-      cwd, executionId: randomUUID(), env,
+      cwd, executionId: randomUUID(), env: sandboxed ? { ...env, ...sandboxed.env } : env,
     });
     session = {
       id, owner, runner, pid: 0, outputPath, cursor: 0, startedAt, taskId: `exec:${id}:${startedAt.toString(36)}`,
@@ -270,7 +273,8 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
     });
     // systemd-run does not forward its client's environment to the service.
     // Carry it over the private runner protocol, as the legacy Bash tool does.
-    runner.stdin.write(jsonLine({ type: "start", command, outputPath, windows, cwd, shell, env,
+    runner.stdin.write(jsonLine({ type: "start", command, outputPath, windows, cwd, shell, env: sandboxed?.env ?? env,
+      ...(sandboxed ? { wrap: sandboxed.wrap } : {}),
       login: input.login === true, tty: input.tty === true, keepStdinOpen: true,
       terminateOnParentExit: true, timeoutMs: HARD_TIMEOUT_MS, captureLimitBytes: CAPTURE_BYTES,
     }));

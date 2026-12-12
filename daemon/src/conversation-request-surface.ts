@@ -8,7 +8,7 @@ import { getModelInfo } from "./providers/registry";
 import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { appToolSurfaceDefs, resolveAppBuiltinTools } from "./app-tools";
 import type { ClaudeCodeAppSurface } from "./providers/types";
-import { resolveAppSandbox } from "./app-sandbox";
+import { resolveAppSandbox, type ResolvedAppSandbox } from "./app-sandbox";
 import { appSandboxTempDir, claudeProjectDir } from "./app-workspaces";
 
 interface RequestSurfaceOptions {
@@ -57,6 +57,7 @@ export function buildConversationRequestSurface(
     tools: getToolDefs(toolNames, options.conversationId, conversation.provider),
     toolNames,
     claudeCodeApp: undefined as ClaudeCodeAppSurface | undefined,
+    sandbox: undefined as ResolvedAppSandbox | undefined,
   };
 }
 
@@ -102,17 +103,17 @@ function buildAppRequestSurface(conversation: Conversation, app: AppConversation
     // none, and agent under Claude Code (its preset supplies the rest).
     system = text;
   }
+  // Claude Code enforces it itself; elsewhere the daemon's tool registry and shell runner do (app-sandbox-bwrap.ts).
+  const sandbox = app.sandbox ? resolveAppSandbox(app.sandbox, options.workingDirectory, {
+    tempDir: appSandboxTempDir(options.conversationId),
+    ...(provider === "anthropic" ? { claudeProjectDir: claudeProjectDir(options.workingDirectory) } : {}),
+  }) : undefined;
   const claudeCodeApp: ClaudeCodeAppSurface | undefined = provider === "anthropic" ? {
     base,
     ...(builtin.claudeCodeTools ? { tools: builtin.claudeCodeTools } : {}),
     appTools: appDefs,
     ephemeral: app.lifetime === "ephemeral",
-    ...(app.sandbox ? {
-      sandbox: resolveAppSandbox(app.sandbox, options.workingDirectory, {
-        tempDir: appSandboxTempDir(options.conversationId),
-        claudeProjectDir: claudeProjectDir(options.workingDirectory),
-      }),
-    } : {}),
+    ...(sandbox ? { sandbox } : {}),
   } : undefined;
-  return { system, tools, toolNames, claudeCodeApp };
+  return { system, tools, toolNames, claudeCodeApp, sandbox };
 }

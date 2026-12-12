@@ -180,7 +180,7 @@ export function parseAppCreate(cmd: AppCreateFields, client: Pick<ConnectedClien
 /** Check the tools against the provider and model the conversation will use. */
 export function checkAppToolsForModel(spec: AppCreateSpec, provider: ProviderId, model: ModelId): void {
   const builtin = resolveAppBuiltinTools(spec.builtin, provider, { ephemeral: spec.lifetime === "ephemeral" });
-  if (spec.sandbox) checkAppSandboxSurface(spec.builtin, provider);
+  if (spec.sandbox) checkAppSandboxSurface(spec.builtin, provider, spec.sandbox);
   const anyTools = builtin.exocortexTools.length > 0 || (builtin.claudeCodeTools?.length ?? 0) > 0 || spec.builtin === "all" || spec.appTools.length > 0;
   if (anyTools && getModelInfo(provider, model)?.supportsTools === false) {
     throw new Error(`${provider}/${model} cannot use tools; choose another model or no tools`);

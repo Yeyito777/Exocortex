@@ -22,6 +22,7 @@ import { dirname, join, resolve } from "node:path";
 import { conversationWorkspaceDir, conversationWorkspacesDir, dataDir } from "@exocortex/shared/paths";
 import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { log } from "./log";
+import { claudeTempDir } from "./app-sandbox";
 
 let ephemeralRootOverride: string | null = null;
 let sandboxTempRootOverride: string | null = null;
@@ -88,6 +89,14 @@ export function ensureAppSandboxTempDir(path: string): string {
   if (dirname(resolve(path)) !== root) throw new Error(`Not a sandbox temporary directory: ${path}`);
   mkdirSync(dirname(root), { recursive: true });
   ensurePrivateDir(root);
+  ensurePrivateDir(path);
+  return path;
+}
+
+/** Create (or check) the $TMPDIR shell commands get inside a sandbox temporary directory (claudeTempDir); returns it. */
+export function ensureSandboxShellTempDir(tempDir: string): string {
+  ensureAppSandboxTempDir(tempDir);
+  const path = claudeTempDir(tempDir);
   ensurePrivateDir(path);
   return path;
 }

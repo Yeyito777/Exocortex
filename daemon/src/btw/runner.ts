@@ -299,6 +299,7 @@ export function prepareBtwRun(conv: Conversation, command: BtwQueryCommand, quer
     conversationId: command.convId,
     cwd: workingDirectory,
     allowDownloads: false,
+    ...(requestSurface.sandbox ? { sandbox: requestSurface.sandbox } : {}),
   };
 
   return {
