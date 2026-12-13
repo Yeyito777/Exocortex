@@ -117,6 +117,8 @@ import {
   beginOpeningFillHold,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   olderHistoryPageTurns,
+  openingBackfillTurns,
+  needsOpeningBackfill,
   openingFillHoldMs,
   openingHistoryTurns,
   openingViewport,
@@ -652,7 +654,7 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
 
 /** Open (or reload) a conversation with a window sized to fill this screen. */
 function loadConversationWindow(convId: string): string {
-  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), INITIAL_BUFFER_ADDITIONAL_TURNS);
+  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), openingBackfillTurns(state, convId));
   noteConversationOpenRequest(state, convId, reqId);
   // A reload (reconnect, reopen) of a cached copy still on screen: this answer settles it.
   const provisional = state.provisionalOpen;
@@ -876,7 +878,16 @@ function onDaemonEvent(event: Event): void {
     return;
   }
   invalidateHistoryRenderCache(state);
+  const previousStart = state.historyStartIndex;
+  const previousBlock = state.historyStartBlockIndex;
   handleEvent(event, state, daemon);
+  // When a canonical refresh could not retain the prefix, keep a full
+  // screen in place while the layout requests the missing page.
+  if (event.type === "history_updated" && event.convId === state.convId && !event.resetHistoryWindow
+      && state.historyHasOlder && state.scrollOffset === 0 && state.layout.totalLines >= state.layout.messageAreaHeight
+      && (state.historyStartIndex > previousStart || (state.historyStartIndex === previousStart && state.historyStartBlockIndex > previousBlock))) {
+    holdOpeningUntilFilled();
+  }
   if ((event.type === "machine_resources" || event.type === "tools_available") && !localBootstrapDeferred) {
     resourcesShapes.remember(activeRouteKey, state.machineResourcesShape);
   }
@@ -1034,10 +1045,11 @@ function onDaemonEvent(event: Event): void {
     const restoreWaitingForBackfill = isConversationScrollRestoreWaitingForInitialBackfill(state);
     if (event.convId === state.convId) holdOpeningUntilFilled();
     let renderMs = renderImmediately();
-    // A daemon that follows the page with its backfill names it; older ones are asked.
+    // Use a pushed page if present. A bottom-pinned chat asks only if it actually needs more rows.
     const pushedBackfill = event.convId === state.convId ? event.initialBackfillReqId : undefined;
-    const initialBackfillRequested = requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", pushedBackfill);
-    // After the first paint and the backfill: Ctrl+I at the bottom then needs no round trip.
+    const initialBackfillRequested = needsOpeningBackfill(state, !!pushedBackfill, restoreWaitingForBackfill)
+      && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", pushedBackfill);
+    // Folded views outside chat can prefetch a screen for Ctrl+I.
     if (event.convId === state.convId) prefetchBottomScreen(state, daemon);
     if (initialBackfillRequested) {
       if (!restoreWaitingForBackfill) scheduleRender(0);
@@ -1271,6 +1283,10 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
   if (catchup) handleEvent(catchup, state, daemon);
   if (backfill && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", backfill.reqId)) {
     handleEvent(backfill, state, daemon);
+  } else if (!backfill) {
+    // A bottom-open copy may be revisited with a saved scroll position.
+    // An anchor outside the copy still waits for its missing pages.
+    completeInitialConversationBackfill(state, view.convId);
   }
   // A copy shorter than the screen (one kept before the chat sized its window)
   // waits for the older pages it asks for next, as an open's answer would.
@@ -2730,7 +2746,7 @@ async function main(): Promise<void> {
   daemon.setScratchpadHashes(() => state.scratchpads.hashes());
   daemon.setViewCacheContext(() => ({
     openConvId: state.convId,
-    request: () => ({ turns: openingHistoryTurns(state.rows), viewport: openingViewport(state), backfillTurns: INITIAL_BUFFER_ADDITIONAL_TURNS }),
+    request: convId => ({ turns: openingHistoryTurns(state.rows), viewport: openingViewport(state), backfillTurns: openingBackfillTurns(state, convId) }),
     summary: convId => {
       const summary = state.sidebar.conversations.find(conversation => conversation.id === convId);
       return summary ? { streaming: summary.streaming } : null;
@@ -2945,7 +2961,7 @@ async function main(): Promise<void> {
     if (alias === daemon.remoteAlias) return [];
     const convId = routeViews.forRoute(daemonRouteKey(alias)).focusedConversationId;
     if (!convId) return [];
-    const command = daemon.conversationLoadCommand(convId, openingHistoryTurns(state.rows), openingViewport(state), INITIAL_BUFFER_ADDITIONAL_TURNS);
+    const command = daemon.conversationLoadCommand(convId, openingHistoryTurns(state.rows), openingViewport(state), openingBackfillTurns(state, convId));
     sshProbeConversationLoad = { alias, convId, reqId: command.reqId! };
     return [command];
   });

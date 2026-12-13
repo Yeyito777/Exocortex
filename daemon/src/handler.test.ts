@@ -3686,7 +3686,7 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     expect(warm.entries).toEqual([]);
     expect(warm.entryOrder).toHaveLength(first.entries.length);
     expect(warm.historyStartIndex).toBe(first.historyStartIndex);
-    expect(server.subscribe).toHaveBeenCalledWith(client, convId);
+    expect(server.subscribe).toHaveBeenCalledWith(client, convId, false);
 
     const history = { type: "load_conversation_history" as const, convId, turns: 10,
       beforeEntryIndex: first.historyStartIndex, requestSource: "initial-backfill" as const };

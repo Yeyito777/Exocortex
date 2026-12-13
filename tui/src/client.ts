@@ -12,7 +12,7 @@ import { randomUUID } from "crypto";
 import { StringDecoder } from "node:string_decoder";
 import { homedir, hostname, userInfo } from "os";
 import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
-import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, MoveSidebarItemsOptions, OpenAILoginMethod, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro } from "./protocol";
+import type { ClientCapability, ClientHostInfo, Command, DaemonShutdownMode, Event, GoalAction, HistoryViewport, MoveSidebarItemsOptions, OpenAILoginMethod, QueuedCommandInvocation, QueueTiming, QueueWaitTarget, TrimMode, SidebarItemRef, GetImageCommand, ImageDataEvent, ToolInstructionsEdit, UserMacro } from "./protocol";
 import type { ProviderId, ModelId, EffortLevel, ImageAttachment, TokenUsageSource } from "./messages";
 import { socketPath, isWindows } from "@exocortex/shared/paths";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
@@ -1205,7 +1205,7 @@ export class DaemonClient {
   loadConversation(
     convId: string,
     turns = 5,
-    viewport?: { rows: number; cols: number; folded?: boolean },
+    viewport?: HistoryViewport,
     initialBackfillTurns?: number,
   ): string {
     const command = this.conversationLoadCommand(convId, turns, viewport, initialBackfillTurns);
@@ -1221,7 +1221,7 @@ export class DaemonClient {
   conversationLoadCommand(
     convId: string,
     turns = 5,
-    viewport?: { rows: number; cols: number; folded?: boolean },
+    viewport?: HistoryViewport,
     initialBackfillTurns?: number,
   ): Extract<Command, { type: "load_conversation" }> {
     const requestedAt = Date.now();

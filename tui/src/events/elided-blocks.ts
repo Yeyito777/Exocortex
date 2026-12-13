@@ -4,7 +4,7 @@
  * Folded, the history shows a turn's reply and none of its work, so pages
  * requested folded arrive with the tool calls and thinking the view hides
  * emptied and marked `elided` with where they live. Nothing reads that content
- * until the work is shown: Ctrl+O and Ctrl+I, or a search that may land in it,
+ * until the work is shown: Ctrl+I and Ctrl+Shift+I, or a search that may land in it,
  * fetch it first (load_display_blocks) and act once it is in. A page that
  * arrives folded while the work is shown is filled in the same way.
  */
@@ -12,7 +12,7 @@ import { getViewStart, preserveViewportAcrossHistoryMutation } from "../chatscro
 import { saveTurnWorkPreference } from "../diagnostics";
 import type { Block, ElidedBlockRef } from "../messages";
 import type { Event } from "../protocol";
-import { isProvisionalStale, type RenderState } from "../state";
+import { chatViewActive, isProvisionalStale, type RenderState } from "../state";
 import { jumpToSearchMatch } from "../search";
 import { keptByCut, planHistoryTrimAboveView, trimHistoryAboveView, type HistoryCut } from "./history-trim";
 import { omittedToolOutputIdsNearViewport, requestToolOutputs } from "./tool-outputs";
@@ -138,13 +138,13 @@ export function requestElidedBlocksIfNeeded(
 
 // --- The newest screen ---
 // After an open, the folded work of the newest screen is fetched in the
-// background (prefetchBottomScreen), so Ctrl+O and Ctrl+I at the bottom show
+// background (prefetchBottomScreen), so Ctrl+I and Ctrl+Shift+I at the bottom show
 // it without a round trip.
 
 /** About one screen of tool calls and thinking: the prefetch's reply limit. */
 export const PREFETCH_SCREEN_BYTES = 32 * 1024;
 
-/** Rows a block shows at least once folded work is shown (Ctrl+O), at `cols` wide. */
+/** Rows a block shows at least once folded work is shown (Ctrl+I), at `cols` wide. */
 function shownRows(block: Block, cols: number): number {
   const wrapped = (text: string) => text.split("\n").reduce((rows, line) => rows + Math.max(1, Math.ceil(line.length / cols)), 0);
   switch (block.type) {
@@ -193,13 +193,15 @@ export function bottomScreenFilledIn(state: RenderState): boolean {
 }
 
 /**
- * After an open, while folded: fetch the newest screen's folded work, newest
+ * After a folded open outside chat, fetch the newest screen's folded work, newest
  * first and at most PREFETCH_SCREEN_BYTES, without waiting on it. Called after
  * the first paint, so it never delays first content.
  */
 export function prefetchBottomScreen(state: RenderState, daemon: Pick<DaemonActions, "loadDisplayBlocks">): void {
   if (!state.convId || !daemon.loadDisplayBlocks || state.elidedBlocksRequestId !== null || isProvisionalStale(state)) return;
-  if (state.showTurnWork || state.showToolOutput) return;
+  // Ctrl+O in chat shows messages, not tool inputs. Defer these to
+  // explicit work, output or search requests.
+  if (state.showTurnWork || state.showToolOutput || chatViewActive(state)) return;
   // Newest first, one range per block: a reply cut at its limit keeps the newest.
   const ranges: Array<{ entry: number; start: number; end: number }> = [];
   walkBottomScreen(state, (ref) => {
@@ -281,7 +283,7 @@ export function handleDisplayBlocksError(state: RenderState, reqId: string | und
   return true;
 }
 
-/** Everything is in: show the work (Ctrl+O, Ctrl+I) or run the search that waited. */
+/** Everything is in: show the work (Ctrl+I, Ctrl+Shift+I) or run the search that waited. */
 function settleElidedBlocks(state: RenderState, daemon: Pick<DaemonActions, "loadToolOutputs">): boolean {
   const unfold = state.unfoldAfterElidedLoad;
   const search = state.searchAfterElidedLoad;

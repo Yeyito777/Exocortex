@@ -461,6 +461,19 @@ export interface CachedHistoryRequest {
   cachedEntryHashes?: string[];
 }
 
+/** The client's history viewport, in terminal cells. */
+export interface HistoryViewport {
+  rows: number;
+  cols: number;
+  /** The client folds each turn's work and every notification to one row. */
+  folded?: boolean;
+  /**
+   * When folded, count only rows visible in the owner chat.
+   */
+  chat?: boolean;
+  imageCell?: import("./history-images").CellSize;
+}
+
 export interface LoadConversationCommand extends CachedHistoryRequest {
   type: "load_conversation";
   reqId?: string;
@@ -486,9 +499,10 @@ export interface LoadConversationCommand extends CachedHistoryRequest {
    * which leaves quiet work out whole: for an owner chat, rows are estimated
    * as it shows them, automated prompts it shows nothing of do not count
    * toward the 100, and the window may take four pages' bytes (its quiet
-   * work still travels but shows nothing).
+   * work still travels but shows nothing). With inline thumbnails, imageCell
+   * gives the pixel dimensions of a terminal cell for estimating strip heights.
    */
-  viewport?: { rows: number; cols: number; folded?: boolean; chat?: boolean };
+  viewport?: HistoryViewport;
   /**
    * The history page the client would request next (older than the opening
    * window): the daemon sends it right after this conversation_loaded, as the

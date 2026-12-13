@@ -4,7 +4,7 @@ import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonServer, broadcastUsageUpdate, type ConnectedClient } from "./server";
-import type { Command } from "./protocol";
+import type { Command, HistoryUpdatedEvent } from "./protocol";
 import { LineSplitter } from "./line-splitter";
 
 function client(): ConnectedClient {
@@ -13,6 +13,43 @@ function client(): ConnectedClient {
     socket: { destroyed: false, write: () => true } as unknown as Socket,
   };
 }
+
+test("refresh elision follows the subscription on each client, including a same-chat reload", () => {
+  const server = new DaemonServer("unused", () => {});
+  const event: HistoryUpdatedEvent = {
+    type: "history_updated", convId: "c", historyStartIndex: 0, historyStartUserIndex: 0, historyTotalEntries: 1,
+    hasOlderHistory: false, contextTokens: null, toolOutputsIncluded: false, entries: [
+      { type: "ai", metadata: null, blocks: [
+        { type: "thinking", text: "long plan" },
+        { type: "tool_call", toolName: "bash", toolCallId: "t", input: {}, summary: "echo" },
+      ] },
+    ],
+  };
+  function watch(id: string, folded: boolean, capable: boolean) {
+    const connection = client();
+    connection.capabilities.add("history-pagination");
+    connection.capabilities.add("history-block-pagination");
+    if (capable) connection.capabilities.add("history-folded-elision");
+    const received: HistoryUpdatedEvent[] = [];
+    connection.socket = { write: (line: string) => received.push(JSON.parse(line)) } as unknown as Socket;
+    (server as any).clients.set(id, connection);
+    server.subscribe(connection, "c", folded);
+    return { connection, received };
+  }
+  const chat = watch("a", true, true), work = watch("b", false, true), old = watch("c", true, false);
+  server.sendHistoryUpdatedToSubscribers("c", event, event);
+  const first = chat.received[0]?.entries[0];
+  if (first?.type !== "ai") throw new Error("missing folded turn");
+  expect(first.blocks[0]).toEqual({ type: "thinking", text: "", elided: { entry: 0, block: 0 } });
+  expect(chat.received[0]?.hasOlderHistory).toBe(false);
+  expect(work.received[0]).toEqual(event);
+  expect(old.received[0]).toEqual(event);
+  server.subscribe(chat.connection, "c", false);
+  server.sendHistoryUpdatedToSubscribers("c", event, event);
+  expect(chat.received[1]).toEqual(event);
+  server.unsubscribe(old.connection, "c");
+  expect(old.connection.foldedSubscriptions?.has("c")).toBe(false);
+});
 
 test("queue images travel once per socket, again on change or re-add, and always for legacy clients", () => {
   const server = new DaemonServer("unused", () => {});

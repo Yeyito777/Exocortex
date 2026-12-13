@@ -1,6 +1,8 @@
+import { fitImageBox, historyImageLimits } from "@exocortex/shared/history-images";
 import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
-import type { HistoryUpdatedEvent } from "./protocol";
+import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
+export type { HistoryViewport } from "./protocol";
 import { isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
@@ -32,25 +34,13 @@ export const DISPLAY_BLOCKS_RESPONSE_BYTES = 2 * 1024 * 1024;
  */
 export const OPENING_WINDOW_VIEWPORTS = 2;
 
-/** The client's history viewport, in terminal cells. */
-export interface HistoryViewport {
-  rows: number;
-  cols: number;
-  /** The client folds each turn's work and every notification to one row. */
-  folded?: boolean;
-  /**
-   * With folded: the client shows the owner chat (tui/src/turncollapse.ts
-   * planChat), which leaves quiet work out whole: rows are counted as it shows them.
-   */
-  chat?: boolean;
-}
-
 export function isValidHistoryViewport(value: unknown): value is HistoryViewport {
-  const { rows, cols, folded, chat } = (value ?? {}) as Partial<HistoryViewport>;
+  const { rows, cols, folded, chat, imageCell } = (value ?? {}) as Partial<HistoryViewport>;
   return Number.isSafeInteger(rows) && rows! >= 1 && rows! <= 1000
     && Number.isSafeInteger(cols) && cols! >= 1 && cols! <= 4000
     && (folded === undefined || typeof folded === "boolean")
-    && (chat === undefined || typeof chat === "boolean");
+    && (chat === undefined || typeof chat === "boolean")
+    && (imageCell === undefined || (!!imageCell && [imageCell.width, imageCell.height].every(n => Number.isFinite(n) && n >= 1 && n <= 4096)));
 }
 
 /** A load_conversation's initialBackfill, held to load_conversation_history's limits. */
@@ -89,7 +79,7 @@ export interface HistoryWindowOptions {
 export interface HistoryWindowLimits {
   byteBudget?: number;
   /** Estimated rendered rows after which the window is full. */
-  rowTarget?: { rows: number; cols: number; folded?: boolean; chat?: boolean; isOwnSubagent?: (id: string) => boolean };
+  rowTarget?: HistoryViewport & { isOwnSubagent?: (id: string) => boolean };
   /**
    * Pasted image payloads ride along only in budget the history itself left
    * over; otherwise they are dropped (as for old history) so a large screenshot
@@ -115,6 +105,7 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
     ...(viewport ? { rowTarget: {
       rows: viewport.rows * OPENING_WINDOW_VIEWPORTS,
       cols: viewport.cols,
+      ...(chat && viewport.imageCell ? { imageCell: viewport.imageCell } : {}),
       ...(viewport.folded ? { folded: true, ...(viewport.chat ? { chat: true } : {}), ...(options.isOwnSubagent ? { isOwnSubagent: options.isOwnSubagent } : {}) } : {}),
     } } : {}),
     optionalImagePayloads: options.byteBudget !== undefined,
@@ -313,6 +304,18 @@ export function estimateFoldedEntryRows(
   }
 }
 
+/** A strip occupies one row of thumbnails, however many attachments.
+ * Count the first (always shown), so hidden overflow never inflates it. */
+function chatImageRows(entry: DisplayEntry, target: HistoryViewport): number {
+  if (!target.imageCell) return 0;
+  const image = entry.type === "user" && isOwnerPrompt(entry.text, entry.metadata) ? entry.images?.[0]
+    : entry.type === "system" && isSentMessageEntry({ role: "system", metadata: entry.metadata }) ? entry.metadata?.sent?.images?.[0]
+    : undefined;
+  if (!image?.width || !image.height) return 0;
+  const limits = historyImageLimits(target.cols, target.rows / OPENING_WINDOW_VIEWPORTS);
+  return fitImageBox({ width: image.width, height: image.height }, limits.cols, limits.rows, target.imageCell).rows;
+}
+
 /**
  * Rows the owner chat shows for an entry (tui/src/turncollapse.ts planChat):
  * his own messages; of a turn the daemon stamped quiet (ownerReply: false, on
@@ -463,7 +466,7 @@ export function selectHistoryWindow(
     const overBytes = byteBudget !== undefined && usedBytes + bytes > byteBudget;
     if (entry.type === "ai" && !aiNewerInTurn) quietTurn = entry.metadata?.ownerReply === false;
     const entryRows = !rowTarget ? 0
-      : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn)
+      : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn) + chatImageRows(entry, rowTarget)
       : rowTarget.folded ? estimateFoldedEntryRows(entry, rowTarget.cols, aiNewerInTurn, rowTarget.isOwnSubagent)
       : estimateEntryRows(entry, rowTarget.cols);
     if (entry.type === "ai") aiNewerInTurn = true;
@@ -562,7 +565,7 @@ export function pageDisplayHistory(
  * entries. Older loaded history is preserved client-side, so only the newest
  * budgeted window needs to cross the wire.
  */
-export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget = HISTORY_PAGE_BYTE_BUDGET): HistoryUpdatedEvent {
+export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget = HISTORY_PAGE_BYTE_BUDGET, folded = false): HistoryUpdatedEvent {
   if (event.historyStartIndex === undefined || event.historyStartBlockIndex) return event;
   const pinnedEntries = event.entries.filter((entry) => entry.type === "system_instructions");
   const pageEntries = event.entries.filter((entry) => entry.type !== "system_instructions");
@@ -572,8 +575,15 @@ export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget
       yield { index: pageStart + offset, entry: pageEntries[offset]! };
     }
   };
-  const window = selectHistoryWindow(candidates(), Number.MAX_SAFE_INTEGER, pageStart + pageEntries.length, 0, { byteBudget });
-  if (window.startIndex === pageStart && window.startBlockIndex === 0) return event;
+  // A refresh must budget the same representation as an open. Otherwise
+  // one hidden tool input can cut the window inside the last turn, leaving
+  // the client without enough matching blocks to keep its loaded prefix.
+  const window = selectHistoryWindow(candidates(), Number.MAX_SAFE_INTEGER, pageStart + pageEntries.length, 0, {
+    byteBudget, elideFoldedWork: folded, optionalImagePayloads: folded, keepLastToolCall: folded && !!event.pendingAI,
+  });
+  if (window.startIndex === pageStart && window.startBlockIndex === 0) {
+    return folded ? { ...event, entries: [...pinnedEntries, ...window.entries] } : event;
+  }
   const droppedUsers = pageEntries.slice(0, window.startIndex - pageStart).filter((entry) => entry.type === "user").length;
   return {
     ...event,

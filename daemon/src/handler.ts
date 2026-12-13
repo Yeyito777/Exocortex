@@ -4331,7 +4331,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             && !convStore.getCached(loadedConvId) && !convStore.isStreaming(loadedConvId)) {
           scheduleConversationPrewarm(loadedConvId);
         }
-        if (!peek) server.subscribe(client, loadedConvId);
+        if (!peek) server.subscribe(client, loadedConvId, cmd.viewport?.folded === true);
         // Reconcile any BTW updates emitted between the load snapshot and this
         // subscription, just like the active-turn catch-up below. An all-null
         // pair needs no redundant event; a loaded panel followed by a close must
@@ -4462,7 +4462,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             clientId: client.id ?? null,
             requestSource: cmd.requestSource ?? null,
             durationMs,
-            sent,
+            sent: sent !== null,
             ...metrics,
           })}`);
         }

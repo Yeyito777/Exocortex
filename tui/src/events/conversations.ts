@@ -436,6 +436,7 @@ export function handleConversationLoaded(
     ?? event.entries.filter((entry) => entry.type !== "system_instructions").length;
   state.historyHasOlder = event.hasOlderHistory ?? false;
   state.historyTrimmedAboveView = null;
+  state.historyFillAwaitsLayout = false;
   state.pendingHistoryNavigation = null;
   state.historyLoadingOlder = false;
   state.historyLoadingStartedAt = null;

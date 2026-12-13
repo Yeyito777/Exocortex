@@ -21,6 +21,7 @@
     "./token-pricing": "./src/token-pricing.ts",
     "./protocol": "./src/protocol.ts",
     "./file-links": "./src/file-links.ts",
+    "./history-images": "./src/history-images.ts",
     "./history-delta": "./src/history-delta.ts",
     "./history-push": "./src/history-push.ts",
     "./live-delta": "./src/live-delta.ts",

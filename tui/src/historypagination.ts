@@ -1,5 +1,7 @@
+import { inlineImagesActive, inlineImageCellSize } from "./inlineimages";
 import { getViewStart } from "./chatscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
+import type { HistoryViewport } from "./protocol";
 import type { Message } from "./messages";
 import type { RenderState } from "./state";
 
@@ -53,7 +55,7 @@ const MAX_VIEWPORT_COLS = 4000;
  * estimating at that width overstated each turn's rows, so the window came
  * back too short to fill the screen.
  */
-export function openingViewport(state: RenderState): { rows: number; cols: number; folded?: boolean; chat?: boolean } {
+export function openingViewport(state: RenderState): HistoryViewport {
   const rows = state.layout.messageAreaHeight > 0 ? state.layout.messageAreaHeight : state.rows - NON_HISTORY_ROWS;
   const cols = state.layout.chatWidth > 0 ? state.layout.chatWidth : state.cols;
   const clamp = (value: number, max: number) => Math.min(max, Math.max(1, Math.floor(Number.isFinite(value) ? value : 1)));
@@ -62,7 +64,40 @@ export function openingViewport(state: RenderState): { rows: number; cols: numbe
   // An owner chat shows as the chat (chatViewActive), which leaves quiet work out whole: more again.
   // The daemon knows which conversations are owner chats, also before the sidebar is in.
   const chat = folded && !state.showAllMessages;
-  return { rows: clamp(rows, MAX_VIEWPORT_ROWS), cols: clamp(cols, MAX_VIEWPORT_COLS), ...(folded ? { folded } : {}), ...(chat ? { chat } : {}) };
+  return {
+    rows: clamp(rows, MAX_VIEWPORT_ROWS),
+    cols: clamp(cols, MAX_VIEWPORT_COLS),
+    ...(folded ? { folded } : {}),
+    ...(chat ? { chat } : {}),
+    ...(chat && inlineImagesActive() ? { imageCell: inlineImageCellSize() } : {}),
+  };
+}
+
+// During SSH startup the sidebar may not have arrived. Let the daemon
+// size the first page, then check the actual layout before asking for more.
+function opensAsChat(state: RenderState, convId: string): boolean {
+  if (state.showTurnWork || state.showToolOutput || state.showAllMessages) return false;
+  const summary = state.sidebar.conversations.find(c => c.id === convId);
+  return !summary || summary.ownerChat === true;
+}
+
+/**
+ * A chat open already requests two screens. Skip the extra speculative
+ * page for a bottom-pinned reader, including background copies. Keep it
+ * for saved positions and for views with smaller opening budgets.
+ */
+export function openingBackfillTurns(state: RenderState, convId: string): number {
+  if (!opensAsChat(state, convId)) return INITIAL_BUFFER_ADDITIONAL_TURNS;
+  const position = state.conversationScroll.positions.get(convId);
+  if ((position !== undefined && position !== 1) || (convId === state.convId && state.scrollOffset > 0)) {
+    return INITIAL_BUFFER_ADDITIONAL_TURNS;
+  }
+  return 0;
+}
+
+/** Use the painted rows to catch short pages, even on older daemons. */
+export function needsOpeningBackfill(state: RenderState, pushed: boolean, restoring: boolean): boolean {
+  return pushed || restoring || !state.convId || !opensAsChat(state, state.convId) || olderHistoryDue(state);
 }
 
 /** Start holding presentation of a just-opened window until it fills the screen. */
@@ -164,7 +199,7 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   if (conversationScrollRestoreMissingTurns(state) > 0) return true;
   if (!hasHistoryLayout(state)) return false;
   const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight / 2));
-  return getViewStart(state) <= thresholdRows;
+  return getViewStart(state) - openingWindowLeadRows(state) <= thresholdRows;
 }
 
 /**

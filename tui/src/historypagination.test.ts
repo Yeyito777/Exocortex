@@ -12,6 +12,7 @@ import {
   shouldLoadOlderHistory,
 } from "./historypagination";
 import { handleEvent, type DaemonActions } from "./events";
+import { inlineImageCellSize, inlineImagesActive } from "./inlineimages";
 import { render } from "./render";
 import { buildMessageLines } from "./conversation";
 import type { DisplayEntry, Event } from "./protocol";
@@ -198,9 +199,10 @@ describe("conversation history pagination", () => {
     state.cols = 200;
     // Before the first layout: the terminal less the rows around history.
     // An owner chat shows as the chat: the daemon (which knows which ones are) sizes its window by what that shows.
-    expect(openingViewport(state)).toEqual({ rows: 56, cols: 200, folded: true, chat: true });
+    const images = inlineImagesActive() ? { imageCell: inlineImageCellSize() } : {};
+    expect(openingViewport(state)).toEqual({ rows: 56, cols: 200, folded: true, chat: true, ...images });
     renderQuietly(state);
-    expect(openingViewport(state)).toEqual({ rows: state.layout.messageAreaHeight, cols: state.layout.chatWidth, folded: true, chat: true });
+    expect(openingViewport(state)).toEqual({ rows: state.layout.messageAreaHeight, cols: state.layout.chatWidth, folded: true, chat: true, ...images });
     // Ctrl+O shows every message.
     state.showAllMessages = true;
     expect(openingViewport(state)).toEqual({ rows: state.layout.messageAreaHeight, cols: state.layout.chatWidth, folded: true });

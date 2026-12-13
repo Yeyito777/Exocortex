@@ -583,6 +583,10 @@ export function handleEvent(
           preservedToolOutputResult = applyPreservedToolResultOutputs(state, preservedToolOutputs);
         }
       });
+      // A bounded refresh can start deep inside the last turn. Its folded
+      // rows may not fill the screen, even if the previous layout did.
+      // Check the new layout without waiting for a key or mouse event.
+      state.historyFillAwaitsLayout = state.historyHasOlder;
       // A canonical replacement supersedes any initial page that was in flight.
       // It is now the best available document for the pending saved position.
       completeInitialConversationBackfill(state, event.convId);

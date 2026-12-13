@@ -160,6 +160,29 @@ describe("byte-budgeted pagination", () => {
     });
   });
 
+  test("a folded refresh keeps the prompt and previous replies across a long turn and a screenshot", () => {
+    const pinned: DisplayEntry = { type: "system_instructions", text: "rules" };
+    const screenshot = { mediaType: "image/png" as const, sizeBytes: 150000, base64: "A".repeat(200000), imageId: "screenshot" };
+    const event: HistoryUpdatedEvent = {
+      type: "history_updated", convId: "c", historyStartIndex: 317, historyStartUserIndex: 100,
+      historyTotalEntries: 323, hasOlderHistory: true, toolOutputsIncluded: false, contextTokens: null,
+      entries: [pinned, user("first"), ai("previous"), { type: "user", text: "second", images: [screenshot] },
+        agentTurn(125, 2000), { type: "system", text: "answer" }, ai("done")],
+    };
+    expect(budgetHistoryUpdatedEvent(event).historyStartBlockIndex).toBeGreaterThan(0);
+    const folded = budgetHistoryUpdatedEvent(event, undefined, true);
+    expect(folded.historyStartIndex).toBe(317);
+    expect(folded.historyStartUserIndex).toBe(100);
+    expect(folded.historyStartBlockIndex).toBeUndefined();
+    expect(folded.entries[3]).toMatchObject({ text: "second", images: [{ imageId: "screenshot", base64: "" }] });
+    const turn = folded.entries[4];
+    if (turn?.type !== "ai") throw new Error("turn missing");
+    expect(turn.blocks[1]).toMatchObject({ elided: { entry: 320, block: 1 }, input: {} });
+    expect(turn.blocks.at(-1)).toEqual({ type: "text", text: "done" });
+    expect(JSON.stringify(folded).length).toBeLessThan(128 * 1024);
+    expect(event.entries[3]).toMatchObject({ images: [screenshot] });
+  });
+
   test("bounds a canonical refresh while preserving pinned entries and cursors", () => {
     const pinned: DisplayEntry = { type: "system_instructions", text: "rules" };
     const event: HistoryUpdatedEvent = {
@@ -400,6 +423,27 @@ describe("viewport-sized opening windows", () => {
     expect(window.startIndex).toBe(1);
     expect(window.entries).toEqual(entries.slice(1));
     expect(window.userEntries).toBe(4);
+  });
+
+  test("chat counts one thumbnail strip per visible message before reading older work", () => {
+    const image = { id: "image", width: 860, height: 540, sizeBytes: 42, mediaType: "image/png" as const };
+    const sent: DisplayEntry = { type: "system", text: "result", metadata: { kind: "sent_message",
+      startedAt: 1, endedAt: 2, model: "m", tokens: 0, sent: { route: "terminal", images: [image, image] } } };
+    const question: DisplayEntry = { type: "user", text: "look", images: [{ ...image, imageId: "i", base64: "" }] };
+    const entries = [user("older"), ai("older reply"), question, sent, question, sent];
+    const viewport = { rows: 24, cols: 180, folded: true, chat: true };
+    const imageCell = { width: 14, height: 28 };
+    const open = (cell?: typeof imageCell) => pageDisplayHistory(entries, 10, undefined, { viewport: { ...viewport, imageCell: cell } });
+    expect(open().entries).toEqual(entries);
+    // 24 rows gives eight per strip. Four messages total 42, short of two screens.
+    expect(open(imageCell).entries).toEqual(entries);
+    viewport.rows = 33;
+    // Twelve rows per strip. Five messages with images cover both screens.
+    entries.push(sent);
+    expect(open(imageCell).entries).toEqual(entries.slice(2));
+    expect(isValidHistoryViewport({ ...viewport, imageCell })).toBe(true);
+    expect(isValidHistoryViewport({ ...viewport, imageCell: { width: 0, height: 12 } })).toBe(false);
+    expect(isValidHistoryViewport({ ...viewport, imageCell: null })).toBe(false);
   });
 
   test("sizes an owner chat's window by what the chat shows: his messages, sent messages and replies to him", () => {

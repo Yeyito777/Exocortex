@@ -145,12 +145,19 @@ follows the loaded event, from the same snapshot, with exactly the
 `conversation_history_loaded` that `load_conversation_history` from the
 returned cursor would give, as the answer to that `reqId`, and says so with
 `initialBackfillReqId` on the loaded event. Without that field (nothing older,
-an older daemon) the client asks as before. Over `/ssh` this makes an open one
-round trip instead of two.
+an older daemon, or no requested backfill), the client can ask separately.
+
+An owner chat opening at the bottom requests two screens in the first page
+and skips the speculative older page. Saved scroll positions still request
+it. With inline images enabled, the TUI sends `viewport.imageCell` in pixels
+so the daemon can count thumbnail rows toward those screens. It counts
+the first thumbnail in each visible strip. A short page or a canonical
+refresh that lost its older rows triggers paging after layout without
+waiting for keyboard or mouse input.
 
 A client that folds turns (the TUI's default view) and declares the
 `history-folded-elision` capability gets its folded pages (`viewport.folded`
-on the open and its `initialBackfill`, `folded: true` on
+on the open, its `initialBackfill` and subsequent `history_updated` refreshes, `folded: true` on
 `load_conversation_history`) without the work it hides: in each assistant
 entry, every tool call and thinking block up to the entry's last tool call
 arrives empty (`input: {}`, `summary: ""`, `text: ""`) with
@@ -169,7 +176,9 @@ work (Ctrl+I, Ctrl+Shift+I, a search that may land in it) the client fetches it 
 `load_display_blocks { ranges: [{ entry, start, end }] }`, answered by
 `display_blocks_loaded { ranges: [{ entry, start, blocks }] }` (`truncated`
 when the response limit cut it: 2 MB, or a lower `maxBytes`; ask again for
-the rest). Right after an open's first paint the TUI prefetches the newest
+the rest). In chat, Ctrl+O shows other messages without loading tool inputs.
+Ctrl+I, Ctrl+Shift+I and search load the hidden work on demand.
+Outside chat, after the first paint the TUI prefetches the newest
 screen's folded work this way (newest block first, `maxBytes` 32 KB), so
 Ctrl+I and Ctrl+Shift+I at the bottom need no round trip. Other clients
 (the phone app, older TUIs) are unaffected.

@@ -6,6 +6,8 @@ import {
   beginOlderHistoryLoad,
   beginOpeningFillHold,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
+  openingBackfillTurns,
+  needsOpeningBackfill,
   olderHistoryDue,
   olderHistoryDueAfterLayout,
   openingFillHoldMs,
@@ -259,6 +261,61 @@ describe("remote conversation open frames", () => {
     // The panel narrows only the rows beside it; history is laid out at the chat width.
     expect(open.state.layout.historyWidth).toBeLessThan(open.state.layout.chatWidth);
     expect(openingViewport(open.state).cols).toBe(open.state.layout.chatWidth);
+  });
+
+  test("bottom chat skips speculative backfill but saved positions and short windows still load", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.sidebar.conversations[0]!.ownerChat = true;
+    state.showTurnWork = state.showAllMessages = state.showToolOutput = false;
+    expect(openingBackfillTurns(state, CONV)).toBe(0);
+    expect(openingBackfillTurns(state, "before-sidebar")).toBe(0);
+    expect(openingBackfillTurns(state, OTHER)).toBe(INITIAL_BUFFER_ADDITIONAL_TURNS);
+    state.conversationScroll.positions.set(CONV, 0.25);
+    expect(openingBackfillTurns(state, CONV)).toBe(INITIAL_BUFFER_ADDITIONAL_TURNS);
+    state.conversationScroll.positions.set(CONV, 1);
+    open.click();
+    handleEvent(open.loaded(CONV, shortTurns(30, "older"), true), state, daemon);
+    open.paint();
+    expect(needsOpeningBackfill(state, false, false)).toBe(false);
+    expect(needsOpeningBackfill(state, true, false)).toBe(true);
+    expect(needsOpeningBackfill(state, false, true)).toBe(true);
+    state.showAllMessages = true;
+    expect(openingBackfillTurns(state, CONV)).toBe(INITIAL_BUFFER_ADDITIONAL_TURNS);
+    state.showAllMessages = false;
+    handleEvent(open.loaded(CONV, [{ type: "system_instructions", text: INSTRUCTIONS }, ...shortTurns(1, "new")], true), state, daemon);
+    open.paint();
+    expect(needsOpeningBackfill(state, false, false)).toBe(true);
+  });
+
+  test("a refresh cut inside the newest turn refills after layout without waiting for a key", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.sidebar.conversations[0]!.ownerChat = true;
+    state.showAllMessages = state.showTurnWork = state.showToolOutput = false;
+    open.click();
+    open.receiveOpeningWindow(shortTurns(30, "previous"));
+    expect(state.layout.totalLines).toBeGreaterThan(state.layout.messageAreaHeight);
+    open.receive({
+      type: "history_updated", convId: CONV, historyStartIndex: 860, historyStartBlockIndex: 240,
+      historyStartUserIndex: 430, historyTotalEntries: 861, hasOlderHistory: true, contextTokens: 5,
+      toolOutputsIncluded: false, pendingAI: null,
+      entries: [{ type: "ai", blocks: [{ type: "text", text: "last answer" }], metadata: null }],
+    });
+    expect(state.layout.totalLines).toBeLessThan(state.layout.messageAreaHeight);
+    expect(olderHistoryDueAfterLayout(state)).toBe(true);
+    expect(beginOlderHistoryLoad(state, 15)).toMatchObject({ beforeEntryIndex: 860, beforeBlockIndex: 240 });
+    expect(olderHistoryDueAfterLayout(state)).toBe(false);
+    state.historyLoadingRequestId = "automatic";
+    open.receive({
+      type: "conversation_history_loaded", convId: CONV, reqId: "automatic", requestSource: "viewport",
+      entries: [...shortTurns(30, "restored"), { type: "ai", blocks: [], metadata: null }],
+      historyStartIndex: 800, historyEndIndex: 860, historyEndBlockIndex: 240, historyStartUserIndex: 400,
+      historyTotalEntries: 861, hasOlderHistory: true,
+    });
+    expect(state.layout.totalLines).toBeGreaterThan(state.layout.messageAreaHeight);
+    expect(visibleHistory(state).join(" ")).toContain("last answer");
+    expect(olderHistoryDue(state)).toBe(false);
   });
 
   test("an /ssh startup open that cannot fill the screen keeps paging once the history is laid out", () => {

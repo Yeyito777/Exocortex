@@ -226,6 +226,28 @@ describe("elided history blocks", () => {
     expect(state.searchAfterElidedLoad).toBeNull();
   });
 
+  test("chat and Ctrl+O need no tool inputs, Ctrl+I still fetches them", () => {
+    const state = foldedState();
+    state.showAllMessages = state.showToolOutput = false;
+    state.sidebar.conversations = [{
+      id: state.convId!, ownerChat: true, provider: state.provider, model: state.model, effort: state.effort,
+      fastMode: false, createdAt: 1, updatedAt: 2, messageCount: 2, title: "chat", marked: false,
+      pinned: false, streaming: false, unread: false, sortOrder: 0,
+    }];
+    const { daemon, requests } = fakeDaemon();
+    prefetchBottomScreen(state, daemon);
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(state.showAllMessages).toBe(true);
+    expect(requests).toHaveLength(0);
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(1);
+    answer(state, daemon, "blocks-1", requests[0]!);
+    expect(state.showTurnWork).toBe(true);
+  });
+
   test("an open prefetches the newest screen's folded work, newest first, so Ctrl+I at the bottom shows at once", () => {
     const state = foldedState(200);
     state.historyStartIndex = ENTRY - 1;
