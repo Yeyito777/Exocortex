@@ -306,6 +306,8 @@ export function estimateFoldedEntryRows(
       const reply = foldedReplyRows(entry, cols);
       return reply > 0 ? aiEntryChromeRows(entry) + reply : 0;
     }
+    case "system":
+      return isInformationalNotice(entry) ? 0 : estimateEntryRows(entry, cols);
     default:
       return estimateEntryRows(entry, cols);
   }
@@ -433,6 +435,7 @@ export function selectHistoryWindow(
   let usedBytes = 0;
   let usedRows = 0;
   let userEntries = 0;
+  let countedTurns = 0;
   /** A newer assistant entry of the turn being walked was already counted. */
   let aiNewerInTurn = false;
   /** A newer assistant entry of the window was already walked. */
@@ -494,8 +497,12 @@ export function selectHistoryWindow(
     usedRows += entryRows;
     startIndex = candidate.index;
     startBlockIndex = 0;
-    // The chat shows no row for an automated prompt (a wake, a report): only the byte budget bounds those.
-    if (entry.type === "user" && !(rowTarget?.chat && entryRows === 0) && ++userEntries >= safeTurns) break;
+    if (entry.type === "user") {
+      // SQLite derives the absolute user cursor from every prompt in the window,
+      // including wakes and reports that do not consume the chat's turn limit.
+      userEntries++;
+      if ((!rowTarget?.chat || entryRows > 0) && ++countedTurns >= safeTurns) break;
+    }
     if (rowTarget && usedRows >= rowTarget.rows) break;
   }
   // Newest first, restore the image payloads that still fit.

@@ -13,6 +13,7 @@ import {
   isValidHistoryViewport,
   OPENING_WINDOW_VIEWPORTS,
   pageDisplayHistory,
+  selectHistoryWindow,
   type DisplayHistoryPage,
   type HistoryViewport,
 } from "./history-pagination";
@@ -374,6 +375,31 @@ describe("viewport-sized opening windows", () => {
     const textRows = estimateBlockRows({ type: "text", text: answer }, viewport.cols) + estimateBlockRows({ type: "text", text: "Started." }, viewport.cols);
     // Metadata and its gap, the two texts, and one row per call however long its input.
     expect(estimateFoldedEntryRows(entry, viewport.cols, false)).toBe(2 + textRows + 2);
+  });
+
+  test("folded compaction markers never crowd the visible history out of an opening window", () => {
+    const marker: DisplayEntry = {
+      type: "system", text: "Context compacted",
+      metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 0, kind: "context_compaction_finished" },
+    };
+    const entries = [user("question"), ai("answer"), marker, marker];
+    const page = pageDisplayHistory(entries, 10, undefined, { viewport: { rows: 2, cols: 80, folded: true } });
+    expect(page.entries).toEqual(entries);
+    expect(estimateEntryRows(marker, 80)).toBeGreaterThan(0);
+  });
+
+  test("hidden prompts advance the absolute user cursor without consuming visible chat turns", () => {
+    const wake: DisplayEntry = {
+      type: "user", text: "[notification] Subagent completed",
+      metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 0, automation: { kind: "subagent_completion" } },
+    };
+    const entries = [user("older"), user("first"), wake, user("second"), wake];
+    const window = selectHistoryWindow(entries.map((entry, index) => ({ entry, index })).reverse(), 2, entries.length, 0, {
+      rowTarget: { rows: 100, cols: 80, folded: true, chat: true },
+    });
+    expect(window.startIndex).toBe(1);
+    expect(window.entries).toEqual(entries.slice(1));
+    expect(window.userEntries).toBe(4);
   });
 
   test("sizes an owner chat's window by what the chat shows: his messages, sent messages and replies to him", () => {

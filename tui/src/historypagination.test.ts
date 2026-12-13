@@ -5,6 +5,7 @@ import {
   beginOpeningFillHold,
   MAX_HISTORY_REQUEST_TURNS,
   OPENING_FILL_HOLD_MS,
+  olderHistoryDue,
   openingHistoryTurns,
   openingViewport,
   shouldHoldOpeningFrame,
@@ -119,6 +120,35 @@ describe("conversation history pagination", () => {
       beforeBlockIndex: 12,
       turns: 15,
     });
+  });
+
+  test("keeps paging through folded tools and compaction markers outside owner chat", () => {
+    const state = openedWindow(40, [{
+      type: "system", text: "Context compacted",
+      metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 0, kind: "context_compaction_finished" },
+    }]);
+    state.showAllMessages = true;
+    renderQuietly(state);
+    expect(state.layout.totalLines).toBe(0);
+    expect(olderHistoryDue(state)).toBe(true);
+    expect(beginOlderHistoryLoad(state, 15)?.beforeEntryIndex).toBe(400);
+    state.historyLoadingRequestId = "older";
+    handleEvent({
+      type: "conversation_history_loaded", reqId: "older", convId: "conv-1",
+      entries: [{
+        type: "ai", metadata: null, blocks: [
+          { type: "tool_call", toolCallId: "c", toolName: "Bash", input: {}, summary: "", elided: { entry: 399, block: 0 } },
+          { type: "tool_result", toolCallId: "c", toolName: "Bash", output: "", isError: false },
+        ],
+      }],
+      historyStartIndex: 399, historyStartUserIndex: 200, historyEndIndex: 400,
+      historyTotalEntries: 401, hasOlderHistory: true,
+    }, state, daemon);
+    renderQuietly(state);
+    expect(state.layout.totalLines).toBe(0);
+    expect(olderHistoryDue(state)).toBe(true);
+    expect(state.historyFillAwaitsLayout).toBe(false);
+    expect(beginOlderHistoryLoad(state, 15)?.beforeEntryIndex).toBe(399);
   });
 
   test("requests on demand when scrolling within half a viewport of the top", () => {
