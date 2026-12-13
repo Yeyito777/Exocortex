@@ -127,10 +127,13 @@ describe("the history cursor across an open", () => {
 });
 
 describe("day rows while older pages are still to come", () => {
-  const isTodayDivider = (row: string) => row.includes("─") && row.includes(formatDividerDate(Date.now()));
+  // Yesterday at noon: every message in the test falls on one day whatever the clock or time zone says now.
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const morning = startOfToday.getTime() - 12 * 3_600_000;
+  const isTodayDivider = (row: string) => row.includes("─") && row.includes(formatDividerDate(morning));
   test("the oldest loaded message gets no day row until the page before it shows where its day starts", () => {
     const state = chat();
-    const morning = Date.now() - 3_600_000;
     state.messages = [user("what's the balance?", morning), reply("About $2,319.", true, morning + 1_000)];
     state.historyHasOlder = true;
     state.historyStartIndex = 40;
