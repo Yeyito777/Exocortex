@@ -443,8 +443,10 @@ export function selectHistoryWindow(
   let aiNewerInTurn = false;
   /** A newer assistant entry of the window was already walked. */
   let aiNewerInWindow = false;
-  /** The turn being walked was stamped quiet (its newest assistant entry: ownerReply false). */
+  // As in planChat, a quiet stamp also hides unstamped work going
+  // backwards through automated prompts. An owner's prompt ends the run.
   let quietTurn = false;
+  let unstampedReply: DisplayEntry | undefined;
   for (const candidate of candidates) {
     // Elided whole, so block references stay absolute and the cut below sees elided sizes.
     const source = elide
@@ -464,7 +466,10 @@ export function selectHistoryWindow(
     }
     const rowsNeeded = rowTarget ? rowTarget.rows - usedRows : undefined;
     const overBytes = byteBudget !== undefined && usedBytes + bytes > byteBudget;
-    if (entry.type === "ai" && !aiNewerInTurn) quietTurn = entry.metadata?.ownerReply === false;
+    if (rowTarget?.chat && entry.type === "ai" && !aiNewerInTurn) {
+      if (entry.metadata?.ownerReply !== undefined) quietTurn = !entry.metadata.ownerReply;
+      else if (quietTurn) unstampedReply = entry;
+    }
     const entryRows = !rowTarget ? 0
       : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn) + chatImageRows(entry, rowTarget)
       : rowTarget.folded ? estimateFoldedEntryRows(entry, rowTarget.cols, aiNewerInTurn, rowTarget.isOwnSubagent)
@@ -472,7 +477,13 @@ export function selectHistoryWindow(
     if (entry.type === "ai") aiNewerInTurn = true;
     else if (entry.type === "user") {
       aiNewerInTurn = false;
-      quietTurn = false;
+      if (rowTarget?.chat && entryRows > 0) {
+        // An unstamped answer to an owner still shows, even immediately
+        // before a quiet run. We only know its prompt now.
+        if (unstampedReply) usedRows += estimateFoldedEntryRows(unstampedReply, rowTarget.cols, false);
+        quietTurn = false;
+      }
+      unstampedReply = undefined;
     }
     if (overBytes || (entry.type === "ai" && rowsNeeded !== undefined && entryRows > rowsNeeded)) {
       if (entry.type !== "ai") {

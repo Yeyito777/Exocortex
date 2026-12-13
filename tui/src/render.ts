@@ -236,8 +236,16 @@ function buildDeferredHistorySuffix(
   let startMessageIndex = previousHistoryTurnStart(state, state.messages.length);
   let result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
 
+  // A chat may have hundreds of consecutive turns with no visible rows.
+  // Grow geometrically through them instead of laying out each suffix.
+  const chat = chatViewActive(state);
+  let batch = 1;
   while (startMessageIndex > 0 && result.lines.length < targetLines) {
-    const nextStartMessageIndex = previousHistoryTurnStart(state, startMessageIndex);
+    let nextStartMessageIndex = startMessageIndex;
+    for (let i = 0; i < batch && nextStartMessageIndex > 0; i++) {
+      nextStartMessageIndex = previousHistoryTurnStart(state, nextStartMessageIndex);
+    }
+    if (chat) batch *= 2;
     if (nextStartMessageIndex === startMessageIndex) break;
     startMessageIndex = nextStartMessageIndex;
     result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });

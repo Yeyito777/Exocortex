@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import * as conversation from "./conversation";
 import { beginConversationLoad } from "./events/conversations";
 import { handleEvent, type DaemonActions } from "./events";
 import { stripAnsi } from "./historycursor";
@@ -8,6 +9,8 @@ import {
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   openingBackfillTurns,
   needsOpeningBackfill,
+  MAX_HISTORY_REQUEST_TURNS,
+  olderHistoryPageTurns,
   olderHistoryDue,
   olderHistoryDueAfterLayout,
   openingFillHoldMs,
@@ -286,6 +289,44 @@ describe("remote conversation open frames", () => {
     handleEvent(open.loaded(CONV, [{ type: "system_instructions", text: INSTRUCTIONS }, ...shortTurns(1, "new")], true), state, daemon);
     open.paint();
     expect(needsOpeningBackfill(state, false, false)).toBe(true);
+  });
+
+  test("a sparse chat paints the latest reply without a layout per hidden turn or a speculative page", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.sidebar.conversations[0]!.ownerChat = true;
+    state.showAllMessages = state.showTurnWork = state.showToolOutput = false;
+    open.click();
+    const entries = shortTurns(12, "visible");
+    const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
+    for (let i = 0; i < 200; i++) {
+      entries.push(
+        { type: "user", text: "[notification] Subagent completed", metadata: { ...meta, automation: { kind: "subagent_completion" } } },
+        { type: "ai", blocks: [{ type: "text", text: "internal" }], metadata: { ...meta, ownerReply: false } },
+      );
+    }
+    handleEvent(open.loaded(CONV, entries, true), state, daemon);
+    beginOpeningFillHold(state);
+    // A complete layout per hidden turn was quadratic. Count layouts
+    // instead of using a machine-dependent elapsed time.
+    const layout = spyOn(conversation, "buildMessageLines");
+    try {
+      expect(open.paint()).toBe(true);
+      expect(layout.mock.calls.length).toBeGreaterThan(0);
+      expect(layout.mock.calls.length).toBeLessThanOrEqual(12);
+    } finally {
+      layout.mockRestore();
+    }
+    expect(visibleHistory(state).join(" ")).toContain("visible answer 11");
+    expect(visibleHistory(state).join(" ")).not.toContain("internal");
+    expect(olderHistoryDue(state)).toBe(false);
+    state.scrollOffset = 5;
+    expect(olderHistoryDue(state)).toBe(true);
+    expect(olderHistoryPageTurns(state)).toBe(MAX_HISTORY_REQUEST_TURNS);
+    state.scrollOffset = 0;
+    state.showAllMessages = true;
+    open.paint();
+    expect(visibleHistory(state).join(" ")).toContain("internal");
   });
 
   test("a refresh cut inside the newest turn refills after layout without waiting for a key", () => {

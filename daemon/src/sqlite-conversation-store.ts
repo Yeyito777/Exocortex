@@ -3282,7 +3282,10 @@ export class SqliteConversationStore implements ConversationRepository {
     const usersBeforeEnd = (lastUser?.user_index ?? -1) + 1;
     const safeTurns = Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
     const startUserIndex = Math.max(0, usersBeforeEnd - safeTurns);
-    const startIndex = usersBeforeEnd > 0
+    const limits = pageWindowLimits(windowOptions);
+    // The covering index counts automated prompts, too. In chat, let the lazy
+    // reader stop at the visible turn, row or byte limit instead.
+    const startIndex = !limits.rowTarget?.chat && usersBeforeEnd > 0
       ? this.db.query<{ entry_index: number }, [string, number]>(`
           SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND user_index=? LIMIT 1
         `).get(id, startUserIndex)?.entry_index ?? 0
@@ -3294,7 +3297,7 @@ export class SqliteConversationStore implements ConversationRepository {
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
     `).all(id).map((entry) => this.verifiedDisplay(entry));
     let window: HistoryWindow;
-    if (windowOptions.byteBudget === undefined && endBlockIndex === 0) {
+    if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
       const selected = this.db.query<ProjectionRow, [string, number, number]>(`
         SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
         ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
@@ -3321,7 +3324,7 @@ export class SqliteConversationStore implements ConversationRepository {
         }
         if (expected >= startIndex) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
       };
-      window = selectHistoryWindow(candidates(), turns, endIndex, endBlockIndex, pageWindowLimits(windowOptions));
+      window = selectHistoryWindow(candidates(), turns, endIndex, endBlockIndex, limits);
     }
     const { entries } = window;
     return {

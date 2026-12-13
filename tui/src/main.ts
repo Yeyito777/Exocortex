@@ -1047,8 +1047,9 @@ function onDaemonEvent(event: Event): void {
     let renderMs = renderImmediately();
     // Use a pushed page if present. A bottom-pinned chat asks only if it actually needs more rows.
     const pushedBackfill = event.convId === state.convId ? event.initialBackfillReqId : undefined;
+    const backfillTurns = !pushedBackfill && chatViewActive(state) ? olderHistoryPageTurns(state) : INITIAL_BUFFER_ADDITIONAL_TURNS;
     const initialBackfillRequested = needsOpeningBackfill(state, !!pushedBackfill, restoreWaitingForBackfill)
-      && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", pushedBackfill);
+      && requestOlderHistory(backfillTurns, "initial-backfill", pushedBackfill);
     // Folded views outside chat can prefetch a screen for Ctrl+I.
     if (event.convId === state.convId) prefetchBottomScreen(state, daemon);
     if (initialBackfillRequested) {

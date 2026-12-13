@@ -35,7 +35,7 @@ import {
   pagedUserFingerprintMatches,
 } from "./message-fingerprint";
 import { buildDisplayData } from "./display";
-import { pageWindowLimits, selectHistoryWindow, type HistoryWindowOptions } from "./history-pagination";
+import { pageWindowLimits, selectHistoryWindow, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import { summarizeTool } from "./tools/registry";
 
 export {
@@ -450,7 +450,6 @@ function lowerBound(values: number[], target: number): number {
 
 function pageBounds(manifest: DisplayPageManifest, turns: number, beforeEntryIndex?: number): {
   startIndex: number;
-  startUserIndex: number;
   endIndex: number;
 } {
   const endIndex = Math.max(0, Math.min(
@@ -463,32 +462,37 @@ function pageBounds(manifest: DisplayPageManifest, turns: number, beforeEntryInd
   const startIndex = usersBeforeEnd > 0
     ? manifest.userEntryIndices[startUserIndex]
     : 0;
-  return { startIndex, startUserIndex, endIndex };
+  return { startIndex, endIndex };
 }
 
-function readHistoryRange(
+function* readHistoryRange(
   id: string,
   manifest: DisplayPageManifest,
   startIndex: number,
   endIndex: number,
-): DisplayEntry[] {
-  if (startIndex >= endIndex) return [];
-  const entries: DisplayEntry[] = [];
+): Generator<HistoryWindowCandidate> {
+  // Chat can skip many automated prompts. Read backwards one chunk at a
+  // time so selecting a window never requires materializing the prefix.
+  let expected = endIndex - 1;
   const buildDir = join(conversationStoreDir(id), manifest.buildId);
-  for (const descriptor of manifest.chunks) {
-    if (descriptor.endIndex <= startIndex || descriptor.startIndex >= endIndex) continue;
+  for (let i = manifest.chunks.length - 1; i >= 0; i--) {
+    const descriptor = manifest.chunks[i]!;
+    if (descriptor.endIndex <= startIndex) break;
+    if (descriptor.startIndex >= endIndex) continue;
     const chunk = JSON.parse(readFileSync(join(buildDir, descriptor.file), "utf8")) as DisplayPageChunkFile;
-    if (chunk.version !== STORE_VERSION || chunk.startIndex !== descriptor.startIndex || !Array.isArray(chunk.entries)) {
+    if (chunk.version !== STORE_VERSION || chunk.startIndex !== descriptor.startIndex || !Array.isArray(chunk.entries)
+        || chunk.entries.length !== descriptor.endIndex - descriptor.startIndex) {
       throw new Error(`Invalid display page chunk for ${id}: ${descriptor.file}`);
     }
     const from = Math.max(startIndex, descriptor.startIndex) - descriptor.startIndex;
     const to = Math.min(endIndex, descriptor.endIndex) - descriptor.startIndex;
-    entries.push(...chunk.entries.slice(from, to));
+    for (let offset = to - 1; offset >= from; offset--) {
+      const index = descriptor.startIndex + offset;
+      if (index !== expected--) throw new Error(`Non-contiguous display page range for ${id}`);
+      yield { index, entry: chunk.entries[offset]! };
+    }
   }
-  if (entries.length !== endIndex - startIndex) {
-    throw new Error(`Incomplete display page range for ${id}: ${entries.length}/${endIndex - startIndex}`);
-  }
-  return entries;
+  if (expected >= startIndex) throw new Error(`Incomplete display page range for ${id}`);
 }
 
 /** Read only the compact page files overlapping the requested user-turn range. */
@@ -508,17 +512,11 @@ export function loadDisplayPage(
       ? Math.max(0, Math.floor(windowOptions.beforeBlockIndex ?? 0))
       : 0;
     try {
-      const range = readHistoryRange(id, manifest, bounds.startIndex, endBlockIndex > 0 ? endIndex + 1 : endIndex);
-      const window = selectHistoryWindow(
-        range.map((entry, offset) => ({ index: bounds.startIndex + offset, entry })).reverse(),
-        turns,
-        endIndex,
-        endBlockIndex,
-        pageWindowLimits(windowOptions),
-      );
-      const { entries, startIndex, startBlockIndex } = window;
-      const startUserIndex = bounds.startUserIndex
-        + range.slice(0, startIndex - bounds.startIndex).filter((entry) => entry.type === "user").length;
+      const limits = pageWindowLimits(windowOptions);
+      const first = limits.rowTarget?.chat ? 0 : bounds.startIndex;
+      const range = readHistoryRange(id, manifest, first, endBlockIndex > 0 ? endIndex + 1 : endIndex);
+      const { entries, startIndex, startBlockIndex } = selectHistoryWindow(range, turns, endIndex, endBlockIndex, limits);
+      const startUserIndex = lowerBound(manifest.userEntryIndices, startIndex);
       return {
         convId: id,
         provider: manifest.provider,

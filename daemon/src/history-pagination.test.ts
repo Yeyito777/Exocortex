@@ -425,6 +425,19 @@ describe("viewport-sized opening windows", () => {
     expect(window.userEntries).toBe(4);
   });
 
+  test("a quiet run hides unstamped intermediate work up to the last owner turn", () => {
+    const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
+    const wake: DisplayEntry = { type: "user", text: "[notification] Subagent completed",
+      metadata: { ...meta, automation: { kind: "subagent_completion" } } };
+    const quiet: DisplayEntry = { type: "ai", blocks: [], metadata: { ...meta, ownerReply: false } };
+    const entries = [user("older"), ai("older reply"), user("question"), ai("answer"), wake, ai("work\n".repeat(100)), wake, quiet];
+    const viewport = { rows: 2, cols: 80, folded: true, chat: true };
+    const page = pageDisplayHistory(entries, 100, undefined, { viewport, byteBudget: 128 * 1024 });
+    // Both the owner's question and its legacy unstamped answer count.
+    expect(page.entries).toEqual(entries.slice(2));
+    expect(page.startUserIndex).toBe(1);
+  });
+
   test("chat counts one thumbnail strip per visible message before reading older work", () => {
     const image = { id: "image", width: 860, height: 540, sizeBytes: 42, mediaType: "image/png" as const };
     const sent: DisplayEntry = { type: "system", text: "result", metadata: { kind: "sent_message",

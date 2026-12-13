@@ -31,6 +31,28 @@ function fixture() {
   return conv;
 }
 
+test("chat seeks past automated prompts but stops reading at its visible turn limit", () => {
+  const conv = fixture();
+  conv.messages.push({ role: "user", content: "visible question", metadata: null });
+  for (let i = 0; i < 120; i++) {
+    conv.messages.push(
+      { role: "user", content: "[notification] Subagent completed",
+        metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 0, automation: { kind: "subagent_completion" } } },
+      { role: "assistant", content: "internal",
+        metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 1, ownerReply: false } },
+    );
+  }
+  store.save(conv);
+  // Anything before the visible question would fail verification if visited.
+  store.db.query("UPDATE display_entries SET payload_json='bad' WHERE conversation_id=? AND pinned=0 AND entry_index<60").run(conv.id);
+  const viewport = { rows: 20, cols: 80, folded: true, chat: true };
+  const open = (chat: boolean) => store.loadDisplayPage(conv.id, 1, undefined, { viewport: { ...viewport, chat }, byteBudget: 128 * 1024 })!;
+  const page = open(true);
+  expect(page).toMatchObject({ startIndex: 60, startUserIndex: 30, endIndex: 301, hasOlder: true });
+  expect(page.entries[0]).toMatchObject({ type: "user", text: "visible question" });
+  expect(open(false)).toMatchObject({ startIndex: 299, startUserIndex: 150 });
+});
+
 test("large display entries verify legacy checksums across UTF-16 boundaries on every open", () => {
   const conv = fixture();
   const chunkSize = 16 * 1024;

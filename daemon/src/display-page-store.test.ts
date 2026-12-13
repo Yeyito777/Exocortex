@@ -36,6 +36,25 @@ function projectionText(convId: string): string {
 }
 
 describe("display page store", () => {
+  test("chat crosses chunk boundaries to reach a visible prompt and preserves the user cursor", () => {
+    const convId = id("chat");
+    const conv = create(convId, "openai", "gpt-5.6-sol", "chat");
+    addTextTurn(convId, "older", "old reply");
+    addTextTurn(convId, "question", "answer");
+    for (let i = 0; i < 70; i++) {
+      conv.messages.push({ role: "user", content: "[notification] Subagent completed",
+        metadata: { startedAt: 1, endedAt: 2, model: "m", tokens: 0, automation: { kind: "subagent_completion" } } });
+    }
+    markDirty(convId);
+    flush(convId);
+    expect(writeDisplayProjection(conv)).toBe(true);
+    const viewport = { rows: 20, cols: 80, folded: true, chat: true };
+    const page = loadDisplayPage(convId, 1, undefined, { viewport, byteBudget: 128 * 1024 })!;
+    expect(page).toMatchObject({ startIndex: 2, startUserIndex: 1, endIndex: 74 });
+    expect(page.entries[0]).toMatchObject({ type: "user", text: "question" });
+    expect(loadDisplayPage(convId, 1, page.startIndex, { viewport })).toMatchObject({ startIndex: 0, endIndex: 2 });
+  });
+
   test("reads newest and older user-turn pages with bounded persisted payloads", () => {
     const convId = id("page");
     const conv = create(convId, "openai", "gpt-5.6-sol", "paged");

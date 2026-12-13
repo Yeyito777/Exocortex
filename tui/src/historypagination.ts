@@ -3,7 +3,7 @@ import { getViewStart } from "./chatscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
 import type { HistoryViewport } from "./protocol";
 import type { Message } from "./messages";
-import type { RenderState } from "./state";
+import { chatViewActive, type RenderState } from "./state";
 
 export const INITIAL_BUFFER_ADDITIONAL_TURNS = 10;
 export const OLDER_HISTORY_PAGE_TURNS = 15;
@@ -187,6 +187,10 @@ export function olderHistoryDueAfterLayout(state: RenderState): boolean {
 
 /** Turns for the next older page: enough to reach a saved position in one go where possible. */
 export function olderHistoryPageTurns(state: RenderState): number {
+  // The older-page protocol counts raw turns. If the byte-limited opening
+  // page was mostly hidden work, avoid many tiny sequential requests.
+  const rows = Math.max(state.layout.messageAreaHeight, state.layout.totalLines);
+  if (rows > 0 && state.messages.length > 2 * rows && chatViewActive(state)) return MAX_HISTORY_REQUEST_TURNS;
   const missing = conversationScrollRestoreMissingTurns(state);
   return Math.min(MAX_HISTORY_REQUEST_TURNS, Math.max(OLDER_HISTORY_PAGE_TURNS, missing));
 }
@@ -198,7 +202,10 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   // A saved position in older pages than were opened: fetch them before the first paint.
   if (conversationScrollRestoreMissingTurns(state) > 0) return true;
   if (!hasHistoryLayout(state)) return false;
-  const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight / 2));
+  // A byte-limited chat may cover the screen with a modest buffer. Save
+  // the extra round trip until the reader actually starts scrolling.
+  const bottomChat = state.scrollOffset === 0 && chatViewActive(state);
+  const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight / (bottomChat ? 4 : 2)));
   return getViewStart(state) - openingWindowLeadRows(state) <= thresholdRows;
 }
 
