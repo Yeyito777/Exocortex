@@ -112,6 +112,27 @@ describe("TUI SSH transport", () => {
     child.kill();
   });
 
+  test("retains a multi-megabyte opening snapshot split across SSH reads", async () => {
+    const child = new FakeProcess();
+    const page = Buffer.from(JSON.stringify({ type: "conversation_loaded", data: "a".repeat(3 * 1024 * 1024) }) + "\n");
+    child.stdin.on("data", chunk => {
+      const { reqId } = JSON.parse(chunk.toString());
+      for (let i = 0; i < page.length; i += 8192) child.stdout.write(page.subarray(i, i + 8192));
+      child.stdout.write(JSON.stringify({ type: "pong", reqId }) + "\n");
+    });
+    const connection = await probeSshProxy("whale", { spawnProcess: () => child }).promise;
+    expect(connection.bufferedStdout.equals(page)).toBe(true);
+    child.kill();
+  });
+
+  test("bounds even unfinished SSH probe output", async () => {
+    const child = new FakeProcess();
+    const probe = probeSshProxy("whale", { spawnProcess: () => child });
+    const chunk = Buffer.alloc(1024 * 1024, 65);
+    for (let i = 0; i < 33; i++) child.stdout.write(chunk);
+    await expect(probe.promise).rejects.toThrow("too much data");
+  });
+
   test("reports proxy stderr when the remote daemon cannot be reached", async () => {
     const child = new FakeProcess();
     const probe = probeSshProxy("missing", { spawnProcess: () => child });

@@ -8,8 +8,7 @@ import { spawn } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 
 const STDERR_LIMIT = 8 * 1024;
-const PROBE_OUTPUT_LIMIT = 1024 * 1024;
-/** Complete protocol lines kept from before the pong: a conversation's opening page fits easily. */
+/** Bound all pre-pong data, including an unfinished conversation snapshot. */
 const PROBE_RETAINED_LIMIT = 32 * 1024 * 1024;
 export const DEFAULT_SSH_PROBE_TIMEOUT_MS = 15_000;
 
@@ -140,7 +139,8 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
     }
 
     const reqId = `ssh_probe_${randomUUID()}`;
-    let stdout = Buffer.alloc(0);
+    const fragments: Buffer[] = [];
+    let stdout: Buffer = Buffer.alloc(0);
     /** Protocol lines answered ahead of the pong (preamble requests, broadcasts). */
     const retained: Buffer[] = [];
     let retainedBytes = 0;
@@ -151,17 +151,23 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
     const onStderr = (chunk: Buffer | string) => { stderr = appendSshStderr(stderr, chunk); };
     const onStdout = (chunk: Buffer | string) => {
       if (settled) return;
-      stdout = Buffer.concat([stdout, typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk]);
-      if (stdout.length > PROBE_OUTPUT_LIMIT) {
-        finish(new Error("remote daemon returned too much data before the probe response"));
-        return;
-      }
-      let newline: number;
-      // A newline byte never occurs inside a multibyte UTF-8 sequence.
-      while ((newline = stdout.indexOf(0x0a)) !== -1) {
-        const raw = stdout.subarray(0, newline + 1);
+      // Large opening snapshots span many SSH reads. Scan each byte once
+      // and join fragments only when the whole protocol line has arrived.
+      stdout = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      while (stdout.length) {
+        const newline = stdout.indexOf(0x0a);
+        const end = newline < 0 ? stdout.length : newline + 1;
+        retainedBytes += end;
+        if (retainedBytes > PROBE_RETAINED_LIMIT) {
+          finish(new Error("remote daemon returned too much data before the probe response"));
+          return;
+        }
+        fragments.push(stdout.subarray(0, end));
+        stdout = stdout.subarray(end);
+        if (newline < 0) return;
+        const raw = fragments.length === 1 ? fragments[0] : Buffer.concat(fragments);
+        fragments.length = 0;
         const line = raw.toString("utf8").trim();
-        stdout = stdout.subarray(newline + 1);
         if (!line) continue;
         try {
           const event = JSON.parse(line);
@@ -174,11 +180,6 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
           return;
         }
         retained.push(raw);
-        retainedBytes += raw.length;
-        if (retainedBytes > PROBE_RETAINED_LIMIT) {
-          finish(new Error("remote daemon returned too much data before the probe response"));
-          return;
-        }
       }
     };
     const onProcessError = (error: Error) => finish(new Error(`${error.message}${sshStderrSuffix(stderr)}`));
