@@ -556,18 +556,26 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         const title = chosenTitle ?? prompt.replace(/\s+/g, " ").split(" ").slice(0, 6).join(" ").slice(0, 60);
         // The six-word title names the conversation; the parent's Tasks entry shows more of the prompt.
         const taskLabel = subagentTaskLabel(prompt);
+        // Read the parent before the child exists: touching the parent prunes
+        // the cache, and a full cache would evict the new child mid-setup.
+        const parentSystemInstructions = convStore.getEffectiveSystemInstructions(parentId) ?? "";
         const child = convStore.create(convId, provider, model, title, effort, fastMode, folderIds.at(-1) ?? null);
-        child.subagentMaxDepth = childBudget;
-        convStore.setSubagentPolicy(convId, {
-          parentConversationId: parentId,
-          // Storage compatibility only; capabilities are no longer parent-selected.
-          allowEdits: true,
-          parentSystemInstructions: convStore.getEffectiveSystemInstructions(parentId) ?? "",
-          depth: childDepth,
-          ...(args.detach === true ? { detached: true } : {}),
-          taskLabel,
-        });
-        broadcastConversationUpdated(server, convId);
+        const unpinChild = convStore.pinConversationCache(convId);
+        try {
+          child.subagentMaxDepth = childBudget;
+          convStore.setSubagentPolicy(convId, {
+            parentConversationId: parentId,
+            // Storage compatibility only; capabilities are no longer parent-selected.
+            allowEdits: true,
+            parentSystemInstructions,
+            depth: childDepth,
+            ...(args.detach === true ? { detached: true } : {}),
+            taskLabel,
+          });
+          broadcastConversationUpdated(server, convId);
+        } finally {
+          unpinChild();
+        }
         // The row itself arrived with conversation_updated; the folders may be new.
         if (folderIds.length > 0) broadcastFolderUpserts(server, new Set(folderIds));
         const startedAt = Date.now();

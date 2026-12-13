@@ -113,6 +113,27 @@ describe("minimal native exo", () => {
     expect(h.completeParentNotification).toHaveBeenCalledTimes(3);
     expect(getConversationActivityCounts(p.id).subagentCount).toBe(0);
   });
+  test("a child keeps its parent link and depth when the conversation cache is under pressure", async () => {
+    // Dec 12: a full cache evicted the just-created child while the spawn read
+    // the parent's instructions, so it started with no parent and no depth.
+    const p = parent("anthropic");
+    const h = harness();
+    conversations.conversationCacheInternalsForTest.setLimits({ maxEntries: 1, maxFileBytes: Number.MAX_SAFE_INTEGER });
+    try {
+      const result = await h.runtime.execute({ subagent: "Inspect the specified file" }, p.id);
+      expect(result.isError).toBe(false);
+      const childId = JSON.parse(result.output).conversation_id;
+      ids.add(childId);
+      conversations.conversationCacheInternalsForTest.resetLimits();
+      const child = conversations.get(childId)!;
+      expect(child.subagentPolicy?.parentConversationId).toBe(p.id);
+      expect(child.subagentPolicy?.depth).toBe(1);
+      expect(child.subagentMaxDepth).toBe(maxSubagentDepth() - 1);
+    } finally {
+      conversations.conversationCacheInternalsForTest.resetLimits();
+    }
+    await settle();
+  });
   test("Claude parents default to Opus at high effort; either family is selectable with an effort", async () => {
     const claude = getProvider("anthropic")!.models.map(model => model.id);
     const openai = getProvider("openai")!.models.map(model => model.id);
