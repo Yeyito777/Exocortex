@@ -1082,7 +1082,24 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   private displayHash(row: { pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string }) {
-    return integritySha(JSON.stringify([row.pinned, row.entry_index, row.user_index, row.type, row.payload_json]));
+    const payload = row.payload_json;
+    const chunkSize = 16 * 1024;
+    if (typeof payload !== "string" || payload.length <= chunkSize) {
+      return integritySha(JSON.stringify([row.pinned, row.entry_index, row.user_index, row.type, payload]));
+    }
+    // Hash the same JSON array without allocating a second escaped copy of a
+    // multi-megabyte tool input. JSON string escaping is local to each code
+    // point, so never split a surrogate pair between chunks.
+    const hash = new Bun.SHA256();
+    hash.update(JSON.stringify([row.pinned, row.entry_index, row.user_index, row.type]).slice(0, -1) + ',"');
+    for (let start = 0; start < payload.length;) {
+      let end = start + chunkSize;
+      const last = payload.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) end--;
+      hash.update(JSON.stringify(payload.slice(start, end)).slice(1, -1));
+      start = end;
+    }
+    return hash.update('"]').digest("hex");
   }
 
   private verifiedDisplay(row: { pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null }) {

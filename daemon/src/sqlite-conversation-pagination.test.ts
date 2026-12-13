@@ -2,6 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { integritySha } from "./checkpoint-tail-integrity";
 import { createConversation } from "./messages";
 import type { DisplayEntry } from "./display";
 import { pageDisplayHistory } from "./history-pagination";
@@ -29,6 +30,25 @@ function fixture() {
   store.save(conv);
   return conv;
 }
+
+test("large display entries verify legacy checksums across UTF-16 boundaries on every open", () => {
+  const conv = fixture();
+  const chunkSize = 16 * 1024;
+  const prefix = '{"type":"ai","blocks":[{"type":"text","text":"';
+  const text = "a".repeat(chunkSize - prefix.length - 1) + '🌎 "quoted" \\ newline\n' + "字".repeat(chunkSize * 2);
+  const entry: DisplayEntry = { type: "ai", blocks: [{ type: "text", text }], metadata: null };
+  const payload = JSON.stringify(entry);
+  expect(payload.indexOf("🌎")).toBe(chunkSize - 1);
+  const index = store.loadDisplayPage(conv.id, 1)!.endIndex - 1;
+  const update = store.db.query("UPDATE display_entries SET payload_json=? WHERE conversation_id=? AND pinned=0 AND entry_index=?");
+  update.run(payload, conv.id, index);
+  store.db.query("UPDATE display_integrity SET payload_hash=? WHERE conversation_id=? AND pinned=0 AND entry_index=?")
+    .run(integritySha(JSON.stringify([0, index, null, "ai", payload])), conv.id, index);
+  const open = () => store.loadDisplayPage(conv.id, 1, undefined, { byteBudget: 128 * 1024, elideFoldedWork: true });
+  expect(open()!.entries.at(-1)).toEqual(entry);
+  update.run(payload.replace(/字(?=")/, "文"), conv.id, index);
+  expect(open).toThrow("projection checksum");
+});
 
 test("opening and backfilling seek the covering user index, not the payload-bearing history", () => {
   const conv = fixture();
