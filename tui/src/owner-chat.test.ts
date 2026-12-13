@@ -1850,6 +1850,34 @@ describe("message groups", () => {
   const rowOf = (all: string[], text: string) => all.findIndex(row => row.includes(text));
   afterEach(() => setSystemTime());
 
+  test("a queued reply has the same group and date before and after delivery", () => {
+    const midnight = new Date(2026, 11, 12).getTime();
+    setSystemTime(new Date(midnight + min));
+    const state = chatState();
+    const quote = { id: "s7k2q", author: "agent" as const, excerpt: "Which date?", at: midnight - 3 * min };
+    state.messages.push(sentAt(quote.excerpt, quote.at, { id: quote.id }), said("First message", midnight - 2 * min));
+    state.queuedMessages.push({ id: "q", convId: state.convId!, text: "Tomorrow", timing: "next-turn", source: "daemon", createdAt: midnight - min, replyTo: quote.id });
+    const waiting = lines(state);
+    state.queuedMessages = [];
+    state.messages.push(said("Tomorrow", midnight + min, { replyTo: quote, queueEntryId: "q", queuedAt: midnight - min }));
+    expect(waiting).toEqual(lines(state));
+  });
+
+  test("loading an older owner prompt refreshes durations below intervening reports", () => {
+    const state = chatState();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 100;
+    const ready = reply("Ready.", true, base);
+    ready.metadata!.endedAt = base + 4 * min;
+    state.messages.push(said("newer question", base + 2 * min), reply("working", undefined, base), at(wake("report"), base + 3 * min), ready,
+      said("next", base + 6 * min), reply("ok", true, base + 6 * min), said("last", base + 8 * min), reply("done", true, base + 8 * min));
+    expect(lines(state).some(row => row.includes("| 2m 0s |"))).toBe(true);
+    state.messages.unshift(said("earlier question", base));
+    const fresh = { ...state, messages: [...state.messages] };
+    expect(lines(state)).toEqual(lines(fresh));
+    expect(lines(state).some(row => row.includes("| 4m 0s |"))).toBe(true);
+  });
+
   test("his messages in succession stack with no blank row between them, each its own bubble", () => {
     setSystemTime(new Date(base + 30 * min));
     const state = chatState();
@@ -2417,6 +2445,54 @@ describe("chat order: his queued messages before what the agent sent after them"
     const shown = rows(state);
     const agent = shown.findIndex(row => row.includes("On it:"));
     expect(shown[agent + 1]).toMatch(/\| 50s \|/);
+  });
+
+  test("a loaded delivery supersedes its queue shadow and older repeated deliveries", () => {
+    const state = chatState();
+    const prompt = "check this screenshot";
+    state.queuedMessages.push({ id: "q-aa111", convId: state.convId!, text: prompt, timing: "next-turn", source: "daemon", createdAt: T });
+    const count = () => rows(state).filter(row => row.includes(prompt)).length;
+    expect(count()).toBe(1);
+    state.messages.push(delivered(prompt, "aa111", T, T + 1000));
+    expect(count()).toBe(1);
+    state.messages.unshift(delivered(prompt, "aa111", T, T + 500));
+    expect(count()).toBe(1);
+    // The same text sent intentionally with another id still shows.
+    state.messages.push(delivered(prompt, "bb222", T + 2000, T + 3000));
+    expect(count()).toBe(2);
+    expect(state.messages).toHaveLength(3);
+    state.queuedMessages = [];
+    state.showTurnWork = true;
+    expect(count()).toBe(3);
+  });
+
+  test("partly delivering a batch keeps each bubble and the later send in place", () => {
+    const state = chatState();
+    state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000));
+    state.pendingAI = createPendingAI(T, MODEL);
+    for (const text of ["first follow-up", "second follow-up"]) {
+      state.queuedMessages.push({ id: text, convId: state.convId!, text, timing: "next-turn", source: "daemon", createdAt: T + 10_000 });
+    }
+    const visible = () => rows(state).map(row => row.trim()).filter(row => /follow-up|Progress update/.test(row));
+    const expected = ["first follow-up", "second follow-up", "Progress update"];
+    expect(visible()).toEqual(expected);
+    for (const id of ["a1111", "a2222"]) {
+      const entry = state.queuedMessages.shift()!;
+      state.messages.push(delivered(entry.text, id, entry.createdAt!, T + 30_000));
+      expect(visible()).toEqual(expected);
+    }
+  });
+
+  test("a hidden report cannot move an agent send above a queued follow-up", () => {
+    const state = chatState();
+    state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000), at(wake("report"), T + 30_000));
+    state.pendingAI = createPendingAI(T, MODEL);
+    state.queuedMessages.push({ id: "q", convId: state.convId!, text: "my follow-up", timing: "next-turn", source: "daemon", createdAt: T + 10_000 });
+    const waiting = order(state, ["my follow-up", "Progress update"]);
+    state.queuedMessages = [];
+    state.messages.push(delivered("my follow-up", "b2c3d", T + 10_000, T + 40_000));
+    expect(waiting).toEqual(order(state, ["my follow-up", "Progress update"]));
+    expect(waiting[0]).toBeLessThan(waiting[1]!);
   });
 
   test("live: a send after his queued message waits below its bubble, and stays there once the turn takes it", () => {

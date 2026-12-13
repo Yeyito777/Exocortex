@@ -41,6 +41,7 @@ export function chatDisplayOrder(messages: readonly Message[], start: number, pl
     const msg = messages[index]!;
     const sentAt = msg.metadata?.queuedAt;
     if (msg.role !== "user" || sentAt === undefined || !isOwnerPrompt(msg.text, msg.metadata)) continue;
+    if (plan.messages[index - start]?.kind === "hidden") continue;
     const at = (slot: number) => order ? order[slot - start]! : slot;
     // Moves so far only reorder slots before this one: it is still in its own.
     let target = index;
@@ -62,17 +63,22 @@ export function chatDisplayOrder(messages: readonly Message[], start: number, pl
 }
 
 /**
- * The agent's messages to him that wait for his queued ones (live): those
- * after the transcript's last prompt, sent after the oldest of his queued
- * messages. The chat shows them after his queued bubbles, by time, as it will
- * once the turn takes them (chatDisplayOrder).
+ * Stored indices of sends that belong among the queued bubbles. Walk the
+ * displayed slots: earlier delivered prompts may already have moved above
+ * a send. Use the same barriers as chatDisplayOrder so delivery cannot
+ * make a bubble jump across a hidden report or a visible error.
  */
-export function sendsAfterQueued(messages: readonly Message[], start: number, queuedSince: number): number[] {
+export function sendsAfterQueued(
+  messages: readonly Message[], start: number, queuedSince: number, plan: HistoryPlan, order: readonly number[] | null,
+): number[] {
   const out: number[] = [];
-  for (let index = messages.length - 1; index >= start; index--) {
+  for (let slot = messages.length - 1; slot >= start; slot--) {
+    const index = order?.[slot - start] ?? slot;
     const msg = messages[index]!;
-    if (msg.role === "user") break;
-    if (agentSend(msg) && (msg.metadata?.startedAt ?? -Infinity) > queuedSince) out.push(index);
+    if (agentSend(msg)) {
+      if ((msg.metadata?.startedAt ?? -Infinity) <= queuedSince) break;
+      out.push(index);
+    } else if (!showsNothing(msg, plan.messages[index - start])) break;
   }
   return out.reverse();
 }

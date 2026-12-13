@@ -655,7 +655,7 @@ export function chatGroups(
       continue;
     }
     roles.push(state.daemonLinkDown && qm.optimistic ? { kind: "break" } : {
-      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: false, quote: qm.replyTo ?? null,
+      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: Boolean(qm.replyTo), quote: qm.replyTo ?? null,
     });
   }
 
@@ -1281,13 +1281,29 @@ export function buildMessageLines(
     chat: chatView,
     startsTranscript: !state.historyHasOlder,
   });
+  // A reconnect can load a delivered prompt before the queue snapshot
+  // catches up. Older Codex histories can also contain multiple deliveries
+  // of the same entry. Keep transcript indices intact for paging and undo.
+  const delivered = new Set<string>();
+  if (chatView) {
+    for (let index = startMessageIndex; index < messageCount; index++) {
+      const msg = stored[index]!;
+      if (msg.role !== "user" || !msg.metadata?.queueEntryId) continue;
+      const id = msg.metadata.queueEntryId;
+      if (delivered.has(id)) {
+        storedPlan.messages[index - startMessageIndex] = { kind: "hidden", spacer: false };
+        storedPlan.signatures[index - startMessageIndex] = "hd";
+      }
+      delivered.add(id);
+    }
+  }
   // Queued messages — dimmed user bubbles with timing label (after pendingAI)
   // Folded history hides queued notifications too: only prompts (the owner's own,
   // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
   // The chat view shows only his own, as sent (docs/owner-chat.md): a plain bubble
   // right after his last one, above the Working row, where it stays once delivered.
   const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
-    ? ownerWords(qm.text, qm.automation)
+    ? (!qm.id || !delivered.has(qm.id)) && ownerWords(qm.text, qm.automation)
     : !collapse
       || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
       || ownerWords(qm.text, qm.automation);
@@ -1302,7 +1318,7 @@ export function buildMessageLines(
   // read the stored transcript at the message's own index (storedIndex).
   const order = chatView ? chatDisplayOrder(stored, startMessageIndex, storedPlan) : null;
   const oldestQueuedAt = chatView ? Math.min(...queued.map(qm => qm.createdAt ?? Infinity)) : Infinity;
-  const afterQueued = Number.isFinite(oldestQueuedAt) ? sendsAfterQueued(stored, startMessageIndex, oldestQueuedAt) : [];
+  const afterQueued = Number.isFinite(oldestQueuedAt) ? sendsAfterQueued(stored, startMessageIndex, oldestQueuedAt, storedPlan, order) : [];
   let messages = stored;
   let plan = storedPlan;
   if (order || afterQueued.length > 0) {
@@ -1316,10 +1332,11 @@ export function buildMessageLines(
         planSignatures[slot] = storedPlan.signatures[index - startMessageIndex]!;
       });
     }
-    // Sent after his queued messages: shown after their bubbles instead (none crossed a move).
+    // Hide the displayed slots of sends that now belong in the queued tail.
     for (const index of afterQueued) {
-      plans[index - startMessageIndex] = { kind: "hidden", spacer: false };
-      planSignatures[index - startMessageIndex] = "hq";
+      const slot = order ? order.indexOf(index) : index - startMessageIndex;
+      plans[slot] = { kind: "hidden", spacer: false };
+      planSignatures[slot] = "hq";
     }
     plan = { ...storedPlan, messages: plans, signatures: planSignatures };
   }
@@ -1461,6 +1478,16 @@ export function buildMessageLines(
       let suffixStart = messageCount;
       while (suffixStart > s && suffixStart - 1 - shift >= s && sameAsCached(suffixStart - 1, suffixStart - 1 - shift)) suffixStart--;
       let boundary = Math.max(suffixStart, s) + 1;
+      // Chat durations read back past intermediate prompts until the
+      // previous reply stamp. A prepend can change those durations even
+      // when every row below a prompt still has the same source objects.
+      if (chatView && suffixStart > s) {
+        while (boundary <= messageCount) {
+          const msg = messages[boundary - 1]!;
+          if (msg.role === "assistant" && msg.metadata?.ownerReply !== undefined) break;
+          boundary++;
+        }
+      }
       while (boundary <= messageCount && !isSegmentBoundary(messages[boundary - 1])) boundary++;
       const lastDirty = Math.max(-1, ...dirty.filter(index => index < messageCount));
       // A user message (or notification) right after the boundary shares the boundary's bottom margin, so it
@@ -1815,8 +1842,8 @@ export function buildMessageLines(
   const pushSentBubble = (qm: (typeof queued)[number], queuedIndex: number) => {
     const grouped = groups?.queued[queuedIndex];
     if (!followsBubble() && !grouped?.prev) pushLine("", qm, "user_margin_top");
-    // Not in the history yet: sent today, for the day rows.
-    pendingDay = { key: localDayKey(now), at: now };
+    const at = qm.createdAt ?? now;
+    pendingDay = { key: localDayKey(at), at };
     const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
     const text = relayed === null ? qm.text : relayBubbleText(relayed);
     const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
