@@ -57,6 +57,8 @@ export interface CodexStreamState {
   streamed: Map<string, string>;
   openToolUses: Set<string>;
   toolNames: Map<string, string>;
+  /** Commands whose process can outlive the request that started it. */
+  unifiedCommands: Set<string>;
   /** Partial command output, by item. */
   commandOutput: Map<string, string>;
   /** Host tool results Exocortex produced, by call id, for the item that closes them. */
@@ -112,6 +114,7 @@ export function createCodexStreamState(callbacks: StreamCallbacks, options: Code
     streamed: new Map(),
     openToolUses: new Set(),
     toolNames: new Map(),
+    unifiedCommands: new Set(),
     commandOutput: new Map(),
     hostResults: new Map(),
     usage: { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, requests: 0 },
@@ -415,6 +418,7 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
     return;
   }
   noteRequestOutput(state);
+  if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.unifiedCommands.add(id);
   openTool(state, id, call.name, call.input);
 }
 
@@ -438,6 +442,16 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
   const call = codexToolCall(item);
   if (!call) {
     state.callbacks.onActivity?.();
+    return;
+  }
+  if (state.unifiedCommands.delete(id) && !state.openToolUses.has(id)) {
+    // The launch already has a result in a committed round. Keep the
+    // eventual exit and its output paired separately in replay history.
+    const completionId = id + "-completion";
+    const result = codexToolResult(item, state);
+    state.commandOutput.delete(id);
+    openTool(state, completionId, "command_completion", { commandId: id, cmd: commandOf(item) });
+    closeTool(state, completionId, result.output, result.isError);
     return;
   }
   if (!state.toolNames.has(id)) openTool(state, id, call.name, call.input);
@@ -553,6 +567,14 @@ export function commitInterruptedTurn(state: CodexStreamState): void {
  */
 export function noteQueuedInputTaken(state: CodexStreamState): void {
   flushPending(state);
+  // A userMessage means Codex has advanced to another model request.
+  // Unified exec processes still open at this point have yielded and can
+  // run indefinitely (e.g. a dev server). Leave the process itself alone.
+  for (const id of state.unifiedCommands) {
+    if (!state.openToolUses.has(id)) continue;
+    const partial = state.commandOutput.get(id) ?? "";
+    closeTool(state, id, partial + (partial && !partial.endsWith("\n") ? "\n" : "") + "[Command continues in the background.]", false);
+  }
   if (state.openToolUses.size === 0 && state.messages.length > 0) commitRound(state);
 }
 

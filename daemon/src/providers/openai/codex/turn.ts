@@ -246,7 +246,9 @@ async function runTurn(
 
   // Queued input steered into the turn, by its queue id, until Codex takes it in.
   const steered = new Map<string, QueuedInput>();
-  const steerFailed = new Set<string>();
+  // Acknowledgement can precede durable dequeue. Queue observers fire for
+  // other conversations too, so reserve each id for this entire turn.
+  const submitted = new Set<string>();
   /** Notifications held while a taken queued message is committed. */
   let backlog: { method: string; params: Json }[] | null = null;
   let lastError: Json | null = null;
@@ -366,14 +368,14 @@ async function runTurn(
     const source = options.queuedInput;
     if (!source || !turnId || state.done) return;
     for (const queued of source.pending()) {
-      if (steered.has(queued.id) || steerFailed.has(queued.id)) continue;
+      if (submitted.has(queued.id)) continue;
       const steerInput: CodexUserInput[] = queuedCodexInput(queued.text, queued.images ?? []);
       if (steerInput.length === 0) continue;
+      submitted.add(queued.id);
       steered.set(queued.id, queued);
       server.request("turn/steer", { threadId, expectedTurnId: turnId, clientUserMessageId: queued.id, input: steerInput }).catch((error) => {
         // The turn is ending: the message stays queued for the next turn.
         steered.delete(queued.id);
-        steerFailed.add(queued.id);
         log("info", `codex: could not steer a queued message into ${convId}'s turn (${error instanceof Error ? error.message : error}); it waits for the next turn`);
       });
     }

@@ -82,7 +82,10 @@ app-server protocol changes between them are additive).
 - **Effort**: `ultra` is plain `max` (or `xhigh` on models without `max`). Fast
   and ultrafast map to Codex's service tiers.
 - **Steering**: a message queued during a turn is steered into it at the next
-  boundary. While tools are still open it waits for that round to close.
+  boundary. Each queue ID is sent at most once per turn. When Codex takes
+  a message, running unified exec commands are recorded as backgrounded
+  and their eventual exit is recorded separately. Other open tools still
+  finish their round before the message joins history.
 - **Abort** interrupts the turn and kills its background terminals. What
   streamed so far is kept, and the next turn continues the same thread.
 - **Costs** are counted per model request from Codex's token reports, at

@@ -79,6 +79,7 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("item/agentMessage/delta", { threadId, turnId, itemId: "m1", delta: " on it." });
   item("item/completed", threadId, turnId, { type: "agentMessage", id: "m1", text: "Working on it.", phase: "commentary" });
   const command = { type: "commandExecution", id: "c1", command: "/bin/zsh -lc 'echo hi'", cwd: "/work", commandActions: [{ type: "unknown", command: "echo hi" }], aggregatedOutput: null, exitCode: null, status: "inProgress" };
+  if (scenario === "background-steer") Object.assign(command, { source: "unifiedExecStartup", processId: "123" });
   item("item/started", threadId, turnId, command);
   if (scenario === "hang") {
     await waitFor("turn/interrupt");
@@ -86,11 +87,14 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
     notify("turn/completed", { threadId, turn: { id: turnId, status: "interrupted", error: null } });
     return;
   }
-  if (scenario === "steer") {
+  if (scenario === "steer" || scenario === "background-steer") {
     notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: "c1", delta: "hi\n" });
     usage(threadId, turnId, 1000, 0, 20);
     const steer = await waitFor("turn/steer");
     item("item/started", threadId, turnId, { type: "userMessage", id: "u2", clientId: steer.clientUserMessageId, content: steer.input });
+    if (scenario === "background-steer") {
+      item("item/completed", threadId, turnId, { type: "agentMessage", id: "progress", text: "Still running." });
+    }
     item("item/completed", threadId, turnId, { ...command, status: "completed", aggregatedOutput: "hi\n", exitCode: 0 });
     usage(threadId, turnId, 1100, 1000, 10);
     const text = (steer.input as Json[]).map(part => String(part.text ?? "")).join(" ");

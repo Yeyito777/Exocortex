@@ -386,6 +386,31 @@ describe("Codex turns on the app-server", () => {
     expect(result.text).toContain("BANANA");
   }, 10_000);
 
+  test("an image steer is taken once before a background server exits, even on queue changes", async () => {
+    useFakeServer("background-steer");
+    const queued: QueuedInput = { id: "screen", text: "this one", images: [{ mediaType: "image/png", base64: "YQ==", sizeBytes: 1 }] };
+    const rounds: ProviderRound[] = [];
+    const events: string[] = [];
+    let changed = () => {};
+    await runCodexTurn("conv-bg", [{ role: "user", content: "start" }], "gpt-6.3-astra", turnCallbacks(rounds, {
+      onText: text => { if (text === "Still running.") events.push("progress"); },
+      onQueuedInput: async inputs => {
+        events.push(...inputs.map(input => input.id));
+        changed(); // Another conversation changed the queue before persistence.
+        return inputs.map(input => ({ role: "user", content: input.text }));
+      },
+    }), {
+      tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+      queuedInput: { pending: () => [queued], subscribe: listener => { changed = listener; return () => {}; } },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    const steers = requests().filter(r => r.method === "turn/steer");
+    expect(steers).toHaveLength(1);
+    expect(steers[0].params.input).toContainEqual({ type: "image", url: "data:image/png;base64,YQ==" });
+    expect(events).toEqual(["screen", "progress"]);
+    expect(rounds[0].messages[1].content).toMatchObject([{ content: "hi\n[Command continues in the background.]" }]);
+    expect(rounds[1].messages[1].content).toMatchObject([{ tool_use_id: "c1-completion", content: "hi\n" }]);
+  }, 5000);
+
   test("aborting interrupts the turn, stops its commands and keeps what it did", async () => {
     useFakeServer("hang");
     const rounds: ProviderRound[] = [];

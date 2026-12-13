@@ -1987,12 +1987,17 @@ async function orchestrateAdmittedAssistantTurn(
       const drained = (taken
         ? taken.map(takenQueueEntry)
         : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn" && joinsTurn(message)))
-        .filter(message => !claimedQueueIds.has(message.id));
+        .filter(message => {
+          // Claim during selection so a repeated ID in one batch also
+          // counts as already taken, just like overlapping callbacks.
+          if (claimedQueueIds.has(message.id)) return false;
+          claimedQueueIds.add(message.id);
+          return true;
+        });
       if (taken && drained.length < taken.length) {
         log("warn", `orchestrator: ${convId}: provider took ${taken.length - drained.length} queued message(s) already in the turn; not injecting again`);
       }
       if (drained.length === 0) return [];
-      for (const qm of drained) claimedQueueIds.add(qm.id);
       const release = () => { for (const qm of drained) claimedQueueIds.delete(qm.id); };
 
       hadNextTurnInjections = true;

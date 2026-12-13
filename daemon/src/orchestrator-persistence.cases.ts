@@ -758,8 +758,8 @@ describe("instant steering", () => {
           outputTokens: 1,
         });
         const [input] = queued.pending();
-        // Taken in twice: once while the first take is still being committed, once after.
-        const [first, overlapping] = await Promise.all([streamCallbacks.onQueuedInput!([input!]), streamCallbacks.onQueuedInput!([input!])]);
+        // Repeated in one batch, in an overlapping callback and after commit.
+        const [first, overlapping] = await Promise.all([streamCallbacks.onQueuedInput!([input!, input!]), streamCallbacks.onQueuedInput!([input!])]);
         expect(first).toMatchObject([{ role: "user", content: input!.text }]);
         expect(overlapping).toEqual([]);
         expect(await streamCallbacks.onQueuedInput!([input!])).toEqual([]);
