@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { handleEvent, type DaemonActions } from "./events";
 import { createInitialState, isProvisionalStale, isStaleCopyMarked, noteConversationOpenRequest, STALE_COPY_MARK_DELAY_MS, type RenderState } from "./state";
+import { beginConversationLoad } from "./events/conversations";
 import { prepareConversationOpen } from "./conversationscroll";
 import { beginProvisionalOpen, cachedOpenEvents, liveCatchup, noteProvisionalPlacement, reconcileProvisionalOpen } from "./cachedopen";
 import type { ConversationSummary } from "./messages";
@@ -69,6 +70,23 @@ describe("opening a conversation from its cached copy", () => {
     expect(state.model).toBe("gpt-5.5");
     expect(state.effort).toBe("low");
     expect(isProvisionalStale(state)).toBe(false);
+  });
+
+  test("a cached open supersedes another conversation's unfinished remote placeholder", () => {
+    const state = createInitialState();
+    state.sidebar.conversations = [summary({ id: "prev" }), summary()];
+    beginConversationLoad(state, "prev", daemon);
+    noteConversationOpenRequest(state, "prev", "first");
+    prepareConversationOpen(state, "c");
+    noteConversationOpenRequest(state, "c", "open");
+    const { loaded, backfill } = cachedOpenEvents(cached, "open", summary());
+    beginProvisionalOpen(state, cached, "open", true, backfill!.reqId!);
+    handleEvent(loaded, state, daemon);
+    expect(state.convId).toBe("c");
+    expect(state.sidebar.selectedId).toBe("c");
+    expect(state.conversationLoading).toBeNull();
+    expect(texts(state)).toEqual(["u3", "a3", "u4", "a4"]);
+    expect(reconcileProvisionalOpen(state, answer("open")).kind).toBe("confirmed");
   });
 
   test("an answer matching the copy changes nothing on screen, only metadata", () => {
@@ -182,6 +200,22 @@ describe("opening a streaming conversation from its copy", () => {
     expect(state.pendingAI?.blocks.map(block => block.type)).toEqual(["thinking", "tool_call", "tool_result"]);
     expect((state.pendingAI?.blocks[0] as { text: string }).text).toBe("Reading the code closely");
     expect(state.messages).toBe(messages);
+  });
+
+  test("scrolling before the answer does not keep an ended cached response alive", () => {
+    const state = paintStreaming();
+    state.scrollOffset += 5;
+    const real = answer("open");
+    expect(reconcileProvisionalOpen(state, real).kind).toBe("replace");
+    expect(state.conversationLoading).toBeNull();
+    handleEvent(real, state, daemon);
+    expect(state.pendingAI).toBeNull();
+  });
+
+  test("an unrelated error with no request id does not abandon a cached open", () => {
+    const state = paintStreaming();
+    reconcileProvisionalOpen(state, { type: "error", message: "unrelated" });
+    expect(reconcileProvisionalOpen(state, answer("open")).kind).toBe("replace");
   });
 
   test("a live part that changed, ended or started meanwhile replaces the copy", () => {

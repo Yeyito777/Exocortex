@@ -12,7 +12,7 @@
 
 import type { Block, ConversationSummary } from "./messages";
 import type { AIMessagePayload, Event } from "./protocol";
-import type { RenderState } from "./state";
+import { clearPendingAI, type RenderState } from "./state";
 import type { PendingConversationOpen } from "./conversationscroll/types";
 import type { CachedView, HistoryPageEvent, LoadedEvent } from "./viewcache";
 import { applyLoadedMetadata } from "./events/conversations";
@@ -169,7 +169,7 @@ export function reconcileProvisionalOpen(state: RenderState, event: Event): Prov
     state.provisionalOpen = null;
     return { kind: "confirmed", done: true, wasStale: false };
   }
-  if (event.type === "error" && (event.reqId === provisional.reqId || event.reqId === provisional.confirmed?.backfillReqId)) {
+  if (event.type === "error" && event.reqId !== undefined && (event.reqId === provisional.reqId || event.reqId === provisional.confirmed?.backfillReqId)) {
     // A deleted conversation's list update clears the view; a failed backfill keeps the confirmed page.
     state.provisionalOpen = null;
   }
@@ -180,6 +180,12 @@ function replace(state: RenderState, provisional: ProvisionalOpen, events: Event
   state.provisionalOpen = null;
   const moved = state.scrollOffset !== provisional.scrollOffset || state.pendingHistoryNavigation !== null
     || (state.panelFocus === "chat" && state.chatFocus === "history");
+  if (moved && provisional.live && state.pendingAIHydratedFromSnapshot && state.pendingAI
+      && findSnapshotAlignment(provisional.live.blocks, state.pendingAI.blocks)?.strictlyNewer === false) {
+    // Scroll restoration uses a same-chat reload. Its live-tail preservation
+    // must not revive the provisional copy the daemon just contradicted.
+    clearPendingAI(state);
+  }
   if (!moved) {
     // Land like the open it answers: placed by that open's intent (unread
     // response, saved position), the copy staying up until it can paint.

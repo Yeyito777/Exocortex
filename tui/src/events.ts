@@ -211,7 +211,10 @@ export function handleEvent(
       }
       // The opened conversation may have been deleted remotely. Stop the
       // spinner; the authoritative list update then clears the chat.
-      if (event.convId && state.conversationLoading?.convId === event.convId) state.conversationLoading = null;
+      if (event.convId && state.conversationLoading?.convId === event.convId
+          && (!state.conversationOpenRequest || !event.reqId || state.conversationOpenRequest.reqId === event.reqId)) {
+        state.conversationLoading = null;
+      }
       if (event.convId === state.convId && event.reqId === state.historyLoadingRequestId) {
         state.pendingHistoryNavigation = null;
         state.historyLoadingOlder = false;

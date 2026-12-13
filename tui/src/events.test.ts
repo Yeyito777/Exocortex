@@ -419,6 +419,63 @@ describe("remote conversation open placeholder", () => {
     expect(unsubscribed).toEqual(["current", "other"]);
   });
 
+  test("an older reply cannot replace a newer open of the same conversation", () => {
+    const { state, unsubscribed, actions } = openedState();
+    beginConversationLoad(state, "target", actions);
+    noteConversationOpenRequest(state, "target", "conversation_1");
+    noteConversationOpenRequest(state, "target", "conversation_2");
+    handleEvent({ ...loaded("target", "fresh"), reqId: "conversation_2" }, state, actions);
+    const fresh = state.messages;
+    handleEvent({ ...loaded("target", "stale"), reqId: "conversation_1" }, state, actions);
+    expect(state.messages).toBe(fresh);
+    expect(unsubscribed).toEqual(["current"]);
+  });
+
+  test("a superseded error does not end the newer placeholder", () => {
+    const { state, actions } = openedState();
+    beginConversationLoad(state, "target", actions);
+    noteConversationOpenRequest(state, "target", "conversation_1");
+    noteConversationOpenRequest(state, "target", "conversation_2");
+    handleEvent({ type: "error", convId: "target", reqId: "conversation_1", message: "failed" }, state, actions);
+    expect(state.conversationLoading?.convId).toBe("target");
+  });
+
+  test("a late reply cannot reopen a conversation deleted during the load", () => {
+    const { state, actions } = openedState();
+    beginConversationLoad(state, "target", actions);
+    noteConversationOpenRequest(state, "target", "conversation_1");
+    handleEvent({ type: "conversation_deleted", convId: "target" }, state, actions);
+    handleEvent({ ...loaded("target"), reqId: "conversation_1" }, state, actions);
+    expect(state.convId).toBeNull();
+    expect(state.messages).toEqual([]);
+  });
+
+  test("a reconnect snapshot of a later turn replaces the old pending response", () => {
+    const { state, actions } = openedState();
+    const metadata = { startedAt: 100, endedAt: null, model: "gpt-5.5", tokens: 5 };
+    state.pendingAI = { role: "assistant", blocks: [{ type: "text", text: "stale" }], metadata };
+    state.pendingAIBlockOffset = 4;
+    noteConversationOpenRequest(state, "current", "conversation_2");
+    const pendingAI = { blocks: [{ type: "text" as const, text: "new turn" }], metadata: { ...metadata, startedAt: 300 } };
+    handleEvent({ ...loaded("current"), reqId: "conversation_2", pendingAI }, state, actions);
+    expect(state.pendingAI).toMatchObject(pendingAI);
+    expect(state.pendingAIBlockOffset).toBe(0);
+  });
+
+  test("a reply completed while disconnected is not repeated as a live tail", () => {
+    const { state, actions } = openedState();
+    const metadata = { startedAt: 100, endedAt: null, model: "gpt-5.5", tokens: 5 };
+    state.pendingAI = { role: "assistant", blocks: [{ type: "text", text: "partial" }], metadata };
+    noteConversationOpenRequest(state, "current", "conversation_2");
+    handleEvent({
+      ...loaded("current"), reqId: "conversation_2",
+      entries: [{ type: "ai", blocks: [{ type: "text", text: "partial" }, { type: "text", text: "final" }],
+        metadata: { ...metadata, endedAt: 200 } }],
+    }, state, actions);
+    expect(state.pendingAI).toBeNull();
+    expect(state.messages).toHaveLength(1);
+  });
+
   test("a late remote load does not yank the user out of a new draft", () => {
     const { state, unsubscribed, actions } = openedState();
     beginConversationLoad(state, "target", actions);

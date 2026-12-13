@@ -32,6 +32,7 @@ import {
   clearStreamingTailMessages,
   clearToolOutputRequests,
   isActiveConversationLoading,
+  noConversationOpen,
   resetNewConversationDefaults,
   resetHistoryPagination,
   resetToolOutputState,
@@ -178,6 +179,9 @@ function clearRemovedActiveConversation(state: RenderState, convId: string): voi
   forgetConversationScroll(state, convId);
   state.convId = null;
   state.conversationLoading = null;
+  clearStreamingTailMessages(state);
+  if (state.conversationOpenRequest?.convId === convId) state.conversationOpenRequest = noConversationOpen();
+  if (state.provisionalOpen?.convId === convId) state.provisionalOpen = null;
   state.draftFolderId = state.sidebar.currentFolderId;
   state.messages = [];
   clearPendingAI(state);
@@ -241,6 +245,7 @@ export function beginConversationLoad(state: RenderState, convId: string, daemon
   clearStreamingTailMessages(state);
   state.convId = convId;
   state.conversationLoading = { convId, startedAt: Date.now() };
+  state.provisionalOpen = null;
   state.btw = null;
   state.scrollOffset = 0;
   state.contextTokens = null;
@@ -262,6 +267,8 @@ export function handleConversationRestored(event: Extract<Event, { type: "conver
 
 export function handleConversationDeleted(event: Extract<Event, { type: "conversation_deleted" }>, state: RenderState): void {
   forgetConversationScroll(state, event.convId);
+  // A local open can still be in flight while another conversation is visible.
+  if (state.conversationOpenRequest?.convId === event.convId) state.conversationOpenRequest = noConversationOpen();
   // Remove from sidebar (in case another client deleted it).
   const idx = state.sidebar.conversations.findIndex(c => c.id === event.convId);
   if (idx !== -1) {
@@ -303,25 +310,32 @@ export function applyLoadedMetadata(state: RenderState, event: Extract<Event, { 
   state.contextTokens = event.contextTokens;
 }
 
+/** Check before scheduling a backfill as well as when applying a load directly. */
+export function discardSupersededConversationLoad(
+  event: Extract<Event, { type: "conversation_loaded" }>,
+  state: RenderState,
+  daemon: DaemonActions,
+): boolean {
+  const wanted = state.conversationOpenRequest;
+  // Legacy daemons also answer an edit/unwind with a same-chat snapshot.
+  if (event.convId === state.convId && event.reqId?.startsWith("unwind_")) return false;
+  if (!wanted || event.reqId === undefined) {
+    return isActiveConversationLoading(state) && event.convId !== state.convId;
+  }
+  // The latest open wins even when a different placeholder is still visible
+  // (a cached open paints directly), or the user went A → B → A.
+  if (event.reqId === wanted.reqId && event.convId === wanted.convId) return false;
+  if (event.convId !== wanted.convId && event.convId !== state.convId) daemon.unsubscribe(event.convId);
+  return true;
+}
+
 export function handleConversationLoaded(
   event: Extract<Event, { type: "conversation_loaded" }>,
   state: RenderState,
   daemon: DaemonActions,
 ): void {
-  const placeholderLoading = isActiveConversationLoading(state);
-  // An older in-flight open must not navigate away from the conversation the
-  // user has already switched to; that switch also unsubscribed it.
-  if (placeholderLoading && event.convId !== state.convId) return;
-  // Only the latest wanted open may navigate. A draft or folder-instructions
-  // document started meanwhile cleared it, so a late (or reconnect-replayed)
-  // load for the conversation the user left must not pull them back.
-  const wantedOpen = state.conversationOpenRequest;
-  if (wantedOpen && event.convId !== state.convId && event.reqId !== undefined
-      && event.reqId !== wantedOpen.reqId) {
-    // Its load subscribed this socket; release it unless a newer open wants it.
-    if (wantedOpen.convId !== event.convId) daemon.unsubscribe(event.convId);
-    return;
-  }
+  if (discardSupersededConversationLoad(event, state, daemon)) return;
+  const placeholderLoading = isActiveConversationLoading(state) && event.convId === state.convId;
   const previousConvId = state.convId;
   // A placeholder has no transcript to reconcile: apply its load as a fresh open.
   const sameConversation = previousConvId === event.convId && !placeholderLoading;
@@ -346,14 +360,23 @@ export function handleConversationLoaded(
       toolOutputsIncluded: event.toolOutputsIncluded,
     });
   }
+  // A reconnect can cross a turn boundary. Do not merge an old partial
+  // response into the next turn or show it again below its final answer.
+  const localStart = state.pendingAI?.metadata?.startedAt;
+  const snapshotStart = event.pendingAI?.metadata?.startedAt;
+  const turnEnded = localStart != null && (snapshotStart != null
+    ? snapshotStart > localStart
+    : !event.pendingAI && event.entries.some(entry => entry.type === "ai"
+      && entry.metadata?.startedAt === localStart && entry.metadata.endedAt != null));
+  const sameTurn = sameConversation && !turnEnded;
   // Once local active-turn segments have been committed into messages, rebuilding
   // those messages while preserving only their ledger would subtract invisible
   // content at completion. Rebase fully whenever the daemon supplies a pending
   // snapshot; this also keeps compatibility with snapshots predating blockOffset.
-  const preserveLivePendingAI = sameConversation
+  const preserveLivePendingAI = sameTurn
     && state.pendingAI !== null
     && !(state.pendingAIPartialCommittedBlocks.length > 0 && event.pendingAI);
-  const preservedPendingAICommittedBlocks = structuredClone(state.pendingAIPartialCommittedBlocks);
+  const preservedPendingAICommittedBlocks = sameTurn ? structuredClone(state.pendingAIPartialCommittedBlocks) : [];
   const legacyRebasedBlockOffset = state.pendingAIBlockOffset + preservedPendingAICommittedBlocks.length;
   const preservedPendingAIBlocks = preserveLivePendingAI
     ? subtractLoadedAssistantPrefix(state.pendingAI!.blocks, event.entries, event.historyStartBlockIndex ?? 0)
@@ -482,7 +505,7 @@ export function handleConversationLoaded(
     })}`);
   }
 
-  const preservedAssistantExtensionResult = sameConversation
+  const preservedAssistantExtensionResult = sameTurn
     ? preserveLocalAssistantExtensionAfterDiskSync("conversation_loaded", event.convId, beforeApply, state)
     : { preservedBlocks: 0, beforeBlocks: 0, afterBlocks: 0, mergedBlocks: 0 };
 

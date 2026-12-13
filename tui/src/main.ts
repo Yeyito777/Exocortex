@@ -71,7 +71,7 @@ import { takeReplyTarget } from "./chatreply";
 import { showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleEvent } from "./events";
 import { showStoppedLocally } from "./localstop";
-import { beginConversationLoad, beginOptimisticConversation } from "./events/conversations";
+import { beginConversationLoad, beginOptimisticConversation, discardSupersededConversationLoad } from "./events/conversations";
 import { beginProvisionalOpen, cachedOpenEvents, liveCatchup, noteProvisionalPlacement, reconcileProvisionalOpen } from "./cachedopen";
 import type { CachedView } from "./viewcache";
 import { CONV_SCOPED } from "./events/stream-sequence";
@@ -232,7 +232,7 @@ let standbyRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let reconnecting = false;
 /** Failed attempts in the current outage; picks the next reconnect delay. */
 let failedReconnectAttempts = 0;
-let reconnectNavigationTarget: string | null = null;
+let reconnectNavigationTarget: { convId: string; reqId?: string } | null = null;
 let daemonRouteSwitchPending = false;
 let terminalSetUp = false;
 let terminalClipboardClient: TerminalClipboardClient | null = null;
@@ -798,14 +798,13 @@ function onDaemonEvent(event: Event): void {
       if (state.convId === pending.convId) loadConversationWindow(pending.convId);
     }
   }
-  if (event.type === "conversation_loaded" && event.convId === reconnectNavigationTarget) {
+  if (reconnectNavigationTarget && (event.type === "conversation_loaded" || event.type === "error")
+      && event.convId === reconnectNavigationTarget.convId && event.reqId === reconnectNavigationTarget.reqId) {
+    // A queued open may have been deleted before reconnect. Restore the
+    // previous subscription only if the user hasn't chosen another chat.
     reconnectNavigationTarget = null;
-  } else if (event.type === "error" && event.convId === reconnectNavigationTarget) {
-    // A conversation selected while disconnected may have been deleted before
-    // reconnect. Restore the previously active socket subscription instead of
-    // leaving this TUI detached from every conversation.
-    reconnectNavigationTarget = null;
-    if (state.convId && state.convId !== event.convId) loadConversationWindow(state.convId);
+    if (event.type === "error" && state.convId && state.convId !== event.convId
+        && state.conversationOpenRequest?.reqId === event.reqId) loadConversationWindow(state.convId);
   }
 
   if (event.type === "conversation_created" && event.convId === pendingNewConversationConvId) {
@@ -830,7 +829,10 @@ function onDaemonEvent(event: Event): void {
   }
   if (shouldIgnoreEventAfterLocalPreContentInterrupt(event)) return;
 
-  if (event.type === "conversation_loaded") clearDeferredHistoryRenderTimer();
+  if (event.type === "conversation_loaded") {
+    if (discardSupersededConversationLoad(event, state, daemon)) return;
+    clearDeferredHistoryRenderTimer();
+  }
 
   if (event.type === "conversations_list") {
     startupProfileMark("conversations_list_received", { conversationCount: event.conversations.length });
@@ -2543,7 +2545,7 @@ async function reconnectToDaemon(): Promise<void> {
     } = await daemon.connect();
     noteResentDirectSends(state, replayedCommands);
     const replayedNavigation = [...replayedCommands].reverse().find((command) => command.type === "load_conversation");
-    reconnectNavigationTarget = replayedNavigation?.type === "load_conversation" ? replayedNavigation.convId : null;
+    reconnectNavigationTarget = replayedNavigation?.type === "load_conversation" ? replayedNavigation : null;
     const conversationWillReload = replayedCommands.some((command) =>
       // Any queued navigation load is newer than the conversation that was
       // active when reconnect began. Do not race it with a stale automatic load.
@@ -2556,9 +2558,10 @@ async function reconnectToDaemon(): Promise<void> {
     restoreDaemonSessionAfterReconnect(conversationWillReload, bootstrapAlreadyRequested);
     state.daemonLinkDown = false;
     // What he sent while the link was down goes now, its time starting now.
-    flushOfflineSends(state, (convId, text, startedAt, images) => {
+    flushOfflineSends(state, (...args) => {
+      const [convId, , startedAt] = args;
       firstTextUX.start(convId, startedAt);
-      daemon.sendMessage(convId, text, startedAt, images);
+      daemon.sendMessage(...args);
     });
     // The adopted probe already has the remote ping bootstrap in flight. Release
     // it only after restoreDaemonSessionAfterReconnect lifts route-switch event
