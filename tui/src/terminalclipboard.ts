@@ -361,7 +361,9 @@ export class TerminalControlBuffer {
   private buffer = "";
   // A read can end inside a multibyte character (large pastes); decode across reads.
   private readonly decoder = new StringDecoder("utf8");
-  private bracketedPaste = false;
+  // Keep the whole paste under one timeout. Releasing even the last few
+  // bytes separately could turn a pasted carriage return into a submit.
+  private pasteChunks: string[] | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
@@ -377,25 +379,41 @@ export class TerminalControlBuffer {
 
   dispose(): void {
     this.clearTimer();
-    if (this.buffer) this.onInput(this.buffer);
+    this.flushPending(false);
+  }
+
+  private flushPending(drop: boolean): void {
+    const buffered = this.buffer;
     this.buffer = "";
-    this.bracketedPaste = false;
+    if (this.pasteChunks) {
+      // Close a timed-out paste so subsequent keys start outside it.
+      this.finishPaste(buffered + PASTE_END);
+    } else if (!drop) {
+      this.emitInput(buffered);
+    }
+  }
+
+  private finishPaste(tail: string): void {
+    const chunks = this.pasteChunks!;
+    this.pasteChunks = null;
+    chunks.push(tail);
+    this.emitInput(chunks.join(""));
   }
 
   private drain(): void {
-    while (this.buffer) {
-      if (this.bracketedPaste) {
+    while (this.buffer || this.pasteChunks) {
+      if (this.pasteChunks) {
         const end = this.buffer.indexOf(PASTE_END);
         if (end !== -1) {
           const length = end + PASTE_END.length;
-          this.emitInput(this.buffer.slice(0, length));
+          const tail = this.buffer.slice(0, length);
           this.buffer = this.buffer.slice(length);
-          this.bracketedPaste = false;
+          this.finishPaste(tail);
           continue;
         }
         const safeLength = Math.max(0, this.buffer.length - (PASTE_END.length - 1));
         if (safeLength > 0) {
-          this.emitInput(this.buffer.slice(0, safeLength));
+          this.pasteChunks.push(this.buffer.slice(0, safeLength));
           this.buffer = this.buffer.slice(safeLength);
         }
         this.armTimer(2000, false);
@@ -480,9 +498,10 @@ export class TerminalControlBuffer {
         // Clipboard mode reports, DA1 (ESC [ ? … c), and cell size (ESC [ 6 ; h ; w t).
         if (/^\x1b\[\?(?:5522|2032|2033);[0-4]\$y$/.test(sequence) || /^\x1b\[\?[\d;]*c$/.test(sequence) || /^\x1b\[6;\d+;\d+t$/.test(sequence)) {
           this.onControlSequence(sequence);
+        } else if (sequence === PASTE_START) {
+          this.pasteChunks = [sequence];
         } else {
           this.emitInput(sequence);
-          if (sequence === PASTE_START) this.bracketedPaste = true;
         }
         continue;
       }
@@ -500,10 +519,7 @@ export class TerminalControlBuffer {
     this.clearTimer();
     this.timer = setTimeout(() => {
       this.timer = null;
-      const buffered = this.buffer;
-      this.buffer = "";
-      this.bracketedPaste = false;
-      if (!drop && buffered) this.onInput(buffered);
+      this.flushPending(drop);
     }, milliseconds);
     this.timer.unref?.();
   }

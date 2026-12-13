@@ -14,7 +14,7 @@ import { ScratchpadStore } from "./scratchpadstore";
 import { randomUUID } from "node:crypto";
 import { queryLocalUpdateStatus, UpdateStatusMonitor } from "./update-status";
 import { setWireTrace, DaemonClient } from "./client";
-import { parseInput, PasteBuffer, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
+import { parseInput, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
 import { PresenceTracker, daemonTakesPresence } from "./presence";
 import { TerminalClipboardClient, TerminalControlBuffer } from "./terminalclipboard";
 import { CELL_SIZE_QUERY, TerminalGraphicsDetector, parseCellSizeResponse } from "./terminalgraphics";
@@ -2070,13 +2070,13 @@ function confirmSelectedEditMessage(): void {
   }
 
   const er = confirmEditMessage(state);
-  if (er.action === "edit_queued") {
-    if (er.queuedMessage) {
-      removeQueuedMessageByReference(state, er.queuedMessage);
-      if (er.queuedMessage.id) {
-        state.pendingQueueRemovalIds.add(er.queuedMessage.id);
-        daemon.unqueueMessage(er.queuedMessage.id);
-      }
+  if (er.action === "stale_queue") {
+    pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
+  } else if (er.action === "edit_queued") {
+    removeQueuedMessageByReference(state, er.queuedMessage);
+    if (er.queuedMessage.id) {
+      state.pendingQueueRemovalIds.add(er.queuedMessage.id);
+      daemon.unqueueMessage(er.queuedMessage.id);
     }
   } else if (er.action === "edit_sent" && state.convId) {
     const convId = state.convId;
@@ -2787,7 +2787,6 @@ async function main(): Promise<void> {
   // Buffer stdin across terminal-control and bracketed-paste chunk boundaries.
   // OSC 5522 responses can be split at any byte boundary by SSH, while large
   // text pastes must remain one event so embedded newlines never submit early.
-  const pasteBuffer = new PasteBuffer(processInput);
   let shouldStripStartupLaunchEcho = true;
   const startupInputSanitizeUntil = Date.now() + STARTUP_INPUT_SANITIZE_MS;
   terminalClipboardClient = new TerminalClipboardClient({
@@ -2809,8 +2808,7 @@ async function main(): Promise<void> {
           if (data.length === 0) return;
         }
       }
-      const ready = pasteBuffer.feed(Buffer.from(data));
-      if (ready !== null) processInput(ready);
+      processInput(data);
     },
     sequence => {
       const imageClip = parseImageClipReport(sequence);

@@ -63,6 +63,23 @@ describe("prompt drafts", () => {
     expect(new PromptDraftStore(dir, { pid: 200, isAlive: dead }).claim()).toBeNull();
   });
 
+  test("an exec restores its own draft without overwriting it with a newer orphan", () => {
+    const dir = tempDir();
+    const first = new PromptDraftStore(dir, { pid: 100, isAlive: dead });
+    first.observe("still working", 5);
+    first.flushSync();
+    const older = new Date(Date.now() - 60_000);
+    utimesSync(join(dir, "100.json"), older, older);
+
+    const other = new PromptDraftStore(dir, { pid: 200, isAlive: dead });
+    other.observe("other window", 2);
+    other.flushSync();
+
+    const isAlive = (pid: number) => pid === 100;
+    expect(new PromptDraftStore(dir, { pid: 100, isAlive }).claim()).toEqual({ text: "still working", cursor: 5 });
+    expect(new PromptDraftStore(dir, { pid: 300, isAlive }).claim()).toEqual({ text: "other window", cursor: 2 });
+  });
+
   test("a running TUI's draft is never taken; the newest orphan is", () => {
     const dir = tempDir();
     const alive = new PromptDraftStore(dir, { pid: 1, isAlive: dead });

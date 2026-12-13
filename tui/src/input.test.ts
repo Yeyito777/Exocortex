@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseInput, PasteBuffer } from "./input";
+import { parseInput } from "./input";
 
 describe("kitty keyboard protocol parsing", () => {
   test("parses event types for all-keys CSI u input", () => {
@@ -93,19 +93,6 @@ describe("kitty event types on legacy CSI keys", () => {
   test("modified arrows stay unmapped", () => {
     expect(parseInput("\x1b[1;5D")).toEqual([]);
     expect(parseInput("\x1b[3;5~")).toEqual([]);
-  });
-});
-
-describe("PasteBuffer", () => {
-  test("preserves UTF-8 characters split across stdin chunks", () => {
-    const bytes = Buffer.from("\x1b[200~Eé\x1b[201~", "utf8");
-    const splitAt = bytes.indexOf(0xc3) + 1; // between the two bytes of é
-    const pasteBuffer = new PasteBuffer(() => {});
-
-    expect(pasteBuffer.feed(bytes.subarray(0, splitAt))).toBeNull();
-    const ready = pasteBuffer.feed(bytes.subarray(splitAt));
-
-    expect(parseInput(ready ?? "")).toEqual([{ type: "paste", text: "Eé" }]);
   });
 });
 

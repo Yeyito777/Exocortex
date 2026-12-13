@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { HEIC_BYTES } from "../../test/heic-fixture";
 import { setClipboardSystemForTest } from "./clipboard";
+import { parseInput } from "./input";
 
 import {
   TerminalClipboardClient,
@@ -264,16 +265,41 @@ describe("terminal control stream framing", () => {
   });
 
   test("keeps multibyte characters split across stdin reads intact", () => {
-    const pasted = "\x1b[200~canción 日本語 🎤\x1b[201~";
+    const pasted = "\x1b[200~canción 日本語 🎤abcd\rnext\x1b[201~";
     const bytes = Buffer.from(pasted);
     for (let split = 1; split < bytes.length; split++) {
       const input: string[] = [];
       const buffer = new TerminalControlBuffer((data) => input.push(data), () => {});
       buffer.feed(bytes.subarray(0, split));
       buffer.feed(bytes.subarray(split));
-      expect(input.join("")).toBe(pasted);
+      expect(input).toEqual([pasted]);
+      expect(input.flatMap(parseInput)).toEqual([{ type: "paste", text: "canción 日本語 🎤abcd\rnext" }]);
       buffer.dispose();
     }
+  });
+
+  test("flushing an interrupted paste keeps its final carriage return inside the paste", () => {
+    const input: string[] = [];
+    const buffer = new TerminalControlBuffer(data => input.push(data), () => {});
+    buffer.feed("\x1b[200~");
+    buffer.feed("unfinished\rnext");
+    expect(input).toEqual([]);
+    buffer.dispose();
+    expect(input).toEqual(["\x1b[200~unfinished\rnext\x1b[201~"]);
+    expect(input.flatMap(parseInput)).toEqual([{ type: "paste", text: "unfinished\rnext" }]);
+  });
+
+  test("consecutive pastes and a real Enter keep their boundaries", () => {
+    const input: string[] = [];
+    const buffer = new TerminalControlBuffer(data => input.push(data), () => {});
+    buffer.feed("\x1b[200~one\x1b[201~\x1b[200~two");
+    buffer.feed("\rthree\x1b[201~\r");
+    expect(input.flatMap(parseInput)).toEqual([
+      { type: "paste", text: "one" },
+      { type: "paste", text: "two\rthree" },
+      { type: "enter" },
+    ]);
+    buffer.dispose();
   });
 
   test("separates adjacent keyboard, CSI capability, and OSC data", () => {

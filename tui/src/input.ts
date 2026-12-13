@@ -5,7 +5,6 @@
  * (keyboard, mouse, and bracketed paste).
  */
 
-import { StringDecoder } from "node:string_decoder";
 import { nextGraphemeEnd } from "./graphemes";
 
 export interface KeyEvent {
@@ -291,72 +290,6 @@ function csiKeyType(number: number, modifiers: number, final: string): KeyEvent[
 
 const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
-
-/**
- * Accumulates stdin chunks across bracketed-paste boundaries.
- *
- * Terminals wrap pasted text in \x1b[200~ … \x1b[201~, but large
- * pastes arrive in multiple stdin chunks. Without buffering, chunks
- * after the first are parsed as individual keystrokes — newlines
- * become Enter (submit). This class holds data until the paste-end
- * marker arrives, then releases the complete buffer for parsing.
- */
-export class PasteBuffer {
-  private decoder = new StringDecoder("utf8");
-  private buf = "";
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  /** Safety timeout (ms) — flush incomplete paste so the UI never locks up. */
-  private static TIMEOUT = 2000;
-
-  /**
-   * @param onFlush Called when the safety timeout fires and buffered
-   *   data must be flushed. Without this the UI would lock up if the
-   *   paste-end marker never arrives.
-   */
-  constructor(private onFlush: (data: string) => void) {}
-
-  /**
-   * Feed a stdin chunk. Returns the string to parse now, or null if
-   * we're still accumulating a multi-chunk paste.
-   */
-  feed(data: Buffer): string | null {
-    this.buf += this.decoder.write(data);
-
-    // Not inside a paste — return immediately
-    const startIdx = this.buf.indexOf(PASTE_START);
-    if (startIdx === -1) return this.drain();
-
-    // Inside a paste — do we have the end marker yet?
-    if (this.buf.indexOf(PASTE_END, startIdx) !== -1) return this.drain();
-
-    // Still waiting for paste end — start/reset the safety timeout
-    this.resetTimer();
-    return null;
-  }
-
-  /** Clear the buffer and return its contents, or null if empty. */
-  private drain(flushDecoder = false): string | null {
-    if (flushDecoder) this.buf += this.decoder.end();
-    if (!this.buf) return null;
-    const out = this.buf;
-    this.buf = "";
-    this.clearTimer();
-    return out;
-  }
-
-  private resetTimer(): void {
-    this.clearTimer();
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      const data = this.drain(true);
-      if (data) this.onFlush(data);
-    }, PasteBuffer.TIMEOUT);
-  }
-
-  private clearTimer(): void {
-    if (this.timer) { clearTimeout(this.timer); this.timer = null; }
-  }
-}
 
 /**
  * SGR mouse button mask: extracts the button number from the Pb field.

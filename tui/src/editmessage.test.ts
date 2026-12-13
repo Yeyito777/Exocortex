@@ -157,6 +157,40 @@ describe("edit message modal", () => {
     });
   });
 
+  test("Ctrl-W resolves the current queue object after a refresh", () => {
+    const state = createInitialState();
+    state.convId = "c";
+    const images = [{ mediaType: "image/png" as const, base64: "QQ==", sizeBytes: 1 }];
+    const queued = { id: "q", convId: "c", text: "edit me", timing: "next-turn" as const, images };
+    state.queuedMessages = [queued];
+    openEditMessageModal(state);
+    const refreshed = { ...queued, images: images.map(image => ({ ...image })) };
+    state.queuedMessages = [refreshed];
+    const result = confirmEditMessage(state);
+    expect(result.action === "edit_queued" && result.queuedMessage).toBe(refreshed);
+    expect(state.pendingImages).toEqual(images);
+  });
+
+  test("Ctrl-W cannot recall a delivered or replaced item over the current draft", () => {
+    const image = { mediaType: "image/png" as const, base64: "QQ==", sizeBytes: 1 };
+    const queued = { id: "q", convId: "c", text: "edit me", timing: "next-turn" as const, images: [image] };
+    for (const replacement of [
+      [], [{ ...queued, id: "other" }], [{ ...queued, text: "new" }],
+      [{ ...queued, images: [{ ...image, base64: "Qg==" }] }],
+    ]) {
+      const state = createInitialState();
+      state.inputBuffer = "draft";
+      state.convId = "c";
+      state.queuedMessages = [queued];
+      openEditMessageModal(state);
+      state.queuedMessages = replacement;
+      expect(confirmEditMessage(state).action).toBe("stale_queue");
+      expect(state.inputBuffer).toBe("draft");
+      expect(state.pendingImages).toEqual([]);
+      expect(state.editMessagePrompt).toBeNull();
+    }
+  });
+
   test("Ctrl-W groups queued entries for display but initially selects the most recently queued", () => {
     const state = createInitialState();
     state.convId = "conv-1";

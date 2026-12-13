@@ -8,8 +8,8 @@
  * PROMPT_DRAFT_WRITE_DELAY_MS after it (tmp file + rename), and on exit; an
  * emptied prompt (sent or cleared) removes the file at once.
  *
- * On start a TUI claims the newest draft whose TUI is gone (or is itself,
- * after an exec), renaming it to its own file, and puts it back in the prompt.
+ * On start a TUI restores its own draft after an exec. Otherwise it claims
+ * the newest draft whose TUI is gone, renaming it to its own file.
  * Pasted images waiting in the prompt are not kept.
  */
 
@@ -83,9 +83,9 @@ export class PromptDraftStore {
   }
 
   /**
-   * Take the newest draft left by a TUI that is no longer running (or by this
-   * process before an exec). It becomes this TUI's draft file, so a crash
-   * before the next edit still keeps it.
+   * Take this process's draft after an exec, otherwise the newest orphan.
+   * It becomes this TUI's draft file, so a crash before the next edit
+   * still keeps it.
    */
   claim(): PromptDraft | null {
     let names: string[];
@@ -109,7 +109,11 @@ export class PromptDraftStore {
         orphans.push({ path, mtimeMs: statSync(path).mtimeMs });
       } catch { /* gone meanwhile */ }
     }
-    orphans.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    // Renaming a newer orphan over our own draft would destroy the latter.
+    // Give our file priority before applying the count limit, too.
+    orphans.sort((a, b) =>
+      Number(b.path === this.ownPath) - Number(a.path === this.ownPath) || b.mtimeMs - a.mtimeMs,
+    );
     const cutoff = this.now() - MAX_DRAFT_AGE_MS;
     const kept = orphans.filter((orphan, index) => {
       if (index < MAX_DRAFT_FILES && orphan.mtimeMs >= cutoff) return true;

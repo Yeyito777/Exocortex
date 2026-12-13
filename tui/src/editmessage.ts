@@ -189,7 +189,8 @@ export function editMessageItemIndexAtMouse(
 
 export type EditConfirmResult =
   | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string }
-  | { action: "edit_queued"; text: string; queuedMessage?: EditMessageItem["queuedMessage"] }
+  | { action: "edit_queued"; text: string; queuedMessage: NonNullable<EditMessageItem["queuedMessage"]> }
+  | { action: "stale_queue" }
   | { action: "cancel" };
 
 /**
@@ -206,6 +207,19 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     return { action: "cancel" };
   }
 
+  // Queue snapshots replace object identities even when only a different
+  // chat changed. Resolve the current object before touching the draft.
+  const selected = item.queuedMessage;
+  const queued = item.isQueued && selected
+    ? state.queuedMessages.find(q => selected.id ? q.id === selected.id : q === selected)
+    : undefined;
+  if (item.isQueued && (!queued || queued.convId !== (state.convId ?? state.pendingQueuedDraftConvId)
+      || queued.text !== item.text || (queued.images?.length ?? 0) !== (item.images?.length ?? 0)
+      || queued.images?.some((image, i) => !image.base64 || image.base64 !== item.images?.[i]?.base64
+        || image.mediaType !== item.images?.[i]?.mediaType))) {
+    return { action: "stale_queue" };
+  }
+
   const text = item.text;
 
   // Place text in prompt. The replaced draft stays one undo step away; commit
@@ -218,10 +232,10 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   markInsertEntry(state.undo, state.inputBuffer, state.cursorPos);
 
   // Exactly the edited message's images are re-sent; the draft's don't carry over
-  state.pendingImages = [...(item.images ?? [])];
+  state.pendingImages = [...(queued?.images ?? item.images ?? [])];
 
-  if (item.isQueued) {
-    return { action: "edit_queued", text: item.text, queuedMessage: item.queuedMessage };
+  if (queued) {
+    return { action: "edit_queued", text, queuedMessage: queued };
   }
 
   if (item.message?.contextCheckpoint) {
