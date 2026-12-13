@@ -381,7 +381,7 @@ describe("the chat view", () => {
     expect(queuedRows.slice(queuedRows.findIndex(row => row.includes("summarize my week")) + 1).map(row => row.trim()))
       .toEqual(["Half a summ", expect.stringMatching(/^GPT-6-Astra \| /), "✗ Interrupted", "never mind", "what's due?", "PS8 on Friday.", expect.stringMatching(/^GPT-6-Astra \| /)]);
     state.messages.push(user("never mind, what's due?"), reply("PS8 on Friday.", true));
-    // What he got stays (turncollapse continuesRun), and so does the mark that it was cut off.
+    // What he got stays (turncollapse continuationStart), and so does the mark that it was cut off.
     const shown = rows(state);
     const asked = shown.findIndex(row => row.includes("summarize my week"));
     const next = shown.findIndex(row => row.includes("never mind"));
@@ -418,6 +418,57 @@ describe("the chat view", () => {
     const old = newChat(false);
     expect(chatViewActive(old)).toBe(false);
     expect(shows(old, "tokens/s")).toBe(true);
+  });
+
+  test("a split reply keeps both parts in chat without the intervening command", () => {
+    const state = chatState();
+    state.messages.push(user("what happened?"), {
+      role: "assistant", metadata: meta(1000, { ownerReply: true }), blocks: [
+        { type: "text", text: "The logs show a timeout. ".repeat(12) },
+        { type: "tool_call", toolCallId: "t", toolName: "bash", input: { command: "tail build.log" }, summary: "tail build.log" },
+        { type: "tool_result", toolCallId: "t", toolName: "bash", output: "ok", isError: false },
+        { type: "text", text: "The retry passed." },
+      ],
+    });
+    expect(shows(state, "The logs show")).toBe(true);
+    expect(shows(state, "The retry passed.")).toBe(true);
+    expect(shows(state, "tail build.log")).toBe(false);
+    state.showAllMessages = true;
+    expect(shows(state, "tail build.log")).toBe(true);
+  });
+
+  test("batched agent messages after compaction keep the preceding work out of chat", () => {
+    const state = chatState();
+    const start = Date.now() - 30_000;
+    const reports = [1, 2, 3].map(n => user("report " + n, { kind: "exo_send", sourceId: "agent" + n }));
+    state.messages.push(at(user("fix the furnace"), start), {
+      role: "assistant", metadata: meta(start), blocks: [
+        { type: "text", text: "Inspecting the furnace. ".repeat(12) },
+        { type: "tool_call", toolCallId: "s", toolName: "send_user_message", input: {}, summary: "send progress" },
+      ],
+    }, sent("Checking the textures."), {
+      role: "assistant", metadata: meta(start), blocks: [
+        { type: "tool_call", toolCallId: "t", toolName: "exec_command", input: { cmd: "ls textures" }, summary: "ls textures" },
+        { type: "tool_result", toolCallId: "t", toolName: "exec_command", output: "ok", isError: false },
+      ],
+    }, { role: "system", text: "Codex automatically compacted its context.", color: theme.muted, metadata: meta(start + 5000, { kind: "provider_notice" }) },
+    ...reports.map((msg, i) => ({ ...msg, metadata: meta(start + 6000 + i, { automation: msg.metadata!.automation, queueEntryId: "q" + i }) } as Message)));
+    state.pendingAI = createPendingAI(start, MODEL);
+    const check = () => {
+      const shown = rows(state).join("\n");
+      expect(shown).toContain("fix the furnace");
+      expect(shown).toContain("Checking the textures.");
+      expect(shown).not.toMatch(/Inspecting|ls textures|send progress|report [123]/);
+    };
+    check();
+    state.messages.push(reply("still working", undefined, start));
+    check();
+    state.pendingAI = null;
+    state.messages.push(reply("Done.", true, start));
+    check();
+    expect(shows(state, "Done.")).toBe(true);
+    state.showTurnWork = true;
+    expect(shows(state, "ls textures")).toBe(true);
   });
 
   test("his turn shows only the working row at every step until the reply lands", () => {

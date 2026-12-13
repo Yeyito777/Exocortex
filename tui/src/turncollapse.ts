@@ -498,7 +498,7 @@ function planChat(
   let quiet = false;
   // The newer turn carries this one's run on (his message joined it mid-run, or
   // a restart's replay resumed it): unanswered, its text was work, not a reply.
-  let carriedOn = pending ? continuesRun(messages, live, count, runStartedAt) : false;
+  let continuation = pending ? continuationStart(messages, live, count, runStartedAt) : undefined;
   while (to > start) {
     let from = to - 1;
     while (from > start && messages[from]!.role !== "user") from--;
@@ -513,33 +513,27 @@ function planChat(
     // A quiet turn's unstamped predecessors without an owner's prompt belong to its run.
     quiet = stamp === false || (quiet && stamp === undefined && !ownerHead);
     // His own message always shows: a turn that answered it with a message or a reaction is quiet work.
-    if (quiet) hide(ownerHead ? from + 1 : from, to);
-    else if (carriedOn && stamp === undefined) hide(ownerHead ? from + 1 : from, to);
+    const carriedOn = continuation !== undefined || messages[to]?.metadata?.automation?.kind === "daemon_restart";
+    if (quiet || (carriedOn && stamp === undefined)) hide(ownerHead ? from + 1 : from, to);
     if (ownerHead) quiet = false;
-    carriedOn = continuesRun(messages, from, to, undefined);
+    // Several reports can arrive together (e.g. after compaction). Only
+    // the last has work after it. Carry the same start back through each
+    // consecutive prompt, stopping at the prompt that began the run.
+    continuation = continuationStart(messages, from, to, to === from + 1 ? continuation : undefined);
     to = from;
   }
   return pending;
 }
 
-/**
- * Whether the turn [from, to) carries an earlier one's run on rather than
- * starting its own: its prompt was delivered into a run already going (the
- * run's work is stamped with a start before the prompt), or it is a restart's
- * replay. `runStartedAt`: the live run's start, when the turn is still going.
- */
-function continuesRun(messages: readonly Message[], from: number, to: number, runStartedAt: number | undefined): boolean {
+/** A prompt delivered into an existing run is timestamped after that run started. */
+function continuationStart(messages: readonly Message[], from: number, to: number, runStart: number | undefined): number | undefined {
   const head = messages[from];
-  if (head?.role !== "user") return false;
-  if (head.metadata?.automation?.kind === "daemon_restart") return true;
-  const sentAt = head.metadata?.startedAt;
-  if (sentAt === undefined) return false;
-  let runStart = runStartedAt;
+  if (head?.role !== "user" || !head.metadata) return undefined;
   for (let index = from + 1; index < to && runStart === undefined; index++) {
     const msg = messages[index]!;
-    if (msg.role === "assistant") runStart = msg.metadata?.startedAt ?? undefined;
+    if (msg.role === "assistant") runStart = msg.metadata?.startedAt;
   }
-  return runStart !== undefined && runStart < sentAt;
+  return runStart !== undefined && runStart < head.metadata.startedAt ? runStart : undefined;
 }
 
 /**

@@ -1628,6 +1628,9 @@ export function buildMessageLines(
       if (messages[messageIndex - 1]?.role !== "assistant") segmentShown = false;
       msg.blocks.forEach((block, blockIndex) => {
         if (assistantPlan?.hidden?.[blockIndex]) return;
+        // A split reply can reveal the calls between its two parts in
+        // Messages. Chat keeps just the reply, even on a partial page.
+        if (chatView && (block.type === "tool_call" || block.type === "tool_result")) return;
         pushBlock(block, "assistant_block", renderAssistantBlock(block, foldsCalls && msg !== durableSleepAssistant));
       });
       segmentImages.push(...attachedImages(msg.blocks));
