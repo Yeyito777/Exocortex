@@ -343,6 +343,9 @@ export interface PrewarmConversationCommand {
  * folded client hides (see ElidedBlockRef); the client fetches it with
  * load_display_blocks before showing it.
  *
+ * queue-image-reuse: the TUI gets its queue from queue_updated alone.
+ * Unchanged attachments can reference the last snapshot on this connection.
+ *
  * history-revisions: the daemon pushes history_revisions whenever what a
  * conversation's history pages show may have changed (see HistoryRevisionsEvent),
  * so a client that keeps opened pages can tell a current copy from a stale one.
@@ -353,7 +356,7 @@ export interface PrewarmConversationCommand {
  * and against the client's liveBase, and leaves the blocks out of a streaming
  * conversation's subscription catch-up (the loaded event has them).
  */
-export type ClientCapability = "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad";
+export type ClientCapability = "queue-image-reuse" | "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad";
 
 /** Answered with token_stats carrying the same reqId. Older daemons answer with an Unknown command error. */
 export interface GetTokenStatsCommand {
@@ -2649,6 +2652,9 @@ export interface UserMessageEvent {
 export interface QueueUpdatedEvent {
   type: "queue_updated";
   messages: QueuedMessageInfo[];
+  /** Only on the wire with queue-image-reuse. Copy these entries' base64 fields
+   * by image index from the preceding queue snapshot on this socket. */
+  reuseImageIds?: string[];
   /**
    * Queue ids conclusively touched for the requesting client. Enqueues settle
    * regardless of presence (an absent id may already be delivered/rejected);

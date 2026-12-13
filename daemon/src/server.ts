@@ -12,7 +12,7 @@ import { isWindows } from "@exocortex/shared/paths";
 import { LineSplitter } from "./line-splitter";
 import { log } from "./log";
 import { budgetHistoryUpdatedEvent } from "./history-pagination";
-import type { AppClientInfo, ClientCapability, Command, Event, ProviderId, TokenStatsSnapshot, UsageData } from "./protocol";
+import type { AppClientInfo, ClientCapability, Command, Event, ProviderId, QueueUpdatedEvent, TokenStatsSnapshot, UsageData } from "./protocol";
 import { PROVIDER_PROXY_LINK_EVENT_TYPES } from "@exocortex/shared/provider-proxy";
 import type { SidebarDigest } from "@exocortex/shared/sidebar-digest";
 import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
@@ -46,6 +46,26 @@ export interface ConnectedClient {
   app?: AppClientInfo;
   /** With scratchpad: hashes of the scratchpad contents this client holds (it said so, or was sent them). */
   scratchpadHashes?: Set<string>;
+  /** Large queue payloads last written to this socket, by stable queue id. */
+  queueImages?: Map<string, string[]>;
+}
+
+/** The first snapshot is self-contained. Later ones reuse only exact matches.
+ * Keep metadata on the wire so changing the caption or dimensions still works. */
+function queueSnapshot(client: ConnectedClient, event: QueueUpdatedEvent): QueueUpdatedEvent {
+  const next = new Map<string, string[]>();
+  const reuseImageIds: string[] = [];
+  const messages = event.messages.map(message => {
+    const images = message.images;
+    if (!images?.some(image => image.base64.length >= 16 * 1024)) return message;
+    const previous = client.queueImages?.get(message.id);
+    next.set(message.id, images.map(image => image.base64));
+    if (previous?.length !== images.length || !images.every((image, i) => image.base64 === previous[i])) return message;
+    reuseImageIds.push(message.id);
+    return { ...message, images: images.map(image => ({ ...image, base64: "" })) };
+  });
+  client.queueImages = next.size ? next : undefined;
+  return reuseImageIds.length ? { ...event, messages, reuseImageIds } : event;
 }
 
 /** The conversation an event is about, when it names one. */
@@ -232,6 +252,9 @@ export class DaemonServer {
     if (client.socket.destroyed) return 0;
     if (client.providerProxyLink && event.type !== "error" && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type)) return 0;
     try {
+      if (event.type === "queue_updated" && client.capabilities.has("queue-image-reuse")) {
+        event = queueSnapshot(client, event);
+      }
       const payload = JSON.stringify(event) + "\n";
       client.socket.write(payload);
       return measureBytes ? Buffer.byteLength(payload) : 0;

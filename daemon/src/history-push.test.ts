@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { describeLiveBlocks } from "@exocortex/shared/live-delta";
-import { appendMessages, appendToStreamingBlock, clearActiveJob, clearCurrentStreamingBlocks, create, initStreamingState, pushStreamingBlock, remove, setActiveJob, setStreamingCommittedBlockCount } from "./conversations";
+import { pushQueuedMessage, removeQueuedMessageById, appendMessages, appendToStreamingBlock, clearActiveJob, clearCurrentStreamingBlocks, create, initStreamingState, pushStreamingBlock, remove, setActiveJob, setStreamingCommittedBlockCount } from "./conversations";
 import { createHandler, setHistoryPushDelayForTest } from "./handler";
 import type { Block } from "./messages";
 
@@ -76,6 +76,28 @@ function harness(capabilities = CAPS) {
 }
 
 describe("watched copies (history_push)", () => {
+  test("opening and refreshing a watched conversation does not retransmit the independent queue", async () => {
+    const id = conversation();
+    const { run, open, nextPush } = harness();
+    startTurn(id, "working");
+    const queued = pushQueuedMessage(id, "screenshot", "message-end", [
+      { mediaType: "image/png", base64: "A".repeat(1024 * 1024), sizeBytes: 786432 },
+    ]);
+    try {
+      const [legacy] = await run(open(id, { watch: false, peek: true }));
+      expect(legacy.queuedMessages[0].images[0].base64.length).toBe(1024 * 1024);
+      await run({ type: "client_capabilities", capabilities: ["queue-image-reuse"] });
+      const [loaded] = await run(open(id, { peek: true }));
+      expect(loaded.queuedMessages).toBeUndefined();
+      commitRound(id, 1);
+      const pushed = await nextPush();
+      expect(pushed.loaded).toBeDefined();
+      expect(pushed.loaded.queuedMessages).toBeUndefined();
+    } finally {
+      removeQueuedMessageById(queued.id);
+    }
+  });
+
   test("stream the live part as it grows, only what is newer, coalesced", async () => {
     const id = conversation();
     const { run, nextPush, open, sent } = harness();

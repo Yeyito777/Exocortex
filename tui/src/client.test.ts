@@ -18,6 +18,33 @@ afterEach(async () => {
 });
 
 describe("DaemonClient request-scoped events", () => {
+  test("queue image reuse restores all bytes before editing and resyncs on a missing base", () => {
+    const events: any[] = [];
+    const client = new DaemonClient(event => events.push(event));
+    const internal = client as any;
+    const writes: string[] = [];
+    internal.socket = { write: (value: string) => writes.push(value) };
+    const snapshot = (reuse: boolean, settledQueueIds?: string[]) => {
+      const images = ["A".repeat(65536), "BB=="].map(base64 => ({ mediaType: "image/png", base64: reuse ? "" : base64, sizeBytes: base64.length }));
+      const entry = { id: "q", convId: "c", timing: "next-turn", source: "daemon", text: reuse ? "edited" : "initial", createdAt: 1, images };
+      internal.onData(JSON.stringify({ type: "queue_updated", messages: [entry], settledQueueIds, ...(reuse ? { reuseImageIds: ["q"] } : {}) }) + "\n");
+    };
+    snapshot(false);
+    snapshot(true);
+    snapshot(true);
+    expect(events[2].messages[0]).toEqual({ ...events[0].messages[0], text: "edited" });
+    expect(events[2].reuseImageIds).toBeUndefined();
+    internal.onData('{"type":"queue_updated","messages":[]}\n');
+    snapshot(true, ["removed"]);
+    snapshot(true);
+    expect(writes.map(line => JSON.parse(line).type)).toEqual(["list_conversations"]);
+    expect(events).toHaveLength(4);
+    snapshot(false);
+    snapshot(true);
+    expect(events[4].settledQueueIds).toEqual(["removed"]);
+    expect(events[5].messages[0].images).toEqual(events[0].messages[0].images);
+  });
+
   test("prewarms reserved drafts and existing conversations without creating either", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;

@@ -95,6 +95,13 @@ conversation defaults), `user_macros`, the last `usage_update` per provider,
 `conversations_list`, `queue_updated` and `connectivity_status`. Small events go
 first so they never wait behind the list over a slow link.
 
+With `queue-image-reuse`, conversation loads and pushes omit their redundant
+queue. The first `queue_updated` carries full attachments. Subsequent snapshots
+can list queue entry IDs in `reuseImageIds` when their image bytes match the
+preceding snapshot on that socket. The client restores the base64 fields by
+index before using the event. A new connection or `list_conversations` starts
+with a full snapshot. Removed entries release their cached attachments.
+
 The conversation list is incremental for clients that declare
 `sidebar-incremental` and send a `sidebarView` with their capabilities (what
 their sidebar draws first: folder view, expanded folders, scroll offset,

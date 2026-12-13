@@ -50,6 +50,7 @@ const CLIENT_CAPABILITIES: ClientCapability[] = [
   "sidebar-incremental",
   "client-exec-alive",
   "history-folded-elision",
+  "queue-image-reuse",
   "history-revisions",
   "history-push",
   "machine-resources",
@@ -139,6 +140,8 @@ export class DaemonClient {
   /** Socket and SSH reads split UTF-8 characters at arbitrary byte offsets. */
   private decoder = new StringDecoder("utf8");
   private readonly historyCache = new HistoryCache();
+  private queueImages = new Map<string, string[]>();
+  private queueResyncSettlements: Set<string> | null = null;
   private readonly sidebarCache = new SidebarCache();
   /** Opened conversations kept on disk, per SSH alias (see viewcache.ts). */
   private readonly viewCaches = new Map<string, ViewCache>();
@@ -261,6 +264,8 @@ export class DaemonClient {
 
   async connect(): Promise<ConnectResult> {
     this.historyCache.resetPending();
+    this.queueImages.clear();
+    this.queueResyncSettlements = null;
     this.sidebarFirstPage = null;
     this.intentionalDisconnect = false;
     this.announcedShutdownMode = null;
@@ -1579,6 +1584,39 @@ export class DaemonClient {
     return replayed;
   }
 
+  /** Rebuild before settlement and rendering. The UI's optimistic entries can
+   * be edited or removed locally, so they cannot serve as the wire baseline. */
+  private restoreQueueImages(event: Extract<Event, { type: "queue_updated" }>): boolean {
+    const reuse = new Set(event.reuseImageIds);
+    const next = new Map<string, string[]>();
+    for (const message of event.messages) {
+      if (!message.images?.length) continue;
+      if (reuse.has(message.id)) {
+        const previous = this.queueImages.get(message.id);
+        if (previous?.length !== message.images.length) {
+          // Never expose a half-restored attachment to edit/resend.
+          if (!this.queueResyncSettlements) {
+            this.queueResyncSettlements = new Set();
+            this.writeCommand({ type: "list_conversations" });
+          }
+          // A full snapshot restores bytes, but only this reply acknowledges
+          // a removal. Carry its settlement forward to avoid replaying it.
+          for (const id of event.settledQueueIds ?? []) this.queueResyncSettlements.add(id);
+          return false;
+        }
+        message.images.forEach((image, index) => { image.base64 = previous[index]!; });
+      }
+      next.set(message.id, message.images.map(image => image.base64));
+    }
+    delete event.reuseImageIds;
+    this.queueImages = next;
+    if (this.queueResyncSettlements?.size) {
+      event.settledQueueIds = [...new Set([...(event.settledQueueIds ?? []), ...this.queueResyncSettlements])];
+    }
+    this.queueResyncSettlements = null;
+    return true;
+  }
+
   private settleQueueCommands(event: Event): void {
     if (event.type === "error" && event.reqId) {
       // A rejected queue mutation is final; replaying it would fail again.
@@ -1656,6 +1694,7 @@ export class DaemonClient {
         const parseStartedAt = this.performanceProfilingEnabled ? performance.now() : 0;
         const parsed = JSON.parse(line) as Event;
         if (wireTrace) this.traceWire("down", parsed, line.length);
+        if (parsed.type === "queue_updated" && !this.restoreQueueImages(parsed)) continue;
         if (parsed.type === "client_exec_request" || parsed.type === "client_exec_cancel") {
           this.handleClientExec(parsed);
           continue;

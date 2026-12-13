@@ -1338,7 +1338,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
       const page = convStore.getStoredDisplayPage(convId, turns ?? INITIAL_HISTORY_TURNS, undefined, snapshotDiagnostics, windowOptions);
       if (page) {
-        const queued = convStore.getQueuedMessages(page.convId);
+        const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(page.convId);
         const summary = convStore.getSummary(page.convId);
         const responseEntries = [...page.pinnedEntries, ...page.entries];
         const sendStartedAt = metrics ? performance.now() : 0;
@@ -1403,7 +1403,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const paginateStartedAt = metrics ? performance.now() : 0;
     const page = paginated ? pageDisplayHistory(compactData.entries, turns ?? INITIAL_HISTORY_TURNS, undefined, windowOptions) : null;
     const paginateMs = metrics ? performance.now() - paginateStartedAt : 0;
-    const queued = convStore.getQueuedMessages(data.convId);
+    const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(data.convId);
     const summary = convStore.getSummary(data.convId);
     const responseEntries = page ? [...page.pinnedEntries, ...page.entries] : compactData.entries;
     const sendStartedAt = metrics ? performance.now() : 0;
@@ -2634,6 +2634,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               || capability === "update-status-push"
               || capability === "sidebar-incremental"
               || capability === "client-exec-alive"
+              || capability === "queue-image-reuse"
               || capability === "history-folded-elision"
               || capability === "history-revisions"
               || capability === "history-push"
@@ -3503,6 +3504,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "list_conversations": {
+        client.queueImages = undefined; // Also serves as a full queue resync.
         server.sendTo(client, conversationsListFor(client, cmd.reqId));
         server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
         break;

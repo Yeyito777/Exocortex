@@ -14,6 +14,28 @@ function client(): ConnectedClient {
   };
 }
 
+test("queue images travel once per socket, again on change or re-add, and always for legacy clients", () => {
+  const server = new DaemonServer("unused", () => {});
+  const connection = client(), legacy = client(), reconnect = client();
+  connection.capabilities.add("queue-image-reuse");
+  reconnect.capabilities.add("queue-image-reuse");
+  const image = { base64: "A".repeat(1024 * 1024), mediaType: "image/png" as const, sizeBytes: 786432 };
+  const message = { id: "q1", convId: "one", timing: "next-turn" as const, source: "daemon" as const, text: "hello", createdAt: 1, images: [image] };
+  const event = { type: "queue_updated" as const, messages: [message] };
+  const send = (to: ConnectedClient) => server.sendTo(to, event, true);
+  expect(send(connection)).toBeGreaterThan(image.base64.length);
+  message.text = "edited";
+  expect(send(connection)).toBeLessThan(512);
+  expect(send(legacy)).toBeGreaterThan(image.base64.length);
+  expect(send(reconnect)).toBeGreaterThan(image.base64.length);
+  message.images = [{ ...image, base64: "B".repeat(image.base64.length) }];
+  expect(send(connection)).toBeGreaterThan(image.base64.length);
+  expect(send(connection)).toBeLessThan(512);
+  server.sendTo(connection, { type: "queue_updated", messages: [] });
+  expect(connection.queueImages).toBeUndefined();
+  expect(send(connection)).toBeGreaterThan(image.base64.length);
+});
+
 describe("daemon JSON-lines Unicode transport", () => {
   test("preserves commands across every possible multibyte split", () => {
     const text = "🐋 café 日本語";
