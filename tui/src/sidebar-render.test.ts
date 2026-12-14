@@ -798,25 +798,32 @@ describe("Chat view: Discord-style unread counts", () => {
       conversation("one", 1, { unread: true }),
       conversation("busy", 2, { streaming: true }),
       conversation("read", 3),
-      conversation("muted", 4, { unread: true, unreadCount: 2, muted: true }),
+      conversation("muted", 4, { unread: true, unreadCount: 2, muted: true, streaming: true }),
       conversation("lots", 5, { unread: true, unreadCount: 140 }),
-      conversation("in-work-a", 6, { folderId: "work", unread: true, unreadCount: 4 }),
-      conversation("in-work-b", 7, { folderId: "work", unread: true }),
-      conversation("in-quiet", 8, { folderId: "quiet", unread: true, unreadCount: 5 }),
+      conversation("in-work-a", 6, { folderId: "work", unread: true, unreadCount: 4, streaming: true }),
+      conversation("in-work-b", 7, { folderId: "work", unread: true, streaming: true }),
+      conversation("in-quiet", 8, { folderId: "quiet", unread: true, unreadCount: 5, streaming: true }),
+      conversation("both", 9, { streaming: true, unread: true, unreadCount: 7 }),
+      conversation("waiting", 10, { streaming: true, providerWaiting: true }),
     ];
     return sidebar;
   }
 
   for (const placement of placements) {
-    test(`a red count where the dot was, folders summing their children (${placement.conversations})`, () => {
+    test(`blue streaming dots alongside red unread counts on chats and folders (${placement.conversations})`, () => {
       const rows = renderSidebar(chatSidebar(), 20, true, null, new Set(), null, null, placement, true);
       const row = (name: string) => rows.find(r => strip(r).includes(` ${name}`))!;
       for (const r of rows) expect(visibleLength(r)).toBe(SIDEBAR_WIDTH);
       expect(row("three")).toContain(badge("3"));
       expect(row("one")).toContain(badge("1"));
       expect(row("lots")).toContain(badge("99+"));
-      // No activity dots at all in this view: not for unread, not for streaming.
-      expect(rows.join("")).not.toContain("◉");
+      expect(row("busy")).toContain(theme.accent + "◉");
+      expect(row("both")).toContain(theme.accent + "◉");
+      expect(row("both")).toContain(badge("7"));
+      expect(row("Work")).toContain(theme.accent + "2◉");
+      for (const name of ["three", "read", "muted", "Quiet", "waiting"]) {
+        expect(row(name)).not.toContain("◉");
+      }
       expect(row("busy")).not.toContain(theme.notificationBg);
       expect(row("read")).not.toContain(theme.notificationBg);
       expect(row("muted")).not.toContain(theme.notificationBg);

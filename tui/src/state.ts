@@ -548,8 +548,8 @@ export function chatViewActive(state: RenderState): boolean {
 }
 
 /**
- * The sidebar follows the chat view (unread counts in place of the activity
- * dots). The new-chat screen has no conversation yet: it follows the chat the
+ * Chat shows streaming dots and unread counts in the sidebar.
+ * The new-chat screen has no conversation yet: it follows the chat the
  * new one opens as, which it is when the daemon gives chats
  * (sidebar/optimisticconversations.ts).
  */

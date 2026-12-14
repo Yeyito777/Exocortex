@@ -248,8 +248,9 @@ Four depths, each a superset of the one before:
 | **Work** (today's Ctrl+O) | + thinking, tool calls, notifications in full | Ctrl+I toggles |
 | **Detail** (today's Ctrl+I) | + tool output | Ctrl+Shift+I toggles |
 
-- In Chat the sidebar's activity dots give way to an unread count, as
-  Discord's: a red pill at the row's right end with the messages for him since
+- In Chat the sidebar shows a blue ◉ while a conversation streams. A collapsed
+  folder counts its streaming conversations beside the dot. The red pill at
+  the row's right end counts the messages for him since
   he read the conversation (each send counts one; a turn that sent none counts
   one when it marks the conversation unread, an error ending his turn; a
   reaction none), `99+` past 99, summed on a collapsed folder; muted rows show

@@ -268,7 +268,7 @@ export function renderSidebar(
   optimisticStreamingConvId: string | null = null,
   remoteAlias: string | null = null,
   placement: SidebarIndicatorPlacement = sidebarIndicatorPlacement(),
-  /** Chat view: a red count of messages for him replaces the activity dots. */
+  /** Chat keeps the blue streaming dot alongside the red unread count. */
   chatView = false,
 ): string[] {
   const rows: string[] = [];
@@ -422,12 +422,11 @@ export function renderSidebar(
       // A muted folder (itself or through an ancestor) shows none of its
       // conversations' activity; an open one shows none anyway.
       if (!isOpenTreeFolder && !notificationsMuted) {
-        // One counted dot per state its unmuted children show (`3◉ 2◉`); the
-        // green count stands for their unread conversations (no red badge).
+        // Count the dots shown on the unmuted child rows.
         const dots = aggregate?.dots ?? { streaming: 0, warning: 0, unread: 0 };
         if (chatView) unreadMessages = aggregate?.unreadMessages ?? 0;
-        else folderDots = ([["unread", theme.success], ["streaming", theme.accent], ["warning", theme.warning]] as const)
-          .filter(([state]) => dots[state] > 0)
+        folderDots = ([["unread", theme.success], ["streaming", theme.accent], ["warning", theme.warning]] as const)
+          .filter(([state]) => dots[state] > 0 && (!chatView || state === "streaming"))
           .map(([state, color]) => ({ icon: countedActivityIndicator(ACTIVITY_GLYPH, dots[state]), color }));
         subagentIcon = subagentIndicator(aggregate?.subagentCount ?? 0);
         backgroundTaskIcon = backgroundTaskIndicator(aggregate?.backgroundTaskCount ?? 0);
@@ -448,13 +447,10 @@ export function renderSidebar(
       // no streaming, waiting or unread dot, no task counts. The bell, star and
       // mark stay; they are the owner's own settings.
       if (!notificationsMuted) {
-        if (chatView) {
-          unreadMessages = unreadMessageCount(conv);
-        } else {
-          const indicator = conversationActivityIndicator(conv, activityContext);
-          streamIcon = indicator.icon;
-          streamIconColor = indicator.color;
-        }
+        if (chatView) unreadMessages = unreadMessageCount(conv);
+        const indicator = conversationActivityIndicator(conv, activityContext, chatView);
+        streamIcon = indicator.icon;
+        streamIconColor = indicator.color;
         const work = conversationWorkCounts(conv);
         subagentIcon = subagentIndicator(work.subagents);
         backgroundTaskIcon = backgroundTaskIndicator(work.commands);

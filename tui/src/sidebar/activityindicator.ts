@@ -86,9 +86,10 @@ export function conversationActivityState(
 export function conversationActivityIndicator(
   conv: Pick<ConversationSummary, "streaming" | "tasks" | "unread" | "providerWaiting">,
   context: ConversationActivityContext,
+  streamingOnly = false,
 ): ConversationActivityIndicator {
   const state = conversationActivityState(conv, context);
-  if (!state) return { icon: "", color: "" };
+  if (!state || (streamingOnly && state !== "streaming")) return { icon: "", color: "" };
   const color = state === "streaming" ? theme.accent : state === "warning" ? theme.warning : theme.success;
   return { icon: `${ACTIVITY_GLYPH} `, color };
 }

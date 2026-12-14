@@ -1034,7 +1034,7 @@ describe("on screen", () => {
     expect(shown[separator - 1]!.trim()).toBe("↓ 1 new message");
   });
 
-  test("the new-chat screen's sidebar keeps the chat view's unread counts, not the activity dots", () => {
+  test("the new-chat screen's sidebar keeps the chat view's streaming dots and unread counts", () => {
     const state = chatState();
     state.cols = 100;
     state.rows = 20;
@@ -1047,7 +1047,7 @@ describe("on screen", () => {
     const sidebarRow = (screen: string[], title: string) => screen.find(row => row.includes(title))!.split("│")[0]!;
 
     const chat = screenOf(state);
-    expect(sidebarRow(chat, "Busy")).not.toContain("◉");
+    expect(sidebarRow(chat, "Busy")).toContain("◉");
     expect(sidebarRow(chat, "Unread")).not.toContain("◉");
     expect(sidebarRow(chat, "Unread")).toContain("2");
 
@@ -1055,11 +1055,11 @@ describe("on screen", () => {
     resetDraftConversationState(state);
     expect(state.convId).toBeNull();
     const draft = screenOf(state);
-    expect(sidebarRow(draft, "Busy")).not.toContain("◉");
+    expect(sidebarRow(draft, "Busy")).toContain("◉");
     expect(sidebarRow(draft, "Unread")).not.toContain("◉");
     expect(sidebarRow(draft, "Unread")).toContain("2");
 
-    // With the messages view chosen (Ctrl+O, a saved preference) the dots come back.
+    // With the messages view chosen (Ctrl+O, a saved preference) the unread dots come back.
     state.showAllMessages = true;
     const messages = screenOf(state);
     expect(sidebarRow(messages, "Busy")).toContain("◉");
