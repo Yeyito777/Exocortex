@@ -1070,7 +1070,10 @@ export function buildMessageLines(
     subIndex: number,
     copyLine: WrapCopyLine | null = null,
   ) => {
-    if (!isVisuallyBlankLine(line)) {
+    const closing = lineAnchors.at(-1);
+    const needsMargin = closing && closing.owner !== owner
+      && (closing.segment === "sent_metadata" || closing.segment === "chat_notice");
+    if ((pendingDay || needsMargin) && !isVisuallyBlankLine(line)) {
       // Chat view: the first shown row of a new day comes under that day's row, a blank row on each side.
       if (pendingDay) {
         const day = pendingDay;
@@ -1085,8 +1088,7 @@ export function buildMessageLines(
         shownDay = day.key;
       }
       // A sent message's ↗ row, or an error's row, closes it: whatever follows stands one blank row apart.
-      const closing = lineAnchors.length > 0 ? lineAnchors[lineAnchors.length - 1]! : null;
-      if (closing && closing.owner !== owner && (closing.segment === "sent_metadata" || closing.segment === "chat_notice")) {
+      if (needsMargin && lineAnchors.at(-1) === closing) {
         pushChromeRow("", owner, "sent_margin_bottom");
       }
     }

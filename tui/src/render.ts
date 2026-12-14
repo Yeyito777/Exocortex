@@ -1360,7 +1360,6 @@ function renderMessageArea(
     if (viewportRow) {
       const { line, lineIndex: lineIdx, startCol, displayPrefixWidth } = viewportRow;
       const plain = stripAnsi(line);
-      const canonicalPlain = stripAnsi(allLines[lineIdx]);
       const searchRanges = searchQuery ? findSearchMatches(plain, searchQuery) : [];
       let rendered = line;
       const math = inVisual ? mathImageSpan(lineAnchors[lineIdx], lineIdx) : null;
@@ -1419,8 +1418,8 @@ function renderMessageArea(
       // Blank canonical lines use a virtual cursor at the end of their padding.
       // Include that otherwise-exclusive endpoint so renderLineWithCursor can
       // append the visible cursor cell, while keeping reflow boundaries exclusive.
-      const cursorAtBlankLineEnd = canonicalPlain.trim().length === 0
-        && vCursor.col === sourceEnd;
+      const cursorAtBlankLineEnd = historyFocused && lineIdx === vCursor.row
+        && vCursor.col === sourceEnd && stripAnsi(allLines[lineIdx]).trim().length === 0;
       if (!viewportRow.userText
         && historyFocused
         && lineIdx === vCursor.row

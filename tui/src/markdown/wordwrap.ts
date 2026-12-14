@@ -21,6 +21,8 @@ export interface MarkdownWrapResult {
 }
 
 export interface MarkdownWrapOptions {
+  /** A complete blank line outside a fence ends all paragraph-level formatting. */
+  onStablePrefix?: (offset: number, rows: number) => void;
   /**
    * Renders a display block (`tex` without delimiters, `source` the original
    * delimited fragment) as image rows, or returns null to keep the Unicode text.
@@ -130,6 +132,9 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     copy.push(...rendered.copy.map(row => row && prefixWidth > 0 ? { ...row, displayStart: row.displayStart + prefixWidth } : row));
   };
 
+  let stableEnd = 0;
+  let stableRows = 0;
+  let sawMathFence = false;
   let i = 0;
   while (i < inputLines.length) {
     // Detect fenced code blocks: ```language ... ```
@@ -150,6 +155,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // A closed ```math fence is display math (an unclosed one is still streaming).
       const tex = closed ? mathFenceTex(language, codeLines) : null;
       if (tex) {
+        sawMathFence = true;
         const fence = "`".repeat(fenceLen);
         pushDisplayMath({ tex, source: [fence + language, ...codeLines, fence].join("\n"), prefix: openingIndent, trailing: "" });
         continue;
@@ -221,8 +227,20 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
 
     wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links);
     i++;
+    // The final empty split item can still grow into a nonempty line.
+    if (i < inputLines.length && !sawMathFence) {
+      stableEnd = i;
+      stableRows = result.length;
+    }
   }
 
+  if (options.onStablePrefix && stableEnd && !displayMath) {
+    let offset = text.length;
+    for (let line = inputLines.length - 1; line >= stableEnd; line--) {
+      offset -= inputLines[line].length + (line === stableEnd ? 0 : 1);
+    }
+    options.onStablePrefix(offset, stableRows);
+  }
   return { lines: result, cont, join, copy, links, ...(images.length > 0 ? { images } : {}) };
 }
 

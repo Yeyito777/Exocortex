@@ -29,6 +29,36 @@ describe("rehydrated block render caching", () => {
   const paint = (block: Block, width = 80, expanded = false, errored = false) =>
     renderBlockCached(block, width, registry, styles, expanded, errored);
 
+  test("streaming reuses only completed paragraphs and preserves copy and link metadata", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block, 34);
+    const update = (text: string, width = 34) => {
+      block.text = text;
+      const next = paint(block, width);
+      // Fresh registry identities also bypass the rehydrated cache.
+      expect(next).toEqual(renderBlockCached({ ...block }, width, [], [], false));
+      return next;
+    };
+    const lead = "> See [this link](https://example.com) for **details**.\n\n";
+    const first = update(lead + "A *new");
+    const next = update(block.text + "\nline*");
+    expect(first.links?.[0]?.length).toBeGreaterThan(0);
+    expect(next.links?.[0]).toBe(first.links?.[0]);
+    expect(next.copy?.[0]).toBe(first.copy?.[0]);
+    for (const chunk of [
+      "\n", "\n", "~~~\n", "\n", "```ts\nconst x = 1;\n\n", "x++;\n", "```\n\n",
+      "| Name | Value |\n", "| --- | --- |\n| 🙂 | two |\n\n", "Next\r", "\n\r\nlast",
+    ]) update(block.text + chunk);
+    update(block.text + " resized", 18);
+    update(block.text.replace("this link", "that link"), 18);
+    update(lead + "rewritten");
+    update(lead + "$$x\n\n");
+    update(block.text + "y$$");
+    update(lead + "```math\nx^2\n\n");
+    update(block.text + "```\n\n");
+    update(block.text + "after math");
+  });
+
   test("reuses presentation after JSON reload without reusing mutable blocks", () => {
     const block: Block = { type: "text", text: "Reloaded **markdown** with [a link](https://example.com/cache)." };
     const rendered = paint(block);

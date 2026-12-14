@@ -25,7 +25,18 @@ import { formatMarkdownChunks } from "./markdown/formatting";
 import { highlightLine } from "./markdown/highlight";
 import { RehydratedRenderCache } from "./rehydrated-render-cache";
 
+interface MarkdownPrefix {
+  text: string;
+  rows: number;
+}
+
+interface MarkdownStream {
+  previous?: BlockCacheEntry;
+  prefix?: MarkdownPrefix;
+}
+
 interface BlockCacheEntry {
+  prefix?: MarkdownPrefix;
   /** Exact mutable source content at render time (detects rewrites, not just growth). */
   contentKey: string;
   /** The block fields `contentKey` was derived from, compared by identity first. */
@@ -401,8 +412,7 @@ export function renderBlockCached(
   const chronoKey = `${chronoView.progress ? formatChronoProgress(chronoView.progress) : ""}|${chronoView.showTarget ? 1 : 0}`;
   const oneRow = foldedRow && block.type === "tool_call";
   const own = blockRenderCache.get(block);
-  const reusable = (entry: BlockCacheEntry, contentKey?: string): boolean => (contentKey === undefined ? sameSourceRefs(entry.sourceRefs, block) : entry.contentKey === contentKey)
-    && entry.width === contentWidth
+  const sameLayout = (entry: BlockCacheEntry): boolean => entry.width === contentWidth
     && entry.showToolOutput === showToolOutput
     && entry.toolCallErrored === toolCallErrored
     && entry.themeName === theme.name
@@ -415,21 +425,26 @@ export function renderBlockCached(
   // Fast path: this exact block object with unchanged field references. Every
   // history frame passes here for every loaded block, so it must not
   // serialize or copy content.
-  if (own && reusable(own)) return own.result;
+  if (own && sameSourceRefs(own.sourceRefs, block) && sameLayout(own)) return own.result;
 
   const sourceRefs = blockSourceRefs(block);
   const contentKey = blockContentKey(block);
   const rehydratedKey = `${block.type}:${contentKey}`;
   const cached = own ?? rehydratedBlockRenderCache.get(rehydratedKey);
-  if (cached && reusable(cached, contentKey)) {
+  if (cached && cached.contentKey === contentKey && sameLayout(cached)) {
     blockRenderCache.set(block, { ...cached, sourceRefs });
     return cached.result;
   }
 
   const mathGeneration = mathImageGeneration();
   const math = mathKey && mathKey !== "text" ? createDisplayMathImageRenderer() : undefined;
-  const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow);
+  const streaming = own !== undefined && own.contentKey !== contentKey;
+  const stream: MarkdownStream | undefined = streaming && block.type === "text"
+    ? { previous: sameLayout(own) ? own : undefined }
+    : undefined;
+  const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream);
   const entry: BlockCacheEntry = {
+    prefix: stream?.prefix,
     contentKey,
     sourceRefs,
     width: contentWidth,
@@ -448,7 +463,6 @@ export function renderBlockCached(
   // A block whose content changed in place is streaming; its intermediate
   // prefixes would only evict reusable entries from the shared LRU, as would
   // a running Chrono call's line, which changes with the clock.
-  const streaming = own !== undefined && own.contentKey !== contentKey;
   if (!streaming && !chronoView.progress) {
     rehydratedBlockRenderCache.set(rehydratedKey, { ...entry, sourceRefs: NO_SOURCE_REFS }, contentKey.length * 2 + wrapResultBytes(result));
   }
@@ -465,6 +479,7 @@ function renderBlock(
   math?: DisplayMathImageRenderer,
   chrono: ChronoCallView = {},
   foldedRow = false,
+  stream?: MarkdownStream,
 ): WrapResult {
   const lines: string[] = [];
   const cont: boolean[] = [];
@@ -505,7 +520,29 @@ function renderBlock(
         // Assistant text blocks: full markdown rendering.
         // markdownWordWrap handles code blocks, tables, HRs, inline
         // formatting, and word wrapping — output is fully formatted.
-        const md = markdownWordWrap(text, contentWidth, theme.reset, math ? { displayMath: math.render } : {});
+        // Display math is extracted across paragraph boundaries before wrapping.
+        // Keep the full parser for possible delimiters, including unfinished ones.
+        const incremental = stream && !/[$\\]/.test(text) ? stream : undefined;
+        const previous = incremental?.previous;
+        let offset = 0;
+        if (incremental && previous?.prefix && text.startsWith(previous.prefix.text)) {
+          incremental.prefix = previous.prefix;
+          offset = previous.prefix.text.length;
+          const prior = previous.result;
+          for (let row = 0; row < previous.prefix.rows; row++) {
+            lines.push(prior.lines[row]);
+            cont.push(prior.cont[row]);
+            join.push(prior.join[row]);
+            copy.push(prior.copy?.[row] ?? null);
+            links.push(prior.links?.[row] ?? []);
+          }
+        }
+        const md = markdownWordWrap(text.slice(offset), contentWidth, theme.reset, {
+          displayMath: math?.render,
+          onStablePrefix: incremental ? (end, rows) => {
+            incremental.prefix = { text: text.slice(0, offset + end), rows: lines.length + rows };
+          } : undefined,
+        });
         const indented = new Map<WrapImage, WrapImage>();
         for (let i = 0; i < md.lines.length; i++) {
           const imageRow = md.images?.[i];
