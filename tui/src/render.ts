@@ -2136,16 +2136,6 @@ export function render(state: RenderState, previewAlias?: string): boolean {
     }
   }
 
-  if (previewAlias) {
-    // Reserve the normal prompt and status rows so the transcript stays put
-    // on handoff. This copy has no editable prompt, cursor or media requests.
-    for (let row = messageAreaStart + messageAreaHeight; row <= rows; row++) emitSidebarCol(ctx, row);
-    const label = truncateToWidth(` ↻ updating · ${previewAlias}`, chatW);
-    appendRowWrite(ctx, Math.min(rows, firstInputRow), chatCol, bgLine(`${theme.warning}${label}${theme.reset}`));
-    flushFrame(state, { rows: ctx.frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0 });
-    return true;
-  }
-
   // ── Autocomplete popup (overlays message area above input) ────
   const autocompleteRect = renderAutocompletePopup(ctx, state, chatW, bottomStartRow, macroPopupRows(state));
 
@@ -2166,11 +2156,19 @@ export function render(state: RenderState, previewAlias?: string): boolean {
   }
 
   // ── Input rows ────────────────────────────────────────────────
-  renderInputArea(
-    ctx, state, inputRowCount, firstInputRow,
-    coloredInputLines, isNewLine, lineStarts,
-    promptFocused,
-  );
+  if (previewAlias) {
+    // The preview has the live layout but no draft, blinking cursor or controls.
+    emitSidebarCol(ctx, firstInputRow);
+    const icon = truncateToWidth(" ↻ ", chatW);
+    const label = truncateToWidth(sidebarOpen ? "updating" : `updating · ${previewAlias}`, chatW - 3);
+    appendRowWrite(ctx, firstInputRow, chatCol, bgLine(`${theme.accent}${icon}${theme.muted}${label}${theme.reset}`));
+  } else {
+    renderInputArea(
+      ctx, state, inputRowCount, firstInputRow,
+      coloredInputLines, isNewLine, lineStarts,
+      promptFocused,
+    );
+  }
 
   // ── Separator below input ─────────────────────────────────────
   emitSidebarCol(ctx, sepBelow);
@@ -2219,6 +2217,11 @@ export function render(state: RenderState, previewAlias?: string): boolean {
       emitSidebarCol(ctx, row);
     }
     appendPositionedPayload(ctx, btwPanel.payload);
+  }
+
+  if (previewAlias) {
+    flushFrame(state, { rows: ctx.frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0 });
+    return true;
   }
 
   // ── Inline history images (Kitty graphics placements) ─────────

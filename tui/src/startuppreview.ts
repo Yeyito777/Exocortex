@@ -5,12 +5,14 @@
  */
 import { readFileSync, renameSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { sidebarFirstPageConversationIds, sidebarFolderConversationCounts } from "@exocortex/shared/sidebar-first-page";
 import { cachedOpenEvents } from "./cachedopen";
 import { completeInitialConversationBackfill, prepareConversationOpen } from "./conversationscroll";
 import { handleEvent, type DaemonActions } from "./events";
 import { invalidateFrame } from "./frame";
 import { withoutInlineImages } from "./inlineimages";
-import type { ConversationSummary } from "./messages";
+import type { ConversationSummary, FolderSummary, UsageData } from "./messages";
+import { focusConversationById } from "./sidebar";
 import type { Event } from "./protocol";
 import { render } from "./render";
 import { applyRouteViewState, daemonRouteKey, type RouteViewState } from "./startingstate";
@@ -19,7 +21,39 @@ import { viewCacheDir, type CachedView, type ViewCache } from "./viewcache";
 
 const summaryPath = (alias: string) => join(viewCacheDir(alias), "last-chat.json");
 
-/** Keep only the focused row, beside its cache and out of the persistent UI preferences. */
+interface StartupSidebar {
+  conversations: ConversationSummary[];
+  folders: FolderSummary[];
+  folderConversationCounts: Record<string, number>;
+}
+
+/** Use the same window as the incremental bootstrap. A full list can be several MB. */
+function startupSidebar({ sidebar, rows }: RenderState, focusedId: string): StartupSidebar | undefined {
+  if (!sidebar.listLoaded) return undefined;
+  const { conversations, folders, folderView, currentFolderId, expandedFolderIds, scrollOffset, selectedItem } = sidebar;
+  const ids = new Set(sidebarFirstPageConversationIds(conversations, folders, {
+    folderView, currentFolderId, expandedFolderIds: [...expandedFolderIds], scrollOffset, rows, conversationIds: [],
+  }));
+  if (selectedItem?.type === "conversation") ids.add(selectedItem.id);
+  ids.delete(focusedId); // saved separately with the chat
+  return {
+    conversations: conversations.filter(c => ids.has(c.id)).map(
+      ({ tasks, integrations, goal, ...row }) => row,
+    ),
+    folders: folders.map(({ effectiveInstructions, ...folder }) => folder),
+    folderConversationCounts: sidebar.partial?.folderConversationCounts ?? sidebarFolderConversationCounts(conversations, folders),
+  };
+}
+
+/** Only the meter windows shown in the footer. Never persist account or billing details. */
+function startupMeters(state: RenderState, provider: ConversationSummary["provider"]): UsageData | undefined {
+  const usage = state.usageByProvider[provider];
+  if (!state.authByProvider[provider] || !usage || (!usage.fiveHour && !usage.sevenDay)) return undefined;
+  const { fiveHour, sevenDay, capacity, fiveHourCapacity, noFiveHourLimit, fable, fableCapacity } = usage;
+  return { fiveHour, sevenDay, capacity, fiveHourCapacity, noFiveHourLimit, fable, fableCapacity };
+}
+
+/** Keep the last view beside its chat cache, outside persistent preferences. */
 export function saveStartupSummary(route: string, state: RenderState): void {
   const alias = state.sshRemote?.alias;
   if (!alias || daemonRouteKey(alias) !== route) return;
@@ -32,7 +66,9 @@ export function saveStartupSummary(route: string, state: RenderState): void {
       return;
     }
     mkdirSync(viewCacheDir(alias), { recursive: true, mode: 0o700 });
-    writeFileSync(temp, JSON.stringify({ alias, summary }), { mode: 0o600 });
+    const sidebar = startupSidebar(state, summary.id);
+    const meters = startupMeters(state, summary.provider);
+    writeFileSync(temp, JSON.stringify({ alias, summary, sidebar, meters }), { mode: 0o600 });
     renameSync(temp, path);
   } catch {
     try { rmSync(temp, { force: true }); } catch { /* optional cache */ }
@@ -47,7 +83,7 @@ export function loadStartupPreview(alias: string, route: RouteViewState | undefi
     if (saved.alias !== alias || saved.summary?.id !== id || typeof saved.summary.title !== "string") return null;
     const view = cache.view(id, folded);
     if (!view || (view.backfill && view.backfill.convId !== id)) return null;
-    return new StartupPreview(alias, route, view, saved.summary);
+    return new StartupPreview(alias, route, view, saved.summary, saved.sidebar, saved.meters);
   } catch {
     return null;
   }
@@ -60,12 +96,32 @@ const offline: DaemonActions = {
 export class StartupPreview {
   private readonly screen = createInitialState();
   private loaded = false;
+  private readonly needsSidebar: boolean;
 
-  constructor(private readonly alias: string, route: RouteViewState, view: CachedView, summary: ConversationSummary) {
+  constructor(
+    private readonly alias: string, route: RouteViewState, view: CachedView, summary: ConversationSummary,
+    sidebar?: StartupSidebar, meters?: UsageData,
+  ) {
     const screen = this.screen;
     screen.sshRemote = { alias, connected: false };
+    screen.sidebar.open = !!route.sidebarCursor;
     applyRouteViewState(screen, route);
-    screen.sidebar.conversations = [summary];
+    this.needsSidebar = !sidebar;
+    if (sidebar) {
+      screen.sidebar.folders = sidebar.folders;
+      screen.sidebar.conversations = [summary, ...sidebar.conversations];
+      screen.sidebar.partial = { folderConversationCounts: sidebar.folderConversationCounts };
+    } else {
+      // A pre-upgrade cache only knows the active chat. An orphan folder ID
+      // would leave that single row invisible in the tree.
+      screen.sidebar.conversations = [{ ...summary, folderId: null }];
+      screen.sidebar.currentFolderId = null;
+    }
+    if (!sidebar || !screen.sidebar.selectedItem) focusConversationById(screen.sidebar, summary.id);
+    if (meters) {
+      screen.authByProvider[summary.provider] = true;
+      screen.usageByProvider[summary.provider] = meters;
+    }
     prepareConversationOpen(screen, view.convId);
     const { loaded, backfill, catchup } = cachedOpenEvents(view, "preview", summary);
     handleEvent(loaded, screen, offline);
@@ -89,7 +145,11 @@ export class StartupPreview {
     if (live.convId !== this.screen.convId) return true; // deleted, or the route changed
     if (event.type === "conversation_loaded" && event.convId === live.convId) this.loaded = true;
     // The summary determines owner-chat filtering. A partial sidebar can precede it.
-    return this.loaded && !live.sshConnecting && !!focusedConversation(live);
+    if (!this.loaded || live.sshConnecting || !focusedConversation(live)) return false;
+    // Upgrade a single-chat cache once, so a second window gets its sidebar
+    // without needing to close the first window.
+    if (this.needsSidebar && live.sidebar.listLoaded) saveStartupSummary(activeRoute, live);
+    return true;
   }
 
   paint(live: RenderState): boolean {
@@ -105,7 +165,9 @@ export class StartupPreview {
     }
     screen.sidebar.open = live.sidebar.open;
     screen.panelFocus = live.panelFocus;
-    screen.sidebar.updateStatus = live.sidebar.updateStatus;
+    const status = live.sidebar.updateStatus;
+    // The local daemon can answer first. Keep the two endpoints labelled.
+    screen.sidebar.updateStatus = status && { local: status.local, remote: status.remote ?? "checking" };
     return withoutInlineImages(() => render(screen, this.alias));
   }
 }

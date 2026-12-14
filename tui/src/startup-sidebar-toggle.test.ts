@@ -17,13 +17,15 @@ test.each([
   { route: "ssh", savedOpen: false, preview: "none" },
   { route: "ssh", savedOpen: true, preview: "none" },
   { route: "ssh", savedOpen: false, preview: "changed" },
+  { route: "ssh", savedOpen: true, preview: "nested" },
+  { route: "ssh", savedOpen: true, preview: "legacy" },
   { route: "ssh", savedOpen: false, preview: "deleted" },
   { route: "ssh", savedOpen: false, preview: "mismatch" },
   { route: "ssh", savedOpen: false, preview: "cancel" },
   { route: "ssh", savedOpen: false, preview: "wrong-chat" },
 ] as const)("a sidebar toggle during $route startup (saved open: $savedOpen, cache: $preview) sticks", async ({ route, savedOpen, preview: kind }) => {
   const preview = kind === "none" ? null : kind;
-  const cached = preview === "changed" || preview === "deleted" || preview === "cancel";
+  const cached = preview === "changed" || preview === "deleted" || preview === "cancel" || preview === "nested" || preview === "legacy";
   if (process.platform === "win32") return; // executable SSH fixture uses a shebang
   const root = resolve(import.meta.dir, "../..");
   const temp = mkdtempSync(join(tmpdir(), "exo-startup-sidebar-"));
@@ -42,7 +44,9 @@ test.each([
   const statePath = join(storage, "tui-state.json");
   writeFileSync(statePath, JSON.stringify({
     ...(preview && { routes: { "ssh:fixture": {
-      focusedConversationId: "fixture-conv", sidebarCursor: null, expandedFolderIds: [], conversationScrollPositions: {},
+      focusedConversationId: "fixture-conv",
+      sidebarCursor: savedOpen ? { currentFolderId: "school", selectedItem: { type: "conversation", id: "fixture-conv" }, scrollOffset: 0 } : null,
+      expandedFolderIds: savedOpen ? ["school"] : [], conversationScrollPositions: {},
     } } }),
     version: 2, focusedConversationId: "fixture-conv", conversationScrollPositions: {},
     sidebar: savedOpen
@@ -73,7 +77,16 @@ test.each([
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "last-chat.json"), JSON.stringify({
       alias: preview === "mismatch" ? "another" : "fixture",
-      summary: summary(preview === "wrong-chat" ? "other-conv" : "fixture-conv", "Cached title", 0),
+      summary: { ...summary(preview === "wrong-chat" ? "other-conv" : "fixture-conv", "Cached title", 0),
+        folderId: savedOpen ? "school" : null },
+      ...(preview === "nested" ? {
+        sidebar: {
+          folders: ["school", "archive"].map((name, sortOrder) => ({ id: name, name, parentId: null, pinned: false, sortOrder })),
+          conversations: [summary("pinned", "Saved neighbor", -1)],
+          folderConversationCounts: { school: 1, archive: 2698 },
+        },
+        meters: { fiveHour: null, sevenDay: { utilization: 5, resetsAt: null } },
+      } : {}),
     }));
     writeFileSync(join(dir, "fixture-conv@old@f.json"), JSON.stringify({
       format: 1, convId: "fixture-conv",
@@ -185,6 +198,18 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
       expect(first).toContain("Cached history");
       expect(first).toContain("Older cached prompt");
       expect(first).toContain("updating");
+      const lines = first.split("\n");
+      const prompt = lines.findIndex(line => line.includes("updating"));
+      expect(lines[prompt - 1]).toContain("─".repeat(20));
+      expect(lines[prompt + 1]).toContain("─".repeat(20));
+      if (preview === "nested") {
+        expect(first).toContain("Saved neighbor");
+        expect(first).toContain("school/");
+        expect(first).toContain("archive/ 2698");
+        expect(first).toMatch(/▸ +Cached title/);
+        expect(first).toContain("Weekly");
+      }
+      if (preview === "legacy") expect(first).toContain("▸ Cached title");
       expect(first).not.toMatch(/Connecting to remote|Quiet work|Private draft|[INV] > /);
     } else if (route === "ssh") {
       expect(first).toContain("Connecting to remote");
@@ -239,6 +264,10 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
     // Opened before the list, its cursor lands on the open conversation, as opening it later does.
     if (!savedOpen) expect(settled).toMatch(/▸ Fixture chat/);
 
+    if (preview === "legacy") {
+      const upgraded = JSON.parse(readFileSync(join(runtime, "ssh-view-cache", "fixture", "last-chat.json"), "utf8"));
+      expect(upgraded.sidebar.conversations[0].id).toBe("other-conv");
+    }
     proc.kill("SIGTERM");
     await proc.exited;
     await Promise.all([stdoutDone, stderrDone]);
@@ -247,6 +276,7 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
       const saved = JSON.parse(readFileSync(join(runtime, "ssh-view-cache", "fixture", "last-chat.json"), "utf8"));
       expect(saved.alias).toBe("fixture");
       expect(saved.summary.title).toBe("Fixture chat");
+      expect(saved.sidebar.conversations.map((row: { id: string }) => row.id)).toEqual(["other-conv"]);
     }
   } finally {
     if (proc && proc.exitCode === null) { proc.kill("SIGTERM"); await proc.exited; }
