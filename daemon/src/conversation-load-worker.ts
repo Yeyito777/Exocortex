@@ -14,6 +14,11 @@ const cache = new Map<string, { read: Read; token: string; bytes: number }>();
 let cacheBytes = 0;
 const CACHE_BYTES = 64 * 1024 * 1024;
 const CACHE_ENTRIES = 8;
+const MAX_ENTRY_BYTES = CACHE_BYTES / 2;
+const ENTRY_OVERHEAD = 4096;
+// Content alone can rule out admission. Still charge the actual serialized
+// result below, including provider state, metadata, and hash proofs.
+const MAX_CONTENT_BYTES = (MAX_ENTRY_BYTES - ENTRY_OVERHEAD) / 2;
 const jobs: Array<Extract<ConversationLoadRequest, { type: "load" | "prefetch" | "tools" }>> = [];
 let working = false;
 
@@ -39,8 +44,8 @@ function retain(key: string, token: string, read: Read) {
   if (!read.result.validatedActiveContext || !read.result.window?.prefixSequence) return false;
   // Bodies are only the actual tail. Never cache full/uncompacted archives.
   const bytes = Buffer.byteLength(JSON.stringify(read.result)) * 2
-    + (read.result.window.sparse ? 0 : read.result.window.prefixSequence * 320) + 4096;
-  if (bytes > CACHE_BYTES / 2) return false;
+    + (read.result.window.sparse ? 0 : read.result.window.prefixSequence * 320) + ENTRY_OVERHEAD;
+  if (bytes > MAX_ENTRY_BYTES) return false;
   removeCached(key);
   while (cache.size && (cacheBytes + bytes > CACHE_BYTES || cache.size >= CACHE_ENTRIES)) removeCached(cache.keys().next().value!);
   cache.set(key, { read, token, bytes }); cacheBytes += bytes;
@@ -54,11 +59,11 @@ async function pump() {
   try {
     while (jobs.length) {
       const interactive = jobs.findIndex(job => job.type !== "prefetch");
-      const request = jobs.splice(interactive < 0 ? 0 : interactive, 1)[0];
+      let request = jobs.splice(interactive < 0 ? 0 : interactive, 1)[0];
       try {
         const store = storeFor(request.path);
         if(request.type==="tools"){send({requestId:request.requestId,outputs:store.loadToolOutputs(request.id,request.toolCallIds)});continue;}
-        if (request.type === "prefetch" && !store.hasRuntimeArchive(request.id)) {
+        if (request.type === "prefetch" && !store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
           send({ requestId: request.requestId, warmed: false }); continue;
         }
         const key = JSON.stringify([request.path, request.id]);
@@ -84,11 +89,23 @@ async function pump() {
           } finally { reader.return(null); }
           // Never cache a snapshot changed during the read. Unrelated commits
           // do not invalidate it; trigger coverage is checked with schema changes.
-          if (loaded && !full && token && store.runtimeCacheToken(request.id) === token) retain(key, token, loaded);
+          if (loaded && !full && token && loaded.result.window?.prefixSequence
+              && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
+            retain(key, token, loaded);
+          }
         }
         if (request.type === "prefetch") {
-          send({ requestId: request.requestId, warmed: !cancelled && !!cached(key, store.runtimeCacheToken(request.id)) });
-          continue;
+          const current = store.runtimeCacheToken(request.id);
+          const warmed = !cancelled && !!cached(key, current);
+          send({ requestId: request.requestId, warmed });
+          // A large provider payload can put an apparently small tail over
+          // budget. Give a waiting same-chat load this verified snapshot once,
+          // without retaining it or making the foreground repeat the scan.
+          if (warmed || !loaded || !current || current !== loaded.result.readRevision) continue;
+          const joined = jobs.findIndex(job => job.type === "load" && !job.full
+            && job.path === request.path && job.id === request.id);
+          if (joined < 0) continue;
+          request = jobs.splice(joined, 1)[0];
         }
         let result: ConversationLoadResult | null = null;
         if (loaded) {
@@ -115,6 +132,16 @@ async function pump() {
 
 globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
   const request = event.data;
+  if (request.type === "instructions") {
+    // A cooperative runtime scan may be holding the normal connection's
+    // snapshot. Use the other connection, like an urgent hash restoration.
+    try {
+      send({ requestId: request.requestId, instructions: storeFor(request.path, true).loadSystemInstructions(request.id) });
+    } catch (error) {
+      send({ requestId: request.requestId, error: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
   if (request.type === "release") { prefixes.delete(request.handle); return; }
   if (request.type === "load" || request.type === "prefetch" || request.type === "tools") { jobs.push(request); void pump(); return; }
   try {

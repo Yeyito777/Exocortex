@@ -24,6 +24,7 @@ import { setCreditSyncListener } from "./providers/anthropic/credit-sync";
 import { emitClaudeAccountsChanged } from "./providers/anthropic/account-events";
 import { encodeHistoryDelta, type HistoryResponse } from "@exocortex/shared/history-delta";
 import { compactLiveBlock, describeLiveBlocks, encodeLiveBlocks, isLiveBlocksBase } from "@exocortex/shared/live-delta";
+import { chatPreview } from "./chat-preview";
 import { encodePagePush, pageBase, type PageBase } from "@exocortex/shared/history-push";
 import { effectiveConversationDefaults } from "@exocortex/shared/config";
 import { isDurationMs } from "@exocortex/shared/duration";
@@ -1275,6 +1276,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
   /** How a page goes out: delta-encoded and sent, or with `build` handed back whole (history_push). */
   interface PageEmit {
+    chatPreview?: boolean;
     /** The client's copy of the live blocks: pendingAI goes against it. */
     liveBase?: LiveBlocksBase;
     copySeq?: number;
@@ -1374,7 +1376,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           goal: summary?.goal ?? null,
           btw,
         };
-        const responseBytes = emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
+        const preview = emit.chatPreview && windowOptions.viewport?.chat && windowOptions.viewport.folded
+          && !emit.build && !emit.fromCopy && !emit.liveBase && !cachedEntryHashes?.length
+          ? chatPreview(full) : null;
+        const previewBytes = preview ? server.sendTo(target, preview, metrics !== undefined) : 0;
+        const responseBytes = emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit) + previewBytes;
         if (metrics) {
           metrics.snapshot = snapshotDiagnostics ?? {};
           metrics.compactMs = 0;
@@ -2057,7 +2063,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // window. Read-only paging, Stop, scheduling and turn admission stay cheap.
   const warmCommands = new Set([
     "btw_query", "btw_followup", "set_goal", "set_model", "set_effort",
-    "set_fast_mode", "get_system_prompt", "load_instructions", "load_tool_instructions",
+    "set_fast_mode", "get_system_prompt", "load_tool_instructions",
     "save_tool_instructions",
   ]);
   // Commands for one conversation take effect in arrival order. An inline
@@ -2072,7 +2078,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // Any command on a temporary app conversation keeps it from expiring.
     if (convId !== null && isAppConversation(convId)) touchAppConversation(convId);
     const earlier = convId === null ? undefined : startingConversationCommands.get(convId);
-    const warms = warmCommands.has(cmd.type) || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
+    // Keep instruction reads ordered with saves, without loading the transcript.
+    let conversationInstructions: string | null = null;
+    const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
+      || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
     let markStarted: (() => void) | undefined;
     if (convId !== null && (earlier || warms)) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
@@ -2083,7 +2092,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     try {
       if (earlier) await earlier;
-      if (warmCommands.has(cmd.type) && convId !== null) {
+      if (cmd.type === "load_instructions" && convId) {
+        conversationInstructions = await convStore.loadSystemInstructions(convId);
+      } else if (warmCommands.has(cmd.type) && convId !== null) {
         await convStore.getAsync(convId);
       }
       if (cmd.type === "trim_conversation" || cmd.type === "set_system_instructions") {
@@ -3503,6 +3514,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         break;
       }
 
+      case "get_conversation_info": {
+        const info = convStore.getConversationInfo(cmd.convId);
+        if (!info) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
+          break;
+        }
+        server.sendTo(client, { type: "conversation_info", reqId: cmd.reqId, ...info });
+        break;
+      }
+
       case "list_conversations": {
         client.queueImages = undefined; // Also serves as a full queue resync.
         server.sendTo(client, conversationsListFor(client, cmd.reqId));
@@ -3995,7 +4016,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       case "load_instructions": {
         const convId = cmd.convId ?? null;
         const folderId = cmd.folderId ?? null;
-        const conversation = convId ? convStore.getSystemInstructions(convId) ?? (convStore.get(convId) ? "" : null) : null;
+        const conversation = conversationInstructions;
         if (convId && conversation === null) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Conversation ${convId} not found` });
           break;
@@ -4311,7 +4332,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const liveBase = fromCopy ? fromCopy.live ?? undefined
           : client.capabilities?.has("history-push") && isLiveBlocksBase(cmd.liveBase) ? cmd.liveBase : undefined;
         const loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
-          { liveBase, copySeq, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
+          { liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
         if (!loaded) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           if (PERFORMANCE_PROFILING_ENABLED) {

@@ -9,7 +9,7 @@ import { splitOwnerMessageId } from "@exocortex/shared/messages";
  */
 
 import { CONTEXT_COMPACTION_FINISHED_KIND, isLegacyAgentMessage, SENT_MESSAGE_KIND, FOLDER_AGENTS_NOTICE_KIND, MODEL_ONLY_NOTICE_KINDS, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, combineMessageMetadata, type Block, type MessageMetadata, type ImageAttachment } from "./messages";
-import { isModelVisibleSystemNotice, isReplayHistoryMessage, userMessageUnwindFingerprints, type StoredMessage, type ApiContentBlock } from "./messages";
+import { isModelVisibleSystemNotice, isToolResultMessage, isReplayHistoryMessage, userMessageUnwindFingerprints, type StoredMessage, type ApiContentBlock } from "./messages";
 import type { ProviderId, ModelId, EffortLevel } from "./messages";
 import type { DisplayEntry, ToolOutputInfo } from "@exocortex/shared/protocol";
 import { imageIdForBytes, sniffImage } from "@exocortex/shared/image-sniff";
@@ -78,6 +78,30 @@ export function collectToolOutputs(
 }
 
 // ── Conversion ─────────────────────────────────────────────────────
+
+/** Count unindexed, in-memory history without projecting blocks, images or
+ * fingerprints. Match buildDisplayData's assistant folding and notice rules.
+ * The display tests compare both paths on the same transcripts. */
+export function countDisplayEntries(messages: readonly StoredMessage[]): number {
+  let count = 0;
+  let open: "assistant" | "result" | null = null;
+  for (const msg of messages) {
+    if (msg.role === "system" && isLegacyAgentMessage(msg.metadata)) continue;
+    if (msg.role === "assistant") {
+      if (open !== "result") count++;
+      open = "assistant";
+    } else if (msg.role === "user" && !isModelVisibleSystemNotice(msg) && isToolResultMessage(msg)) {
+      if (!open) count++;
+      open = "result";
+    } else {
+      open = null;
+      if (msg.role === "system_instructions") continue;
+      if (isModelVisibleSystemNotice(msg) && MODEL_ONLY_NOTICE_KINDS.includes(msg.metadata?.kind ?? "")) continue;
+      count++;
+    }
+  }
+  return count;
+}
 
 export function buildDisplayData(
   convId: string,

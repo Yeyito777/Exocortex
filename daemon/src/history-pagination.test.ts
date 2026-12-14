@@ -632,6 +632,16 @@ describe("folded-work elision", () => {
     const running = pageDisplayHistory(entries, 100, undefined, { byteBudget: 128 * 1024, elideFoldedWork: true, turnRunning: true });
     expect(kept(running)).toEqual([true, true, true]);
     expect(lastCall(running.entries[1])).toEqual(lastCall(entries[1]));
+
+    const finished = entries[3]!;
+    if (finished.type !== "ai" || !finished.metadata) throw new Error("expected assistant entry");
+    finished.metadata.ownerReply = false;
+    const chat = pageDisplayHistory(entries, 100, undefined, {
+      byteBudget: 128 * 1024, elideFoldedWork: true, turnRunning: true,
+      viewport: { chat: true, folded: true, cols: 100, rows: 60 },
+    });
+    expect(kept(chat)).toEqual([false, false, true]);
+    expect(lastCall(chat.entries[3])).toMatchObject({ elided: { entry: 3, block: 7 } });
   });
 
   test("a conversation that delegates opens folded in one window: its subagents' messages and finished calls cost nothing", () => {

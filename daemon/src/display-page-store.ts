@@ -237,6 +237,18 @@ function readManifest(id: string): DisplayPageManifest | null {
   }
 }
 
+/** The legacy JSON store keeps the same display counters in its projection manifest. */
+export function displayMetadata(id: string) {
+  const source = getConversationSourceSignature(id);
+  const manifest = readManifest(id);
+  if (!source || !manifest || !signaturesEqual(source, manifest.source)) return null;
+  return {
+    messageCount: manifest.historyTotalEntries,
+    contextTokens: manifest.contextTokens,
+    storedMessageCount: manifest.storedMessageCount,
+  };
+}
+
 export function hasFreshDisplayProjection(id: string): boolean {
   const source = getConversationSourceSignature(id);
   const manifest = readManifest(id);

@@ -25,6 +25,10 @@ test("cold get coalesces and strict synchronous access cannot block IPC", async 
 
 test("cold paging, full compatibility snapshots, tool outputs and metadata dedupe need no canonical load", () => {
   const id = seed();
+  // 64 archived tool rounds merge into one assistant entry. The compaction
+  // status counts as a display entry, too, unlike the sidebar count.
+  expect(convStore.getConversationInfo(id)).toMatchObject({ convId: id, title: "worker fixture", messageCount: 5 });
+  expect(convStore.getCached(id)).toBeUndefined();
   expect(convStore.getStoredDisplayPage(id, 10)).not.toBeNull();
   expect(convStore.getRenderSnapshot(id, false)?.entries.length).toBeGreaterThan(0);
   expect(convStore.getToolOutputs(id, ["old-1"])).toHaveLength(1);

@@ -66,7 +66,7 @@ export interface HistoryWindowOptions {
   elideFoldedWork?: boolean;
   /**
    * The conversation has a turn running: a folded client may show its newest
-   * committed step, so each entry's last tool call is not elided.
+   * committed step. Chat only needs candidates since the last stamped reply.
    */
   turnRunning?: boolean;
   /**
@@ -92,7 +92,7 @@ export interface HistoryWindowLimits {
    * so a window covers the history a folded client shows, not the work it hides.
    */
   elideFoldedWork?: boolean;
-  /** Keep every entry's last tool call when eliding (a turn is running), not only the newest entry's. */
+  /** Keep possible live steps when a turn is running, even before the newest entry. */
   keepLastToolCall?: boolean;
 }
 
@@ -121,7 +121,8 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
 // a tool-heavy turn's bytes. They go out empty, with where to fetch them from.
 // Text and tool results (already without output) stay, and so does the last
 // tool call of an entry a running turn may show as its newest step: every
-// entry's while a turn runs, otherwise a window's newest assistant entry's
+// entry's while a turn runs (in Chat, only back to a stamped reply),
+// otherwise a window's newest assistant entry's
 // (a turn resumed after a daemon restart continues it without a new prompt).
 
 /**
@@ -443,14 +444,20 @@ export function selectHistoryWindow(
   let aiNewerInTurn = false;
   /** A newer assistant entry of the window was already walked. */
   let aiNewerInWindow = false;
+  let mayShowRunningStep = keepLastToolCall;
   // As in planChat, a quiet stamp also hides unstamped work going
   // backwards through automated prompts. An owner's prompt ends the run.
   let quietTurn = false;
   let unstampedReply: DisplayEntry | undefined;
   for (const candidate of candidates) {
+    // A stamped owner-chat reply ends its run. Earlier calls cannot be the
+    // live step, even when intervening automated prompts joined a running turn.
+    if (rowTarget?.chat && candidate.entry.type === "ai" && candidate.entry.metadata?.ownerReply !== undefined) {
+      mayShowRunningStep = false;
+    }
     // Elided whole, so block references stay absolute and the cut below sees elided sizes.
     const source = elide
-      ? elideFoldedWork(candidate.entry, candidate.index, keepLastToolCall || (candidate.entry.type === "ai" && !aiNewerInWindow))
+      ? elideFoldedWork(candidate.entry, candidate.index, mayShowRunningStep || (candidate.entry.type === "ai" && !aiNewerInWindow))
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"

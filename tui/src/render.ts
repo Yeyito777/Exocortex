@@ -50,7 +50,7 @@ import { renderQueuePromptOverlay } from "./overlays";
 import { renderEditMessageOverlay } from "./overlays";
 import { renderInstructionsModal, type RenderedInstructionsModal } from "./instructions/render";
 import { findSearchMatches, getActiveSearchQuery, getSearchBarViewport } from "./search";
-import { padRightToWidth, termWidth, visibleLength } from "./textwidth";
+import { padRightToWidth, termWidth, truncateToWidth, visibleLength } from "./textwidth";
 import { getVoicePromptRanges } from "./voice";
 import {
   hasFocusedConversationIntegrations,
@@ -1726,7 +1726,7 @@ function buildCursorPayload(
  * the partial five-turn window is painted at the bottom for one frame before the
  * completed window jumps to its restored position.
  */
-export function render(state: RenderState): boolean {
+export function render(state: RenderState, previewAlias?: string): boolean {
   if (state.sshConnecting) {
     // Paint progress outside the transcript: a speculative startup load can
     // replace messages while SSH is probing, but must never erase this view.
@@ -2134,6 +2134,16 @@ export function render(state: RenderState): boolean {
         : placed.lines[i];
       appendRowWrite(ctx, placed.top + i, placed.col, line);
     }
+  }
+
+  if (previewAlias) {
+    // Reserve the normal prompt and status rows so the transcript stays put
+    // on handoff. This copy has no editable prompt, cursor or media requests.
+    for (let row = messageAreaStart + messageAreaHeight; row <= rows; row++) emitSidebarCol(ctx, row);
+    const label = truncateToWidth(` ↻ updating · ${previewAlias}`, chatW);
+    appendRowWrite(ctx, Math.min(rows, firstInputRow), chatCol, bgLine(`${theme.warning}${label}${theme.reset}`));
+    flushFrame(state, { rows: ctx.frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0 });
+    return true;
   }
 
   // ── Autocomplete popup (overlays message area above input) ────

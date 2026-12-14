@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
+import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, resetDraftConversationState, type RenderState } from "./state";
@@ -992,6 +993,33 @@ describe("on screen", () => {
     screen.feed(out);
     return screen.plainRows().map(row => row.trimEnd());
   }
+
+  test("a cold-switch picture paints only for the current request and never installs history", () => {
+    const state = chatState();
+    const convId = state.convId!;
+    state.conversationLoading = { convId, startedAt: Date.now() };
+    state.conversationOpenRequest = { convId, reqId: "new" };
+    const event = {
+      type: "chat_preview" as const, convId, reqId: "new", hasOlderHistory: true,
+      entries: [{ type: "user" as const, text: "visible before the full page" }],
+    };
+    expect(acceptChatPreview(state, { ...event, reqId: "old" })).toBe(false);
+    expect(acceptChatPreview(state, { ...event, convId: "elsewhere" })).toBe(false);
+    expect(acceptChatPreview(state, event)).toBe(true);
+    const picture = currentChatPreview(state)!;
+    expect(screenOf(picture).join("\n")).toContain("visible before the full page");
+    expect(picture.conversationScroll).not.toBe(state.conversationScroll);
+    expect(state.messages).toHaveLength(0);
+    expect(state.historyHasOlder).toBe(false);
+    expect(state.conversationLoading).not.toBeNull();
+    state.showTurnWork = true;
+    expect(currentChatPreview(state)).toBeNull();
+    state.showTurnWork = false;
+    state.conversationOpenRequest = { convId, reqId: "reopened" };
+    expect(currentChatPreview(state)).toBeNull();
+    state.conversationLoading = null;
+    expect(acceptChatPreview(state, { ...event, reqId: "reopened" })).toBe(false);
+  });
 
   test("a short chat starts at the top, as in the messages view", () => {
     const state = chatState();

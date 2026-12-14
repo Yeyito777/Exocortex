@@ -7,7 +7,7 @@
  */
 
 import { describe, test, expect } from "bun:test";
-import { buildDisplayData, type BuildDisplayOptions } from "./display";
+import { buildDisplayData, countDisplayEntries, type BuildDisplayOptions } from "./display";
 import { CLIENT_HOST_NOTICE_KIND, FOLDER_AGENTS_NOTICE_KIND, CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, GOAL_NOTICE_KIND, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, createModelVisibleSystemNotice, type StoredMessage, type ApiContentBlock } from "./messages";
 import type { MessageMetadata } from "./messages";
 import type { ToolSummarizerFn } from "./display";
@@ -36,7 +36,7 @@ function build(
     displayOptions?: BuildDisplayOptions;
   },
 ) {
-  return buildDisplayData(
+  const result = buildDisplayData(
     opts?.convId ?? "conv-1",
     "openai",
     "gpt-5.5",
@@ -47,6 +47,8 @@ function build(
     opts?.sum ?? summarizer,
     opts?.displayOptions,
   );
+  expect(countDisplayEntries(messages)).toBe(result.entries.filter(entry => entry.type !== "system_instructions").length);
+  return result;
 }
 
 /** Typed helper so TypeScript infers discriminated union correctly. */

@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
+import { stopConversationLoader } from "./conversation-loader";
 import { isRealUserMessage } from "./messages";
 import { orchestrateSendMessage, orchestrateGoalCycle } from "./orchestrator";
 import { cancelDeferredChronoSleep, configureChronoService, deferChronoSleep, interruptDeferredChronoSleep, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
@@ -271,5 +272,80 @@ test("commands on cold unwound conversations: delete_conversation and save_tool_
     expect(sent.filter(event => event.type === "error")).toEqual([{ type: "error", reqId: "save", message: "Nothing to save" }]);
   } finally {
     await handle.stop();
+  }
+});
+
+test("cold instruction lookups honor persisted pending text and clears without admitting the chat", async () => {
+  const first = seed();
+  const second = seed();
+  await convStore.getFullAsync(second);
+  expect(convStore.setSystemInstructions(second, "stored")).toBe(true);
+  convStore.conversationCacheInternalsForTest.evictClean();
+  persistence.savePendingConversationInstructions(new Map([[first, "pending"], [second, ""]]));
+  convStore.loadFromDisk();
+  expect(await convStore.loadSystemInstructions(first)).toBe("pending");
+  expect(await convStore.loadSystemInstructions(second)).toBe("");
+  for (const id of [first, second]) expect(convStore.getCached(id)).toBeUndefined();
+  expect(convStore.remove(second)).toBe(true);
+  expect(await convStore.loadSystemInstructions(second)).toBeNull();
+});
+
+test("load_instructions stays cold and follows same-chat save order even when commands arrive together", async () => {
+  const { createHandler } = await import("./handler");
+  const sent: Array<{ type: string; reqId?: string; conversation?: string }> = [];
+  const handle = createHandler({
+    ...server(),
+    sendTo: (_client: unknown, event: typeof sent[number]) => { sent.push(event); return 0; },
+    broadcastExcept() {}, subscribe() {}, unsubscribe() {}, setHiddenConversationFilter() {},
+    onClientClosed: () => () => {}, broadcastSidebarStatePatched() {}, broadcastSidebarItemsReordered() {},
+  } as never);
+  const client = { id: "instruction-commands", socket: { destroyed: false }, subscriptions: new Set(), capabilities: new Set() };
+  const id = seed();
+  const load = (reqId: string, convId = id) => handle(client as never, { type: "load_instructions", reqId, convId });
+  const save = (reqId: string, text: string) => handle(client as never, { type: "set_system_instructions", reqId, convId: id, text });
+  try {
+    await load("missing", "absent-conversation");
+    expect(sent.shift()).toMatchObject({ type: "error", reqId: "missing" });
+    await load("empty");
+    expect(sent.shift()).toMatchObject({ type: "instructions_loaded", reqId: "empty", conversation: "" });
+    expect(convStore.getCached(id)).toBeUndefined();
+    await Promise.all([load("before"), save("set", "new"), load("after"), save("clear", ""), load("cleared")]);
+    expect(sent.map(event => [event.reqId, event.type, event.conversation])).toEqual([
+      ["before", "instructions_loaded", ""], ["set", "ack", undefined], ["after", "instructions_loaded", "new"],
+      ["clear", "ack", undefined], ["cleared", "instructions_loaded", ""],
+    ]);
+  } finally {
+    await handle.stop();
+  }
+});
+
+test("a cold instruction snapshot superseded before delivery is retried without admitting a runtime", async () => {
+  const id = `instruction-change-${Date.now()}`;
+  ids.push(id);
+  convStore.create(id, "openai", "gpt-6.1-sol");
+  convStore.setSystemInstructions(id, "before");
+  convStore.conversationCacheInternalsForTest.evictClean();
+  const replacement = persistence.load(id)!;
+  replacement.messages[0].content = "after";
+  stopConversationLoader();
+  const NativeWorker = globalThis.Worker;
+  let replies = 0;
+  // Change durable history after the worker has captured its read token but
+  // before the RPC continuation can consume it. No timing race or sleep.
+  globalThis.Worker = class extends NativeWorker {
+    constructor(...args: ConstructorParameters<typeof NativeWorker>) {
+      super(...args);
+      this.addEventListener("message", event => {
+        if ("instructions" in event.data && ++replies === 1) persistence.save(replacement, { forceMessages: true });
+      });
+    }
+  };
+  try {
+    expect(await convStore.loadSystemInstructions(id)).toBe("after");
+    expect(replies).toBe(2);
+    expect(convStore.getCached(id)).toBeUndefined();
+  } finally {
+    globalThis.Worker = NativeWorker;
+    stopConversationLoader();
   }
 });

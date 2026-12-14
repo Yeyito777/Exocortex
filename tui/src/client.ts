@@ -239,7 +239,7 @@ export class DaemonClient {
     return this.sshAlias ? this.viewCacheFor(this.sshAlias) : null;
   }
 
-  private viewCacheFor(alias: string): ViewCache {
+  viewCacheFor(alias: string): ViewCache {
     let cache = this.viewCaches.get(alias);
     if (!cache) {
       cache = new ViewCache(new ViewCacheStore(viewCacheDir(alias)));
@@ -1207,8 +1207,10 @@ export class DaemonClient {
     turns = 5,
     viewport?: HistoryViewport,
     initialBackfillTurns?: number,
+    chatPreview = false,
   ): string {
     const command = this.conversationLoadCommand(convId, turns, viewport, initialBackfillTurns);
+    if (chatPreview && this.sshAlias && viewport?.folded && viewport.chat && !initialBackfillTurns) command.chatPreview = true;
     this.send(command);
     return command.reqId!;
   }

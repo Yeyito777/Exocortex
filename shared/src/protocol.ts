@@ -453,6 +453,13 @@ export interface ListConversationsCommand {
   reqId?: string;
 }
 
+/** Read one conversation without loading its history, subscribing or changing unread state. */
+export interface GetConversationInfoCommand {
+  type: "get_conversation_info";
+  reqId?: string;
+  convId: string;
+}
+
 /** Opt-in to incremental history responses. SHA-256 (lowercase hex) of each
  * JSON.stringify(displayEntry), in cache order; at most 2048 entries. The client
  * must retain these exact immutable entries until this request completes.
@@ -520,6 +527,8 @@ export interface LoadConversationCommand extends CachedHistoryRequest {
    * flag and opens the conversation.
    */
   peek?: true;
+  /** On a cold folded Chat open, accept a transient picture before the normal page. */
+  chatPreview?: true;
   /**
    * With history-push: the client keeps these pages (and the live part), and
    * the daemon keeps them current with history_push until it says otherwise.
@@ -1767,6 +1776,7 @@ export type Command =
   | SubscribeCommand
   | UnsubscribeCommand
   | ListConversationsCommand
+  | GetConversationInfoCommand
   | LoadConversationCommand
   | LoadConversationHistoryCommand
   | GetHistoryRevisionsCommand
@@ -2396,6 +2406,24 @@ export interface CachedHistoryResponse {
   entryBlocks?: Array<[number, number, number[]]>;
   /** Only in answers to a baseCopy: entries (entryOrder, entryBlocks) and pendingAI are against that copy. */
   baseCopy?: number;
+}
+
+export interface ConversationInfoEvent extends
+  Pick<ConversationLoadedEvent, "reqId" | "convId" | "provider" | "model" | "effort" | "fastMode" | "contextTokens" | "queuedMessages">,
+  Pick<ConversationSummary, "title" | "pinned" | "marked" | "streaming" | "createdAt" | "updatedAt"> {
+  type: "conversation_info";
+  /** Committed display entries excluding pinned instructions, after folding tool rounds. */
+  messageCount: number;
+}
+
+/** A render-only prefix to conversation_loaded. No cursors, cache or subscription changes. */
+export interface ChatPreviewEvent {
+  type: "chat_preview";
+  reqId: string;
+  convId: string;
+  entries: DisplayEntry[];
+  hasOlderHistory: boolean;
+  pendingMetadata?: MessageMetadata | null;
 }
 
 export interface ConversationLoadedEvent extends CachedHistoryResponse {
@@ -3350,7 +3378,9 @@ export type Event =
   | UsageResetResultEvent
   | TokenStatsEvent
   | ConversationsListEvent
+  | ChatPreviewEvent
   | ConversationLoadedEvent
+  | ConversationInfoEvent
   | ConversationHistoryLoadedEvent
   | HistoryRevisionsEvent
   | HistoryPushEvent

@@ -31,6 +31,20 @@ function fixture() {
   return conv;
 }
 
+test("display metadata reads only counters, excluding pinned instructions", () => {
+  const conv = fixture();
+  conv.lastContextTokens = 123;
+  store.save(conv);
+  const queries = spyOn(store.db, "query");
+  try {
+    expect(store.displayMetadata(conv.id)).toEqual({ messageCount: 60, storedMessageCount: 61, contextTokens: 123 });
+    expect(queries).toHaveBeenCalledTimes(1);
+    expect(queries.mock.calls[0]![0]).not.toMatch(/\*|display_entries|messages|active_context/i);
+  } finally {
+    queries.mockRestore();
+  }
+});
+
 test("chat seeks past automated prompts but stops reading at its visible turn limit", () => {
   const conv = fixture();
   conv.messages.push({ role: "user", content: "visible question", metadata: null });

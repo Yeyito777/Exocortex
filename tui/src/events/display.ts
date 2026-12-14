@@ -7,7 +7,7 @@ import { isLegacyAgentMessage } from "../messages";
  * Map daemon display entries to TUI message objects and push them onto
  * state.messages. Used by both conversation_loaded and history_updated.
  */
-export function pushDisplayEntries(state: RenderState, entries: DisplayEntry[]): void {
+export function pushDisplayEntries(state: Pick<RenderState, "messages">, entries: DisplayEntry[]): void {
   for (const entry of entries) {
     switch (entry.type) {
       case "user":

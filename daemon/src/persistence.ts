@@ -100,6 +100,10 @@ export function adoptLoadedConversation(result: ConversationLoadResult): boolean
   return store().adoptLoadedConversation(result);
 }
 
+export function conversationReadIsCurrent(id: string, revision: string | null): boolean {
+  return store().runtimeCacheToken(id) === revision;
+}
+
 export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
   if (backend === "sqlite") return store().hasMessageMetadata(id, fields, role);
   return jsonPersistence.load(id)?.messages.some(message => (!role || message.role === role)
@@ -291,6 +295,10 @@ export function hasConversationSidebarState(id: string): boolean {
 export function saveUnwind(base: Conversation, result: Conversation, targetHistoryCount: number, options: SaveUnwindOptions): void {
   if (backend === "sqlite") store().saveUnwind(base, result, targetHistoryCount, options);
   else jsonPersistence.saveUnwind(base, result, targetHistoryCount, options);
+}
+
+export function displayMetadata(id: string) {
+  return backend === "sqlite" ? store().displayMetadata(id) : null;
 }
 
 export function displayEntryCountBeforeUser(id: string, userMessageIndex: number): number | null {

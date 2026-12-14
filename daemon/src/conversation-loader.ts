@@ -62,6 +62,7 @@ function getWorker(lane: number): Worker {
 type Rpc = Omit<Extract<ConversationLoadRequest, { type: "load" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "hash" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "prefetch" }>, "requestId">
+  | Omit<Extract<ConversationLoadRequest, { type: "instructions" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "tools" }>, "requestId">;
 function rpc(request: Rpc, lane: number): Promise<ConversationLoadResponse> {
   if (pending.size >= 128) return Promise.reject(new Error("Conversation loader queue is full"));
@@ -118,6 +119,11 @@ export async function prefetchConversation(id: string, path = sqliteConversation
     const response = await rpc({ type: "prefetch", id, path }, 1);
     return "warmed" in response && response.warmed === true;
   } finally { if (backgroundKey === key) backgroundKey = null; }
+}
+export async function loadInstructionsOffThread(id: string, path = sqliteConversationStorePath()) {
+  const response = await rpc({ type: "instructions", id, path }, chooseLane(keyFor(path, id)));
+  if (!("instructions" in response)) throw new Error("Invalid conversation instructions response");
+  return response.instructions;
 }
 export async function loadToolOutputsOffThread(id: string, toolCallIds?: readonly string[], path = sqliteConversationStorePath()) {
   const response = await rpc({ type: "tools", id, toolCallIds, path }, chooseLane(keyFor(path, id)));

@@ -259,7 +259,11 @@ export interface RenderState {
   goal: ConversationGoal | null;
   convId: string | null;
   /** Conversation opened ahead of its canonical load (remote routes); shown as a spinner. */
-  conversationLoading: { convId: string; startedAt: number } | null;
+  conversationLoading: {
+    convId: string;
+    startedAt: number;
+    preview?: { reqId: string; messages: Message[]; pendingAI: AIMessage | null; hasOlder: boolean };
+  } | null;
   /**
    * The open conversation is painted from the on-disk view cache (over /ssh)
    * until the open's own answer confirms or replaces it (cachedopen.ts).

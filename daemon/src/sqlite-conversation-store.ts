@@ -57,7 +57,7 @@ import { clonedConversationValue, type ConversationCloneTarget } from "./convers
 import { pagedUserFingerprint, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
 import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiveCheckpoint, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
-import type { ConversationLoadResult } from "./conversation-load-protocol";
+import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
@@ -210,6 +210,15 @@ interface MessageBlobRow {
   kind: "tool_result" | "image";
   payload_json: string;
   content_hash?: string;
+}
+
+interface ProjectionRow {
+  pinned: number;
+  entry_index: number;
+  user_index: number | null;
+  type: string;
+  payload_json: string;
+  payload_hash: string | null;
 }
 
 interface CheckpointReceipt {
@@ -1102,7 +1111,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return hash.update('"]').digest("hex");
   }
 
-  private verifiedDisplay(row: { pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null }) {
+  private verifiedDisplay(row: ProjectionRow) {
     try {
       if (!row.payload_hash || this.displayHash(row) !== row.payload_hash) throw new Error("projection checksum");
       const value = JSON.parse(row.payload_json);
@@ -1621,22 +1630,102 @@ export class SqliteConversationStore implements ConversationRepository {
     return row ? `${this.openFileIdentity}:${version}:${revision}:${row.storage_generation}:${row.stored_message_count}` : null;
   }
 
-  hasRuntimeArchive(id: string): boolean {
+  /** Cheap rejection only. These counters never establish integrity or freshness. */
+  runtimeArchiveFitsCache(id: string, limit: number): boolean {
     return this.db.query(`
-      SELECT 1 FROM active_contexts a JOIN conversations c ON c.id=a.conversation_id
-      WHERE a.conversation_id=? AND c.deleted_at IS NULL
-      AND (COALESCE(json_extract(a.payload_json, '$.compactionHistoryCount'), 0)>0
-        OR COALESCE(json_extract(a.payload_json, '$.compactedAt'), 0)>0)
-    `).get(id) != null;
+      SELECT 1 FROM conversations c JOIN checkpoint_integrity i ON i.conversation_id=c.id
+      JOIN active_contexts a ON a.conversation_id=c.id
+      WHERE c.id=? AND c.deleted_at IS NULL AND i.sequence_floor>0
+        AND c.content_bytes-i.archived_bytes BETWEEN 0 AND ?
+    `).get(id, limit) != null;
+  }
+
+  private assertNoMissingCheckpoint(id: string): void {
+    if (this.db.query(`SELECT 1 FROM messages WHERE conversation_id=?
+        AND json_valid(metadata_json) AND json_extract(metadata_json,'$.kind')='context_compaction_finished' LIMIT 1`).get(id)) {
+      throw new ConversationIntegrityError("Compaction checkpoint is missing");
+    }
+  }
+
+  private checkpointDescriptor(checkpoint: CheckpointReceipt, row: ConversationRow) {
+    const active = JSON.parse(checkpoint.payload_json);
+    const floor = checkpoint.sequence_floor;
+    if (!Number.isSafeInteger(floor) || floor < 0 || floor > row.stored_message_count
+        || !Number.isSafeInteger(checkpoint.history_floor) || checkpoint.history_floor < 0) {
+      throw new ConversationIntegrityError("Checkpoint range is invalid");
+    }
+    const anchor: CheckpointHashAnchor = { historyCount: active.transcriptHistoryCount, hash: active.transcriptPrefixHash };
+    const summary = JSON.parse(checkpoint.prefix_summary_json ?? "null") as {
+      userCount: number; messageCount: number; instructions: number[];
+    } | null;
+    if (!summary || !Number.isSafeInteger(summary.userCount) || summary.userCount < 0 || summary.userCount > floor
+        || !Number.isSafeInteger(summary.messageCount) || summary.messageCount < 0 || summary.messageCount > floor
+        || !Array.isArray(summary.instructions) || summary.instructions.some((n, i) =>
+          !Number.isSafeInteger(n) || n < 0 || n >= floor || (i > 0 && n <= summary.instructions[i - 1]))
+        || checkpoint.history_floor > anchor.historyCount) {
+      throw new ConversationIntegrityError("Checkpoint prefix descriptor is invalid");
+    }
+    return { active, floor, anchor, summary };
+  }
+
+  /** Read the editor's first instruction from a single verified snapshot.
+   * The sealed prefix descriptor addresses archived instructions directly.
+   * Search only the remaining tail when the prefix contains none. */
+  loadSystemInstructions(id: string): ConversationInstructionsRead | null {
+    return this.db.transaction(() => {
+      const row = this.row(id);
+      if (!row) return null;
+      const readRevision = this.runtimeCacheToken(id)!;
+      const checkpoint = this.verifiedCheckpoint(id);
+      let floor = 0;
+      let sequence: number | undefined;
+      if (checkpoint) {
+        const descriptor = this.checkpointDescriptor(checkpoint, row);
+        floor = descriptor.floor;
+        const tail = this.db.query<{ n: number }, [string, number]>(`
+          SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND sequence>=? AND is_replay_history=1
+        `).get(id, floor)!.n;
+        if (!isValidActiveContextEnvelope(descriptor.active, checkpoint.history_floor + tail)) {
+          throw new ConversationIntegrityError("Checkpoint envelope is invalid");
+        }
+        sequence = descriptor.summary.instructions[0];
+      } else {
+        this.assertNoMissingCheckpoint(id);
+      }
+      sequence ??= this.db.query<{ sequence: number }, [string, number]>(`
+        SELECT sequence FROM messages WHERE conversation_id=? AND sequence>=? AND role='system_instructions'
+        ORDER BY sequence LIMIT 1
+      `).get(id, floor)?.sequence;
+      let content: StoredMessage["content"] = "";
+      if (sequence !== undefined) {
+        const message = this.verifiedMessages(id, [sequence]).get(sequence);
+        if (sequence >= row.stored_message_count || message?.role !== "system_instructions") {
+          throw new ConversationIntegrityError("Stored instruction index changed");
+        }
+        content = message.content;
+      }
+      // A deleted or reclassified first instruction must not silently clear
+      // the editor or promote a later one. The display index can veto an
+      // inconsistent search result, but never supplies the canonical text.
+      if (sequence === undefined || sequence > floor) {
+        const pinned = this.db.query<ProjectionRow, [string]>(`
+          SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
+          ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+          WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index LIMIT 1
+        `).get(id);
+        const expected = typeof content === "string" ? content : JSON.stringify(content);
+        if (pinned && (sequence === undefined || this.verifiedDisplay(pinned).text !== expected)) {
+          throw new ConversationIntegrityError("First stored instruction is missing or changed");
+        }
+      }
+      return { text: typeof content === "string" ? content : "", readRevision };
+    })();
   }
 
   /** Cooperative worker read; the snapshot remains pinned across batch yields. */
   *readRuntimeWindow(id: string, handle: string, full = false, includeDeleted = false): Generator<void, RuntimeWindowRead | null> {
     if (!this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(id)) {
-      if (!full && this.db.query(`SELECT 1 FROM messages WHERE conversation_id=?
-          AND json_valid(metadata_json) AND json_extract(metadata_json,'$.kind')='context_compaction_finished' LIMIT 1`).get(id)) {
-        throw new ConversationIntegrityError("Compaction checkpoint is missing");
-      }
+      if (!full) this.assertNoMissingCheckpoint(id);
       return yield* this.readFullRuntimeWindow(id, handle, full);
     }
     this.db.exec("BEGIN");
@@ -1644,28 +1733,12 @@ export class SqliteConversationStore implements ConversationRepository {
       const row = this.row(id, includeDeleted);
       if (!row) return null;
       const checkpoint = this.verifiedCheckpoint(id)!;
-      const active = JSON.parse(checkpoint.payload_json);
-      const floor = checkpoint.sequence_floor;
-      if (!Number.isSafeInteger(floor) || floor < 0 || floor > row.stored_message_count
-          || !Number.isSafeInteger(checkpoint.history_floor) || checkpoint.history_floor < 0) {
-        throw new ConversationIntegrityError("Checkpoint range is invalid");
-      }
-      const anchor: CheckpointHashAnchor = { historyCount: active.transcriptHistoryCount, hash: active.transcriptPrefixHash };
+      const { active, floor, anchor, summary } = this.checkpointDescriptor(checkpoint, row);
       const hash = checkpointTailHasher(anchor);
       const hashes = new Map<number, string>([[anchor.historyCount, anchor.hash]]);
       if (active.compactionHistoryCount !== undefined) hashes.set(active.compactionHistoryCount, active.compactionPrefixHash);
       const messages: StoredMessage[] = [];
       let count = full ? 0 : checkpoint.history_floor;
-      const summary = JSON.parse(checkpoint.prefix_summary_json ?? "null") as {
-        userCount: number; messageCount: number; instructions: number[];
-      } | null;
-      if (!summary || !Number.isSafeInteger(summary.userCount) || summary.userCount < 0 || summary.userCount > floor
-          || !Number.isSafeInteger(summary.messageCount) || summary.messageCount < 0 || summary.messageCount > floor
-          || !Array.isArray(summary.instructions) || summary.instructions.some((n, i) =>
-            !Number.isSafeInteger(n) || n < 0 || n >= floor || (i > 0 && n <= summary.instructions[i - 1]))
-          || checkpoint.history_floor > anchor.historyCount) {
-        throw new ConversationIntegrityError("Checkpoint prefix descriptor is invalid");
-      }
       let instructionRows = 0;
       const instructions: StoredMessage[] = [];
       if (full) {
@@ -2854,6 +2927,15 @@ export class SqliteConversationStore implements ConversationRepository {
     this.loadedById.set(base.id, new WeakRef(base));
   }
 
+  /** Avoid selecting the potentially large active context or any display payload. */
+  displayMetadata(id: string) {
+    return this.db.query<{ messageCount: number; contextTokens: number | null; storedMessageCount: number }, [string]>(`
+      SELECT display_entry_count AS messageCount, last_context_tokens AS contextTokens,
+             stored_message_count AS storedMessageCount
+      FROM conversations WHERE id=? AND deleted_at IS NULL
+    `).get(id);
+  }
+
   displayEntryCountBeforeUser(id: string, userMessageIndex: number): number | null {
     const row = this.db.query<{ entry_index: number }, [string, number]>(`
       SELECT entry_index FROM display_entries
@@ -3290,7 +3372,6 @@ export class SqliteConversationStore implements ConversationRepository {
           SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND user_index=? LIMIT 1
         `).get(id, startUserIndex)?.entry_index ?? 0
       : 0;
-    type ProjectionRow={pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string;payload_hash:string|null};
     const pinnedEntries = this.db.query<ProjectionRow, [string]>(`
       SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
       ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { historyEntryHash } from "@exocortex/shared/history-delta";
-import { appendMessages, clearUnread, create, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, get, getHistoryRev, getSummary, markDirty, markUnread, moveConversationToFolder, remove, setSystemInstructions, trimConversation, unwindTo } from "./conversations";
+import { appendMessages, clearUnread, create, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, get, getHistoryRev, getSummary, markDirty, markUnread, moveConversationToFolder, pushQueuedMessage, remove, setSystemInstructions, trimConversation, unwindTo } from "./conversations";
 import { clearActiveJob, setActiveJob } from "./streaming";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { LineSplitter } from "./line-splitter";
@@ -47,6 +47,36 @@ function harness() {
   };
   return { server, run, pushes };
 }
+
+test("conversation info returns current metadata and its own queue without opening history", async () => {
+  const id = conversation(1);
+  const other = conversation(0);
+  setSystemInstructions(id, "pinned");
+  const current = get(id)!;
+  current.title = "Current title";
+  current.fastMode = "ultrafast";
+  current.lastContextTokens = 234;
+  current.messages.push({ role: "user", content: "new prompt", metadata: null });
+  markDirty(id, "messages");
+  markUnread(id);
+  pushQueuedMessage(other, "unrelated", "next-turn");
+  const queued = pushQueuedMessage(id, "next", "next-turn");
+  setActiveJob(id, new AbortController(), Date.now());
+  const { run, server } = harness();
+  const events = await run({ type: "get_conversation_info", convId: id, reqId: "info" });
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({
+    type: "conversation_info", reqId: "info", convId: id, title: "Current title",
+    fastMode: "ultrafast", streaming: true, contextTokens: 234, messageCount: 3,
+    queuedMessages: [queued],
+  });
+  expect(events[0]).not.toHaveProperty("entries");
+  expect(events[0]).not.toHaveProperty("pendingAI");
+  expect(server.subscribe).not.toHaveBeenCalled();
+  expect(getSummary(id)?.unread).toBe(true);
+  expect(await run({ type: "get_conversation_info", convId: "missing", reqId: "absent" }))
+    .toMatchObject([{ type: "error", reqId: "absent", convId: "missing" }]);
+});
 
 describe("history revisions", () => {
   test("move with every change a page can show, and only then", async () => {
@@ -141,4 +171,28 @@ describe("history revisions", () => {
     expect(writes.get("legacy")).toEqual([]);
     expect(writes.get("app")).toEqual([]);
   });
+});
+
+test("a cold Chat open sends a picture first and keeps hidden work in the authoritative page", async () => {
+  const id = conversation(0);
+  const metadata = { startedAt: 1, endedAt: 2, model: "gpt-5.4", tokens: 1 };
+  const work = "private work log ".repeat(4000);
+  appendMessages(id, [
+    { role: "user", content: "question", metadata },
+    { role: "assistant", content: work, metadata: { ...metadata, ownerReply: false } },
+    { role: "user", content: "next question", metadata },
+    { role: "assistant", content: "visible reply", metadata: { ...metadata, ownerReply: true } },
+  ]);
+  const { run } = harness();
+  await run({ type: "client_capabilities", capabilities: ["history-block-pagination", "history-folded-elision"] });
+  const open = { type: "load_conversation" as const, reqId: "open", convId: id, turns: 5,
+    viewport: { cols: 100, rows: 40, folded: true, chat: true }, chatPreview: true as const };
+  const events = await run(open);
+  expect(events.slice(0, 2).map(e => e.type)).toEqual(["chat_preview", "conversation_loaded"]);
+  expect(events[0]).toMatchObject({ reqId: "open", convId: id });
+  expect(JSON.stringify(events[0])).toContain("visible reply");
+  expect(JSON.stringify(events[0])).not.toContain("private work");
+  expect(JSON.stringify(events[1])).toContain("private work");
+  expect((await run({ ...open, peek: true }))[0].type).toBe("conversation_loaded");
+  expect((await run({ ...open, chatPreview: undefined }))[0].type).toBe("conversation_loaded");
 });

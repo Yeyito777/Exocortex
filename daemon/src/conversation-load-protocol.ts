@@ -23,7 +23,14 @@ export interface ConversationLoadResult {
   readRevision?: string;
 }
 
+export interface ConversationInstructionsRead {
+  // Empty text clears the editor. A null read means there is no conversation.
+  text: string;
+  readRevision: string;
+}
+
 export type ConversationLoadRequest =
+  | { type: "instructions"; requestId: number; id: string; path: string }
   | { type: "load"; requestId: number; id: string; full: boolean; path: string }
   | { type: "prefetch"; requestId: number; id: string; path: string }
   | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string }
@@ -31,6 +38,7 @@ export type ConversationLoadRequest =
   | { type: "release"; handle: string };
 
 export type ConversationLoadResponse =
+  | { requestId: number; instructions: ConversationInstructionsRead | null; result?: never; hashes?: never; error?: never }
   | { requestId: number; result: ConversationLoadResult | null; hashes?: never; error?: never }
   | { requestId: number; hashes: Array<[number, string]>; result?: never; error?: never }
   | { requestId: number; error: string; result?: never; hashes?: never; warmed?: never }

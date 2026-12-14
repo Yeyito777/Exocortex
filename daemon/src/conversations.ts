@@ -14,7 +14,7 @@ import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent } from "./protocol";
 import { trimConversationInPlace, type TrimConversationResult } from "./conversation-trim";
-import { buildDisplayData, collectToolOutputs, type ConversationDisplayData, type DisplayEntry } from "./display";
+import { buildDisplayData, countDisplayEntries, collectToolOutputs, type ConversationDisplayData, type DisplayEntry } from "./display";
 import { summarizeTool } from "./tools/registry";
 import * as persistence from "./persistence";
 import { getConversationActivityCounts, getConversationTasks, stopBackgroundTasksForConversation } from "./conversation-activity";
@@ -32,7 +32,7 @@ import { getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
 import type { HistoryWindowOptions } from "./history-pagination";
 import { scheduleDisplayIndex } from "./display-index-backfill";
-import { loadConversationOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
+import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
@@ -1723,6 +1723,23 @@ export function getSystemInstructions(id: string): string | null {
   return storedSystemInstructions(conv);
 }
 
+/** Editor lookup. Null means missing, while an empty string is a valid clear.
+ * Cold SQLite reads never admit a runtime window or displace an active chat. */
+export async function loadSystemInstructions(id: string): Promise<string | null> {
+  if (!storedInSqlite(id) || conversations.has(id)) {
+    return getSystemInstructions(id) ?? (get(id) ? "" : null);
+  }
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const read = await loadInstructionsOffThread(id);
+    // A turn or pending save may have arrived while the worker was reading.
+    const live = conversations.get(id);
+    if (live) return pendingSystemInstructions.get(id) ?? storedSystemInstructions(live) ?? "";
+    if (!persistence.conversationReadIsCurrent(id, read?.readRevision ?? null)) continue;
+    return read ? pendingSystemInstructions.get(id) ?? read.text : null;
+  }
+  throw new Error(`Conversation ${id} kept changing during instruction loading`);
+}
+
 export function getFolderInstructions(folderId: string): string | null {
   return folders.has(folderId) ? folderInstructions.get(folderId) ?? "" : null;
 }
@@ -3097,6 +3114,40 @@ export function getIndexedSummary(id: string): PersistedConversationSummary | nu
   if (summary) return { ...summary };
   const loaded = conversations.get(id);
   return loaded ? summarizeConversation(loaded) : null;
+}
+
+/** Single-conversation metadata. Sidebar messageCount counts provider rounds,
+ * whereas info has always counted displayed entries after those rounds merge. */
+export function getConversationInfo(id: string) {
+  if (!hasConversation(id)) return null;
+  let runtime = conversations.get(id);
+  // As for display paging, an archived runtime holds only part of the transcript.
+  if (runtime && dirty.has(id) && archiveWindow(runtime.messages)) flush(id);
+  const stored = dirty.has(id) || isEphemeralConversation(id) ? null
+    : storedInSqlite(id) ? persistence.displayMetadata(id) : displayPageStore.displayMetadata(id);
+  let messageCount: number;
+  let contextTokens: number | null;
+  // The common full-array case needs no archive lookup (which can scan the array).
+  if (stored && (!runtime || stored.storedMessageCount === runtime.messages.length
+      || stored.storedMessageCount === storedMessageCount(runtime.messages))) {
+    messageCount = stored.messageCount;
+    contextTokens = runtime ? runtime.lastContextTokens : stored.contextTokens;
+  } else {
+    // Unpersisted edits, ephemeral chats and legacy JSON without a fresh index.
+    if (!runtime && !storedInSqlite(id)) runtime = get(id);
+    if (!runtime || archiveWindow(runtime.messages)) return null;
+    messageCount = countDisplayEntries(runtime.messages);
+    contextTokens = runtime.lastContextTokens;
+  }
+
+  const summary = runtime ? summarizeConversation(runtime, messageCount) : summaries.get(id);
+  if (!summary) return null;
+  const { title, model, provider, effort, fastMode, pinned, marked, createdAt, updatedAt } = summary;
+  return {
+    convId: id, title, model, provider, effort, fastMode, pinned, marked, createdAt, updatedAt,
+    contextTokens, messageCount, streaming: streaming.isStreaming(id),
+    queuedMessages: messageQueue.getQueuedMessages(id),
+  };
 }
 
 // ── Display data ───────────────────────────────────────────────────

@@ -18,6 +18,13 @@ inspect state before retrying a mutation.
 Programs that use the daemon as a dependency (their own conversations, prompts
 and tools) speak the [app API](app-api.md) over this same socket.
 
+For one conversation, `get_conversation_info` takes a `convId` and returns
+`conversation_info` with its current metadata, queue, and committed display entry
+count excluding pinned instructions. It leaves unread state and subscriptions
+alone. Older daemons reply with an unknown command error. For recent history,
+`exo history <id> --last N` uses `load_conversation` with `turns` (1–100) and
+`peek: true`.
+
 Common commands include `list_conversations`, `load_conversation`,
 `load_conversation_history`, `new_conversation`, `send_message`, `create_folder`, and
 `move_sidebar_items`. Read their exact fields in the spec before sending.
@@ -193,6 +200,13 @@ event for the named conversations (unknown and deleted ones left out).
 the conversation: no subscription, unread change, prewarm, or streaming and
 BTW catch-up. Send it only to daemons that answered `get_history_revisions`;
 older ones ignore the flag and open the conversation.
+
+A cold folded Chat open can opt into `chatPreview: true`. For work-heavy
+windows the daemon sends a smaller `chat_preview` with the same request and
+conversation IDs immediately before `conversation_loaded`. Render it only
+while that request is current. It carries no history cursor and never
+becomes a cache, stream or delta base. The normal answer always follows.
+Peeks and scroll restoration continue to use the regular page alone.
 
 With the `history-push` capability, a load with `watch` makes the daemon keep
 that copy current: its answer carries `copySeq`, and while the client is not

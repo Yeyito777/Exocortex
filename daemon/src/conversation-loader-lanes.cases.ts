@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { loadConversationOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
+import { loadConversationOffThread, loadInstructionsOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
 import { storedMessageCount } from "./conversation-window";
 import { createConversation, currentReplayHistoryPrefix, isValidActiveContextCached } from "./messages";
 import { buildConversationApiContext } from "./context-compaction";
@@ -187,4 +187,70 @@ test("ordinary writes cannot seal a structurally valid checkpoint with an unprov
   store.save(conv);
   await rejects(loadConversationOffThread(conv.id, false, store.path), /Checkpoint integrity/);
   expect(store.db.query("SELECT 1 FROM checkpoint_integrity WHERE conversation_id=?").get(conv.id)).toBeNull();
+});
+
+test("oversize tails skip speculative verification and retention, but foreground reads still verify", async () => {
+  const { store, conv } = fixture();
+  // Simulate an oversize tail without allocating a giant fixture. The counter
+  // influences cache eligibility only, never the underlying validity proof.
+  store.db.query("UPDATE conversations SET content_bytes=content_bytes+? WHERE id=?").run(16 * 1024 * 1024, conv.id);
+  expect(await prefetchConversation(conv.id, store.path)).toBe(false);
+  for (let i = 0; i < 2; i++) {
+    const read = (await loadConversationOffThread(conv.id, false, store.path))!;
+    expect(read.loadDiagnostics?.cacheHit).toBe(false);
+    expect(store.adoptLoadedConversation(read)).toBe(true);
+    releaseArchiveWindow(read.conversation.messages, read.window?.handle);
+  }
+  store.db.query("UPDATE messages SET content_json=? WHERE conversation_id=? AND sequence=?")
+    .run(JSON.stringify("damaged"), conv.id, conv.messages.length - 1);
+  // Skipping speculation must happen before touching even the last row.
+  expect(await prefetchConversation(conv.id, store.path)).toBe(false);
+  await rejects(loadConversationOffThread(conv.id, false, store.path), /content checksum/);
+});
+
+test("instruction reads verify the sealed prefix, requested bytes and revision without loading unrelated history", async () => {
+  const { store, conv } = fixture();
+  const read = () => loadInstructionsOffThread(conv.id, store.path);
+  const initial = await read();
+  expect(initial).toEqual({ text: "instructions", readRevision: store.runtimeCacheToken(conv.id)! });
+  // Unrelated payload damage is still caught on admission. A targeted lookup
+  // doesn't fetch it, and a foreground cache entry wasn't installed.
+  store.db.query("UPDATE messages SET content_json=? WHERE conversation_id=? AND sequence=?")
+    .run(JSON.stringify("damaged"), conv.id, conv.messages.length - 1);
+  expect((await read())!.readRevision).not.toBe(initial!.readRevision);
+  expect((await read())!.text).toBe("instructions");
+  await rejects(loadConversationOffThread(conv.id, false, store.path), /content checksum/);
+  store.db.query("UPDATE messages SET content_json=? WHERE conversation_id=? AND sequence=0")
+    .run(JSON.stringify("tampered"), conv.id);
+  await rejects(read(), /content checksum/);
+  store.db.query("UPDATE checkpoint_integrity SET prefix_summary_json='{}' WHERE conversation_id=?").run(conv.id);
+  await rejects(read(), /Checkpoint integrity/);
+  store.db.query("DELETE FROM active_contexts WHERE conversation_id=?").run(conv.id);
+  await rejects(read(), /checkpoint is missing/);
+});
+
+test("instruction reads distinguish missing and empty chats and select the first canonical instruction", async () => {
+  const { store, conv } = fixture();
+  const plain = createConversation("plain-instructions", "openai", "gpt-6.1-sol", 1);
+  const read = () => loadInstructionsOffThread(plain.id, store.path);
+  expect(await read()).toBeNull();
+  store.save(plain);
+  expect((await read())!.text).toBe("");
+  plain.messages.push(
+    { role: "user", content: "older", metadata: null },
+    { role: "system_instructions", content: "first", metadata: null },
+    { role: "system_instructions", content: "second", metadata: null },
+  );
+  store.save(plain);
+  expect((await read())!.text).toBe("first");
+  store.db.query("UPDATE messages SET role='system' WHERE conversation_id=? AND sequence=1").run(plain.id);
+  await rejects(read(), /instruction is missing/);
+  store.db.query("UPDATE messages SET role='system' WHERE conversation_id=? AND role='system_instructions'").run(plain.id);
+  await rejects(read(), /instruction is missing/);
+  // Instructions may also occur after the sealed prefix, not at sequence 0.
+  const tail = structuredClone(conv);
+  tail.id = "tail-instructions";
+  tail.messages.push(tail.messages.shift()!);
+  store.save(tail);
+  expect((await loadInstructionsOffThread(tail.id, store.path))!.text).toBe("instructions");
 });
