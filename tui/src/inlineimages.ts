@@ -149,7 +149,7 @@ export function fetchWhenResting(key: string | null, fetch: () => void, ms = 300
   restTimer.unref?.();
 }
 
-/** Render an isolated SSH startup frame without requesting its media from the local daemon. */
+/** Render a temporary chat view without requesting media before the full page arrives. */
 export function withoutInlineImages<T>(render: () => T): T {
   const mode = environment.mode;
   environment.mode = "off";

@@ -239,7 +239,7 @@ export class DaemonClient {
     return this.sshAlias ? this.viewCacheFor(this.sshAlias) : null;
   }
 
-  viewCacheFor(alias: string): ViewCache {
+  private viewCacheFor(alias: string): ViewCache {
     let cache = this.viewCaches.get(alias);
     if (!cache) {
       cache = new ViewCache(new ViewCacheStore(viewCacheDir(alias)));

@@ -50,7 +50,7 @@ import { renderQueuePromptOverlay } from "./overlays";
 import { renderEditMessageOverlay } from "./overlays";
 import { renderInstructionsModal, type RenderedInstructionsModal } from "./instructions/render";
 import { findSearchMatches, getActiveSearchQuery, getSearchBarViewport } from "./search";
-import { padRightToWidth, termWidth, truncateToWidth, visibleLength } from "./textwidth";
+import { padRightToWidth, termWidth, visibleLength } from "./textwidth";
 import { getVoicePromptRanges } from "./voice";
 import {
   hasFocusedConversationIntegrations,
@@ -1726,7 +1726,7 @@ function buildCursorPayload(
  * the partial five-turn window is painted at the bottom for one frame before the
  * completed window jumps to its restored position.
  */
-export function render(state: RenderState, previewAlias?: string): boolean {
+export function render(state: RenderState): boolean {
   if (state.sshConnecting) {
     // Paint progress outside the transcript: a speculative startup load can
     // replace messages while SSH is probing, but must never erase this view.
@@ -2156,19 +2156,11 @@ export function render(state: RenderState, previewAlias?: string): boolean {
   }
 
   // ── Input rows ────────────────────────────────────────────────
-  if (previewAlias) {
-    // The preview has the live layout but no draft, blinking cursor or controls.
-    emitSidebarCol(ctx, firstInputRow);
-    const icon = truncateToWidth(" ↻ ", chatW);
-    const label = truncateToWidth(sidebarOpen ? "updating" : `updating · ${previewAlias}`, chatW - 3);
-    appendRowWrite(ctx, firstInputRow, chatCol, bgLine(`${theme.accent}${icon}${theme.muted}${label}${theme.reset}`));
-  } else {
-    renderInputArea(
-      ctx, state, inputRowCount, firstInputRow,
-      coloredInputLines, isNewLine, lineStarts,
-      promptFocused,
-    );
-  }
+  renderInputArea(
+    ctx, state, inputRowCount, firstInputRow,
+    coloredInputLines, isNewLine, lineStarts,
+    promptFocused,
+  );
 
   // ── Separator below input ─────────────────────────────────────
   emitSidebarCol(ctx, sepBelow);
@@ -2217,11 +2209,6 @@ export function render(state: RenderState, previewAlias?: string): boolean {
       emitSidebarCol(ctx, row);
     }
     appendPositionedPayload(ctx, btwPanel.payload);
-  }
-
-  if (previewAlias) {
-    flushFrame(state, { rows: ctx.frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0 });
-    return true;
   }
 
   // ── Inline history images (Kitty graphics placements) ─────────

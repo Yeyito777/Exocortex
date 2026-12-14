@@ -110,7 +110,6 @@ import { startReplayConversation } from "./replay";
 import { startManualCompaction } from "./compact";
 import { chatPingsFor, chatUnansweredPingDue, runStreamFinishedPing, shouldPingForStreamCompletion } from "./ping";
 import { noteChatMessageBelow } from "./chatnewbelow";
-import { loadStartupPreview, saveStartupSummary, type StartupPreview } from "./startuppreview";
 import { stripStartupLaunchEcho } from "./startupinput";
 import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverChanged } from "./activitypanel";
 import { hasInProgressModelWork } from "./taskvisibility";
@@ -183,7 +182,6 @@ state.scratchpads = new ScratchpadStore(join(runtimeDir(), "scratchpad-cache.jso
 // conversation, sidebar cursor and tree.
 const routeViews = new RouteViewStates(savedStartingState);
 let activeRouteKey = daemonRouteKey(null);
-let startupPreview: StartupPreview | null = null;
 if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeViews);
 // The prompt a restart or crash left unsent comes back (promptdrafts.ts).
 const promptDrafts = new PromptDraftStore(join(runtimeDir(), "prompt-drafts"));
@@ -481,21 +479,7 @@ function renderFrames(): boolean {
   }
 }
 
-function paintStartupPreview(): boolean {
-  if (!startupPreview) return false;
-  try {
-    if (startupPreview.paint(state)) return true;
-  } catch { /* A broken local copy must never prevent a live open. */ }
-  startupPreview = null;
-  invalidateFrame(state);
-  return false;
-}
-
 function performRender(): number {
-  if (startupPreview) {
-    const started = performance.now();
-    if (paintStartupPreview()) return performance.now() - started;
-  }
   scheduleInstructionsPrefetch();
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
@@ -725,7 +709,6 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   const sidebarOpen = state.sidebar.open;
   const updateStatus = state.sidebar.updateStatus;
   // Folder ids belong to the old daemon; the folder view preference does not.
-  saveStartupSummary(activeRouteKey, state);
   routeViews.remember(activeRouteKey, captureRouteViewState(state));
   leaveConversationView(state);
   state.sidebar = createSidebarState(state.sidebar.folderView);
@@ -794,10 +777,6 @@ function onDaemonEvent(event: Event): void {
     // past that list: after an /ssh switch the list (requested by the probe)
     // arrives before this error.
     startingConversationLoad = null;
-    if (startupPreview) {
-      startupPreview = null;
-      scheduleRender(0);
-    }
     return;
   }
   let flushEditResendAfterEvent = false;
@@ -933,7 +912,6 @@ function onDaemonEvent(event: Event): void {
     // for the sidebar list (an older daemon sends it whole, and last).
     state.sshConnecting = null;
   }
-  if (startupPreview?.finished(event, activeRouteKey, state)) startupPreview = null;
   if (flushEditResendAfterEvent) flushDeferredEditResend();
   maybePrewarmOpenAI();
   let paintFirstText = false;
@@ -1199,7 +1177,7 @@ function canSendImages(images?: ImageAttachment[]): boolean {
 }
 
 function attachTerminalClipboardImage(image: ImageAttachment): void {
-  if (state.sshConnecting || startupPreview) return;
+  if (state.sshConnecting) return;
   if (!modelSupportsImages(state)) {
     log("warn", `tui: terminal clipboard image paste failed: image inputs are not supported by ${state.provider}/${state.model}`);
     pushSystemMessage(state, `✗ Image inputs are not supported by ${state.provider}/${state.model}. Switch to a vision-capable model to paste images.`, theme.error);
@@ -1782,7 +1760,7 @@ function maybePrewarmOpenAI(): void {
   conversationPrewarmer.observe({
     convId: state.convId, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
     eligible: running && daemon.connected && state.authByProvider.openai && !isStreaming(state)
-      && !state.sshConnecting && !startupPreview && !daemonRouteSwitchPending,
+      && !state.sshConnecting && !daemonRouteSwitchPending,
   });
 }
 
@@ -2177,7 +2155,7 @@ function deleteConversationFromUi(convId: string): void {
 }
 
 function handleKey(key: KeyEvent): void {
-  if (state.sshConnecting || startupPreview) {
+  if (state.sshConnecting) {
     if (key.event === "release") return;
     if (key.type === "ctrl-c") cleanup();
     if (key.type === "escape") daemon.ssh("cancel");
@@ -2429,14 +2407,14 @@ function sendSidebarMutation(result: KeyResult): void {
 
 /** Shift without moving the mouse: repaint only when the task panel's highlight changes. */
 function handleModifiers(ev: ModifierEvent): void {
-  if (state.sshConnecting || startupPreview) return;
+  if (state.sshConnecting) return;
   handleModifierEvent(ev, state);
   if (taskPanelHoverChanged(state)) renderAfterLocalUiMutation();
 }
 
 function handleMouse(ev: MouseEvent): void {
   // Hidden old-route controls must not remain clickable during the transition.
-  if (state.sshConnecting || startupPreview) return;
+  if (state.sshConnecting) return;
   if (ev.action !== "motion") state.pendingHistoryNavigation = null;
   if (voiceInput?.isBlockingMouse()) return;
   // The /instructions modal ignores the mouse rather than risk losing edits.
@@ -3003,20 +2981,12 @@ async function main(): Promise<void> {
     return [command];
   });
 
-  // A legacy, route-less view may seed a live load, but never a disk preview.
-  const alias = launchOptions.sshAlias;
-  const initialRenderStartedAt = performance.now();
-  if (alias) {
-    startupPreview = loadStartupPreview(alias, savedStartingState?.routes?.[daemonRouteKey(alias)],
-      daemon.viewCacheFor(alias), openingViewport(state).folded === true);
-    if (paintStartupPreview()) startupProfileMark("cached_preview");
-  }
-
   // Match entering `/ssh <alias>` once startup is complete. Going through the
   // normal route-switch path keeps local fallback and all SSH status UI intact.
   applyTuiLaunchOptions(launchOptions, daemon);
 
-  if (!startupPreview) render(state);
+  const initialRenderStartedAt = performance.now();
+  render(state);
   startupProfileMark("initial_render_done", { renderMs: Math.round((performance.now() - initialRenderStartedAt) * 1000) / 1000 });
 }
 
@@ -3056,7 +3026,6 @@ let startingStatePersisted = false;
 function persistStartingStateOnce(): void {
   if (startingStatePersisted) return;
   try {
-    saveStartupSummary(activeRouteKey, state);
     saveTuiStartingState(captureTuiStartingState(state, routeViews, activeRouteKey));
     startingStatePersisted = true;
   } catch (error) {
