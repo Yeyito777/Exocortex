@@ -293,7 +293,8 @@ Four depths, each a superset of the one before:
   each local day, the top of the loaded history included: a dim rule across
   the content width with the full date centred in it, the label dim and the
   rule dimmer (`──── December 10, 2026 ────`, always the full date;
-  `conversation.ts` `dayDivider`, re-laid narrow beside the Tasks panel). A
+  `conversation.ts` `dayDivider`, the Tasks panel clips the right rule
+  and shifts the date only if needed to keep it readable). A
   day of only quiet work gets none. A reply counts on the day of its clock.
   The history cursor never parks on a divider: it steps past it the way it
   was going (`render.ts` `offDayDivider`). The other views keep

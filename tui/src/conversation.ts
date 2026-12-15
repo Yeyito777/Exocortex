@@ -438,7 +438,7 @@ export interface RenderLineAnchor {
   openImages?: InlineImageHit[];
   /** A videos' caption row: where each caption sits. */
   videoCaptions?: VideoCaptionSlot[];
-  /** A day divider's date: the row is drawn again at the width it lands on (dayDivider). */
+  /** A day divider's date: used to clip the rule beside the Tasks panel (dayDivider). */
   divider?: string;
   /** His bubble (or what hangs on it) at the left (/chat-bubbles left): it keeps its column beside the Tasks panel. */
   bubbleLeft?: true;
@@ -697,10 +697,10 @@ export function chatGroups(
 /**
  * The chat view's day divider, as Discord's: a rule across the content width
  * with the full date in its middle (`──  December 10, 2026  ──`), the date dim
- * and the rule dimmer. Re-drawn at the width of the row it lands on (beside
- * the Tasks panel the pane is narrower: render.ts).
+ * and the rule dimmer. The Tasks panel clips the right rule. Only shift the
+ * label when the panel would cover it.
  */
-export function dayDivider(label: string, width: number): string {
+export function dayDivider(label: string, width: number, fullWidth = width): string {
   const inner = Math.max(0, width - 4);
   const text = `  ${label}  `;
   const textWidth = termWidth(text);
@@ -708,7 +708,7 @@ export function dayDivider(label: string, width: number): string {
     const pad = Math.max(0, Math.floor((width - termWidth(label)) / 2));
     return `${" ".repeat(pad)}${theme.dim}${truncateToWidth(label, Math.max(1, width))}${theme.reset}`;
   }
-  const left = Math.floor((inner - textWidth) / 2);
+  const left = Math.min(Math.floor((fullWidth - 4 - textWidth) / 2), inner - textWidth);
   const rule = `${theme.dim}${theme.muted}`;
   return `  ${rule}${"─".repeat(left)}${theme.reset}${theme.dim}${text}${theme.reset}${rule}${"─".repeat(inner - textWidth - left)}${theme.reset}`;
 }

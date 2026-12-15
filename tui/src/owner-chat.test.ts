@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
-import { buildMessageLines, sentWorkStartedAt, workingRowVisible } from "./conversation";
+import { buildMessageLines, dayDivider, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, resetDraftConversationState, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
@@ -2138,7 +2138,7 @@ describe("day dividers on screen", () => {
     return state;
   }
 
-  test("beside the Tasks panel a divider is drawn at the narrower width, one row, never wrapped", () => {
+  test("the Tasks panel clips the right rule without moving the date or wrapping the row", () => {
     const state = days();
     state.sidebar.conversations[0]!.tasks = Array.from({ length: 4 }, (_, index) => ({
       id: `child-${index}`, kind: "subagent" as const, title: `Lane ${index} with a fairly long title`, startedAt: Date.now() - 2_000,
@@ -2153,10 +2153,22 @@ describe("day dividers on screen", () => {
         if (!row.includes("──") || /^─+$/.test(row)) return;
         // Every rule row carries its date, and fits the pane beside the panel.
         expect({ offset, row }).toEqual({ offset, row: expect.stringMatching(/^  ─+  [A-Z][a-z]+ \d{1,2}, \d{4}  ─+$/) });
-        if (shown[index]!.includes("│")) besidePanel++;
+        const date = row.match(/[A-Z][a-z]+ \d{1,2}, \d{4}/)![0]!;
+        expect(row.indexOf(date)).toBe(Math.floor((state.layout.chatWidth - date.length) / 2));
+        if (shown[index]!.includes("│")) {
+          expect(row.length).toBe(state.layout.historyWidth - 2);
+          besidePanel++;
+        }
       });
     }
     expect(besidePanel).toBeGreaterThan(0);
+  });
+
+  test("a panel covering the date shifts it just enough to keep it readable", () => {
+    const date = "September 30, 2026";
+    const row = stripAnsi(dayDivider(date, 30, 90));
+    expect(row.trimEnd()).toEndWith(date);
+    expect(row.length).toBe(28);
   });
 
   test("the history cursor never rests on a divider: j/k across it, gg/G, after Ctrl+O twice", () => {

@@ -764,9 +764,8 @@ function composeViewportFrom(
     }
     const divider = lineAnchors[lineIndex]?.divider;
     if (divider !== undefined) {
-      // A day divider spans the row it lands on: drawn again at that width, never wrapped.
       const besidePanel = rows.length >= panelTopOffset && rows.length < panelEndOffset;
-      rows.push(dividerRow(divider, lineIndex, besidePanel ? narrowWidth : fullWidth));
+      rows.push(dividerRow(divider, lineIndex, besidePanel ? narrowWidth : fullWidth, fullWidth));
       lastNarrow = besidePanel;
       continue;
     }
@@ -838,9 +837,9 @@ export function offDayDivider(
   return cursor;
 }
 
-/** A day divider's row at `width` (conversation.ts dayDivider). */
-function dividerRow(label: string, lineIndex: number, width: number): ViewportHistoryRow {
-  const line = dayDivider(label, width);
+/** Keep day dividers centred on the full chat even beside the Tasks panel. */
+function dividerRow(label: string, lineIndex: number, width: number, fullWidth: number): ViewportHistoryRow {
+  const line = dayDivider(label, width, fullWidth);
   return { line, lineIndex, startCol: 0, displayPrefixWidth: 0, sourceRemainder: line };
 }
 
@@ -898,7 +897,7 @@ function composeFixedWidthRows(
       continue;
     }
     if (anchor?.divider !== undefined) {
-      rows.push(dividerRow(anchor.divider, lineIndex, safeWidth));
+      rows.push(dividerRow(anchor.divider, lineIndex, safeWidth, canonicalWidth));
       continue;
     }
 
