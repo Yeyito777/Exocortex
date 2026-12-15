@@ -1,4 +1,4 @@
-import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/messages";
+import { fastModeServiceTier } from "@exocortex/shared/messages";
 /**
  * Streaming orchestration for exocortexd.
  *
@@ -15,6 +15,7 @@ import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOw
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { hostToolDefs } from "./providers/anthropic/host-tools";
+import { codexHandlesRequest } from "./providers/openai/codex/api";
 import { planCodexThread } from "./providers/openai/codex/prompt";
 import { geminiUsageAvailability } from "./providers/gemini/usage";
 import { isDeepStrictEqual } from "node:util";
@@ -47,6 +48,7 @@ import {
   assertBoundedContextReplay,
   buildConversationApiContext,
   compactContextMessages,
+  codexRecoveryInput,
   estimateContextTokens,
   isActiveContextCompatible,
   needsPortableCheckpoint,
@@ -88,7 +90,7 @@ import { connectivity as daemonConnectivity, type ConnectivityMonitor } from "./
 import { runWithNetworkWait } from "./network-wait";
 import { runWithProxyLinkWait, type ProxyLinkWaitDeps, type ProxyLinkWaitOptions } from "./proxy-link-wait";
 import { isUsageLimitError, runWithUsageLimitWait, UsageLimitedError, type UsageAvailability } from "./usage-limit-wait";
-import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, getAppRecord, isAppConversation } from "./app-registry";
+import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, isAppConversation } from "./app-registry";
 import { claudeProxyFallbackInMs, claudeUsageAvailability } from "./providers/anthropic/availability";
 import { isProviderProxied, providerProxyConnect, providerProxyRoute } from "./provider-proxy/route";
 import { classifyNetworkFailureMessage, ClaudeAccountFailoverError } from "./providers/errors";
@@ -1358,7 +1360,12 @@ async function orchestrateAdmittedAssistantTurn(
   const systemPrompt = requestSurface.system;
   const toolDefs = requestSurface.tools;
   const allowedToolNames = requestSurface.toolNames;
+  const requestOverheadTokens = Math.ceil((systemPrompt.length + JSON.stringify(toolDefs).length) / 4);
   const contextLimit = getMaxContext(conv.provider, conv.model);
+  const codexConversation = conv.provider === "openai" && codexHandlesRequest(conv.model, {
+    tools: toolDefs, tracking: { source: "conversation", conversationId: convId },
+    claudeCodeApp: requestSurface.claudeCodeApp,
+  });
   const startingCompactionCount = conv.activeContext?.compactionCount ?? 0;
   let currentWindowNumber = conv.activeContext?.windowNumber ?? 0;
   let currentWindowId = conv.activeContext?.windowId ?? buildCodexWindowId(convId);
@@ -2098,6 +2105,10 @@ async function orchestrateAdmittedAssistantTurn(
       persistCompletedTurnPrefix();
     },
     async compactContext(messages, reason, projectedTokens) {
+      if (codexConversation && reason === "context_error") {
+        const estimate = estimateContextTokens(messages, "openai") + requestOverheadTokens;
+        messages = codexRecoveryInput(messages, estimate, contextLimit, conv.model);
+      }
       return performContextCompaction(messages, reason, projectedTokens);
     },
   };
@@ -2136,20 +2147,16 @@ async function orchestrateAdmittedAssistantTurn(
       contextPreparationError = undefined;
     }
     if (contextPreparationError) throw contextPreparationError;
-    const requestOverheadTokens = Math.ceil((systemPrompt.length + JSON.stringify(toolDefs).length) / 4);
-    // Claude Code keeps the conversation in its own session and compacts that
-    // itself, from the API's real usage: near the window (967k of 1M) and on
-    // prompt-too-long. Exocortex compacts only what this turn sends it as one
-    // prompt: history its session has not seen (another provider's turns, a
-    // rewind, a new workspace), which Claude Code cannot compact.
-    const claudeCodePrompt = manualCompaction ? null
+    // Session providers handle their own context. Count only the prompt
+    // they need to receive, including any history sent to a new session.
+    const pendingPrompt = manualCompaction ? null
       : conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory).pending
       : conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory).pending
-      : conv.provider === "openai" && runsOwnAgentLoop("openai") && !requestSurface.claudeCodeApp && !getAppRecord(convId)
+      : codexConversation
         ? planCodexThread(apiMessages, workingDirectory, systemPrompt, hostToolDefs(toolDefs), currentCodexThreadScope()).pending
       : null;
-    let projectedTokens = estimateContextTokens(claudeCodePrompt ?? apiMessages, conv.provider) + requestOverheadTokens;
-    if (!claudeCodePrompt
+    let projectedTokens = estimateContextTokens(pendingPrompt ?? apiMessages, conv.provider) + requestOverheadTokens;
+    if (!pendingPrompt
         && (!conv.activeContext || isActiveContextCompatible(conv.activeContext, conv.provider, conv.model, accountScope))) {
       projectedTokens = Math.max(conv.lastContextTokens ?? 0, projectedTokens);
       if (userMessage) {
@@ -2168,9 +2175,13 @@ async function orchestrateAdmittedAssistantTurn(
       }
     }
 
-    assertBoundedContextReplay(projectedTokens, contextLimit);
-    if (manualCompaction) {
-      apiMessages = await compactContextNow(apiMessages, "manual", projectedTokens);
+    const recovery = codexConversation
+      ? codexRecoveryInput(apiMessages, projectedTokens, contextLimit, conv.model) : apiMessages;
+    // A replacement for an oversized archive must succeed before opening a
+    // thread. Never fall through to the original transcript on failure.
+    if (recovery === apiMessages) assertBoundedContextReplay(projectedTokens, contextLimit);
+    if (manualCompaction || recovery !== apiMessages) {
+      apiMessages = await compactContextNow(recovery, manualCompaction ? "manual" : "pre_turn", projectedTokens);
       await syncActiveContext(apiMessages);
       convStore.markDirty(convId);
       convStore.flush(convId);

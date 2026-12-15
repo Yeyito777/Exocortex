@@ -122,6 +122,35 @@ describe("automatic agent compaction", () => {
     expect(requests).toBe(2);
   });
 
+  test("continues from a committed Codex tool round once without replaying it or losing usage", async () => {
+    let calls = 0;
+    const recovery = state();
+    const fakeStream = (async (_provider, messages, _model, cb) => {
+      if (++calls === 1) {
+        cb.onProviderRound?.({
+          blocks: [], outputTokens: 20, messages: [
+            { role: "assistant", content: [{ type: "tool_use", name: "write", id: "a", input: {} }] },
+            { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: "saved" }],
+              providerData: { codex: { threadId: "t", mark: "m", fingerprint: "fp", cwd: "/" } } },
+          ],
+        });
+        throw new Error("Codex ran out of room in the model's context window.");
+      }
+      expect(messages).toEqual([{ role: "user", content: "handoff" }]);
+      return { text: "", thinking: "", stopReason: "stop", blocks: [], toolCalls: [], outputTokens: 8 };
+    }) as typeof streamMessage;
+    const result = await runAgentLoop([], "openai", "gpt-6.3-astra", callbacks({
+      compactContext: async (messages, reason) => {
+        expect(reason).toBe("context_error");
+        expect(messages).toEqual(recovery.completedMessages);
+        return [{ role: "user", content: "handoff" }];
+      },
+    }), { streamMessageFn: fakeStream, state: recovery });
+    expect(calls).toBe(2);
+    expect(result.tokens).toBe(28);
+    expect(recovery.completedMessages.filter(m => m.providerData?.codex)).toHaveLength(1);
+  });
+
   test("records a completed raw tool round before a failing compaction", async () => {
     const recovery = state();
     let recoveryReadyBeforeCompaction = false;

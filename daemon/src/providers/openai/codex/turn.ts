@@ -10,6 +10,8 @@
  * Codex passes Exocortex's safety hook (hook.ts).
  */
 
+import { estimateContextTokens } from "../../../context-compaction";
+import { getMaxContext } from "../../registry";
 import { log } from "../../../log";
 import { createAbortError } from "../../../abort";
 import { connectivity } from "../../../connectivity";
@@ -164,6 +166,12 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
     } catch (error) {
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
+  }
+  // Preflight may have counted only pending input. A missing rollout or
+  // account change can turn that into a full replay after preflight.
+  const projected = estimateContextTokens(messages, "openai") + Math.ceil((system.length + JSON.stringify(tools).length) / 4);
+  if (projected >= (getMaxContext("openai", model) ?? 160_000)) {
+    throw new ContextWindowProviderError("Codex needs a smaller checkpoint before starting a new thread.");
   }
   const started = await server.request<Json>("thread/start", {
     model,

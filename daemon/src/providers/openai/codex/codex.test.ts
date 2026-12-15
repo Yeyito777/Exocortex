@@ -7,7 +7,7 @@ import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
 import type { ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
-import { isActiveContextCompatible, needsPortableCheckpoint } from "../../../context-compaction";
+import { codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
@@ -133,6 +133,49 @@ describe("Codex turn translation", () => {
 describe("Codex prompt planning", () => {
   const cwd = "/work";
   const mark = (threadId: string, value: string, fingerprint = "fp") => ({ codex: { threadId, mark: value, cwd, fingerprint } });
+
+  test("an oversized lost thread keeps dialogue and recent tool pairs in a bounded checkpoint", async () => {
+    setCodexHarnessForTest(true);
+    const messages: ApiMessage[] = [
+      { role: "user", content: "original requirement" },
+      { role: "assistant", content: [
+        { type: "text", text: "earlier progress" },
+        { type: "tool_use", name: "read", id: "old", input: { data: "x".repeat(100_000) } },
+      ] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "old", content: "old output" }] },
+      { role: "assistant", content: [{ type: "tool_use", name: "read", id: "new", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "new", content: "latest output" }], providerData: mark("lost", "m") },
+      { role: "user", content: "latest request" },
+    ];
+    const model = "gpt-6.3-astra";
+    const tokens = estimateContextTokens(messages, "openai");
+    expect(codexRecoveryInput(messages, 100, 10_000, model)).toBe(messages);
+    const recovery = codexRecoveryInput(messages, tokens, 10_000, model);
+    expect(recovery.slice(-3)).toEqual(messages.slice(-3));
+    expect(recovery[1].content).toEqual([{ type: "text", text: "earlier progress" }]);
+    expect(JSON.stringify(recovery)).not.toContain("old output");
+    expect(messages[1].content).toHaveLength(2);
+    const result = await compactContextMessages(recovery, {
+      provider: "openai", model, contextLimit: 10_000, reason: "context_error",
+      streamMessageFn: async (_, input) => {
+        expect(estimateContextTokens(input, "openai")).toBeLessThan(10_000);
+        expect(JSON.stringify(input)).toContain("original requirement");
+        expect(JSON.stringify(input)).toContain("latest output");
+        return { text: "handoff", thinking: "", stopReason: "stop", blocks: [], toolCalls: [] };
+      },
+    });
+    expect(result.kind).toBe("plaintext");
+    expect(JSON.stringify(result.messages)).toContain("latest request");
+    expect(planCodexPrompt(result.messages, cwd).resume).toBeNull();
+  });
+
+  test("recognizes structured and wrapped remote compact overflow errors", () => {
+    expect(isContextWindowError(translateCodexError({ message: "full", codexErrorInfo: "contextWindowExceeded" }))).toBe(true);
+    expect(isContextWindowError(translateCodexError({
+      message: "Error running remote compact task: Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+    }))).toBe(true);
+    expect(isContextWindowError(new Error("Error running remote compact task: disconnected"))).toBe(false);
+  });
 
   test("continues a thread from its head; anything else starts a new one with the whole history", () => {
     const messages: ApiMessage[] = [
@@ -365,6 +408,23 @@ describe("Codex turns on the app-server", () => {
     expect(requests().some(r => r.method === "thread/inject_items" || r.method === "thread/start")).toBe(false);
     expect(result.transcriptMessages?.at(-1)?.providerData?.codex?.fingerprint).toBe(fingerprint);
     expect(tools).toEqual(defs(["high", "ultra", "persistent"]));
+  });
+
+  test("a lost rollout cannot turn a small pending prompt into an oversized injection", async () => {
+    useFakeServer();
+    setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"),
+      env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_RESUME_FAIL: "1" } }));
+    setThreadHead("lost", "m");
+    const messages: ApiMessage[] = [
+      { role: "assistant", content: "x".repeat(2_500_000), providerData: {
+        codex: { threadId: "lost", mark: "m", cwd, fingerprint: codexFingerprint("", toolDefs) },
+      } },
+      { role: "user", content: "go" },
+    ];
+    await expect(runCodexTurn("lost", messages, "gpt-6.3-astra", turnCallbacks([]),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null },
+    )).rejects.toBeInstanceOf(ContextWindowProviderError);
+    expect(requests().filter(r => r.method.startsWith("thread/")).map(r => r.method)).toEqual(["thread/resume"]);
   });
 
   test("a new thread gets earlier history injected, and a failed resume falls back to a new thread", async () => {

@@ -92,10 +92,18 @@ app-server protocol changes between them are additive).
   published rates (including cache writes), into the same API-key ledger and
   usage bars as the native loop (API key only; a ChatGPT turn counts against
   the plan's usage windows).
-- **Compaction** under Codex is the plaintext kind. Codex re-ids injected
-  items, so OpenAI's encrypted compaction items can't be carried into a Codex
-  thread. A conversation's existing native checkpoint is converted to plaintext
-  when it is next compacted or replayed.
+- **Compaction** inside a running thread is managed by Codex. Exocortex
+  uses plaintext checkpoints when rebuilding context because Codex re-ids
+  injected items, which invalidates OpenAI's encrypted checkpoints.
+  Before starting a replacement thread, Exocortex checks the full replay
+  size again, including when a planned resume failed. An overflow before
+  output or just after a committed tool round gets one checkpoint and retry.
+- **Oversized Codex histories** can span many internally compacted windows.
+  Above the ordinary replay ceiling, the checkpoint input keeps the dialogue
+  and recent tool rounds (up to half a window). Older tool calls and results
+  remain in the transcript, available via `exo history`. If this input still
+  exceeds the safety ceiling or checkpoint creation fails, the turn stops
+  without submitting the full archive.
 - Idle threads are unloaded from the app-server after 30 minutes and resumed
   from Codex's own rollout on the next turn.
 

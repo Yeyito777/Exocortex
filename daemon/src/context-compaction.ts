@@ -324,12 +324,53 @@ export function estimateContextTokens(messages: ApiMessage[], provider: Provider
   return Math.max(0, Math.ceil(chars / 4));
 }
 
+function replayCeiling(limit?: number | null): number {
+  return 2 * (limit != null && limit > 0 ? limit : 160_000);
+}
+
+/**
+ * A long-lived Codex thread can compact many times without shortening the
+ * canonical transcript. If that thread is lost, never send the entire archive
+ * to either Codex or the summarizer. Keep the dialogue and a recent suffix
+ * of complete tool rounds. The ordinary ceiling still applies to this input.
+ */
+export function codexRecoveryInput(
+  messages: ApiMessage[], projectedTokens: number, limit: number | null, model: ModelId,
+): ApiMessage[] {
+  if (projectedTokens <= replayCeiling(limit) || !messages.some(m => m.providerData?.codex)
+      || hasOpaqueCompactionItem(messages)) return messages;
+
+  let remaining = Math.floor((limit || 160_000) / 2);
+  let start = messages.length;
+  while (start > 0) {
+    remaining -= estimateContextTokens([messages[start - 1]], "openai");
+    if (remaining < 0) break;
+    start--;
+  }
+  // Never start the verbatim suffix with a result whose call was removed.
+  while (start < messages.length && isToolResultMessage(messages[start])) start++;
+  const dialogue: ApiMessage[] = [];
+  for (const message of messages.slice(0, start)) {
+    if (typeof message.content === "string") {
+      dialogue.push(message);
+      continue;
+    }
+    const content = message.content.filter(block => block.type === "text" || block.type === "image");
+    if (content.length) dialogue.push({ ...message, content });
+  }
+  const notice = createModelVisibleSystemNotice(
+    "The previous Codex thread could not supply its compacted context. Earlier tool calls and results are omitted here. The full transcript remains available via exo history. Preserve this limitation in the handoff.",
+    model, "context_checkpoint",
+  );
+  return [...dialogue, notice, ...messages.slice(start)];
+}
+
 /** A safety ceiling, not the normal compaction threshold. Allow estimator
  * error / a tool-round overshoot, never an unbounded archive reconstruction.
  * Unknown-window models get the same bounded fallback as plaintext summaries.
  */
 export function assertBoundedContextReplay(projectedTokens: number, contextLimit?: number | null): void {
-  const ceiling = 2 * (contextLimit != null && contextLimit > 0 ? contextLimit : 160_000);
+  const ceiling = replayCeiling(contextLimit);
   if (!Number.isFinite(projectedTokens) || projectedTokens > ceiling) {
     throw new Error(
       `Refusing oversized context replay/compaction (${projectedTokens} estimated tokens; safety limit ${ceiling}). `
@@ -343,9 +384,11 @@ export function shouldAutoCompact(projectedTokens: number, contextLimit: number 
 }
 
 export function isContextWindowError(error: unknown): boolean {
+  if (isContextWindowProviderError(error)) return true;
   const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
   const value = text.toLowerCase();
-  return value.includes("context_length_exceeded")
+  return value.includes("codex ran out of room in the model's context window")
+    || value.includes("context_length_exceeded")
     || value.includes("maximum context length")
     || value.includes("too many tokens")
     // Anthropic / Claude Code: "Prompt is too long: 1012345 tokens > 1000000 maximum".

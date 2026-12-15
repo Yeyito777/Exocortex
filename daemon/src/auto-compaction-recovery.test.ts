@@ -57,3 +57,23 @@ describe("automatic context compaction failure", () => {
     expect(result.activeContext).toBeNull();
   });
 });
+
+test("an oversized Codex restart installs a bounded checkpoint before continuing", async () => {
+  const child = Bun.spawn([process.execPath, "run", "src/auto-compaction-recovery-check.ts", "lost_codex"], {
+    cwd: resolve(import.meta.dir, ".."),
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { ...process.env, OPENAI_API_KEY: "sk-test-auto-compaction" },
+  });
+  const [code, stdout, stderr] = await Promise.all([
+    child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+  ]);
+  expect(code, stderr).toBe(0);
+  const result = JSON.parse(stdout.trim().split("\n").at(-1)!);
+  expect(result.outcome).toEqual({ ok: true, error: null });
+  expect(result.compactionCalls).toBe(1);
+  expect(result.conversationCalls).toBe(1);
+  expect(result.activeContext.kind).toBe("plaintext");
+  expect(JSON.stringify(result.activeContext.messages)).toContain("new request");
+  expect(result.errors).toEqual([]);
+});

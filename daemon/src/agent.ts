@@ -298,7 +298,12 @@ export async function runAgentLoop(
     // spans several calls and their tools, so it is not timed here.
     let providerMeasuredRates = false;
     const commitProviderRound = (providerRound: ProviderRound) => {
-      roundEmittedOutput = true;
+      // Codex can overflow on the next request inside the same turn. A
+      // committed tool round is already in messages and safe to continue
+      // from. Any subsequent partial output closes this retry window.
+      const last = providerRound.messages.at(-1);
+      roundEmittedOutput = !(last?.providerData?.codex && Array.isArray(last.content)
+        && last.content.some(block => block.type === "tool_result"));
       if (providerRound.inputTokens) {
         lastInputTokens = providerRound.inputTokens;
         callbacks.onContextUpdate(providerRound.inputTokens, messages);
@@ -414,6 +419,7 @@ export async function runAgentLoop(
         if (isStreamPreemptedError(error) && !options.signal?.aborted) break;
         if (roundEmittedOutput || retriedAfterContextError || !callbacks.compactContext || !isContextWindowError(error)) throw error;
         retriedAfterContextError = true;
+        providerRoundOutputTokens = 0;
         const replacement = await callbacks.compactContext(messages, "context_error", Number.POSITIVE_INFINITY);
         if (!replacement) throw error;
         messages.length = 0;
