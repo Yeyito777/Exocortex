@@ -697,8 +697,9 @@ export function getCombinedUsage(now = Date.now()): UsageData | null {
 }
 
 /** Refresh stale statuses and idle usage of every account, then return the combined usage. */
-export async function refreshCombinedUsage(): Promise<UsageData | null> {
-  if (multipleClaudeAccounts()) await refreshClaudeAccountStatuses();
+export async function refreshCombinedUsage(options: { checkSingleAccount?: boolean } = {}): Promise<UsageData | null> {
+  // The Accounts screen needs sign-in details even when routing does not.
+  if (options.checkSingleAccount || multipleClaudeAccounts()) await refreshClaudeAccountStatuses();
   // Which credit keys exist decides whether the bar shows credits; after a restart nothing else checks before a turn.
   if (apiCreditFallbackEnabled()) await refreshApiCreditSecrets();
   const now = Date.now();

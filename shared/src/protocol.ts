@@ -1441,7 +1441,7 @@ export type ClaudeRoutingMode = { kind: "pace" } | { kind: "order" } | { kind: "
  * `accounts` event with the same `reqId`. With `watch: true` the client also
  * receives an `accounts` event (no `reqId`) whenever an account's sign-in,
  * usage, limits or running turns change, until it sends `watch: false` or
- * disconnects; only while `enabled` (several accounts). `convId` names the
+ * disconnects; only while `enabled`. `convId` names the
  * client's current conversation, reported back as `claude.currentConversation`.
  */
 export interface AccountsCommand {
@@ -1606,7 +1606,7 @@ export interface OpenAIAccountInfo {
 
 export interface AccountsSnapshot {
   generatedAt: number;
-  /** Several accounts are set up: more than one Claude account (here, or on the /proxy remote), or more than one OpenAI account. */
+  /** At least one account is available to show, including a shared Claude account from /proxy. */
   enabled: boolean;
   claude: ClaudeAccountsInfo;
   /** OpenAI's account pool (`/account` switches the current one); `proxied`: /proxy uses the remote's login. */

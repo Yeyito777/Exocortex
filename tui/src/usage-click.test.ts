@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
 import { cursorZone, handleMouseEvent, isInsideUsageBlock } from "./mouse";
-import { accountsScreenAvailable } from "./accountsscreen";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import type { ProviderAuthAccountInfo } from "./protocol";
@@ -25,15 +24,15 @@ function captureOutput(fn: () => void): string {
 
 const ROWS = 30;
 
-/** Claude signed in with combined usage over `accounts` accounts (one: the plain single-account shape). */
-function claudeState(accounts: number, cols = 150): RenderState {
+/** A signed-in provider with plain or combined usage. */
+function usageState(accounts: number, cols = 150, provider: RenderState["provider"] = "anthropic"): RenderState {
   const state = createInitialState();
   state.cols = cols;
   state.rows = ROWS;
   state.sidebar.open = false;
-  state.provider = "anthropic";
-  state.authByProvider.anthropic = true;
-  state.usageByProvider.anthropic = {
+  state.provider = provider;
+  state.authByProvider[provider] = true;
+  state.usageByProvider[provider] = {
     fiveHour: { utilization: 40, resetsAt: null },
     sevenDay: { utilization: 20, resetsAt: null },
     ...(accounts > 1 ? { capacity: accounts * 100 } : {}),
@@ -73,7 +72,7 @@ function press(state: RenderState, col: number, row: number, action: "press" | "
 
 describe("usage block hit-test", () => {
   test("the rectangle is the drawn block: its two rows, from the chat column to its last column", () => {
-    const state = claudeState(2);
+    const state = usageState(2);
     const rows = frame(state);
     const drawn = drawnUsage(rows);
     const rect = state.layout.usageBlockRect!;
@@ -90,7 +89,7 @@ describe("usage block hit-test", () => {
   });
 
   test("inside and on every edge; one cell beyond any edge is outside", () => {
-    const state = claudeState(2);
+    const state = usageState(2);
     frame(state);
     const { top, bottom, left, right } = state.layout.usageBlockRect!;
     for (const [col, row] of [[left, top], [right, top], [left, bottom], [right, bottom], [(left + right) >> 1, top]]) {
@@ -102,7 +101,7 @@ describe("usage block hit-test", () => {
   });
 
   test("follows the block when the sidebar opens and the prompt grows", () => {
-    const state = claudeState(2, 180);
+    const state = usageState(2, 180);
     state.sidebar.open = true;
     state.inputBuffer = "one\ntwo\nthree";
     state.cursorPos = state.inputBuffer.length;
@@ -119,7 +118,7 @@ describe("usage block hit-test", () => {
 
   test("on API credits the rectangle is the Credit and Expiry rows, at any width", () => {
     for (const cols of [150, 60]) {
-      const state = claudeState(2, cols);
+      const state = usageState(2, cols);
       const now = Date.now();
       state.usageByProvider.anthropic!.apiCredits = {
         active: true, ready: true, label: "main", spentUsd: 1, resetAt: null,
@@ -148,7 +147,7 @@ describe("usage block hit-test", () => {
   });
 
   test("no block, no rectangle: signed out, or too narrow for the usage bars", () => {
-    const state = claudeState(2);
+    const state = usageState(2);
     frame(state);
     const { left, top } = state.layout.usageBlockRect!;
     state.authByProvider.anthropic = false;
@@ -158,7 +157,7 @@ describe("usage block hit-test", () => {
     expect(cursorZone(left, top, state)).toBe("pointer");
     expect(press(state, left, top)).toEqual({ type: "handled" });
 
-    const narrow = claudeState(2, 40);
+    const narrow = usageState(2, 40);
     const rows = frame(narrow);
     expect(rows.some(row => row.includes("5-Hour"))).toBe(false);
     expect(narrow.layout.usageBlockRect).toBeNull();
@@ -166,20 +165,20 @@ describe("usage block hit-test", () => {
 });
 
 describe("usage block cursor and click", () => {
-  test("one account: ordinary pointer, and a click does nothing", () => {
-    const state = claudeState(1);
-    frame(state);
-    expect(accountsScreenAvailable(state)).toBe(false);
-    const { left, top } = state.layout.usageBlockRect!;
-    expect(cursorZone(left + 3, top, state)).toBe("pointer");
-    const messages = state.messages.length;
-    expect(press(state, left + 3, top)).toEqual({ type: "handled" });
-    expect(state.messages.length).toBe(messages);
-    expect(state.accountsOpenRequest).toBeNull();
-  });
+  for (const provider of ["anthropic", "openai", "gemini"] as const) {
+    test(`one ${provider} account shows a hand and opens Accounts`, () => {
+      const state = usageState(1, 150, provider);
+      if (provider === "openai") state.authInfoByProvider.openai.accounts = [openaiAccount("a@example.com", true)];
+      const { fiveHour, weekly } = drawnUsage(frame(state));
+      for (const { col, row } of [fiveHour, weekly]) {
+        expect(cursorZone(col, row, state)).toBe("hand");
+        expect(press(state, col, row)).toEqual({ type: "open_accounts" });
+      }
+    });
+  }
 
   test("several Claude accounts (here or the /proxy remote's pool): hand, and a left press opens the screen", () => {
-    const state = claudeState(2);
+    const state = usageState(2);
     frame(state);
     const { left, top, right, bottom } = state.layout.usageBlockRect!;
     expect(cursorZone(left, top, state)).toBe("hand");
@@ -194,7 +193,7 @@ describe("usage block cursor and click", () => {
   });
 
   test("releases, drags, hovers and other buttons do not open it", () => {
-    const state = claudeState(3);
+    const state = usageState(3);
     frame(state);
     const { left, top } = state.layout.usageBlockRect!;
     expect(press(state, left + 3, top, "release")).toEqual({ type: "handled" });
@@ -205,29 +204,8 @@ describe("usage block cursor and click", () => {
     expect(press(state, left + 3, top, "press", 64)).toEqual({ type: "handled" });
   });
 
-  test("several OpenAI accounts make it clickable unless OpenAI goes through /proxy", () => {
-    const state = claudeState(1);
-    state.provider = "openai";
-    state.authByProvider.openai = true;
-    state.usageByProvider.openai = { fiveHour: { utilization: 5, resetsAt: null }, sevenDay: { utilization: 1, resetsAt: null } };
-    state.authInfoByProvider.openai.accounts = [openaiAccount("a@example.com", true)];
-    frame(state);
-    const { left, top } = state.layout.usageBlockRect!;
-    expect(cursorZone(left, top, state)).toBe("pointer");
-
-    state.authInfoByProvider.openai.accounts = [openaiAccount("a@example.com", true), openaiAccount("b@example.com")];
-    frame(state);
-    expect(cursorZone(left, top, state)).toBe("hand");
-    expect(press(state, left, top)).toEqual({ type: "open_accounts" });
-
-    state.providerProxies = [{ provider: "openai", alias: "box", state: "connected" } as NonNullable<RenderState["providerProxies"]>[number]];
-    frame(state);
-    expect(accountsScreenAvailable(state)).toBe(false);
-    expect(cursorZone(left, top, state)).toBe("pointer");
-  });
-
   test("modal overlays keep owning the pointer over the block", () => {
-    const state = claudeState(2);
+    const state = usageState(2);
     frame(state);
     const { left, top } = state.layout.usageBlockRect!;
     state.queuePrompt = { selection: 0 } as unknown as RenderState["queuePrompt"];

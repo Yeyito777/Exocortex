@@ -48,24 +48,23 @@ function setup(claudeIds: string[], openai: OpenAIAccountInfo[] = [], initialGem
   };
 }
 
-test("accounts answers with a structured snapshot, enabled only with several accounts", () => {
+test("accounts answers with a structured snapshot, enabled with one or more accounts", () => {
   const single = setup(["main"]);
   single.watch.handle(fakeClient(), { type: "accounts", reqId: "r1" });
   expect(single.snapshots()).toHaveLength(1);
-  expect(single.snapshots()[0]).toMatchObject({ reqId: "r1", snapshot: { enabled: false, claude: { accounts: [{ id: "main" }] } } });
+  expect(single.snapshots()[0]).toMatchObject({ reqId: "r1", snapshot: { enabled: true, claude: { accounts: [{ id: "main" }] } } });
 
   const pair = setup(["main", "max2"]);
   pair.watch.handle(fakeClient(), { type: "accounts", reqId: "r2", convId: "conv-1" });
   expect(pair.snapshots()[0].snapshot.enabled).toBe(true);
   expect(pair.convIds).toEqual(["conv-1"]);
 
-  const openai = setup(["main"], [
+  const openai = setup([], [
     { index: 1, email: "a@example.com", displayName: null, plan: "pro", current: true },
-    { index: 2, email: "b@example.com", displayName: null, plan: "plus", current: false },
   ]);
   openai.watch.handle(fakeClient(), { type: "accounts", reqId: "r3", watch: true });
-  expect(openai.snapshots()[0].snapshot).toMatchObject({ enabled: true, openai: { proxied: false, accounts: [{ index: 1 }, { index: 2 }] } });
-  // An OpenAI pool alone is watched without checking the one Claude account.
+  expect(openai.snapshots()[0].snapshot).toMatchObject({ enabled: true, openai: { proxied: false, accounts: [{ index: 1 }] } });
+  // An OpenAI pool alone is watched without checking Claude.
   expect(openai.watch.watcherCount()).toBe(1);
   expect(openai.refreshes()).toBe(0);
 });
@@ -80,16 +79,17 @@ test("the snapshot carries the Gemini sign-in and plan limits; watching re-reads
   none.watch.handle(fakeClient(), { type: "accounts", reqId: "r0" });
   expect(none.snapshots()[0].snapshot.gemini).toBeNull();
 
-  const t = setup(["main", "max2"], [], limits(10));
+  const t = setup([], [], limits(10));
   t.watch.handle(fakeClient(), { type: "accounts", reqId: "r1", watch: true });
   expect(t.snapshots()[0].snapshot.gemini).toMatchObject({ email: "g@example.com", plan: "Google AI Pro", shared: { fiveHour: { utilization: 10 } }, argon: { weekly: { utilization: 0 } } });
+  expect(t.snapshots()[0].snapshot.enabled).toBe(true);
   expect(t.geminiRefreshes()).toBe(1);
   t.setGemini(limits(30));
   for (let i = 0; i < 200 && t.snapshots().length < 2; i++) await Bun.sleep(5);
   expect(t.snapshots().at(-1)!.snapshot.gemini!.shared!.fiveHour!.utilization).toBe(30);
 
-  // An OpenAI pool with Gemini: Gemini is still kept fresh, the one Claude account is not checked.
-  const openai = setup(["main"], [
+  // An OpenAI pool with Gemini: Gemini is still kept fresh, Claude is not checked.
+  const openai = setup([], [
     { index: 1, email: "a@example.com", displayName: null, plan: "pro", current: true },
     { index: 2, email: "b@example.com", displayName: null, plan: "plus", current: false },
   ], limits(10));
@@ -123,19 +123,21 @@ test("watchers get a push per burst of changes until they stop watching", async 
   expect(t.sent.length).toBe(count);
 });
 
-test("a single-account daemon never registers a watcher; a closed socket is dropped", async () => {
-  const single = setup(["main"]);
-  single.watch.handle(fakeClient(), { type: "accounts", watch: true });
-  expect(single.watch.watcherCount()).toBe(0);
-  expect(single.refreshes()).toBe(0);
+test("empty snapshots skip the watch; a single account is watched until the socket closes", async () => {
+  const empty = setup([]);
+  empty.watch.handle(fakeClient(), { type: "accounts", watch: true });
+  expect(empty.watch.watcherCount()).toBe(0);
+  expect(empty.refreshes()).toBe(0);
 
-  const pair = setup(["main", "max2"]);
+  const single = setup(["main"]);
   const client = fakeClient();
-  pair.watch.handle(client, { type: "accounts", watch: true });
+  single.watch.handle(client, { type: "accounts", watch: true });
+  expect(single.watch.watcherCount()).toBe(1);
+  expect(single.refreshes()).toBe(1);
   (client.socket as { destroyed: boolean }).destroyed = true;
-  pair.watch.changed();
-  for (let i = 0; i < 200 && pair.watch.watcherCount() > 0; i++) await Bun.sleep(5);
-  expect(pair.watch.watcherCount()).toBe(0);
+  single.watch.changed();
+  for (let i = 0; i < 200 && single.watch.watcherCount() > 0; i++) await Bun.sleep(5);
+  expect(single.watch.watcherCount()).toBe(0);
 });
 
 test("under /proxy the screen shows the remote's pool, refreshed through the remote", async () => {

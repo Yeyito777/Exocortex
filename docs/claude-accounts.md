@@ -51,10 +51,9 @@ Code: `daemon/src/providers/anthropic/accounts.ts` (registry and directories),
 
 See [Changing routing](#changing-routing).
 
-`/accounts` (or `g a` in normal mode) opens the Accounts screen once more than
-one account is set up: a small card with one row per account, Claude's and
-OpenAI's, each with a state dot and its 5-hour and weekly bars and the time to
-each reset. The account this conversation runs on (OpenAI: the current login)
+Click the usage block, type `/accounts` or press `g a` in normal mode to open
+the Accounts screen, even with a single account. The card shows Claude,
+OpenAI and Gemini accounts with a state dot, usage bars and reset times. The account this conversation runs on (OpenAI: the current login)
 is highlighted and the one new work goes to is tagged "new work". A limited
 account says for how long; a blocked, signed-out or non-subscription one shows
 that word instead of its bars. Under the table, a dim note appears only when

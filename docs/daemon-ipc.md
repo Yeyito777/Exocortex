@@ -69,7 +69,7 @@ structured data behind the TUI's Accounts screen (`/accounts`, `g a`): each
 Claude account's sign-in state, plan, its own windows, running turns and the
 conversations on it (running or with a warm cache), the combined usage, the
 routing policy (with its `mode`) and where new work would go, plus the OpenAI account pool.
-`enabled` says whether several accounts are set up. `convId` asks for that
+`enabled` says whether any account is available to show. `convId` asks for that
 conversation's account (`claude.currentConversation`). With `watch: true` the
 daemon also pushes `accounts` events without a `reqId` whenever a sign-in,
 usage, limit or running turn changes (at most every 250 ms), and refreshes

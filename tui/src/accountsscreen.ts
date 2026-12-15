@@ -21,8 +21,7 @@
  * dim note under the table says how to sign an account in, only when there
  * is something to say. Data comes from
  * the daemon's `accounts` command, which keeps pushing snapshots while the
- * screen is open. It only opens when several accounts are set up; otherwise it
- * explains how to add one. The TUI asks for a snapshot as soon as it
+ * screen is open. The TUI asks for a snapshot as soon as it
  * connects (and reconnects), and again after anything the rows show may have
  * changed, so the screen opens at once with it, the first time too and over
  * /ssh, and refreshes in place when the daemon answers; a loading line shows
@@ -63,9 +62,9 @@ export interface AccountsOpenRequest {
 }
 
 export const ACCOUNTS_UNAVAILABLE_HINT = [
-  "The Accounts screen needs more than one account.",
+  "No accounts are available to display.",
   "Add a Claude account with /account claude add <name> and sign it in with the command it prints,",
-  "or another OpenAI account with /login openai add.",
+  "or sign in to OpenAI with /login openai.",
 ].join("\n");
 
 export const ACCOUNTS_PROXIED_HINT = [
@@ -78,27 +77,14 @@ export interface AccountsRequester {
 }
 
 /**
- * Whether the screen would open, as far as the TUI knows without asking: the
- * Claude bars combine several accounts (here, or the /proxy remote's pool), or
- * several OpenAI accounts are signed in here. The status bar's usage block is
- * clickable only then.
- */
-export function accountsScreenAvailable(state: Pick<RenderState, "usageByProvider" | "authInfoByProvider" | "providerProxies">): boolean {
-  if ((state.usageByProvider.anthropic?.capacity ?? 0) > 100) return true;
-  const openaiProxied = state.providerProxies?.some(proxy => proxy.provider === "openai") ?? false;
-  return !openaiProxied && (state.authInfoByProvider.openai.accounts?.length ?? 0) > 1;
-}
-
-/**
- * /accounts and `g a`: open the screen right away, showing the last snapshot
+ * Usage block, /accounts and `g a`: open the screen right away, showing the last snapshot
  * this TUI saw (or a loading line), and ask for a fresh one to watch. The
  * answer fills it in, or closes it and explains when there's nothing to show.
  */
 export function requestAccountsScreen(state: RenderState, daemon: AccountsRequester): void {
   if (state.accountsScreen) return;
   const cached = state.accountsSnapshotCache?.enabled ? forCurrentConversation(state, state.accountsSnapshotCache) : null;
-  // With a single account the answer only explains; don't flash a loading card first.
-  if (cached || accountsScreenAvailable(state)) state.accountsScreen = { snapshot: cached, scroll: 0 };
+  state.accountsScreen = { snapshot: cached, scroll: 0 };
   state.accountsOpenRequest = { reqId: daemon.accounts({ watch: true, convId: state.convId }) };
 }
 
@@ -391,7 +377,8 @@ function claudeRow(account: ClaudeAccountInfo, claude: ClaudeAccountsInfo, now: 
       break;
     case "unchecked":
       dot = theme.muted;
-      note = [[theme.muted, "checking…"]];
+      // A lone account can report usage before its first sign-in check.
+      if (!windows) note = [[theme.muted, "checking…"]];
       break;
     case "ended":
       dot = theme.muted;

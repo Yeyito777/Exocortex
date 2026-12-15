@@ -77,7 +77,7 @@ function defaultGeminiInfo(): GeminiAccountInfo | null {
 export function createAccountsWatch(deps: AccountsWatchDeps) {
   const claudeInfo = deps.claudeInfo ?? claudeAccountsInfo;
   const openaiAccounts = deps.openaiAccounts ?? defaultOpenAIAccounts;
-  const refreshClaude = deps.refreshClaude ?? refreshCombinedUsage;
+  const refreshClaude = deps.refreshClaude ?? (() => refreshCombinedUsage({ checkSingleAccount: true }));
   const isProxied = deps.isProxied ?? isProviderProxied;
   const proxiedClaude = deps.proxiedClaude ?? proxiedClaudeAccounts;
   const refreshProxiedClaude = deps.refreshProxiedClaude ?? refreshProxiedClaudeUsage;
@@ -95,7 +95,7 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
   let geminiRefreshing: Promise<void> | null = null;
   /** Gemini is set up: its limits are kept fresh too. */
   let geminiSetUp = false;
-  /** Several Claude accounts to keep fresh (an OpenAI pool alone needs no Claude checks). */
+  /** Whether there are Claude accounts to keep fresh. */
   let claudePool = false;
   /** Those accounts are the /proxy remote's. */
   let claudeRemote = false;
@@ -104,7 +104,7 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
     let claude = claudeInfo(convId);
     const remote = claude.proxied ? proxiedClaude() : null;
     if (remote) claude = mergeRemoteAccounts(claude, remote.pool, remote.remote);
-    claudePool = !claude.proxied && claude.accounts.length > 1;
+    claudePool = !claude.proxied && claude.accounts.length > 0;
     claudeRemote = remote !== null;
     const openaiProxied = isProxied("openai");
     const openai = openaiAccounts();
@@ -112,7 +112,7 @@ export function createAccountsWatch(deps: AccountsWatchDeps) {
     geminiSetUp = gemini !== null;
     return {
       generatedAt: Date.now(),
-      enabled: (!claude.proxied && claude.accounts.length > 1) || (!openaiProxied && openai.length > 1),
+      enabled: claudePool || (!openaiProxied && openai.length > 0) || geminiSetUp,
       claude,
       openai: { proxied: openaiProxied, accounts: openai },
       gemini,

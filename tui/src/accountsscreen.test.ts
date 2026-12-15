@@ -315,24 +315,26 @@ test("in another conversation the highlight follows what earlier snapshots said 
   expect(highlighted(state)).toEqual(["max2"]);
 });
 
-test("without known multiple accounts it waits for the answer, then opens", () => {
+test("a single account opens before prefetch and shows its usage", () => {
   const state = createInitialState();
   requestAccountsScreen(state, fakeDaemon());
-  expect(state.accountsScreen).toBeNull();
-  handleEvent({ type: "accounts", reqId: "accounts_1", snapshot: snapshot() }, state, noDaemon);
-  expect(screenText(state).join("\n")).toContain("max2");
+  expect(screenText(state).join("\n")).toContain("Loading accounts…");
+  handleEvent({ type: "accounts", reqId: "accounts_1", snapshot: snapshot({}, [claude("main", { state: "unchecked" })]) }, state, noDaemon);
+  const text = screenText(state).join("\n");
+  expect(text).toContain("main");
+  expect(text).toContain("40%");
 });
 
-test("with one account the answer explains how to add one and no screen opens", () => {
+test("with no accounts the answer explains how to add one and no screen opens", () => {
   const state = createInitialState();
   const daemon = fakeDaemon();
   requestAccountsScreen(state, daemon);
   expect(daemon.calls).toEqual([{ watch: true, convId: null }]);
-  handleEvent({ type: "accounts", reqId: "accounts_1", snapshot: snapshot({ enabled: false }, [claude("main")]) }, state, noDaemon);
+  handleEvent({ type: "accounts", reqId: "accounts_1", snapshot: snapshot({ enabled: false }, []) }, state, noDaemon);
   expect(state.accountsScreen).toBeNull();
   expect(state.accountsOpenRequest).toBeNull();
   expect(JSON.stringify(state.messages.at(-1))).toContain("/account claude add <name>");
-  expect(ACCOUNTS_UNAVAILABLE_HINT).toContain("/login openai add");
+  expect(ACCOUNTS_UNAVAILABLE_HINT).toContain("/login openai");
 });
 
 test("the screen is one table: a row per account with its bars and times to reset", () => {
