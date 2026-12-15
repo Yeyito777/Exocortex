@@ -1737,7 +1737,7 @@ function buildCursorPayload(
  * the partial five-turn window is painted at the bottom for one frame before the
  * completed window jumps to its restored position.
  */
-export function render(state: RenderState): boolean {
+export function render(state: RenderState, frameOwner: object = state): boolean {
   if (state.sshConnecting) {
     // Paint progress outside the transcript: a speculative startup load can
     // replace messages while SSH is probing, but must never erase this view.
@@ -1767,7 +1767,7 @@ export function render(state: RenderState): boolean {
     lines.slice(0, progressRows).forEach((line, index) => writeChatRow(
       index + 3, `${theme.warning}${chatW > 1 ? " " : ""}${line}${theme.reset}`,
     ));
-    flushFrame(state, { rows: frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0, graphics: syncHistoryImages(state, []) });
+    flushFrame(frameOwner, { rows: frameRows, cursor: hide_cursor, scrollRegion: null, viewStart: 0, graphics: syncHistoryImages(state, []) });
     return true;
   }
   if (isConversationScrollRestoreWaitingForInitialBackfill(state)) return false;
@@ -2350,7 +2350,7 @@ export function render(state: RenderState): boolean {
   const smoothRects = smooth && movingBand
     ? smoothScrollRects(movingBand, chatCol, chatW, column ? chatCol + chatW - column.width : null, messageAreaStart + panelFlowHeight)
     : [];
-  flushFrame(state, {
+  flushFrame(frameOwner, {
     beforeScroll: smooth ? () => smooth.declare(smoothRects, imageClips) : undefined,
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,

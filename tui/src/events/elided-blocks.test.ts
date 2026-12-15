@@ -2,11 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "../focus";
 import { handleEvent } from "../events";
 import { jumpToSearchMatch } from "../search";
+import { render } from "../render";
 import { buildMessageLines } from "../conversation";
 import { createInitialState, type RenderState } from "../state";
 import type { Block } from "../messages";
 import type { DaemonActions } from "./types";
-import { bottomScreenFilledIn, elidedBlockRanges, hasElidedBlocks, prefetchBottomScreen, PREFETCH_SCREEN_BYTES, requestElidedBlocksIfNeeded } from "./elided-blocks";
+import { bottomScreenFilledIn, elidedBlockRanges, hasElidedBlocks, prefetchBottomScreen, PREFETCH_SCREEN_BYTES, requestElidedBlocksIfNeeded, requestVisibleFoldedCalls } from "./elided-blocks";
 
 const ENTRY = 4;
 
@@ -246,6 +247,24 @@ describe("elided history blocks", () => {
     expect(requests).toHaveLength(1);
     answer(state, daemon, "blocks-1", requests[0]!);
     expect(state.showTurnWork).toBe(true);
+  });
+
+  test("Messages only fetches the elided calls revealed inside a visible split reply", () => {
+    const state = foldedState();
+    const { daemon, requests } = fakeDaemon();
+    state.showAllMessages = true;
+    const message = state.messages[1]!;
+    if (message.role !== "assistant") throw new Error("missing reply");
+    message.blocks = [...message.blocks.slice(0, 3), { type: "text", text: "First paragraph. ".repeat(20) },
+      ...message.blocks.slice(4, 6), { type: "text", text: "Done." }];
+    const write = process.stdout.write;
+    process.stdout.write = (() => true) as typeof write;
+    try { render(state); } finally { process.stdout.write = write; }
+    requestVisibleFoldedCalls(state, daemon);
+    expect(requests).toEqual([[{ entry: ENTRY, start: 4, end: 5 }]]);
+    answer(state, daemon, "blocks-1", requests[0]!);
+    expect(message.blocks[4]).toEqual(fullBlocks(3)[4]);
+    expect(hasElidedBlocks(state)).toBe(true);
   });
 
   test("an open prefetches the newest screen's folded work, newest first, so Ctrl+I at the bottom shows at once", () => {

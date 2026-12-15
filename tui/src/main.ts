@@ -125,7 +125,7 @@ import {
   olderHistoryDueAfterLayout,
 } from "./historypagination";
 import { requestToolOutputs, requestVisibleToolOutputs } from "./events/tool-outputs";
-import { prefetchBottomScreen, requestElidedBlocksIfNeeded } from "./events/elided-blocks";
+import { prefetchBottomScreen, requestElidedBlocksIfNeeded, requestVisibleFoldedCalls } from "./events/elided-blocks";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { log, TUI_LOG_PATH } from "./log";
 import { installFatalErrorHandlers } from "./fatal";
@@ -460,9 +460,9 @@ function renderFrames(): boolean {
   const preview = currentChatPreview(state);
   if (preview) {
     // Keep layout, click targets and scroll anchors off the live state.
-    const presented = withoutInlineImages(() => render(preview));
-    invalidateFrame(state);
-    return presented;
+    // The terminal is shared. Diff the next preview or real page against
+    // what we just painted instead of clearing and rewriting every row.
+    return withoutInlineImages(() => render(preview, state));
   }
   const smooth = smoothScrollerFor(state);
   if (!smooth) return render(state);
@@ -509,6 +509,7 @@ function performRender(): number {
     })}`);
   }
   requestVisibleToolOutputs(state, daemon);
+  requestVisibleFoldedCalls(state, daemon);
   if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
   scheduleSmoothScrollFrame();
   resetStreamTick();
@@ -1214,7 +1215,7 @@ function afterCachedViewPainted(): void {
 function paintPrefetchedCopy(convId: string): void {
   const open = state.conversationOpenRequest;
   const viewCache = daemon.viewCache;
-  if (!viewCache || state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen
+  if (!viewCache || state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen || currentChatPreview(state)
       || open?.convId !== convId || !open.reqId) return;
   const view = viewCache.view(convId, openingViewport(state).folded === true);
   if (!view) return;
@@ -1263,7 +1264,9 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
   if (backfill && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", backfill.reqId)) {
     handleEvent(backfill, state, daemon);
   } else if (!backfill) {
-    if (current && view.folded && view.rev === loaded.historyRev && chatViewActive(state)
+    // Even a copy awaiting confirmation may have its own matching local
+    // pages. No network requests use those cursors until it is confirmed.
+    if (view.folded && view.rev && view.rev === loaded.historyRev && chatViewActive(state)
         && !openingBackfillTurns(state, view.convId)) {
       for (const page of daemon.cachedOpeningFill(loaded)) {
         if (!page.reqId || !requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", page.reqId)) break;

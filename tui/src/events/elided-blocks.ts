@@ -97,6 +97,31 @@ export function elidedBlockRanges(state: RenderState, limit = MAX_RANGES_PER_REQ
 }
 
 /**
+ * Messages can expose calls between two parts of a reply that Chat hid
+ * across a mid-run report. Fetch just those now on screen after Ctrl+O.
+ * Only inspect anchors after layout, never while applying a page change.
+ */
+export function requestVisibleFoldedCalls(state: RenderState, daemon: Pick<DaemonActions, "loadDisplayBlocks">): void {
+  if (!state.showAllMessages || !state.convId || !daemon.loadDisplayBlocks || state.elidedBlocksRequestId !== null
+      || isProvisionalStale(state) || needsElidedBlocks(state)) return;
+  const ranges: Array<{ entry: number; start: number; end: number }> = [];
+  const seen = new Set<string>();
+  for (const row of state.layout.historyViewportRows) {
+    const anchor = row && state.historyLineAnchors[row.lineIndex];
+    if (anchor?.segment !== "assistant_block") continue;
+    const block = anchor.owner as Block;
+    const ref = block.type === "tool_call" && block.elided;
+    if (!ref || seen.has(refKey(ref)) || state.elidedBlocksUnavailable.has(refKey(ref))) continue;
+    seen.add(refKey(ref));
+    ranges.push({ entry: ref.entry, start: ref.block, end: ref.block + 1 });
+    if (ranges.length === MAX_RANGES_PER_REQUEST) break;
+  }
+  if (!ranges.length) return;
+  state.elidedBlocksRequestRanges = ranges;
+  state.elidedBlocksRequestId = daemon.loadDisplayBlocks(state.convId, ranges) ?? null;
+}
+
+/**
  * After each frame and history change: fetch elided blocks while they are
  * needed, or, with none left, do what was waiting for them.
  * Returns whether it changed the view (something waiting was applied).

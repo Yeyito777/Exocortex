@@ -66,7 +66,7 @@ export interface HistoryWindowOptions {
   elideFoldedWork?: boolean;
   /**
    * The conversation has a turn running: a folded client may show its newest
-   * committed step. Chat only needs candidates since the last stamped reply.
+   * committed step. Chat needs only the newest committed call.
    */
   turnRunning?: boolean;
   /**
@@ -121,7 +121,7 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
 // a tool-heavy turn's bytes. They go out empty, with where to fetch them from.
 // Text and tool results (already without output) stay, and so does the last
 // tool call of an entry a running turn may show as its newest step: every
-// entry's while a turn runs (in Chat, only back to a stamped reply),
+// entry's while a turn runs (in Chat, only the newest call),
 // otherwise a window's newest assistant entry's
 // (a turn resumed after a daemon restart continues it without a new prompt).
 
@@ -353,7 +353,9 @@ export function estimateChatEntryRows(
       // His reply (r) has a quote row above his bubble.
       return isOwnerPrompt(entry.text, entry.metadata) ? estimateEntryRows(entry, cols) + (entry.metadata?.replyTo ? 1 : 0) : 0;
     case "ai":
-      return quietTurn ? 0 : estimateFoldedEntryRows(entry, cols, newerInTurn);
+      if (quietTurn || newerInTurn) return 0;
+      const reply = foldedReplyRows(entry, cols, false);
+      return reply > 0 ? aiEntryChromeRows(entry) + reply : 0;
     case "system": {
       const message = { role: "system", metadata: entry.metadata };
       if (isReactionEntry(message)) return 0;
@@ -368,7 +370,7 @@ export function estimateChatEntryRows(
 }
 
 /** Rows of the text after an assistant entry's last tool round (its reply when folded). */
-function foldedReplyRows(entry: Extract<DisplayEntry, { type: "ai" }>, cols: number): number {
+function foldedReplyRows(entry: Extract<DisplayEntry, { type: "ai" }>, cols: number, showCalls = true): number {
   let rows = 0;
   for (let index = entry.blocks.length - 1; index >= 0; index--) {
     const block = entry.blocks[index]!;
@@ -379,7 +381,8 @@ function foldedReplyRows(entry: Extract<DisplayEntry, { type: "ai" }>, cols: num
   // calls, each on one row (tui/src/blockrenderer.ts foldedToolCallRow).
   for (const index of splitReplyReveal(entry.blocks)) {
     const block = entry.blocks[index]!;
-    rows += block.type === "tool_call" ? 1 : estimateBlockRows(block, cols);
+    // Chat keeps the text but skips calls even in a split reply.
+    if (showCalls || block.type !== "tool_call") rows += block.type === "tool_call" ? 1 : estimateBlockRows(block, cols);
   }
   return rows;
 }
@@ -462,22 +465,32 @@ export function selectHistoryWindow(
   let aiNewerInTurn = false;
   /** A newer assistant entry of the window was already walked. */
   let aiNewerInWindow = false;
-  let mayShowRunningStep = keepLastToolCall;
+  // Mirror planChat/continuationStart (tui/src/turncollapse.ts). A prompt
+  // delivered after its answer started is part of the same run. The work
+  // *before* that prompt is hidden too, even across consecutive reports.
+  let runStart: number | undefined;
+  let carriedOn = false;
+  let hasNewerCall = false;
   // As in planChat, a quiet stamp also hides unstamped work going
   // backwards through automated prompts. An owner's prompt ends the run.
   let quietTurn = false;
   let unstampedReply: DisplayEntry | undefined;
   for (const candidate of candidates) {
-    // A stamped owner-chat reply ends its run. Earlier calls cannot be the
-    // live step, even when intervening automated prompts joined a running turn.
-    if (rowTarget?.chat && candidate.entry.type === "ai" && candidate.entry.metadata?.ownerReply !== undefined) {
-      mayShowRunningStep = false;
+    const value = candidate.entry;
+    let inProgress = false;
+    let keepStep = keepLastToolCall || !aiNewerInWindow;
+    if (rowTarget?.chat && value.type === "ai") {
+      runStart = value.metadata?.startedAt;
+      inProgress = value.metadata?.ownerReply === undefined && (carriedOn || (keepLastToolCall && userEntries === 0));
+      // Only one committed step can be current. Don't pay for the last
+      // tool input of every fragment of a long running turn.
+      keepStep = !aiNewerInWindow || (keepLastToolCall && !hasNewerCall && value.metadata?.ownerReply === undefined);
+      if (value.metadata?.ownerReply !== undefined || value.blocks.some(block => block.type === "tool_call")) hasNewerCall = true;
+    } else if (rowTarget?.chat && value.type === "user") {
+      const midRun = runStart !== undefined && value.metadata != null && runStart < value.metadata.startedAt;
+      carriedOn = midRun || value.metadata?.automation?.kind === "daemon_restart";
+      if (!midRun) runStart = undefined;
     }
-    // Elided whole, so block references stay absolute and the cut below sees elided sizes.
-    const keepStep = mayShowRunningStep || (candidate.entry.type === "ai" && !aiNewerInWindow);
-    // The live turn runs back to the most recent prompt. Earlier turns
-    // may still supply a current step, but keep their own finished replies.
-    const inProgress = !!rowTarget?.chat && mayShowRunningStep && userEntries === 0 && candidate.entry.type === "ai";
     const source = elide
       ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress })
       : candidate.entry;
@@ -497,7 +510,7 @@ export function selectHistoryWindow(
     const overBytes = byteBudget !== undefined && usedBytes + bytes > byteBudget;
     if (rowTarget?.chat && entry.type === "ai" && !aiNewerInTurn) {
       if (entry.metadata?.ownerReply !== undefined) quietTurn = !entry.metadata.ownerReply;
-      else if (quietTurn) unstampedReply = entry;
+      else if (quietTurn && !inProgress) unstampedReply = entry;
     }
     const entryRows = !rowTarget || inProgress ? 0
       : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn) + chatImageRows(entry, rowTarget)
@@ -509,7 +522,7 @@ export function selectHistoryWindow(
       if (rowTarget?.chat && entryRows > 0) {
         // An unstamped answer to an owner still shows, even immediately
         // before a quiet run. We only know its prompt now.
-        if (unstampedReply) usedRows += estimateFoldedEntryRows(unstampedReply, rowTarget.cols, false);
+        if (unstampedReply) usedRows += estimateChatEntryRows(unstampedReply, rowTarget.cols, false, false);
         quietTurn = false;
       }
       unstampedReply = undefined;

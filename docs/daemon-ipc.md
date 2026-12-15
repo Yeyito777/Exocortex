@@ -176,12 +176,16 @@ entry, every tool call and thinking block up to the entry's last tool call
 arrives empty (`input: {}`, `summary: ""`, `text: ""`) with
 `elided: { entry, block }`, its absolute place in the history. Text and tool
 results stay, and so does the last tool call where a running turn may show it
-as its newest step: every entry's while the conversation has a turn running,
+as its newest step: the newest call for a running Chat open, every entry's
+for other running folded views,
 otherwise only the page's newest assistant entry's (a turn resumed after a
 restart continues it). The daemon checks for calls that split a visible reply
 across assistant entries of the same turn, including when a sent message
 separates them. During a running Chat turn, progress text followed by calls
-does not count as a finished split reply. The current step stays available.
+does not count as a finished split reply. This also applies to earlier work
+continued across mid-run reports or a restart. A report timestamped after
+the run began continues that run through consecutive reports. The current
+step stays available.
 Hidden rounds consume bytes but no rendered rows.
 Byte budgets count the elided entry, so one page covers
 the history the client shows instead of a long turn's tool inputs (a
@@ -194,7 +198,8 @@ work (Ctrl+I, Ctrl+Shift+I, a search that may land in it) the client fetches it 
 `load_display_blocks { ranges: [{ entry, start, end }] }`, answered by
 `display_blocks_loaded { ranges: [{ entry, start, blocks }] }` (`truncated`
 when the response limit cut it: 2 MB, or a lower `maxBytes`; ask again for
-the rest). In chat, Ctrl+O shows other messages without loading tool inputs.
+the rest). Ctrl+O shows other messages and only fetches missing calls visible
+inside a split reply.
 Ctrl+I, Ctrl+Shift+I and search load the hidden work on demand.
 Outside chat, after the first paint the TUI prefetches the newest
 screen's folded work this way (newest block first, `maxBytes` 32 KB), so

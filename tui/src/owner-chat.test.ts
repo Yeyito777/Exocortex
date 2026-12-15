@@ -78,6 +78,7 @@ function day(): Message[] {
 }
 
 afterEach(() => {
+  setSystemTime();
   saveAllMessagesPreference(false);
   saveTurnWorkPreference(false);
 });
@@ -1021,6 +1022,31 @@ describe("on screen", () => {
     expect(acceptChatPreview(state, { ...event, reqId: "reopened" })).toBe(false);
   });
 
+  test("a repeated preview and the matching real Chat page leave unchanged terminal rows alone", () => {
+    const state = chatState();
+    const convId = state.convId!;
+    state.conversationLoading = { convId, startedAt: Date.now() };
+    state.conversationOpenRequest = { convId, reqId: "open" };
+    const entries = [{ type: "user" as const, text: "keep this row on screen" }];
+    expect(acceptChatPreview(state, { type: "chat_preview", convId, reqId: "open", entries, hasOlderHistory: false })).toBe(true);
+    let output = "";
+    const write = process.stdout.write;
+    process.stdout.write = ((chunk: string | Uint8Array) => { output += chunk; return true; }) as typeof write;
+    try {
+      render(currentChatPreview(state)!, state);
+      expect(output).toContain("keep this row on screen");
+      output = "";
+      render(currentChatPreview(state)!, state);
+      state.conversationLoading = null;
+      pushDisplayEntries(state, entries);
+      render(state);
+      expect(output).not.toContain("keep this row on screen");
+      expect(state.historyLines.join(" ")).toContain("keep this row on screen");
+    } finally {
+      process.stdout.write = write;
+    }
+  });
+
   test("a short chat starts at the top, as in the messages view", () => {
     const state = chatState();
     state.cols = 80;
@@ -1161,6 +1187,8 @@ describe("sending while a turn runs", () => {
   });
 
   test("a steer waiting for the tool boundary is a sent bubble above the Working row, and stays put once delivered", () => {
+    // Compare both layouts at the same Working spinner frame.
+    setSystemTime(new Date());
     // Claude Code takes his message at the next tool boundary: until then it waits in the queue.
     const state = chatState();
     state.provider = "anthropic";

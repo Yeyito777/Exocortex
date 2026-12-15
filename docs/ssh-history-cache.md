@@ -153,10 +153,10 @@ The SSH client keeps remote history pages in an in-memory LRU cache.
 - The cache stores immutable serialized entries. Only entries over 256
   characters get hashes. Automatic fills also retain the small entries
   needed to reconstruct complete pages.
-- On reopening a current, bottom-aligned Chat, the TUI paints contiguous
+- On reopening a bottom-aligned Chat, the TUI paints contiguous
   automatic fills with the opening copy, up to 2 MiB of estimated storage.
   The conversation, revision, total entry count and both parts of the cursor
-  must match. A different revision in the live answer replaces the entire
+  must match the copy, even while it awaits confirmation. A different revision in the live answer replaces the entire
   window even when its newest entries are unchanged. A miss falls back to
   ordinary paging. A restart clears these extra pages.
 - The opening backfill rides the open itself (`initialBackfill`, see

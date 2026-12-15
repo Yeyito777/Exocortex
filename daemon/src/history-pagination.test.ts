@@ -398,6 +398,7 @@ describe("viewport-sized opening windows", () => {
     const textRows = estimateBlockRows({ type: "text", text: answer }, viewport.cols) + estimateBlockRows({ type: "text", text: "Started." }, viewport.cols);
     // Metadata and its gap, the two texts, and one row per call however long its input.
     expect(estimateFoldedEntryRows(entry, viewport.cols, false)).toBe(2 + textRows + 2);
+    expect(estimateChatEntryRows(entry, viewport.cols, false, false)).toBe(2 + textRows);
   });
 
   test("folded compaction markers never crowd the visible history out of an opening window", () => {
@@ -693,6 +694,31 @@ describe("folded-work elision", () => {
     expect(JSON.stringify(page.entries).length).toBeLessThan(10_000);
     // A genuine split answer still shows its calls in the folded view.
     expect(open("Done.").startBlockIndex).toBeGreaterThan(0);
+  });
+
+  test("a long Chat run split by incoming reports opens through the hidden batches to the earlier conversation", () => {
+    const meta = { startedAt: 100, endedAt: 200, model: "m", tokens: 1 };
+    const report: DisplayEntry = { type: "user", text: "report", metadata: {
+      ...meta, startedAt: 120, automation: { kind: "exo_send", sourceId: "child" },
+    } };
+    const entries = [user("earlier question"), ai("earlier answer"), user("current question")];
+    for (let i = 0; i < 48; i++) {
+      if (i > 0) entries.push(report, report);
+      entries.push({ type: "ai", metadata: meta, blocks: [
+        { type: "text", text: "Progress before a batch. ".repeat(16) },
+        { type: "tool_call", toolCallId: String(i), toolName: "Bash", input: { command: "x".repeat(16_000) }, summary: "call" },
+        { type: "tool_result", toolCallId: String(i), toolName: "", output: "", isError: false },
+      ] });
+    }
+    const page = pageDisplayHistory(entries, 20, undefined, {
+      viewport: { rows: 60, cols: 188, folded: true, chat: true },
+      byteBudget: 128 * 1024, elideFoldedWork: true, turnRunning: true,
+    });
+    expect(page.startIndex).toBe(0);
+    expect(page.entries[1]).toEqual(entries[1]);
+    expect(page.entries[3]).toMatchObject({ blocks: [{}, { elided: { entry: 3, block: 1 } }, {}] });
+    expect(page.entries.at(-1)).toEqual(entries.at(-1));
+    expect(JSON.stringify(page.entries).length).toBeLessThan(100_000);
   });
 
   test("a running Chat keeps the current step without treating a parallel batch as a finished reply", () => {
