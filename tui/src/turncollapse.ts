@@ -429,16 +429,22 @@ export function liveTurnAwaitsOwner(messages: readonly Message[], startsTranscri
 }
 
 /**
- * When the owner's oldest message that no turn has answered yet was sent
- * (the ownerAwaitsReply scan back from `end`), or null when none waits.
+ * When the oldest owner message this turn answers was sent, or null when none waits.
+ * Older turns may have no reply stamps. Follow the run's start across replays
+ * back to its original prompt, keeping any messages that joined it along the way.
  */
-export function ownerWaitingSince(messages: readonly Message[], end: number): number | null {
+export function ownerWaitingSince(messages: readonly Message[], end: number, runStartedAt?: number): number | null {
   let since: number | null = null;
   for (let index = Math.min(end, messages.length) - 1; index >= 0; index--) {
     const msg = messages[index]!;
     const found = ownerReplyMark(msg);
     if (found === "stamped") break;
-    if (found === "owner" && msg.metadata?.startedAt !== undefined) since = msg.metadata.startedAt;
+    if (!msg.metadata) continue;
+    if (msg.role === "assistant" || (msg.role === "system" && msg.text === "✗ Daemon restarted")) {
+      runStartedAt = msg.metadata.startedAt;
+    }
+    if (found === "owner") since = msg.metadata.startedAt;
+    if (since !== null && msg.role === "user" && msg.metadata.startedAt === runStartedAt) break;
   }
   return since;
 }

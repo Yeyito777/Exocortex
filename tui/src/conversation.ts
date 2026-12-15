@@ -322,7 +322,7 @@ function hasOwnPrompt(messages: readonly Message[], before: number, metadata: Me
 function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
   if (!metadata) return metadata;
   const ownPrompt = hasOwnPrompt(messages, before, metadata);
-  const since = ownerWaitingSince(messages, before);
+  const since = ownerWaitingSince(messages, before, metadata.startedAt);
   if (since !== null) return { ...metadata, startedAt: ownPrompt ? Math.max(since, metadata.startedAt) : since };
   if (ownPrompt || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
   return { ...metadata, startedAt: metadata.workTimerStartedAt };

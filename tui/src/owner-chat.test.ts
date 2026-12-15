@@ -738,10 +738,12 @@ describe("the chat view", () => {
     const work = { role: "assistant", blocks: [{ type: "text", text: "sweeping" }], metadata: meta(T, { endedAt: T + 20_000, workTimerStartedAt: T }) } as Message;
     const sentToHim = { role: "system", text: "Nothing urgent.", color: "muted", metadata: { ...meta(T + 25_000), endedAt: T + 25_000, kind: "sent_message", sent: { route: "terminal" } } } as Message;
     const joined = chatState();
-    joined.messages.push(quietWake, his, work, sentToHim);
+    joined.messages.push(at(user("previous question"), T - 60_000), reply("legacy reply", undefined, T - 60_000), quietWake, his);
     joined.pendingAI = createPendingAI(T, MODEL);
     Date.now = () => T + 27_000;
     try {
+      expect(rows(joined).at(-1)).toMatch(/^  . Working · 9s$/);
+      joined.messages.push(work, sentToHim);
       expect(rows(joined).at(-1)).toMatch(/^  . Working · 9s$/);
     } finally {
       Date.now = realNow;
@@ -750,6 +752,28 @@ describe("the chat view", () => {
     const answered = chatState();
     answered.messages.push(quietWake, his, work, { ...replayed, metadata: { ...meta(T, { endedAt: T + 27_000, workTimerStartedAt: T }), ownerReply: true } } as Message);
     expect(rows(answered).at(-1)).toStartWith("  GPT-6-Astra | 9s | ");
+  });
+
+  test("a replay counts from the interrupted prompt even when older turns have no reply stamps", () => {
+    const start = Date.parse("2026-12-15T23:17:57Z");
+    const old = start - 11 * 86_400_000;
+    const replay = start + 251_000;
+    setSystemTime(replay + 1_000);
+    const state = chatState();
+    state.messages.push(
+      at(user("old question"), old), reply("legacy reply", undefined, old),
+      at(user("new question"), start), reply("checking", undefined, start),
+      at(sent("I'll check"), start + 25_000),
+      at(user("one more detail"), start + 40_000),
+      { role: "system", text: "✗ Daemon restarted", color: "error", metadata: meta(start, { endedAt: replay - 1_000 }) },
+    );
+    state.pendingAI = createPendingAI(replay, MODEL);
+    state.pendingAI.metadata = { ...state.pendingAI.metadata!, workTimerStartedAt: start + 1_000 };
+    expect(rows(state).at(-1)).toMatch(/^  . Working · 4m 12s$/);
+
+    state.pendingAI = null;
+    state.messages.push(reply("done", true, replay));
+    expect(rows(state).at(-1)).toStartWith("  GPT-6-Astra | 4m 13s | ");
   });
 
   test("a narrow chat metadata row drops the model, then the time working, before the clock", () => {
