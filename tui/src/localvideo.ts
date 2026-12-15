@@ -60,7 +60,8 @@ interface LocalPlayback {
   killTimer: ReturnType<typeof setTimeout> | null;
 }
 
-const EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".gif", ".m4v"]);
+const EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".gif", ".m4v",
+  ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".weba", ".mka", ".aiff"]);
 
 function cacheName(ref: VideoRef): string {
   const ext = extname(ref.path).toLowerCase();

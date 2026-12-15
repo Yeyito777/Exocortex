@@ -16,7 +16,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, copyFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
-import type { ImageMediaType, ImageRef, VideoMediaType } from "./messages";
+import type { ImageMediaType, ImageRef, VideoRef } from "./messages";
 import { imageIdForBytes, sniffImage } from "@exocortex/shared/image-sniff";
 
 export { imageIdForBytes, sniffImage, type SniffedImage } from "@exocortex/shared/image-sniff";
@@ -113,7 +113,16 @@ function storedPath(id: string, mediaType: ImageMediaType): string {
   return join(attachmentsDir(), `${id}.${EXTENSIONS[mediaType]}`);
 }
 
-const VIDEO_EXTENSIONS: Record<VideoMediaType, string> = {
+const PLAYABLE_EXTENSIONS: Record<VideoRef["mediaType"], string> = {
+  "audio/mpeg": "mp3",
+  "audio/mp4": "m4a",
+  "audio/wav": "wav",
+  "audio/flac": "flac",
+  "audio/ogg": "ogg",
+  "audio/aac": "aac",
+  "audio/webm": "weba",
+  "audio/x-matroska": "mka",
+  "audio/aiff": "aiff",
   "video/mp4": "mp4",
   "video/quicktime": "mov",
   "video/webm": "webm",
@@ -121,15 +130,15 @@ const VIDEO_EXTENSIONS: Record<VideoMediaType, string> = {
   "image/gif": "gif",
 };
 
-/** Where a stored video lives (video-attachments.ts puts it there). */
-export function storedVideoPath(id: string, mediaType: VideoMediaType): string {
-  return join(attachmentsDir(), `${id}.${VIDEO_EXTENSIONS[mediaType]}`);
+/** Where a stored video or audio file lives (video-attachments.ts puts it there). */
+export function storedVideoPath(id: string, mediaType: VideoRef["mediaType"]): string {
+  return join(attachmentsDir(), `${id}.${PLAYABLE_EXTENSIONS[mediaType]}`);
 }
 
-/** Locate a stored video by id. */
-export function findStoredVideo(id: string): { path: string; mediaType: VideoMediaType } | null {
+/** Locate a stored video or audio file by id. */
+export function findStoredVideo(id: string): { path: string; mediaType: VideoRef["mediaType"] } | null {
   if (!isImageId(id)) return null;
-  for (const mediaType of Object.keys(VIDEO_EXTENSIONS) as VideoMediaType[]) {
+  for (const mediaType of Object.keys(PLAYABLE_EXTENSIONS) as VideoRef["mediaType"][]) {
     const path = storedVideoPath(id, mediaType);
     if (existsSync(path)) return { path, mediaType };
   }
@@ -212,7 +221,7 @@ export async function storeImageFile(path: string, name = basename(path)): Promi
   };
 }
 
-/** Copy stored images (and videos) referenced by an export into `destination`. */
+/** Copy stored attachments referenced by an export into `destination`. */
 export function copyStoredImages(ids: Iterable<string>, destination: string): string[] {
   const copied: string[] = [];
   for (const id of new Set(ids)) {

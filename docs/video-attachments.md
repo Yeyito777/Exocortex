@@ -1,6 +1,23 @@
-# Video attachments
+# Audio and video attachments
 
-The `attach` tool takes videos as well as images: MP4, MOV, WebM, MKV, and
+Both `attach` and `send_user_message` accept audio files, videos and images.
+Audio formats include MP3, WAV, M4A, AAC, FLAC, Ogg/Opus, AIFF, WebM and
+Matroska. The daemon recognizes files by their contents. Album cover art
+doesn't turn an audio recording into a video.
+
+The TUI shows a waveform, duration and filename. Playback uses the same
+controls and SSH cache as video below. The waveform stays visible while
+st-play sends AAC using st's existing audio-only mode. The terminal plays
+the sound locally, including over `/ssh`. No video frames are transmitted.
+Opening or exporting the attachment gives you the original audio file.
+
+`daemon/src/audio-waveform.ts` decodes mono samples with ffmpeg and folds
+their peaks into a fixed-size buffer to draw the waveform. For compatibility,
+the waveform is an `ImageRef` and its `video` field holds the playable file
+with an `audio/*` media type. The model receives a text receipt with the
+duration, codec and size.
+
+Supported videos include MP4, MOV, WebM, MKV, and
 animated GIFs. In the owner's st (which plays H.264 + AAC streamed through the
 terminal, st's `docs/video.md`) they play inline in history or in the viewer,
 with sound, also over `/ssh`. Elsewhere they show as a poster frame.

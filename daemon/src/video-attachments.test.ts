@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, ftruncateSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { findStoredImage, findStoredVideo, imageIdForBytes, sniffImage } from "./attachments";
+import { copyStoredImages, findStoredImage, findStoredVideo, imageIdForBytes, sniffImage } from "./attachments";
 import {
   MAX_ATTACH_VIDEO_BYTES,
   gifFrameCount,
@@ -106,6 +106,41 @@ test("durations and descriptions read the same for the model and the TUI", () =>
 });
 
 describe.skipIf(!haveFfmpeg)("storing videos", () => {
+  test("audio is identified by content, kept byte-for-byte, exported and given a waveform", async () => {
+    for (const [ext, mediaType] of [
+      ["wav", "audio/wav"], ["mp3", "audio/mpeg"], ["m4a", "audio/mp4"], ["aac", "audio/aac"],
+      ["flac", "audio/flac"], ["opus", "audio/ogg"], ["webm", "audio/webm"], ["aiff", "audio/aiff"],
+    ] as const) {
+      const path = join(dir, "tone." + ext);
+      ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", path]);
+      const bytes = readFileSync(path);
+      const unnamed = join(dir, "no-extension");
+      writeFileSync(unnamed, bytes);
+      const ref = await storeAttachmentFile(unnamed);
+      expect(ref.video).toMatchObject({ id: imageIdForBytes(bytes), mediaType, hasAudio: true, sizeBytes: bytes.length });
+      expect(ref.video!.durationMs).toBeGreaterThan(950);
+      expect(ref.video!.durationMs).toBeLessThan(1100);
+      expect(ref).toMatchObject({ width: 768, height: 96, mediaType: "image/png" });
+      expect(findStoredVideo(ref.video!.id)?.mediaType).toBe(mediaType);
+      expect(readFileSync(ref.video!.path).equals(bytes)).toBe(true);
+      expect(copyStoredImages([ref.id, ref.video!.id], join(dir, "export"))).toHaveLength(2);
+    }
+  }, 20_000);
+
+  test("album art stays audio and the attach receipt distinguishes mixed media", async () => {
+    ffmpeg(["-f", "lavfi", "-i", "sine=duration=1", "-i", join(dir, "still.gif"), "-map", "0:a", "-map", "1:v",
+      "-c:a", "aac", "-c:v", "mjpeg", "-disposition:v", "attached_pic", join(dir, "song.m4a")]);
+    const song = await attach.execute({ paths: ["song.m4a"] }, { cwd: dir });
+    expect(song.output).toStartWith("Attached 1 audio file");
+    expect(song.output).toContain("song.m4a (audio: 0:01, AAC,");
+    expect(song.output).not.toContain("poster frame");
+    const mixed = await attach.execute({ paths: ["song.m4a", "clip.mp4", "still.gif"] }, { cwd: dir });
+    expect(mixed.attachments?.map(ref => ref.video?.mediaType)).toEqual(["audio/mp4", "video/mp4", undefined]);
+    const broken = await attach.execute({ paths: ["song.m4a", "missing.wav"] }, { cwd: dir });
+    expect(broken.isError).toBe(true);
+    expect(broken.attachments).toBeUndefined();
+  }, 20_000);
+
   test("a video is kept with its metadata and a badged poster, once", async () => {
     const ref = await storeAttachmentFile(join(dir, "clip.mp4"));
     const bytes = readFileSync(join(dir, "clip.mp4"));

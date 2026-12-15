@@ -1,6 +1,6 @@
 /**
- * Video attachments: the attach tool keeps MP4/MOV/WebM/MKV files and
- * animated GIFs as playable videos (docs/video-attachments.md).
+ * Playable attachments: the attach tool keeps audio, video and
+ * animated GIFs (docs/video-attachments.md).
  *
  * The file is copied into the content-addressed store beside images
  * (`<dataDir>/attachments/<sha256>.<ext>`). ffprobe reads its size, length,
@@ -14,7 +14,8 @@ import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, ren
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { basename } from "node:path";
-import type { ImageRef, VideoMediaType, VideoRef } from "./messages";
+import { audioWaveform } from "./audio-waveform";
+import type { AudioMediaType, ImageRef, VideoMediaType, VideoRef } from "./messages";
 import { attachmentsDir, putImageBytes, runMagick, sniffImage, storeImageFile, storedVideoPath } from "./attachments";
 
 /** Largest video the attach tool copies. */
@@ -39,6 +40,22 @@ export function sniffVideoContainer(head: Uint8Array): VideoMediaType | null {
   }
   if (bytes.length >= 4 && bytes.readUInt32BE(0) === 0x1a45dfa3) {
     return bytes.toString("latin1", 0, Math.min(bytes.length, 64)).includes("webm") ? "video/webm" : "video/x-matroska";
+  }
+  return null;
+}
+
+/** Audio-specific containers. MP4, Matroska and WebM are classified after probing. */
+export function sniffAudioContainer(head: Buffer): AudioMediaType | null {
+  const magic = head.toString("latin1", 0, 4);
+  const form = head.toString("latin1", 8, 12);
+  if ((magic === "RIFF" || magic === "RF64") && form === "WAVE") return "audio/wav";
+  if (magic === "FORM" && (form === "AIFF" || form === "AIFC")) return "audio/aiff";
+  if (magic === "fLaC") return "audio/flac";
+  if (magic === "OggS") return "audio/ogg";
+  if (magic.startsWith("ID3")) return "audio/mpeg";
+  if (head[0] === 0xff && (head[1] & 0xe0) === 0xe0) {
+    if ((head[1] & 0xf6) === 0xf0) return "audio/aac";
+    if ((head[1] & 6) === 2) return "audio/mpeg";
   }
   return null;
 }
@@ -146,9 +163,11 @@ function frameRate(value: string | undefined): number | undefined {
   return fps > 0 && fps <= 1000 ? fps : undefined;
 }
 
+interface Probe { streams?: ProbeStream[]; format?: { duration?: string; format_name?: string } }
+
 /** ffprobe's JSON for a file, as the fields a VideoRef keeps. */
-export function parseProbe(json: string): ProbedVideo {
-  const parsed = JSON.parse(json) as { streams?: ProbeStream[]; format?: { duration?: string } };
+export function parseProbe(input: Probe | string): ProbedVideo {
+  const parsed: Probe = typeof input === "string" ? JSON.parse(input) : input;
   const streams = parsed.streams ?? [];
   const video = streams.find(stream => stream.codec_type === "video" && !stream.disposition?.attached_pic);
   if (!video || !video.width || !video.height) throw new Error("it has no video stream");
@@ -166,13 +185,13 @@ export function parseProbe(json: string): ProbedVideo {
   };
 }
 
-export async function probeVideo(path: string): Promise<ProbedVideo> {
+async function probeMedia(path: string, audio: boolean): Promise<Probe> {
   const json = await run(
     ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "--", path],
     FFPROBE_TIMEOUT_MS,
-    "reading the video",
+    audio ? "reading the audio" : "reading the video",
   );
-  return parseProbe(json.toString("utf8"));
+  return JSON.parse(json.toString("utf8"));
 }
 
 /** Where the poster comes from: a tenth of the way in, at most 3 s, so it is rarely a black fade-in. */
@@ -220,7 +239,7 @@ async function hashFile(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
-function copyIntoStore(source: string, id: string, mediaType: VideoMediaType): string {
+function copyIntoStore(source: string, id: string, mediaType: VideoRef["mediaType"]): string {
   const path = storedVideoPath(id, mediaType);
   if (existsSync(path)) return path;
   mkdirSync(attachmentsDir(), { recursive: true, mode: 0o700 });
@@ -235,27 +254,39 @@ function copyIntoStore(source: string, id: string, mediaType: VideoMediaType): s
   return path;
 }
 
-/**
- * Copy one video into the store and describe it: the poster's ImageRef with
- * `video` set. Throws a short reason when it can't (too large, unreadable,
- * no video stream, no ffmpeg).
- */
-export async function storeVideoFile(path: string, mediaType: VideoMediaType, name = basename(path)): Promise<ImageRef> {
+/** Preserve the original file and use either a waveform or a frame for its thumbnail. */
+async function storePlayable(path: string, container: VideoRef["mediaType"]): Promise<ImageRef> {
+  const name = basename(path);
   const stat = statSync(path);
   if (!stat.isFile()) throw new Error("not a regular file");
   if (stat.size === 0) throw new Error("file is empty");
   if (stat.size > MAX_ATTACH_VIDEO_BYTES) {
-    throw new Error(`video is ${(stat.size / 1024 / 1024).toFixed(0)} MB; the limit is ${MAX_ATTACH_VIDEO_BYTES / 1024 / 1024} MB`);
+    throw new Error(`media file is ${(stat.size / 1024 / 1024).toFixed(0)} MB; the limit is ${MAX_ATTACH_VIDEO_BYTES / 1024 / 1024} MB`);
   }
-  if (!videoToolsAvailable()) throw new Error("attaching videos needs ffmpeg and ffprobe on the daemon's host");
-  const probed = await probeVideo(path);
+  if (!videoToolsAvailable()) throw new Error("attaching audio or video needs ffmpeg and ffprobe on the daemon's host");
+  const probe = await probeMedia(path, container.startsWith("audio/"));
+  const audio = probe.streams?.find(s => s.codec_type === "audio");
+  const visual = probe.streams?.some(s => s.codec_type === "video" && !s.disposition?.attached_pic);
+  let mediaType = container;
+  if (!visual && audio) {
+    if (container === "video/mp4" || container === "video/quicktime") mediaType = "audio/mp4";
+    else if (container === "video/webm") mediaType = "audio/webm";
+    else if (container === "video/x-matroska") mediaType = "audio/x-matroska";
+    else if (probe.format?.format_name === "aac") mediaType = "audio/aac";
+  } else if (container.startsWith("audio/")) {
+    throw new Error(visual ? "unsupported video container" : "no audio stream");
+  }
+  const probed = visual || !audio ? parseProbe(probe) : null;
   const id = await hashFile(path);
   const stored = copyIntoStore(path, id, mediaType);
-  const poster = await posterFrame(stored, probed.durationMs, mediaType === "image/gif");
+  const waveform = !probed ? await audioWaveform(stored) : null;
+  const poster = waveform?.poster ?? await posterFrame(stored, probed?.durationMs, mediaType === "image/gif");
   const sniffed = sniffImage(poster);
-  if (!sniffed) throw new Error("taking a poster frame failed");
+  if (!sniffed) throw new Error("creating the attachment preview failed");
   const posterId = putImageBytes(poster, sniffed.mediaType);
-  const video: VideoRef = { id, mediaType, sizeBytes: stat.size, ...probed, path: stored };
+  const video: VideoRef = { id, mediaType, sizeBytes: stat.size, path: stored, ...(probed ?? {
+    width: sniffed.width, height: sniffed.height, hasAudio: true, codec: audio?.codec_name, durationMs: waveform?.durationMs,
+  }) };
   return {
     id: posterId,
     mediaType: sniffed.mediaType,
@@ -268,27 +299,26 @@ export async function storeVideoFile(path: string, mediaType: VideoMediaType, na
 }
 
 /**
- * Store a file the attach tool was given: a video (or an animated GIF, when
- * ffmpeg is here to play it) as a video, anything else as an image.
+ * Recognize playable media before falling back to the image loader.
  */
 export async function storeAttachmentFile(path: string): Promise<ImageRef> {
   if (!statSync(path).isFile()) throw new Error("not a regular file");
   const head = readHead(path, 64);
-  const container = sniffVideoContainer(head);
+  const container = sniffVideoContainer(head) ?? sniffAudioContainer(head);
   if (container === "image/gif") {
     const stat = statSync(path);
     if (stat.size <= MAX_ATTACH_VIDEO_BYTES && videoToolsAvailable()) {
       const bytes = readHead(path, stat.size);
-      if (gifFrameCount(bytes) > 1) return storeVideoFile(path, container);
+      if (gifFrameCount(bytes) > 1) return storePlayable(path, container);
     }
     return storeImageFile(path);
   }
-  if (container) return storeVideoFile(path, container);
+  if (container) return storePlayable(path, container);
   try {
     return await storeImageFile(path);
   } catch (error) {
     if (error instanceof Error && error.message.startsWith("not a PNG")) {
-      throw new Error("not an image (PNG, JPEG, GIF, WebP) or a video (MP4, MOV, WebM, MKV)");
+      throw new Error("not an image (PNG, JPEG, GIF, WebP), video (MP4, MOV, WebM, MKV) or audio file (MP3, WAV, M4A, FLAC, Ogg, AAC, AIFF, WebM)");
     }
     throw error;
   }

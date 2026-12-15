@@ -56,7 +56,7 @@ export const sendUserMessage: Tool = {
         type: "array",
         items: { type: "string" },
         maxItems: MAX_ATTACH_IMAGES,
-        description: "Image or video file paths to show with it.",
+        description: "Image, audio or video file paths to show with it.",
       },
       reply_to: {
         type: "string",

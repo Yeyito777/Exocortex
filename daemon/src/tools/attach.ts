@@ -1,5 +1,5 @@
 /**
- * attach — show local image and video files to the user at the end of the
+ * attach — show local image, audio and video files to the user at the end of the
  * current assistant message.
  *
  * Files are copied into daemon-managed, content-addressed storage (see
@@ -32,6 +32,9 @@ function formatSize(bytes: number): string {
 
 function describe(ref: ImageRef): string {
   if (ref.video) {
+    if (ref.video.mediaType.startsWith("audio/")) {
+      return `${ref.name ?? ref.video.id.slice(0, 12)} (audio: ${describeVideo(ref.video)})`;
+    }
     // The model can't watch it, but it can Read the poster frame.
     const poster = findStoredImage(ref.id)?.path;
     return `${ref.name ?? ref.video.id.slice(0, 12)} (video: ${describeVideo(ref.video)})${poster ? `; poster frame: ${poster}` : ""}`;
@@ -41,15 +44,18 @@ function describe(ref: ImageRef): string {
 
 /** "1 image", "2 videos", "1 image and 1 video". */
 function countNoun(attachments: readonly ImageRef[]): string {
-  const videos = attachments.filter(ref => ref.video).length;
-  const images = attachments.length - videos;
+  const audio = attachments.filter(ref => ref.video?.mediaType.startsWith("audio/")).length;
+  const videos = attachments.filter(ref => ref.video).length - audio;
+  const images = attachments.length - videos - audio;
   const part = (count: number, noun: string) => `${count} ${noun}${count === 1 ? "" : "s"}`;
-  return [images ? part(images, "image") : "", videos ? part(videos, "video") : ""].filter(Boolean).join(" and ");
+  const parts = [images ? part(images, "image") : "", videos ? part(videos, "video") : "",
+    audio ? part(audio, "audio file") : ""].filter(Boolean);
+  return new Intl.ListFormat("en").format(parts);
 }
 
 function pathsFromInput(input: Record<string, unknown>): string[] | string {
   const raw = input.paths;
-  if (!Array.isArray(raw) || raw.length === 0) return "paths must be a non-empty array of image or video file paths.";
+  if (!Array.isArray(raw) || raw.length === 0) return "paths must be a non-empty array of image, audio or video file paths.";
   if (raw.length > MAX_ATTACH_IMAGES) return `At most ${MAX_ATTACH_IMAGES} files can be attached per call.`;
   if (raw.some(path => typeof path !== "string" || !path.trim())) return "Every path must be a non-empty string.";
   return raw.map(path => (path as string).trim());
@@ -69,7 +75,7 @@ export const attach: Tool = {
         items: { type: "string" },
         minItems: 1,
         maxItems: MAX_ATTACH_IMAGES,
-        description: "Image or video file paths on this machine; relative paths resolve against the working directory.",
+        description: "Image, audio or video file paths on this machine; relative paths resolve against the working directory.",
       },
     },
     required: ["paths"],
@@ -106,7 +112,7 @@ export const attach: Tool = {
     if (failures.length > 0) {
       return { output: `Nothing was attached.\n${failures.map(line => `- ${line}`).join("\n")}`, isError: true };
     }
-    const videos = attachments.some(ref => ref.video)
+    const videos = attachments.some(ref => ref.video && !ref.video.mediaType.startsWith("audio/"))
       ? `\nA video shows as its poster frame, which the user can play in their terminal; you can't watch it.`
       : "";
     return {

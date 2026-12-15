@@ -29,6 +29,7 @@ import type { ImageAttachment, ImageMediaType, ImageRef, VideoRef } from "./mess
 import type { KittyImageData } from "./kittyimages";
 import type { TerminalImageMode, TerminalVideoSupport } from "./terminalgraphics";
 import { formatVideoDuration } from "@exocortex/shared/video";
+import { sanitizeUntrustedLabel } from "./terminaltext";
 import { theme, terminalColorLevel } from "./theme";
 import { hexToRgb, rgbToAnsi, type TerminalColorLevel } from "./terminalcolors";
 import { log } from "./log";
@@ -587,7 +588,10 @@ function formatSize(bytes: number): string {
 export function imageCaption(source: InlineImageSource): string {
   const video = source.video;
   if (video) {
-    const length = video.durationMs !== undefined ? formatVideoDuration(video.durationMs) : "video";
+    const length = video.durationMs !== undefined ? formatVideoDuration(video.durationMs) : "--:--";
+    if (video.mediaType.startsWith("audio/")) {
+      return [sanitizeUntrustedLabel(source.name ?? "audio"), length, formatSize(video.sizeBytes)].join(" · ");
+    }
     return [source.name ?? "video", length, `${video.width}×${video.height}`, formatSize(video.sizeBytes)].join(" · ");
   }
   const kind = source.mediaType.slice("image/".length).toUpperCase();
@@ -595,7 +599,8 @@ export function imageCaption(source: InlineImageSource): string {
 }
 
 function copyLabel(source: InlineImageSource): string {
-  return `[${source.video ? "video" : "image"}: ${imageCaption(source)}]`;
+  const kind = source.video?.mediaType.startsWith("audio/") ? "audio" : source.video ? "video" : "image";
+  return `[${kind}: ${imageCaption(source)}]`;
 }
 
 /**
@@ -607,6 +612,10 @@ export function videoIdleCaption(source: InlineImageSource, width: number): stri
   const video = source.video;
   if (!video) return "";
   const length = video.durationMs !== undefined ? formatVideoDuration(video.durationMs) : "--:--";
+  if (video.mediaType.startsWith("audio/")) {
+    const label = sanitizeUntrustedLabel(source.name ?? "audio");
+    return truncateToWidth(`${inlineVideoPlayable() ? "▶" : "♪"} ${length}  ${label}`, Math.max(1, width));
+  }
   const parts = inlineVideoPlayable()
     ? [`▶ ${length}`]
     : [`▶ ${length} video`, "enter for details"];

@@ -109,11 +109,28 @@ export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint
   return { resume: null, pending: messages };
 }
 
+/** Only the descriptions changed when attach gained audio. Reconstruct
+ * the old wording for the exact fingerprint check of existing threads. */
+function beforeAudioAttachments(tools: readonly ToolDef[]): ToolDef[] {
+  return tools.map(tool => {
+    if (tool.name !== "attach" && tool.name !== "send_user_message") return tool;
+    const old = structuredClone(tool);
+    const properties = old.input_schema.properties as Record<string, { description?: string }> | undefined;
+    const paths = properties?.[tool.name === "attach" ? "paths" : "attachments"];
+    if (paths?.description) paths.description = paths.description.replace("Image, audio or video", "Image or video");
+    if (tool.name === "attach") {
+      old.description = old.description.replace("image, audio or video", "image or video")
+        .replace("; MP3, WAV, M4A, FLAC, Ogg/Opus, AAC, AIFF", "")
+        .replace("Audio shows as a playable waveform. ", "");
+    }
+    return old;
+  });
+}
+
 /**
- * The addition of "persistent" to exo.args.effort must not invalidate every
- * previously compacted Codex thread. Those threads retain their narrower
- * delegation menu. Require an exact hash of that schema, including all other
- * tools, instructions and account scope. New threads always use today's schema.
+ * The audio and persistent-effort upgrades can reuse existing Codex threads.
+ * They retain the descriptions and delegation menu they started with. Require
+ * an exact hash including all other tools, instructions and account scope.
  */
 export function planCodexThread(
   messages: ApiMessage[], cwd: string, system: string, tools: readonly ToolDef[], scope?: string | null,
@@ -121,7 +138,9 @@ export function planCodexThread(
   const fingerprint = codexFingerprint(system, tools, scope);
   const plan = planCodexPrompt(messages, cwd);
   if (!plan.resume || plan.resume.fingerprint === fingerprint) return { ...plan, fingerprint };
-  const exo = tools.find(tool => tool.name === "exo");
+  const prior = beforeAudioAttachments(tools);
+  if (plan.resume.fingerprint === codexFingerprint(system, prior, scope)) return { ...plan, fingerprint };
+  const exo = prior.find(tool => tool.name === "exo");
   if (exo) {
     const previous = structuredClone(exo);
     const schema = previous.input_schema as {
@@ -130,7 +149,7 @@ export function planCodexThread(
     const efforts = schema.properties?.args?.properties?.effort?.enum;
     if (Array.isArray(efforts) && efforts.at(-1) === "persistent") {
       efforts.pop();
-      const oldTools = tools.map(tool => tool === exo ? previous : tool);
+      const oldTools = prior.map(tool => tool === exo ? previous : tool);
       if (plan.resume.fingerprint === codexFingerprint(system, oldTools, scope)) return { ...plan, fingerprint };
     }
   }

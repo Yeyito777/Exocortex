@@ -30,6 +30,10 @@ function formatBytes(bytes: number): string {
 
 /** `0:12, 1920×1080, 30 fps, H.264 with sound, 3.4 MB`: what a model or a caption says about a video. */
 export function describeVideo(video: VideoRef): string {
+  if (video.mediaType.startsWith("audio/")) {
+    return [video.durationMs !== undefined ? formatVideoDuration(video.durationMs) : "unknown length",
+      video.codec?.toUpperCase(), formatBytes(video.sizeBytes)].filter(Boolean).join(", ");
+  }
   const fps = video.fps && video.fps > 0 ? `${Math.round(video.fps * 100) / 100} fps` : null;
   const codec = video.codec ? CODEC_NAMES[video.codec] ?? video.codec : null;
   const sound = video.hasAudio ? "with sound" : "no sound";

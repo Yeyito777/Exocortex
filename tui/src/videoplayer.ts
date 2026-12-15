@@ -307,7 +307,7 @@ export function handleVideoEvent(event: Event): boolean {
   if (event.type === "video_output") {
     if (typeof event.data !== "string" || !event.data) return true;
     host?.write(event.data);
-    if (!current.image) {
+    if (!current.image && !current.source.video?.mediaType.startsWith("audio/")) {
       const size = openSizeIn(event.data, current.kittyId);
       if (size) {
         current.image = { kittyId: current.kittyId, base64: "", pixelWidth: size.width, pixelHeight: size.height, external: true };
@@ -399,7 +399,9 @@ export function videoCaptionText(
   const ref = source.video;
   if (!ref) return "";
   const duration = ref.durationMs !== undefined ? formatVideoDuration(ref.durationMs) : "--:--";
+  const audio = ref.mediaType.startsWith("audio/");
   if (!video) {
+    if (audio) return `♪ ${duration} audio`;
     if (!canPlay) return fitParts([`▶ ${duration} video · o opens it in a player`, "this terminal can't play it inline"], width, widthOf);
     return fitParts(place === "viewer" ? [`▶ ${duration}`, "space plays"] : [`▶ ${duration}`], width, widthOf);
   }
@@ -419,7 +421,8 @@ export function videoCaptionText(
   const fraction = ref.durationMs ? videoPositionMs(video) / ref.durationMs : 0;
   // The most that fits beside a bar of at least 6 cells (the bitrate goes
   // first, then the long key list), then the bar fills the rest.
-  for (const parts of [[state, keys, sent], [state, keys], [state, shortKeys], [shortKeys], []]) {
+  const details = audio ? [[state], []] : [[state, keys, sent], [state, keys], [state, shortKeys], [shortKeys], []];
+  for (const parts of details) {
     const kept = parts.filter(Boolean);
     const used = widthOf([time, ...kept].join("  ")) + 2;
     if (used + 6 > width && kept.length > 0) continue;

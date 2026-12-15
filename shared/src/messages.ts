@@ -211,8 +211,8 @@ export interface ImageRef {
   /** Original file name, for captions. */
   name?: string;
   /**
-   * Set when this image is the poster frame of an attached video. Clients
-   * that know nothing of video show the poster (which carries a play badge).
+   * Poster of a playable attachment. Audio files use a waveform.
+   * Older clients still see the preview.
    */
   video?: VideoRef;
 }
@@ -220,20 +220,23 @@ export interface ImageRef {
 /** Containers the attach tool keeps as videos; an animated GIF plays as one. */
 export type VideoMediaType = "video/mp4" | "video/quicktime" | "video/webm" | "video/x-matroska" | "image/gif";
 
-/** A stored video: its file and what ffprobe found in it. */
+export type AudioMediaType = "audio/mpeg" | "audio/wav" | "audio/flac" | "audio/ogg" | "audio/aac"
+  | "audio/mp4" | "audio/webm" | "audio/x-matroska" | "audio/aiff";
+
+/** Both kinds use st's a=v transport. Audio-only files have no moving image. */
 export interface VideoRef {
   /** sha256 (hex) of the stored file. */
   id: string;
-  mediaType: VideoMediaType;
+  mediaType: VideoMediaType | AudioMediaType;
   sizeBytes: number;
   /** Absent when the container does not say. */
   durationMs?: number;
-  /** Display size (rotation applied). */
+  /** Display size (rotation applied), or waveform size for audio. */
   width: number;
   height: number;
   fps?: number;
   hasAudio: boolean;
-  /** Video codec as ffprobe names it: h264, hevc, vp9, gif, ... */
+  /** Primary codec as ffprobe names it. */
   codec?: string;
   /** The stored copy on the daemon's host, for opening it in a player. */
   path: string;

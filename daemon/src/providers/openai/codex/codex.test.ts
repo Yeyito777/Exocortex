@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { SafetyConfig } from "@exocortex/shared/config";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
+import { getToolDefs } from "../../../tools/registry";
 import type { ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
 import { codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint } from "../../../context-compaction";
@@ -175,6 +176,24 @@ describe("Codex prompt planning", () => {
       message: "Error running remote compact task: Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
     }))).toBe(true);
     expect(isContextWindowError(new Error("Error running remote compact task: disconnected"))).toBe(false);
+  });
+
+  test("a description upgrade for audio preserves the exact pre-upgrade thread", () => {
+    const tools = getToolDefs(["attach", "send_user_message"], undefined, "openai");
+    const previous = structuredClone(tools);
+    const attach = previous.find(t => t.name === "attach")!;
+    attach.description = "Show local image or video files (PNG, JPEG, GIF, WebP; MP4, MOV, WebM, MKV, animated GIF) to the user, inline at the end of your current message. A video shows as its poster frame, which the user can play in their terminal with sound; you only get a text description of it. Up to 8 files per call. Files are copied when attached, so later edits to them do not change what the user sees.";
+    for (const tool of previous) {
+      const props = tool.input_schema.properties as Record<string, { description: string }>;
+      const field = props.paths ?? props.attachments;
+      field.description = field.description.replace("Image, audio or video", "Image or video");
+    }
+    const fp = codexFingerprint("system", previous);
+    setThreadHead("earlier", "head");
+    const messages: ApiMessage[] = [{ role: "assistant", content: "done", providerData: mark("earlier", "head", fp) }];
+    expect(planCodexThread(messages, cwd, "system", tools).resume?.threadId).toBe("earlier");
+    expect(planCodexThread(messages, cwd, "changed", tools).resume).toBeNull();
+    expect(tools.find(t => t.name === "attach")!.description).toContain("playable waveform");
   });
 
   test("continues a thread from its head; anything else starts a new one with the whole history", () => {

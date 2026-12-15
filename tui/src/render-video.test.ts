@@ -6,7 +6,7 @@ import { handleImageModalKey } from "./imagemodal";
 import { handleFocusedKey } from "./focus";
 import { stripAnsi } from "./historycursor";
 import type { Command } from "./protocol";
-import type { VideoRef } from "./messages";
+import type { ImageRef, VideoRef } from "./messages";
 import {
   activeVideo,
   configureVideoPlayer,
@@ -44,7 +44,7 @@ function capture(state: RenderState): string {
 
 const placements = (out: string) => [...out.matchAll(/\x1b\[(\d+);(\d+)H\x1b_G(a=p[^;]*);/g)].map(match => ({ row: Number(match[1]), col: Number(match[2]), controls: match[3] }));
 
-function videoState(): RenderState {
+function videoState(attachment: ImageRef = poster): RenderState {
   const state = createInitialState();
   state.cols = 100;
   state.rows = 40;
@@ -55,7 +55,7 @@ function videoState(): RenderState {
       role: "assistant",
       blocks: [
         { type: "tool_call", toolCallId: "c1", toolName: "attach", input: { paths: ["clip.mp4"] }, summary: "clip.mp4" },
-        { type: "tool_result", toolCallId: "c1", toolName: "attach", output: "Attached 1 video", isError: false, images: [poster] },
+        { type: "tool_result", toolCallId: "c1", toolName: "attach", output: "Attached 1 video", isError: false, images: [attachment] },
         { type: "text", text: "Here is the clip." },
       ],
       metadata: { startedAt: 1, endedAt: 2, model: "gpt-5.5", tokens: 10 },
@@ -109,6 +109,38 @@ const openApc = (kittyId: number) => `\x1b_Ga=v,i=${kittyId},k=o,q=1;${btoa("vid
 const lastOf = <T extends Command["type"]>(type: T) => sent.filter(command => command.type === type).at(-1) as Extract<Command, { type: T }> | undefined;
 
 describe("video thumbnails in history", () => {
+  test("audio over /ssh keeps its waveform while terminal status drives playback", async () => {
+    setInlineImageMode("kitty");
+    setInlineVideoSupport("yes");
+    const audio: VideoRef = { ...video, mediaType: "audio/mpeg", codec: "mp3", width: 768, height: 96, path: "/music.mp3" };
+    const state = videoState({ ...poster, width: 768, height: 96, name: "music.mp3", video: audio });
+    state.sshRemote = { alias: "whale", connected: true };
+    const first = await showVideo(state);
+    const captionRow = state.historyLineAnchors.findIndex(anchor => anchor.videoCaptions);
+    expect(stripAnsi(state.historyLines[captionRow]).trim()).toBe("▶ 0:12  music.mp3");
+    expect(state.historyCopyLines?.[first]?.text).toBe("[audio: music.mp3 · 0:12 · 3.2 MB]");
+    state.historyCursor = { row: first, col: 4 };
+    const key = (char: string) => handleVideoHistoryKey({ type: "char", char }, state, { width: 8, height: 16 });
+    key(" ");
+    const play = lastOf("video_play")!;
+    expect(play).toMatchObject({ videoId: audio.id, link: "remote" });
+    const open = `\x1b_Ga=v,i=${play.kittyId},k=o,q=1;${btoa("audio=aac rate=48000 channels=2")}\x1b\\`;
+    handleVideoEvent({ type: "video_output", playbackId: play.playbackId, data: open });
+    expect(written).toBe(open);
+    expect(activeVideo()?.image).toBeNull();
+    const reply = `\x1b_Gi=${play.kittyId};OK seq=4 state=playing pos=3200000 vbuf=-1 abuf=5000000\x1b\\`;
+    expect(handleVideoTerminalReply(reply)).toBe(true);
+    expect(lastOf("video_input")?.data).toBe(reply);
+    expect(capture(state)).toContain("0:03 / 0:12");
+    key(" ");
+    expect(lastOf("video_control")?.action).toBe("toggle");
+    key(">");
+    expect(lastOf("video_control")?.action).toBe("seek");
+    key("x");
+    expect(lastOf("video_stop")?.playbackId).toBe(play.playbackId);
+    expect(activeVideo()).toBeNull();
+  });
+
   test("a poster with a caption row: its length", async () => {
     setInlineImageMode("kitty");
     setInlineVideoSupport("yes");
