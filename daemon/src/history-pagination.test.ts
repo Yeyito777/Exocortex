@@ -695,6 +695,33 @@ describe("folded-work elision", () => {
     expect(open("Done.").startBlockIndex).toBeGreaterThan(0);
   });
 
+  test("a running Chat keeps the current step without treating a parallel batch as a finished reply", () => {
+    const command = "payload".repeat(1000);
+    const calls = Array.from({ length: 68 }, (_, i) => ({
+      type: "tool_call" as const, toolCallId: String(i), toolName: "Bash", input: { command }, summary: command,
+    }));
+    const work: DisplayEntry = { type: "ai", metadata: null, blocks: [
+      { type: "text", text: "Progress before a long tool batch. ".repeat(9) },
+      ...calls,
+      ...calls.map(({ toolCallId }) => ({ type: "tool_result" as const, toolCallId, toolName: "", output: "", isError: false })),
+    ] };
+    const entries: DisplayEntry[] = [
+      user("earlier question"), ai("earlier reply"), user("new question"), work,
+      { type: "system", text: "✗ Daemon restarted" },
+    ];
+    const page = pageDisplayHistory(entries, 100, undefined, {
+      viewport: { rows: 24, cols: 187, folded: true, chat: true },
+      byteBudget: 128 * 1024, elideFoldedWork: true, turnRunning: true,
+    });
+    expect(page.startIndex).toBe(0);
+    expect(page.entries[1]).toEqual(entries[1]);
+    const folded = page.entries[3];
+    if (folded?.type !== "ai") throw new Error("missing work");
+    expect(folded.blocks[1]).toMatchObject({ elided: { entry: 3, block: 1 } });
+    expect(folded.blocks[68]).toEqual(calls[67]);
+    expect(JSON.stringify(page.entries).length).toBeLessThan(64 * 1024);
+  });
+
   test("hidden rounds fill the remaining byte budget without consuming visible rows", () => {
     const turn = agentTurn(200);
     const opts = { byteBudget: 8 * 1024, elideFoldedWork: true };

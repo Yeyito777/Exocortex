@@ -180,7 +180,9 @@ as its newest step: every entry's while the conversation has a turn running,
 otherwise only the page's newest assistant entry's (a turn resumed after a
 restart continues it). The daemon checks for calls that split a visible reply
 across assistant entries of the same turn, including when a sent message
-separates them. Hidden rounds consume bytes but no rendered rows.
+separates them. During a running Chat turn, progress text followed by calls
+does not count as a finished split reply. The current step stays available.
+Hidden rounds consume bytes but no rendered rows.
 Byte budgets count the elided entry, so one page covers
 the history the client shows instead of a long turn's tool inputs (a
 1,000-call message: one page instead of six). A folded open's row estimate

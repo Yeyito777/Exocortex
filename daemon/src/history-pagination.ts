@@ -131,7 +131,8 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
  * is nothing to leave out.
  */
 export function elideFoldedWork(
-  entry: DisplayEntry, index: number, keepLastToolCall: boolean, newer?: readonly DisplayEntry[],
+  entry: DisplayEntry, index: number, keepLastToolCall: boolean,
+  { newer, inProgress }: { newer?: readonly DisplayEntry[]; inProgress?: boolean } = {},
 ): DisplayEntry {
   if (entry.type !== "ai") return entry;
   let lastToolCall = -1;
@@ -142,7 +143,8 @@ export function elideFoldedWork(
   // A sent message can divide one turn into several assistant entries. The
   // TUI decides which calls split a reply across the whole turn. Looking
   // only at the entry ending in calls can retain megabytes of hidden inputs.
-  let reveal = splitReplyReveal(entry.blocks);
+  // planTurn only reveals split replies after the running turn finishes.
+  let reveal = inProgress ? [] : splitReplyReveal(entry.blocks);
   if (reveal.length && newer?.length) {
     // Selection walks newest first. Only join for a possible split reply.
     const turn = entry.blocks.slice();
@@ -473,8 +475,11 @@ export function selectHistoryWindow(
     }
     // Elided whole, so block references stay absolute and the cut below sees elided sizes.
     const keepStep = mayShowRunningStep || (candidate.entry.type === "ai" && !aiNewerInWindow);
+    // The live turn runs back to the most recent prompt. Earlier turns
+    // may still supply a current step, but keep their own finished replies.
+    const inProgress = !!rowTarget?.chat && mayShowRunningStep && userEntries === 0 && candidate.entry.type === "ai";
     const source = elide
-      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, aiNewerInTurn ? selected : undefined)
+      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress })
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"
@@ -494,7 +499,7 @@ export function selectHistoryWindow(
       if (entry.metadata?.ownerReply !== undefined) quietTurn = !entry.metadata.ownerReply;
       else if (quietTurn) unstampedReply = entry;
     }
-    const entryRows = !rowTarget ? 0
+    const entryRows = !rowTarget || inProgress ? 0
       : rowTarget.chat ? estimateChatEntryRows(entry, rowTarget.cols, aiNewerInTurn, quietTurn) + chatImageRows(entry, rowTarget)
       : rowTarget.folded ? estimateFoldedEntryRows(entry, rowTarget.cols, aiNewerInTurn, rowTarget.isOwnSubagent)
       : estimateEntryRows(entry, rowTarget.cols);
