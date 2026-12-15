@@ -370,7 +370,7 @@ describe("remote conversation open placeholder", () => {
     expect(unsubscribed).toEqual(["current"]);
     expect(state.sidebar.previousEnteredId).toBe("current");
     const lines = buildMessageLines(state, 80).lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
-    expect(lines).toEqual([expect.stringMatching(/^  . Loading conversation\.\.\.$/)]);
+    expect(lines).toEqual([expect.stringMatching(/^  . Loading\.\.\.$/)]);
   });
 
   test("replaces the spinner with the loaded transcript as a fresh open", () => {
@@ -383,7 +383,7 @@ describe("remote conversation open placeholder", () => {
     handleEvent({ ...loaded("target"), hasOlderHistory: true }, state, actions);
 
     expect(state.conversationLoading).toBeNull();
-    expect(buildMessageLines(state, 80).lines.join("\n")).not.toContain("Loading conversation");
+    expect(buildMessageLines(state, 80).lines.join("\n")).not.toContain("Loading...");
     expect(state.messages.at(-1)).toMatchObject({ role: "assistant" });
     // The placeholder's one-line layout must not overwrite the remembered position.
     expect(state.conversationScroll.pendingRestore).toMatchObject({ convId: "target", mode: "percentage", percentage: 0.25 });
@@ -533,7 +533,7 @@ describe("remote conversation open placeholder", () => {
     handleEvent({ type: "error", reqId: "conversation_1", convId: "target", message: "Conversation target not found" }, state, actions);
 
     expect(state.conversationLoading).toBeNull();
-    expect(buildMessageLines(state, 80).lines.join("\n")).not.toContain("Loading conversation");
+    expect(buildMessageLines(state, 80).lines.join("\n")).not.toContain("Loading...");
   });
 });
 

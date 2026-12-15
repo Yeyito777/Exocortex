@@ -84,11 +84,6 @@ export function historyLoadingSpinnerText(startedAt: number, now = Date.now()): 
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Loading...`;
 }
 
-export function conversationLoadingSpinnerText(startedAt: number, now = Date.now()): string {
-  const frameIndex = Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS));
-  return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Loading conversation...`;
-}
-
 /** A right-aligned label in the error colour: a chat message that was not delivered. */
 /** A label under a bubble, at its outer edge: right-aligned, or at the left margin for his bubbles on the left. */
 function edgeLabelPadding(text: string, width: number, side: BubbleSide): string {
@@ -1544,11 +1539,11 @@ export function buildMessageLines(
     erroredToolCallIds = withPendingErroredToolCalls(committedErroredToolCallIds, state.pendingAI);
   }
 
-  // In the chat, like the older-history spinner, only once the open has taken a moment.
-  if (startMessageIndex === 0 && isActiveConversationLoading(state)
-      && (!chatView || Date.now() - state.conversationLoading!.startedAt >= CHAT_HISTORY_LOADING_DELAY_MS)) {
+  // A cold switch clears the previous transcript, so show progress on the
+  // first frame. Only fetching older pages above visible messages waits.
+  if (startMessageIndex === 0 && isActiveConversationLoading(state)) {
     pushLine(
-      `  ${theme.dim}${conversationLoadingSpinnerText(state.conversationLoading!.startedAt)}${theme.reset}`,
+      `  ${theme.dim}${historyLoadingSpinnerText(state.conversationLoading!.startedAt)}${theme.reset}`,
       state,
       "conversation_loading",
     );

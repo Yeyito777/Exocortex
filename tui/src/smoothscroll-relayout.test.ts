@@ -171,7 +171,7 @@ describe("re-layouts never glide", () => {
       text: `Queued: ${"a long queued paragraph that wraps across the box ".repeat(4)}`,
     }];
     settle(state, 0);
-    expect(screen.plainRows().some(row => row.includes("Loading conversation"))).toBe(true);
+    expect(screen.plainRows().some(row => row.includes("Loading..."))).toBe(true);
     state.conversationLoading = null;
     state.messages = history;
     state.pendingAI = createPendingAI(1, state.model);

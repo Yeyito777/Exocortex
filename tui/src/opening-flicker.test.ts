@@ -183,6 +183,24 @@ function shortOpeningWindow(): DisplayEntry[] {
 }
 
 describe("remote conversation open frames", () => {
+  test("a cold Chat switch immediately replaces the old transcript with a single animated loading row", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.sidebar.conversations[0]!.ownerChat = true;
+    state.showTurnWork = state.showAllMessages = state.showToolOutput = false;
+    const visible = () => visibleHistory(state).map(row => row.trim()).filter(Boolean);
+    expect(visible().join("\n")).toContain("other answer");
+    open.click();
+    expect(open.frames[0]?.at).toBe(0);
+    expect(visible()).toEqual(["⠋ Loading..."]);
+    open.advance(80);
+    open.paint();
+    expect(visible()).toEqual(["⠙ Loading..."]);
+    open.receiveOpeningWindow(shortTurns(1, "newest"), false);
+    expect(visible().join("\n")).toContain("newest answer");
+    expect(visible().join("\n")).not.toMatch(/Loading|other answer/);
+  });
+
   for (const withTasks of [false, true]) {
     const scenario = withTasks ? " with a task panel" : "";
     test(`never presents pinned system instructions while a remote conversation opens${scenario}`, () => {
@@ -216,7 +234,7 @@ describe("remote conversation open frames", () => {
       // The placeholder spinner stays up until the opening window arrives at
       // 140 ms; from then on the only frame presented is the final view.
       for (const frame of open.frames.filter(frame => frame.at < 140)) {
-        expect(frame.rows.join("\n")).toContain("Loading conversation");
+        expect(frame.rows.join("\n")).toContain("Loading...");
       }
       for (const frame of open.frames) expect(showsInstructions(frame.rows)).toBe(false);
       expect(open.frames.filter(frame => frame.at >= 140).map(frame => frame.at)).toEqual([1340]);

@@ -158,18 +158,10 @@ describe("day rows while older pages are still to come", () => {
 });
 
 describe("opening a chat not loaded yet", () => {
-  test("its loading spinner waits 500 ms like the older-history one; the messages view shows it at once", () => {
-    const state = chat();
+  test.each([true, false])("shows progress on the first frame (owner chat: %s)", ownerChat => {
+    const state = chat(ownerChat);
     state.conversationLoading = { convId: state.convId!, startedAt: Date.now() };
     renderSilently(state);
-    expect(visibleRows(state).some(row => row.includes("Loading conversation"))).toBe(false);
-    state.conversationLoading = { convId: state.convId!, startedAt: Date.now() - 600 };
-    renderSilently(state);
-    expect(visibleRows(state).some(row => row.includes("Loading conversation"))).toBe(true);
-
-    const other = chat(false);
-    other.conversationLoading = { convId: other.convId!, startedAt: Date.now() };
-    renderSilently(other);
-    expect(visibleRows(other).some(row => row.includes("Loading conversation"))).toBe(true);
+    expect(rowOf(state, "Loading...")).toBe(0);
   });
 });
