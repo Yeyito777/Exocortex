@@ -25,8 +25,6 @@ export interface ProvisionalOpen {
   reqId: string;
   /** Known current when painted (its revision is the daemon's latest): never marked. */
   current: boolean;
-  /** When it was painted: a stale copy is marked once STALE_COPY_MARK_DELAY_MS have passed. */
-  paintedAt: number;
   /** pageKey of the painted opening page and backfill. */
   loadedKey: string;
   /** The painted live part of a running turn: an answer may only extend it. */
@@ -104,7 +102,6 @@ export function beginProvisionalOpen(state: RenderState, view: CachedView, reqId
     convId: view.convId,
     reqId,
     current,
-    paintedAt: Date.now(),
     loadedKey: pageKey(view.loaded),
     live: live ? { blocks: structuredClone(live.blocks), blockOffset: live.blockOffset ?? 0 } : null,
     backfillKey: view.backfill ? pageKey(view.backfill) : null,

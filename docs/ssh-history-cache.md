@@ -36,9 +36,8 @@ the daemon keeps it current (`baseCopy`, below), else by entry hashes and
 
 A copy is **current** when its revision is the latest this connection has
 heard of, and either the conversation is idle or the daemon is keeping its
-live part current (within one push). A copy not known current is
-still painted at once, but the top bar says `↻ updating` if the answer has
-not landed after `STALE_COPY_MARK_DELAY_MS` (250 ms; 0 marks it at once).
+live part current (within one push). For a copy awaiting confirmation the top
+bar shows `↻ updating` from the first frame until the answer arrives.
 Until the answer, a stale copy fetches no older pages or elided work, whose
 cursors may have moved.
 

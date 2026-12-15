@@ -223,8 +223,6 @@ export interface RenderState {
   historyLoadingStartedAt: number | null;
   /** Request id of the one older-history page currently in flight. */
   historyLoadingRequestId: string | null;
-  /** Deadline for holding the first paint of a short opening window, or null. */
-  historyOpeningFillUntil: number | null;
   /** Whether older history is needed was asked before the history had a layout (olderHistoryDue). */
   historyFillAwaitsLayout: boolean;
   /** Navigation to resume after older history is prepended. */
@@ -671,17 +669,6 @@ export function isProvisionalStale(state: RenderState): boolean {
   return provisional !== null && provisional.convId === state.convId && !provisional.current;
 }
 
-/**
- * How long a cached copy not known to be current shows unmarked: an answer
- * within a round trip or two replaces it with no flash of "updating". 0 marks it at once.
- */
-export const STALE_COPY_MARK_DELAY_MS = 250;
-
-/** Whether the top bar marks the open conversation as updating (a stale copy, past the delay). */
-export function isStaleCopyMarked(state: RenderState, now = Date.now()): boolean {
-  return isProvisionalStale(state) && now - state.provisionalOpen!.paintedAt >= STALE_COPY_MARK_DELAY_MS;
-}
-
 export function isActiveConversationLoading(state: RenderState): boolean {
   return state.conversationLoading != null && state.conversationLoading.convId === state.convId;
 }
@@ -702,7 +689,6 @@ export function resetHistoryPagination(state: RenderState): void {
   state.pendingHistoryNavigation = null;
   state.historyLoadingStartedAt = null;
   state.historyLoadingRequestId = null;
-  state.historyOpeningFillUntil = null;
   state.historyFillAwaitsLayout = false;
   state.deferredHistoryRender = null;
 }
@@ -891,7 +877,6 @@ export function createInitialState(): RenderState {
     historyHasOlder: false,
     historyTrimmedAboveView: null,
     historyLoadingOlder: false,
-    historyOpeningFillUntil: null,
     historyFillAwaitsLayout: false,
     pendingHistoryNavigation: null,
     historyLoadingStartedAt: null,

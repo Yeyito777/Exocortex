@@ -5,7 +5,7 @@
  * This is the only file that knows how to render the top bar.
  */
 
-import { focusedConversation, isStaleCopyMarked, type RenderState } from "./state";
+import { focusedConversation, isProvisionalStale, type RenderState } from "./state";
 import { convDisplayName, formatModelDisplayName } from "./messages";
 import { termWidth, truncateToWidth } from "./textwidth";
 import { theme } from "./theme";
@@ -80,7 +80,7 @@ export function renderTopbar(state: RenderState, width?: number, now = Date.now(
   const titlePlain = ` Exocortex${offline}`;
   let label = convLabel(state);
   // A cached copy shown until the daemon confirms or updates it (cachedopen.ts).
-  const updating = label && isStaleCopyMarked(state) ? " ↻ updating" : "";
+  const updating = label && isProvisionalStale(state) ? " ↻ updating" : "";
 
   // A model switch waiting for the turn to end shows as the model it switches to.
   syncModelLadder(state, now);

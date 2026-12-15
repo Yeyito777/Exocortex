@@ -14,6 +14,12 @@ export function msUntilNextElapsedSecond(startedAt: number, now = Date.now()): n
   return remainder === 0 ? 1000 : 1000 - remainder;
 }
 
+/** Cap sustained chunk updates at 20 fps. Rendering and idle time both
+ * count toward the interval, so a chunk after a pause can paint at once. */
+export function msUntilStreamFrame(lastFrameStartedAt: number, now = performance.now()): number {
+  return Math.max(0, Math.ceil(lastFrameStartedAt + 50 - now));
+}
+
 /** Format a timestamp for display in system notices and metadata. */
 export function formatTimestamp(timestamp: number, locale = "en-US"): string {
   return new Date(timestamp).toLocaleString(locale);

@@ -13,22 +13,6 @@ export const MAX_HISTORY_REQUEST_TURNS = 100;
 const MIN_RENDERED_TURN_ROWS = 4;
 /** Coarse steps keep the transport cache key stable across small resizes. */
 const OPENING_TURNS_STEP = 5;
-/**
- * Longest the first paint of an opening window waits for older history when
- * that window cannot fill the screen (e.g. byte-budgeted tool-heavy turns).
- */
-export const OPENING_FILL_HOLD_MS = 300;
-/**
- * The same cap over /ssh, where the backfill needs a network round trip plus
- * up to a byte-budgeted page on the wire: 300 ms is less than that on a
- * ~100 ms link, so the partial window used to flash before older rows arrived.
- */
-export const REMOTE_OPENING_FILL_HOLD_MS = 1500;
-
-/** How long an opening window may wait for its backfill on this transport. */
-export function openingFillHoldMs(remote: boolean): number {
-  return remote ? REMOTE_OPENING_FILL_HOLD_MS : OPENING_FILL_HOLD_MS;
-}
 
 /**
  * Turns to request when opening a conversation: enough for a screen of the
@@ -100,11 +84,6 @@ export function needsOpeningBackfill(state: RenderState, pushed: boolean, restor
   return pushed || restoring || !state.convId || !opensAsChat(state, state.convId) || olderHistoryDue(state);
 }
 
-/** Start holding presentation of a just-opened window until it fills the screen. */
-export function beginOpeningFillHold(state: RenderState, now = Date.now(), holdMs = OPENING_FILL_HOLD_MS): void {
-  state.historyOpeningFillUntil = now + holdMs;
-}
-
 /**
  * Rows at the top of the rendered window that older history will push away:
  * the pinned system instructions and the older-history spinner below them.
@@ -118,21 +97,6 @@ function openingWindowLeadRows(state: RenderState): number {
     rows++;
   }
   return rows;
-}
-
-/**
- * Whether painting the rendered window now would show a partially filled
- * screen, or the top of the window (its pinned system instructions), that
- * older history, already on its way, is about to push down. Ends the hold
- * once a frame may be presented.
- */
-export function shouldHoldOpeningFrame(state: RenderState, now = Date.now()): boolean {
-  const until = state.historyOpeningFillUntil;
-  if (until === null) return false;
-  if (now < until && hasOlderHistoryCursor(state)
-      && state.layout.totalLines - openingWindowLeadRows(state) < state.layout.messageAreaHeight) return true;
-  state.historyOpeningFillUntil = null;
-  return false;
 }
 
 export interface OlderHistoryRequest {

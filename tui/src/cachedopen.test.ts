@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { handleEvent, type DaemonActions } from "./events";
-import { createInitialState, isProvisionalStale, isStaleCopyMarked, noteConversationOpenRequest, STALE_COPY_MARK_DELAY_MS, type RenderState } from "./state";
+import { createInitialState, isProvisionalStale, noteConversationOpenRequest, type RenderState } from "./state";
+import { renderTopbar } from "./topbar";
 import { beginConversationLoad } from "./events/conversations";
 import { prepareConversationOpen } from "./conversationscroll";
 import { beginProvisionalOpen, cachedOpenEvents, liveCatchup, noteProvisionalPlacement, reconcileProvisionalOpen } from "./cachedopen";
@@ -153,12 +154,12 @@ describe("opening a conversation from its cached copy", () => {
     expect(left.provisionalOpen).toBeNull();
   });
 
-  test("a stale copy is marked only once the answer is late", () => {
+  test("only unconfirmed copies are marked updating on the first paint", () => {
     const state = paint(false);
-    const paintedAt = state.provisionalOpen!.paintedAt;
-    expect(isStaleCopyMarked(state, paintedAt + STALE_COPY_MARK_DELAY_MS - 1)).toBe(false);
-    expect(isStaleCopyMarked(state, paintedAt + STALE_COPY_MARK_DELAY_MS)).toBe(true);
-    expect(isStaleCopyMarked(paint(true), paintedAt + 10_000)).toBe(false);
+    expect(renderTopbar(state, 140)).toContain("↻ updating");
+    expect(renderTopbar(paint(true), 140)).not.toContain("↻ updating");
+    reconcileProvisionalOpen(state, answer("open"));
+    expect(renderTopbar(state, 140)).not.toContain("↻ updating");
   });
 });
 

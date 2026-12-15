@@ -64,7 +64,7 @@ import {
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
-import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, isStaleCopyMarked, STALE_COPY_MARK_DELAY_MS, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
+import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
@@ -99,7 +99,7 @@ import {
 import { generateTitle, PENDING_TITLE } from "./titlegen";
 import { theme } from "./theme";
 import { RemoteFileLinkController } from "./remote-file-links";
-import { msUntilNextElapsedSecond } from "./time";
+import { msUntilNextElapsedSecond, msUntilStreamFrame } from "./time";
 import { activeDurableSleepMetadataStartedAt, focusedInlineSleepStartedAt, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { msUntilLiveChronoChange } from "./chronocalls";
 import type { DaemonShutdownMode, Event, MachineResources, QueueTiming } from "./protocol";
@@ -115,12 +115,10 @@ import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverCh
 import { hasInProgressModelWork } from "./taskvisibility";
 import {
   beginOlderHistoryLoad,
-  beginOpeningFillHold,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   olderHistoryPageTurns,
   openingBackfillTurns,
   needsOpeningBackfill,
-  openingFillHoldMs,
   openingHistoryTurns,
   openingViewport,
   olderHistoryDue,
@@ -227,7 +225,6 @@ const presence = new PresenceTracker(command => daemon?.send(command), () => dae
 let renderTimer: ReturnType<typeof setTimeout> | null = null;
 let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
-let openingFillTimer: ReturnType<typeof setTimeout> | undefined;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
@@ -428,7 +425,7 @@ function clearReconnectTimer(): void {
 }
 
 const FRAME_DELAY_MS = 16;
-const STREAM_CHUNK_FRAME_DELAY_MS = 50;
+let lastFrameStartedAt = -Infinity;
 const EVENT_LOOP_CHECK_INTERVAL_MS = 1_000;
 const EVENT_LOOP_LAG_WARN_MS = 250;
 
@@ -489,6 +486,7 @@ function performRender(): number {
   if (olderHistoryDueAfterLayout(state)) requestOlderHistory(olderHistoryPageTurns(state));
   if (STALL_PROFILE) stallMark(`${framePresented ? "frame" : "held"} ${state.convId} msgs=${state.messages.length}${isActiveConversationLoading(state) ? " loading" : ""}${state.provisionalOpen ? isProvisionalStale(state) ? " cached-stale" : " cached" : ""} live=${state.pendingAI?.blocks.length ?? "-"} off=${state.scrollOffset} lines=${state.layout.totalLines}/${state.layout.messageAreaHeight} w=${state.layout.chatWidth} view=${state.showToolOutput ? "detail" : state.showTurnWork ? "work" : "folded"}`);
   if (!framePresented) return renderMs;
+  lastFrameStartedAt = renderStartedAt;
   noteSwitchPainted();
   // The conversation the sidebar selection rests on: its copy is fetched ahead of a click (viewcache.ts).
   const selected = state.sidebar.open && state.sidebar.selectedItem?.type === "conversation" ? state.sidebar.selectedItem.id : null;
@@ -588,7 +586,7 @@ function renderDelayForEvent(event: Event): number {
     case "btw_text_chunk":
     case "btw_thinking_chunk":
     case "btw_content":
-      return STREAM_CHUNK_FRAME_DELAY_MS;
+      return msUntilStreamFrame(lastFrameStartedAt);
     default:
       return FRAME_DELAY_MS;
   }
@@ -603,9 +601,7 @@ function resetStreamTick(): void {
       || state.historyLoadingOlder
       || isActiveConversationLoading(state)
       || workingRowVisible(state)) {
-    streamTickTimer = ladderDelay === null
-      ? setTimeout(scheduleRender, 80)
-      : setTimeout(() => scheduleRender(0), Math.min(80, ladderDelay));
+    streamTickTimer = setTimeout(() => scheduleRender(0), Math.min(80, ladderDelay ?? 80));
     return;
   }
   const tickDelays: number[] = [];
@@ -626,8 +622,7 @@ function resetStreamTick(): void {
   if (chronoDelay !== null) tickDelays.push(chronoDelay);
   if (tickDelays.length > 0) {
     const delay = Math.min(...tickDelays);
-    // A ladder frame is due at its time, not a frame later.
-    streamTickTimer = ladderDelay === delay ? setTimeout(() => scheduleRender(0), delay) : setTimeout(scheduleRender, delay);
+    streamTickTimer = setTimeout(() => scheduleRender(0), delay);
   }
 }
 
@@ -674,7 +669,7 @@ function loadConversationWindow(convId: string, chatPreview = false): string {
 }
 
 function maybeRequestOlderHistory(): void {
-  if (olderHistoryDue(state)) requestOlderHistory(olderHistoryPageTurns(state));
+  if (olderHistoryDue(state) && requestOlderHistory(olderHistoryPageTurns(state))) scheduleRender(0);
 }
 
 // ── Event handler (daemon → TUI) ───────────────────────────────────
@@ -890,16 +885,7 @@ function onDaemonEvent(event: Event): void {
     return;
   }
   invalidateHistoryRenderCache(state);
-  const previousStart = state.historyStartIndex;
-  const previousBlock = state.historyStartBlockIndex;
   handleEvent(event, state, daemon);
-  // When a canonical refresh could not retain the prefix, keep a full
-  // screen in place while the layout requests the missing page.
-  if (event.type === "history_updated" && event.convId === state.convId && !event.resetHistoryWindow
-      && state.historyHasOlder && state.scrollOffset === 0 && state.layout.totalLines >= state.layout.messageAreaHeight
-      && (state.historyStartIndex > previousStart || (state.historyStartIndex === previousStart && state.historyStartBlockIndex > previousBlock))) {
-    holdOpeningUntilFilled();
-  }
   if ((event.type === "machine_resources" || event.type === "tools_available") && !localBootstrapDeferred) {
     resourcesShapes.remember(activeRouteKey, state.machineResourcesShape);
   }
@@ -1047,15 +1033,10 @@ function onDaemonEvent(event: Event): void {
   }
 
   if (event.type === "conversation_loaded") {
-    // The opening window is sized to fill the screen, so it normally paints at
-    // once and the follow-up backfill only extends the scrollback above it. When
-    // it cannot fill the screen, render() keeps the spinner up to
-    // openingFillHoldMs() for older history instead of painting a partial
-    // screen. A saved position needs the expanded window, so render() also keeps
-    // the previous frame until that backfill is ready.
+    // Paint the latest rows immediately. Only a saved scroll position can
+    // require older pages before we know which rows the reader should see.
     const applyMs = PERFORMANCE_PROFILING_ENABLED ? performance.now() - eventStartedAt : 0;
     const restoreWaitingForBackfill = isConversationScrollRestoreWaitingForInitialBackfill(state);
-    if (event.convId === state.convId) holdOpeningUntilFilled();
     let renderMs = renderImmediately();
     // Use a pushed page if present. A bottom-pinned chat asks only if it actually needs more rows.
     const pushedBackfill = event.convId === state.convId ? event.initialBackfillReqId : undefined;
@@ -1219,10 +1200,6 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
 function afterCachedViewPainted(): void {
   noteProvisionalPlacement(state);
   maybeRequestOlderHistory();
-  // Marked as updating if the answer is not here by then.
-  if (isProvisionalStale(state)) {
-    setTimeout(() => { if (isStaleCopyMarked(state)) scheduleRender(0); }, STALE_COPY_MARK_DELAY_MS).unref?.();
-  }
 }
 
 /**
@@ -1269,23 +1246,6 @@ function noteSwitchPainted(): void {
   })}`);
 }
 
-/**
- * Keep the previous frame up while a just-opened window is too short to fill
- * the screen and older history is on its way (shouldHoldOpeningFrame), for at
- * most openingFillHoldMs.
- */
-function holdOpeningUntilFilled(): void {
-  const holdMs = openingFillHoldMs(Boolean(daemon.remoteAlias));
-  beginOpeningFillHold(state, Date.now(), holdMs);
-  clearTimeout(openingFillTimer);
-  openingFillTimer = setTimeout(() => {
-    // A window that filled (or was filled by its backfill) already painted.
-    if (state.historyOpeningFillUntil === null) return;
-    state.historyOpeningFillUntil = null;
-    scheduleRender(0);
-  }, holdMs);
-}
-
 /** Show a conversation's cached copy as if `reqId` had been answered (cachedopen.ts). */
 function paintCachedView(view: CachedView, reqId: string, current: boolean): void {
   const summary = state.sidebar.conversations.find(conversation => conversation.id === view.convId);
@@ -1303,9 +1263,6 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
     // An anchor outside the copy still waits for its missing pages.
     completeInitialConversationBackfill(state, view.convId);
   }
-  // A copy shorter than the screen (one kept before the chat sized its window)
-  // waits for the older pages it asks for next, as an open's answer would.
-  holdOpeningUntilFilled();
   if (current) prefetchBottomScreen(state, daemon);
 }
 

@@ -5,7 +5,6 @@ import { handleEvent, type DaemonActions } from "./events";
 import { stripAnsi } from "./historycursor";
 import {
   beginOlderHistoryLoad,
-  beginOpeningFillHold,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   openingBackfillTurns,
   needsOpeningBackfill,
@@ -13,9 +12,7 @@ import {
   olderHistoryPageTurns,
   olderHistoryDue,
   olderHistoryDueAfterLayout,
-  openingFillHoldMs,
   openingViewport,
-  REMOTE_OPENING_FILL_HOLD_MS,
 } from "./historypagination";
 import type { ConversationSummary, DisplayEntry, Event } from "./protocol";
 import { render } from "./render";
@@ -140,7 +137,6 @@ class RemoteOpen {
   /** onDaemonEvent(conversation_loaded) in main.ts. */
   receiveOpeningWindow(entries: DisplayEntry[], hasOlderHistory = true): void {
     handleEvent(this.loaded(CONV, entries, hasOlderHistory), this.state, daemon);
-    beginOpeningFillHold(this.state, Date.now(), openingFillHoldMs(true));
     this.paint();
     const request = beginOlderHistoryLoad(this.state, INITIAL_BUFFER_ADDITIONAL_TURNS);
     if (request) {
@@ -168,12 +164,6 @@ class RemoteOpen {
       historyTotalEntries: 800 + 3,
       hasOlderHistory: true,
     });
-  }
-
-  /** The main.ts hold timer firing at the cap. */
-  holdTimerFires(): void {
-    this.state.historyOpeningFillUntil = null;
-    this.paint();
   }
 }
 
@@ -217,8 +207,7 @@ describe("remote conversation open frames", () => {
       // A stale page (from an earlier visit) arrives first and is discarded.
       open.advance(150);
       open.receiveBackfill(shortTurns(40, "stale"), "history-stale");
-      // Broadcasts keep repainting while the backfill is still on the wire,
-      // well past the local 300 ms hold.
+      // Broadcasts keep repainting while the backfill is on the wire.
       open.advance(250);
       open.receive({ type: "conversation_updated", summary: summary(CONV, withTasks, open.state) });
       open.advance(600);
@@ -231,13 +220,17 @@ describe("remote conversation open frames", () => {
       expect(final.at).toBe(1340);
       expect(showsInstructions(final.rows)).toBe(false);
       expect(final.rows.some(line => line.includes("newest answer 3"))).toBe(true);
-      // The placeholder spinner stays up until the opening window arrives at
-      // 140 ms; from then on the only frame presented is the final view.
+      // As soon as the reply lands it stays in the same row through backfill.
       for (const frame of open.frames.filter(frame => frame.at < 140)) {
         expect(frame.rows.join("\n")).toContain("Loading...");
       }
       for (const frame of open.frames) expect(showsInstructions(frame.rows)).toBe(false);
-      expect(open.frames.filter(frame => frame.at >= 140).map(frame => frame.at)).toEqual([1340]);
+      const newestRow = (rows: string[]) => rows.findIndex(row => row.includes("newest answer 3"));
+      expect(open.frames.some(frame => frame.at === 140)).toBe(true);
+      for (const frame of open.frames.filter(frame => frame.at >= 140)) {
+        expect(newestRow(frame.rows)).toBe(newestRow(final.rows));
+        expect(frame.rows.join(" ")).not.toContain("stale answer");
+      }
     });
   }
 
@@ -251,26 +244,16 @@ describe("remote conversation open frames", () => {
     expect(open.frames.at(-1)!.rows.some(line => line.includes("newest answer 3"))).toBe(true);
   });
 
-  test("paints the opening window once the remote hold cap expires without a backfill", () => {
+  test("the first page remains usable through a failed backfill", () => {
     const open = new RemoteOpen(false);
     open.click();
     open.advance(140);
     open.receiveOpeningWindow(shortOpeningWindow());
-    expect(open.frames).toHaveLength(1);
-    open.advance(REMOTE_OPENING_FILL_HOLD_MS);
-    open.holdTimerFires();
-    expect(open.frames).toHaveLength(2);
-    expect(open.frames.at(-1)!.rows.some(line => line.includes("newest answer 3"))).toBe(true);
-  });
-
-  test("a failed backfill releases the hold instead of waiting for the cap", () => {
-    const open = new RemoteOpen(false);
-    open.click();
-    open.advance(140);
-    open.receiveOpeningWindow(shortOpeningWindow());
+    expect(open.frames.at(-1)!.rows.join(" ")).toContain("newest answer 3");
     open.advance(200);
     open.receive({ type: "error", reqId: "history-backfill", convId: CONV, message: "boom" });
-    expect(open.frames).toHaveLength(2);
+    expect(open.state.historyLoadingOlder).toBe(false);
+    expect(open.frames.at(-1)!.rows.join(" ")).toContain("newest answer 3");
     expect(open.frames.at(-1)!.at).toBe(340);
   });
 
@@ -324,7 +307,6 @@ describe("remote conversation open frames", () => {
       );
     }
     handleEvent(open.loaded(CONV, entries, true), state, daemon);
-    beginOpeningFillHold(state);
     // A complete layout per hidden turn was quadratic. Count layouts
     // instead of using a machine-dependent elapsed time.
     const layout = spyOn(conversation, "buildMessageLines");
@@ -398,7 +380,6 @@ describe("remote conversation open frames", () => {
       entries: shortTurns(3, "newest"), historyStartIndex: 800, historyStartUserIndex: 400, historyTotalEntries: 806,
       hasOlderHistory: true, contextTokens: 100, toolOutputsIncluded: false,
     }, state, daemon);
-    beginOpeningFillHold(state, Date.now(), openingFillHoldMs(true));
     paint();
     beginOlderHistoryLoad(state, INITIAL_BUFFER_ADDITIONAL_TURNS);
     state.historyLoadingRequestId = "history-backfill";

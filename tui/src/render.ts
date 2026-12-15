@@ -17,7 +17,6 @@ import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
 import { chatNewBelowRow } from "./chatnewbelow";
 import { smoothScrollerFor, type ScrollRect } from "./smoothscroll";
-import { shouldHoldOpeningFrame } from "./historypagination";
 import {
   applyChatConversationScroll,
   hasReadyConversationScrollRestore,
@@ -30,7 +29,7 @@ import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { steersInstantly } from "./queue";
 import { renderPromptSeparator } from "./chatreply";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
-import { buildMessageLines, dayDivider, olderHistoryUnloaded, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { buildMessageLines, dayDivider, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptline";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
@@ -142,9 +141,14 @@ const DEFERRED_HISTORY_TARGET_VIEWPORTS = 2;
 const AUTOCOMPLETE_MAX_VISIBLE_ROWS = 10;
 const HISTORY_LOADING_FRAME_INTERVAL_MS = 80;
 
-function historyLoadingFrame(state: RenderState): number | null {
+function historyLoadingFrame(state: RenderState, result: BuildMessageLinesResult): number | null {
   if (!state.historyLoadingOlder) return null;
-  return Math.max(0, Math.floor((Date.now() - (state.historyLoadingStartedAt ?? Date.now())) / HISTORY_LOADING_FRAME_INTERVAL_MS));
+  const now = Date.now();
+  // Reuse a readable chat during silent paging. Navigation must break that
+  // cache immediately, even within the same spinner frame.
+  const onlySpinner = result.lines.length === 1 && result.lineAnchors[0]?.segment === "history_loading";
+  if (!onlySpinner && !showOlderHistoryProgress(state, now)) return -1;
+  return Math.max(0, Math.floor((now - (state.historyLoadingStartedAt ?? now)) / HISTORY_LOADING_FRAME_INTERVAL_MS));
 }
 
 function conversationLoadingFrame(state: RenderState): number | null {
@@ -171,7 +175,7 @@ function canReuseHistoryRender(
     && cached.voiceMessageRef === state.voiceMessage
     && cached.voiceMessageFrameIndex === (state.voiceMessage?.frameIndex ?? null)
     && cached.voiceMessagePhase === (state.voiceMessage?.phase ?? null)
-    && cached.historyLoadingFrame === historyLoadingFrame(state)
+    && cached.historyLoadingFrame === historyLoadingFrame(state, cached.result)
     && cached.conversationLoadingFrame === conversationLoadingFrame(state)
     && cached.durableSleepMetadataFrame === currentDurableSleepMetadataFrame
     && cached.liveChronoFrame === liveChronoFrame(state)
@@ -331,7 +335,7 @@ function getHistoryRender(
     voiceMessageRef: state.voiceMessage,
     voiceMessageFrameIndex: state.voiceMessage?.frameIndex ?? null,
     voiceMessagePhase: state.voiceMessage?.phase ?? null,
-    historyLoadingFrame: historyLoadingFrame(state),
+    historyLoadingFrame: historyLoadingFrame(state, result),
     conversationLoadingFrame: conversationLoadingFrame(state),
     durableSleepMetadataFrame: currentDurableSleepMetadataFrame,
     liveChronoFrame: liveChronoFrame(state),
@@ -1951,10 +1955,6 @@ export function render(state: RenderState): boolean {
     left: chatCol + resourcesPlacement.col,
     right: chatCol + resourcesPlacement.col + resourcesPlacement.width - 1,
   } : null;
-  // Keep the previous frame (the opening spinner) rather than paint a partial
-  // screen that the in-flight older history would immediately push down.
-  if (shouldHoldOpeningFrame(state)) return false;
-
   const taskPanelFlowHeight = taskLayout.column
     ? Math.min(messageAreaHeight, taskLayout.column.height + 1)
     : 0;

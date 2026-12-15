@@ -73,6 +73,33 @@ describe("opening a chat", () => {
     expect(rowOf(other, "hi")).toBeLessThan(3);
   });
 
+  test("asking for earlier messages makes an in-flight background load visible immediately", () => {
+    const state = chat();
+    state.messages = [user("hi"), reply("hello", true)];
+    state.historyHasOlder = state.historyLoadingOlder = true;
+    state.historyLoadingStartedAt = Date.now();
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBe(-1);
+    const first = rowOf(state, "hello");
+    state.pendingHistoryNavigation = "history_gg";
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBeGreaterThanOrEqual(0);
+    expect(rowOf(state, "hello")).toBe(first);
+  });
+
+  test("a page of quiet work keeps the loading spinner until there is something to read", () => {
+    const state = chat();
+    state.messages = [reply("quiet sweep", false)];
+    state.historyHasOlder = state.historyLoadingOlder = true;
+    state.historyStartIndex = 10;
+    state.historyLoadingStartedAt = Date.now();
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBeGreaterThanOrEqual(0);
+    state.historyLoadingOlder = false;
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBe(-1);
+  });
+
   test("older pages chained in right after the open show no spinner; a slow one does, under no day row of its own", () => {
     const state = chat();
     const day = 86_400_000;

@@ -76,8 +76,15 @@ export function connectionWaitSpinnerText(startedAt: number, now = Date.now()): 
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Waiting for connection… ${formatDuration(elapsed)}`;
 }
 
-/** How long older history loads in the chat view before its spinner shows. */
+/** Briefly hide automatic paging above a readable chat. */
 export const CHAT_HISTORY_LOADING_DELAY_MS = 500;
+
+export function showOlderHistoryProgress(state: RenderState, now = Date.now()): boolean {
+  return state.historyLoadingOlder && (
+    state.pendingHistoryNavigation !== null || state.scrollOffset > 0 || !chatViewActive(state)
+    || now - (state.historyLoadingStartedAt ?? now) >= CHAT_HISTORY_LOADING_DELAY_MS
+  );
+}
 
 export function historyLoadingSpinnerText(startedAt: number, now = Date.now()): string {
   const frameIndex = Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS));
@@ -1400,13 +1407,8 @@ export function buildMessageLines(
       historyLoadingInsertIndex++;
     }
   }
-  // Chat view: older pages paged in by themselves (right after an open, or past
-  // a page of only quiet work) usually land within a round trip or two; a
-  // spinner blinking above the chat for that long is flicker, so it waits.
-  const historyLoadingRow = state.historyLoadingOlder
-    && (!chatView || Date.now() - (state.historyLoadingStartedAt ?? Date.now()) >= CHAT_HISTORY_LOADING_DELAY_MS)
-    ? `${theme.dim}${historyLoadingSpinnerText(state.historyLoadingStartedAt ?? Date.now())}${theme.reset}`
-    : null;
+  const loadingText = () => `${theme.dim}${historyLoadingSpinnerText(state.historyLoadingStartedAt ?? now, now)}${theme.reset}`;
+  const historyLoadingRow = showOlderHistoryProgress(state, now) ? loadingText() : null;
   const pushHistoryLoadingLine = () => pushLine(historyLoadingRow!, state, "history_loading");
 
   let rebuildFrom = startMessageIndex;
@@ -1990,6 +1992,12 @@ export function buildMessageLines(
     // Timing label — right-aligned, muted italic
     if (timingLabel) pushLine(edgeProvenanceLabel(timingLabel, availableWidth, bubbleSide), qm, "queued_label");
     onHisSide(queuedContentStart);
+  }
+
+  // An entire page can be quiet work. Keep progress visible until there is
+  // something to read, even while a background page would normally be silent.
+  if (!options.partial && !lines.length && state.historyLoadingOlder) {
+    pushLine(loadingText(), state, "history_loading");
   }
 
   return {

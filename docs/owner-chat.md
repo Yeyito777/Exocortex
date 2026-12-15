@@ -418,16 +418,16 @@ Four depths, each a superset of the one before:
   pages are still to come in does a short window sit right above the composer
   (`render.ts` `bottomAlignedViewportRows`), in any view, so opening a chat whose newest
   window is short (its older turns quiet work) draws the newest messages where
-  they stay and the older ones fill in above. The older-history spinner shows
-  only once a page has taken 500 ms (`CHAT_HISTORY_LOADING_DELAY_MS`), never
-  under a day divider of its own.
+  they stay and the older ones fill in above. The older-history spinner appears immediately
+  for navigation and when a page has no visible rows. Automatic paging above
+  readable messages stays quiet for 500 ms (`CHAT_HISTORY_LOADING_DELAY_MS`).
 - Opening one: the TUI sends `viewport.chat` and the daemon sizes an owner
   chat's opening window by what the chat shows (`history-pagination.ts`
   `estimateChatEntryRows`: his messages, sent messages, errors and replies of
   turns not stamped quiet; keep it in step with `planChat`), with up to four
   pages' bytes, so one round trip fills the pane and a cached copy paints
-  whole. A copy still too short holds the previous frame for its next page,
-  as an open's answer does (`main.ts` `holdOpeningUntilFilled`). The history
+  whole. Short pages paint immediately and fill in above the newest
+  messages. Restoring a saved position can still require older pages. The history
   cursor starts on the newest row of the conversation opened. An SSH switch
   without a cached copy clears the previous transcript and shows an animated
   `Loading...` row immediately. While older pages are still to come the oldest

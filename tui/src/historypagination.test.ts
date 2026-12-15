@@ -2,13 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { createInitialState, type RenderState } from "./state";
 import {
   beginOlderHistoryLoad,
-  beginOpeningFillHold,
   MAX_HISTORY_REQUEST_TURNS,
-  OPENING_FILL_HOLD_MS,
   olderHistoryDue,
   openingHistoryTurns,
   openingViewport,
-  shouldHoldOpeningFrame,
   shouldLoadOlderHistory,
 } from "./historypagination";
 import { handleEvent, type DaemonActions } from "./events";
@@ -182,13 +179,11 @@ describe("conversation history pagination", () => {
     for (const withMetadata of [true, false]) {
       test(`one opening response of the shortest turns fills a ${rows}-row screen${withMetadata ? "" : " (no metadata)"}`, () => {
         const state = openedWindow(rows, shortTurns(openingHistoryTurns(rows), withMetadata));
-        beginOpeningFillHold(state);
 
         // The first paint is presented immediately and is already full: later
         // pages only extend scrollback above the viewport.
         expect(renderQuietly(state)).toBe(true);
         expect(state.layout.totalLines).toBeGreaterThanOrEqual(state.layout.messageAreaHeight);
-        expect(state.historyOpeningFillUntil).toBeNull();
       });
     }
   }
@@ -232,10 +227,8 @@ describe("conversation history pagination", () => {
         const turns = Math.ceil((2 * viewport.rows) / (folded ? 5 : 12));
         const state = openedWindow(rows, toolHeavyTurns(turns));
         state.showTurnWork = !folded;
-        beginOpeningFillHold(state);
 
         expect(renderQuietly(state)).toBe(true);
-        expect(state.historyOpeningFillUntil).toBeNull();
         expect(state.layout.totalLines).toBeGreaterThanOrEqual(state.layout.messageAreaHeight);
         // The estimate never exceeds what the TUI renders, so the screen above is buffered too.
         expect(buildMessageLines(state, viewport.cols).lines.length).toBeGreaterThanOrEqual(2 * viewport.rows);
@@ -243,15 +236,9 @@ describe("conversation history pagination", () => {
     }
   }
 
-  test("holds the first paint of a short opening window until older history fills it", () => {
+  test("paints a short opening window immediately and continues paging", () => {
     const state = openedWindow(86, shortTurns(2, true));
-    const openedAt = Date.now();
-    beginOpeningFillHold(state, openedAt);
-    expect(state.historyOpeningFillUntil).toBe(openedAt + OPENING_FILL_HOLD_MS);
-
-    // Painting now would show a partial, top-anchored screen that the
-    // backfill would push down, so the opening spinner stays up instead.
-    expect(renderQuietly(state)).toBe(false);
+    expect(renderQuietly(state)).toBe(true);
     expect(state.layout.totalLines).toBeLessThan(state.layout.messageAreaHeight);
     expect(shouldLoadOlderHistory(state)).toBe(true);
 
@@ -272,29 +259,12 @@ describe("conversation history pagination", () => {
 
     expect(renderQuietly(state)).toBe(true);
     expect(state.layout.totalLines).toBeGreaterThanOrEqual(state.layout.messageAreaHeight);
-    expect(state.historyOpeningFillUntil).toBeNull();
-  });
-
-  test("paints a short opening window once the hold cap expires", () => {
-    const state = openedWindow(86, shortTurns(2, true));
-    beginOpeningFillHold(state, Date.now() - OPENING_FILL_HOLD_MS);
-
-    expect(renderQuietly(state)).toBe(true);
-    expect(state.historyOpeningFillUntil).toBeNull();
   });
 
   test("never holds a conversation whose whole history is on screen", () => {
     const state = openedWindow(86, shortTurns(2, true), false);
-    beginOpeningFillHold(state);
 
     expect(renderQuietly(state)).toBe(true);
-    expect(state.historyOpeningFillUntil).toBeNull();
   });
 
-  test("only an opening window is ever held", () => {
-    const state = openedWindow(86, shortTurns(2, true));
-    expect(state.historyOpeningFillUntil).toBeNull();
-    expect(shouldHoldOpeningFrame(state)).toBe(false);
-    expect(renderQuietly(state)).toBe(true);
-  });
 });
