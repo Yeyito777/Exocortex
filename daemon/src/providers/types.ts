@@ -161,8 +161,10 @@ export interface ProviderCompaction {
   postTokens?: number;
 }
 
-/** A queued next-turn message. */
+/** Input offered to a provider during the active response. */
 export interface QueuedInput {
+  /** Only an explicit OpenAI steer may be submitted before a tool call. */
+  timing?: "steer" | "next-turn";
   /** The queue entry it is. */
   id: string;
   text: string;

@@ -1,3 +1,4 @@
+import type { QueueTiming } from "./protocol";
 import type { ConversationSummary, ConversationTaskSummary } from "./messages";
 import { parseDurationMs } from "./duration";
 
@@ -68,20 +69,15 @@ export function inlineLongSleepStartedAt(
   return startedAt;
 }
 
-/**
- * Whether queued input ends the Chrono sleep or wait the conversation's turn
- * is blocked in, and so is delivered at once rather than waiting. The daemon's
- * rule: a person's next-turn input ends any of them; automated input of either
- * timing ends one past the suspension threshold; a person's message-end input
- * waits for the turn to end. Clients use it to show such input as sent.
- */
+/** Only a steer can interrupt a short wait. A long wait wakes for input
+ * intended for this turn, never for an entry explicitly queued after it. */
 export function queuedInputEndsChronoSleep(
   conversation: Pick<ConversationSummary, "streaming" | "tasks">,
-  entry: { timing: "next-turn" | "message-end"; automation?: unknown },
+  entry: { timing: QueueTiming; automation?: unknown },
 ): boolean {
-  if (!conversation.streaming) return false;
-  if (entry.automation) return inlineLongSleepStartedAt(conversation) !== null;
-  return entry.timing === "next-turn" && (conversation.tasks ?? []).some(isTurnChronoSleep);
+  if (!conversation.streaming || entry.timing === "message-end") return false;
+  if (entry.timing === "steer" && !entry.automation) return (conversation.tasks ?? []).some(isTurnChronoSleep);
+  return inlineLongSleepStartedAt(conversation) !== null;
 }
 
 /** The short form of a Chrono schedule id that `/chrono` shows and accepts. */

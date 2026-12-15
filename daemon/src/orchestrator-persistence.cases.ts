@@ -284,7 +284,7 @@ describe("sending never reorders the sidebar", () => {
           return answer;
         }) as typeof streamMessage;
 
-        // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
+        // A wake can join a running automated turn without interrupting generation.
         const outcome = await orchestrateSendMessage(
           server() as never, null, undefined, convId, "initial prompt", Date.now(), callbacks(fakeStream),
           undefined, automated && timing === "next-turn" ? { automation: { kind: "chrono_wake", sourceId: "chrono:sidebar" } } : {},
@@ -321,7 +321,7 @@ describe("instant steering", () => {
       if (requests.length > 1) return finalAnswer("Three ducks it is!");
       streamCallbacks.onBlockStart?.("text");
       streamCallbacks.onText("I'll draw a cozy cat");
-      pushQueuedMessage(convId, "3 ducks!", "next-turn", undefined, undefined, undefined, "steer-ducks");
+      pushQueuedMessage(convId, "3 ducks!", "steer", undefined, undefined, undefined, "steer-ducks");
       steerActiveTurn(convId);
       expect(options?.signal?.aborted).toBe(true);
       return waitForAbort(options?.signal);
@@ -352,6 +352,94 @@ describe("instant steering", () => {
     expect(events.some(event => event.type === "stream_retry" || event.type === "system_message")).toBe(false);
   });
 
+  test("an OpenAI steer cannot pull next-turn or message-end input forward", async () => {
+    const convId = id("three-timings");
+    create(convId, "openai", "gpt-5.6-sol");
+    const requests: unknown[][] = [];
+    const fakeStream = (async (_provider, messages, _model, _streamCallbacks, options) => {
+      requests.push(messages.map(message => withoutChatId(message.content)));
+      if (requests.length === 1) {
+        pushQueuedMessage(convId, "after the answer", "message-end", undefined, undefined, undefined, "later-id",
+          undefined, { kind: "exo_send", sourceId: "agent" });
+        pushQueuedMessage(convId, "child report", "next-turn", undefined, undefined, undefined, "report-id",
+          undefined, { kind: "exo_send", sourceId: "child" });
+        pushQueuedMessage(convId, "follow up", "next-turn");
+        steerActiveTurn(convId);
+        expect(options?.signal?.aborted).toBe(false);
+        pushQueuedMessage(convId, "change course", "steer");
+        steerActiveTurn(convId);
+        expect(options?.signal?.aborted).toBe(true);
+        return waitForAbort(options?.signal);
+      }
+      if (requests.length === 2) return {
+        text: "", thinking: "", stopReason: "tool_use" as const, blocks: [],
+        toolCalls: [{ id: "timings-tool", name: "no_such_tool", input: {} }],
+      };
+      return finalAnswer(requests.length === 3 ? "first response" : "second response");
+    }) as typeof streamMessage;
+    const result = await orchestrateSendMessage(
+      server() as never, null, undefined, convId, "first prompt", Date.now(), callbacks(fakeStream),
+    );
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(4);
+    expect(requests[1]).toEqual(["first prompt", "change course"]);
+    expect(requests[2]?.slice(-2)).toEqual(["child report", "follow up"]);
+    expect(requests[2]).not.toContain("after the answer");
+    expect(requests[3]?.at(-1)).toBe("after the answer");
+    expect(requests[3]?.at(-2)).toMatchObject([{ type: "text", text: "first response" }]);
+    expect(getQueuedMessages(convId)).toEqual([]);
+  });
+
+  test("a provider without a queue subscription yields only after its tool round commits", async () => {
+    const convId = id("provider-boundary");
+    create(convId, "gemini", "gemini-4-neon");
+    const requests: unknown[][] = [];
+    const fakeStream = (async (_provider, messages, _model, cb, options) => {
+      requests.push(messages.map(message => withoutChatId(message.content)));
+      if (requests.length > 1) return finalAnswer("used the report");
+      pushQueuedMessage(convId, "child report", "next-turn", undefined, undefined, undefined,
+        undefined, undefined, { kind: "exo_send", sourceId: "child" });
+      cb.onToolCall?.({ type: "tool_call", toolCallId: "build", toolName: "bash", input: {}, summary: "build" });
+      expect(options?.signal?.aborted).toBe(false);
+      cb.onToolResult?.({ type: "tool_result", toolCallId: "build", toolName: "bash", output: "done", isError: false });
+      expect(options?.signal?.aborted).toBe(false);
+      cb.onProviderRound?.({
+        blocks: [], outputTokens: 1,
+        messages: [
+          { role: "assistant", content: [{ type: "tool_use", id: "build", name: "bash", input: {} }] },
+          { role: "user", content: [{ type: "tool_result", tool_use_id: "build", content: "done" }] },
+        ],
+      });
+      return waitForAbort(options?.signal);
+    }) as typeof streamMessage;
+    const result = await orchestrateSendMessage(
+      server() as never, null, undefined, convId, "check this", Date.now(), callbacks(fakeStream),
+    );
+    expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.slice(-2)).toMatchObject([[{ type: "tool_result", tool_use_id: "build" }], "child report"]);
+    expect(getQueuedMessages(convId)).toEqual([]);
+  });
+
+  test("a report arriving after the last tool starts the next response exactly once", async () => {
+    const convId = id("no-more-tools");
+    create(convId, "openai", "gpt-5.6-sol");
+    const requests: unknown[][] = [];
+    const fakeStream = (async (_provider, messages) => {
+      requests.push(messages.map(message => withoutChatId(message.content)));
+      if (requests.length > 1) return finalAnswer("received");
+      pushQueuedMessage(convId, "late report", "next-turn", undefined, undefined, undefined,
+        undefined, undefined, { kind: "exo_send", sourceId: "child" });
+      return finalAnswer("finished");
+    }) as typeof streamMessage;
+    await orchestrateSendMessage(
+      server() as never, null, undefined, convId, "check this", Date.now(), callbacks(fakeStream),
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.slice(-2)).toEqual([[{ type: "text", text: "finished" }], "late report"]);
+    expect(getQueuedMessages(convId)).toEqual([]);
+  });
+
   test("automated next-turn input waits for the tool boundary", async () => {
     const convId = id("steer-automation");
     create(convId, "openai", "gpt-5.6-sol");
@@ -369,7 +457,7 @@ describe("instant steering", () => {
       };
     }) as typeof streamMessage;
 
-    // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
+    // A wake can join a running automated turn without interrupting generation.
     const outcome = await orchestrateSendMessage(
       server() as never, null, undefined, convId, "inspect", Date.now(), callbacks(fakeStream),
       undefined, { automation: { kind: "chrono_wake", sourceId: "chrono:steer" } },
@@ -425,43 +513,12 @@ describe("instant steering", () => {
     });
   }
 
-  test("automated message-end input queued before a long chrono sleep inside a Claude Code call wakes it", async () => {
-    const convId = id("steer-inline-sleep-message-end");
-    create(convId, "anthropic", "claude-opus-5-5");
-    const sleepOutputs: string[] = [];
-    let requests = 0;
-    const fakeStream = (async (_provider, messages, _model, streamCallbacks, options) => {
-      requests += 1;
-      if (requests > 1) {
-        expect(messages.at(-1)?.content).toBe("check this instead");
-        return finalAnswer("checking");
-      }
-      pushQueuedMessage(convId, "check this instead", "message-end", undefined, undefined, undefined, "after-this",
-        undefined, { kind: "exo_send", sourceId: "parent" });
-      const call = { id: "toolu_sleep_2h", name: "chrono", input: { action: "sleep", duration: "2h" } };
-      streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: "sleep: 2h" });
-      const [result] = await (options as any).toolExecutor([call], options?.signal);
-      sleepOutputs.push(result.output);
-      streamCallbacks.onToolResult?.({ type: "tool_result", toolCallId: call.id, toolName: call.name, output: result.output, isError: false });
-      return waitForAbort(options?.signal);
-    }) as typeof streamMessage;
-
-    const outcome = await orchestrateSendMessage(
-      server() as never, null, undefined, convId, "work, then sleep", Date.now(), callbacks(fakeStream),
-    );
-
-    expect(outcome.ok).toBe(true);
-    expect(requests).toBe(2);
-    expect(sleepOutputs[0]).toMatch(/^Sleep interrupted after /);
-    expect(getQueuedMessages(convId)).toEqual([]);
-  });
-
-  for (const timing of ["next-turn", "message-end"] as const) {
-    test(`automated ${timing} input wakes a long chrono sleep in a Claude Code turn that takes queued input itself`, async () => {
-      const convId = id(`steer-inline-sleep-subscribed-${timing}`);
+  for (const queuedBeforeSleep of [false, true]) {
+    test(`next-turn input ${queuedBeforeSleep ? "queued earlier" : "queued during the wait"} wakes a long chrono sleep in a Claude Code turn that takes queued input itself`, async () => {
+      const convId = id(`steer-inline-sleep-subscribed-${queuedBeforeSleep}`);
       create(convId, "anthropic", "claude-opus-5-5");
-      const queueWake = () => pushQueuedMessage(convId, "subagent finished", timing, undefined, undefined, undefined, undefined,
-        undefined, timing === "next-turn" ? { kind: "subagent_completion", sourceId: "child" } : { kind: "exo_send", sourceId: "parent" });
+      const queueWake = () => pushQueuedMessage(convId, "subagent finished", "next-turn", undefined, undefined, undefined, undefined,
+        undefined, { kind: "subagent_completion", sourceId: "child" });
       const sleepOutputs: string[] = [];
       let requests = 0;
       const fakeStream = (async (_provider, _messages, _model, streamCallbacks, options) => {
@@ -470,11 +527,11 @@ describe("instant steering", () => {
         const unsubscribe = queued.subscribe(() => {});
         try {
           // Input queued before the sleep, or arriving during it, ends it as it would a suspended one.
-          if (timing === "message-end") queueWake();
+          if (queuedBeforeSleep) queueWake();
           const call = { id: "toolu_sleep", name: "chrono", input: { action: "sleep", duration: "2h" } };
           streamCallbacks.onToolCall?.({ type: "tool_call", toolCallId: call.id, toolName: call.name, input: call.input, summary: "sleep: 2h" });
           const sleeping = (options as any).toolExecutor([call], options?.signal);
-          if (timing === "next-turn") {
+          if (!queuedBeforeSleep) {
             while (!getSummary(convId)?.tasks?.some(task => task.id === "chrono:sleep:toolu_sleep")) await Bun.sleep(1);
             queueWake();
             // What the daemon's queue listener does for a turn running chrono.
@@ -520,7 +577,7 @@ describe("instant steering", () => {
       const offer = () => offers.push(queued.pending().map(input => input.text));
       const unsubscribe = queued.subscribe(offer);
       try {
-        // A subagent's report waits: it does not join a turn answering him.
+        // The report is offered before the sleep starts, even when answering the owner.
         pushQueuedMessage(convId, "subagent report", "next-turn", undefined, undefined, undefined, "report-1",
           undefined, { kind: "exo_send", sourceId: "child" });
         const offeredBeforeSleep = offers.at(-1);
@@ -556,7 +613,7 @@ describe("instant steering", () => {
 
     expect(outcome.ok).toBe(true);
     expect(requests).toBe(1);
-    expect(offeredAfterWake).toEqual([[], ["subagent report"]]);
+    expect(offeredAfterWake).toEqual([["subagent report"], ["subagent report"]]);
     expect(sleepOutputs[0]).toMatch(/^Sleep interrupted after .* the user sent a message/);
     expect(sleepOutputs[1]).toMatch(/^Sleep interrupted after .* the user stopped waiting/);
     expect(getQueuedMessages(convId)).toEqual([]);
@@ -564,11 +621,12 @@ describe("instant steering", () => {
 
   for (const operation of ["sleep", "wait"] as const) {
     for (const queuedBeforeSleep of [true, false]) {
-      test(`a person's message-end input ${queuedBeforeSleep ? "queued before" : "queued during"} a long chrono ${operation} in a Claude Code turn waits for the turn's end; next-turn input wakes it`, async () => {
+      test(`message-end input ${queuedBeforeSleep ? "queued before" : "queued during"} a long chrono ${operation} in a Claude Code turn waits for the turn's end; next-turn input wakes it`, async () => {
         const convId = id(`inline-${operation}-message-end-${queuedBeforeSleep}`);
         create(convId, "anthropic", "claude-opus-5-5");
         if (operation === "wait") setBackgroundTaskActive(convId, "bash:suite", true, { title: "suite", startedAt: Date.now() });
-        const queueLater = () => pushQueuedMessage(convId, "after the turn", "message-end", undefined, undefined, undefined, "later");
+        const queueLater = () => pushQueuedMessage(convId, "after the turn", "message-end", undefined, undefined, undefined, "later",
+          undefined, queuedBeforeSleep ? { kind: "exo_send", sourceId: "child" } : undefined);
         const call = { id: `toolu_${operation}`, name: "chrono", input: operation === "sleep"
           ? { action: "sleep", duration: "2h" } : { action: "wait", task_id: "bash:suite", max_wait: "2h" } };
         const toolOutputs: string[] = [];
@@ -633,7 +691,7 @@ describe("instant steering", () => {
       };
     }) as typeof streamMessage;
 
-    // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
+    // A wake can join a running automated turn without interrupting generation.
     const outcome = await orchestrateSendMessage(
       server() as never, null, undefined, convId, "nap", Date.now(), callbacks(fakeStream),
       undefined, { automation: { kind: "chrono_wake", sourceId: "chrono:nap" } },
@@ -659,7 +717,7 @@ describe("instant steering", () => {
         toolName: "bash",
         background: (reason) => { backgroundReasons.push(reason); return true; },
       });
-      pushQueuedMessage(convId, "use the staging config", "next-turn");
+      pushQueuedMessage(convId, "use the staging config", "steer");
       steerActiveTurn(convId);
       expect(backgroundReasons).toEqual(["steer"]);
       expect(options?.signal?.aborted).toBe(false);
@@ -678,7 +736,7 @@ describe("instant steering", () => {
     expect(getQueuedMessages(convId)).toEqual([]);
   });
 
-  test("a provider taking queued input itself gets a steer at its own tool boundary, committed as it was sent", async () => {
+  test("a subscribed Claude turn takes next-turn input without backgrounding its running tool", async () => {
     const convId = id("steer-provider-input");
     create(convId, "anthropic", "claude-opus-5-5");
     let takenText = "";
@@ -730,7 +788,7 @@ describe("instant steering", () => {
 
     expect(outcome.ok).toBe(true);
     expect(requests).toBe(1);
-    expect(backgroundReasons).toEqual(["steer"]);
+    expect(backgroundReasons).toEqual([]);
     const persisted = loadPersisted(convId)!.messages;
     expect(persisted.map(message => message.role)).toEqual(["user", "assistant", "user", "user", "assistant"]);
     expect(persisted[3]).toMatchObject({ content: takenText, metadata: { queueEntryId: "steer-staging", messageId: takenText.slice(-6, -1) } });
@@ -789,7 +847,7 @@ describe("instant steering", () => {
       sendToSubscribers(target, event);
       // No provider request is running yet, as during pre-turn compaction.
       if (event.type === "streaming_started" && event.snapshotKind === "start") {
-        pushQueuedMessage(convId, "and keep it short", "next-turn", undefined, undefined, undefined, "steer-early");
+        pushQueuedMessage(convId, "and keep it short", "steer", undefined, undefined, undefined, "steer-early");
         steerActiveTurn(convId);
       }
     };
@@ -1227,7 +1285,7 @@ describe("DB-first orchestrator persistence", () => {
       27_000,
       callbacks(fakeStream),
       undefined,
-      // Automated input joins only a turn that doesn't answer the owner (docs/owner-chat.md): a wake's here.
+      // A wake can join a running automated turn without interrupting generation.
       { automation: { kind: "chrono_wake", sourceId: "chrono:initial" } },
     );
 
@@ -2037,7 +2095,7 @@ describe("DB-first orchestrator persistence", () => {
 
   for (const operation of ["sleep", "wait"] as const) {
     for (const automated of [false, true]) {
-      test(`${automated ? "automated" : "a person's"} message-end input queued before a Chrono ${operation} suspends ${automated ? "ends it" : "waits for the turn that resumes it"}`, async () => {
+      test(`${automated ? "automated" : "a person's"} message-end input queued before a Chrono ${operation} suspends waits for the turn that resumes it`, async () => {
         const convId = id(`suspended-${operation}-message-end-${automated}`);
         create(convId, "openai", "gpt-5.6-sol");
         setBackgroundTaskActive(convId, "bash:build", true, { title: "build", startedAt: 1 });
@@ -2063,22 +2121,17 @@ describe("DB-first orchestrator persistence", () => {
           server() as never, null, undefined, convId, "build, then wait", Date.now(), callbacks(stream),
         );
         expect(sleeping).toMatchObject({ ok: true, suspended: true });
-        if (automated) {
-          expect(prompts).toEqual(["build, then wait", "after the turn"]);
-          expect(listDeferredChronoSleeps(convId)).toHaveLength(0);
-        } else {
-          expect(prompts).toEqual(["build, then wait"]);
-          expect(listDeferredChronoSleeps(convId)).toHaveLength(1);
-          expect(getQueuedMessages(convId).map(entry => entry.text)).toEqual(["after the turn"]);
+        expect(prompts).toEqual(["build, then wait"]);
+        expect(listDeferredChronoSleeps(convId)).toHaveLength(1);
+        expect(getQueuedMessages(convId).map(entry => entry.text)).toEqual(["after the turn"]);
 
-          // A message sent now still ends the sleep; the queued one follows that turn.
-          const woken = await orchestrateSendMessage(
-            server() as never, null, undefined, convId, "wake up early", Date.now(), callbacks(stream),
-          );
-          expect(woken.ok).toBe(true);
-          expect(prompts).toEqual(["build, then wait", "wake up early", "after the turn"]);
-          expect(listDeferredChronoSleeps(convId)).toHaveLength(0);
-        }
+        // A message sent now still ends the sleep; the queued one follows that turn.
+        const woken = await orchestrateSendMessage(
+          server() as never, null, undefined, convId, "wake up early", Date.now(), callbacks(stream),
+        );
+        expect(woken.ok).toBe(true);
+        expect(prompts).toEqual(["build, then wait", "wake up early", "after the turn"]);
+        expect(listDeferredChronoSleeps(convId)).toHaveLength(0);
         expect(getQueuedMessages(convId)).toEqual([]);
         setBackgroundTaskActive(convId, "bash:build", false);
       });

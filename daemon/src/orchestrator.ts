@@ -9,7 +9,7 @@ import { fastModeServiceTier, runsOwnAgentLoop } from "@exocortex/shared/message
  */
 
 import { log } from "./log";
-import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat, turnAnswersOwner } from "./owner-chat";
+import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
 import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
@@ -296,7 +296,7 @@ interface AssistantTurnOptions {
   streamChainHandoff?: boolean;
   /**
    * The turn starts from the owner's queued message: his other messages still
-   * waiting to steer (next-turn) join its first request, so one turn answers
+   * waiting for this turn join its first request, so one turn answers
    * them together, in order (docs/owner-chat.md; after Ctrl+Q, A3/F7).
    */
   takesWaitingMessages?: boolean;
@@ -894,40 +894,28 @@ async function orchestrateAdmittedAssistantTurn(
 
   /** Tool calls (including a provider's own, e.g. Claude Code's) awaiting results. */
   const openToolCallIds = new Set<string>();
-  // A provider that runs its own agent loop (Claude Code) takes queued
-  // next-turn messages into it at its own tool boundaries. While one is
-  // subscribed, a steer waits for that boundary instead of preempting it.
+  // Codex and Claude Code manage delivery inside their own agent loops.
+  // While subscribed, they own the request and acknowledge what they take.
   const queuedInputSubscriptions = new Set<() => void>();
-  const queuedInputListeners = new Set<() => void>();
-  // What joins the turn changes without the queue changing (a long sleep
-  // starts or is woken): offer the provider the entries again, or automated
-  // input that woke the sleep never reaches it and keeps waking every sleep.
-  let joinsTurnState = "false:false";
-  const reofferQueuedInput = () => {
-    const state = `${inlineLongSleeps.size > 0}:${inlineSleepWoken}`;
-    if (state === joinsTurnState) return;
-    joinsTurnState = state;
-    for (const listener of [...queuedInputListeners]) listener();
-  };
+  // Reports, completions and ordinary queued follow-ups all join at the
+  // next tool boundary, including while answering the owner. Their automation
+  // metadata (not queue timing) keeps them out of the owner's chat bubbles.
+  const inputTiming = (entry: QueuedMessage) =>
+    entry.timing === "steer" && conv.provider === "openai" && !entry.automation ? "steer" : "next-turn";
   /** Entries as last offered, to commit one taken before it changed or left the queue. */
   const offeredQueueEntries = new Map<string, QueuedMessage>();
   const queuedInput: QueuedInputSource = {
     pending() {
       return convStore.getQueuedMessages(convId)
-        .filter(entry => entry.timing === "next-turn" && joinsTurn(entry))
+        .filter(entry => !convStore.waitsForTurnEnd(entry))
         .map((entry) => {
           offeredQueueEntries.set(entry.id, entry);
           const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, { id: entry.replyTo, messages: () => transcriptSoFar() }).text;
-          return { id: entry.id, text, ...(entry.images ? { images: entry.images } : {}) };
+          return { id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) };
         });
     },
     subscribe(listener) {
-      const stopObserving = convStore.observeQueuedMessages(listener);
-      queuedInputListeners.add(listener);
-      const unsubscribe = () => {
-        queuedInputListeners.delete(listener);
-        stopObserving();
-      };
+      const unsubscribe = convStore.observeQueuedMessages(listener);
       queuedInputSubscriptions.add(unsubscribe);
       return () => {
         queuedInputSubscriptions.delete(unsubscribe);
@@ -940,17 +928,6 @@ async function orchestrateAdmittedAssistantTurn(
       ?? { id: input.id, convId, text: input.text, timing: "next-turn", source: "daemon", createdAt: Date.now() };
     return { ...entry, text: input.text, images: input.images };
   };
-  // Automated input (a notification, a wake, another conversation's message)
-  // never joins a turn that answers the owner (docs/owner-chat.md): its end is
-  // his reply, so it waits for that turn to end and runs as its own quiet turn.
-  // A turn waiting in a long sleep or wait still wakes on it: that is what it
-  // waits for (a subagent he asked for reporting back).
-  const ownerChatConversation = qualifiesForOwnerChat(convId, liveConv);
-  const joinsTurn = (entry: Pick<QueuedMessage, "text" | "automation">): boolean => {
-    if (!ownerChatConversation || !entry.automation || isOwnerPrompt(entry.text, { automation: entry.automation })) return true;
-    if (inlineLongSleeps.size > 0 || inlineSleepWoken) return true;
-    return !turnAnswersOwner(liveConv.messages);
-  };
   // A steer signaled during this turn that has not been delivered yet. Input
   // queued before the turn started waits for a boundary, so the turn's own
   // prompt is sampled first.
@@ -962,18 +939,13 @@ async function orchestrateAdmittedAssistantTurn(
   // The work timer's subset: sleeps. A wait is for the turn's own task, so it is work and the timer runs through it.
   const inlineTimerSleeps = new Set<string>();
   let inlineSleepStartedAt = 0;
-  // Automated input ends a long sleep, inline or suspended, as it would by
-  // starting a turn; one queued during an inline long sleep steers like a
-  // person's until it is delivered. A person's message-end input waits for the
-  // turn to end: a long sleep or wait is not its end.
-  let inlineSleepWoken = false;
-  const hasQueuedSteer = () => convStore.hasQueuedUserSteer(convId)
-    || (inlineSleepWoken && convStore.hasQueuedNextTurn(convId));
+  const hasQueuedSteer = () => conv.provider === "openai" && convStore.hasQueuedUserSteer(convId);
   const steerTurn = () => {
-    if (inlineLongSleeps.size > 0) {
-      convStore.advanceAutomatedQueuedMessagesToNextTurn(convId);
-      if (convStore.hasQueuedNextTurn(convId)) inlineSleepWoken = true;
-      reofferQueuedInput();
+    // A long sleep is a tool explicitly waiting for input. End the wait
+    // without interrupting generation or pulling in message-end entries.
+    if (inlineLongSleeps.size > 0 && convStore.hasQueuedNextTurn(convId)) {
+      convStore.backgroundActiveTool(convId, "steer");
+      return;
     }
     if (!hasQueuedSteer()) return;
     steerRequested = true;
@@ -982,6 +954,14 @@ async function orchestrateAdmittedAssistantTurn(
       return;
     }
     ac.preemptAttempt();
+  };
+  // A provider with its own tool loop but no input subscription (Gemini)
+  // must return control to the agent at a completed tool round. A local
+  // tool round has no active provider attempt and drains normally below.
+  let preemptedAtBoundary = false;
+  const toolRoundSettled = () => {
+    if (openToolCallIds.size || queuedInputSubscriptions.size || ac.signal.aborted) return;
+    if (convStore.hasQueuedNextTurn(convId) && ac.preemptAttempt()) preemptedAtBoundary = true;
   };
   convStore.setActiveSteerHandler(convId, steerTurn);
 
@@ -1216,7 +1196,7 @@ async function orchestrateAdmittedAssistantTurn(
         // Automated input queued earlier would end a suspended sleep at once.
         queueMicrotask(steerTurn);
       }
-      if (!active && inlineLongSleeps.delete(taskId)) reofferQueuedInput();
+      if (!active) inlineLongSleeps.delete(taskId);
       if (!active && inlineTimerSleeps.delete(taskId) && inlineTimerSleeps.size === 0) {
         // As after a suspended turn's wake, work after a long sleep starts a
         // new timer, and after a short one the timer picks up where it stopped:
@@ -1887,9 +1867,8 @@ async function orchestrateAdmittedAssistantTurn(
     },
     onToolResult(block) {
       convStore.touchActivity(convId);
-      // A steer deferred behind a provider-run tool can preempt once its round
-      // settles. Defer the check so the provider commits that round first.
-      if (openToolCallIds.delete(block.toolCallId) && openToolCallIds.size === 0) queueMicrotask(steerTurn);
+      // Let the provider commit the tool results before handing back control.
+      if (openToolCallIds.delete(block.toolCallId) && openToolCallIds.size === 0) queueMicrotask(toolRoundSettled);
       server.sendToSubscribers(convId, {
         type: "tool_result", convId,
         streamSeq: convStore.nextStreamSeq(convId),
@@ -1980,13 +1959,18 @@ async function orchestrateAdmittedAssistantTurn(
       // potentially long mid-turn compaction or next provider request.
       persistCompletedTurnPrefix();
     },
-    async drainNextTurnMessages(taken) {
+    async drainNextTurnMessages(taken, reason) {
+      // A steer can interrupt generation before any tool call. Other input
+      // must stay queued until a real boundary, even when a steer arrives.
+      const steerOnly = reason === "preemption" && !preemptedAtBoundary;
+      preemptedAtBoundary = false;
       // Peek first. Queue entries are removed only after their user messages are
       // durably committed below, preventing a crash between dequeue and history.
       // Input the provider already took is committed as it was sent.
       const drained = (taken
         ? taken.map(takenQueueEntry)
-        : convStore.getQueuedMessages(convId).filter(message => message.timing === "next-turn" && joinsTurn(message)))
+        : convStore.getQueuedMessages(convId).filter(message => steerOnly
+          ? inputTiming(message) === "steer" : !convStore.waitsForTurnEnd(message)))
         .filter(message => {
           // Claim during selection so a repeated ID in one batch also
           // counts as already taken, just like overlapping callbacks.
@@ -2093,8 +2077,6 @@ async function orchestrateAdmittedAssistantTurn(
           ...(storedUser.metadata?.replyTo ? { replyTo: storedUser.metadata.replyTo } : {}),
         });
       }
-      inlineSleepWoken = false;
-      reofferQueuedInput();
       steerRequested = hasQueuedSteer();
       preemptionsWithoutDelivery = 0;
       return apiMsgs;
@@ -2545,7 +2527,7 @@ async function orchestrateAdmittedAssistantTurn(
       if (cancelDeferredChronoSleep(convId)) broadcastConversationHistoryUpdated(server, convId);
       outcome.suspended = false;
     }
-    // A turn suspended in a long sleep or wait has not ended: a person's
+    // A turn suspended in a long sleep or wait has not ended: all
     // message-end input waits for the turn that resumes it.
     const allQueued = shutdownMode ? [] : convStore.getQueuedMessages(convId)
       .filter(entry => !outcome?.suspended || !convStore.waitsForTurnEnd(entry));

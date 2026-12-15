@@ -6,14 +6,11 @@ import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
  * When the user submits a message while the AI is still streaming,
  * a modal appears letting them choose when to deliver it. The first option is
  * selected when it opens, so Enter alone takes it:
- * - "steer now" (first): the daemon interrupts the response being generated (keeping
- *   what was already streamed), backgrounds a running shell command, and
- *   injects the message into the same turn (QueueTiming "next-turn")
- * - "next turn" (first), instead of "steer now" for Claude Code, which takes
- *   the message into the same turn at its next tool boundary
- * - "message end" (second): sent after the current stream ends
+ * - "steer now" (OpenAI only) interrupts generation to inject the message
+ * - "next turn" joins the running turn at its next tool boundary
+ * - "message end" waits for the running turn to finish
  *
- * k/h/up/left pick the top option, j/l/down/right the bottom one, Tab toggles.
+ * k/h/up/left and j/l/down/right move one row. Tab cycles.
  * Enter confirms, Escape cancels.
  *
  * The actual persistent queue and scheduler live in the daemon. The TUI sends
@@ -57,12 +54,15 @@ export function formatQueueDueTime(dueAt: number, now = Date.now(), withSeconds 
   return `${due.toLocaleDateString("en-US", { month: "short", day: "numeric" })} ${time}`;
 }
 
-/** Whether a person's next-turn message steers the provider's active turn at once, rather than at its next tool boundary (Claude Code). */
-export function steersInstantly(provider: ProviderId | undefined): boolean {
-  return provider !== "anthropic";
+const STANDARD_TIMINGS = ["next-turn", "message-end"] as const;
+const OPENAI_TIMINGS = ["steer", ...STANDARD_TIMINGS] as const;
+
+/** The first choice is also the automatic timing in chat and during a Chrono sleep. */
+export function queueTimingOptions(provider: ProviderId): readonly QueueTiming[] {
+  return provider === "openai" ? OPENAI_TIMINGS : STANDARD_TIMINGS;
 }
 
-export function queueTimingLabel(message: QueuedMessage, now = Date.now(), provider?: ProviderId): string {
+export function queueTimingLabel(message: QueuedMessage, now = Date.now()): string {
   if (isGlobalIdleQueuedMessage(message)) {
     const waitTarget = queueWaitTargetOf(message);
     if (waitTarget.type === "delay") {
@@ -74,10 +74,8 @@ export function queueTimingLabel(message: QueuedMessage, now = Date.now(), provi
     if (waitTarget.type === "folder") return `queued: after folder ${waitTarget.label}`;
     return GLOBAL_IDLE_QUEUE_LABEL;
   }
-  if (message.timing !== "next-turn") return "queued: message end";
-  // Automated next-turn entries wait for a tool boundary; only a person's
-  // next-turn message steers the active turn immediately.
-  return message.automation || !steersInstantly(provider) ? "queued: next turn" : "queued: steer";
+  if (message.timing === "steer") return "queued: steer";
+  return message.timing === "next-turn" ? "queued: next turn" : "queued: message end";
 }
 
 /**
@@ -102,19 +100,20 @@ export function isDeliveringQueuedMessage(state: Pick<RenderState, "deliveringQu
 
 function queueDisplayBucket(message: QueuedMessage): number {
   if (!isGlobalIdleQueuedMessage(message)) {
-    return message.timing === "next-turn" ? 0 : 1;
+    if (message.timing === "steer") return 0;
+    return message.timing === "next-turn" ? 1 : 2;
   }
-  return queueWaitTargetOf(message).type === "global" ? 3 : 2;
+  return queueWaitTargetOf(message).type === "global" ? 4 : 3;
 }
 
 /**
  * Group queued messages by when they can run while retaining FIFO order inside
- * each group: next turn, message end, specific idle target, then global idle.
+ * each group: steer, next turn, message end, specific idle target, then global idle.
  * This is deliberately display-only; the daemon's canonical queue stays in
  * insertion order for scheduling and persistence.
  */
 export function queuedMessagesInDisplayOrder(messages: readonly QueuedMessage[]): QueuedMessage[] {
-  const buckets: QueuedMessage[][] = [[], [], [], []];
+  const buckets: QueuedMessage[][] = [[], [], [], [], []];
   for (const message of messages) buckets[queueDisplayBucket(message)].push(message);
   return buckets.flat();
 }
@@ -216,16 +215,6 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   return "chat";
 }
 
-/**
- * How the chat view sends while a turn runs (docs/owner-chat.md): as in a
- * messaging app, at once and without a choice. "next-turn" (the queue's
- * "next turn"): his message steers into the running turn at its next
- * boundary, and that turn's end becomes his reply. Flip to "message-end" to
- * wait for the turn to end and start the next one instead. (A turn asleep in
- * a long Chrono call is woken either way.) Ctrl+O's view still asks.
- */
-export const CHAT_SEND_TIMING: QueueTiming = "next-turn";
-
 export function removeQueuedMessageByReference(state: RenderState, message: QueuedMessage): boolean {
   const idx = state.queuedMessages.indexOf(message);
   if (idx === -1) return false;
@@ -255,7 +244,7 @@ export function removeNewConversationQueuedMessage(state: RenderState, convId: s
 export function openQueuePrompt(state: RenderState, text: string): void {
   state.queuePrompt = {
     text,
-    selection: "next-turn",
+    selection: queueTimingOptions(state.provider)[0],
     images: state.pendingImages.length > 0 ? [...state.pendingImages] : undefined,
   };
 }
@@ -273,24 +262,23 @@ export interface QueueKeyResult {
 export function handleQueuePromptKey(key: KeyEvent, state: RenderState): QueueKeyResult {
   const qp = state.queuePrompt!;
 
-  switch (key.type) {
-    case "char":
-      if (key.char === "h" || key.char === "k") {
-        qp.selection = "next-turn";
-      } else if (key.char === "l" || key.char === "j") {
-        qp.selection = "message-end";
-      }
-      return { type: "handled" };
+  const options = queueTimingOptions(state.provider);
+  const index = options.indexOf(qp.selection);
+  switch (key.type === "char" ? key.char : key.type) {
+    case "h":
+    case "k":
     case "left":
     case "up":
-      qp.selection = "next-turn";
+      qp.selection = options[Math.max(0, index - 1)];
       return { type: "handled" };
+    case "l":
+    case "j":
     case "right":
     case "down":
-      qp.selection = "message-end";
+      qp.selection = options[Math.min(options.length - 1, index + 1)];
       return { type: "handled" };
     case "tab":
-      qp.selection = qp.selection === "message-end" ? "next-turn" : "message-end";
+      qp.selection = options[(index + 1) % options.length];
       return { type: "handled" };
     case "enter":
       return { type: "confirm" };

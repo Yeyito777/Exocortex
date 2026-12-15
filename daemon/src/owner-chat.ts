@@ -107,7 +107,7 @@ function startsTranscript(messages: readonly StoredMessage[]): boolean {
  * Whether a message of the owner's is still waiting for an answer (see
  * ownerAwaitsReply) in `transcript` followed by `pending`, the turn's
  * messages not yet appended to it, its sent messages and reactions in place.
- * Automated input waits while it is (`joinsTurn`), so it never joins his turn.
+ * Joining automated reports do not count as an answer to the owner.
  */
 export function turnAnswersOwner(transcript: readonly StoredMessage[], pending: readonly StoredMessage[] = []): boolean {
   for (let index = pending.length - 1; index >= 0; index--) {

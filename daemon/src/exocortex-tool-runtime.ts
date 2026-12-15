@@ -1,7 +1,7 @@
 /** Native delegation only. Administration uses the daemon's JSON-lines IPC. */
 import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
-import { listDeferredChronoSleeps } from "./chrono-service";
+import { hasPendingDeferredChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
@@ -206,7 +206,6 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   const queueNote = (convId: string, text: string, senderId: string) => {
     convStore.pushQueuedMessage(convId, text, "next-turn", undefined, convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null,
       undefined, undefined, undefined, { kind: "exo_send", sourceId: senderId });
-    if (convStore.isStreaming(convId)) convStore.steerActiveTurn(convId);
   };
 
   /**
@@ -410,6 +409,12 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             throw new Error(`Subagents can message only their parent${ownParentId ? ` (exo:${ownParentId})` : ""}, their own children, their siblings, and agents in their project folder.`);
           }
           const delivery = message.delivery ?? "now";
+          // A suspended response has no active job but has not finished.
+          // A normal follow-up can wake it. An explicit after_turn cannot.
+          const streaming = convStore.isStreaming(convId);
+          const suspended = !streaming && delivery === "after_turn" && hasPendingDeferredChronoSleep(convId);
+          const targetStatus = streaming ? "streaming" : suspended ? "suspended" : "idle";
+          const timing = delivery === "after_turn" && targetStatus !== "idle" ? "message-end" : "next-turn";
           const automation: UserMessageAutomation = { kind: "exo_send", sourceId: parentId };
           // Answering a conversation that asked this one something (its turn reports to it).
           const replying = !toOwnParent && !toOwnChild && !peer && runningSubagentNotification(parentId, convId) !== null;
@@ -419,9 +424,6 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             // sender, so the two cannot ping-pong. An idle receiver starts a turn
             // from the queue; a busy one takes it at its next tool boundary (or
             // after its turn, for after_turn).
-            const streaming = convStore.isStreaming(convId);
-            const timing = streaming && delivery === "after_turn" && convStore.getActiveBackgroundableToolName(convId) !== "chrono"
-              ? "message-end" : "next-turn";
             const header = peer ? peerMessageHeader(parentId, peer)
               : agentMessageHeader({
                 from: parentId,
@@ -431,28 +433,23 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
               });
             const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
-            if (streaming && timing === "next-turn") convStore.steerActiveTurn(convId);
             // A report or an answer pays what this turn owes the receiver.
             markSubagentNotificationsReported(parentId, convId);
             const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({
-              conversation_id: convId, status: "queued", queue_id: entry.id, target_status: streaming ? "streaming" : "idle",
-              delivers: !streaming ? `starts a turn in ${whom} now`
+              conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,
+              delivers: targetStatus === "idle" ? `starts a turn in ${whom} now`
                 : timing === "next-turn" ? `at ${toOwnParent ? "your parent's" : "its"} next tool boundary` : `as a new turn after ${toOwnParent ? "your parent's" : "its"} active one ends`,
               note: "No reply is requested, and none comes back automatically.",
             });
           }
           markSubagentNotificationsReported(parentId, convId);
-          if (convStore.isStreaming(convId)) {
+          if (targetStatus !== "idle") {
             // The same durable queue as a prompt queued in the TUI or by `exo queue`.
-            // A turn only sleeping or waiting in chrono takes it now either way.
-            const timing = delivery === "after_turn" && convStore.getActiveBackgroundableToolName(convId) !== "chrono"
-              ? "message-end" : "next-turn";
             const entry = convStore.pushQueuedMessage(convId, text, timing, undefined, undefined, undefined,
               undefined, undefined, automation);
-            if (timing === "next-turn") convStore.steerActiveTurn(convId);
             return result({
-              conversation_id: convId, status: "queued", queue_id: entry.id, target_status: "streaming",
+              conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,
               delivers: timing === "next-turn" ? "at the active turn's next tool boundary" : "as a new turn after the active one ends",
             });
           }

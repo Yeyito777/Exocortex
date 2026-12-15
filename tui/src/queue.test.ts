@@ -7,6 +7,7 @@ import {
   enqueueQueuedCommand,
   handleQueuePromptKey,
   isGlobalIdleQueuedMessage,
+  noteImmediateQueuedDeliveries,
   openQueuePrompt,
   queueTimingLabel,
   removeLocalQueueEntry,
@@ -14,7 +15,7 @@ import {
   type QueuedCommandActions,
 } from "./queue";
 import type { KeyEvent } from "./input";
-import { createInitialState } from "./state";
+import { createInitialState, type QueueTiming } from "./state";
 import { renderQueuePromptOverlay } from "./overlays";
 
 function makeImage(): ImageAttachment {
@@ -39,7 +40,7 @@ describe("queue prompt image handling", () => {
     expect(state.pendingImages).toEqual([img]);
     expect(state.queuePrompt).toEqual({
       text: "caption",
-      selection: "next-turn",
+      selection: "steer",
       images: [img],
     });
     expect(state.queuePrompt?.images).not.toBe(state.pendingImages);
@@ -61,13 +62,13 @@ describe("queue prompt image handling", () => {
       queueId: expect.any(String),
       convId: "conv-1",
       text: "caption",
-      timing: "next-turn",
+      timing: "steer",
       images: [img],
     });
     expect(state.pendingImages).toEqual([]);
     expect(state.queuePrompt).toBeNull();
     expect(state.queuedMessages).toEqual([
-      expect.objectContaining({ id: expect.any(String), convId: "conv-1", text: "caption", timing: "next-turn", images: [img], source: "daemon" }),
+      expect.objectContaining({ id: expect.any(String), convId: "conv-1", text: "caption", timing: "steer", images: [img], source: "daemon" }),
     ]);
   });
 
@@ -111,7 +112,7 @@ describe("queue prompt image handling", () => {
       queueId: expect.any(String),
       convId: "conv-1",
       text: "Go ahead and implement that please",
-      timing: "next-turn",
+      timing: "steer",
       images: undefined,
     });
     expect(state.queuedMessages).toEqual([
@@ -119,7 +120,7 @@ describe("queue prompt image handling", () => {
         id: expect.any(String),
         convId: "conv-1",
         text: "Go ahead and implement that please",
-        timing: "next-turn",
+        timing: "steer",
         images: undefined,
         source: "daemon",
       }),
@@ -147,62 +148,77 @@ describe("queue prompt image handling", () => {
 });
 
 describe("queue prompt timing options", () => {
-  test("offers next turn instead of steer now where the provider takes the message in at a tool boundary", () => {
-    const prompt = { text: "use staging", selection: "next-turn" as const };
-    expect(renderQueuePromptOverlay(prompt, 80, 1, 20).payload).toContain("steer now");
-    const claude = renderQueuePromptOverlay(prompt, 80, 1, 20, false).payload;
-    expect(claude).toContain("next turn");
-    expect(claude).not.toContain("steer now");
-  });
-});
-
-describe("queue prompt option order", () => {
   const press = (state: ReturnType<typeof createInitialState>, key: KeyEvent) => handleQueuePromptKey(key, state);
   const ch = (char: string) => ({ type: "char", char }) as KeyEvent;
 
-  test("next turn / steer now is listed first and selected when the prompt opens", () => {
-    const state = createInitialState();
-    openQueuePrompt(state, "hi");
-    expect(state.queuePrompt?.selection).toBe("next-turn");
-    for (const steers of [true, false]) {
-      const payload = renderQueuePromptOverlay(state.queuePrompt!, 80, 1, 20, steers).payload;
-      const first = payload.indexOf(steers ? "steer now" : "next turn");
-      const second = payload.indexOf("message end");
-      expect(first).toBeGreaterThan(-1);
-      expect(first).toBeLessThan(second);
-      expect(payload.indexOf("▸")).toBeLessThan(first);
-      expect(payload.indexOf("▸")).toBeGreaterThan(payload.indexOf("hi"));
-    }
-  });
+  for (const provider of ["openai", "anthropic", "gemini", "deepseek", "opencode", "openrouter"] as const) {
+    test(`${provider} offers supported timings in order and defaults to the first`, () => {
+      const state = createInitialState();
+      state.provider = provider;
+      state.convId = "conv-1";
+      state.pendingAI = createPendingAI(Date.now(), state.model);
+      const timings: QueueTiming[] = provider === "openai" ? ["steer", "next-turn", "message-end"] : ["next-turn", "message-end"];
+      const labels = provider === "openai" ? ["steer now", "next turn", "message end"] : ["next turn", "message end"];
+      openQueuePrompt(state, "hi");
+      for (const [i, timing] of timings.entries()) {
+        const prompt = state.queuePrompt!;
+        expect(prompt.selection).toBe(timing);
+        const { payload } = renderQueuePromptOverlay(prompt, 80, 1, 20, provider);
+        expect(Array.from(payload.matchAll(/steer now|next turn|message end/g), match => match[0])).toEqual(labels);
+        expect(payload).toContain("▸ " + labels[i]);
+        press(state, { type: "tab" } as KeyEvent);
+      }
+      expect(press(state, { type: "enter" } as KeyEvent)).toEqual({ type: "confirm" });
+      expect(confirmQueueMessage(state)).toMatchObject({ action: "queue", timing: timings[0] });
+    });
+  }
 
-  test("Enter on the freshly opened prompt queues for next turn", () => {
+  test("OpenAI next turn remains a distinct timing when confirmed", () => {
     const state = createInitialState();
+    state.provider = "openai";
     state.convId = "conv-1";
     state.pendingAI = createPendingAI(Date.now(), state.model);
     openQueuePrompt(state, "hi");
-    expect(press(state, { type: "enter" } as KeyEvent)).toEqual({ type: "confirm" });
+    press(state, ch("j"));
     expect(confirmQueueMessage(state)).toMatchObject({ action: "queue", timing: "next-turn" });
+    expect(queueTimingLabel(state.queuedMessages[0])).toBe("queued: next turn");
   });
 
-  test("up/k/h/left pick the top option, down/j/l/right the bottom, tab toggles", () => {
+  test("arrows and hjkl move by one option and stop at either end", () => {
     const state = createInitialState();
+    state.provider = "openai";
     openQueuePrompt(state, "hi");
-    const sel = () => state.queuePrompt!.selection;
+    const selection = () => state.queuePrompt!.selection;
     for (const key of [{ type: "down" }, ch("j"), ch("l"), { type: "right" }] as KeyEvent[]) {
-      state.queuePrompt!.selection = "next-turn";
-      press(state, key);
-      expect(sel()).toBe("message-end");
+      state.queuePrompt!.selection = "steer";
+      for (const timing of ["next-turn", "message-end", "message-end"] as const) {
+        press(state, key);
+        expect(selection()).toBe(timing);
+      }
     }
     for (const key of [{ type: "up" }, ch("k"), ch("h"), { type: "left" }] as KeyEvent[]) {
       state.queuePrompt!.selection = "message-end";
-      press(state, key);
-      expect(sel()).toBe("next-turn");
+      for (const timing of ["next-turn", "steer", "steer"] as const) {
+        press(state, key);
+        expect(selection()).toBe(timing);
+      }
     }
-    press(state, { type: "tab" } as KeyEvent);
-    expect(sel()).toBe("message-end");
-    press(state, { type: "tab" } as KeyEvent);
-    expect(sel()).toBe("next-turn");
   });
+});
+
+describe("Chrono wait delivery", () => {
+  for (const minutes of [1, 10]) {
+    test(`immediate deliveries during a ${minutes}-minute wait`, () => {
+      const state = createInitialState();
+      const wait = { id: "chrono:wait:1", kind: "chrono", chronoMode: "wait", startedAt: 0, dueAt: minutes * 60_000 };
+      state.sidebar.conversations = [{ id: "conv-1", streaming: true, tasks: [wait] } as never];
+      for (const timing of ["steer", "next-turn", "message-end"] as const) {
+        state.queuedMessages.push({ id: timing, convId: "conv-1", text: "hi", timing });
+      }
+      noteImmediateQueuedDeliveries(state);
+      expect([...state.deliveringQueueIds]).toEqual(minutes === 1 ? ["steer"] : ["steer", "next-turn"]);
+    });
+  }
 });
 
 describe("global idle /queue optimistic display", () => {

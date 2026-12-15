@@ -26,7 +26,6 @@ import { renderTopbar } from "./topbar";
 import { renderSidebar, renderSidebarActionMenu, sidebarActionMenuAnchorRow, SIDEBAR_WIDTH } from "./sidebar";
 import { createSidebarState } from "./sidebar/state";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
-import { steersInstantly } from "./queue";
 import { renderPromptSeparator } from "./chatreply";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
 import { buildMessageLines, dayDivider, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
@@ -2175,7 +2174,7 @@ export function render(state: RenderState): boolean {
 
   // ── Queue prompt overlay ───────────────────────────────────────
   const queuePromptOverlay = state.queuePrompt
-    ? renderQueuePromptOverlay(state.queuePrompt, chatW, chatCol, bottomStartRow, steersInstantly(state.provider))
+    ? renderQueuePromptOverlay(state.queuePrompt, chatW, chatCol, bottomStartRow, state.provider)
     : null;
   if (queuePromptOverlay) {
     appendPositionedPayload(ctx, queuePromptOverlay.payload);

@@ -541,7 +541,7 @@ describe("minimal native exo", () => {
         const later = JSON.parse((await h.runtime.execute({ message: { conversation: b.id, text: "later", delivery: "after_turn" } }, a.id)).output);
         expect(later.delivers).toBe("as a new turn after its active one ends");
         expect(JSON.parse((await h.runtime.execute({ message: { conversation: b.id, text: "now" } }, a.id)).output).delivers).toBe("at its next tool boundary");
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
       } finally {
         conversations.clearActiveSteerHandler(b.id, steer);
         conversations.clearActiveJob(b.id);
@@ -657,7 +657,7 @@ describe("minimal native exo", () => {
         // The mid-turn lane hears now, the new and old parents get a note; all from the caller.
         expect(queued(lane.id)).toMatchObject([{ timing: "next-turn", automation: { kind: "exo_send", sourceId: top.id } }]);
         expect(queued(lane.id)[0].text).toContain(`your parent is now exo:${manager.id} (manager), no longer exo:${roundLead.id}`);
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
         expect(queued(idleLane.id)).toEqual([]);
         expect(queued(manager.id)[0].text).toContain("moved these subagents under you");
         expect(queued(manager.id)[0].text).toContain(`- exo:${lane.id} (lane): working now`);
@@ -751,11 +751,11 @@ describe("minimal native exo", () => {
         const now = JSON.parse((await h.runtime.execute({ message: { conversation: p.id, text: "fyi" } }, child.id)).output);
         expect(now).toMatchObject({ status: "queued", target_status: "streaming" });
         expect(now.delivers).toContain("next tool boundary");
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
         const later = JSON.parse((await h.runtime.execute({ message: { conversation: p.id, text: "later", delivery: "after_turn" } }, child.id)).output);
         expect(later.delivers).toContain("after your parent's active one ends");
         expect(queued(p.id).map(entry => entry.timing)).toEqual(["next-turn", "next-turn", "message-end"]);
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
       } finally {
         conversations.clearActiveSteerHandler(p.id, steer);
         conversations.clearActiveJob(p.id);
@@ -825,7 +825,27 @@ describe("minimal native exo", () => {
       }
     });
 
-    test("a streaming target gets a durable automated queue entry and is steered", async () => {
+    test("after_turn waits for a suspended conversation to finish", async () => {
+      const { deferChronoSleep, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep } = await import("../chrono-service");
+      const h = harness();
+      const caller = parent();
+      const target = parent();
+      expect(deferChronoSleep({
+        conversationId: target.id, toolCallId: "after-turn-sleep", startedAt: Date.now(), durationMs: 600_000,
+      }).error).toBeUndefined();
+      try {
+        const response = await h.runtime.execute({ message: { conversation: target.id, text: "later", delivery: "after_turn" } }, caller.id);
+        expect(JSON.parse(response.output)).toMatchObject({ status: "queued", target_status: "suspended" });
+        expect(queued(target.id)).toMatchObject([{ text: "later", timing: "message-end" }]);
+        expect(hasPendingDeferredChronoSleep(target.id)).toBe(true);
+        expect(h.runTurn).not.toHaveBeenCalled();
+      } finally {
+        conversations.clearQueuedMessages(target.id);
+        cancelDeferredChronoSleep(target.id);
+      }
+    });
+
+    test("a streaming target gets a durable automated entry without an instant steer", async () => {
       const h = harness();
       const p = parent();
       const target = parent();
@@ -841,11 +861,11 @@ describe("minimal native exo", () => {
         expect(queued(target.id)).toMatchObject([{
           id: body.queue_id, text: "new info", timing: "next-turn", automation: { kind: "exo_send", sourceId: p.id },
         }]);
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
         const later = await h.runtime.execute({ message: { conversation: target.id, text: "after", delivery: "after_turn" } }, p.id);
         expect(JSON.parse(later.output).delivers).toContain("after the active one ends");
         expect(queued(target.id).map(entry => entry.timing)).toEqual(["next-turn", "message-end"]);
-        expect(steer).toHaveBeenCalledTimes(1);
+        expect(steer).not.toHaveBeenCalled();
         expect(h.runTurn).not.toHaveBeenCalled();
         const status = JSON.parse((await h.runtime.execute({ status: target.id }, p.id)).output);
         expect(status).toMatchObject({ conversation_id: target.id, title: "parent", status: "streaming", queued_messages: 2 });

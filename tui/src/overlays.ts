@@ -8,7 +8,9 @@
  * Pure rendering — takes data, returns ANSI strings. No state mutation.
  */
 
-import type { QueuePromptState, EditMessageState } from "./state";
+import type { ProviderId } from "./messages";
+import { queueTimingOptions } from "./queue";
+import type { QueuePromptState, EditMessageState, QueueTiming } from "./state";
 import { theme } from "./theme";
 import { formatSize, imageLabel } from "./clipboard";
 import { padRightToWidth, termWidth, truncateToWidth } from "./textwidth";
@@ -115,6 +117,11 @@ function renderBoxOverlay(params: BoxOverlayParams): { payload: string; rect: Sc
 
 // ── Queue prompt overlay ──────────────────────────────────────────
 
+const QUEUE_OPTION_LABELS: Record<QueueTiming, string> = {
+  steer: "steer now",
+  "next-turn": "next turn",
+  "message-end": "message end",
+};
 const QUEUE_PROMPT_TITLE = "Queue message:";
 const QUEUE_PROMPT_SHORT_TITLE = "Queue:";
 /** Widest the quoted preview gets, however wide the terminal. */
@@ -130,7 +137,7 @@ export function renderQueuePromptOverlay(
   chatW: number,
   chatCol: number,
   sepRow: number,
-  steersInstantly = true,
+  provider: ProviderId = "openai",
 ): { payload: string; rect: ScreenRect } {
   // Widest the content may get: the chat area minus a column of margin each
   // side, or all of it when the area is too narrow to spare the margins.
@@ -154,17 +161,16 @@ export function renderQueuePromptOverlay(
 
   // Box content lines (plain text; the box cuts any still too wide with "…")
   const titleLine = termWidth(QUEUE_PROMPT_TITLE) <= maxInnerWidth ? QUEUE_PROMPT_TITLE : QUEUE_PROMPT_SHORT_TITLE;
-  const optLine1 = `${qp.selection === "next-turn" ? "▸ " : "  "}${steersInstantly ? "steer now" : "next turn"}`;
-  const optLine2 = `${qp.selection === "message-end" ? "▸ " : "  "}message end`;
-  const rawLines = [titleLine, ...msgLines, ...imageBadges, "", optLine1, optLine2];
+  const options = queueTimingOptions(provider);
+  const rawLines = [titleLine, ...msgLines, ...imageBadges, ""];
+  const firstOption = rawLines.length;
+  for (const timing of options) {
+    rawLines.push(`${qp.selection === timing ? "▸ " : "  "}${QUEUE_OPTION_LABELS[timing]}`);
+  }
   const innerWidth = Math.min(
     Math.max(...rawLines.map((line) => termWidth(line))) + 4,
     maxInnerWidth,
   );
-
-  // Indices of the two option lines (always the last two)
-  const opt1Idx = rawLines.length - 2; // "steer now" / "next turn"
-  const opt2Idx = rawLines.length - 1; // "message end"
 
   // Build styled lines
   const styledLines: BoxOverlayLine[] = rawLines.map((line, i) => {
@@ -172,11 +178,8 @@ export function renderQueuePromptOverlay(
     let bg = theme.sidebarBg;
     if (i === 0) fg = theme.text;    // title
 
-    if (i === opt1Idx || i === opt2Idx) {
-      // Options
-      const isSelected = (i === opt1Idx && qp.selection === "next-turn") ||
-                         (i === opt2Idx && qp.selection === "message-end");
-      if (isSelected) {
+    if (i >= firstOption) {
+      if (qp.selection === options[i - firstOption]) {
         bg = theme.sidebarSelBg;
         fg = theme.accent;
       } else {

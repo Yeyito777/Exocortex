@@ -950,9 +950,9 @@ describe("handler daemon-owned queue", () => {
   afterEach(() => setQueuePumpDelayForTest(null));
   afterEach(cleanupIds);
 
-  test("lets next-turn input steer the active turn immediately", async () => {
+  test("only an explicit OpenAI steer interrupts generation, including on edit", async () => {
     const id = mkId("queue-steer");
-    create(id, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    create(id, "openai", "gpt-6.3-astra");
     setActiveJob(id, new AbortController(), Date.now());
     const steer = mock(() => {});
     setActiveSteerHandler(id, steer);
@@ -963,15 +963,38 @@ describe("handler daemon-owned queue", () => {
     const handle = createHandler(server as never);
     try {
       await handle({} as never, { type: "queue_message", queueId: "steer-later", convId: id, text: "after this", timing: "message-end" });
+      await handle({} as never, { type: "update_queued_message", queueId: "steer-later", text: "at tool", timing: "next-turn" });
+      await handle({} as never, { type: "queue_message", queueId: "at-tool", convId: id, text: "at tool", timing: "next-turn" });
       expect(steer).not.toHaveBeenCalled();
-      await handle({} as never, { type: "queue_message", queueId: "steer-now", convId: id, text: "change course", timing: "next-turn" });
+      await handle({} as never, { type: "queue_message", queueId: "steer-now", convId: id, text: "change course", timing: "steer" });
       expect(steer).toHaveBeenCalledTimes(1);
-      await handle({} as never, { type: "update_queued_message", queueId: "steer-later", text: "after this", timing: "next-turn" });
+      await handle({} as never, { type: "update_queued_message", queueId: "steer-later", text: "after this", timing: "steer" });
       expect(steer).toHaveBeenCalledTimes(2);
     } finally {
       clearActiveSteerHandler(id, steer);
+      removeQueuedMessageById("at-tool");
       removeQueuedMessageById("steer-later");
       removeQueuedMessageById("steer-now");
+    }
+  });
+
+  test("a steer sent to another provider becomes next-turn without interrupting", async () => {
+    const id = mkId("queue-steer-provider");
+    create(id, "anthropic", "claude-opus-5-5");
+    setActiveJob(id, new AbortController(), Date.now());
+    const steer = mock(() => {});
+    setActiveSteerHandler(id, steer);
+    const handle = createHandler({ sendTo() {}, broadcast() {}, sendToSubscribers() {} } as never);
+    try {
+      await handle({} as never, { type: "queue_message", queueId: "wrong-provider", convId: id, text: "change", timing: "steer" });
+      expect(getQueuedMessageById("wrong-provider")?.timing).toBe("next-turn");
+      await handle({} as never, { type: "update_queued_message", queueId: "wrong-provider", text: "updated", timing: "steer" });
+      expect(getQueuedMessageById("wrong-provider")?.timing).toBe("next-turn");
+      expect(steer).not.toHaveBeenCalled();
+    } finally {
+      clearActiveSteerHandler(id, steer);
+      clearActiveJob(id);
+      removeQueuedMessageById("wrong-provider");
     }
   });
 
@@ -1047,7 +1070,7 @@ describe("handler daemon-owned queue", () => {
         ...(operation === "wait" ? { wait: { taskId: "bash:build", maxWait: "1h" } } : {}),
       }).error).toBeUndefined();
       await handle({} as never, { type: "queue_message", queueId: "held-human", convId: id, text: "after the turn", timing: "message-end" });
-      await handle({} as never, { type: "queue_message", queueId: "relayed", convId: id, text: "from a shell", timing: "message-end", delegation: true });
+      await handle({} as never, { type: "queue_message", queueId: "relayed", convId: id, text: "from a shell", timing: "next-turn", delegation: true });
       await queueSettles(() => sentTo().length > 0);
 
       expect(sentTo()).toEqual(["from a shell"]);
@@ -2562,7 +2585,7 @@ describe("exo CLI deliveries are automated, from the conversation that ran the C
     const handle = createHandler(server() as never);
     try {
       await handle({} as never, { type: "queue_message", convId: targetId, text: "[GAP354 → manager] done", timing: "message-end", delegation: true, sender: senderId });
-      await handle({} as never, { type: "queue_message", convId: targetId, text: "from a shell", timing: "message-end", delegation: true });
+      await handle({} as never, { type: "queue_message", convId: targetId, text: "from a shell", timing: "next-turn", delegation: true });
       await handle({} as never, { type: "queue_message", convId: targetId, text: "owner follow-up", timing: "message-end" });
       expect(getQueuedMessages(targetId).map(entry => [entry.text, entry.automation])).toEqual([
         ["[GAP354 → manager] done", { kind: "exo_send", sourceId: senderId }],

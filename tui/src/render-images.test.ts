@@ -11,7 +11,6 @@ import { stripAnsi } from "./historycursor";
 import { cancelEditMessage, confirmEditMessage, handleEditMessageKey, openEditMessageModal } from "./editmessage";
 import { computeEditMessageOverlayLayout } from "./editmessage-layout";
 import { renderQueuePromptOverlay } from "./overlays";
-import { steersInstantly } from "./queue";
 import { renderSidebarActionMenu, sidebarActionMenuAnchorRow, SIDEBAR_WIDTH } from "./sidebar";
 import { openSelectedSidebarActionMenu } from "./sidebar/actionmenu";
 import { SmoothScroller, markScrollIntent, setSmoothScroller } from "./smoothscroll";
@@ -561,7 +560,7 @@ describe("render with Kitty images", () => {
         state.cols - state.layout.chatCol + 1,
         state.layout.chatCol,
         state.layout.sepAbove,
-        steersInstantly(state.provider),
+        state.provider,
       ).rect;
     }
     const openQueue = (state: RenderState) => { state.queuePrompt = { text: "queued", images: [], selection: "next-turn" } as never; };

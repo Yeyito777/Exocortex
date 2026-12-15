@@ -3,7 +3,7 @@ import { isFastMode, type FastMode } from "@exocortex/shared/messages";
 /**
  * Durable daemon-owned message queue.
  *
- * Both stream-relative messages (next-turn/message-end) and `/queue` idle-wait
+ * Both stream-relative messages (steer/next-turn/message-end) and `/queue` idle-wait
  * messages live here. Every mutation is synchronously persisted before clients
  * are notified, so disconnecting a client or restarting the daemon cannot lose
  * accepted user intent.
@@ -151,38 +151,18 @@ export function getQueuedMessages(convId: string): QueuedMessage[] {
     .map(cloneEntry);
 }
 
-/**
- * A person's message-end entry: it waits for the turn to end, and a long
- * chrono sleep or wait inside the turn is not its end.
- */
-export function waitsForTurnEnd(entry: Pick<QueuedMessage, "timing" | "automation">): boolean {
-  return entry.timing === "message-end" && !entry.automation;
+/** A suspended sleep is part of the current response. */
+export function waitsForTurnEnd(entry: Pick<QueuedMessage, "timing">): boolean {
+  return entry.timing === "message-end";
 }
 
-/** Deliver a conversation's automated message-end entries at the next turn boundary instead. */
-export function advanceAutomatedQueuedMessagesToNextTurn(convId: string): boolean {
-  const entries = getQueuedMessages(convId)
-    .filter(entry => entry.timing === "message-end" && !waitsForTurnEnd(entry))
-    .map(entry => entry.id);
-  if (entries.length === 0) return false;
-  const ids = new Set(entries);
-  mutateAndCommit(() => {
-    for (const entry of messages) if (ids.has(entry.id)) entry.timing = "next-turn";
-  }, isEphemeralConversation(convId));
-  return true;
-}
-
-/** Whether any next-turn input, automated or not, is queued for a conversation. */
+/** Any pending input for this turn can be taken at its next tool boundary. */
 export function hasQueuedNextTurn(convId: string): boolean {
-  return getQueuedMessages(convId).some(entry => entry.timing === "next-turn");
+  return getQueuedMessages(convId).some(entry => !waitsForTurnEnd(entry));
 }
 
-/**
- * Whether a person queued next-turn input that should steer the active turn
- * now. Automated next-turn entries (wakes, notifications) wait for a boundary.
- */
 export function hasQueuedUserSteer(convId: string): boolean {
-  return getQueuedMessages(convId).some(entry => entry.timing === "next-turn" && !entry.automation);
+  return getQueuedMessages(convId).some(entry => entry.timing === "steer" && !entry.automation);
 }
 
 export function suspendQueuedMessageDelivery(convId: string): void {

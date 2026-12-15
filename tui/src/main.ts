@@ -78,7 +78,7 @@ import type { CachedView } from "./viewcache";
 import { CONV_SCOPED } from "./events/stream-sequence";
 import {
   clearAllQueuedMessagesForConversation,
-  CHAT_SEND_TIMING,
+  queueTimingOptions,
   confirmQueueMessage,
   cancelQueuePrompt,
   enqueueQueuedCommand,
@@ -1596,11 +1596,9 @@ function handleSubmit(): void {
     // A turn sleeping inside a long chrono call wakes for a message, as a
     // suspended one does, so there is no timing to choose.
     if (focusedInlineSleepStartedAt(state) !== null) {
-      state.queuePrompt!.selection = "next-turn";
       confirmQueuePrompt();
     } else if (chatViewActive(state)) {
       // The chat sends like a messaging app: no choice, the bubble shows as delivered.
-      state.queuePrompt!.selection = CHAT_SEND_TIMING;
       state.queuePrompt!.fromChat = true;
       confirmQueuePrompt();
     }
@@ -1633,17 +1631,13 @@ function handleSubmit(): void {
 
 /** A message sent without a queue prompt while a turn runs: the chat view's timing, else message end. */
 function streamingSendTiming(): QueueTiming {
-  return chatViewActive(state) ? CHAT_SEND_TIMING : "message-end";
+  return chatViewActive(state) ? queueTimingOptions(state.provider)[0] : "message-end";
 }
 
 function openPendingVoiceQueuePrompt(previewText: string): void {
   pendingVoiceQueuePrompt = true;
   openQueuePrompt(state, previewText);
-  if (focusedInlineSleepStartedAt(state) !== null) {
-    state.queuePrompt!.selection = "next-turn";
-    confirmPendingVoiceQueuePrompt();
-  } else if (chatViewActive(state)) {
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
+  if (focusedInlineSleepStartedAt(state) !== null || chatViewActive(state)) {
     confirmPendingVoiceQueuePrompt();
   }
 }

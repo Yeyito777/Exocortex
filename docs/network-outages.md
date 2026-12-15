@@ -42,8 +42,8 @@ bar shows `⚠ offline` while the daemon finds the network unreachable.
   turn, so Chrono wakes, soft-wake escalations, background-task, subagent and
   external notifications, and messages sent meanwhile queue behind it as
   usual (deduplicated by their queue ids) and run in order once it finishes.
-  A queued message from the user still steers: it joins the request that is
-  sent when the network returns.
+  An explicit OpenAI steer joins the request sent when the network returns.
+  Next-turn messages wait for a tool call and message-end input waits for completion.
 - **Cancel.** Stop (`Ctrl+Q`) ends the wait like any turn (`✗ Interrupted`).
   The message stays in history; `/replay` or editing it sends it again.
 - **Restarts.** A waiting turn is an ordinary active turn: a daemon restart

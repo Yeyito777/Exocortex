@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createInitialState } from "./state";
 import { createVoiceInputController } from "./voiceinput";
 import type { UserMessage } from "./messages";
+import { openQueuePrompt } from "./queue";
 import { expandMacros } from "./macros";
 
 describe("voice input controller", () => {
@@ -1045,7 +1046,7 @@ describe("voice input controller", () => {
         now: () => clock,
         shouldQueuePendingTranscription: () => true,
         openPendingTranscriptionQueuePrompt: (previewText) => {
-          state.queuePrompt = { text: previewText, selection: "message-end" };
+          openQueuePrompt(state, previewText);
         },
         submitPendingTranscription: (placeholderText, options) => {
           submitCalls++;
@@ -1077,10 +1078,11 @@ describe("voice input controller", () => {
       expect(state.queuePrompt?.text).toContain("Transcribing…");
       expect(state.voicePromptJobs).toHaveLength(1);
 
+      const queueTiming = state.queuePrompt!.selection;
       state.queuePrompt = null;
-      expect(controller.submitActiveTranscription({ queueTiming: "next-turn" })).toBe(true);
+      expect(controller.submitActiveTranscription({ queueTiming })).toBe(true);
       expect(submitCalls).toBe(1);
-      expect(submittedTiming).toBe("next-turn");
+      expect(submittedTiming).toBe("steer");
       expect(state.voicePromptJobs).toHaveLength(0);
     } finally {
       controller.cleanup();

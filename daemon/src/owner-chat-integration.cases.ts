@@ -308,27 +308,37 @@ const userTexts = (id: string) => conversations.get(id)!.messages
   .filter(message => message.role === "user" && typeof message.content === "string")
   .map(message => splitOwnerMessageId(message.content as string).text);
 
-test("a subagent's message never joins his turn: his reply stays his, and it runs after as a quiet turn", async () => {
-  // Conversation 1796815648194-29m4x4: his message, the answer, a write; TAPE's exo_send joined at that
-  // tool boundary and the turn's end ("I decided both questions TAPE raised…") became his reply.
-  const id = newConversation("no-hijack");
-  const tape = { text: "[exo message from TAPE] two questions for you", automation: { kind: "exo_send", sourceId: "tape-conv" } };
-  const answer = { ...toolRound("w1", "no_such_tool", {}), text: "Done. I've passed this on.", blocks: [{ type: "text" as const, text: "Done. I've passed this on." }] };
-  const events: any[] = [];
-  const outcome = await orchestrateSendMessage(fakeServer(events), null, undefined, id, "pass this to TAPE", Date.now(),
-    queueingDuring(id, [answer, reply("Done. I've passed this on."), reply("I decided both questions TAPE raised.")], tape), undefined, {});
-  expect(outcome.ok).toBe(true);
-  const transcript = conversations.get(id)!.messages;
-  const tapeAt = transcript.findIndex(message => message.role === "user" && message.content === tape.text);
-  // His turn ended before TAPE's message came in.
-  const before = transcript.slice(0, tapeAt);
-  expect(before.findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(false);
-  expect(before.filter(message => message.role === "assistant").every(message => message.metadata?.startedAt === before[0]!.metadata?.startedAt)).toBe(true);
-  // TAPE's message ran as its own turn (the queue delivers it once his ends): quiet.
-  expect(transcript[tapeAt]!.metadata?.startedAt).toBeGreaterThanOrEqual(before[0]!.metadata!.startedAt);
-  expect(transcript.slice(tapeAt).findLast(message => message.role === "assistant")?.metadata?.ownerReply).toBe(false);
-  expect(conversations.getQueuedMessages(id)).toEqual([]);
-});
+for (const kind of ["exo_send", "subagent_completion"] as const) {
+  test(`${kind} reaches the very next request in a turn answering the owner, exactly once`, async () => {
+    const id = newConversation(`joined-${kind}`);
+    const report = "I checked the build.";
+    const events: any[] = [];
+    const requests: any[][] = [];
+    const outcome = await orchestrateSendMessage(fakeServer(events), null, undefined, id, "check the build", Date.now(), {
+      onHeaders() {}, onComplete() {},
+      streamMessageFn: (async (_provider: unknown, messages: any[], _model: unknown, _callbacks: unknown, options: any) => {
+        requests.push([...messages]);
+        if (requests.length === 1) {
+          conversations.pushQueuedMessage(id, report, "next-turn", undefined, undefined, undefined, "report-" + kind,
+            undefined, { kind, sourceId: "child" });
+          expect(options.signal.aborted).toBe(false);
+          return toolRound("w1", "no_such_tool", {});
+        }
+        return reply("done");
+      }) as any,
+    });
+    expect(outcome.ok).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.at(-1)).toMatchObject({ role: "user", content: report });
+    expect(requests[1]!.at(-2).content[0]).toMatchObject({ type: "tool_result", tool_use_id: "w1" });
+    const reports = conversations.get(id)!.messages.filter(message => message.content === report);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]?.metadata?.automation).toEqual({ kind, sourceId: "child" });
+    expect(reports[0]?.metadata?.messageId).toBeUndefined();
+    expect(events.filter(event => event.type === "streaming_started")).toHaveLength(1);
+    expect(conversations.getQueuedMessages(id)).toEqual([]);
+  });
+}
 
 test("his own message still joins any turn, and automated input still joins a quiet one", async () => {
   const quiet = newConversation("joins-quiet");

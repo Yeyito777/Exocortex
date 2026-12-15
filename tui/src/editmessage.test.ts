@@ -196,16 +196,18 @@ describe("edit message modal", () => {
     state.convId = "conv-1";
     state.queuedMessages.push(
       { convId: "conv-1", text: "message end first", timing: "message-end", source: "daemon" },
-      { convId: "conv-1", text: "next turn second", timing: "next-turn", source: "daemon" },
+      { convId: "conv-1", text: "steer second", timing: "steer", source: "daemon" },
+      { convId: "conv-1", text: "next turn third", timing: "next-turn", source: "daemon" },
     );
 
     openEditMessageModal(state);
 
     expect(state.editMessagePrompt?.items.map(item => item.text)).toEqual([
-      "next turn second",
+      "steer second",
+      "next turn third",
       "message end first",
     ]);
-    expect(state.editMessagePrompt?.selection).toBe(0);
+    expect(state.editMessagePrompt?.selection).toBe(1);
   });
 
   test("Ctrl-W does not include queued pending-conversation messages in unrelated blank drafts", () => {

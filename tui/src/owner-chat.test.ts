@@ -12,7 +12,7 @@ import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPrefe
 import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from "./presence";
 import type { ClientPresenceCommand } from "./protocol";
 import { olderHistoryDue } from "./historypagination";
-import { CHAT_SEND_TIMING, confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
+import { confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId, turnRequestId } from "./request-ids";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
 import { chatPingsFor, chatUnansweredPingDue } from "./ping";
@@ -1145,10 +1145,9 @@ describe("sending while a turn runs", () => {
   test("the chat shows his message as sent at once: no queue row, no timing, no automated entries", () => {
     const state = running();
     openQueuePrompt(state, "book the Copa one");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const result = confirmQueueMessage(state);
-    expect(result).toMatchObject({ action: "queue", timing: "next-turn" });
+    expect(result).toMatchObject({ action: "queue", timing: "steer" });
     state.queuedMessages.push({ id: "auto", convId: state.convId!, text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
     const chat = rows(state);
     expect(chat.at(-2)).toContain("book the Copa one");
@@ -1170,7 +1169,6 @@ describe("sending while a turn runs", () => {
     state.pendingAI = createPendingAI(turnStart, MODEL);
     state.pendingAI.blocks.push({ type: "text", text: "Looking." }, { type: "tool_call", toolCallId: "t1", toolName: "bash", input: { command: "sleep 30" }, summary: "sleep 30" });
     openQueuePrompt(state, "like did it work?");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     confirmQueueMessage(state);
 
@@ -1214,7 +1212,6 @@ describe("sending while a turn runs", () => {
     const state = running();
     state.daemonLinkDown = true;
     openQueuePrompt(state, "and the Copa one?");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const queued = confirmQueueMessage(state);
     if (queued.action !== "queue") throw new Error("not queued");
@@ -1246,7 +1243,6 @@ describe("sending while a turn runs", () => {
 
     // He answers after it: his bubble goes below the agent's message, Working stays last.
     openQueuePrompt(state, "ok thanks");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const queued = confirmQueueMessage(state);
     if (queued.action !== "queue") throw new Error("not queued");
@@ -1274,7 +1270,6 @@ describe("sending while a turn runs", () => {
   test("a refused message stays where he sent it, marked, and goes back to an empty prompt", () => {
     const state = running();
     openQueuePrompt(state, "book the Copa one");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const result = confirmQueueMessage(state);
     if (result.action !== "queue") throw new Error("not queued");
@@ -1399,7 +1394,6 @@ describe("sending while a turn runs", () => {
     const state = running();
     state.scrollOffset = 40;
     openQueuePrompt(state, "book the Copa one");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     confirmQueueMessage(state);
     expect(state.scrollOffset).toBe(0);
@@ -1729,7 +1723,6 @@ describe("his replies", () => {
     press(state, "r");
     state.pendingAI = createPendingAI(3_000, MODEL);
     openQueuePrompt(state, "and 5?");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const result = confirmQueueMessage(state);
     expect(result).toMatchObject({ action: "queue", replyTo: "s7k2q" });
@@ -2271,7 +2264,6 @@ describe("his bubbles on the left (/chat-bubbles left)", () => {
     const state = running();
     state.daemonLinkDown = true;
     openQueuePrompt(state, "and the Copa one?");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     if (confirmQueueMessage(state).action !== "queue") throw new Error("not queued");
     let shown = rows(state);
@@ -2289,7 +2281,6 @@ describe("his bubbles on the left (/chat-bubbles left)", () => {
 
     const refused = running();
     openQueuePrompt(refused, "book the Copa one");
-    refused.queuePrompt!.selection = CHAT_SEND_TIMING;
     refused.queuePrompt!.fromChat = true;
     const result = confirmQueueMessage(refused);
     if (result.action !== "queue") throw new Error("not queued");
@@ -2555,7 +2546,6 @@ describe("chat order: his queued messages before what the agent sent after them"
     state.messages = [at(user("why is it broken"), start)];
     state.pendingAI = createPendingAI(start, MODEL);
     openQueuePrompt(state, "like wtf that's my job");
-    state.queuePrompt!.selection = CHAT_SEND_TIMING;
     state.queuePrompt!.fromChat = true;
     const queued = confirmQueueMessage(state);
     if (queued.action !== "queue") throw new Error("not queued");

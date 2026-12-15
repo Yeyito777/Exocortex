@@ -82,9 +82,8 @@ turns' too. Clients fold it out of Chat and it never pings as a message.
 The same scan as before (`owner-chat.ts` `turnAnswersOwner`, shared
 `ownerAwaitsReply`) still tells whether his message is waiting: scanning back
 through the transcript and the turn's entries in place, his message comes
-before any stamped assistant message, any sent message and any reaction. It
-decides only two things now: whether automated input may join the running turn
-(below), and the `unanswered` log line at a turn's end.
+before any stamped assistant message, any sent message and any reaction. The daemon
+uses this for the `unanswered` log line at the end of the turn.
 
 History from before chat-through-tools keeps its `ownerReply: true` stamps, so
 old replies still show in Chat. Unstamped messages (interrupted turns,
@@ -93,20 +92,21 @@ suspended sleeps, older history) are skipped by the scan.
 Clients follow the stamp; they never re-derive it for committed turns. The TUI
 runs the same scan (shared code) only to style the live turn.
 
-### Automated input never joins his turn
+### Messages arriving during a response
 
-A turn that answers the owner ends in his reply, so nothing automated (a
-notification, a Chrono wake, another conversation's `exo` message, a subagent
-report) is steered into it: queued next-turn input that is not his own waits
-in the queue until his turn ends, then runs as its own quiet turn
-(`orchestrator.ts` `joinsTurn`). Before this, a subagent's message joining at a
-tool boundary carried his turn on, and its answer to the subagent became his
-reply. His own messages still join any turn, which makes a
-quiet turn his. One exception: a turn waiting in a long Chrono sleep or wait
-still wakes on automated input, since that is what it waits for (a subagent he
-asked for reporting back), and the turn's end stays his reply.
+A `next-turn` message joins at the next tool call. This includes a subagent's
+report, a sibling's message, a completion and a parent's follow-up, even while
+the conversation is answering the owner. The model sees the report with the
+tool results. Automation metadata keeps it out of the owner's chat bubbles.
+If there is no further tool call, outstanding input runs after the response.
 
-Turns stamped before that fix are repaired once at daemon start
+Only an explicit `steer` can interrupt OpenAI generation. It leaves pending
+`next-turn` entries queued. A `message-end` entry (including `exo message` with
+`delivery: "after_turn"`) waits until the response finishes. A long Chrono
+sleep or wait wakes for input addressed to the current turn, but stays
+suspended for `message-end`.
+
+Older turns with incorrect owner reply stamps are repaired once at daemon start
 (`owner-reply-restamp.ts`, run from `main.ts` before any turn resumes): where
 automated input joined his turn right after a finished answer (text, no tool
 call), that answer becomes his reply (`ownerReply: true`) and the turn's end,
@@ -354,13 +354,9 @@ Four depths, each a superset of the one before:
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
   message shows at once as an ordinary bubble, full colour, right after his
   last one and above the Working row, where it stays when the turn takes it
-  (Claude Code only at its next tool boundary). It is queued with
-  `CHAT_SEND_TIMING` (`tui/src/queue.ts`), "next-turn" (the queue's "next
-  turn"): it steers into the running turn at its next boundary, so a quiet
-  turn it joins becomes his reply. Flip that one constant to "message-end" to
-  have it wait and start the next turn instead. A turn asleep in a long Chrono
-  call is woken either way, as before. Ctrl+O's view keeps the queue rows,
-  their timing and the choice.
+  (at the next tool call on Claude Code). Chat uses the first option from
+  `queueTimingOptions` in `tui/src/queue.ts`, which is `steer` on OpenAI and
+  `next-turn` elsewhere. Ctrl+O keeps the queue rows and timing choices.
 - Chat view, his messages sit where he sent them (owner, Dec 11). A message
   he sends while a turn runs waits in the queue for the turn's next tool
   boundary; a message the agent sends him meanwhile is stored first (the

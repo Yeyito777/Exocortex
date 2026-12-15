@@ -98,7 +98,7 @@ export interface QueuePromptState {
   text: string;            // the message text being queued
   selection: QueueTiming;  // which option is highlighted
   images?: ImageAttachment[];
-  /** Confirmed for him by the chat view (CHAT_SEND_TIMING): no choice was shown. */
+  /** Automatically confirmed in the chat view. */
   fromChat?: true;
 }
 

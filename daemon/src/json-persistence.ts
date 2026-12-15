@@ -21,7 +21,7 @@ import { log } from "./log";
 import { conversationsDir, dataDir, trashDir } from "@exocortex/shared/paths";
 import type { Conversation, StoredMessage, ApiMessage, ProviderId, ModelId, EffortLevel, ConversationSummary, PersistedConversationSummary, PersistedFolderSummary, SidebarItemRef, ConversationGoal, ConversationBtw } from "./messages";
 import { DEFAULT_EFFORT, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, DEFAULT_PROVIDER_ORDER, MAX_EXO_SUBAGENT_DEPTH, activeContextCompactionHistoryCount, historyPrefixHash, isUserMessageAutomation, isValidActiveContext, isValidActiveContextCached, rewindActiveContextToHistoryCount, sortConversations, summarizeConversation } from "./messages";
-import type { QueuedMessageInfo } from "./protocol";
+import { isQueueTiming, type QueuedMessageInfo } from "./protocol";
 import { normalizeBtwBlocks, normalizeBtwTurns } from "./btw/blocks";
 
 // ── Schema version ──────────────────────────────────────────────────
@@ -1412,7 +1412,7 @@ function normalizeQueuedMessage(raw: unknown): PersistedQueuedMessage | null {
   if (typeof entry.id !== "string" || !entry.id) return null;
   if (typeof entry.convId !== "string" || !entry.convId) return null;
   if (typeof entry.text !== "string") return null;
-  if (entry.timing !== "next-turn" && entry.timing !== "message-end") return null;
+  if (!isQueueTiming(entry.timing)) return null;
   if (entry.source !== "daemon" && entry.source !== "global-idle") return null;
 
   const normalized: PersistedQueuedMessage = {

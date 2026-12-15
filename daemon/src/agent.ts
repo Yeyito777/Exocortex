@@ -68,10 +68,11 @@ export interface AgentCallbacks {
    * Drain "next-turn" queued messages between tool rounds.
    * Called after onRoundComplete only while the turn remains active — returns
    * user messages to inject into the conversation before the next API call.
+   * A preemption without a tool boundary only takes explicit steers.
    * With `taken`, commits exactly those: queued input a provider running its
    * own agent loop already took into its request.
    */
-  drainNextTurnMessages?(taken?: QueuedInput[]): ApiMessage[] | Promise<ApiMessage[]>;
+  drainNextTurnMessages?(taken?: QueuedInput[], reason?: "preemption"): ApiMessage[] | Promise<ApiMessage[]>;
   /**
    * Take the text/thinking a provider attempt streamed before queued user input
    * preempted it, resetting the live partial state. The loop commits it as an
@@ -449,7 +450,7 @@ export async function runAgentLoop(
       }
       callbacks.onRoundComplete?.();
       if (options.signal?.aborted) throw createAbortError();
-      const steering = await callbacks.drainNextTurnMessages?.() ?? [];
+      const steering = await callbacks.drainNextTurnMessages?.(undefined, "preemption") ?? [];
       messages.push(...steering);
       newMessages.push(...steering);
       if (state) {

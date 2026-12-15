@@ -7,6 +7,9 @@
  *   client, a final answer, usage after each model request;
  * - steer: a command that runs until a turn/steer arrives, then the steered
  *   message is taken and the turn ends;
+ * - mixed-steer: wait for an immediate steer before starting the command;
+ * - early-tool: a whole command before the turn id arrives;
+ * - rejected-steer: reject the immediate steer and end without any tools;
  * - hang: a command that runs until turn/interrupt;
  * - fail: the turn fails as unauthorized;
  * - refresh: before the tools turn, the backend "rejects" the ChatGPT token and
@@ -65,6 +68,14 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
   item("item/started", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
   item("item/completed", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
+  if (scenario === "mixed-steer" || scenario === "rejected-steer") {
+    const direct = await waitFor("turn/steer");
+    if (scenario === "rejected-steer") {
+      notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", error: null } });
+      return;
+    }
+    item("item/started", threadId, turnId, { type: "userMessage", id: "direct", clientId: direct.clientUserMessageId, content: direct.input });
+  }
   if (scenario === "refresh") {
     const answer = await request("account/chatgptAuthTokens/refresh", { reason: "unauthorized", previousAccountId: "acct-1" });
     if (logFile) appendFileSync(logFile, `${JSON.stringify({ method: "fake/refreshAnswer", params: answer })}\n`);
@@ -87,7 +98,7 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
     notify("turn/completed", { threadId, turn: { id: turnId, status: "interrupted", error: null } });
     return;
   }
-  if (scenario === "steer" || scenario === "background-steer") {
+  if (scenario === "steer" || scenario === "background-steer" || scenario === "mixed-steer") {
     notify("item/commandExecution/outputDelta", { threadId, turnId, itemId: "c1", delta: "hi\n" });
     usage(threadId, turnId, 1000, 0, 20);
     const steer = await waitFor("turn/steer");
@@ -153,8 +164,22 @@ async function handle(message: Json): Promise<void> {
     case "thread/resume":
       if (process.env.FAKE_CODEX_RESUME_FAIL) return send({ id: message.id, error: { code: -32600, message: "no rollout found" } });
       return reply({ thread: { id: params.threadId } });
+    case "turn/steer":
+      if (scenario === "rejected-steer") return send({ id: message.id, error: { code: -32600, message: "turn ended" } });
+      return reply({});
     case "turn/start": {
       const turnId = `turn-${nextId++}`;
+      if (scenario === "early-tool") {
+        const threadId = String(params.threadId);
+        const command = { type: "commandExecution", id: "early", command: "true" };
+        notify("item/started", { threadId, item: command });
+        notify("item/completed", { threadId, item: { ...command, status: "completed", exitCode: 0 } });
+        reply({ turn: { id: turnId, status: "inProgress" } });
+        const steer = await waitFor("turn/steer");
+        item("item/started", threadId, turnId, { type: "userMessage", id: "u2", clientId: steer.clientUserMessageId, content: steer.input });
+        notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+        return;
+      }
       reply({ turn: { id: turnId, status: "inProgress" } });
       void runTurn(String(params.threadId), turnId, (params.input ?? []) as Json[]);
       return;

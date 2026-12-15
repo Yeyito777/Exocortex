@@ -357,38 +357,67 @@ describe("Codex turns on the app-server", () => {
     expect(sent.find(r => r.method === "turn/start")?.params.input).toEqual([{ type: "text", text: "what number?", text_elements: [] }]);
   }, 10_000);
 
-  test("a queued message is steered in and joins after the round it arrived in", async () => {
+  test("a next-turn message arriving during a command joins after its results", async () => {
     useFakeServer("steer");
     const queue: QueuedInput[] = [];
     const listeners = new Set<() => void>();
     const taken: QueuedInput[][] = [];
     const order: string[] = [];
     const rounds: ProviderRound[] = [];
-    const turn = runCodexTurn("conv-3", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds, {
+    const result = await runCodexTurn("conv-3", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds, {
+      onToolCall: () => {
+        queue.push({ id: "q1", text: "also say BANANA", timing: "next-turn" });
+        for (const listener of listeners) listener();
+      },
       onProviderRound: round => { rounds.push(round); order.push("round"); },
       onQueuedInput: async inputs => { taken.push(inputs); order.push("queued"); return inputs.map(input => ({ role: "user", content: input.text })); },
     }), {
       tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
       queuedInput: { pending: () => queue, subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener); } },
     }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
-    const deadline = Date.now() + 3000;
-    while (!requests().some(r => r.method === "turn/start")) {
-      if (Date.now() > deadline) throw new Error("turn never started");
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(20);
-    queue.push({ id: "q1", text: "also say BANANA" });
-    for (const listener of listeners) listener();
-    const result = await turn;
     expect(requests().find(r => r.method === "turn/steer")?.params).toMatchObject({ clientUserMessageId: "q1", input: [{ type: "text", text: "also say BANANA" }] });
-    expect(taken).toEqual([[{ id: "q1", text: "also say BANANA" }]]);
+    expect(taken).toEqual([queue]);
     expect(order).toEqual(["round", "queued"]);
     expect(result.text).toContain("BANANA");
   }, 10_000);
 
+  for (const scenario of ["mixed-steer", "rejected-steer", "early-tool"]) {
+    test(`steers go immediately and next-turn inputs wait for a tool (${scenario})`, async () => {
+      useFakeServer(scenario);
+      const queue: QueuedInput[] = [{ id: "waiting", text: "report", timing: "next-turn" }];
+      if (scenario !== "early-tool") queue.push({ id: "direct", text: "go", timing: "steer" });
+      const order: string[] = [];
+      let changed = () => {};
+      await runCodexTurn("conv-timing", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks([], {
+        onProviderRound: () => {
+          order.push("round");
+          queue.push({ id: "later", text: "wait for another tool", timing: "next-turn" });
+          changed();
+        },
+        onQueuedInput: async inputs => {
+          order.push(...inputs.map(input => input.id));
+          changed();
+          return inputs.map(input => ({ role: "user", content: input.text }));
+        },
+      }), {
+        tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+        queuedInput: { pending: () => queue, subscribe: listener => { changed = listener; return () => {}; } },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      const sent = requests().filter(r => r.method === "turn/steer").map(r => r.params.clientUserMessageId);
+      if (scenario === "rejected-steer") {
+        expect(sent).toEqual(["direct"]);
+        expect(order).toEqual([]);
+      } else {
+        const direct = scenario === "mixed-steer" ? ["direct"] : [];
+        expect(sent).toEqual([...direct, "waiting"]);
+        expect(order).toEqual([...direct, "round", "waiting"]);
+      }
+    });
+  }
+
   test("an image steer is taken once before a background server exits, even on queue changes", async () => {
     useFakeServer("background-steer");
-    const queued: QueuedInput = { id: "screen", text: "this one", images: [{ mediaType: "image/png", base64: "YQ==", sizeBytes: 1 }] };
+    const queued: QueuedInput = { id: "screen", timing: "steer", text: "this one", images: [{ mediaType: "image/png", base64: "YQ==", sizeBytes: 1 }] };
     const rounds: ProviderRound[] = [];
     const events: string[] = [];
     let changed = () => {};

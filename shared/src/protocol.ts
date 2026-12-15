@@ -1091,14 +1091,16 @@ export interface RedoDeleteCommand {
 
 /**
  * When a queued message is delivered to a streaming conversation.
- * - "next-turn": joins the active turn. A person's message steers it now: the
- *   response being generated is preempted (its streamed part is kept) and a
- *   backgroundable running tool is moved to the background. Automated entries
- *   wait for the next tool boundary. Claude Code takes every entry in at its
- *   own next tool boundary instead, without preempting.
- * - "message-end": starts a new turn after the active one ends.
+ * - "steer": interrupt an OpenAI turn immediately, preserving streamed output.
+ * - "next-turn": join at the next tool boundary, or follow the response if
+ *   the model finishes without calling another tool.
+ * - "message-end": start a new turn once the active response finishes.
  */
-export type QueueTiming = "next-turn" | "message-end";
+export type QueueTiming = "steer" | "next-turn" | "message-end";
+
+export function isQueueTiming(value: unknown): value is QueueTiming {
+  return value === "steer" || value === "next-turn" || value === "message-end";
+}
 
 export type QueueWaitTarget =
   | { type: "global" }
@@ -1126,7 +1128,7 @@ export interface QueuedMessageInfo {
   command?: QueuedCommandInvocation;
   timing: QueueTiming;
   images?: ImageAttachment[];
-  /** Ordinary stream queues are delivered next-turn/message-end; global-idle entries wait. */
+  /** Stream queues follow their timing. Global-idle entries wait for their target. */
   source: "daemon" | "global-idle";
   /** Present when this queued prompt was authored by Exocortex automation rather than a user/client. */
   automation?: UserMessageAutomation;

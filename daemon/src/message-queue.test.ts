@@ -75,6 +75,14 @@ describe("durable daemon message queue", () => {
     expect(getQueuedMessages("conv-a").map(message => message.id)).toEqual(["queue-b"]);
   });
 
+  test("reloading keeps steer, next-turn and message-end distinct", () => {
+    for (const timing of ["steer", "next-turn", "message-end"] as const) {
+      pushQueuedMessage("conv-modes", "same", timing);
+    }
+    expect(loadQueuedMessagesFromDisk()).toBe(3);
+    expect(getQueuedMessages("conv-modes").map(message => message.timing)).toEqual(["steer", "next-turn", "message-end"]);
+  });
+
   test("publishes and persists automated-message provenance", () => {
     const automation = { kind: "background_task_completion" as const, sourceId: "bash:123" };
     pushQueuedMessage("conv-a", "finished", "next-turn", undefined, undefined, undefined, "automated", 10, automation);

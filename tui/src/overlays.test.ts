@@ -49,7 +49,7 @@ function expectBoxed(screen: TerminalScreen, rect: ScreenRect, cols: number): vo
 }
 
 function queuePrompt(text: string, images: ImageAttachment[] = []): QueuePromptState {
-  return { text, images, selection: "next-turn" };
+  return { text, images, selection: "steer" };
 }
 
 describe("the queue prompt stays inside its box at any width", () => {

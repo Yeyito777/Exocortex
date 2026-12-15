@@ -32,17 +32,14 @@ describe("queued input during a Chrono sleep or wait", () => {
   const person = (timing: "next-turn" | "message-end") => ({ timing });
   const automated = (timing: "next-turn" | "message-end") => ({ timing, automation: { kind: "chrono_wake" } });
 
-  test("a person's next-turn input ends any sleep or wait; their message-end input waits for the turn", () => {
+  test("only a steer ends a short sleep and message-end never wakes a turn", () => {
     for (const task of [short, longWait]) {
-      expect(queuedInputEndsChronoSleep({ streaming: true, tasks: [task] }, person("next-turn"))).toBe(true);
-      expect(queuedInputEndsChronoSleep({ streaming: true, tasks: [task] }, person("message-end"))).toBe(false);
-    }
-  });
-
-  test("automated input ends only a long one, whatever its timing", () => {
-    for (const timing of ["next-turn", "message-end"] as const) {
-      expect(queuedInputEndsChronoSleep({ streaming: true, tasks: [longWait] }, automated(timing))).toBe(true);
-      expect(queuedInputEndsChronoSleep({ streaming: true, tasks: [short] }, automated(timing))).toBe(false);
+      const conversation = { streaming: true, tasks: [task] };
+      expect(queuedInputEndsChronoSleep(conversation, { timing: "steer" })).toBe(true);
+      for (const entry of [person, automated]) {
+        expect(queuedInputEndsChronoSleep(conversation, entry("next-turn"))).toBe(task === longWait);
+        expect(queuedInputEndsChronoSleep(conversation, entry("message-end"))).toBe(false);
+      }
     }
   });
 

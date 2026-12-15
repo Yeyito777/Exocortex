@@ -5,8 +5,8 @@
  * starts a new one), in the conversation's workspace, with Codex's own system
  * prompt and tools, Exocortex's instructions as developer instructions and
  * Exocortex's host tools (exo, chrono, ...) as dynamic tools, which the turn's
- * tool executor runs. Messages queued while it runs are steered into it
- * (turn/steer); Codex takes them at its next model request. Every tool call of
+ * tool executor runs. Direct steers go in immediately and next-turn messages
+ * at a tool call. Codex takes them at its next model request. Every tool call of
  * Codex passes Exocortex's safety hook (hook.ts).
  */
 
@@ -21,7 +21,7 @@ import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
 import { codexFingerprint, codexHistoryItems, planCodexPrompt, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
-import { closeOpenTools, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
+import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
 type Json = Record<string, unknown>;
 
@@ -249,6 +249,10 @@ async function runTurn(
   // Acknowledgement can precede durable dequeue. Queue observers fire for
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
+  // A whole tool call can precede the turn/start response in one RPC batch.
+  const releasedBeforeStart = new Set<string>();
+  let hostCalls = 0;
+  let sawUserMessage = false;
   /** Notifications held while a taken queued message is committed. */
   let backlog: { method: string; params: Json }[] | null = null;
   let lastError: Json | null = null;
@@ -262,7 +266,10 @@ async function runTurn(
     switch (method) {
       case "turn/started": {
         const id = (params.turn as Json | undefined)?.id;
-        if (typeof id === "string") turnId ??= id;
+        if (typeof id === "string") {
+          turnId ??= id;
+          steerPending();
+        }
         return;
       }
       case "turn/completed": {
@@ -286,7 +293,12 @@ async function runTurn(
         return;
       case "item/started": {
         const item = params.item as Json | undefined;
-        if (item?.type === "userMessage" && takeSteered(item)) return;
+        if (item?.type === "userMessage") {
+          // The initial prompt can have the same text as a pending steer.
+          const initial = !sawUserMessage && !item.clientId;
+          sawUserMessage = true;
+          if (!initial && takeSteered(item)) return;
+        }
         break;
       }
     }
@@ -336,11 +348,6 @@ async function runTurn(
     return true;
   };
 
-  const unlisten = server.listen(threadId, {
-    onNotification: route,
-    onToolCall: params => callHostTool(params),
-  });
-
   const callHostTool = async (params: Json): Promise<Json> => {
     const callId = String(params.callId ?? "");
     const name = String(params.tool ?? "");
@@ -364,11 +371,17 @@ async function runTurn(
     }
   };
 
-  const steerPending = (): void => {
+  const steerPending = (atTool = false): void => {
     const source = options.queuedInput;
-    if (!source || !turnId || state.done) return;
+    if (!source || state.done || signal?.aborted) return;
+    const inTool = atTool || state.openToolUses.size > 0 || hostCalls > 0;
     for (const queued of source.pending()) {
       if (submitted.has(queued.id)) continue;
+      if (queued.timing !== "steer" && !inTool && !releasedBeforeStart.has(queued.id)) continue;
+      if (!turnId) {
+        if (inTool) releasedBeforeStart.add(queued.id);
+        continue;
+      }
       const steerInput: CodexUserInput[] = queuedCodexInput(queued.text, queued.images ?? []);
       if (steerInput.length === 0) continue;
       submitted.add(queued.id);
@@ -380,6 +393,33 @@ async function runTurn(
       });
     }
   };
+
+  const unlisten = server.listen(threadId, {
+    onNotification(method, params) {
+      // Release on the wire even while transcript notifications are held for
+      // a previous dequeue. A tool may have only a completion notification.
+      if (method === "item/started" || method === "item/completed") {
+        const item = params.item as Json | undefined;
+        if (item && !state.toolNames.has(String(item.id ?? "")) && codexToolCall(item)) {
+          if (typeof params.turnId === "string") turnId ??= params.turnId;
+          steerPending(true);
+        }
+      }
+      route(method, params);
+    },
+    async onToolCall(params) {
+      // The host call can arrive before its item. Write steers before the
+      // tool reply lets Codex begin its next request.
+      hostCalls++;
+      try {
+        if (typeof params.turnId === "string") turnId ??= params.turnId;
+        steerPending();
+        return await callHostTool(params);
+      } finally {
+        hostCalls--;
+      }
+    },
+  });
 
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | null = null;
@@ -416,7 +456,7 @@ async function runTurn(
   }, watch.tickMs);
   ticker.unref?.();
 
-  const unsubscribe = options.queuedInput?.subscribe(steerPending);
+  const unsubscribe = options.queuedInput?.subscribe(() => steerPending());
   try {
     const params: Json = { threadId, input, model, summary: "auto" };
     const effort = codexEffort(options.effort, model);

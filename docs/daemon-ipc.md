@@ -39,6 +39,12 @@ Never restart the main daemon over IPC or by running `exocortexd restart` from a
 turn (the turn would be replayed and restart again); use the native `exo` tool's
 `restart` action, which runs after the turn ends.
 
+For an active response, `queue_message` and `update_queued_message` take three
+timings. An explicit `steer` interrupts OpenAI generation. Other providers and
+automated senders use `next-turn`, which joins at the next tool call or runs
+after the response if there is no further call. A `message-end` entry always
+waits for the response to finish. An idle conversation can start immediately.
+
 Daybreak uses ordinary model selection: `provider: "openai"` and
 `model: "gpt-6-sol-daybreak"`. The account catalog must advertise Blue on
 `gpt-6-sol`; custom-model support cannot bypass this check. There is no separate

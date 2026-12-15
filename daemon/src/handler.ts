@@ -56,6 +56,7 @@ import { DaemonServer, broadcastUsageUpdate, type ConnectedClient } from "./serv
 import { listStreamingConversationIds, setLiveChangeListener } from "./streaming";
 import { isSidebarDigest, sidebarListDelta } from "@exocortex/shared/sidebar-digest";
 import { isSidebarViewHint, sidebarFirstPageConversationIds, sidebarFolderConversationCounts } from "@exocortex/shared/sidebar-first-page";
+import { isQueueTiming } from "./protocol";
 import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, ConversationLoadedEvent, Event, HistoryPushEvent, LiveBlocksBase, SidebarItemOrderUpdate } from "./protocol";
 import { clearAuth, ensureAuthenticated, getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials, invalidateCredentialsCache } from "./auth";
 import { addAccount as addOpenAIAccount, listAccounts as listOpenAIAccounts, removeAccount as removeOpenAIAccount, switchAccount as switchOpenAIAccount } from "./providers/openai/auth";
@@ -1963,8 +1964,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const seenConversations = new Set<string>();
     for (const entry of queued) {
       if (entry.source !== "daemon" || seenConversations.has(entry.convId)) continue;
-      // A person's message-end input waits for the turn a suspended sleep or
-      // wait resumes; automated input behind it still wakes the sleep.
+      // Message-end input waits for the turn a suspended sleep or
+      // wait resumes. Next-turn input behind it can wake the sleep.
       if (convStore.waitsForTurnEnd(entry) && hasPendingDeferredChronoSleep(entry.convId)) {
         needsReadinessPoll = true;
         continue;
@@ -2051,7 +2052,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // Automated input waits for a boundary, but would end a suspended chrono
     // sleep; let a turn sleeping inside a chrono call decide.
     const queuedConvIds = new Set(messages
-      .filter(message => message.source === "daemon")
+      .filter(message => message.source === "daemon" && !convStore.waitsForTurnEnd(message))
       .map(message => message.convId));
     for (const convId of queuedConvIds) {
       if (convStore.getActiveBackgroundableToolName(convId) === "chrono") convStore.steerActiveTurn(convId);
@@ -3778,7 +3779,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (cmd.source !== "global-idle" && cmd.timing !== "next-turn" && cmd.timing !== "message-end") {
+        if (cmd.source !== "global-idle" && !isQueueTiming(cmd.timing)) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid queue timing" });
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), ...(queueId ? { settledQueueIds: [queueId] } : {}) });
           break;
@@ -3905,10 +3906,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         } else {
           // Message-end input waits for the turn to end, even one sleeping or
           // waiting in chrono.
-          convStore.pushQueuedMessage(cmd.convId, cmd.text, cmd.timing, cmd.images, undefined, undefined, queueId,
-            undefined, cliDelegationAutomation(cmd), chatReplyId(cmd.replyTo));
-          // Instant steering: a next-turn prompt preempts the active turn now.
-          if (cmd.timing === "next-turn") convStore.steerActiveTurn(cmd.convId);
+          const automation = cliDelegationAutomation(cmd);
+          const timing = cmd.timing === "steer" && (automation || delegationTarget?.provider !== "openai")
+            ? "next-turn" : cmd.timing;
+          convStore.pushQueuedMessage(cmd.convId, cmd.text, timing, cmd.images, undefined, undefined, queueId,
+            undefined, automation, chatReplyId(cmd.replyTo));
+          if (timing === "steer") convStore.steerActiveTurn(cmd.convId);
         }
         if (queuedDraftSettings) {
           const { provider, model, effort, fastMode, folderId } = queuedDraftSettings;
@@ -3965,10 +3968,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             break;
           }
         }
-        const ok = !!existing && convStore.updateQueuedMessage(cmd.queueId, cmd.text, cmd.timing, cmd.images);
+        if (!isQueueTiming(cmd.timing)) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "Invalid queue timing" });
+          break;
+        }
+        const timing = cmd.timing === "steer" && existing &&
+          (existing.automation || convStore.getPolicyMetadata(existing.convId)?.provider !== "openai")
+          ? "next-turn" : cmd.timing;
+        const ok = !!existing && convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images);
         if (ok) server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
-        if (ok && cmd.timing === "next-turn") convStore.steerActiveTurn(existing.convId);
+        if (ok && timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
         break;
       }
 

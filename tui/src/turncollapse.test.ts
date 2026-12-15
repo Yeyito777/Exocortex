@@ -1058,7 +1058,7 @@ describe("the gap between consecutive user messages", () => {
       { convId: "conv-1", text: "queued one", timing: "next-turn" },
       { convId: "conv-1", text: "queued two", timing: "next-turn" },
     );
-    expect(gapRows(state)).toEqual(["first", "", "queued one", "queued: steer", "", "queued two", "queued: steer"]);
+    expect(gapRows(state)).toEqual(["first", "", "queued one", "queued: next turn", "", "queued two", "queued: next turn"]);
   });
 
   test("a queued message below a reply keeps its single blank row", () => {
@@ -1068,7 +1068,7 @@ describe("the gap between consecutive user messages", () => {
     state.queuedMessages.push({ convId: "conv-1", text: "queued one", timing: "next-turn" });
     const shown = gapRows(state);
     expect(shown.slice(0, 4)).toEqual(["first", "", "Reply.", expect.stringContaining("GPT-6-Astra")]);
-    expect(shown.slice(4)).toEqual(["", "queued one", "queued: steer"]);
+    expect(shown.slice(4)).toEqual(["", "queued one", "queued: next turn"]);
   });
 
   test("the other gaps are unchanged: user to reply, reply to user, a reply after folded work", () => {

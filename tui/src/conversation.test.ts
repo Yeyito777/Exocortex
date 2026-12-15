@@ -124,7 +124,7 @@ describe("automated user-message provenance", () => {
       state.showTurnWork = true;
       state.convId = "conv-1";
       state.queuedMessages.push({
-        convId: state.convId, text: "Queued message", timing: "next-turn",
+        convId: state.convId, text: "Queued message", timing: automated ? "next-turn" : "steer",
         ...(automated ? { automation: { kind: "background_task_completion" as const } } : {}),
       });
       for (const width of [80, 24, 12, 3, 1, 80]) {
@@ -138,7 +138,7 @@ describe("automated user-message provenance", () => {
     });
   }
 
-  test("labels a person's next-turn message as next turn where Claude Code takes it in at a tool boundary", () => {
+  test("labels next-turn messages consistently across providers", () => {
     const state = createInitialState();
     state.convId = "conv-1";
     state.queuedMessages.push({ convId: state.convId, text: "Queued message", timing: "next-turn" });
@@ -148,7 +148,7 @@ describe("automated user-message provenance", () => {
       return stripAnsi(rendered.lines[rendered.lineAnchors.findIndex(a => a.segment === "queued_label")]);
     };
     expect(label("anthropic")).toContain("queued: next turn");
-    expect(label("openai")).toContain("queued: steer");
+    expect(label("openai")).toContain("queued: next turn");
   });
 
   test("input the daemon delivers at once, because the turn sleeps in Chrono, shows as sent until its echo", () => {
@@ -157,7 +157,8 @@ describe("automated user-message provenance", () => {
     const sleeping = { id: "chrono:sleep:toolu_1", kind: "chrono", title: "Sleeping", startedAt: 0, dueAt: 60_000, chronoMode: "sleep" };
     state.sidebar.conversations = [{ id: "conv-1", streaming: true, tasks: [sleeping] } as never];
     state.queuedMessages.push(
-      { id: "now", convId: "conv-1", text: "look at this", timing: "next-turn", optimistic: true },
+      { id: "now", convId: "conv-1", text: "look at this", timing: "steer", optimistic: true },
+      { id: "next", convId: "conv-1", text: "at the boundary", timing: "next-turn", optimistic: true },
       { id: "later", convId: "conv-1", text: "after the turn", timing: "message-end", optimistic: true },
     );
     noteImmediateQueuedDeliveries(state);
@@ -170,17 +171,18 @@ describe("automated user-message provenance", () => {
     };
     const rows = shown();
     expect(rows.some(row => row.text.includes("look at this") && !row.muted)).toBe(true);
+    expect(rows.some(row => row.text.includes("at the boundary") && row.muted)).toBe(true);
     expect(rows.some(row => row.text.includes("after the turn") && row.muted)).toBe(true);
-    expect(rows.filter(row => row.segment === "queued_label").map(row => row.text)).toEqual(["queued: message end"]);
+    expect(rows.filter(row => row.segment === "queued_label").map(row => row.text)).toEqual(["queued: next turn", "queued: message end"]);
 
     // The sleep ends a moment before the echo arrives: it stays sent.
     state.sidebar.conversations = [{ id: "conv-1", streaming: true, tasks: [] } as never];
     handleEvent({ type: "queue_updated", messages: state.queuedMessages.map(({ optimistic: _o, ...message }) => ({ ...message, source: "daemon", createdAt: 1 })) } as never, state, {} as never);
     expect(state.deliveringQueueIds).toEqual(new Set(["now"]));
-    expect(shown().filter(row => row.segment === "queued_label").map(row => row.text)).toEqual(["queued: message end"]);
+    expect(shown().filter(row => row.segment === "queued_label").map(row => row.text)).toEqual(["queued: next turn", "queued: message end"]);
 
     // Delivered: the entry leaves the queue and is forgotten.
-    handleEvent({ type: "queue_updated", messages: [{ id: "later", convId: "conv-1", text: "after the turn", timing: "message-end", source: "daemon", createdAt: 1 }] } as never, state, {} as never);
+    handleEvent({ type: "queue_updated", messages: state.queuedMessages.filter(message => message.id !== "now") } as never, state, {} as never);
     expect(state.deliveringQueueIds.size).toBe(0);
   });
 

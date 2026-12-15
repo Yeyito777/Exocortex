@@ -1982,7 +1982,7 @@ export function buildMessageLines(
     // One the daemon delivers at once (its turn sleeps in Chrono) reads as sent:
     // a plain bubble without a timing label.
     const delivering = isDeliveringQueuedMessage(state, qm);
-    const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm, Date.now(), state.provider)].filter((label): label is string => Boolean(label)).join(" · ");
+    const timingLabel = [provenance, delivering ? null : queueTimingLabel(qm)].filter((label): label is string => Boolean(label)).join(" · ");
     if (!followsBubble()) pushLine("", qm, "queued_margin_top");
     // Render a dimmed user bubble
     const queuedText = relayed === null ? qm.text : relayBubbleText(relayed);

@@ -81,8 +81,8 @@ app-server protocol changes between them are additive).
   ([app API](app-api.md)) and Daybreak stay native too.
 - **Effort**: `ultra` is plain `max` (or `xhigh` on models without `max`). Fast
   and ultrafast map to Codex's service tiers.
-- **Steering**: a message queued during a turn is steered into it at the next
-  boundary. Each queue ID is sent at most once per turn. When Codex takes
+- **Steering**: an explicit steer goes to Codex immediately. Next-turn messages
+  wait for a tool call. Message-end entries stay with the daemon. Each queue ID is sent at most once per turn. When Codex takes
   a message, running unified exec commands are recorded as backgrounded
   and their eventual exit is recorded separately. Other open tools still
   finish their round before the message joins history.
