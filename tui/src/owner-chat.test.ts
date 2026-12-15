@@ -1938,7 +1938,7 @@ describe("message groups", () => {
     expect(rowOf(messages, "or wait idk")).toBeGreaterThan(rowOf(messages, "I don't like that the chat") + 1);
   });
 
-  test("the agent's messages in succession: one info line, under the last", () => {
+  test("the agent's messages have one blank line between them and one shared info line", () => {
     setSystemTime(new Date(base + 30 * min));
     const state = chatState();
     state.messages.push(
@@ -1949,14 +1949,40 @@ describe("message groups", () => {
     );
     const all = lines(state);
     const first = rowOf(all, "ECO short answers");
-    expect(all[first + 1]).toContain("Office hours at 4:30.");
-    expect(all[first + 2]).toMatch(/^  GPT-6-Astra \| .* \| 9:23am$/);
+    expect(all[first + 1]).toBe("");
+    expect(all[first + 2]).toContain("Office hours at 4:30.");
+    expect(all[first + 3]).toMatch(/^  GPT-6-Astra \| .* \| 9:23am$/);
     expect(all.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(1);
     // Ten minutes apart: each its own info line.
     state.messages.push(sentAt("Reminder: gym.", base + 14 * min));
     const apart = lines(state);
     expect(apart.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(2);
     expect(apart[rowOf(apart, "Reminder: gym.") - 1]).toBe("");
+  });
+
+  test("a new update separates from the previous one across folded work and a cached redraw", () => {
+    setSystemTime(new Date(base + 30 * min));
+    const state = chatState();
+    state.messages.push(said("check it", base), sentAt("First update", base + min));
+    const draw = () => buildMessageLines(state, 100, { reuseArrays: true }).lines.map(line => stripAnsi(line).trimEnd());
+    draw();
+    state.messages.push(quiet(base + 2 * min), sentAt("Next update", base + 3 * min));
+    const rows = draw();
+    const first = rowOf(rows, "First update");
+    expect(rows.slice(first, first + 3)).toEqual(["  First update", "", "  Next update"]);
+    expect(draw()).toEqual(rows);
+    expect(rows.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(1);
+  });
+
+  test("a final reply has one gap after a sent update and none between its own blocks", () => {
+    const state = chatState();
+    state.messages.push(said("check it", base), sentAt("Checking", base + min), {
+      role: "assistant", metadata: meta(base + 2 * min, { ownerReply: true }),
+      blocks: [{ type: "text", text: "Result" }, { type: "text", text: "Details" }],
+    });
+    const rows = lines(state);
+    const first = rowOf(rows, "Checking");
+    expect(rows.slice(first, first + 4)).toEqual(["  Checking", "", "  Result", "  Details"]);
   });
 
   test("a reply quote, an error row, the other side or another day starts a new group", () => {
@@ -2012,13 +2038,13 @@ describe("message groups", () => {
     const all = lines(state);
     const first = rowOf(all, "Yes, it expired");
     expect(all[first - 1]).toMatch(/^\s*▎ openai is logged out on your side\?$/);
-    expect(all.slice(first + 1, first + 3)).toEqual(["  It's a device-code login, no QR.", "  Enter WXYZ-1234 on your phone."]);
+    expect(all.slice(first + 1, first + 5)).toEqual(["", "  It's a device-code login, no QR.", "", "  Enter WXYZ-1234 on your phone."]);
     expect(all.filter(row => row.includes("▎ openai is logged out"))).toHaveLength(1);
     // The reply to the other message opens its own group with its quote.
     const other = rowOf(all, "The dentist is Thursday");
     expect(all[other - 1]).toMatch(/^\s*▎ is the dentist booked\?$/);
     expect(all.filter(row => row.includes("GPT-6-Astra"))).toHaveLength(2);
-    expect(all[first + 3]).toMatch(/^  GPT-6-Astra \| /);
+    expect(all[first + 5]).toMatch(/^  GPT-6-Astra \| /);
 
     // His own replies in a row to one message: one quote too.
     const his = chatState();

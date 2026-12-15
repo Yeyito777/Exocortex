@@ -606,8 +606,8 @@ export interface ChatGroups {
  * off (one quote over a run of replies to one message); a bubble with a
  * line under it (a relay's source, `sending…`) is a group of one; an error or
  * notice row ends one, as does his message from another channel even when the
- * chat folds it away. Inside a group no blank row parts the messages, and of
- * the agent's only the last keeps its info line.
+ * chat folds it away. Owner bubbles stack directly. Agent messages keep a
+ * blank row between them and share the final info line.
  */
 export function chatGroups(
   messages: readonly Message[],
@@ -1202,14 +1202,21 @@ export function buildMessageLines(
     pushRows(rendered, col, row => rendered.rowImages[row], rendered.hits);
   };
 
+  const pushAgentMargin = (msg: Message) => {
+    // An inline image occupies its rows even when the terminal cells are blank.
+    if (lines.length && ((chatView && lineAnchors.at(-1)?.images) || !isVisuallyBlankLine(lines.at(-1)!))) {
+      pushLine("", msg, "sent_margin_top");
+    }
+  };
+
   /**
    * A message the agent sent the owner (send_user_message): its text as the
    * agent's, the files sent with it, and one dim row with when it was sent and
    * whether it also went to his phone. Every view shows it.
    */
-  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null, grouped: { prev: boolean; next: boolean; repeatsQuote?: boolean } = { prev: false, next: false }) => {
+  const pushSentMessage = (msg: Extract<Message, { role: "system" }>, workStartedAt: () => number | null, grouped: { next: boolean; repeatsQuote?: boolean }) => {
     const start = lines.length;
-    if (!grouped.prev && lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushLine("", msg, "sent_margin_top");
+    pushAgentMargin(msg);
     const contentStart = lines.length;
     const quote = msg.metadata?.sent?.replyTo;
     // A run of replies to one message in a group shows its quote once, on the first.
@@ -1649,7 +1656,7 @@ export function buildMessageLines(
       pushMessageBound(msg.role, start, contentStart, contentEnd);
     } else if (msg.role === "assistant") {
       // AI messages: content blocks, then metadata
-      const contentStart = lines.length;
+      let contentStart = lines.length;
       const assistantPlan = messagePlan?.kind === "assistant" ? messagePlan : null;
       if (messages[messageIndex - 1]?.role !== "assistant") segmentShown = false;
       msg.blocks.forEach((block, blockIndex) => {
@@ -1657,7 +1664,14 @@ export function buildMessageLines(
         // A split reply can reveal the calls between its two parts in
         // Messages. Chat keeps just the reply, even on a partial page.
         if (chatView && (block.type === "tool_call" || block.type === "tool_result")) return;
-        pushBlock(block, "assistant_block", renderAssistantBlock(block, foldsCalls && msg !== durableSleepAssistant));
+        const rendered = renderAssistantBlock(block, foldsCalls && msg !== durableSleepAssistant);
+        // A reply can follow a sent update in the same group. Separate only
+        // its first visible block, keeping fragments of one reply together.
+        if (!segmentShown && lines.length === start && joinsPrev(messageIndex) && rendered.lines.length) {
+          pushAgentMargin(msg);
+          contentStart = lines.length;
+        }
+        pushBlock(block, "assistant_block", rendered);
       });
       segmentImages.push(...attachedImages(msg.blocks));
       if (lines.length > contentStart) segmentShown = true;
@@ -1703,7 +1717,7 @@ export function buildMessageLines(
         const start = sentWorkStartedAt(stored, storedIndex(messageIndex));
         const since = ownerWaitingSince(stored, storedIndex(messageIndex));
         return start === null ? since : since === null ? start : Math.max(start, since);
-      }, { prev: joinsPrev(messageIndex), next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
+      }, { next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
       // A chip under the message it reacts to, never a row of its own.
       pushMessageBound(msg.role, start, start, lines.length);
@@ -1876,7 +1890,7 @@ export function buildMessageLines(
       const start = sentWorkStartedAt(stored, item.index);
       const since = ownerWaitingSince(stored, item.index);
       return start === null ? since : since === null ? start : Math.max(start, since);
-    }, groups?.queued[index] ?? { prev: false, next: false });
+    }, groups?.queued[index] ?? { next: false });
     pendingDay = null;
   });
   // Currently streaming AI message — no margins. The chat view shows a reply on

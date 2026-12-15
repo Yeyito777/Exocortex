@@ -300,9 +300,10 @@ Four depths, each a superset of the one before:
   `yesterday 9:12pm` on their rows.
 - Chat view, message groups (Discord's): consecutive messages from the same
   side, each within 7 minutes of the one before (`CHAT_GROUP_WINDOW_MS`) on
-  the same local day, stand with no blank row between them. His bubbles
-  stack, each with its own background (a steered or queued one too); on the
-  agent's side only the group's last message carries the info line. A day
+  the same local day, form a group. His bubbles stack directly, each with
+  its own background, including steered and queued messages. The agent’s
+  messages have one blank row between them and only the last carries the
+  group’s info line. A day
   divider, a message with a reply quote (it opens a group, unless it quotes
   the same message as the member before it: then it joins and leaves its
   quote off, so a run of replies to one message shows the quote once, on the
