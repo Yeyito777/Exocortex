@@ -140,7 +140,18 @@ export class TerminalClipboardClient {
       return true;
     }
 
-    const packet = parseClipboardPacket(sequence);
+    if (!sequence.startsWith(OSC_5522_PREFIX)) return false;
+    // A dropped terminator joins the truncated frame to the next one.
+    // Base64 cannot contain ESC. Only a new offer can safely resume here.
+    const next = sequence.lastIndexOf(OSC_5522_PREFIX);
+    const packet = parseClipboardPacket(sequence.slice(next));
+    if (next > 0) {
+      this.dispose();
+      if (packet?.metadata.status !== "OK" || !packet.metadata.pw) {
+        this.fail("Terminal clipboard transfer was interrupted. Please paste again.");
+        return true;
+      }
+    }
     if (!packet) return false;
     if (packet.metadata.type !== "read") return true;
     this.handleReadPacket(packet);
@@ -157,6 +168,12 @@ export class TerminalClipboardClient {
     const status = packet.metadata.status;
     if (!status) return;
 
+    // A fresh paste event carries its own one-use password. If the
+    // previous reply lost DONE, never commit its partial bytes as the
+    // new offer's image or ignore the retry until the ten-second timeout.
+    if (status === "OK" && packet.metadata.pw && packet.metadata.pw !== this.transfer?.offer.password) {
+      this.transfer = null;
+    }
     if (this.transfer) {
       this.handleDataTransferPacket(packet, status);
       return;

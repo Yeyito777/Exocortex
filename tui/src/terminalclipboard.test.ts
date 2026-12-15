@@ -253,6 +253,50 @@ describe("OSC 5522 clipboard client", () => {
 });
 
 describe("terminal control stream framing", () => {
+  test("a new paste recovers from a large image transfer cut off mid-packet or before DONE", () => {
+    for (const partial of [false, true]) {
+      const keys: string[] = [];
+      const images: string[] = [];
+      const errors: string[] = [];
+      const client = new TerminalClipboardClient({
+        write() {}, onImage: image => images.push(image.base64), onText() {},
+        onError: error => errors.push(error),
+      });
+      const input = new TerminalControlBuffer(data => keys.push(data), seq => client.handleControlSequence(seq));
+      const start = packet("type=read:status=OK");
+      const data = (bytes: Buffer) => packet(`type=read:status=DATA:mime=${b64("image/png")}`, b64(bytes));
+      const chunk = data(Buffer.alloc(4096, 0x80));
+      input.feed(pasteOffer("image/png").join("") + start);
+      for (let i = 0; i < 256; i++) input.feed(chunk);
+      if (partial) input.feed(chunk.slice(0, 1000));
+      const next = Buffer.from("next image");
+      const retry = pasteOffer("image/png", b64("new-token")).join("") + start
+        + data(next) + packet("type=read:status=DONE") + "typing";
+      for (const char of retry) input.feed(char);
+      input.dispose();
+      client.dispose();
+      expect(keys.join("")).toBe("typing");
+      expect(images).toEqual([b64(next)]);
+      expect(errors).toEqual([]);
+    }
+  });
+
+  test("a missing image packet terminator never attaches a partial image", () => {
+    const errors: string[] = [];
+    const images: unknown[] = [];
+    const client = new TerminalClipboardClient({
+      write() {}, onImage: image => images.push(image), onText() {}, onError: error => errors.push(error),
+    });
+    const input = new TerminalControlBuffer(() => {}, seq => client.handleControlSequence(seq));
+    const data = packet(`type=read:status=DATA:mime=${b64("image/png")}`, b64("bytes"));
+    input.feed(pasteOffer("image/png").join("") + packet("type=read:status=OK") + data);
+    input.feed(data.slice(0, -ST.length) + packet("type=read:status=DONE"));
+    expect(images).toEqual([]);
+    expect(errors[0]).toContain("interrupted");
+    input.dispose();
+    client.dispose();
+  });
+
   test("extracts an OSC response fragmented at every byte boundary", () => {
     const input: string[] = [];
     const controls: string[] = [];
