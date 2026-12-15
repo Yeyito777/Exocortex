@@ -76,14 +76,18 @@ export function connectionWaitSpinnerText(startedAt: number, now = Date.now()): 
   return `${COMPACTION_SPINNER_FRAMES[frameIndex % COMPACTION_SPINNER_FRAMES.length]} Waiting for connection… ${formatDuration(elapsed)}`;
 }
 
-/** Briefly hide automatic paging above a readable chat. */
+/** Briefly hide automatic paging above a short, readable chat. */
 export const CHAT_HISTORY_LOADING_DELAY_MS = 500;
 
 export function showOlderHistoryProgress(state: RenderState, now = Date.now()): boolean {
-  return state.historyLoadingOlder && (
-    state.pendingHistoryNavigation !== null || state.scrollOffset > 0 || !chatViewActive(state)
-    || now - (state.historyLoadingStartedAt ?? now) >= CHAT_HISTORY_LOADING_DELAY_MS
-  );
+  if (!state.historyLoadingOlder) return false;
+  if (state.pendingHistoryNavigation !== null || !chatViewActive(state)) return true;
+  // Inserting an offscreen row looks like new output to scroll pinning.
+  // Wait until the reader reaches the edge, then keep the row until the
+  // page replaces it so scrolling back down doesn't shift the text either.
+  if (state.historyLineAnchors[0]?.segment === "history_loading") return true;
+  if (state.layout.totalLines > state.layout.messageAreaHeight + state.scrollOffset) return false;
+  return state.scrollOffset > 0 || now - (state.historyLoadingStartedAt ?? now) >= CHAT_HISTORY_LOADING_DELAY_MS;
 }
 
 export function historyLoadingSpinnerText(startedAt: number, now = Date.now()): string {

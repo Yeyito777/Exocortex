@@ -1,6 +1,8 @@
 import { formatDividerDate } from "./metadata";
 import { describe, expect, test } from "bun:test";
-import { render } from "./render";
+import { advanceDeferredHistoryRender, render } from "./render";
+import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
+import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";
 import type { Message, MessageMetadata } from "./messages";
 import { handleEvent, type DaemonActions } from "./events";
@@ -43,6 +45,87 @@ function chat(ownerChat = true): RenderState {
 }
 
 const older = (): Message[] => Array.from({ length: 12 }, (_, i) => [user(`older question ${i}`), reply(`older answer ${i}`, true)]).flat();
+
+describe("scrolling through chat pages", () => {
+  function openLongChat() {
+    const state = chat();
+    state.messages = [...older(), ...older(), ...older()];
+    state.historyHasOlder = true;
+    state.historyStartIndex = 80;
+    renderSilently(state);
+    return state;
+  }
+
+  function bufferedChat() {
+    const state = openLongChat();
+    for (let i = 0; i < 8 && advanceDeferredHistoryRender(state); i++) renderSilently(state);
+    expect(state.deferredHistoryRender?.complete).toBe(true);
+    return state;
+  }
+
+  test("scrolling before the opening layout finishes keeps the same rows as it fills in", () => {
+    const state = openLongChat();
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    scrollBy(state, 3);
+    renderSilently(state);
+    const before = visibleRows(state);
+    if (advanceDeferredHistoryRender(state)) renderSilently(state);
+    expect(state.deferredHistoryRender?.complete).toBe(true);
+    expect(state.scrollOffset).toBe(3);
+    expect(visibleRows(state)).toEqual(before);
+  });
+
+  test("requests history with two screens left, then chains through quiet work", () => {
+    const state = bufferedChat();
+    const height = state.layout.messageAreaHeight;
+    scrollBy(state, state.layout.totalLines - 3 * height - 1);
+    expect(olderHistoryDue(state)).toBe(false);
+    scrollBy(state, 1);
+    expect(olderHistoryDue(state)).toBe(true);
+    beginOlderHistoryLoad(state, 15);
+    state.historyLoadingRequestId = "quiet";
+    scrollBy(state, 3);
+    renderSilently(state);
+    expect(olderHistoryDue(state)).toBe(false);
+    const before = visibleRows(state);
+    handleEvent({
+      type: "conversation_history_loaded", reqId: "quiet", convId: state.convId!, requestSource: "viewport",
+      entries: [{ type: "ai", blocks: [{ type: "text", text: "quiet" }], metadata: meta(1, { ownerReply: false }) }],
+      historyStartIndex: 79, historyEndIndex: 80, historyStartUserIndex: 40, historyTotalEntries: 152, hasOlderHistory: true,
+    }, state, daemon);
+    renderSilently(state);
+    expect(visibleRows(state)).toEqual(before);
+    expect(olderHistoryDue(state)).toBe(true);
+    beginOlderHistoryLoad(state, 15);
+    state.historyLoadingRequestId = "visible";
+    handleEvent({
+      type: "conversation_history_loaded", reqId: "visible", convId: state.convId!, requestSource: "viewport",
+      entries: Array.from({ length: 8 }, (_, i) => ({ type: "user" as const, text: `earlier ${i}` })),
+      historyStartIndex: 71, historyEndIndex: 79, historyStartUserIndex: 32, historyTotalEntries: 152, hasOlderHistory: true,
+    }, state, daemon);
+    renderSilently(state);
+    expect(visibleRows(state)).toEqual(before);
+    expect(olderHistoryDue(state)).toBe(false);
+  });
+
+  test("a slow offscreen fetch leaves the viewport and cached rows alone until the edge", () => {
+    const state = bufferedChat();
+    scrollBy(state, state.layout.totalLines - state.layout.messageAreaHeight - 6);
+    renderSilently(state);
+    const before = visibleRows(state);
+    const lines = state.historyLines;
+    const offset = state.scrollOffset;
+    beginOlderHistoryLoad(state, 15);
+    state.historyLoadingStartedAt = Date.now() - 2000;
+    renderSilently(state);
+    expect(state.scrollOffset).toBe(offset);
+    expect(visibleRows(state)).toEqual(before);
+    expect(state.historyLines).toBe(lines);
+    scrollToTop(state);
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBe(0);
+  });
+});
 
 describe("opening a chat", () => {
   test("a short newest window sits above the prompt and stays put while older pages come in", () => {

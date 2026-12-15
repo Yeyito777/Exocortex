@@ -146,7 +146,7 @@ function historyLoadingFrame(state: RenderState, result: BuildMessageLinesResult
   // Reuse a readable chat during silent paging. Navigation must break that
   // cache immediately, even within the same spinner frame.
   const onlySpinner = result.lines.length === 1 && result.lineAnchors[0]?.segment === "history_loading";
-  if (!onlySpinner && !showOlderHistoryProgress(state, now)) return -1;
+  if (result.lines.length > 0 && !onlySpinner && !showOlderHistoryProgress(state, now)) return null;
   return Math.max(0, Math.floor((now - (state.historyLoadingStartedAt ?? now)) / HISTORY_LOADING_FRAME_INTERVAL_MS));
 }
 
@@ -368,6 +368,12 @@ export function hasDeferredHistoryRenderWork(state: RenderState): boolean {
 export function advanceDeferredHistoryRender(state: RenderState): boolean {
   const deferred = state.deferredHistoryRender;
   if (!deferred || deferred.complete || deferred.convId !== state.convId) return false;
+  // A scroll forces the next build to finish the suffix. Leave its current
+  // start intact until render can distinguish that prepend from new output.
+  if (state.scrollOffset > 0) {
+    historyRenderCache.delete(state);
+    return true;
+  }
   // Each step rebuilds the rows it includes, so grow the suffix geometrically:
   // one turn per step made extending to a long loaded history quadratic.
   let includedTurns = 0;
@@ -1914,6 +1920,8 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const taskLayout = layoutSidePanels(state, chatW, messageAreaHeight);
   const historyWidth = taskLayout.historyWidth;
   const deferredTargetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
+  const scrolledSuffix = state.scrollOffset > 0 && hasDeferredHistoryRenderWork(state)
+    && state.deferredHistoryRender?.width === chatW;
   const { lines: allLines, messageBounds, wrapContinuation, wrapJoiners, copyLines, lineAnchors, revision: historyRevision } = getHistoryRender(
     state,
     chatW,
@@ -1936,7 +1944,11 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const prevTotal = state.layout.totalLines;
   const previousScrollOffset = state.scrollOffset;
   const unpinnedScrollOffset = state.scrollOffset;
-  state.scrollOffset = pinBottomRelativeScrollOffset(state.scrollOffset, prevTotal, totalLines);
+  // Finishing the opening suffix adds rows above the reader. Its bottom
+  // offset already points to the requested row, even on the first wheel tick.
+  if (!scrolledSuffix || hasDeferredHistoryRenderWork(state)) {
+    state.scrollOffset = pinBottomRelativeScrollOffset(state.scrollOffset, prevTotal, totalLines);
+  }
   const scrollPinDelta = state.scrollOffset - unpinnedScrollOffset;
 
   // Cache layout for scroll and mouse functions

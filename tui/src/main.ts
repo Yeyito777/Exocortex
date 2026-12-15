@@ -56,7 +56,7 @@ import { expandMacros, macroEnvironmentForState } from "./macros";
 import { applyInlineCommands, type InlineCommandApplication } from "./inlineeffort";
 import { resolveSlashShorthands } from "./slashsearch";
 import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, render, invalidateHistoryRenderCache } from "./render";
-import { preserveViewportAcrossResize } from "./chatscroll";
+import { getViewStart, preserveViewportAcrossResize } from "./chatscroll";
 import { holdFrames, invalidateFrame, releaseFrames, scrollRegionsEnabled } from "./frame";
 import {
   SMOOTH_SCROLL_FRAME_MS, SMOOTH_SCROLL_OFF, SMOOTH_SCROLL_ON, SMOOTH_SCROLL_QUERY,
@@ -599,7 +599,7 @@ function resetStreamTick(): void {
   // The model ladder's top-bar animation (Shift+Up/Down) rides this tick too.
   const ladderDelay = modelLadderFrameDelay(state);
   if (state.sshConnecting || state.contextCompactionStartedAt != null || state.connectionWaitStartedAt != null
-      || state.historyLoadingOlder
+      || (state.historyLoadingOlder && getViewStart(state) === 0)
       || isActiveConversationLoading(state)
       || workingRowVisible(state)) {
     streamTickTimer = setTimeout(() => scheduleRender(0), Math.min(80, ladderDelay ?? 80));

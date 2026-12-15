@@ -166,10 +166,11 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   // A saved position in older pages than were opened: fetch them before the first paint.
   if (conversationScrollRestoreMissingTurns(state) > 0) return true;
   if (!hasHistoryLayout(state)) return false;
-  // A byte-limited chat may cover the screen with a modest buffer. Save
-  // the extra round trip until the reader actually starts scrolling.
-  const bottomChat = state.scrollOffset === 0 && chatViewActive(state);
-  const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight / (bottomChat ? 4 : 2)));
+  // Keep bottom-pinned opens cheap. Once scrolling, allow time for several
+  // round trips: a chat page can consist entirely of hidden work. Count
+  // visible rows so those pages keep the next request due.
+  const screens = chatViewActive(state) ? (state.scrollOffset > 0 ? 2 : 0.25) : 0.5;
+  const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight * screens));
   return getViewStart(state) - openingWindowLeadRows(state) <= thresholdRows;
 }
 
