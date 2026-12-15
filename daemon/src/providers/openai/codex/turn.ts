@@ -19,7 +19,7 @@ import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachmen
 import { AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
-import { codexFingerprint, codexHistoryItems, planCodexPrompt, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
+import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
 import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
@@ -146,20 +146,21 @@ function scheduleUnload(server: CodexAppServer, threadId: string): void {
 }
 
 interface ThreadChoice {
+  fingerprint: string;
   threadId: string;
   pending: ApiMessage[];
   resumed: boolean;
 }
 
-async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], fingerprint: string): Promise<ThreadChoice> {
-  const plan = planCodexPrompt(messages, cwd, fingerprint);
+async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null): Promise<ThreadChoice> {
+  const plan = planCodexThread(messages, cwd, system, tools, scope);
   if (plan.resume) {
-    const threadId = plan.resume.threadId;
-    if (server.loadedThreads.has(threadId)) return { threadId, pending: plan.pending, resumed: true };
+    const { threadId, fingerprint } = plan.resume;
+    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, pending: plan.pending, resumed: true };
     try {
       await server.request("thread/resume", { threadId, model, ...threadSettings(cwd), excludeTurns: true });
       server.loadedThreads.add(threadId);
-      return { threadId, pending: plan.pending, resumed: true };
+      return { threadId, fingerprint, pending: plan.pending, resumed: true };
     } catch (error) {
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
@@ -175,7 +176,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const threadId = (started.thread as Json | undefined)?.id;
   if (typeof threadId !== "string") throw new Error("Codex started no thread.");
   server.loadedThreads.add(threadId);
-  return { threadId, pending: messages, resumed: false };
+  return { threadId, fingerprint: plan.fingerprint, pending: messages, resumed: false };
 }
 
 async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
@@ -222,11 +223,10 @@ async function runTurn(
   const cwd = options.workingDirectory ?? process.cwd();
   const system = options.system ?? "";
   const tools = hostToolDefs(options.tools);
-  const fingerprint = codexFingerprint(system, tools, auth.threadScope);
   const server = await getCodexServer(auth.auth, auth.refresher);
   if (signal?.aborted) throw createAbortError();
-  const choice = await openThread(server, messages, model, cwd, system, tools, fingerprint);
-  const { threadId } = choice;
+  const choice = await openThread(server, messages, model, cwd, system, tools, auth.threadScope);
+  const { threadId, fingerprint } = choice;
   clearTimeout(idleTimers.get(threadId));
   const { history, input } = splitCodexPending(choice.pending);
   await injectHistory(server, threadId, history);

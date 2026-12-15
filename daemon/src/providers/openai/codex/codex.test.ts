@@ -14,7 +14,7 @@ import "../../catalog";
 import { codexHandlesRequest } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
-import { codexFingerprint, codexHistoryItems, planCodexPrompt, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
+import { codexFingerprint, codexHistoryItems, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
@@ -339,6 +339,33 @@ describe("Codex turns on the app-server", () => {
     await runCodexTurn("conv-gpt", history, "gpt-6.3-astra", turnCallbacks([]), options, chatgpt("at-2"));
     expect(requests().filter(r => r.method === "account/login/start").map(r => r.params.type)).toEqual(["chatgptAuthTokens", "apiKey", "chatgptAuthTokens"]);
   }, 15_000);
+
+  test("Persistent resumes a compacted pre-upgrade thread without replaying its history", async () => {
+    useFakeServer();
+    const defs = (levels: string[]) => [...toolDefs, {
+      name: "exo", description: "Delegate", input_schema: {
+        properties: { args: { properties: { effort: { enum: levels } } } },
+      },
+    }];
+    const scope = "chatgpt:one";
+    const fingerprint = codexFingerprint("original", defs(["high", "ultra"]), scope);
+    const tools = defs(["high", "ultra", "persistent"]);
+    const messages: ApiMessage[] = [
+      { role: "assistant", content: "earlier", providerData: { codex: { threadId: "existing", mark: "m1", cwd, fingerprint } } },
+      { role: "user", content: "go" },
+    ];
+    setThreadHead("existing", "m1");
+    expect(planCodexThread(messages, cwd, "changed", tools, scope).resume).toBeNull();
+    expect(planCodexThread(messages, cwd, "original", tools, "chatgpt:two").resume).toBeNull();
+    expect(planCodexThread(messages, cwd, "original", defs(["high", "persistent"]), scope).resume).toBeNull();
+    const result = await runCodexTurn("conv-p", messages, "gpt-6.3-astra", turnCallbacks([]), {
+      tools, system: "original", workingDirectory: cwd, toolExecutor: executor, effort: "persistent",
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null, threadScope: scope });
+    expect(requests().find(r => r.method === "turn/start")?.params).toMatchObject({ threadId: "existing", effort: "persistent" });
+    expect(requests().some(r => r.method === "thread/inject_items" || r.method === "thread/start")).toBe(false);
+    expect(result.transcriptMessages?.at(-1)?.providerData?.codex?.fingerprint).toBe(fingerprint);
+    expect(tools).toEqual(defs(["high", "ultra", "persistent"]));
+  });
 
   test("a new thread gets earlier history injected, and a failed resume falls back to a new thread", async () => {
     useFakeServer();

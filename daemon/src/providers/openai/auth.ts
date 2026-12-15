@@ -836,6 +836,13 @@ export function getChatGPTAccountScope(): string | null {
   return accountScopeForKey(stored ? getAccountKey(stored) : null);
 }
 
+/** Estimate thread reuse before sign-in. The actual turn rechecks the verified login. */
+export function currentCodexThreadScope(): string | null {
+  if (currentOpenAILoginKind() !== "chatgpt") return null;
+  const id = loadStoredAuth()?.accountId;
+  return id ? `chatgpt:${id}` : null;
+}
+
 /** Non-secret stable account identity suitable for persisted replay scoping. */
 export function getCurrentAccountScope(): string | null {
   return accountScopeForKey(getCurrentAccountKey());

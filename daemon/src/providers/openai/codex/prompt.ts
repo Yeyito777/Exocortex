@@ -110,6 +110,34 @@ export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint
 }
 
 /**
+ * The addition of "persistent" to exo.args.effort must not invalidate every
+ * previously compacted Codex thread. Those threads retain their narrower
+ * delegation menu. Require an exact hash of that schema, including all other
+ * tools, instructions and account scope. New threads always use today's schema.
+ */
+export function planCodexThread(
+  messages: ApiMessage[], cwd: string, system: string, tools: readonly ToolDef[], scope?: string | null,
+): CodexPromptPlan & { fingerprint: string } {
+  const fingerprint = codexFingerprint(system, tools, scope);
+  const plan = planCodexPrompt(messages, cwd);
+  if (!plan.resume || plan.resume.fingerprint === fingerprint) return { ...plan, fingerprint };
+  const exo = tools.find(tool => tool.name === "exo");
+  if (exo) {
+    const previous = structuredClone(exo);
+    const schema = previous.input_schema as {
+      properties?: { args?: { properties?: { effort?: { enum?: string[] } } } };
+    };
+    const efforts = schema.properties?.args?.properties?.effort?.enum;
+    if (Array.isArray(efforts) && efforts.at(-1) === "persistent") {
+      efforts.pop();
+      const oldTools = tools.map(tool => tool === exo ? previous : tool);
+      if (plan.resume.fingerprint === codexFingerprint(system, oldTools, scope)) return { ...plan, fingerprint };
+    }
+  }
+  return { resume: null, pending: messages, fingerprint };
+}
+
+/**
  * History a new thread has not seen, as Responses items. Reasoning items are
  * dropped (encrypted for the request that made them, and only a cache aid);
  * OpenAI-native compaction checkpoints stay, since the thread runs on the

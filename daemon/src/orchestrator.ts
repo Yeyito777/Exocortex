@@ -14,7 +14,8 @@ import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentRe
 import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
-import { planCodexPrompt } from "./providers/openai/codex/prompt";
+import { hostToolDefs } from "./providers/anthropic/host-tools";
+import { planCodexThread } from "./providers/openai/codex/prompt";
 import { geminiUsageAvailability } from "./providers/gemini/usage";
 import { isDeepStrictEqual } from "node:util";
 import { prepareArchiveHashes } from "./conversation-loader";
@@ -53,7 +54,7 @@ import {
   shouldAutoCompact,
   type CompactionReason,
 } from "./context-compaction";
-import { getCurrentAccountScope as getCurrentOpenAIAccountScope } from "./providers/openai/auth";
+import { currentCodexThreadScope, getCurrentAccountScope as getCurrentOpenAIAccountScope } from "./providers/openai/auth";
 import { buildCodexWindowId } from "./providers/openai/identity";
 import { resolveToolCallPresentation } from "./helper-tool-manifest";
 import { chronoCallPresentation } from "./tools/chrono";
@@ -2145,7 +2146,7 @@ async function orchestrateAdmittedAssistantTurn(
       : conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory).pending
       : conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory).pending
       : conv.provider === "openai" && runsOwnAgentLoop("openai") && !requestSurface.claudeCodeApp && !getAppRecord(convId)
-        ? planCodexPrompt(apiMessages, workingDirectory).pending
+        ? planCodexThread(apiMessages, workingDirectory, systemPrompt, hostToolDefs(toolDefs), currentCodexThreadScope()).pending
       : null;
     let projectedTokens = estimateContextTokens(claudeCodePrompt ?? apiMessages, conv.provider) + requestOverheadTokens;
     if (!claudeCodePrompt
