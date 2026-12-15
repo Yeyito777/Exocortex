@@ -51,9 +51,10 @@ account's `/backend-api/codex/models` response.
   exposed), **medium** default effort (the bundled `models.json` says low; the
   server wins), low…max + ultra + `persistent`, Responses Lite, low verbosity,
   text/image/audio input. Exocortex shares GPT-6.2's request contract: ultra
-  is sent as plain `max`. `persistent` ("keep working on long-running tasks";
-  the public API omits the effort for it) has no Exocortex effort level and is
-  dropped from the menu rather than mis-mapped.
+  is sent as plain `max`. On the Codex harness, `/effort persistent` passes
+  `persistent` directly to Codex at turn start. The app-server manages the
+  instructions and rolling deadline (24 hours, renewed every 12 hours).
+  The native loop does not offer this mode.
 - Service tiers: Priority (`/fast`) only. **No Ultrafast on Pro 200**, matching
   the public API page ("supports Fast mode but doesn't support Ultrafast").
   Cyber programs: `standard`; Daybreak is unavailable for the model.
@@ -62,8 +63,7 @@ account's `/backend-api/codex/models` response.
   long context above 272K, Fast 2x). No Ultrafast rate.
 - GPT-6.3 Astra is now the latest Astra size, so the `astra` delegation alias
   resolves to it and GPT-6.2 Astra counts as a legacy delegation model.
-- The Codex harness (`codex app-server`, API key only) stays pinned at 0.175.0;
-  it does not use this client version.
+- The [Codex harness](codex-harness.md) separately pins app-server 0.177.3.
 
 ## Daybreak (October 6, 2026)
 

@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { setCodexHarnessForTest } from "./codex/binary";
 import { selectOpenAIModelsForTest } from "./models";
 
 describe("OpenAI model selection", () => {
   test("lists GPT-6.3 Astra as the ChatGPT catalog (client 0.177.3) advertises it", () => {
+    setCodexHarnessForTest(true);
     // Shape of the Pro 200 account's /backend-api/codex/models entry on 2026-12-12.
     const models = selectOpenAIModelsForTest([
       {
@@ -19,9 +21,21 @@ describe("OpenAI model selection", () => {
       id: "gpt-6.3-astra", label: "GPT-6.3-Astra", maxContext: 272_000, defaultEffort: "medium",
       supportsFastMode: true, supportsUltrafastMode: false, supportsDaybreak: false, supportsStandardCyber: true,
     });
-    // "persistent" reasoning has no Exocortex effort level; it is dropped, not mis-mapped.
-    expect(models[0]?.supportedEfforts.map(item => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    setCodexHarnessForTest(null);
+    expect(models[0]?.supportedEfforts.map(item => item.effort)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]);
+    expect(models[1]?.supportedEfforts.some(item => item.effort === "persistent")).toBe(false);
     expect(models[1]).toMatchObject({ id: "gpt-6.2-astra", defaultEffort: "low" });
+  });
+
+  test("native requests cannot select Codex persistent mode", () => {
+    setCodexHarnessForTest(false);
+    try {
+      const [model] = selectOpenAIModelsForTest([{ slug: "gpt-6.3-astra",
+        supported_reasoning_levels: [{ effort: "high" }, { effort: "persistent" }] }]);
+      expect(model?.supportedEfforts.map(item => item.effort)).toEqual(["high"]);
+    } finally {
+      setCodexHarnessForTest(null);
+    }
   });
 
   test("offers GPT-6.1 Sol with Codex limits, efforts, and account-gated Ultrafast", () => {

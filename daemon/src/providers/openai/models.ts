@@ -1,6 +1,7 @@
 import { EFFORT_LEVELS, type EffortLevel, type ModelInfo, type ReasoningEffortInfo } from "@exocortex/shared/messages";
 import { formatModelDisplayName } from "@exocortex/shared/model-display";
 import { DAYBREAK_BASE_MODEL_ID, DAYBREAK_MODEL_ID, isDaybreakModelId } from "@exocortex/shared/daybreak";
+import { usesCodexHarness } from "./codex/binary";
 import { log } from "../../log";
 import { getVerifiedSession } from "./auth";
 import { loadOpenAIApiKey, updateOpenAIApiKeyModels, verifyOpenAIApiKey } from "./api-key";
@@ -47,6 +48,12 @@ const GPT_6_ASTRA_OPENAI_EFFORTS: ReasoningEffortInfo[] = [
   { effort: "ultra", description: "Maximum reasoning with automatic task delegation" },
 ];
 
+function astra63Efforts(): ReasoningEffortInfo[] {
+  return usesCodexHarness()
+    ? [...GPT_6_ASTRA_OPENAI_EFFORTS, { effort: "persistent", description: "Keep working on long-running tasks" }]
+    : GPT_6_ASTRA_OPENAI_EFFORTS;
+}
+
 function fallbackOpenAIModel(
   id: string,
   maxContext = DEFAULT_OPENAI_CONTEXT_TOKENS,
@@ -66,7 +73,7 @@ function fallbackOpenAIModel(
 
 export const FALLBACK_OPENAI_MODELS: ModelInfo[] = [
   // Codex catalog 0.177.3 (2026-12-12): GPT-6.3 Astra defaults to medium effort.
-  fallbackOpenAIModel("gpt-6.3-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "medium"),
+  fallbackOpenAIModel("gpt-6.3-astra", GPT_6_ASTRA_CONTEXT_TOKENS, astra63Efforts(), "medium"),
   // Codex catalog 0.175.0 (2026-12-09): GPT-6.2 (Nov 17) and GPT-6.1 Terra.
   fallbackOpenAIModel("gpt-6.2-astra", GPT_6_ASTRA_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
   fallbackOpenAIModel("gpt-6.2-sol", GPT_6_2_CODEX_CONTEXT_TOKENS, GPT_6_ASTRA_OPENAI_EFFORTS, "low"),
@@ -185,6 +192,7 @@ function preferredDefaultEffort(modelSlug: string, apiDefaultEffort: EffortLevel
 }
 
 function fallbackEffortsForModel(modelSlug: string): ReasoningEffortInfo[] {
+  if (modelSlug === "gpt-6.3-astra") return astra63Efforts();
   if (isAstraLikeOpenAIModel(modelSlug)) return GPT_6_ASTRA_OPENAI_EFFORTS;
   if (modelSlug === "gpt-6.1-sol") return GPT_6_ASTRA_OPENAI_EFFORTS;
   if (modelSlug === "gpt-6-astra") return GPT_6_ASTRA_OPENAI_EFFORTS;
@@ -225,7 +233,8 @@ function toModelInfo(model: OpenAICodexModel): ModelInfo | null {
     ? model.available_access_programs.cyber : [];
   const supportedEfforts = (model.supported_reasoning_levels ?? [])
     .filter((candidate): candidate is { effort: EffortLevel; description?: string } => (
-      typeof candidate.effort === "string" && (EFFORT_LEVELS as readonly string[]).includes(candidate.effort)
+      typeof candidate.effort === "string" && (candidate.effort !== "persistent" || usesCodexHarness())
+      && (EFFORT_LEVELS as readonly string[]).includes(candidate.effort)
     ))
     .map((candidate) => ({
       effort: candidate.effort,

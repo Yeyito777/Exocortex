@@ -1,4 +1,4 @@
-import { isFastMode, type FastMode } from "@exocortex/shared/messages";
+import { EFFORT_LEVELS, isFastMode, type FastMode } from "@exocortex/shared/messages";
 /**
  * Persistent, page-addressable projection of conversation display history.
  *
@@ -197,7 +197,7 @@ function readManifest(id: string): DisplayPageManifest | null {
         || !parsed.source
         || (parsed.provider !== "openai" && parsed.provider !== "anthropic" && parsed.provider !== "gemini" && parsed.provider !== "deepseek" && parsed.provider !== "opencode" && parsed.provider !== "openrouter")
         || typeof parsed.model !== "string"
-        || !["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].includes(String(parsed.effort))
+        || !(EFFORT_LEVELS as readonly string[]).includes(String(parsed.effort))
         || !isFastMode(parsed.fastMode)
         || (parsed.contextTokens !== null && !Number.isFinite(parsed.contextTokens))
         || !Array.isArray(parsed.pinnedEntries)

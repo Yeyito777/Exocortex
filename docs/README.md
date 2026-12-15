@@ -203,7 +203,7 @@ table in step with it.
 | `/model [<provider> [<model>]]` | Show or switch provider/model, e.g. `/model openai gpt-6-sol-daybreak` when the account advertises it |
 | `/default-model [current \| reset \| <provider> <model> <effort> <fast>]` | Show or set the defaults for new conversations |
 | `/trim [messages\|thinking\|toolresults <n>]` | Trim old context; a resumed Claude Code session keeps it, so use `/compact` there |
-| `/effort [level]` | Show or set reasoning effort; also a prompt modifier |
+| `/effort [level]` | Show or set reasoning effort. Also works inline. [Persistent](codex-models.md) is available on supported OpenAI models using the Codex harness. |
 | `/fast [on\|off]` / `/ultrafast [on\|off]` | Toggle OpenAI's fast or ultrafast tier; also prompt modifiers |
 | `/queue [conversation\|folder\|duration]` | In a message or before `/replay`/`/compact`: send once the scope is idle or the delay passes |
 | `/goal [pause\|resume\|complete\|clear\|max-time <duration>] [objective]` | Set or manage a persistent goal ([Goals](goals.md)) |

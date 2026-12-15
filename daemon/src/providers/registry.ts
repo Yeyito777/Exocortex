@@ -175,6 +175,7 @@ export function getDefaultEffort(providerId: ProviderId, model: ModelId): Effort
 export function normalizeEffort(providerId: ProviderId, model: ModelId, effort: EffortLevel | null | undefined): EffortLevel {
   const modelInfo = cachedModel(providerId, model);
   if (modelInfo) return normalizeEffortForModel(modelInfo, effort);
+  if (effort === "persistent") return defaultEffortForModelId(providerId, model);
   return effort ?? defaultEffortForModelId(providerId, model);
 }
 

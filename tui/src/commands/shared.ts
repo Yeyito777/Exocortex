@@ -49,7 +49,7 @@ export function providerModelItems(state: RenderState, provider = state.provider
 }
 
 export function supportedEfforts(state: RenderState, provider = state.provider, model = state.model): ReasoningEffortInfo[] {
-  return getModelInfo(state, provider, model)?.supportedEfforts ?? EFFORT_LEVELS.map((effort) => ({ effort, description: effort }));
+  return getModelInfo(state, provider, model)?.supportedEfforts ?? EFFORT_LEVELS.filter(level => level !== "persistent").map((effort) => ({ effort, description: effort }));
 }
 
 export function defaultEffortFor(state: RenderState, provider = state.provider, model = state.model): EffortLevel {

@@ -54,7 +54,7 @@ export function fastModeServiceTier(mode: FastMode | undefined): "fast" | "ultra
   return mode === "ultrafast" ? "ultrafast" : mode ? "fast" : undefined;
 }
 
-export type EffortLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type EffortLevel = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
 
 /** Reserved top-level folder used for autonomous subagent conversations. */
 export const SUBAGENTS_FOLDER_NAME = "subagents";
@@ -111,7 +111,7 @@ export const DEFAULT_MODEL_BY_PROVIDER = {
 
 // ── Effort ─────────────────────────────────────────────────────────
 
-export const EFFORT_LEVELS: readonly EffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+export const EFFORT_LEVELS: readonly EffortLevel[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
 export const DEFAULT_EFFORT: EffortLevel = "high";
 
 /** Default effort fallback when the app only knows the provider/model ids. */

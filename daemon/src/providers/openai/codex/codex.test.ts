@@ -236,6 +236,7 @@ describe("Codex request routing and settings", () => {
   });
 
   test("Ultra is plain max; fast is priority; errors map to what Exocortex acts on", () => {
+    expect(codexEffort("persistent", "gpt-6.3-astra")).toBe("persistent");
     expect(codexEffort("ultra", "gpt-6.2-astra")).toBe("max");
     expect(codexEffort("max", "gpt-6.2-astra")).toBe("max");
     expect(codexEffort("low", "gpt-6.2-astra")).toBe("low");

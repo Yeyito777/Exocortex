@@ -35,7 +35,7 @@ export function setDaemonConversationDefaults(value: unknown): ConversationDefau
   if (!isKnownModel(provider, model) && !allowsCustomModels(provider)) {
     throw new Error(`Unknown model for provider ${provider}: ${model}`);
   }
-  if (!EFFORT_LEVELS.includes(effort) || (isKnownModel(provider, model) && !supportsEffort(provider, model, effort))) {
+  if (!EFFORT_LEVELS.includes(effort) || ((effort === "persistent" || isKnownModel(provider, model)) && !supportsEffort(provider, model, effort))) {
     throw new Error(`Invalid effort for ${provider}/${model}: ${effort}. Valid: ${getSupportedEfforts(provider, model).map(item => item.effort).join(", ")}`);
   }
   if (!isFastMode(fastMode) || (fastMode && !supportsFastMode(provider, model, fastMode))) {

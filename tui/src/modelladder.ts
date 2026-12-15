@@ -51,7 +51,7 @@ export const MODEL_LADDER: readonly LadderRung[] = [
 ];
 
 const FAMILY_RANK: Record<ClaudeFamily, number> = { haiku: 0, sonnet: 1, opus: 2, fable: 3 };
-const EFFORT_RANK: Record<EffortLevel, number> = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, ultra: 7 };
+const EFFORT_RANK: Record<EffortLevel, number> = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, ultra: 7, persistent: 8 };
 
 /** Presses closer together than this are dropped, so a held key climbs a rung at a time instead of piling up. */
 export const LADDER_MIN_STEP_MS = 110;

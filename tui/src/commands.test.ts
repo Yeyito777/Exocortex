@@ -526,6 +526,26 @@ describe("/default-model command", () => {
   });
 });
 
+test("/effort persistent requires a model advertising it", () => {
+  const state = createInitialState();
+  state.providerRegistry = structuredClone(providers);
+  state.provider = "openai";
+  const astra = state.providerRegistry[0]!.models[0]!;
+  state.model = astra.id = "gpt-6.3-astra";
+  astra.supportedEfforts.push({ effort: "persistent", description: "Keep working" });
+  const menu = () => getCommandArgs(state, "/effort")["/effort"].map(item => item.name);
+  expect(menu()).toContain("persistent");
+  expect(tryCommand("/effort persistent", state)).toEqual({ type: "effort_changed", effort: "persistent" });
+  state.provider = "deepseek";
+  state.model = "deepseek-v4-pro";
+  state.effort = "high";
+  expect(menu()).not.toContain("persistent");
+  expect(tryCommand("/effort persistent", state)).toEqual({ type: "handled" });
+  expect(state.effort).toBe("high");
+  state.model = "custom";
+  expect(menu()).not.toContain("persistent");
+});
+
 describe("/fast command", () => {
   test("enables fast mode for supported providers", () => {
     const state = createInitialState();

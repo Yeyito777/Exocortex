@@ -1430,6 +1430,9 @@ export async function streamMessage(
 ): Promise<StreamResult> {
   // Conversation turns on Codex's own harness (docs/codex-harness.md).
   if (codexHandlesRequest(model, options)) return streamCodexMessage(messages, model, callbacks, options);
+  if (options.effort === "persistent" && options.tracking?.source === "conversation" && !options.compaction) {
+    throw new NonRetryableProviderError("Persistent effort requires a Codex conversation without /proxy. Select another /effort or use the Codex harness.");
+  }
   ({ model, options } = resolveOpenAIRequestSelection(model, options));
   const { signal } = options;
   const turnSession = isOpenAITurnSession(options.turnSession) ? options.turnSession : null;
