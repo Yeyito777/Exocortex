@@ -1,15 +1,8 @@
 /**
  * The model ladder: Shift+Up / Shift+Down step the open conversation one rung
- * up or down
- *
- *   sonnet/medium → opus/high → opus/xhigh → fable/high → fable/xhigh
- *
- * setting model and effort together, as /model and /effort do (set_model with
- * its effort, or set_effort). Family names resolve to the newest model of that
- * family in the provider catalog. A Claude conversation between rungs
- * (opus/xhigh, an older opus) goes to the nearest rung in the pressed
- * direction, ordering by family and then effort: opus/xhigh goes up to
- * fable/high and down to opus/high. Other providers ignore the keys.
+ * up or down. Claude steps through the curated family/effort pairs below.
+ * OpenAI and Gemini step through supported efforts on the latest Astra and
+ * Neon respectively. All three resolve their models from the daemon catalog.
  *
  * While the conversation streams, a model switch waits for the turn to end
  * (the daemon holds it: pendingModel on the summary) and the ladder steps on
@@ -20,7 +13,7 @@
 import type { ConversationSummary, EffortLevel, ModelId, PendingModelSelection, ProviderId } from "./messages";
 import { focusedConversation, getModelInfo, getProviderInfo, isStreaming, type RenderState } from "./state";
 import { applyProviderModelSelection } from "./commands/shared";
-import { normalizeEffortForModel } from "./messages";
+import { EFFORT_LEVELS, normalizeEffortForModel, supportsEffort } from "./messages";
 import { terminalColorLevel } from "./theme";
 import { topbarLadderPalette, topbarModelLabel } from "./topbar";
 import {
@@ -51,7 +44,6 @@ export const MODEL_LADDER: readonly LadderRung[] = [
 ];
 
 const FAMILY_RANK: Record<ClaudeFamily, number> = { haiku: 0, sonnet: 1, opus: 2, fable: 3 };
-const EFFORT_RANK: Record<EffortLevel, number> = { none: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6, ultra: 7, persistent: 8 };
 
 /** Presses closer together than this are dropped, so a held key climbs a rung at a time instead of piling up. */
 export const LADDER_MIN_STEP_MS = 110;
@@ -80,15 +72,39 @@ export function latestFamilyModel(models: readonly ModelId[], family: ClaudeFami
   return best?.id ?? null;
 }
 
-function rungKey(family: ClaudeFamily, effort: EffortLevel): number {
-  return FAMILY_RANK[family] * 100 + EFFORT_RANK[effort];
+const versionOrder = new Intl.Collator("en", { numeric: true });
+
+export function providerLadder(state: RenderState, provider: ProviderId): PendingModelSelection[] {
+  const models = getProviderInfo(state, provider)?.models ?? [];
+  if (provider === "anthropic") {
+    const ids = models.map(model => model.id);
+    return MODEL_LADDER.flatMap(({ family, effort }) => {
+      const model = latestFamilyModel(ids, family);
+      return model ? [{ provider, model, effort }] : [];
+    });
+  }
+  const pattern = provider === "openai" ? /^gpt-\d+(?:\.\d+)*-astra$/
+    : provider === "gemini" ? /^gemini-\d+(?:\.\d+)*-neon$/ : null;
+  if (!pattern) return [];
+  const latest = models.filter(model => pattern.test(model.id))
+    .sort((a, b) => versionOrder.compare(b.id, a.id))[0];
+  if (!latest) return [];
+  return EFFORT_LEVELS.filter(effort => supportsEffort(latest, effort))
+    .map(effort => ({ provider, model: latest.id, effort }));
 }
 
-/** The rung the conversation is on (family and effort; any version of the family), or null. */
-export function ladderRungOf(model: ModelId, effort: EffortLevel): number | null {
+/** On a single-model ladder the current effort sets the starting position,
+ * even when entering from a different model in the same provider. */
+function rungKey({ provider, model, effort }: PendingModelSelection): number | null {
+  const rank = EFFORT_LEVELS.indexOf(effort);
+  if (provider !== "anthropic") return rank;
   const family = claudeFamily(model);
-  if (!family) return null;
-  const index = MODEL_LADDER.findIndex(rung => rung.family === family && rung.effort === effort);
+  return family ? FAMILY_RANK[family] * EFFORT_LEVELS.length + rank : null;
+}
+
+function selectionRung(rungs: PendingModelSelection[], selection: PendingModelSelection): number | null {
+  const key = rungKey(selection);
+  const index = rungs.findIndex(rung => rung.provider === selection.provider && rungKey(rung) === key);
   return index >= 0 ? index : null;
 }
 
@@ -97,20 +113,17 @@ export type LadderStep =
   | { type: "end" }
   | { type: "none" };
 
-/** Where `dir` goes from model/effort: the next rung past it, the end of the ladder, or nothing (not Claude). */
-export function ladderStep(provider: string, model: ModelId, effort: EffortLevel, dir: LadderDirection): LadderStep {
-  if (provider !== "anthropic") return { type: "none" };
-  const family = claudeFamily(model);
-  if (!family) return { type: "none" };
-  const here = rungKey(family, effort);
-  const keys = MODEL_LADDER.map(rung => rungKey(rung.family, rung.effort));
-  if (dir > 0) {
-    const next = keys.findIndex(key => key > here);
-    return next >= 0 ? { type: "rung", rung: next } : { type: "end" };
+/** Find the nearest supported rung in the requested direction. */
+export function ladderStep(rungs: PendingModelSelection[], from: PendingModelSelection, dir: LadderDirection): LadderStep {
+  const here = rungKey(from);
+  if (here === null || !rungs.length) return { type: "none" };
+  for (let i = dir > 0 ? 0 : rungs.length - 1; i >= 0 && i < rungs.length; i += dir) {
+    const key = rungKey(rungs[i]);
+    if (key !== null && (key - here) * dir > 0) return { type: "rung", rung: i };
   }
-  for (let index = keys.length - 1; index >= 0; index--) {
-    if (keys[index] < here) return { type: "rung", rung: index };
-  }
+  // At a limit, a different model can still move onto Astra or Neon.
+  const edge = dir > 0 ? rungs.length - 1 : 0;
+  if (from.provider !== "anthropic" && from.model !== rungs[edge].model) return { type: "rung", rung: edge };
   return { type: "end" };
 }
 
@@ -122,6 +135,7 @@ export interface LadderDaemon {
 
 /** A step on its way to the daemon: what the conversation's summary will say once it lands. */
 interface LadderStepInFlight {
+  provider: ProviderId;
   convId: string;
   model: ModelId;
   effort: EffortLevel;
@@ -129,7 +143,7 @@ interface LadderStepInFlight {
   queued: boolean;
   expiresAt: number;
   /** The selection before this run of presses, restored if the daemon rejects it. */
-  before: { model: ModelId; effort: EffortLevel; fastMode: RenderState["fastMode"] };
+  before: { provider: ProviderId; model: ModelId; effort: EffortLevel; fastMode: RenderState["fastMode"] };
   /** Newest daemon summary held back meanwhile: the truth if the change fails. */
   held: ConversationSummary | null;
 }
@@ -163,7 +177,7 @@ function sameSelection(a: PendingModelSelection | null, b: PendingModelSelection
 export function queuedModel(state: RenderState): PendingModelSelection | null {
   const inFlight = state.modelLadder?.inFlight;
   if (inFlight && inFlight.convId === state.convId) {
-    return inFlight.queued ? { provider: "anthropic", model: inFlight.model, effort: inFlight.effort } : null;
+    return inFlight.queued ? { provider: inFlight.provider, model: inFlight.model, effort: inFlight.effort } : null;
   }
   if (!state.convId) return null;
   return focusedConversation(state)?.pendingModel ?? null;
@@ -174,26 +188,14 @@ export function ladderLabel(state: RenderState, queued = queuedModel(state)): st
   return queued ? topbarModelLabel(state, queued.model, queued.effort, queued.provider) : topbarModelLabel(state);
 }
 
-function ladderSlot(state: RenderState, models: readonly ModelId[], extra: readonly string[]): number {
-  let width = 0;
-  for (const rung of MODEL_LADDER) {
-    const model = latestFamilyModel(models, rung.family);
-    if (model) width = Math.max(width, Array.from(topbarModelLabel(state, model, rung.effort, "anthropic")).length);
-  }
-  for (const label of extra) width = Math.max(width, Array.from(label).length);
-  return width;
-}
-
-function anthropicModels(state: RenderState): ModelId[] {
-  return getProviderInfo(state, "anthropic")?.models.map(model => model.id) ?? [];
-}
-
-function startAnimation(state: RenderState, ladder: ModelLadderState, labels: readonly string[], now: number): LadderAnimation {
+function startAnimation(state: RenderState, ladder: ModelLadderState, rungs: PendingModelSelection[], labels: readonly string[], now: number): LadderAnimation {
   const previous = ladder.anim && ladder.anim.convId === state.convId && !ladderAnimationDone(ladder.anim, now) ? ladder.anim : null;
-  const slot = Math.max(previous?.slot ?? 0, ladderSlot(state, anthropicModels(state), labels));
+  const rungLabels = rungs.map(({ provider, model, effort }) => topbarModelLabel(state, model, effort, provider));
+  const slot = Math.max(previous?.slot ?? 0, ...[...labels, ...rungLabels].map(label => Array.from(label).length));
   const anim: LadderAnimation = previous ?? {
     convId: state.convId,
     slot,
+    rungCount: rungs.length,
     rung: null,
     rungAt: now,
     lastPressAt: now,
@@ -203,6 +205,7 @@ function startAnimation(state: RenderState, ladder: ModelLadderState, labels: re
     waiting: null,
   };
   anim.slot = slot;
+  anim.rungCount = rungs.length;
   anim.lastPressAt = now;
   anim.lastFrameAt = now;
   return anim;
@@ -213,16 +216,13 @@ function ladderState(state: RenderState): ModelLadderState {
   return state.modelLadder;
 }
 
-function selectionRung(selection: PendingModelSelection | null): number | null {
-  return selection && selection.provider === "anthropic" ? ladderRungOf(selection.model, selection.effort) : null;
-}
-
-/** Where the waiting switch sits relative to the running model: up or down the ladder. */
+/** Where the waiting switch sits relative to the running model. */
 function waitingDirection(state: RenderState, queued: PendingModelSelection, fallback: LadderDirection): LadderDirection {
-  const from = state.provider === "anthropic" ? claudeFamily(state.model) : null;
-  const to = queued.provider === "anthropic" ? claudeFamily(queued.model) : null;
-  if (!from || !to) return fallback;
-  const delta = rungKey(to, queued.effort) - rungKey(from, state.effort);
+  if (state.provider !== queued.provider) return fallback;
+  const from = rungKey(state);
+  const to = rungKey(queued);
+  if (from === null || to === null) return fallback;
+  const delta = to - from;
   return delta > 0 ? 1 : delta < 0 ? -1 : fallback;
 }
 
@@ -249,7 +249,8 @@ export function pressModelLadder(
   if (state.sshConnecting) return "ignored";
   const queued = queuedModel(state);
   const from = queued ?? { provider: state.provider, model: state.model, effort: state.effort };
-  const step = ladderStep(from.provider, from.model, from.effort, dir);
+  const rungs = providerLadder(state, from.provider);
+  const step = ladderStep(rungs, from, dir);
   if (step.type === "none") return "ignored";
   const ladder = ladderState(state);
   if (now - ladder.lastPressAt < LADDER_MIN_STEP_MS) return "ignored";
@@ -257,14 +258,14 @@ export function pressModelLadder(
 
   const fromLabel = ladderLabel(state, queued);
   const fromCells = shownCells(state, ladder, fromLabel, !!queued, now);
-  const runningRung = state.provider === "anthropic" ? ladderRungOf(state.model, state.effort) : null;
+  const runningRung = selectionRung(rungs, state);
 
   if (step.type === "end") {
     if (animate) {
-      const anim = startAnimation(state, ladder, [fromLabel], now);
+      const anim = startAnimation(state, ladder, rungs, [fromLabel], now);
       if (!queued) {
         if (anim.rung !== runningRung) anim.rungAt = now;
-        anim.rung = runningRung ?? (dir > 0 ? MODEL_LADDER.length - 1 : 0);
+        anim.rung = runningRung ?? (dir > 0 ? rungs.length - 1 : 0);
       }
       // Holding against the end keeps the meter up without restarting the pulse.
       if (anim.cue?.kind !== "end" || now - anim.cue.startAt >= CUE_MS) anim.cue = { kind: "end", startAt: now, dir };
@@ -273,22 +274,20 @@ export function pressModelLadder(
     return "end";
   }
 
-  const rung = MODEL_LADDER[step.rung];
-  const model = latestFamilyModel(anthropicModels(state), rung.family);
-  if (!model) return "ignored";
-  const effort = normalizeEffortForModel(getModelInfo(state, "anthropic", model), rung.effort);
-  const switchesModel = state.provider !== "anthropic" || model !== state.model;
+  const { provider, model, effort: targetEffort } = rungs[step.rung];
+  const effort = normalizeEffortForModel(getModelInfo(state, provider, model), targetEffort);
+  const switchesModel = state.provider !== provider || model !== state.model;
   const convId = state.convId;
   const waits = !!convId && switchesModel && isStreaming(state);
-  const before = { model: state.model, effort: state.effort, fastMode: state.fastMode };
+  const before = { provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode };
 
   if (convId) {
     if (waits) {
-      daemon.setModel(convId, "anthropic", model, effort);
+      daemon.setModel(convId, provider, model, effort);
     } else if (switchesModel || queued) {
       // Idle: takes effect. Streaming, back to the running model: drops the waiting one.
-      if (switchesModel) applyProviderModelSelection(state, "anthropic", model);
-      daemon.setModel(convId, "anthropic", model, effort);
+      if (switchesModel) applyProviderModelSelection(state, provider, model);
+      daemon.setModel(convId, provider, model, effort);
     } else if (effort !== state.effort) {
       daemon.setEffort(convId, effort);
     }
@@ -296,6 +295,7 @@ export function pressModelLadder(
     const carried = ladder.inFlight?.convId === convId ? ladder.inFlight : null;
     ladder.inFlight = {
       convId,
+      provider,
       model,
       effort,
       queued: waits,
@@ -304,15 +304,15 @@ export function pressModelLadder(
       held: carried?.held ?? null,
     };
   } else {
-    if (switchesModel) applyProviderModelSelection(state, "anthropic", model);
+    if (switchesModel) applyProviderModelSelection(state, provider, model);
     state.effort = effort;
   }
 
-  const nextQueued: PendingModelSelection | null = waits ? { provider: "anthropic", model, effort } : null;
+  const nextQueued: PendingModelSelection | null = waits ? { provider, model, effort } : null;
   const label = ladderLabel(state, nextQueued);
   ladder.shown = { convId, label, queued: nextQueued };
   if (animate) {
-    const anim = startAnimation(state, ladder, [fromLabel, label], now);
+    const anim = startAnimation(state, ladder, rungs, [fromLabel, label], now);
     anim.morph = { from: fromCells, startAt: now, dir };
     anim.cue = null;
     const lit = waits ? runningRung : step.rung;
@@ -341,7 +341,6 @@ export function syncModelLadder(state: RenderState, now = Date.now(), animate = 
   const shown = ls.shown;
   ls.shown = { convId: state.convId, label, queued };
   if (!animate) return;
-  const runningRung = state.provider === "anthropic" ? ladderRungOf(state.model, state.effort) : null;
   if (!shown || shown.convId !== state.convId) {
     // Another conversation is open: show its waiting switch as it stands, at rest.
     if (ls.anim && ls.anim.convId !== state.convId) ls.anim = null;
@@ -355,12 +354,14 @@ export function syncModelLadder(state: RenderState, now = Date.now(), animate = 
   const dir: LadderDirection = queued
     ? waitingDirection(state, queued, 1)
     : shown.queued && ls.anim?.waiting ? (applied ? ls.anim.waiting.dir : (-ls.anim.waiting.dir as LadderDirection)) : 1;
-  const anim = startAnimation(state, ls, [shown.label, label], now);
+  const rungs = providerLadder(state, queued?.provider ?? state.provider);
+  const runningRung = selectionRung(rungs, state);
+  const anim = startAnimation(state, ls, rungs, [shown.label, label], now);
   anim.morph = { from: fromCells, startAt: now, dir };
   anim.cue = null;
   if (anim.rung !== runningRung) anim.rungAt = now;
   anim.rung = runningRung;
-  anim.waiting = queued ? { rung: selectionRung(queued), dir, since: anim.waiting?.since ?? now } : null;
+  anim.waiting = queued ? { rung: selectionRung(rungs, queued), dir, since: anim.waiting?.since ?? now } : null;
   ls.anim = anim;
 }
 
@@ -373,8 +374,8 @@ export function ladderHoldsSummary(state: RenderState, summary: ConversationSumm
   const inFlight = state.modelLadder?.inFlight;
   if (!inFlight || inFlight.convId !== summary.id) return false;
   const waiting = summary.pendingModel;
-  const landed = summary.provider === "anthropic" && summary.model === inFlight.model && summary.effort === inFlight.effort && !waiting;
-  const queuedThere = !!waiting && waiting.provider === "anthropic" && waiting.model === inFlight.model && waiting.effort === inFlight.effort;
+  const landed = summary.provider === inFlight.provider && summary.model === inFlight.model && summary.effort === inFlight.effort && !waiting;
+  const queuedThere = !!waiting && waiting.provider === inFlight.provider && waiting.model === inFlight.model && waiting.effort === inFlight.effort;
   // A queued step can also land outright: the turn ended before it arrived.
   if (now > inFlight.expiresAt || landed || (inFlight.queued && queuedThere)) {
     state.modelLadder!.inFlight = null;
@@ -391,7 +392,7 @@ export function releaseLadderOnError(state: RenderState, convId: string | undefi
   if (!ladder || !inFlight || !convId || inFlight.convId !== convId) return;
   ladder.inFlight = null;
   if (state.convId !== convId) return;
-  const truth = inFlight.held ?? { provider: "anthropic" as const, ...inFlight.before };
+  const truth = inFlight.held ?? inFlight.before;
   if (truth.provider === state.provider) {
     state.model = truth.model;
     state.effort = truth.effort;

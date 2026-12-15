@@ -10,6 +10,8 @@ import {
   MODEL_LADDER,
   latestFamilyModel,
   ladderStep,
+  providerLadder,
+  ladderHoldsSummary,
   modelLadderFrameDelay,
   pressModelLadder,
   queuedModel,
@@ -50,6 +52,18 @@ const OPENAI: ProviderInfo = {
   models: [{ id: "gpt-6-sol", label: "GPT-6-Sol", maxContext: 272_000, supportedEfforts: CLAUDE_EFFORTS, defaultEffort: "high" }],
 };
 
+function effortModel(id: string, efforts: EffortLevel[]) {
+  return { ...claude(id), supportedEfforts: efforts.map(effort => ({ effort, description: effort })) };
+}
+
+const GEMINI: ProviderInfo = {
+  ...OPENAI, id: "gemini", label: "Gemini", defaultModel: "gemini-4-carbon", supportsFastMode: false,
+  models: [
+    effortModel("gemini-4-carbon", ["low", "medium", "high"]),
+    effortModel("gemini-4-neon", ["low", "medium", "high", "xhigh"]),
+  ],
+};
+
 function summary(state: RenderState, patch: Partial<ConversationSummary> = {}): ConversationSummary {
   return {
     id: "conv-1",
@@ -70,9 +84,14 @@ function summary(state: RenderState, patch: Partial<ConversationSummary> = {}): 
   };
 }
 
-function ladderState(model: ModelId = "claude-opus-5-5", effort: EffortLevel = "high", provider: "anthropic" | "openai" = "anthropic"): RenderState {
+function ladderState(model: ModelId = "claude-opus-5-5", effort: EffortLevel = "high", provider: "anthropic" | "openai" | "gemini" = "anthropic"): RenderState {
   const state = createInitialState();
-  state.providerRegistry = [ANTHROPIC, OPENAI];
+  state.providerRegistry = [ANTHROPIC, { ...OPENAI, models: [
+    ...OPENAI.models,
+    effortModel("gpt-6.2-astra", ["low", "high"]),
+    effortModel("gpt-6.3-astra", ["low", "medium", "high", "xhigh", "persistent", "max", "ultra"]),
+    effortModel("gpt-6-astra", ["low", "high"]),
+  ] }, GEMINI];
   state.provider = provider;
   state.hasChosenProvider = true;
   state.model = model;
@@ -97,12 +116,16 @@ function rung(index: number): string {
 }
 
 describe("model ladder steps", () => {
+  const rungs = providerLadder(ladderState(), "anthropic");
+  const claudeStep = (model: ModelId, effort: EffortLevel, dir: 1 | -1) =>
+    ladderStep(rungs, { provider: "anthropic", model, effort }, dir);
+
   test("each rung goes one up and one down", () => {
     const models: Record<string, ModelId> = { haiku: "claude-haiku-5-5", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", fable: "claude-fable-5-2" };
     for (let index = 0; index < MODEL_LADDER.length; index++) {
       const { family, effort } = MODEL_LADDER[index];
-      const up = ladderStep("anthropic", models[family], effort, 1);
-      const down = ladderStep("anthropic", models[family], effort, -1);
+      const up = claudeStep(models[family], effort, 1);
+      const down = claudeStep(models[family], effort, -1);
       expect(up).toEqual(index === MODEL_LADDER.length - 1 ? { type: "end" } : { type: "rung", rung: index + 1 });
       expect(down).toEqual(index === 0 ? { type: "end" } : { type: "rung", rung: index - 1 });
     }
@@ -111,7 +134,7 @@ describe("model ladder steps", () => {
 
   test("between rungs it goes to the nearest rung in the pressed direction", () => {
     const at = (model: ModelId, effort: EffortLevel, dir: 1 | -1) => {
-      const step = ladderStep("anthropic", model, effort, dir);
+      const step = claudeStep(model, effort, dir);
       return step.type === "rung" ? rung(step.rung) : step.type;
     };
     expect(at("claude-opus-5-5", "max", 1)).toBe("fable/high");
@@ -130,9 +153,8 @@ describe("model ladder steps", () => {
     expect(at("claude-opus-5-1", "xhigh", 1)).toBe("fable/high");
   });
 
-  test("non-Claude conversations are not on the ladder", () => {
-    expect(ladderStep("openai", "gpt-6-sol", "high", 1)).toEqual({ type: "none" });
-    expect(ladderStep("anthropic", "some-custom-model", "high", 1)).toEqual({ type: "none" });
+  test("unknown Claude families are off the ladder", () => {
+    expect(claudeStep("some-custom-model", "high", 1)).toEqual({ type: "none" });
   });
 
   test("family names resolve to the newest catalog model", () => {
@@ -180,8 +202,9 @@ describe("pressing Shift+Up / Shift+Down", () => {
     ]);
   });
 
-  test("does nothing on a non-Claude conversation", () => {
+  test("does nothing when the catalog lacks Astra", () => {
     const state = ladderState("gpt-6-sol", "high", "openai");
+    state.providerRegistry = [OPENAI];
     const daemon = recorder();
     expect(pressModelLadder(state, 1, daemon, 1_000, true)).toBe("ignored");
     expect(state.model).toBe("gpt-6-sol");
@@ -206,6 +229,59 @@ describe("pressing Shift+Up / Shift+Down", () => {
     expect([state.model, state.effort]).toEqual(["claude-opus-5-5", "high"]);
     expect(pressModelLadder(state, 1, daemon, 1_000 + LADDER_MIN_STEP_MS, true)).toBe("stepped");
     expect([state.model, state.effort]).toEqual(["claude-opus-5-5", "xhigh"]);
+  });
+});
+
+describe("Astra and Neon effort ladders", () => {
+  test("Codex steps only on the newest Astra in effort order, independent of catalog order", () => {
+    const state = ladderState("gpt-6-sol", "low", "openai");
+    const daemon = recorder();
+    let now = 0;
+    for (const effort of ["medium", "high", "xhigh", "max", "ultra", "persistent"]) {
+      expect(pressModelLadder(state, 1, daemon, now += 200)).toBe("stepped");
+      expect([state.model, state.effort]).toEqual(["gpt-6.3-astra", effort]);
+    }
+    expect(pressModelLadder(state, 1, daemon, now += 200)).toBe("end");
+    expect(stripAnsi(renderTopbar(state, 100, now)).match(/━+/)?.[0]).toBe("━━━━━━━");
+    expect(pressModelLadder(state, -1, daemon, now += 200)).toBe("stepped");
+    expect(daemon.sent[0]).toBe("set_model conv-1 openai/gpt-6.3-astra medium");
+    expect(daemon.sent.slice(1)).toEqual(["high", "xhigh", "max", "ultra", "persistent", "ultra"].map(e => "set_effort conv-1 " + e));
+    expect(ladderHoldsSummary(state, summary(state), now)).toBe(false);
+  });
+
+  test("Gemini drafts can move onto Neon even at the lower limit", () => {
+    const state = ladderState("gemini-4-carbon", "low", "gemini");
+    state.convId = null;
+    const daemon = recorder();
+    expect(pressModelLadder(state, -1, daemon, 1000)).toBe("stepped");
+    expect([state.model, state.effort]).toEqual(["gemini-4-neon", "low"]);
+    expect(pressModelLadder(state, -1, daemon, 1200)).toBe("end");
+    expect(stripAnsi(renderTopbar(state, 100, 1200)).match(/━+/)?.[0]).toBe("━━━━");
+    expect(daemon.sent).toEqual([]);
+  });
+
+  test("a waiting Neon switch stays on Gemini across repeated presses and daemon updates", () => {
+    const state = ladderState("gemini-4-carbon", "high", "gemini");
+    state.pendingAI = createPendingAI(1, state.model);
+    const daemon = recorder();
+    expect(pressModelLadder(state, 1, daemon, 1000)).toBe("queued");
+    expect(pressModelLadder(state, 1, daemon, 1200)).toBe("end");
+    expect(pressModelLadder(state, -1, daemon, 1400)).toBe("queued");
+    const pendingModel = { provider: "gemini", model: "gemini-4-neon", effort: "high" } as const;
+    expect(queuedModel(state)).toEqual(pendingModel);
+    expect(ladderHoldsSummary(state, summary(state, { pendingModel }), 1500)).toBe(false);
+    expect(state.model).toBe("gemini-4-carbon");
+    expect(daemon.sent).toEqual(["set_model conv-1 gemini/gemini-4-neon xhigh", "set_model conv-1 gemini/gemini-4-neon high"]);
+  });
+
+  test("skips unavailable efforts and rolls back a failed OpenAI step", () => {
+    const state = ladderState("gpt-6.2-astra", "low", "openai");
+    state.providerRegistry = [{ ...OPENAI, models: [effortModel("gpt-6.2-astra", ["low", "high"])] }];
+    const daemon = recorder();
+    expect(pressModelLadder(state, 1, daemon)).toBe("stepped");
+    expect(daemon.sent).toEqual(["set_effort conv-1 high"]);
+    handleEvent({ type: "error", convId: "conv-1", message: "Unknown effort" }, state, null as never);
+    expect(state.effort).toBe("low");
   });
 });
 

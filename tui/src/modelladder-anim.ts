@@ -13,9 +13,8 @@
  * comes in letter by letter. Going up, a warm light runs left to right along
  * the label: new letters arrive lit and cool to the normal colour, and
  * unchanged text only catches the light. Going down, a shadow runs right to
- * left and the new letters rise out of the bar, with no light. A five-segment
- * meter beside the
- * label shows the rung as a length (one glyph repeated, lit by colour); the
+ * left and the new letters rise out of the bar, with no light. A meter
+ * beside the label shows the rung as a length (one glyph repeated, lit by colour); the
  * segment gained lights up, the one lost fades, and the meter fades out a
  * second after the last press. When everything has played out the segment is
  * null and the top bar renders exactly as it does without the ladder.
@@ -47,6 +46,7 @@ export interface LadderAnimation {
   convId: string | null;
   /** Cells wide reserved for the label, so its width changes never move the meter. */
   slot: number;
+  rungCount: number;
   /** Rung lit in the meter (null: between rungs). While waiting: the running rung. */
   rung: number | null;
   /** When the lit rung last changed (it flares, then settles). */
@@ -80,7 +80,6 @@ export interface LadderAnimation {
 
 /** One glyph for every meter segment: only its colour says lit or unlit, so nothing has to line up. */
 export const LADDER_METER_GLYPH = "━";
-export const LADDER_RUNGS = 5;
 
 /** The light (or shadow) moves one cell in this long... */
 export const FRONT_CELL_MS = 10;
@@ -360,7 +359,7 @@ function meterCells(anim: LadderAnimation, now: number, palette: LadderPalette):
   const bump = cue ? Math.sin(((now - cue.startAt) / CUE_MS) * Math.PI) : 0;
   const waiting = anim.waiting;
   const breath = waiting ? (1 - Math.cos(((now - waiting.since) / WAIT_BREATH_MS) * Math.PI * 2)) / 2 : 0;
-  return Array.from({ length: LADDER_RUNGS }, (_, index) => {
+  return Array.from({ length: anim.rungCount }, (_, index) => {
     const lit = rung !== null && index <= rung;
     const wasLit = from !== null && index <= from;
     let color: Rgb = lit ? palette.fg : unlit;
