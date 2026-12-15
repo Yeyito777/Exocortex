@@ -254,6 +254,10 @@ export interface VideoRef {
 export interface ElidedBlockRef {
   entry: number;
   block: number;
+  /** Chat replaces a run of hidden blocks with one empty thinking block.
+   * end is exclusive. Preserve the tool boundary for folding split replies. */
+  end?: number;
+  tool?: boolean;
 }
 
 export interface ThinkingBlock {
@@ -623,7 +627,8 @@ export const SPLIT_REPLY_LONG_CHARS = 500;
  * (daemon/src/history-pagination.ts) both use it, so what one shows the other sends.
  */
 export function splitReplyReveal(blocks: readonly Block[]): number[] {
-  const isTool = (block: Block) => block.type === "tool_call" || block.type === "tool_result";
+  const isTool = (block: Block) => block.type === "tool_call" || block.type === "tool_result"
+    || (block.type === "thinking" && block.elided?.tool === true);
   const hasText = (block: Block) => block.type === "text" && block.text.trim().length > 0;
   const chars = (block: Block) => block.type === "text" ? block.text.trim().length : 0;
   let last = -1;

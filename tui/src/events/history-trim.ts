@@ -95,6 +95,9 @@ export function planHistoryTrimAboveView(state: RenderState): HistoryCut | null 
   }
   const message = state.messages[at]!;
   if (message.role === "assistant") {
+    // A Chat range stands for several stored blocks. Cut at the entry
+    // boundary until the original block indices are available again.
+    if (message.blocks.some(block => elidedRef(block)?.end !== undefined)) keepFrom = 0;
     while (keepFrom > 0 && !(message.blocks[keepFrom - 1]!.type === "tool_result" && message.blocks[keepFrom]!.type !== "tool_result")) keepFrom--;
     if (keepFrom >= message.blocks.length) { at++; keepFrom = 0; }
   }

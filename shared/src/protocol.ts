@@ -338,6 +338,8 @@ export interface PrewarmConversationCommand {
  * sidebar-digest-sync: the client can rebuild a conversations_list that
  * carries `sidebarBuckets` (see ClientCapabilitiesCommand.sidebarDigest).
  *
+ * history-chat-ranges: Chat can receive a single reference per hidden block
+ * range and fetch its folded contents when switching to all messages.
  * history-folded-elision: history pages requested folded (viewport.folded,
  * load_conversation_history `folded`) leave out the content of the work a
  * folded client hides (see ElidedBlockRef); the client fetches it with
@@ -356,7 +358,7 @@ export interface PrewarmConversationCommand {
  * and against the client's liveBase, and leaves the blocks out of a streaming
  * conversation's subscription catch-up (the loaded event has them).
  */
-export type ClientCapability = "queue-image-reuse" | "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad";
+export type ClientCapability = "queue-image-reuse" | "targeted-unwind" | "sidebar-reorder-delta" | "sidebar-state-patch" | "history-block-pagination" | "token-stats-on-demand" | "sidebar-digest-sync" | "update-status-push" | "sidebar-incremental" | "client-exec-alive" | "history-folded-elision" | "history-chat-ranges" | "history-revisions" | "history-push" | "turn-catchup" | "machine-resources" | "scratchpad";
 
 /** Answered with token_stats carrying the same reqId. Older daemons answer with an Unknown command error. */
 export interface GetTokenStatsCommand {
@@ -585,6 +587,8 @@ export interface LoadConversationHistoryCommand extends CachedHistoryRequest {
   convId: string;
   /** UI action that caused this page request; diagnostic only. */
   requestSource?: "initial-backfill" | "viewport";
+  /** Folded chat pages count rows visible in chat, skipping automated prompts. */
+  viewport?: HistoryViewport;
   /** Absolute entry cursor returned by the preceding history payload. */
   beforeEntryIndex: number;
   /** Block cursor within the entry at beforeEntryIndex; its earlier blocks end the page. */
@@ -608,6 +612,8 @@ export interface LoadDisplayBlocksCommand {
   reqId?: string;
   convId: string;
   ranges: Array<{ entry: number; start: number; end: number }>;
+  /** Return folded blocks, leaving tool inputs and thinking for a later expansion. */
+  folded?: boolean;
   /** Stop the reply at about this many serialized bytes (still at least one block); default and cap 2 MB. */
   maxBytes?: number;
 }

@@ -124,7 +124,7 @@ import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
-import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
+import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { randomUUID } from "crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -268,8 +268,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // ── Watched copies (history_push) ────────────────────────────────
   // What each history-push client holds of the conversations it watches, as
   // last sent: the next update goes against it. Per connection, in memory.
+  type CopyBase = Pick<CopyRecord, "seq" | "page" | "backfill" | "live">;
+  const copyBase = ({ seq, page, backfill, live }: CopyBase): CopyBase => ({ seq, page, backfill, live });
   interface CopyRecord {
     seq: number;
+    /** An open can cross the push sent just as the client left this conversation. */
+    previous?: CopyBase;
     request: { turns?: number; viewport?: HistoryViewport; backfillTurns?: number };
     rev: string;
     page: PageBase;
@@ -1271,13 +1275,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const historyWindowOptions = (target: ConnectedClient, convId: string, folded = false): HistoryWindowOptions => ({
     ...(target.capabilities?.has("history-block-pagination") ? { byteBudget: HISTORY_PAGE_BYTE_BUDGET } : {}),
     ...(folded && target.capabilities?.has("history-folded-elision")
-      ? { elideFoldedWork: true, ...(convStore.hasRunningTurn(convId) ? { turnRunning: true } : {}) }
+      ? { elideFoldedWork: true, chatRanges: target.capabilities.has("history-chat-ranges"), ...(convStore.hasRunningTurn(convId) ? { turnRunning: true } : {}) }
       : {}),
   });
 
   /** How a page goes out: delta-encoded and sent, or with `build` handed back whole (history_push). */
   interface PageEmit {
     chatPreview?: boolean;
+    chatViewport?: HistoryViewport;
     /** The client's copy of the live blocks: pendingAI goes against it. */
     liveBase?: LiveBlocksBase;
     copySeq?: number;
@@ -1377,7 +1382,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           goal: summary?.goal ?? null,
           btw,
         };
-        const preview = emit.chatPreview && windowOptions.viewport?.chat && windowOptions.viewport.folded
+        const preview = emit.chatPreview && !windowOptions.chatRanges && windowOptions.viewport?.chat && windowOptions.viewport.folded
           && !emit.build && !emit.fromCopy && !emit.liveBase && !cachedEntryHashes?.length
           ? chatPreview(full) : null;
         const previewBytes = preview ? server.sendTo(target, preview, metrics !== undefined) : 0;
@@ -1473,6 +1478,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     emit: PageEmit = {},
   ): ConversationHistoryLoadedEvent | null => {
     const windowOptions: HistoryWindowOptions = { ...historyWindowOptions(target, convId, folded), beforeBlockIndex };
+    if (emit.chatViewport?.chat && windowOptions.elideFoldedWork && windowOptions.byteBudget !== undefined
+        && ownerChatEnabled() && convStore.hasOwnerChatShape(convId)) {
+      windowOptions.viewport = emit.chatViewport;
+      // Older pages cannot contain the live tail.
+      windowOptions.turnRunning = false;
+    }
     {
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
       const page = convStore.getStoredDisplayPage(convId, turns, beforeEntryIndex, snapshotDiagnostics, windowOptions);
@@ -1590,6 +1601,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (!convStore.getSummary(convId) || isHiddenConversation(convId)) return unwatch();
     const push: HistoryPushEvent = { type: "history_push", convId, base: record.seq };
     let live: AIMessagePayload | null;
+    const previous = copyBase(record);
     const rev = convStore.getHistoryRev(convId);
     if (rev !== record.rev) {
       const { turns, viewport, backfillTurns } = record.request;
@@ -1601,7 +1613,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // The backfill from the same snapshot, as an open would follow it with.
       const backfill = backfillTurns && built.olderCursor
         ? sendCompactConversationHistory(client, convId, built.olderCursor.beforeEntryIndex, built.olderCursor.beforeBlockIndex,
-          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true })
+          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport })
         : null;
       if (backfill) {
         const next = pageBase(backfill.entries);
@@ -1630,6 +1642,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       record.liveKey = liveKey;
     }
     if (!confirm && !push.loaded && push.live === undefined) return;
+    record.previous = previous;
     push.copySeq = record.seq = nextCopySeq++;
     server.sendTo(client, push);
   }
@@ -2648,6 +2661,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               || capability === "client-exec-alive"
               || capability === "queue-image-reuse"
               || capability === "history-folded-elision"
+              || capability === "history-chat-ranges"
               || capability === "history-revisions"
               || capability === "history-push"
               || capability === "turn-catchup") client.capabilities.add(capability);
@@ -4239,7 +4253,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (entry?.type !== "ai" || range.start >= entry.blocks.length) continue;
           const blocks: Block[] = [];
           for (let index = range.start; index < Math.min(range.end, entry.blocks.length); index++) {
-            const block = entry.blocks[index]!;
+            const source = entry.blocks[index]!;
+            const block = cmd.folded === true ? foldedWorkBlock(source, range.entry, index) : source;
             const blockBytes = JSON.stringify(block).length;
             if (bytes > 0 && bytes + blockBytes > responseBytes) { truncated = true; break; }
             bytes += blockBytes;
@@ -4338,7 +4353,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const copySeq = watch ? nextCopySeq++ : undefined;
         // A copy the daemon keeps a record of needs no description of it.
         const record = typeof cmd.baseCopy === "number" ? copyRecords.get(client)?.get(cmd.convId) : undefined;
-        const fromCopy = record?.seq === cmd.baseCopy ? record : undefined;
+        const fromCopy = record?.seq === cmd.baseCopy ? record
+          : record?.previous?.seq === cmd.baseCopy ? record?.previous : undefined;
         const liveBase = fromCopy ? fromCopy.live ?? undefined
           : client.capabilities?.has("history-push") && isLiveBlocksBase(cmd.liveBase) ? cmd.liveBase : undefined;
         const loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
@@ -4362,7 +4378,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             && !convStore.getCached(loadedConvId) && !convStore.isStreaming(loadedConvId)) {
           scheduleConversationPrewarm(loadedConvId);
         }
-        if (!peek) server.subscribe(client, loadedConvId, cmd.viewport?.folded === true);
+        if (!peek) {
+          const chat = cmd.viewport?.chat && client.capabilities?.has("history-chat-ranges")
+            && ownerChatEnabled() && convStore.hasOwnerChatShape(loadedConvId);
+          server.subscribe(client, loadedConvId, cmd.viewport?.folded === true, !!chat);
+        }
         // Reconcile any BTW updates emitted between the load snapshot and this
         // subscription, just like the active-turn catch-up below. An all-null
         // pair needs no redundant event; a loaded panel followed by a close must
@@ -4412,7 +4432,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             undefined,
             backfill.cachedEntryHashes,
             cmd.viewport?.folded === true,
-            fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {},
+            { chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
           );
           if (!sent) server.sendTo(client, { type: "error", reqId: backfill.reqId, convId: loadedConvId, message: `Conversation ${loadedConvId} not found` });
         }
@@ -4421,6 +4441,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const described = live ? describeLiveBlocks(live.blocks) : null;
           watchCopy(client, loadedConvId, {
             seq: copySeq,
+            ...(fromCopy ? { previous: copyBase(fromCopy) } : {}),
             request: { turns: cmd.turns, viewport: cmd.viewport, ...(backfill ? { backfillTurns: backfill.turns } : {}) },
             rev: loaded.full.historyRev ?? convStore.getHistoryRev(loadedConvId),
             page: pageBase(loaded.full.entries),
@@ -4481,6 +4502,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           metrics,
           cmd.cachedEntryHashes,
           cmd.folded === true,
+          { chatViewport: isValidHistoryViewport(cmd.viewport) && cmd.viewport.chat && cmd.viewport.folded ? cmd.viewport : undefined },
         );
         if (!sent) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });

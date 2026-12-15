@@ -168,7 +168,22 @@ the first thumbnail in each visible strip. A short page or a canonical
 refresh that lost its older rows triggers paging after layout without
 waiting for keyboard or mouse input.
 
-A client that folds turns (the TUI's default view) and declares the
+The TUI declares `history-chat-ranges` alongside `history-folded-elision`.
+In owner Chat, each hidden run of assistant blocks becomes one empty
+thinking block with `elided: { entry, block, end, tool? }`. The half-open
+range names the original stored blocks. The optional tool flag preserves
+the boundary between work and reply text. Visible text and image attachments
+stay in the page. Opening, scrolling, watched copies and canonical refreshes
+budget these compact entries. Older Chat requests include the viewport so
+the daemon counts visible rows across automated prompts.
+
+Ctrl+O requests the missing ranges with `load_display_blocks` and
+`folded: true`, newest entries first. The resulting Messages view keeps
+individual tool inputs and thinking folded. Ctrl+I, detail and search can
+request the original blocks directly from either view. A truncated response
+leaves a reference to the remaining suffix.
+
+A client that folds turns outside this mode and declares the
 `history-folded-elision` capability gets its folded pages (`viewport.folded`
 on the open, its `initialBackfill` and subsequent `history_updated` refreshes, `folded: true` on
 `load_conversation_history`) without the work it hides: in each assistant
@@ -217,7 +232,7 @@ the conversation: no subscription, unread change, prewarm, or streaming and
 BTW catch-up. Send it only to daemons that answered `get_history_revisions`;
 older ones ignore the flag and open the conversation.
 
-A cold folded Chat open can opt into `chatPreview: true`. For work-heavy
+A cold folded Chat open without `history-chat-ranges` can opt into `chatPreview: true`. For work-heavy
 windows the daemon sends a smaller `chat_preview` with the same request and
 conversation IDs immediately before `conversation_loaded`. Render it only
 while that request is current. It carries no history cursor and never

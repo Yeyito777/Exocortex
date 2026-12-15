@@ -28,6 +28,7 @@ export interface ConnectedClient {
   subscriptions: Set<string>;
   /** Subscribed pages opened folded, so canonical refreshes can omit hidden work too. */
   foldedSubscriptions?: Set<string>;
+  chatSubscriptions?: Set<string>;
   lines: LineSplitter;
   /** Per-connection UTF-8 state; bytes can split a character across reads. */
   decoder?: StringDecoder;
@@ -370,11 +371,14 @@ export class DaemonServer {
   ): void {
     let budgetedEvent: Extract<Event, { type: "history_updated" }> | undefined;
     let foldedEvent: typeof paginatedEvent | undefined;
+    let chatEvent: typeof paginatedEvent | undefined;
     for (const client of this.clients.values()) {
       if (!client.subscriptions.has(convId)) continue;
       if (client.capabilities.has("history-block-pagination") && client.capabilities.has("history-pagination")) {
         if (client.foldedSubscriptions?.has(convId) && client.capabilities.has("history-folded-elision")) {
-          this.sendTo(client, foldedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true));
+          if (client.chatSubscriptions?.has(convId)) {
+            this.sendTo(client, chatEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true, true));
+          } else this.sendTo(client, foldedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true));
         } else {
           this.sendTo(client, budgetedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent));
         }
@@ -435,7 +439,9 @@ export class DaemonServer {
 
   // ── Subscriptions ───────────────────────────────────────────────
 
-  subscribe(client: ConnectedClient, convId: string, folded?: boolean): void {
+  subscribe(client: ConnectedClient, convId: string, folded?: boolean, chat?: boolean): void {
+    if (chat) (client.chatSubscriptions ??= new Set()).add(convId);
+    else if (folded !== undefined) client.chatSubscriptions?.delete(convId);
     if (folded) (client.foldedSubscriptions ??= new Set()).add(convId);
     else if (folded === false) client.foldedSubscriptions?.delete(convId);
     if (client.subscriptions.has(convId)) return;
@@ -445,6 +451,7 @@ export class DaemonServer {
 
   unsubscribe(client: ConnectedClient, convId: string): void {
     client.foldedSubscriptions?.delete(convId);
+    client.chatSubscriptions?.delete(convId);
     if (client.subscriptions.delete(convId)) this.notifySubscription(client, convId, false);
   }
 

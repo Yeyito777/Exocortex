@@ -188,6 +188,22 @@ describe("watched copies (history_push)", () => {
     expect(catchup).not.toHaveProperty("blocks");
   });
 
+  test("a quick return can still use the copy from before the unsubscribe push", async () => {
+    const id = conversation(60);
+    const { run, open } = harness();
+    startTurn(id, "Look");
+    const [initial] = await run(open(id));
+    appendToStreamingBlock(id, "thinking", "ing");
+    const push = (await run({ type: "unsubscribe", convId: id })).find(e => e.type === "history_push");
+    expect(push.copySeq).not.toBe(initial.copySeq);
+    for (let i = 0; i < 2; i++) {
+      const [loaded] = await run(open(id, { baseCopy: initial.copySeq }));
+      expect(loaded).toMatchObject({
+        baseCopy: initial.copySeq, entries: [], pendingAI: { blocksBase: { keep: 0, extend: "ing" } },
+      });
+    }
+  });
+
   test("an open naming the watched copy is sent against the daemon's record of it, with nothing described", async () => {
     const id = conversation(60);
     const { run, open } = harness();

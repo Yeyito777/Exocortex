@@ -3709,7 +3709,7 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     expect(warm.entries).toEqual([]);
     expect(warm.entryOrder).toHaveLength(first.entries.length);
     expect(warm.historyStartIndex).toBe(first.historyStartIndex);
-    expect(server.subscribe).toHaveBeenCalledWith(client, convId, false);
+    expect(server.subscribe).toHaveBeenCalledWith(client, convId, false, false);
 
     const history = { type: "load_conversation_history" as const, convId, turns: 10,
       beforeEntryIndex: first.historyStartIndex, requestSource: "initial-backfill" as const };
@@ -4086,6 +4086,20 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     expect(blocks[firstCall]).toEqual({ type: "tool_call", toolCallId: "call-0", toolName: "bash", input: {}, summary: "", elided: { entry, block: firstCall } });
     expect(blocks.findLast(block => block.type === "tool_call")).toMatchObject({ toolCallId: `call-${rounds - 1}`, input: { command: command(rounds - 1) } });
     expect(blocks.at(-1)).toEqual({ type: "text", text: "All done." });
+
+    // In Chat, both open and scrollback use a single reference for all rounds.
+    const chat = { capabilities: new Set([...capable.capabilities, "history-chat-ranges"]) };
+    const chatViewport = { ...viewport, chat: true };
+    const [chatOpen] = await run(chat, { ...open, viewport: chatViewport });
+    const [chatOlder] = await run(chat, { type: "load_conversation_history", convId, reqId: "chat", turns: 15,
+      beforeEntryIndex: entry + 1, folded: true, viewport: chatViewport });
+    const range = { entry, block: 0, end: blocks.length - 1, tool: true };
+    expect(blocksOf(chatOpen)).toEqual([{ type: "thinking", text: "", elided: range }, blocks.at(-1)]);
+    expect(blocksOf(chatOlder)).toEqual(blocksOf(chatOpen));
+    const [messages] = await run(chat, { type: "load_display_blocks", convId, reqId: "messages", folded: true,
+      ranges: [{ entry, start: 0, end: range.end }] });
+    expect(messages.ranges[0].blocks).toHaveLength(range.end);
+    expect(messages.ranges[0].blocks[firstCall]).toEqual(blocks[firstCall]);
 
     // A folded history page elides the same way; an unfolded one does not.
     const page = { type: "load_conversation_history" as const, convId, reqId: "page", turns: 15, beforeEntryIndex: entry + 1 };

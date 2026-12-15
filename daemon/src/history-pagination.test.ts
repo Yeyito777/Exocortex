@@ -546,6 +546,41 @@ function hugeAgentTurn(rounds: number): Extract<DisplayEntry, { type: "ai" }> {
   return { type: "ai", blocks, metadata: { startedAt: 1, endedAt: 2, model: "claude-opus-5-5", tokens: 99 } };
 }
 
+describe("Chat ranges", () => {
+  const options = { chatRanges: true, elideFoldedWork: true, byteBudget: 128 * 1024,
+    viewport: { rows: 60, cols: 187, folded: true, chat: true } };
+
+  test("thousands of hidden rounds cannot crowd out the preceding messages", () => {
+    const entries = [user("earlier"), ai("earlier reply"), user("current"), hugeAgentTurn(2001)];
+    const page = pageDisplayHistory(entries, 100, undefined, options);
+    expect(page.entries.slice(0, 3)).toEqual(entries.slice(0, 3));
+    expect(page.startIndex).toBe(0);
+    expect(page.startBlockIndex).toBe(0);
+    expect(JSON.stringify(page.entries)).toContain("All done");
+    expect(JSON.stringify(page.entries).length).toBeLessThan(1000);
+    const refresh = budgetHistoryUpdatedEvent({ type: "history_updated", convId: "c", entries,
+      historyStartIndex: 0, contextTokens: 0, toolOutputsIncluded: false }, 128 * 1024, true, true);
+    expect(refresh.entries).toEqual(page.entries);
+  });
+
+  test("a split reply and its attachment survive while quiet work waits for Ctrl+O", () => {
+    const entry = hugeAgentTurn(1);
+    const text = { type: "text" as const, text: "first paragraph ".repeat(150) };
+    entry.blocks.unshift(text);
+    const result = entry.blocks[3]!;
+    if (result.type !== "tool_result") throw new Error("missing result");
+    result.images = [{ id: "image", mediaType: "image/png", sizeBytes: 10, width: 80, height: 60 }];
+    const quiet = hugeAgentTurn(1);
+    quiet.metadata!.ownerReply = false;
+    const page = pageDisplayHistory([user("one"), entry, user("two"), quiet], 5, undefined, options);
+    const reply = page.entries[1]!;
+    if (reply.type !== "ai") throw new Error("missing reply");
+    expect(reply.blocks).toEqual([text, { type: "thinking", text: "", elided: { entry: 1, block: 1, end: 3, tool: true } },
+      result, entry.blocks.at(-1)!]);
+    expect(page.entries[3]).toMatchObject({ blocks: [{ type: "thinking", elided: { entry: 3, block: 0, end: 4 } }] });
+  });
+});
+
 describe("folded-work elision", () => {
   test("empties the tool calls and thinking before the last tool call, with where they live", () => {
     const entry = agentTurn(3);

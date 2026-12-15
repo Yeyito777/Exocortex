@@ -47,6 +47,25 @@ function chat(ownerChat = true): RenderState {
 const older = (): Message[] => Array.from({ length: 12 }, (_, i) => [user(`older question ${i}`), reply(`older answer ${i}`, true)]).flat();
 
 describe("scrolling through chat pages", () => {
+  test("the opening page paints a saved prompt without waiting for older history", () => {
+    for (const userIndex of [38, 42]) {
+      const state = chat();
+      state.convId = null;
+      state.conversationScroll.positions.set("conv-open", { userIndex, rowOffset: 0 });
+      const entries: DisplayEntry[] = Array.from({ length: 48 }, (_, i) => ({
+        type: "user", text: `prompt ${40 + i}`, metadata: meta(i * 5000),
+      }));
+      handleEvent({ type: "conversation_loaded", convId: "conv-open", provider: state.provider, model: state.model,
+        effort: state.effort, fastMode: false, contextTokens: 0, toolOutputsIncluded: false, entries,
+        historyStartIndex: 80, historyStartUserIndex: 40, historyTotalEntries: 128, hasOlderHistory: true }, state, daemon);
+      expect(state.conversationScroll.pendingRestore?.waitForInitialBackfill).toBe(userIndex < 40);
+      if (userIndex === 42) {
+        renderSilently(state);
+        expect(rowOf(state, "prompt 42")).toBe(0);
+      }
+    }
+  });
+
   function openLongChat() {
     const state = chat();
     state.messages = [...older(), ...older(), ...older()];

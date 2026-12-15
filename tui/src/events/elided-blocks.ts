@@ -1,6 +1,9 @@
 /**
  * Elided history blocks (protocol `history-folded-elision`).
  *
+ * Chat can omit a whole run (elided.end). Ctrl+O fills those runs with
+ * folded blocks. Ctrl+I, detail and search fetch the originals directly.
+ *
  * Folded, the history shows a turn's reply and none of its work, so pages
  * requested folded arrive with the tool calls and thinking the view hides
  * emptied and marked `elided` with where they live. Nothing reads that content
@@ -87,11 +90,11 @@ export function elidedBlockRanges(state: RenderState, limit = MAX_RANGES_PER_REQ
     const last = ranges.at(-1);
     if (last && last.entry === ref.entry) {
       last.start = Math.min(last.start, ref.block);
-      last.end = Math.max(last.end, ref.block + 1);
+      last.end = Math.max(last.end, ref.end ?? ref.block + 1);
       return;
     }
     if (ranges.length >= limit) return true;
-    ranges.push({ entry: ref.entry, start: ref.block, end: ref.block + 1 });
+    ranges.push({ entry: ref.entry, start: ref.block, end: ref.end ?? ref.block + 1 });
   }, through, cut);
   return ranges;
 }
@@ -105,6 +108,23 @@ export function requestVisibleFoldedCalls(state: RenderState, daemon: Pick<Daemo
   if (!state.showAllMessages || !state.convId || !daemon.loadDisplayBlocks || state.elidedBlocksRequestId !== null
       || isProvisionalStale(state) || needsElidedBlocks(state)) return;
   const ranges: Array<{ entry: number; start: number; end: number }> = [];
+  // Ctrl+O (also when a Chat page arrives after the toggle). Restore the
+  // newest ranges first, leaving individual tool inputs folded for Ctrl+I.
+  for (let i = state.messages.length - 1; i >= 0 && ranges.length < MAX_RANGES_PER_REQUEST; i--) {
+    const message = state.messages[i]!;
+    if (message.role !== "assistant") continue;
+    for (const block of message.blocks) {
+      const ref = elidedRef(block);
+      if (ref?.end === undefined || state.elidedBlocksUnavailable.has(refKey(ref))) continue;
+      ranges.push({ entry: ref.entry, start: ref.block, end: ref.end });
+      if (ranges.length === MAX_RANGES_PER_REQUEST) break;
+    }
+  }
+  if (ranges.length) {
+    state.elidedBlocksRequestRanges = ranges;
+    state.elidedBlocksRequestId = daemon.loadDisplayBlocks(state.convId, ranges, undefined, true) ?? null;
+    return;
+  }
   const seen = new Set<string>();
   for (const row of state.layout.historyViewportRows) {
     const anchor = row && state.historyLineAnchors[row.lineIndex];
@@ -230,6 +250,7 @@ export function prefetchBottomScreen(state: RenderState, daemon: Pick<DaemonActi
   // Newest first, one range per block: a reply cut at its limit keeps the newest.
   const ranges: Array<{ entry: number; start: number; end: number }> = [];
   walkBottomScreen(state, (ref) => {
+    if (ref.end !== undefined) return;
     ranges.push({ entry: ref.entry, start: ref.block, end: ref.block + 1 });
     return ranges.length >= MAX_RANGES_PER_REQUEST;
   });
@@ -248,19 +269,36 @@ export function applyDisplayBlocks(state: RenderState, ranges: Extract<Event, { 
   for (const message of state.messages) {
     if (message.role !== "assistant") continue;
     let blocks: Block[] | null = null;
-    message.blocks.forEach((block, index) => {
+    let copied = 0;
+    for (let index = 0; index < message.blocks.length; index++) {
+      const block = message.blocks[index]!;
       const ref = elidedRef(block);
-      if (!ref) return;
+      if (!ref) continue;
       const full = loaded.get(refKey(ref));
-      if (!full || full.type !== block.type || elidedRef(full)
-          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId)) return;
-      // A copy: the blocks array may be shared with the SSH history cache's entry.
-      blocks ??= message.blocks.slice();
-      blocks[index] = full;
-      patched++;
-    });
-    if (blocks) message.blocks = blocks;
+      if (!full) continue;
+      if (ref.end === undefined && (full.type !== block.type || elidedRef(full)
+          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId))) continue;
+      // The original array may be shared with the SSH history cache.
+      blocks ??= [];
+      while (copied < index) blocks.push(message.blocks[copied++]!);
+      copied = index + 1;
+      const end = ref.end ?? ref.block + 1;
+      let next = ref.block;
+      while (next < end) {
+        const value = loaded.get(`${ref.entry}:${next}`);
+        if (!value) break;
+        blocks.push(value);
+        next++;
+        patched++;
+      }
+      // A byte-limited answer can stop inside a run. Only ask for its suffix.
+      if (next < end) blocks.push({ type: "thinking", text: "", elided: { ...ref, block: next } });
+    }
+    if (blocks) message.blocks = blocks.concat(message.blocks.slice(copied));
   }
+  // A folded range may have supplied entire rows. Invalidate the static
+  // history render, which otherwise reuses a frame by messages identity.
+  if (patched) state.messages = state.messages.slice();
   return patched;
 }
 
@@ -292,7 +330,7 @@ export function handleDisplayBlocksLoaded(
 }
 
 function patchPreservingView(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): void {
-  if (state.showTurnWork || state.showToolOutput) preserveViewportAcrossHistoryMutation(state, () => applyDisplayBlocks(state, ranges));
+  if (state.showAllMessages || state.showTurnWork || state.showToolOutput) preserveViewportAcrossHistoryMutation(state, () => applyDisplayBlocks(state, ranges));
   else applyDisplayBlocks(state, ranges);
 }
 

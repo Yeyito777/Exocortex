@@ -37,16 +37,24 @@ test("refresh elision follows the subscription on each client, including a same-
     return { connection, received };
   }
   const chat = watch("a", true, true), work = watch("b", false, true), old = watch("c", true, false);
+  const compact = watch("d", true, true);
+  compact.connection.capabilities.add("history-chat-ranges");
+  server.subscribe(compact.connection, "c", true, true);
   server.sendHistoryUpdatedToSubscribers("c", event, event);
+  expect(compact.received[0]?.entries[0]).toMatchObject({
+    blocks: [{ type: "thinking", text: "", elided: { entry: 0, block: 0, end: 2, tool: true } }],
+  });
   const first = chat.received[0]?.entries[0];
   if (first?.type !== "ai") throw new Error("missing folded turn");
   expect(first.blocks[0]).toEqual({ type: "thinking", text: "", elided: { entry: 0, block: 0 } });
   expect(chat.received[0]?.hasOlderHistory).toBe(false);
   expect(work.received[0]).toEqual(event);
   expect(old.received[0]).toEqual(event);
+  server.subscribe(compact.connection, "c", true, false);
   server.subscribe(chat.connection, "c", false);
   server.sendHistoryUpdatedToSubscribers("c", event, event);
   expect(chat.received[1]).toEqual(event);
+  expect(compact.received[1]).toEqual(chat.received[0]);
   server.unsubscribe(old.connection, "c");
   expect(old.connection.foldedSubscriptions?.has("c")).toBe(false);
 });

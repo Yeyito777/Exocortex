@@ -649,13 +649,15 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
   // when layout discovers the gap after the first page has arrived.
   if (!state.pendingHistoryNavigation && state.scrollOffset === 0 && chatViewActive(state)
       && state.layout.totalLines < state.layout.messageAreaHeight) requestSource = "initial-backfill";
+  const viewport = openingViewport(state);
   state.historyLoadingRequestId = pushedReqId ?? daemon.loadConversationHistory(
     request.convId,
     request.beforeEntryIndex,
     request.turns,
     requestSource,
     request.beforeBlockIndex,
-    openingViewport(state).folded === true,
+    viewport.folded === true,
+    chatViewActive(state) ? viewport : undefined,
   );
   return true;
 }

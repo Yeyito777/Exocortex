@@ -243,10 +243,10 @@ Four depths, each a superset of the one before:
 
 | View | Shows | Key |
 |---|---|---|
-| **Chat** (new default) | his messages, replies to him, sent messages, errors | |
-| **Messages** (today's default) | + quiet turns' final responses, notifications folded as today | Ctrl+O toggles Chat ↔ Messages |
-| **Work** (today's Ctrl+O) | + thinking, tool calls, notifications in full | Ctrl+I toggles |
-| **Detail** (today's Ctrl+I) | + tool output | Ctrl+Shift+I toggles |
+| **Chat** (default) | his messages, replies to him, sent messages, errors | |
+| **Messages** | + quiet turns' final responses and folded notifications | Ctrl+O toggles Chat ↔ Messages |
+| **Work** | + thinking, tool calls, notifications in full | Ctrl+I toggles |
+| **Detail** | + tool output | Ctrl+Shift+I toggles |
 
 - In Chat the sidebar shows a blue ◉ while a conversation streams. A collapsed
   folder counts its streaming conversations beside the dot. The red pill at

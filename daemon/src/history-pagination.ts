@@ -16,10 +16,8 @@ export const MAX_HISTORY_REQUEST_TURNS = 100;
  */
 export const HISTORY_PAGE_BYTE_BUDGET = 128 * 1024;
 /**
- * An owner chat's opening window may take this many pages' bytes: its quiet
- * work still travels (Ctrl+O shows it) but the chat shows none of it, so one
- * page often fills a fraction of the screen and the client would chain the
- * rest a round trip each.
+ * Allow room for quiet turns and their metadata between visible Chat rows.
+ * Older clients also need individual tool references for Ctrl+O.
  */
 export const CHAT_OPENING_BYTE_BUDGET_PAGES = 4;
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
@@ -64,6 +62,8 @@ export interface HistoryWindowOptions {
   viewport?: HistoryViewport;
   /** Leave out the content of the work a folded client hides (elideFoldedWork). */
   elideFoldedWork?: boolean;
+  /** Replace hidden Chat work with fetchable ranges before budgeting. */
+  chatRanges?: boolean;
   /**
    * The conversation has a turn running: a folded client may show its newest
    * committed step. Chat needs only the newest committed call.
@@ -92,6 +92,8 @@ export interface HistoryWindowLimits {
    * so a window covers the history a folded client shows, not the work it hides.
    */
   elideFoldedWork?: boolean;
+  /** Replace hidden Chat work with fetchable ranges before budgeting. */
+  chatRanges?: boolean;
   /** Keep possible live steps when a turn is running, even before the newest entry. */
   keepLastToolCall?: boolean;
 }
@@ -108,6 +110,7 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
       ...(chat && viewport.imageCell ? { imageCell: viewport.imageCell } : {}),
       ...(viewport.folded ? { folded: true, ...(viewport.chat ? { chat: true } : {}), ...(options.isOwnSubagent ? { isOwnSubagent: options.isOwnSubagent } : {}) } : {}),
     } } : {}),
+    ...(chat && options.chatRanges ? { chatRanges: true } : {}),
     optionalImagePayloads: options.byteBudget !== undefined,
     ...(options.elideFoldedWork ? { elideFoldedWork: true, ...(options.turnRunning ? { keepLastToolCall: true } : {}) } : {}),
   };
@@ -124,6 +127,15 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
 // entry's while a turn runs (in Chat, only the newest call),
 // otherwise a window's newest assistant entry's
 // (a turn resumed after a daemon restart continues it without a new prompt).
+
+/** Fold one stored block, including when Ctrl+O requests only part of a run. */
+export function foldedWorkBlock(source: Block, entry: number, block: number): Block {
+  if (source.type === "tool_call") {
+    return { type: "tool_call", toolCallId: source.toolCallId, toolName: source.toolName, input: {}, summary: "", elided: { entry, block } };
+  }
+  if (source.type === "thinking" && source.text) return { type: "thinking", text: "", elided: { entry, block } };
+  return source;
+}
 
 /**
  * The entry at absolute history index `index` with its folded-away tool calls
@@ -161,17 +173,42 @@ export function elideFoldedWork(
   for (let block = 0; block < end; block++) {
     if (shown.has(block)) continue;
     const source = entry.blocks[block]!;
-    let elided: Block | null = null;
-    if (source.type === "tool_call") {
-      elided = { type: "tool_call", toolCallId: source.toolCallId, toolName: source.toolName, input: {}, summary: "", elided: { entry: index, block } };
-    } else if (source.type === "thinking" && source.text) {
-      elided = { type: "thinking", text: "", elided: { entry: index, block } };
-    }
-    if (!elided) continue;
+    const elided = foldedWorkBlock(source, index, block);
+    if (elided === source) continue;
     blocks ??= entry.blocks.slice();
     blocks[block] = elided;
   }
   return blocks ? { ...entry, blocks } : entry;
+}
+
+/**
+ * Keep the reply, split reply text and attached images. A single reference
+ * replaces each intervening run, including tool results and progress text.
+ * Block coordinates always name the stored entry, even on a partial page.
+ */
+function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, inProgress: boolean): DisplayEntry {
+  const { blocks } = entry;
+  const hidden = inProgress || entry.metadata?.ownerReply === false;
+  const lastTool = blocks.findLastIndex(b => b.type === "tool_call" || b.type === "tool_result");
+  const replyStart = hidden ? blocks.length : splitReplyReveal(blocks)[0] ?? lastTool + 1;
+  const compact: Block[] = [];
+  let from = 0;
+  let tool = false;
+  const flush = (end: number) => {
+    if (end > from) compact.push({ type: "thinking", text: "", elided: { entry: index, block: from, end, ...(tool ? { tool } : {}) } });
+    tool = false;
+  };
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    if ((block.type === "text" && i >= replyStart)
+        || (block.type === "tool_result" && block.images?.length)) {
+      flush(i);
+      compact.push(block);
+      from = i + 1;
+    } else if (block.type === "tool_call" || block.type === "tool_result") tool = true;
+  }
+  flush(blocks.length);
+  return { ...entry, blocks: compact };
 }
 
 export interface DisplayHistoryPage {
@@ -491,13 +528,14 @@ export function selectHistoryWindow(
       carriedOn = midRun || value.metadata?.automation?.kind === "daemon_restart";
       if (!midRun) runStart = undefined;
     }
-    const source = elide
+    const source = elide && !limits.chatRanges
       ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress })
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"
       ? sliceAIEntry(source, 0, endBlockIndex)
       : source;
+    if (limits.chatRanges && entry.type === "ai") entry = chatEntry(entry, candidate.index, inProgress);
     let bytes = entry !== candidate.entry || candidate.bytes === undefined ? serializedBytes(entry) : candidate.bytes;
     if (optionalImagePayloads && entry.type === "user" && hasImagePayload(entry)) {
       const full = entry;
@@ -528,7 +566,11 @@ export function selectHistoryWindow(
       unstampedReply = undefined;
     }
     if (overBytes || (entry.type === "ai" && rowsNeeded !== undefined && entryRows > rowsNeeded)) {
-      if (entry.type !== "ai") {
+      // A compact entry has different block offsets. Never make a raw
+      // pagination cursor out of an index in its shortened block array.
+      if (limits.chatRanges) {
+        if (overBytes && selected.length > 0) break;
+      } else if (entry.type !== "ai") {
         if (selected.length > 0) break;
       } else {
         const tailStart = aiTailStart(
@@ -621,7 +663,7 @@ export function pageDisplayHistory(
  * entries. Older loaded history is preserved client-side, so only the newest
  * budgeted window needs to cross the wire.
  */
-export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget = HISTORY_PAGE_BYTE_BUDGET, folded = false): HistoryUpdatedEvent {
+export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget = HISTORY_PAGE_BYTE_BUDGET, folded = false, chatRanges = false): HistoryUpdatedEvent {
   if (event.historyStartIndex === undefined || event.historyStartBlockIndex) return event;
   const pinnedEntries = event.entries.filter((entry) => entry.type === "system_instructions");
   const pageEntries = event.entries.filter((entry) => entry.type !== "system_instructions");
@@ -635,7 +677,7 @@ export function budgetHistoryUpdatedEvent(event: HistoryUpdatedEvent, byteBudget
   // one hidden tool input can cut the window inside the last turn, leaving
   // the client without enough matching blocks to keep its loaded prefix.
   const window = selectHistoryWindow(candidates(), Number.MAX_SAFE_INTEGER, pageStart + pageEntries.length, 0, {
-    byteBudget, elideFoldedWork: folded, optionalImagePayloads: folded, keepLastToolCall: folded && !!event.pendingAI,
+    byteBudget, chatRanges, elideFoldedWork: folded, optionalImagePayloads: folded, keepLastToolCall: folded && !!event.pendingAI,
   });
   if (window.startIndex === pageStart && window.startBlockIndex === 0) {
     return folded ? { ...event, entries: [...pinnedEntries, ...window.entries] } : event;

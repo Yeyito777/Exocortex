@@ -50,6 +50,7 @@ const CLIENT_CAPABILITIES: ClientCapability[] = [
   "sidebar-incremental",
   "client-exec-alive",
   "history-folded-elision",
+  "history-chat-ranges",
   "queue-image-reuse",
   "history-revisions",
   "history-push",
@@ -1266,6 +1267,7 @@ export class DaemonClient {
     requestSource: "initial-backfill" | "viewport" = "viewport",
     beforeBlockIndex = 0,
     folded = false,
+    viewport?: HistoryViewport,
   ): string {
     const reqId = `history_${++this.nextReqId}_${Date.now()}`;
     if (this.performanceProfilingEnabled) {
@@ -1281,14 +1283,15 @@ export class DaemonClient {
       turns,
       requestSource,
       ...(folded ? { folded } : {}),
+      ...(viewport ? { viewport } : {}),
     });
     return reqId;
   }
 
   /** Content of elided history blocks (protocol load_display_blocks). Returns the request id. */
-  loadDisplayBlocks(convId: string, ranges: Array<{ entry: number; start: number; end: number }>, maxBytes?: number): string {
+  loadDisplayBlocks(convId: string, ranges: Array<{ entry: number; start: number; end: number }>, maxBytes?: number, folded?: boolean): string {
     const reqId = `display_blocks_${++this.nextReqId}_${Date.now()}`;
-    this.send({ type: "load_display_blocks", reqId, convId, ranges, ...(maxBytes ? { maxBytes } : {}) });
+    this.send({ type: "load_display_blocks", reqId, convId, ranges, ...(folded ? { folded } : {}), ...(maxBytes ? { maxBytes } : {}) });
     return reqId;
   }
 

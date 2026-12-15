@@ -58,15 +58,17 @@ function foldedState(rounds = 3): RenderState {
 function fakeDaemon() {
   const requests: Array<Array<{ entry: number; start: number; end: number }>> = [];
   const limits: Array<number | undefined> = [];
+  const folded: boolean[] = [];
   const daemon = {
-    loadDisplayBlocks: (_convId: string, ranges: Array<{ entry: number; start: number; end: number }>, maxBytes?: number) => {
+    loadDisplayBlocks: (_convId: string, ranges: Array<{ entry: number; start: number; end: number }>, maxBytes?: number, fold?: boolean) => {
+      folded.push(!!fold);
       requests.push(ranges);
       limits.push(maxBytes);
       return `blocks-${requests.length}`;
     },
     loadToolOutputs: () => "outputs",
   };
-  return { daemon: daemon as unknown as DaemonActions, requests, limits };
+  return { daemon: daemon as unknown as DaemonActions, requests, limits, folded };
 }
 
 function answer(state: RenderState, daemon: DaemonActions, reqId: string, ranges: Array<{ entry: number; start: number; end: number }>, options: { truncated?: boolean; limit?: number; rounds?: number } = {}) {
@@ -246,6 +248,56 @@ describe("elided history blocks", () => {
     requestElidedBlocksIfNeeded(state, daemon);
     expect(requests).toHaveLength(1);
     answer(state, daemon, "blocks-1", requests[0]!);
+    expect(state.showTurnWork).toBe(true);
+  });
+
+  test("Chat waits for Ctrl+O, then Ctrl+I expands the folded range", () => {
+    const state = foldedState();
+    state.showAllMessages = state.showToolOutput = false;
+    state.sidebar.conversations = [{
+      id: state.convId!, ownerChat: true, provider: state.provider, model: state.model, effort: state.effort,
+      fastMode: false, createdAt: 1, updatedAt: 2, messageCount: 2, title: "chat", marked: false,
+      pinned: false, streaming: false, unread: false, sortOrder: 0,
+    }];
+    const msg = state.messages[1]!;
+    if (msg.role !== "assistant") throw new Error("expected assistant");
+    const compact: Block[] = [{ type: "thinking", text: "", elided: { entry: ENTRY, block: 0, end: 9, tool: true } },
+      fullBlocks(3).at(-1)!];
+    msg.blocks = compact;
+    const { daemon, requests, folded } = fakeDaemon();
+    prefetchBottomScreen(state, daemon);
+    requestVisibleFoldedCalls(state, daemon);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(0);
+    handleFocusedKey({ type: "ctrl-o" }, state);
+    requestVisibleFoldedCalls(state, daemon);
+    expect(requests[0]).toEqual([{ entry: ENTRY, start: 0, end: 9 }]);
+    expect(folded).toEqual([true]);
+    handleEvent({ type: "display_blocks_loaded", reqId: "blocks-1", convId: "conv-1",
+      ranges: [{ entry: ENTRY, start: 0, blocks: elidedBlocks(3).slice(0, 9) }] }, state, daemon);
+    expect(msg.blocks).toEqual(elidedBlocks(3));
+    expect(compact).toHaveLength(2);
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(folded).toEqual([true, false]);
+    answer(state, daemon, "blocks-2", requests[1]!);
+    expect(state.showTurnWork).toBe(true);
+    expect(msg.blocks).toEqual(fullBlocks(3));
+  });
+
+  test("Ctrl+I from Chat resumes a truncated range at the original block index", () => {
+    const state = foldedState();
+    const msg = state.messages[1]!;
+    if (msg.role !== "assistant") throw new Error("expected assistant");
+    msg.blocks = [{ type: "thinking", text: "", elided: { entry: ENTRY, block: 0, end: 9, tool: true } },
+      fullBlocks(3).at(-1)!];
+    const { daemon, requests } = fakeDaemon();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    answer(state, daemon, "blocks-1", requests[0]!, { truncated: true, limit: 4 });
+    expect(requests[1]).toEqual([{ entry: ENTRY, start: 4, end: 9 }]);
+    answer(state, daemon, "blocks-2", requests[1]!);
+    expect(msg.blocks).toEqual(fullBlocks(3));
     expect(state.showTurnWork).toBe(true);
   });
 

@@ -257,7 +257,8 @@ function workSummaryText(stats: WorkStats): string | null {
 }
 
 function isToolBlock(block: Block): boolean {
-  return block.type === "tool_call" || block.type === "tool_result";
+  return block.type === "tool_call" || block.type === "tool_result"
+    || (block.type === "thinking" && block.elided?.tool === true);
 }
 
 export interface PlanHistoryInput {

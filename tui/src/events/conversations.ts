@@ -435,6 +435,14 @@ export function handleConversationLoaded(
   state.historyTotalEntries = event.historyTotalEntries
     ?? event.entries.filter((entry) => entry.type !== "system_instructions").length;
   state.historyHasOlder = event.hasOlderHistory ?? false;
+  // A saved prompt already inside the opening window can be placed now.
+  // Negative offsets may still need rows above the first loaded prompt.
+  const restore = state.conversationScroll.pendingRestore;
+  if (restore?.mode === "anchor" && restore.anchor && restore.anchor.rowOffset >= 0
+      && restore.anchor.userIndex >= state.historyStartUserIndex
+      && restore.anchor.userIndex < state.historyStartUserIndex + event.entries.filter(entry => entry.type === "user").length) {
+    completeInitialConversationBackfill(state, event.convId);
+  }
   state.historyTrimmedAboveView = null;
   state.historyFillAwaitsLayout = false;
   state.pendingHistoryNavigation = null;
