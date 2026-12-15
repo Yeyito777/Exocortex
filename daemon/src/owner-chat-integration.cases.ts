@@ -205,9 +205,9 @@ test("send_user_message from a quiet turn: a sent entry, unread, a ping event, a
   ], { events, automation: { kind: "external_notification" } });
 
   const transcript = conversations.get(id)!.messages;
-  // Under the call that sent it, after its result.
+  // Already readable when the provider commits the call and its result.
   expect(transcript.map(m => m.role === "system" ? "sent" : typeof m.content === "string" ? m.role : `${m.role}:${m.content.map((b: any) => b.type).join(",")}`))
-    .toEqual(["user", "assistant:tool_use", "user:tool_result", "sent", "assistant:text"]);
+    .toEqual(["user", "sent", "assistant:tool_use", "user:tool_result", "assistant:text"]);
   const sent = transcript.find(message => message.metadata?.kind === SENT_MESSAGE_KIND);
   expect(sent?.role).toBe("system");
   expect(sent?.content).toBe("Prof. X moved the deadline to **Friday**.");
@@ -220,6 +220,34 @@ test("send_user_message from a quiet turn: a sent entry, unread, a ping event, a
     .find(block => block.type === "tool_result" && block.tool_use_id === "m1") as { content?: unknown; is_error?: boolean } | undefined;
   expect(receipt?.is_error ?? false).toBe(false);
   expect(String(receipt?.content)).toContain("no phone route");
+});
+
+test("opening an unread chat before the sending tool returns shows the message exactly once", async () => {
+  const id = newConversation("open-on-badge");
+  const server = fakeServer([]);
+  const opens: string[][] = [];
+  const readPage = () => {
+    const page = conversations.getStoredDisplayPage(id, 20) ?? conversations.getRenderSnapshot(id, false);
+    return page?.entries.flatMap(entry =>
+      entry.type === "system" && entry.metadata?.kind === SENT_MESSAGE_KIND ? [entry.text] : []) ?? [];
+  };
+  server.broadcast = (event: any) => {
+    if (event.ownerMessage && event.summary.unread) {
+      // Open, clear the badge and reopen, all before the provider commits its round.
+      opens.push(readPage());
+      conversations.clearUnread(id);
+      opens.push(readPage());
+    }
+  };
+  const outcome = await orchestrateSendMessage(server, null, undefined, id, "updates?", Date.now(), scripted([
+    toolRound("first", "send_user_message", { message: "One" }),
+    toolRound("second", "send_user_message", { message: "Two" }),
+    reply("Done."),
+  ]));
+  expect(outcome.ok).toBe(true);
+  expect(opens).toEqual([["One"], ["One"], ["One", "Two"], ["One", "Two"]]);
+  expect(readPage()).toEqual(["One", "Two"]);
+  expect(conversations.isUnread(id)).toBe(false);
 });
 
 test("his unread badge counts each message the agent sent him, not the turn's end or a reaction", async () => {

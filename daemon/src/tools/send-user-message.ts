@@ -110,7 +110,6 @@ export const sendUserMessage: Tool = {
       text,
       images,
       paths,
-      ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}),
       ...(typeof replyTo === "string" ? { replyTo: chatIdArgument(replyTo) } : {}),
     });
     if ("refused" in sent) return { output: sent.refused, isError: true };

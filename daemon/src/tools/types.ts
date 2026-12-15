@@ -127,7 +127,6 @@ export interface OutgoingReaction {
   /** The chat id of his message ([msg:ID]). */
   messageId: string;
   emoji: string;
-  toolCallId?: string;
 }
 
 // Nothing to report yet: a reaction shows in his chat only.
@@ -138,8 +137,6 @@ export interface OutgoingUserMessage {
   images: import("../messages").ImageRef[];
   /** The files as the model named them, for the push command. */
   paths: string[];
-  /** The call that sent it: the entry goes right after its result. */
-  toolCallId?: string;
   /** The chat id of the earlier message it answers (reply_to). */
   replyTo?: string;
 }

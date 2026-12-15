@@ -162,6 +162,10 @@ react_to_message(message_id: string, emoji: string)
   message in every view; the conversation is marked unread unless a client is
   viewing it; the owner is notified (TUI ping when present, push command when
   away). The model sees only its own call and a short result naming the route.
+- The daemon saves each sent message and reaction before broadcasting it.
+  Opening a chat from the unread badge can therefore show the message even
+  while its tool call is running. In Work the entry can precede the tool
+  call and result, which the provider commits together later.
 - Attachments are stored like `attach` (content-addressed) and shown under the
   message; the push command gets their paths.
 

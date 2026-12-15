@@ -112,17 +112,6 @@ import { isDaybreakModelId } from "@exocortex/shared/daybreak";
 interface TranscriptMarker {
   afterIndex: number;
   message: StoredMessage;
-  /**
-   * Goes right after the message holding this call's tool_result instead
-   * (a sent message under the call that sent it); afterIndex when that
-   * result never made it into the transcript.
-   */
-  afterToolResult?: string;
-}
-
-function holdsToolResult(message: StoredMessage, toolCallId: string): boolean {
-  return Array.isArray(message.content)
-    && message.content.some(block => block.type === "tool_result" && (block as { tool_use_id?: string }).tool_use_id === toolCallId);
 }
 
 function formatRetryNotice(
@@ -147,17 +136,6 @@ function interleaveTranscriptMarkers(
   markers: TranscriptMarker[],
 ): StoredMessage[] {
   if (markers.length === 0) return messages;
-  const anchored = new Map<number, StoredMessage[]>();
-  const placed = markers.filter(marker => {
-    if (!marker.afterToolResult) return true;
-    const at = messages.findIndex(message => holdsToolResult(message, marker.afterToolResult!));
-    if (at < 0) return true;
-    const list = anchored.get(at) ?? [];
-    list.push(marker.message);
-    anchored.set(at, list);
-    return false;
-  });
-  markers = placed;
   const result: StoredMessage[] = [];
   let mi = 0;
   for (let i = 0; i < messages.length; i++) {
@@ -166,8 +144,6 @@ function interleaveTranscriptMarkers(
       mi++;
     }
     result.push(messages[i]);
-    const after = anchored.get(i);
-    if (after) result.push(...after);
   }
   // Trailing markers (after all messages)
   while (mi < markers.length) {
@@ -1263,20 +1239,23 @@ async function orchestrateAdmittedAssistantTurn(
     ...liveConv.messages,
     ...interleaveTranscriptMarkers(completedDisplayMessages(), transcriptMarkers).slice(persistedTurnMessageCount),
   ];
+  /** Messages this turn counted toward his unread badge. */
+  let unreadMessagesCounted = 0;
   /**
-   * A display-only entry of this turn (a sent message, a reaction), after the
-   * call that made it. A message is new: it marks the conversation unread
+   * A display-only entry of this turn (a sent message or reaction).
+   * A message is new: it marks the conversation unread
    * unless a client is viewing it and pings (`ownerMessage`). A reaction is
    * not a new message: it only shows on his.
    */
-  /** Messages this turn counted toward his unread badge. */
-  let unreadMessagesCounted = 0;
-  const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, toolCallId: string | undefined, message = true): void => {
+  const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, message = true): void => {
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,
       message: { role: "system", content: text, metadata },
-      ...(toolCallId ? { afterToolResult: toolCallId } : {}),
     });
+    // A client can open from the badge while this tool round is still running.
+    // Commit at the completed boundary now. Moving this marker after a future
+    // tool result would also invalidate the prefix already saved on disk.
+    persistCompletedTurnPrefix();
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", metadata });
     if (message && !server.hasSubscribers(convId)) {
       convStore.markUnread(convId);
@@ -1320,7 +1299,7 @@ async function orchestrateAdmittedAssistantTurn(
         ...(target ? { replyTo: target } : {}),
       },
     };
-    addOwnerChatEntry(message.text, metadata, message.toolCallId);
+    addOwnerChatEntry(message.text, metadata);
     log("info", `orchestrator: ${convId} sent the owner a message ${id} (${route}${target ? `, reply to ${target.id}` : ""}${pushError ? `, push failed: ${pushError}` : ""})`);
     return { route, id, ...(pushError ? { pushError } : {}) };
   };
@@ -1335,7 +1314,7 @@ async function orchestrateAdmittedAssistantTurn(
       kind: REACTION_KIND,
       reaction: { emoji: reaction.emoji, target },
     };
-    addOwnerChatEntry(`reacted ${reaction.emoji} to "${target.excerpt}"`, metadata, reaction.toolCallId, false);
+    addOwnerChatEntry(`reacted ${reaction.emoji} to "${target.excerpt}"`, metadata, false);
     log("info", `orchestrator: ${convId} reacted ${reaction.emoji} to ${target.id}`);
     return {};
   };

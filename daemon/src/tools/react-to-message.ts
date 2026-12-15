@@ -43,7 +43,7 @@ export const reactToMessage: Tool = {
         isError: true,
       };
     }
-    const reacted = await context.reactToMessage({ messageId: id, emoji, ...(context.toolCallId ? { toolCallId: context.toolCallId } : {}) });
+    const reacted = await context.reactToMessage({ messageId: id, emoji });
     if ("refused" in reacted) return { output: reacted.refused, isError: true };
     if ("unknownTarget" in reacted) return { output: unknownTargetText(reacted.unknownTarget), isError: true };
     return { output: `Reacted ${emoji} to their message.`, isError: false };
