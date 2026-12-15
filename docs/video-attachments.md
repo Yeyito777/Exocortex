@@ -128,24 +128,32 @@ it a small H.264 file usually goes through untouched from the first frame.
 
 ## Over /ssh
 
-The daemon's host is usually across a home uplink of a few Mbit/s (whale's
-measured ~7 Mbit/s up), and every play, replay and seek of a streamed video
-crosses it again: the first frame waits for the source's keyframe (a 1080p
-screen recording's is 200-400 KB), and a seek re-sends a whole GOP. So a TUI
-on `/ssh` with its own `st-play` (with `--pipe`, on its PATH or in
-`/usr/local/bin`, `/opt/homebrew/bin`, `~/.local/bin`) keeps local copies
-(`tui/src/localvideo.ts`):
+When the TUI has its own `st-play --pipe`, it prefetches visible videos over
+the existing SSH master and plays them locally. On the first play, a
+requested clip takes priority over other downloads. A daemon stream gets
+the link to itself and buffers 1.2 seconds of video to ride out short dips.
 
-- Videos up to 32 MB that the history or the viewer shows are downloaded
-  one at a time over SFTP through the /ssh link's own SSH master (no
-  handshake), never while a stream from the daemon plays, checked against
-  their sha256 id, into `<runtime>/video-cache` (2 GB, least recently played
-  go first).
-- A play of a copied video runs the local `st-play --pipe --link local
-  --copy` on it, with the same events as the daemon's playback: original
-  quality, instant start, seeks and replays. A play of one being downloaded
-  (up to 8 MB) waits for it; anything else streams from the daemon as
-  before, and is copied once that stream is over.
+- Short, high-bitrate videos (up to 30 seconds, over 1 MiB and 5 Mb/s)
+  get a playback copy even when the original exceeds 32 MiB. The client
+  sends a script to `ssh HOST sh -s` that checks the stored file's SHA-256
+  and uses ffmpeg to make a fast-start H.264/AAC MP4. It fits within
+  1280×960 at up to 30 fps and about 3 Mb/s. Linux VA-API is preferred
+  when available, with libx264 as the fallback. The temporary file is
+  removed on exit. The original stays intact for opening and export.
+- The binary MP4 crosses SSH once. Playback can start before it finishes
+  when at least 1.3 seconds are buffered and the measured transfer rate
+  leaves enough margin. A temporary loopback HTTP endpoint with a random
+  path serves byte ranges to local st-play, including seeks. It closes
+  when that player exits. Only complete copies up to 16 MiB enter the cache.
+- Other files up to 32 MiB are copied over SFTP and verified against
+  their SHA-256 id. A play waits for an in-progress copy up to 8 MiB.
+- The 2 GiB cache in `<runtime>/video-cache` prefers a playback copy
+  for dense clips even when the original is cached, since terminal throughput
+  can also limit playback. It evicts the oldest played files first. When
+  local playback is unavailable or preparation fails, the daemon streams
+  the video as usual.
+
+See `tui/src/localvideo.ts` and `tui/src/video-preview.ts`.
 
 ## The phone app
 

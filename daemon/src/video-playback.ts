@@ -132,6 +132,8 @@ export class VideoPlayback {
     const args = [
       player.path, "--pipe", "--id", String(command.kittyId),
       "--size", `${command.width}x${command.height}`, "--link", command.link, "--copy",
+      // A remote stream needs enough lead to ride out a brief uplink dip.
+      ...(command.link === "remote" && !stored.mediaType.startsWith("audio/") ? ["--prebuffer", "1200"] : []),
       ...(command.link === "remote" && player.linkRate && linkRateHint() ? ["--link-rate", String(linkRateHint())] : []),
       ...(command.startMs ? ["--start", (command.startMs / 1000).toFixed(3)] : []),
       ...(command.volume !== undefined ? ["--volume", command.volume.toFixed(3)] : []),

@@ -168,7 +168,7 @@ describe("VideoPlayback", () => {
     playback.play(client, play("p1", { startMs: 1500, volume: 0.25 }));
     await waitFor(() => output("p1").includes("k=c"), "the capability query");
     expect(JSON.parse(readFileSync(join(dir, "args.json"), "utf8"))).toEqual([
-      "--pipe", "--id", "4242", "--size", "640x360", "--link", "remote", "--copy", "--start", "1.500", "--volume", "0.250",
+      "--pipe", "--id", "4242", "--size", "640x360", "--link", "remote", "--copy", "--prebuffer", "1200", "--start", "1.500", "--volume", "0.250",
       storedVideoPath(videoId, "video/mp4"),
     ]);
 
@@ -218,6 +218,7 @@ describe("VideoPlayback", () => {
       playback.play(client, play("r3", { link: "local" }));
       await waitFor(() => output("r3").includes("k=c"), "the local query");
       expect(args()).not.toContain("--link-rate");
+      expect(args()).not.toContain("--prebuffer");
     } finally {
       process.env.EXOCORTEX_ST_PLAY = join(dir, "st-play");
       videoPlaybackInternalsForTest.resetStPlay();

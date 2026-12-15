@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VideoRef } from "@exocortex/shared/messages";
@@ -67,7 +67,7 @@ afterEach(() => {
   live = [];
 });
 
-function harness(options: { alias?: string | null; download?: LocalVideoDependencies["download"]; cache?: string } = {}) {
+function harness(options: { alias?: string | null; video?: VideoRef; preview?: LocalVideoDependencies["preview"]; download?: LocalVideoDependencies["download"]; cache?: string } = {}) {
   const events: Event[] = [];
   const daemon: Command[] = [];
   const downloads: string[] = [];
@@ -76,7 +76,8 @@ function harness(options: { alias?: string | null; download?: LocalVideoDependen
     deliver: event => events.push(event),
     sendDaemon: command => daemon.push(command),
     alias: () => options.alias === undefined ? "whale" : options.alias,
-    refFor: videoId => videoId === ref.id ? ref : null,
+    refFor: videoId => videoId === ref.id ? options.video ?? ref : null,
+    preview: options.preview,
     cacheDir,
     player: () => player,
     download: options.download ?? (async (_alias, video, destination) => {
@@ -182,10 +183,82 @@ describe("LocalVideo", () => {
     expect(downloads).toEqual([]);
   });
 
-  test("big videos are never copied", async () => {
+  test("a dense clip plays while downloading, keeps early seeks and reuses the complete preview", async () => {
+    const video = { ...ref, sizeBytes: 40592874, durationMs: 7333 };
+    const gate = Promise.withResolvers<void>();
+    let fetches = 0;
+    const { local, daemon, output, waitFor, cacheDir, events } = harness({
+      video,
+      preview: async (_alias, item, buffer) => {
+        fetches++;
+        buffer.append(Buffer.from("64\n" + "x".repeat(32)));
+        buffer.checkLead(item.durationMs!);
+        await gate.promise;
+        buffer.append(Buffer.from("y".repeat(32)));
+        return buffer.finish();
+      },
+    });
+    const original = join(cacheDir, `${video.id}.mp4`);
+    writeFileSync(original, "");
+    truncateSync(original, video.sizeBytes);
+    local.prefetch([video]);
+    expect(local.handle(play("dense"))).toBe(true);
+    local.handle({ type: "video_control", playbackId: "dense", action: "seek", value: 3 });
+    await waitFor(() => output("dense").includes("k=c"), "the local query");
+    const url = JSON.parse(readFileSync(join(dir, "args.json"), "utf8")).at(-1);
+    expect(url).toStartWith("http://127.0.0.1:");
+    const range = await fetch(url, { headers: { Range: "bytes=24-39" } });
+    expect(range.status).toBe(206);
+    expect(range.headers.get("content-range")).toBe("bytes 24-39/64");
+    expect(local.cachedPath(video)).toBeNull();
+    local.handle({ type: "video_input", playbackId: "dense", data: apc("Gi=77;OK video=h264") });
+    await waitFor(() => output("dense").includes(btoa("cmd=seek 3.000")), "the pending seek");
+    gate.resolve();
+    expect(await range.text()).toBe("xxxxxxxx" + "yyyyyyyy");
+    await waitFor(() => local.cachedPath(video) !== null, "the preview");
+    expect(events.find(event => event.type === "video_status")).toMatchObject({ copy: false });
+    local.handle({ type: "video_stop", playbackId: "dense" });
+    await waitFor(() => events.some(event => event.type === "video_ended"), "the end");
+    expect(local.handle(play("again"))).toBe(true);
+    await waitFor(() => output("again").includes("k=c"), "the cached replay");
+    expect(JSON.parse(readFileSync(join(dir, "args.json"), "utf8")).at(-1)).toBe(join(cacheDir, `${ref.id}.preview.mp4`));
+    expect(fetches).toBe(1);
+    expect(daemon).toEqual([]);
+  });
+
+  test("a failed preview falls back once, without losing controls", async () => {
+    const video = { ...ref, sizeBytes: 40592874, durationMs: 7333 };
+    const { local, daemon, waitFor } = harness({
+      video, preview: async () => { throw new Error("encoder unavailable"); },
+    });
+    expect(local.handle(play("failed"))).toBe(true);
+    local.handle({ type: "video_control", playbackId: "failed", action: "toggle" });
+    await waitFor(() => daemon.length === 2, "the stream and toggle");
+    expect(daemon.map(c => c.type)).toEqual(["video_play", "video_control"]);
+    expect(local.cachedPath(video)).toBeNull();
+  });
+
+  test("closing during startup cancels play and disconnect aborts the transfer", async () => {
+    const video = { ...ref, sizeBytes: 40592874, durationMs: 7333 };
+    const aborted = Promise.withResolvers<void>();
+    const { local, daemon, events } = harness({
+      video, preview: async (_alias, _ref, _buffer, signal) => {
+        signal.addEventListener("abort", () => aborted.resolve());
+        await aborted.promise;
+        throw new Error("aborted");
+      },
+    });
+    expect(local.handle(play("cancel"))).toBe(true);
+    expect(local.handle({ type: "video_stop", playbackId: "cancel" })).toBe(true);
+    local.stopAll();
+    await aborted.promise;
+    expect(daemon).toEqual([]);
+    expect(events).toEqual([]);
+  });
+
+  test("large videos without a known duration are not prefetched", () => {
     const { local, downloads } = harness();
     local.prefetch([{ ...ref, id: "e".repeat(64), sizeBytes: 64 * 1024 * 1024 }]);
-    await Bun.sleep(20);
     expect(downloads).toEqual([]);
   });
 });
