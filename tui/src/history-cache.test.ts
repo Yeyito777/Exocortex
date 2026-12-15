@@ -6,7 +6,7 @@ import { HistoryCache } from "./history-cache";
 
 const entry = (text: string): DisplayEntry => ({ type: "user", text: text.repeat(1024), metadata: null });
 const request = (reqId: string, convId = "a"): LoadConversationCommand => ({ type: "load_conversation", reqId, convId, turns: 5 });
-const response = (reqId: string, entries = [entry("a"), entry("b")], convId = "a"): HistoryResponse => ({
+const response = (reqId: string, entries = [entry("a"), entry("b")], convId = "a"): Extract<HistoryResponse, { type: "conversation_loaded" }> => ({
   type: "conversation_loaded", reqId, convId, provider: "openai", model: "gpt-5.4", effort: "high",
   fastMode: false, entries, contextTokens: 123, toolOutputsIncluded: false,
   historyStartIndex: 10, historyTotalEntries: 12, hasOlderHistory: true,
@@ -54,6 +54,42 @@ describe("content-checked remote history cache", () => {
     expect(cache.receive(encodeHistoryDelta(updated, second.cachedEntryHashes), noRetry)).toEqual(updated);
     expect(cache.prepare(request("3")).cachedEntryHashes).toBeUndefined();
     expect(cache.prepare({ ...cmd, reqId: "4", beforeEntryIndex: 9 }).cachedEntryHashes).toBeUndefined();
+  });
+
+  test("reopens a short folded chat from matching contiguous pages including partial entries", () => {
+    const cache = new HistoryCache();
+    const open = { ...response("open"), historyRev: "epoch.4", historyStartBlockIndex: 8 };
+    const fill = (from: number, to: number, folded = true, rev = "epoch.4") => {
+      const reqId = String(from);
+      const cmd = cache.prepare<LoadConversationHistoryCommand>({ type: "load_conversation_history", convId: "a",
+        reqId, folded, requestSource: "initial-backfill", beforeEntryIndex: 10, beforeBlockIndex: from, turns: 15 });
+      const page: HistoryResponse = { type: "conversation_history_loaded", convId: "a", reqId,
+        requestSource: "initial-backfill", historyRev: rev, historyTotalEntries: 12, historyStartUserIndex: 3,
+        historyStartIndex: 10, historyStartBlockIndex: to, historyEndIndex: 10, historyEndBlockIndex: from,
+        hasOlderHistory: true, entries: [{ type: "ai", metadata: null, blocks: [{ type: "text", text: "tiny" }] }] };
+      cache.receive(encodeHistoryDelta(page, cmd.cachedEntryHashes), noRetry);
+    };
+    fill(8, 4);
+    fill(4, 0);
+    const pages = cache.openingFill(open);
+    expect(pages.map(p => p.historyStartBlockIndex)).toEqual([4, 0]);
+    pages[0]!.entries.length = 0;
+    expect(cache.openingFill(open)[0]!.entries).toHaveLength(1);
+    expect(cache.openingFill({ ...open, historyRev: "epoch.5" })).toEqual([]);
+    expect(cache.openingFill({ ...open, historyRev: undefined })).toEqual([]);
+    expect(cache.openingFill({ ...open, convId: "b" })).toEqual([]);
+    expect(cache.openingFill({ ...open, historyStartBlockIndex: 9 })).toEqual([]);
+    expect(cache.openingFill({ ...open, historyTotalEntries: 13 })).toEqual([]);
+    expect(cache.openingFill({ ...open, initialBackfillReqId: "pushed" })).toEqual([]);
+    fill(4, 0, true, "epoch.5");
+    expect(cache.openingFill(open)).toHaveLength(1);
+    fill(8, 4, false);
+    expect(cache.openingFill(open)).toEqual([]);
+    fill(8, 8);
+    expect(cache.openingFill(open)).toEqual([]);
+    fill(8, 4);
+    cache.clear();
+    expect(cache.openingFill(open)).toEqual([]);
   });
 
   test("a pushed initial backfill is delta-encoded against the conversation's last one, whatever its cursor", () => {

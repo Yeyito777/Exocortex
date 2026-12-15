@@ -27,6 +27,8 @@ export interface ProvisionalOpen {
   current: boolean;
   /** pageKey of the painted opening page and backfill. */
   loadedKey: string;
+  /** Extra pages painted locally, outside the watched opening page. */
+  fillRevision?: string;
   /** The painted live part of a running turn: an answer may only extend it. */
   live: { blocks: Block[]; blockOffset: number } | null;
   backfillKey: string | null;
@@ -143,6 +145,7 @@ export function reconcileProvisionalOpen(state: RenderState, event: Event): Prov
       ? live !== null && (event.pendingAI.blockOffset ?? 0) === live.blockOffset && findSnapshotAlignment(live.blocks, event.pendingAI.blocks) !== null
       : live === null;
     const matches = event.convId === provisional.convId && liveMatches
+      && (!provisional.fillRevision || event.historyRev === provisional.fillRevision)
       && Boolean(event.initialBackfillReqId) === (provisional.backfillKey !== null)
       && pageKey(event) === provisional.loadedKey;
     if (!matches) return replace(state, provisional, [event]);

@@ -669,6 +669,43 @@ describe("folded-work elision", () => {
     expect(JSON.stringify(after.entries).length).toBeLessThan(128 * 1024);
   });
 
+  test("folding considers the whole reply across a sent message before charging the opening page", () => {
+    const command = "x".repeat(70_000);
+    const work: DisplayEntry = { type: "ai", metadata: null, blocks: [
+      { type: "text", text: "progress ".repeat(35) },
+      ...Array.from({ length: 10 }, (_, i) => [
+        { type: "tool_call" as const, toolCallId: String(i), toolName: "Bash", input: { command }, summary: command },
+        { type: "tool_result" as const, toolCallId: String(i), toolName: "", output: "", isError: false },
+      ]).flat(),
+    ] };
+    const open = (tail: string) => pageDisplayHistory([
+      user("previous"), ai("still visible"), user("request"), work, { type: "system", text: "sent" }, ai(tail),
+    ], 100, undefined, {
+      viewport: { rows: 60, cols: 187, folded: true, chat: true },
+      byteBudget: 128 * 1024, elideFoldedWork: true,
+    });
+    const page = open("answer ".repeat(70));
+    expect(page.startIndex).toBe(0);
+    expect(page.entries[3]).toMatchObject({ type: "ai" });
+    const folded = page.entries[3];
+    if (folded?.type !== "ai") throw new Error("missing work");
+    expect(folded.blocks[1]).toMatchObject({ elided: { entry: 3, block: 1 } });
+    expect(JSON.stringify(page.entries).length).toBeLessThan(10_000);
+    // A genuine split answer still shows its calls in the folded view.
+    expect(open("Done.").startBlockIndex).toBeGreaterThan(0);
+  });
+
+  test("hidden rounds fill the remaining byte budget without consuming visible rows", () => {
+    const turn = agentTurn(200);
+    const opts = { byteBudget: 8 * 1024, elideFoldedWork: true };
+    const byBytes = pageDisplayHistory([turn], 1, undefined, opts);
+    expect(byBytes.startBlockIndex).toBeGreaterThan(0);
+    const folded = pageDisplayHistory([turn], 1, undefined, {
+      ...opts, viewport: { rows: 5, cols: 80, folded: true },
+    });
+    expect(folded.startBlockIndex).toBe(byBytes.startBlockIndex);
+  });
+
   test("a huge single message opens folded in one page instead of many", () => {
     const entries: DisplayEntry[] = [user("Do the big job."), hugeAgentTurn(320)];
     const byteBudget = 128 * 1024;

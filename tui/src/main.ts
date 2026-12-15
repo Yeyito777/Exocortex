@@ -644,6 +644,10 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
   if (!pushedReqId && isProvisionalStale(state)) return false;
   const request = beginOlderHistoryLoad(state, turns);
   if (!request) return false;
+  // Automatic pages that fill a short Chat are part of its opening, even
+  // when layout discovers the gap after the first page has arrived.
+  if (!state.pendingHistoryNavigation && state.scrollOffset === 0 && chatViewActive(state)
+      && state.layout.totalLines < state.layout.messageAreaHeight) requestSource = "initial-backfill";
   state.historyLoadingRequestId = pushedReqId ?? daemon.loadConversationHistory(
     request.convId,
     request.beforeEntryIndex,
@@ -1259,6 +1263,14 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
   if (backfill && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", backfill.reqId)) {
     handleEvent(backfill, state, daemon);
   } else if (!backfill) {
+    if (current && view.folded && view.rev === loaded.historyRev && chatViewActive(state)
+        && !openingBackfillTurns(state, view.convId)) {
+      for (const page of daemon.cachedOpeningFill(loaded)) {
+        if (!page.reqId || !requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", page.reqId)) break;
+        if (state.provisionalOpen) state.provisionalOpen.fillRevision = view.rev ?? undefined;
+        handleEvent(page, state, daemon);
+      }
+    }
     // A bottom-open copy may be revisited with a saved scroll position.
     // An anchor outside the copy still waits for its missing pages.
     completeInitialConversationBackfill(state, view.convId);

@@ -178,7 +178,10 @@ arrives empty (`input: {}`, `summary: ""`, `text: ""`) with
 results stay, and so does the last tool call where a running turn may show it
 as its newest step: every entry's while the conversation has a turn running,
 otherwise only the page's newest assistant entry's (a turn resumed after a
-restart continues it). Byte budgets count the elided entry, so one page covers
+restart continues it). The daemon checks for calls that split a visible reply
+across assistant entries of the same turn, including when a sent message
+separates them. Hidden rounds consume bytes but no rendered rows.
+Byte budgets count the elided entry, so one page covers
 the history the client shows instead of a long turn's tool inputs (a
 1,000-call message: one page instead of six). A folded open's row estimate
 also leaves out what the TUI folds to nothing: notifications, and in a

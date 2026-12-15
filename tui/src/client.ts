@@ -1255,6 +1255,10 @@ export class DaemonClient {
     };
   }
 
+  cachedOpeningFill(open: Extract<Event, { type: "conversation_loaded" }>) {
+    return this.sshAlias ? this.historyCache.openingFill(open) : [];
+  }
+
   loadConversationHistory(
     convId: string,
     beforeEntryIndex: number,

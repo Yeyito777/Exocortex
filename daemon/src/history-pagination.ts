@@ -130,15 +130,31 @@ export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLi
  * and thinking emptied and marked elided. Returns the entry itself when there
  * is nothing to leave out.
  */
-export function elideFoldedWork(entry: DisplayEntry, index: number, keepLastToolCall: boolean): DisplayEntry {
+export function elideFoldedWork(
+  entry: DisplayEntry, index: number, keepLastToolCall: boolean, newer?: readonly DisplayEntry[],
+): DisplayEntry {
   if (entry.type !== "ai") return entry;
   let lastToolCall = -1;
   for (let block = entry.blocks.length - 1; block >= 0; block--) {
     if (entry.blocks[block]!.type === "tool_call") { lastToolCall = block; break; }
   }
   const end = keepLastToolCall ? lastToolCall : lastToolCall + 1;
-  // A reply split by its last tool calls shows those calls folded too.
-  const shown = new Set(splitReplyReveal(entry.blocks));
+  // A sent message can divide one turn into several assistant entries. The
+  // TUI decides which calls split a reply across the whole turn. Looking
+  // only at the entry ending in calls can retain megabytes of hidden inputs.
+  let reveal = splitReplyReveal(entry.blocks);
+  if (reveal.length && newer?.length) {
+    // Selection walks newest first. Only join for a possible split reply.
+    const turn = entry.blocks.slice();
+    let start = newer.length;
+    while (start && newer[start - 1]!.type !== "user") start--;
+    for (let i = newer.length - 1; i >= start; i--) {
+      const part = newer[i]!;
+      if (part.type === "ai") for (const block of part.blocks) turn.push(block);
+    }
+    reveal = splitReplyReveal(turn);
+  }
+  const shown = new Set(reveal);
   let blocks: Block[] | null = null;
   for (let block = 0; block < end; block++) {
     if (shown.has(block)) continue;
@@ -456,8 +472,9 @@ export function selectHistoryWindow(
       mayShowRunningStep = false;
     }
     // Elided whole, so block references stay absolute and the cut below sees elided sizes.
+    const keepStep = mayShowRunningStep || (candidate.entry.type === "ai" && !aiNewerInWindow);
     const source = elide
-      ? elideFoldedWork(candidate.entry, candidate.index, mayShowRunningStep || (candidate.entry.type === "ai" && !aiNewerInWindow))
+      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, aiNewerInTurn ? selected : undefined)
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"
@@ -500,7 +517,10 @@ export function selectHistoryWindow(
           entry.blocks,
           byteBudget === undefined ? Number.POSITIVE_INFINITY : byteBudget - usedBytes,
           selected.length === 0,
-          rowsNeeded === undefined ? undefined : { needed: rowsNeeded, cols: rowTarget!.cols, wholeFits: !overBytes, chrome: aiEntryChromeRows(entry) },
+          // Raw tool rows cannot fill a folded viewport. On byte overflow,
+          // take every complete round that fits instead of stopping on hidden rows.
+          rowsNeeded === undefined || (rowTarget?.folded && overBytes) ? undefined
+            : { needed: rowsNeeded, cols: rowTarget!.cols, wholeFits: !overBytes, chrome: aiEntryChromeRows(entry) },
         );
         if (tailStart < 0) break;
         if (tailStart > 0) {

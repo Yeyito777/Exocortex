@@ -146,18 +146,19 @@ SSH compression, 0.36–0.38 KiB/s on the wire (the simulator compresses like
 
 ## Transport cache
 
-`/ssh` already adopts a persistent, compression-enabled SSH proxy. Conversation
-opens already load five recent turns, then backfill ten more; expanded tool
-outputs are fetched separately. However, both history pages were retransmitted
-in full on every revisit.
-
-The TUI now keeps a transport-only, in-memory LRU cache for remote history loads:
+The SSH client keeps remote history pages in an in-memory LRU cache.
 
 - Up to 64 pages / 8 MiB of estimated serialized-entry and hash storage, plus
   at most 8 MiB of request-pinned bases and 64 outstanding tracked requests.
-- Cache entries are immutable serialized JSON, not mutable rendered blocks.
-  Entries smaller than 257 characters are not cached: advertising a hash would
-  consume too much of the potential bandwidth saving.
+- The cache stores immutable serialized entries. Only entries over 256
+  characters get hashes. Automatic fills also retain the small entries
+  needed to reconstruct complete pages.
+- On reopening a current, bottom-aligned Chat, the TUI paints contiguous
+  automatic fills with the opening copy, up to 2 MiB of estimated storage.
+  The conversation, revision, total entry count and both parts of the cursor
+  must match. A different revision in the live answer replaces the entire
+  window even when its newest entries are unchanged. A miss falls back to
+  ordinary paging. A restart clears these extra pages.
 - The opening backfill rides the open itself (`initialBackfill`, see
   [direct daemon commands](daemon-ipc.md#opening-a-conversation)); its cursor
   is unknown when the open is sent, so its cached base is that conversation's

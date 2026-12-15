@@ -3,7 +3,10 @@ import { log } from "./log";
 import { historyEntryHash, MAX_CACHED_HISTORY_ENTRIES, type HistoryResponse } from "@exocortex/shared/history-delta";
 
 type HistoryRequest = Extract<Command, { type: "load_conversation" | "load_conversation_history" }>;
+type OlderPage = Extract<HistoryResponse, { type: "conversation_history_loaded" }>;
 interface Page {
+  /** Only folded automatic fills can be replayed. Strings are shared with the delta base. */
+  fill?: { header: Omit<OlderPage, "entries">; entries: string[] };
   entries: string[];
   hashes: string[];
   bytes: number;
@@ -28,7 +31,7 @@ function initialBackfillKey(convId: string, turns: number): string {
   return JSON.stringify(["initial_backfill", convId, turns]);
 }
 
-/** Transport-only cache. Never displays stale state or retains mutable UI objects.
+/** Immutable delta bases and revision-checked opening fills.
  * LRU storage and request-pinned bases each have a separate memory budget. */
 export class HistoryCache {
   private pages = new Map<string, Page>();
@@ -97,7 +100,7 @@ export class HistoryCache {
   /** The cached page under `key`, pinned for an outstanding request, if the pin budget allows. */
   private pin(key: string): Page | undefined {
     const base = this.pages.get(key);
-    if (!base || this.pinnedBytes + base.bytes > this.budget) return undefined;
+    if (!base?.hashes.length || this.pinnedBytes + base.bytes > this.budget) return undefined;
     this.pages.delete(key);
     this.pages.set(key, base);
     this.pinnedBytes += base.bytes;
@@ -165,20 +168,53 @@ export class HistoryCache {
         return null;
       }
     }
-    this.remember(pending.key, full);
+    this.remember(pending.key, full, !pending.pushed && pending.command.type === "load_conversation_history"
+      && pending.command.folded === true && pending.command.requestSource === "initial-backfill");
     return full;
   }
 
-  private remember(key: string, event: HistoryResponse): void {
+  /** Replay only a contiguous prefix of the pages that filled this exact
+   * opening. Bound the synchronous work even after a long run of quiet turns. */
+  openingFill(open: Extract<HistoryResponse, { type: "conversation_loaded" }>): OlderPage[] {
+    if (!open.historyRev || !open.hasOlderHistory || open.initialBackfillReqId) return [];
+    let index = open.historyStartIndex ?? 0;
+    let block = open.historyStartBlockIndex ?? 0;
+    let remaining = 2 * 1024 * 1024;
+    const pages: OlderPage[] = [];
+    const recent = [...this.pages.values()].reverse();
+    while (index || block) {
+      const page = recent.find(({ fill }) => fill && fill.header.convId === open.convId
+        && fill.header.historyRev === open.historyRev && fill.header.historyTotalEntries === open.historyTotalEntries
+        && fill.header.historyEndIndex === index && (fill.header.historyEndBlockIndex ?? 0) === block);
+      if (!page?.fill || page.bytes > remaining) break;
+      const { header, entries } = page.fill;
+      const next = header.historyStartBlockIndex ?? 0;
+      if (header.historyStartIndex > index || (header.historyStartIndex === index && next >= block)) break;
+      remaining -= page.bytes;
+      pages.push({ ...header, reqId: `fill_${open.reqId}_${pages.length}`, entries: entries.map(text => JSON.parse(text)) });
+      if (!header.hasOlderHistory) break;
+      index = header.historyStartIndex;
+      block = next;
+    }
+    return pages;
+  }
+
+  private remember(key: string, event: HistoryResponse, automatic = false): void {
     // Serialize before UI handlers can mutate blocks (e.g. expanded tool output).
     const old = this.pages.get(key);
     if (old) { this.pages.delete(key); this.bytes -= old.bytes; }
     // A 64-character hash in the request is not worthwhile for tiny entries.
-    const entries = event.entries.map(entry => JSON.stringify(entry)).filter(entry => entry.length > 256);
-    if (!entries.length || entries.length > MAX_CACHED_HISTORY_ENTRIES) return;
-    const bytes = entries.reduce((total, entry) => total + entry.length * 2 + 128, 0);
+    const serialized = event.entries.map(entry => JSON.stringify(entry));
+    const entries = serialized.filter(entry => entry.length > 256);
+    const replay = automatic && event.type === "conversation_history_loaded" && event.historyRev && serialized.length;
+    if ((!entries.length && !replay) || entries.length > MAX_CACHED_HISTORY_ENTRIES) return;
+    const bytes = (replay ? serialized : entries).reduce((total, entry) => total + entry.length * 2 + 128, 0);
     if (bytes > this.budget) return;
-    const page = { entries, bytes, hashes: entries.map(historyEntryHash) };
+    const page: Page = { entries, bytes, hashes: entries.map(historyEntryHash) };
+    if (replay && event.type === "conversation_history_loaded") {
+      const { entries: _entries, ...header } = event;
+      page.fill = { header, entries: serialized };
+    }
     while (this.pages.size && (this.bytes + bytes > this.budget || this.pages.size >= this.maxPages)) {
       const oldest = this.pages.keys().next().value!;
       this.bytes -= this.pages.get(oldest)!.bytes;

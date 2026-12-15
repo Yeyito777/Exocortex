@@ -83,7 +83,7 @@ describe("opening a chat", () => {
     const first = rowOf(state, "hello");
     state.pendingHistoryNavigation = "history_gg";
     renderSilently(state);
-    expect(rowOf(state, "Loading...")).toBeGreaterThanOrEqual(0);
+    expect(rowOf(state, "Loading...")).toBe(0);
     expect(rowOf(state, "hello")).toBe(first);
   });
 
@@ -94,7 +94,7 @@ describe("opening a chat", () => {
     state.historyStartIndex = 10;
     state.historyLoadingStartedAt = Date.now();
     renderSilently(state);
-    expect(rowOf(state, "Loading...")).toBeGreaterThanOrEqual(0);
+    expect(rowOf(state, "Loading...")).toBe(0);
     state.historyLoadingOlder = false;
     renderSilently(state);
     expect(rowOf(state, "Loading...")).toBe(-1);
@@ -120,7 +120,8 @@ describe("opening a chat", () => {
     renderSilently(state);
     const rows = visibleRows(state);
     const loading = rows.findIndex(row => row.includes("Loading"));
-    expect(loading).toBeGreaterThanOrEqual(0);
+    expect(loading).toBe(0);
+    expect(rows.filter(row => row.includes("Loading"))).toHaveLength(1);
     expect(rows.some(row => row.includes(formatDividerDate(yesterday)))).toBe(false);
   });
 });
@@ -187,6 +188,7 @@ describe("day rows while older pages are still to come", () => {
 describe("opening a chat not loaded yet", () => {
   test.each([true, false])("shows progress on the first frame (owner chat: %s)", ownerChat => {
     const state = chat(ownerChat);
+    state.historyHasOlder = true;
     state.conversationLoading = { convId: state.convId!, startedAt: Date.now() };
     renderSilently(state);
     expect(rowOf(state, "Loading...")).toBe(0);

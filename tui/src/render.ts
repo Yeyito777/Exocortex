@@ -1144,8 +1144,16 @@ function bottomAlignedViewportRows(
     rows = rows.slice(0, messageAreaHeight - shift);
   }
   if (shift <= 0) return topAligned;
-  const padded: ViewportHistoryRow[] = new Array(shift);
-  padded.push(...rows);
+  // Keep the loading indicator (and any pinned instructions above it)
+  // at the top. Only the messages belong against the composer. Preserve
+  // each row's logical index for pointer hits and scroll anchors.
+  const loading = rows.findLastIndex(row => {
+    const segment = lineAnchors[row.lineIndex]?.segment;
+    return segment === "history_loading" || segment === "conversation_loading";
+  });
+  const padded: ViewportHistoryRow[] = rows.slice(0, loading + 1);
+  padded.length += shift;
+  padded.push(...rows.slice(loading + 1));
   return padded;
 }
 

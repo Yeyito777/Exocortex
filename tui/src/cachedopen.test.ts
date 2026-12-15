@@ -90,6 +90,12 @@ describe("opening a conversation from its cached copy", () => {
     expect(reconcileProvisionalOpen(state, answer("open")).kind).toBe("confirmed");
   });
 
+  test("a changed revision replaces locally filled pages even when the newest entries match", () => {
+    const state = paint(true);
+    state.provisionalOpen!.fillRevision = "e.1";
+    expect(reconcileProvisionalOpen(state, answer("open", ENTRIES, { historyRev: "e.2" })).kind).toBe("replace");
+  });
+
   test("an answer matching the copy changes nothing on screen, only metadata", () => {
     const state = paint(false);
     const messages = state.messages;
