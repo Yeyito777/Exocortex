@@ -17,6 +17,20 @@ import {
 import { log } from "../log";
 import { getProviderAdapter, getProviderAdapters } from "./catalog";
 
+/** Keep the menu consistent across catalog refreshes and clients, without adding levels. */
+export function effortMenuModels(provider: ProviderId, models: readonly ModelInfo[]): ModelInfo[] {
+  if (provider !== "openai" && provider !== "anthropic") return [...models];
+  return models.map(model => {
+    const max = model.supportedEfforts.find(item => item.effort === "max");
+    if (!max) return model;
+    const persistent = model.supportedEfforts.find(item => item.effort === "persistent");
+    const supportedEfforts = model.supportedEfforts.filter(item => item !== persistent);
+    supportedEfforts.splice(supportedEfforts.indexOf(max), 1,
+      ...(persistent ? [persistent] : []), { effort: "max", description: "not recommended" });
+    return { ...model, supportedEfforts };
+  });
+}
+
 function buildFallbackProviderInfo(providerId: ProviderId): ProviderInfo {
   const adapter = getProviderAdapter(providerId);
   return {
@@ -25,7 +39,7 @@ function buildFallbackProviderInfo(providerId: ProviderId): ProviderInfo {
     defaultModel: DEFAULT_MODEL_BY_PROVIDER[providerId],
     allowsCustomModels: adapter.allowsCustomModels,
     supportsFastMode: adapter.supportsFastMode,
-    models: [...adapter.models.fallbackModels],
+    models: effortMenuModels(providerId, adapter.models.fallbackModels),
   };
 }
 
@@ -104,7 +118,7 @@ function chooseDefaultModel(providerId: ProviderId, models: ModelInfo[]): ModelI
 async function refreshProviderInfo(fallback: ProviderInfo): Promise<ProviderInfo> {
   try {
     const adapter = getProviderAdapter(fallback.id);
-    const models = await adapter.models.fetch();
+    const models = effortMenuModels(fallback.id, await adapter.models.fetch());
     return {
       id: fallback.id,
       label: adapter.label,

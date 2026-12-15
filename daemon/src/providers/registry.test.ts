@@ -1,8 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID } from "@exocortex/shared/messages";
-import { canonicalizeModel, getDefaultModel, getDefaultProvider, getModelInfo, getProvider, hasProvider, isKnownModel, normalizeEffort, supportsImageInputs } from "./registry";
+import { effortMenuModels, canonicalizeModel, getDefaultModel, getDefaultProvider, getModelInfo, getProvider, hasProvider, isKnownModel, normalizeEffort, supportsImageInputs } from "./registry";
 
 describe("provider registry defaults", () => {
+  test("labels Max on Claude and OpenAI, with Persistent directly above Max", () => {
+    const max = { effort: "max" as const, description: "not recommended" };
+    expect(getModelInfo("anthropic", "claude-opus-5-5")?.supportedEfforts).toContainEqual(max);
+    const astra = getModelInfo("openai", "gpt-6.3-astra")!;
+    expect(astra.supportedEfforts).toContainEqual(max);
+    const model = { ...astra, supportedEfforts: [
+      { effort: "max" as const, description: "Maximum" },
+      { effort: "ultra" as const, description: "Ultra" },
+      { effort: "persistent" as const, description: "Long tasks" },
+    ] };
+    expect(effortMenuModels("openai", [model])[0].supportedEfforts).toEqual([
+      model.supportedEfforts[2], max, model.supportedEfforts[1],
+    ]);
+    expect(effortMenuModels("deepseek", [model])[0].supportedEfforts[0].description).toBe("Maximum");
+  });
+
   test("prefers the shared default provider", () => {
     expect(getDefaultProvider().id).toBe(DEFAULT_PROVIDER_ID);
   });
