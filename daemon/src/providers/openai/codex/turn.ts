@@ -18,7 +18,7 @@ import { connectivity } from "../../../connectivity";
 import type { ApiMessage, ModelId } from "../../../messages";
 import { hostToolDefs, hostToolServerInstructions, type ToolDef } from "../../anthropic/host-tools";
 import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachments";
-import { AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
+import { needsHardwareKey, AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
 import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
@@ -101,6 +101,7 @@ function dynamicTools(tools: readonly ToolDef[]): Json[] {
 export function translateCodexError(error: Json | null | undefined, fallback = "Codex ended the turn with an error."): Error {
   const message = typeof error?.message === "string" && error.message ? error.message : fallback;
   const details = typeof error?.additionalDetails === "string" && error.additionalDetails ? ` (${error.additionalDetails})` : "";
+  if (needsHardwareKey(message)) return new NonRetryableProviderError(`Codex: ${message}${details}`);
   const info = error?.codexErrorInfo;
   const kind = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : null;
   switch (kind) {

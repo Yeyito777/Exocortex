@@ -305,6 +305,12 @@ describe("Codex request routing and settings", () => {
     expect(codexEffort(undefined, "gpt-6.2-astra")).toBeUndefined();
     expect(codexServiceTier("fast", "gpt-6.2-astra")).toEqual({ wire: "priority", billing: "fast" });
     expect(codexServiceTier(undefined, "gpt-6.2-astra")).toEqual({ wire: null, billing: "standard" });
+    const message = "Please re-authenticate with your hardware key and try your request again.";
+    for (const codexErrorInfo of [null, "unauthorized", { responseStreamDisconnected: { httpStatusCode: null } }]) {
+      const error = translateCodexError({ message, codexErrorInfo });
+      expect(error).toBeInstanceOf(NonRetryableProviderError);
+      expect(error.message).toBe(`Codex: ${message}`);
+    }
     expect(translateCodexError({ message: "bad key", codexErrorInfo: "unauthorized" })).toBeInstanceOf(AuthError);
     expect(translateCodexError({ message: "spent", codexErrorInfo: "apiKeySpendLimitExceeded" })).toBeInstanceOf(NonRetryableProviderError);
     expect(translateCodexError({ message: "long", codexErrorInfo: "contextWindowExceeded" })).toBeInstanceOf(ContextWindowProviderError);

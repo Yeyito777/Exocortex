@@ -887,6 +887,22 @@ describe("setModel", () => {
 });
 
 describe("trimConversation", () => {
+  test("only removes copies of the final error since the last owner prompt and preserves context", () => {
+    const id = mkId("trim-duplicate-errors");
+    const conv = create(id, "openai", "gpt-5.4");
+    conv.lastContextTokens = 1234;
+    const error = { role: "system" as const, content: "✗ provider error", metadata: null };
+    const prompt = { role: "user" as const, content: "continue", metadata: null };
+    const report = { role: "user" as const, content: "update", metadata: {
+      startedAt: 3, endedAt: 3, tokens: 0, model: conv.model, automation: { kind: "exo_send" as const },
+    } };
+    conv.messages.push(error, prompt, error, report, error);
+    expect(trimConversation(id, "duplicate-errors", 10)?.changed).toBe(true);
+    expect(conv.messages).toEqual([error, prompt, report, error]);
+    expect(conv.lastContextTokens).toBe(1234);
+    expect(trimConversation(id, "duplicate-errors", 10)?.changed).toBe(false);
+  });
+
   test("trims oldest history entries and clears stale context", () => {
     const id = mkId("trim-messages");
     const conv = create(id, "openai", "gpt-5.4");

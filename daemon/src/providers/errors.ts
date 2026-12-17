@@ -1,3 +1,8 @@
+/** The session needs a hardware-key sign-in. Neither reconnecting nor a new wake can fix it. */
+export function needsHardwareKey(message: string): boolean {
+  return /not authenticated with (?:one of )?your authori[sz]ed hardware keys?\b|re-?authenticate with your hardware key\b/i.test(message);
+}
+
 export class AuthError extends Error {
   constructor(message: string) {
     super(message);

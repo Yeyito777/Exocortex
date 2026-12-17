@@ -635,12 +635,14 @@ function loadConversation(id: string): Conversation | undefined {
   return conv;
 }
 
-function applyConversationMutation(id: string, conv: Conversation): void {
+function applyConversationMutation(id: string, conv: Conversation, replayChanged = true): void {
   releaseArchiveWindow(conv.messages);
   forgetFullArchiveWindow(conv.messages);
-  conv.lastContextTokens = null;
-  conv.activeContext = null;
-  conv.updatedAt = Date.now();
+  if (replayChanged) {
+    conv.lastContextTokens = null;
+    conv.activeContext = null;
+    conv.updatedAt = Date.now();
+  }
   markDirty(id, "messages");
   flush(id);
 }
@@ -650,7 +652,7 @@ export function trimConversation(id: string, mode: TrimMode, count: number): Tri
   if (!conv) return null;
 
   const result = trimConversationInPlace(conv, mode, count);
-  if (result.changed) applyConversationMutation(id, conv);
+  if (result.changed) applyConversationMutation(id, conv, mode !== "duplicate-errors");
   return result;
 }
 

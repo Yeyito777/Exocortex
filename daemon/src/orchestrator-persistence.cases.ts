@@ -421,6 +421,37 @@ describe("instant steering", () => {
     expect(getQueuedMessages(convId)).toEqual([]);
   });
 
+  test("hardware-key rejection accepts queued and later reports without starting more requests", async () => {
+    const convId = id("hardware-key");
+    create(convId, "openai", "gpt-5.6-sol");
+    const events: Array<Record<string, unknown>> = [];
+    const fakeServer = server(events) as never;
+    const automation = { kind: "exo_send" as const, sourceId: "child" };
+    const requests: unknown[][] = [];
+    const fakeStream = (async (_provider, messages) => {
+      requests.push(messages.map(message => withoutChatId(message.content)));
+      if (requests.length === 1) {
+        pushQueuedMessage(convId, "queued report", "message-end", undefined, undefined, undefined,
+          undefined, undefined, automation);
+        throw new Error("Codex: This session was not authenticated with one of your authorized hardware keys.");
+      }
+      return finalAnswer("received");
+    }) as typeof streamMessage;
+    const send = (text: string, automated = false) => orchestrateSendMessage(fakeServer, null, undefined,
+      convId, text, Date.now(), callbacks(fakeStream), undefined, automated ? { automation } : {});
+    expect((await send("work")).ok).toBe(false);
+    expect(isStreaming(convId)).toBe(false);
+    expect(getQueuedMessages(convId)).toEqual([]);
+    expect((await send("later report", true)).ok).toBe(false);
+    expect(requests).toHaveLength(1);
+    expect(events.filter(e => e.type === "system_message")).toHaveLength(1);
+    expect(loadPersisted(convId)!.messages.filter(m => m.role === "system")).toHaveLength(1);
+    expect((await send("continue")).ok).toBe(true);
+    expect(requests[1]?.slice(-3)).toEqual(["queued report", "later report", "continue"]);
+    expect((await send("new report", true)).ok).toBe(true);
+    expect(requests).toHaveLength(3);
+  });
+
   test("a report arriving after the last tool starts the next response exactly once", async () => {
     const convId = id("no-more-tools");
     create(convId, "openai", "gpt-5.6-sol");

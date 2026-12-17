@@ -6,7 +6,7 @@
  */
 
 import type { ApiContentBlock, Conversation, StoredMessage } from "./messages";
-import { buildHistoryTurnMap, isToolResultMessage } from "./messages";
+import { buildHistoryTurnMap, isRealUserMessage, isToolResultMessage } from "./messages";
 import type { TrimMode } from "./protocol";
 
 const TRIMMED_TOOL_RESULT_PLACEHOLDER = "[Output removed by /trim]";
@@ -220,6 +220,23 @@ function resumesCodexThread(conv: Conversation): boolean {
   return conv.provider === "openai" && conv.messages.some((message) => message.providerData?.codex);
 }
 
+/** Keep the final error. Automated reports and tool rounds between copies are real history. */
+function trimDuplicateErrors(conv: Conversation, count: number): TrimConversationResult {
+  const last = conv.messages.at(-1);
+  let removed = 0;
+  if (last?.role === "system" && typeof last.content === "string" && last.content.startsWith("✗ ")) {
+    for (let i = conv.messages.length - 2; i >= 0 && removed < count; i--) {
+      const message = conv.messages[i]!;
+      if (isRealUserMessage(message) && !message.metadata?.automation) break;
+      if (message.role !== "system") continue;
+      if (message.content !== last.content) break;
+      conv.messages.splice(i, 1);
+      removed++;
+    }
+  }
+  return { changed: removed > 0, message: `Removed ${removed} duplicate error messages.` };
+}
+
 function trimInPlace(conv: Conversation, mode: TrimMode, count: number): TrimConversationResult {
   switch (mode) {
     case "messages":
@@ -238,6 +255,7 @@ export function trimConversationInPlace(conv: Conversation, mode: TrimMode, coun
     return { changed: false, message: "Trim count must be a positive integer." };
   }
 
+  if (mode === "duplicate-errors") return trimDuplicateErrors(conv, count);
   const result = trimInPlace(conv, mode, count);
   if (result.changed && resumesClaudeCodeSession(conv)) return { ...result, message: `${result.message}\n${CLAUDE_CODE_TRIM_NOTE}` };
   if (result.changed && resumesGeminiSession(conv)) return { ...result, message: `${result.message}\n${GEMINI_TRIM_NOTE}` };

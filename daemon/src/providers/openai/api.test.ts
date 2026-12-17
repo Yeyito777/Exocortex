@@ -1277,6 +1277,21 @@ describe("OpenAI replay input", () => {
     expect(retryCalls[0][4]).toEqual({ kind: "transient" });
   });
 
+  test("hardware-key failures never enter transport retries", async () => {
+    const onRetry = mock(() => {});
+    const message = "Please re-authenticate with your hardware key and try your request again.";
+    const calls = mockOpenAIWebSocket([{ events: [{
+      type: "response.failed", response: { error: { message } },
+    }] }]);
+    await expect(streamMessageWithSession(
+      { accessToken: "test-token", accountId: null },
+      [{ role: "user", content: "hello" }], "gpt-5.4",
+      { onText: () => {}, onThinking: () => {}, onRetry },
+    )).rejects.toThrow(message);
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+  });
+
   test("hard-fails context-window stream errors without transient retries", async () => {
     const onRetry = mock(() => {});
     const calls = mockOpenAIWebSocket([{ events: [{

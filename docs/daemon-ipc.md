@@ -88,6 +88,12 @@ daemon's own OpenAI login and answer `transcription_result` /
 provider credential is ever handed to a tool process, its argv, environment or
 command text.
 
+For an idle conversation ending in repeated errors, `trim_conversation` with
+`mode: "duplicate-errors"` and a positive `count` removes up to that many
+earlier copies of the final system error. It stops at a different system
+message or an owner prompt. Automated reports, tool rounds and the model's
+replay context are preserved.
+
 `reload_store_changes` (`changed`, `removed`: conversation IDs) tells the daemon
 that another process committed those conversations to its SQLite store, for
 example a backup job replicating from another machine. It reads them and the

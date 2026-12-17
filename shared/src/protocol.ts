@@ -768,7 +768,7 @@ export interface ChronoCommand {
   scheduleId?: string;
 }
 
-export type TrimMode = "messages" | "thinking" | "toolresults";
+export type TrimMode = "messages" | "thinking" | "toolresults" | "duplicate-errors";
 
 export type ExternalToolDaemonAction = "start" | "stop" | "restart" | "status";
 

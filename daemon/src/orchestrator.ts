@@ -11,7 +11,7 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
 import { log } from "./log";
 import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
-import { REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
+import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { hostToolDefs } from "./providers/anthropic/host-tools";
@@ -93,7 +93,7 @@ import { isUsageLimitError, runWithUsageLimitWait, UsageLimitedError, type Usage
 import { conversationAllowsApiCredits, conversationWaitsForUsageLimits, isAppConversation } from "./app-registry";
 import { claudeProxyFallbackInMs, claudeUsageAvailability } from "./providers/anthropic/availability";
 import { isProviderProxied, providerProxyConnect, providerProxyRoute } from "./provider-proxy/route";
-import { classifyNetworkFailureMessage, ClaudeAccountFailoverError } from "./providers/errors";
+import { needsHardwareKey, classifyNetworkFailureMessage, ClaudeAccountFailoverError } from "./providers/errors";
 import { getModelInfo, cyberAccessProgramForSelection, refreshProviders } from "./providers/registry";
 import { isDaybreakModelId } from "@exocortex/shared/daybreak";
 
@@ -578,6 +578,16 @@ async function orchestrateAdmittedAssistantTurn(
   const automation: UserMessageAutomation | undefined = goalContinuation
     ? { kind: "goal_continuation" }
     : options.automation;
+  // A fresh notification is a distinct turn, even for a terminal provider
+  // error. Keep accepting the reports into history without asking the same
+  // session again. The transcript also carries this across daemon restarts.
+  const lastOutcome = conv.provider === "openai" && isQueuedObligation(automation)
+    ? conv.messages.findLast(m => m.role === "assistant" || m.role === "system"
+      || (isRealUserMessage(m) && !m.metadata?.automation))
+    : undefined;
+  const blockedByKey = lastOutcome?.role === "system" && lastOutcome.metadata?.model === conv.model
+    && typeof lastOutcome.content === "string" && lastOutcome.content.startsWith("✗ ")
+    && needsHardwareKey(lastOutcome.content) ? lastOutcome.content : null;
   const replaying = !userMessage;
   let interruptedSleep: DeferredChronoSleep | null = null;
 
@@ -783,7 +793,7 @@ async function orchestrateAdmittedAssistantTurn(
     options.onUserMessageCommitted?.();
     // A subagent woken by automated input after its task reported: its reply goes up too.
     if (automation) {
-      if (!options.replyAwaited) getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
+      if (!blockedByKey && !options.replyAwaited) getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
     } else {
       ownerInTurn = true;
       convStore.noteOwnerTurnInChain(convId);
@@ -842,6 +852,13 @@ async function orchestrateAdmittedAssistantTurn(
   // only after that flush closes the message-loss window on daemon crashes.
   if (options.queueEntryId) convStore.removeQueuedMessageById(options.queueEntryId);
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
+
+  if (blockedByKey && acceptedUserMessage) {
+    // No stream to finalize. The admission/handoff caller releases its
+    // reservation and the queue pump takes the next entry.
+    if (client) server.sendTo(client, { type: "error", reqId, convId, message: blockedByKey });
+    return buildErrorOutcome(blockedByKey);
+  }
 
   const ac = new RetryableStreamAbortController();
   // A standalone compaction has no unfinished assistant turn to replay after a

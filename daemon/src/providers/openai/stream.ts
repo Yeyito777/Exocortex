@@ -1,5 +1,5 @@
 import { log } from "../../log";
-import { ContextWindowProviderError } from "../errors";
+import { ContextWindowProviderError, needsHardwareKey, NonRetryableProviderError } from "../errors";
 import type { ApiToolCall } from "../types";
 import type { ContentBlock, StreamCallbacks, StreamResult } from "../types";
 import { extractReasoningRawContent, extractReasoningSummaries, finalizeReasoningItem, hasPreservableReasoning, hasRenderableReasoning, mergeReasoningSummaries, projectReasoningSummaryText } from "./reasoning";
@@ -97,6 +97,7 @@ function isContextWindowExceededError(error: OpenAIErrorPayload | undefined): bo
 
 function buildOpenAIStreamError(error: OpenAIErrorPayload | undefined, fallback: string): Error {
   const message = error?.message ?? fallback;
+  if (needsHardwareKey(message)) return new NonRetryableProviderError(message);
   return isContextWindowExceededError(error)
     ? new ContextWindowProviderError(message)
     : new Error(message);
