@@ -1937,6 +1937,21 @@ describe("message groups", () => {
     expect(waiting).toEqual(lines(state));
   });
 
+  test("an update across midnight advances the day once even while the prompt waits", () => {
+    const midnight = new Date(2026, 9, 1).getTime();
+    setSystemTime(new Date(midnight + 3 * min));
+    const state = chatState();
+    state.messages.push(said("Start", midnight - 2 * min), sentAt("Update", midnight + min));
+    state.queuedMessages.push({ id: "q", convId: state.convId!, text: "Follow-up", timing: "steer", createdAt: midnight - min });
+    const dividers = () => buildMessageLines(state, 100).lineAnchors.flatMap(row => row.divider ? [row.divider] : []);
+    const expected = [formatDividerDate(midnight - min), formatDividerDate(midnight)];
+    expect(dividers()).toEqual(expected);
+    state.queuedMessages = [];
+    state.messages.push(said("Follow-up", midnight + 2 * min, { queueEntryId: "q", queuedAt: midnight - min }),
+      sentAt("Answer", midnight + 3 * min));
+    expect(dividers()).toEqual(expected);
+  });
+
   test("loading an older owner prompt refreshes durations below intervening reports", () => {
     const state = chatState();
     state.historyHasOlder = true;
@@ -2538,9 +2553,7 @@ describe("agent messages", () => {
   });
 });
 
-// ── His messages sit where he sent them (chatorder.ts) ─────────────
-
-describe("chat order: his queued messages before what the agent sent after them", () => {
+describe("chat order across queue delivery", () => {
   const T = Date.now() - 60_000;
   function sentAt(text: string, startedAt: number, id = "l9lxp"): Message {
     return { role: "system", text, color: "muted", metadata: { ...meta(startedAt), endedAt: startedAt, kind: "sent_message", sent: { route: "terminal", id } } } as Message;
@@ -2568,19 +2581,22 @@ describe("chat order: his queued messages before what the agent sent after them"
     return texts.map(text => shown.findIndex(row => row.includes(text)));
   };
 
-  test("stored order agent-first: the chat shows his message first, then the agent's", () => {
-    const state = burst();
-    const [first, second, agent] = order(state, ["why is it broken", "like wtf", "On it:"]);
-    expect(first).toBeGreaterThan(-1);
-    expect(first).toBeLessThan(second);
-    expect(second).toBeLessThan(agent);
-    // The transcript keeps its order.
-    expect(state.messages[2]!.role).toBe("system");
-    // His two bubbles stack as one group: no blank row between them.
-    const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
-    const a = shown.findIndex(row => row.includes("why is it broken"));
-    const b = shown.findIndex(row => row.includes("like wtf"));
-    expect(b).toBe(a + 1);
+  test("an update posted before the agent received feedback stays above it on reopen", () => {
+    // Same timing as the water chat. The prompt waited 12s in the queue,
+    // and the update went out just 302ms before the agent took the prompt.
+    const state = chatState();
+    const queuedAt = T + 10_000;
+    state.messages = [
+      sentAt("Water v4 is live", queuedAt + 11_740),
+      work(T),
+      delivered("depth works", "9gldf", queuedAt, queuedAt + 12_042),
+      at(wake("report"), queuedAt + 12_500),
+      sentAt("I see the clumps", queuedAt + 42_823, "o6t9t"),
+    ];
+    const [update, feedback, answer] = order(state, ["Water v4", "depth works", "I see the clumps"]);
+    expect(update).toBeGreaterThan(-1);
+    expect(update).toBeLessThan(feedback);
+    expect(feedback).toBeLessThan(answer);
   });
 
   test("a message he sent after the agent's stays below it", () => {
@@ -2590,14 +2606,19 @@ describe("chat order: his queued messages before what the agent sent after them"
     expect(agent).toBeLessThan(his);
   });
 
-  test("several queued together keep his order; one sent after the agent's stays below it", () => {
+  test("queued prompts stay together after the update even if their send times straddle it", () => {
     const state = burst();
     state.messages.splice(5, 0,
       delivered("second", "p1p1p", T + 45_000, T + 54_000),
       delivered("third, after", "p2p2p", T + 52_000, T + 54_000));
-    const [first, wtf, second, agent, third] = order(state, ["why is it broken", "like wtf", "second", "On it:", "third, after"]);
-    expect([first, wtf, second, agent, third]).toEqual([...[first, wtf, second, agent, third]].sort((x, y) => x - y));
+    const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
+    const [first, agent, wtf, second, third] = ["why is it broken", "On it:", "like wtf", "second", "third, after"]
+      .map(text => shown.findIndex(row => row.includes(text)));
     expect(first).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(agent);
+    expect(agent).toBeLessThan(wtf);
+    expect(second).toBe(wtf + 1);
+    expect(third).toBe(second + 1);
   });
 
   test("Ctrl+O keeps the transcript order", () => {
@@ -2608,7 +2629,7 @@ describe("chat order: his queued messages before what the agent sent after them"
     expect(agent).toBeLessThan(his);
   });
 
-  test("r on the moved bubble and on the agent's message quotes each", () => {
+  test("r on the delivered bubble and on the agent's message quotes each", () => {
     const state = burst();
     const built = buildMessageLines(state, 100);
     state.historyLines = built.lines;
@@ -2644,7 +2665,7 @@ describe("chat order: his queued messages before what the agent sent after them"
     expect(count()).toBe(3);
   });
 
-  test("partly delivering a batch keeps each bubble and the later send in place", () => {
+  test("partly delivering a batch keeps the update above both bubbles", () => {
     const state = chatState();
     state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000));
     state.pendingAI = createPendingAI(T, MODEL);
@@ -2652,7 +2673,7 @@ describe("chat order: his queued messages before what the agent sent after them"
       state.queuedMessages.push({ id: text, convId: state.convId!, text, timing: "next-turn", source: "daemon", createdAt: T + 10_000 });
     }
     const visible = () => rows(state).map(row => row.trim()).filter(row => /follow-up|Progress update/.test(row));
-    const expected = ["first follow-up", "second follow-up", "Progress update"];
+    const expected = ["Progress update", "first follow-up", "second follow-up"];
     expect(visible()).toEqual(expected);
     for (const id of ["a1111", "a2222"]) {
       const entry = state.queuedMessages.shift()!;
@@ -2661,7 +2682,7 @@ describe("chat order: his queued messages before what the agent sent after them"
     }
   });
 
-  test("a hidden report cannot move an agent send above a queued follow-up", () => {
+  test("a hidden report keeps the update above the queued follow-up", () => {
     const state = chatState();
     state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000), at(wake("report"), T + 30_000));
     state.pendingAI = createPendingAI(T, MODEL);
@@ -2670,10 +2691,11 @@ describe("chat order: his queued messages before what the agent sent after them"
     state.queuedMessages = [];
     state.messages.push(delivered("my follow-up", "b2c3d", T + 10_000, T + 40_000));
     expect(waiting).toEqual(order(state, ["my follow-up", "Progress update"]));
-    expect(waiting[0]).toBeLessThan(waiting[1]!);
+    expect(waiting[1]).toBeGreaterThan(-1);
+    expect(waiting[1]).toBeLessThan(waiting[0]!);
   });
 
-  test("live: a send after his queued message waits below its bubble, and stays there once the turn takes it", () => {
+  test("live: an update precedes the waiting bubble and stays there when the turn takes it", () => {
     const state = chatState();
     const start = Date.now() - 10_000;
     state.messages = [at(user("why is it broken"), start)];
@@ -2690,16 +2712,18 @@ describe("chat order: his queued messages before what the agent sent after them"
       return texts.map(text => text === "Working" ? shown.findIndex(row => /^  . Working/.test(row)) : shown.findIndex(row => row.includes(text)));
     };
     let [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
-    expect(first).toBeLessThan(wtf);
-    expect(wtf).toBeLessThan(agent);
-    expect(agent).toBeLessThan(working);
+    expect(first).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(agent);
+    expect(agent).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(working);
     // The turn takes it: the echo carries when he queued it.
     handleUserMessage({ type: "user_message", convId: state.convId!, text: "like wtf that's my job", queueId: queued.queueId, startedAt: queuedAt + 4_000, queuedAt, messageId: "o6kmn" }, state);
     expect(state.queuedMessages).toEqual([]);
     expect(state.messages.at(-1)!.metadata?.queuedAt).toBe(queuedAt);
     [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
-    expect(first).toBeLessThan(wtf);
-    expect(wtf).toBeLessThan(agent);
-    expect(agent).toBeLessThan(working);
+    expect(first).toBeGreaterThan(-1);
+    expect(first).toBeLessThan(agent);
+    expect(agent).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(working);
   });
 });

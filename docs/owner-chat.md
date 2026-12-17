@@ -2,7 +2,7 @@
 
 Code: `daemon/src/owner-chat.ts` (stamp, presence, push),
 `daemon/src/tools/send-user-message.ts` and `react-to-message.ts` (the tools), `tui/src/turncollapse.ts`
-`planChat` (the chat view), `tui/src/chatorder.ts` (its order), `tui/src/presence.ts`. Tests:
+`planChat` (the chat view), `tui/src/presence.ts`. Tests:
 `daemon/src/owner-chat.test.ts` (+ `owner-chat-integration.cases.ts`),
 `tui/src/owner-chat.test.ts`.
 
@@ -342,10 +342,9 @@ Four depths, each a superset of the one before:
   row; the sidebar's busy marker covers it. Once he queues a message on it,
   it shows the Working row at once (clock from his message), before the turn
   takes the message; its work stays hidden. A message the turn sends him
-  meanwhile goes in above the Working row, in time order with his own, where
-  it stays when the turn ends (the TUI splits the live turn there, as the
-  daemon stores it); one sent after a message of his still waiting in the
-  queue goes below that bubble (next item). His turn asleep in a long Chrono call (suspended, or
+  meanwhile goes above any messages still waiting in the queue and above
+  the Working row. The TUI splits the live turn there, as the daemon stores
+  it. His turn asleep in a long Chrono call (suspended, or
   Claude Code sleeping inside the call) shows no row, not even Working: the
   sidebar's sleeping marker covers it.
 - Chat view, a reply (`reply_to`) has one dim quote row right above it,
@@ -380,20 +379,12 @@ Four depths, each a superset of the one before:
   (at the next tool call on Claude Code). Chat uses the first option from
   `queueTimingOptions` in `tui/src/queue.ts`, which is `steer` on OpenAI and
   `next-turn` elsewhere. Ctrl+O keeps the queue rows and timing choices.
-- Chat view, his messages sit where he sent them (owner, Dec 11). A message
-  he sends while a turn runs waits in the queue for the turn's next tool
-  boundary; a message the agent sends him meanwhile is stored first (the
-  model saw it first) and his after it. The daemon stamps a user message taken
-  from the queue (steered in or starting a turn) with `metadata.queuedAt`, the
-  queue entry's `createdAt`, and the `user_message` echo carries it. The chat
-  moves his message up, across folded work only, to right before the first of
-  the agent's messages to him (`sent_message`) stamped after
-  `queuedAt`; it never crosses another prompt, a reply or an error. Live, such
-  a send waits below his queued bubbles, by time, so nothing moves when the
-  turn takes them (`chatorder.ts`). Groups and day rows read his time as
-  `queuedAt` (else `startedAt`); the agent's info line still counts its own
-  turn. Display only: the transcript, the model's context and Ctrl+O keep the
-  stored order.
+- Chat keeps delivery order. An update the agent posted before it received
+  a queued prompt stays above that prompt. Otherwise the update can look
+  like a reply to something the agent had yet to see. Waiting bubbles follow
+  the committed history. As the turn takes each prompt, its echo replaces
+  the waiting bubble at the end of that history. Grouping and day rows
+  still use the original send time (`queuedAt`, falling back to `startedAt`).
 - Ctrl+Q with his messages still waiting to steer (Claude Code waits for a
   tool boundary): the turn stops, and the next turn, started from the first
   of them, takes the others into its first request (`runAgentLoop`

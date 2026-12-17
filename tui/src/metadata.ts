@@ -53,10 +53,10 @@ function clockParts(ms: number, timeZone?: string): ClockParts {
   return { year: parts.year, month: parts.month, day: parts.day, hour: parts.hour % 24, minute: parts.minute };
 }
 
-/** Local calendar day of `ms`; changes exactly when "today"/"yesterday" labels change. */
+/** Sortable local calendar day of `ms`, changing with the "today"/"yesterday" labels. */
 export function localDayKey(ms: number, timeZone?: string): string {
   const { year, month, day } = clockParts(ms, timeZone);
-  return `${year}-${month}-${day}`;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 
 /** Milliseconds from `now` until the next local midnight (DST-safe: re-derived from wall-clock fields). */
