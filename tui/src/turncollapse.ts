@@ -16,7 +16,7 @@
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { exoMessageOf, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -160,6 +160,8 @@ export interface AssistantPlan {
   hidden: readonly boolean[] | null;
   /** A folded turn with no reply drops its model/tokens/time line. */
   metaHidden?: boolean;
+  /** Agent chat: per block, true for an exo message it sent, shown as its message. */
+  sends?: readonly boolean[];
 }
 
 /**
@@ -194,6 +196,8 @@ export interface NotificationPlan {
 export interface FromPlan {
   kind: "from";
   label: string;
+  /** Agent chat: the text its bubble shows (header off, cut to AGENT_CHAT_PROMPT_ROWS lines) when not the prompt's own. */
+  text?: string;
 }
 
 /**
@@ -286,6 +290,22 @@ export interface PlanHistoryInput {
   chat?: boolean;
   /** The loaded messages start the transcript (no older page): the live turn's scan may end there. */
   startsTranscript?: boolean;
+  /**
+   * The chat view of a conversation only agents ran (he never wrote in it):
+   * what it was sent and what it sent, other than to and from its own
+   * subagents (planAgentChat).
+   */
+  agentChat?: AgentChatInput;
+}
+
+export interface AgentChatInput {
+  /** One of this conversation's subagents: their traffic stays out, as in his chats. */
+  isOwnChild: (id: string) => boolean;
+  /** Its parent's id: an exo message to "parent" goes there. */
+  parentId: string | null;
+  now: number;
+  /** `10:07am`, `Yesterday 3:03pm` (metadata.ts formatChatTime). */
+  formatTime: (at: number) => string;
 }
 
 const NO_SIGNATURE = "";
@@ -408,7 +428,96 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   if (!pendingAI) revealStandingInterrupt(messages, start, plans, signatures);
   if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true, pendingAI?.metadata?.startedAt);
   if (input.chat) revealOwnerInterrupts(messages, start, plans, signatures, input.startsTranscript === true);
+  if (input.chat && input.agentChat) pending = planAgentChat(messages, start, plans, signatures, pending, input.agentChat, input.conversationTitle);
   return { collapse, messages: plans, signatures, pending };
+}
+
+// ── Agent chat ──────────────────────────────────────────────────────
+
+/** Lines of a prompt from another agent the agent chat shows; Ctrl+O shows it whole. */
+export const AGENT_CHAT_PROMPT_ROWS = 6;
+
+/**
+ * Whether a conversation only agents ran: no word of his, typed or relayed, in
+ * `messages`, and nothing sent to him (a subagent sends him only in his turns).
+ */
+export function noOwnerWords(messages: readonly Message[]): boolean {
+  for (const msg of messages) {
+    if (msg.role === "user" && (isOwnerPrompt(msg.text, msg.metadata) || ownerRelayedText(msg.text, msg.metadata) !== null)) return false;
+    if (msg.role === "system" && (isSentMessageEntry(msg) || isReactionEntry(msg))) return false;
+  }
+  return true;
+}
+
+/** An exo message's target as a conversation id ("parent" resolved), or null when it is a subagent of this one. */
+function agentSendTarget(to: string, chat: AgentChatInput): string | null {
+  const id = to === "parent" ? chat.parentId ?? to : to;
+  return chat.isOwnChild(id) ? null : id;
+}
+
+/** The first lines of a prompt, and how many more it has. */
+function clampLines(text: string, rows: number): { text: string; more: number } {
+  const lines = text.replace(/\s+$/, "").split("\n");
+  if (lines.length <= rows) return { text: lines.join("\n"), more: 0 };
+  return { text: `${lines.slice(0, rows).join("\n")} …`, more: lines.length - rows };
+}
+
+/**
+ * The chat of a conversation only agents ran (docs/owner-chat.md, Agent chat):
+ * the conversation between it and the agents it works for. Prompts other
+ * agents sent it (a parent's brief and follow-ups, a peer's note, a reply) are
+ * automated bubbles labelled `from <sender> · <time>`, the first lines only;
+ * the exo messages it sent show as its messages. Its subagents' traffic, wakes,
+ * notifications, tool work and final work logs stay out, as in his chats. A
+ * live turn shows the Working row.
+ */
+function planAgentChat(
+  messages: readonly Message[],
+  start: number,
+  plans: MessagePlan[],
+  signatures: string[],
+  pending: PendingPlan | null,
+  chat: AgentChatInput,
+  conversationTitle: ((id: string) => string | null) | undefined,
+): PendingPlan | null {
+  for (let index = start; index < messages.length; index++) {
+    const msg = messages[index]!;
+    if (msg.role === "user") {
+      const automation = msg.metadata?.automation;
+      if (automation?.kind !== "exo_send" || !automation.sourceId || chat.isOwnChild(automation.sourceId)) continue;
+      const { header, body } = splitAgentMessageHeader(msg.text);
+      const sender = plainLine(conversationTitle?.(automation.sourceId) || header?.title || automation.sourceId);
+      const { text, more } = clampLines(body, AGENT_CHAT_PROMPT_ROWS);
+      const at = msg.metadata?.startedAt;
+      const label = [`from ${sender}`, at ? chat.formatTime(at) : null, more ? `${more} more line${more === 1 ? "" : "s"}` : null]
+        .filter(Boolean).join(" · ");
+      plans[index - start] = { kind: "from", label, ...(text !== msg.text ? { text } : {}) };
+      signatures[index - start] = `F${label}`;
+      continue;
+    }
+    if (msg.role !== "assistant") continue;
+    let sends: boolean[] | null = null;
+    msg.blocks.forEach((block, blockIndex) => {
+      const send = exoMessageOf(block);
+      if (!send || agentSendTarget(send.to, chat) === null) return;
+      sends ??= msg.blocks.map(() => false);
+      sends[blockIndex] = true;
+    });
+    if (!sends) continue;
+    const shown: boolean[] = sends;
+    plans[index - start] = { kind: "assistant", hidden: shown.map(send => !send), metaHidden: true, sends: shown };
+    signatures[index - start] = `x${shown.map(send => send ? 1 : 0).join("")}`;
+  }
+  // Like his own turns: a live turn shows its Working row; its sends land above it.
+  return pending ? { ...pending, chat: "owner" } : pending;
+}
+
+/** Where an agent chat's exo message went, for its info line: the target's title, else its id. */
+export function agentSendTitle(block: Block, chat: Pick<AgentChatInput, "parentId">, conversationTitle?: (id: string) => string | null): string | null {
+  const send = exoMessageOf(block);
+  if (!send) return null;
+  const id = send.to === "parent" ? chat.parentId ?? send.to : send.to;
+  return plainLine(conversationTitle?.(id) || (send.to === "parent" ? "parent" : id));
 }
 
 // ── Chat view ───────────────────────────────────────────────────────

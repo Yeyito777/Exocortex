@@ -301,6 +301,16 @@ export interface ToolCallBlock {
   /** Snapshotted at invocation time so history never depends on the live filesystem. */
   presentation?: ToolCallPresentation;
   elided?: ElidedBlockRef;
+  /** An exo `message` call's: when its round ended (≈ when it was sent). Display only. */
+  sentAt?: number;
+}
+
+/** What an exo `message` call sends: the target (an id, or "parent") and its text; null for any other block. */
+export function exoMessageOf(block: Block): { to: string; text: string } | null {
+  if (block.type !== "tool_call" || block.toolName !== "exo") return null;
+  const message = block.input.message as { conversation?: unknown; text?: unknown } | undefined;
+  if (!message || typeof message.conversation !== "string" || typeof message.text !== "string" || !message.text.trim()) return null;
+  return { to: message.conversation, text: message.text };
 }
 
 export interface ToolResultBlock {

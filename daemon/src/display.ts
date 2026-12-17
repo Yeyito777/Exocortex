@@ -130,7 +130,8 @@ export function buildDisplayData(
     }
   }
 
-  function extractBlocks(content: string | ApiContentBlock[]): Block[] {
+  /** `sentAt`: when the stored round ended, kept on its exo messages (Chat shows when an agent sent them). */
+  function extractBlocks(content: string | ApiContentBlock[], sentAt?: number | null): Block[] {
     const blocks: Block[] = [];
     if (typeof content === "string") {
       blocks.push({ type: "text", text: content });
@@ -149,6 +150,7 @@ export function buildDisplayData(
             input: c.input,
             summary: c.presentation?.detail || s.detail || s.label,
             ...(c.presentation ? { presentation: c.presentation } : {}),
+            ...(sentAt && c.name === "exo" && (c.input as { message?: unknown }).message !== undefined ? { sentAt } : {}),
           });
         } else if (c.type === "tool_result") {
           blocks.push({
@@ -273,13 +275,14 @@ export function buildDisplayData(
         ...userContextCheckpoint(msg, historyCountBeforeMessage, options),
       });
     } else if (msg.role === "assistant") {
+      const sentAt = msg.metadata?.endedAt ?? msg.metadata?.startedAt;
       if (currentAI?.canMergeNextAssistant) {
-        currentAI.blocks.push(...extractBlocks(msg.content));
+        currentAI.blocks.push(...extractBlocks(msg.content, sentAt));
         currentAI.metadata = combineMessageMetadata(currentAI.metadata, msg.metadata);
         currentAI.canMergeNextAssistant = false;
       } else {
         flushAI();
-        currentAI = { blocks: extractBlocks(msg.content), metadata: msg.metadata, canMergeNextAssistant: false };
+        currentAI = { blocks: extractBlocks(msg.content, sentAt), metadata: msg.metadata, canMergeNextAssistant: false };
       }
     }
   }

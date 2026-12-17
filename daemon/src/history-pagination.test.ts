@@ -579,6 +579,27 @@ describe("Chat ranges", () => {
       result, entry.blocks.at(-1)!]);
     expect(page.entries[3]).toMatchObject({ blocks: [{ type: "thinking", elided: { entry: 3, block: 0, end: 4 } }] });
   });
+
+  test("an exo message the turn sent stays whole for the agent chat; a failed one and other calls fold", () => {
+    const send = (id: string, text: string) => ({ type: "tool_call" as const, toolCallId: id, toolName: "exo", input: { message: { conversation: "parent", text } }, summary: "", sentAt: 5 });
+    const entry: DisplayEntry = { type: "ai", metadata: { startedAt: 1, endedAt: 9, model: "gpt-6-astra", tokens: 1, ownerReply: false }, blocks: [
+      { type: "tool_call", toolCallId: "b1", toolName: "Bash", input: { command: "ls" }, summary: "ls" },
+      { type: "tool_result", toolCallId: "b1", toolName: "", output: "", isError: false },
+      send("e1", "Done: three commits."),
+      { type: "tool_result", toolCallId: "e1", toolName: "", output: "", isError: false },
+      send("e2", "Never arrived."),
+      { type: "tool_result", toolCallId: "e2", toolName: "", output: "", isError: true },
+      { type: "text", text: "Reported." },
+    ] };
+    const page = pageDisplayHistory([user("go"), entry], 5, undefined, options);
+    const shown = page.entries[1]!;
+    if (shown.type !== "ai") throw new Error("missing turn");
+    expect(shown.blocks).toEqual([
+      { type: "thinking", text: "", elided: { entry: 1, block: 0, end: 2, tool: true } },
+      send("e1", "Done: three commits."),
+      { type: "thinking", text: "", elided: { entry: 1, block: 3, end: 7, tool: true } },
+    ]);
+  });
 });
 
 describe("folded-work elision", () => {

@@ -68,6 +68,21 @@ It talks to the owner only to answer him in conversation:
   (and replies to a conversation that asked it) show only as their `exo`
   calls, under Ctrl+I: not in Chat, not in Ctrl+O (owner, Dec 12 2026). A
   turn whose only output was such a message shows nothing in Chat.
+- **Agent chat** (owner, Dec 17 2026). A chat only agents ran (a subagent,
+  or a top-level conversation whose whole transcript is loaded, with no
+  message of his, typed or relayed, and nothing sent or reacted to him) shows
+  the conversation between it and the agents it works for, instead of
+  nothing: a prompt another agent sent it (its parent's brief and follow-ups,
+  a peer's note, a reply) is an automated bubble (header off, the first
+  `AGENT_CHAT_PROMPT_ROWS` = 6 lines, `…` after) labelled `from <sender> ·
+  <time>` (`· N more lines`, which Ctrl+O shows), and an `exo message` it
+  sent is its message with a send's info row, `Astra-6.3 | 10:21am | →
+  <where it went>` (the round's end, `ToolCallBlock.sentAt`). Traffic with its
+  own subagents, wakes, notifications, tool work and work logs stay out; a
+  live turn shows the Working row. Once he writes in it, it is his chat and
+  all of that is hidden as above (`turncollapse.ts` `planAgentChat`). The
+  daemon keeps successful exo message calls whole in chat pages
+  (`history-pagination.ts` `chatEntry`) so the TUI can draw them.
 
 App conversations are unchanged: an app reads final responses through the app
 API, is never offered the tools and gets no quiet turns (docs/app-api.md).

@@ -193,7 +193,9 @@ whole daemon at any depth. Finished subagents stop counting.
   a dim `← <child title> | woken by: <…>` (or `| reply`) row, then the body;
   notices keep the notification look (`⚙ <reason> · from <child title>`). A
   subagent opens as a chat too: his messages and its sends to him are bubbles;
-  its messages to its parent show only as their exo calls, under Ctrl+I.
+  its messages to its parent show only as their exo calls, under Ctrl+I. A
+  subagent he never wrote in shows its brief and reports in Chat instead
+  (owner-chat.md, Agent chat).
   Clients tell a child by the
   `parentConversationId` of its conversation summary.
 

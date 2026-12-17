@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, exoMessageOf, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -24,7 +24,7 @@ import {
 } from "./inlineimages";
 import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
-import { formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
+import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
 import { liveChronoCalls, liveChronoProgressTexts } from "./chronocalls";
 import { inlineLongSleepStartedAt } from "./taskvisibility";
@@ -42,7 +42,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { automationLabel, liveTurnAwaitsOwner, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -713,6 +713,16 @@ export function dayDivider(label: string, width: number, fullWidth = width): str
   return `  ${rule}${"─".repeat(left)}${theme.reset}${theme.dim}${text}${theme.reset}${rule}${"─".repeat(inner - textWidth - left)}${theme.reset}`;
 }
 
+/** noOwnerWords over the loaded transcript, kept while it holds the same messages. */
+const ownerWordsMemo = new WeakMap<readonly Message[], { length: number; last: Message | undefined; none: boolean }>();
+function noOwnerWordsCached(messages: readonly Message[]): boolean {
+  const memo = ownerWordsMemo.get(messages);
+  if (memo && memo.length === messages.length && memo.last === messages.at(-1) && memo.length > 0) return memo.none;
+  const none = noOwnerWords(messages);
+  ownerWordsMemo.set(messages, { length: messages.length, last: messages.at(-1), none });
+  return none;
+}
+
 /** The row under a sent message outside the chat view: `↗ 3:41pm`, and `· phone` when it was pushed there. */
 export function sentMessageLine(metadata: MessageMetadata | null, now: number, clock: RenderState["clock"], width: number): string {
   const time = formatFinishTime(metadata?.startedAt, now, undefined, clock);
@@ -1240,6 +1250,23 @@ export function buildMessageLines(
     pushMessageBound(msg.role, start, contentStart, contentEnd);
   };
 
+  /**
+   * Agent chat: an exo message the agent sent, as its message (its text), then
+   * one dim row like a send's: `Astra-6.3 | 10:21am | → <where it went>`.
+   */
+  const pushAgentSend = (msg: Message, block: Block) => {
+    const send = block.type === "tool_call" ? exoMessageOf(block) : null;
+    if (!send || !agentChat) return;
+    pushAgentMargin(msg);
+    pushBlock(block, "sent_message", renderAssistantBlock({ type: "text", text: send.text }));
+    const to = agentSendTitle(block, agentChat, conversationTitle) ?? undefined;
+    const sentAt = block.type === "tool_call" ? block.sentAt : undefined;
+    const line = msg.metadata
+      ? renderChatMetadata({ ...msg.metadata, startedAt: sentAt ?? NaN }, { ...chatMetadataOptions, sent: { to } })[0]
+      : undefined;
+    pushLine(line ?? `${theme.dim}${truncateToWidth(`  → ${to ?? ""}`, availableWidth)}${theme.reset}`, msg, "sent_metadata");
+  };
+
   const trimTrailingBlankAssistantContent = (minLength: number) => {
     while (lines.length > minLength) {
       const anchor = lineAnchors[lineAnchors.length - 1];
@@ -1285,6 +1312,18 @@ export function buildMessageLines(
     : undefined;
   // The chat view: only where the daemon splits replies from quiet work.
   const chatView = chatViewActive(state);
+  // A chat only agents ran (he never wrote in it): it shows what agents sent it and it sent them.
+  const agentChat: AgentChatInput | undefined = chatView && ownConversation
+    && (ownConversation.parentConversationId || !state.historyHasOlder)
+    && !state.queuedMessages.some(qm => qm.convId === state.convId && ownerWords(qm.text, qm.automation))
+    && noOwnerWordsCached(stored)
+    ? {
+        isOwnChild: id => sidebarConversation(id)?.parentConversationId === ownConversation.id,
+        parentId: ownConversation.parentConversationId ?? null,
+        now,
+        formatTime: at => formatChatTime(at, now, undefined, state.clock),
+      }
+    : undefined;
   const storedPlan: HistoryPlan = planHistory({
     messages: stored,
     start: startMessageIndex,
@@ -1295,6 +1334,7 @@ export function buildMessageLines(
     isOwnSubagent,
     chat: chatView,
     startsTranscript: !state.historyHasOlder,
+    agentChat,
   });
   // A reconnect can load a delivered prompt before the queue snapshot
   // catches up. Older Codex histories can also contain multiple deliveries
@@ -1623,7 +1663,7 @@ export function buildMessageLines(
       // Only the owner's words get that background; a parent conversation's prompt and a
       // notification shown in full (Ctrl+I) are automated, with why they are there below.
       const relay = ownerRelay(msg);
-      const text = relay ? relayBubbleText(relay.text) : msg.text;
+      const text = relay ? relayBubbleText(relay.text) : messagePlan?.kind === "from" && messagePlan.text !== undefined ? messagePlan.text : msg.text;
       const from = messagePlan?.kind === "from" ? messagePlan.label
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
@@ -1665,6 +1705,11 @@ export function buildMessageLines(
       if (messages[messageIndex - 1]?.role !== "assistant") segmentShown = false;
       msg.blocks.forEach((block, blockIndex) => {
         if (assistantPlan?.hidden?.[blockIndex]) return;
+        // An agent chat's exo message reads as the agent's message.
+        if (chatView && assistantPlan?.sends?.[blockIndex]) {
+          pushAgentSend(msg, block);
+          return;
+        }
         // A split reply can reveal the calls between its two parts in
         // Messages. Chat keeps just the reply, even on a partial page.
         if (chatView && (block.type === "tool_call" || block.type === "tool_result")) return;

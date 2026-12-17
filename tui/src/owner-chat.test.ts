@@ -2437,6 +2437,69 @@ describe("agent messages", () => {
     expect(rows(state).filter(row => row.includes(chatModelName(MODEL)))).toHaveLength(1);
   });
 
+  describe("a chat only agents ran (agent chat)", () => {
+    const brief = (text: string, startedAt = 500) => at(user(text, { kind: "exo_send", sourceId: PARENT }), startedAt);
+    const GRANDCHILD = "grandchild-id";
+    function withGrandchild(state: RenderState): RenderState {
+      const base = state.sidebar.conversations[0]!;
+      state.sidebar.conversations.push({ ...base, id: GRANDCHILD, title: "Probe", parentConversationId: CHILD });
+      return state;
+    }
+
+    test("shows its brief as an automated bubble from the parent and its reports as its messages; the work log stays out", () => {
+      const state = childChat();
+      state.messages = [brief("Build the chat view."), reportTurn("Done: three commits.", 2_000)];
+      const shown = rows(state);
+      expect(shown.some(row => row.includes("Build the chat view."))).toBe(true);
+      expect(shown.some(row => /from Paramount · \S/.test(row))).toBe(true);
+      expect(shown.some(row => row.trim() === "Done: three commits.")).toBe(true);
+      expect(shown.some(row => row.includes(`${chatModelName(MODEL)} | → Paramount`))).toBe(true);
+      expect(shows(state, "Reported to my parent.")).toBe(false);
+    });
+
+    test("a long brief shows its first lines and how many more Ctrl+O has", () => {
+      const state = childChat();
+      const lines = Array.from({ length: 10 }, (_, i) => `step ${i + 1}`);
+      state.messages = [brief(lines.join("\n")), reportTurn("Done.", 2_000)];
+      expect(shows(state, "step 6")).toBe(true);
+      expect(shows(state, "step 7")).toBe(false);
+      expect(rows(state).some(row => row.includes("4 more lines"))).toBe(true);
+      state.showAllMessages = true;
+      expect(shows(state, "step 10")).toBe(true);
+    });
+
+    test("its own subagents' traffic stays out: the brief it sent one and that one's report", () => {
+      const state = withGrandchild(childChat());
+      const delegate: Message = {
+        role: "assistant",
+        blocks: [{ type: "tool_call", toolCallId: "d1", toolName: "exo", input: { message: { conversation: GRANDCHILD, text: "Probe the cache." } }, summary: "" }],
+        metadata: meta(1_000, { ownerReply: false }),
+      } as Message;
+      const report = at(user(`[message from exo:${GRANDCHILD} (Probe), your subagent; woken by: its task]\n\nCache is cold.`, { kind: "exo_send", sourceId: GRANDCHILD }), 1_500);
+      state.messages = [brief("Build the chat view."), delegate, report, reportTurn("Done.", 2_000)];
+      expect(shows(state, "Probe the cache.")).toBe(false);
+      expect(shows(state, "Cache is cold.")).toBe(false);
+      expect(shows(state, "Done.")).toBe(true);
+    });
+
+    test("once he writes in it, it is his chat: agent traffic stays out as before", () => {
+      const state = childChat();
+      state.messages = [brief("Build the chat view."), reportTurn("Done: three commits.", 2_000), at(user("how is it going?"), 3_000)];
+      expect(shows(state, "Build the chat view.")).toBe(false);
+      expect(shows(state, "Done: three commits.")).toBe(false);
+      expect(shows(state, "how is it going?")).toBe(true);
+    });
+
+    test("a live turn shows the Working row", () => {
+      const state = childChat();
+      state.messages = [brief("Build the chat view.", Date.now() - 3_000)];
+      state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
+      state.pendingAI.blocks.push({ type: "text", text: "thinking out loud" });
+      expect(rows(state).some(row => row.includes("Working"))).toBe(true);
+      expect(shows(state, "thinking out loud")).toBe(false);
+    });
+  });
+
   test("Ctrl+O shows the turn's work log, not the message; Ctrl+I shows it through the exo call", () => {
     const state = childChat();
     state.messages = [user("[exo delegation] go on", { kind: "exo_send", sourceId: PARENT }), reportTurn("Done: three commits.")];

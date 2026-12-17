@@ -920,6 +920,23 @@ describe("provider notices", () => {
   });
 });
 
+describe("exo message send times", () => {
+  test("an exo message call carries when its round ended; other calls don't", () => {
+    const result = build([
+      { role: "user", content: "go", metadata: META },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }], metadata: { ...META, endedAt: 1_000_500 } },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }], metadata: null },
+      { role: "assistant", content: [{ type: "tool_use", id: "t2", name: "exo", input: { message: { conversation: "parent", text: "Done." } } }], metadata: { ...META, endedAt: 1_000_800 } },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t2", content: "queued" }], metadata: null },
+      { role: "assistant", content: [{ type: "text", text: "Reported." }], metadata: META },
+    ]);
+    const turn = result.entries.find(entry => entry.type === "ai");
+    if (turn?.type !== "ai") throw new Error("missing turn");
+    const calls = turn.blocks.filter(block => block.type === "tool_call");
+    expect(calls.map(block => block.type === "tool_call" ? block.sentAt : null)).toEqual([undefined, 1_000_800]);
+  });
+});
+
 describe("legacy agent_message entries", () => {
   test("show in no view: the turn reads as if the exo call had never been copied out", () => {
     const turn = (copy: StoredMessage[]): StoredMessage[] => [

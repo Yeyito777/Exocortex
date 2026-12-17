@@ -3,7 +3,7 @@ import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
 export type { HistoryViewport } from "./protocol";
-import { isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -191,6 +191,9 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
   const hidden = inProgress || entry.metadata?.ownerReply === false;
   const lastTool = blocks.findLastIndex(b => b.type === "tool_call" || b.type === "tool_result");
   const replyStart = hidden ? blocks.length : splitReplyReveal(blocks)[0] ?? lastTool + 1;
+  // What it sent other agents (exo message): a chat only agents ran shows those (tui planAgentChat).
+  const failed = new Set<string>();
+  for (const block of blocks) if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
   const compact: Block[] = [];
   let from = 0;
   let tool = false;
@@ -201,7 +204,8 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
     if ((block.type === "text" && i >= replyStart)
-        || (block.type === "tool_result" && block.images?.length)) {
+        || (block.type === "tool_result" && block.images?.length)
+        || (block.type === "tool_call" && !failed.has(block.toolCallId) && exoMessageOf(block))) {
       flush(i);
       compact.push(block);
       from = i + 1;
