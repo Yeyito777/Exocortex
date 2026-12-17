@@ -7,9 +7,10 @@
  */
 
 import { StringDecoder } from "node:string_decoder";
-import type { ImageAttachment, ImageMediaType } from "./messages";
-import { convertHeic, HEIC_MIME_TYPES } from "./heic";
-import { readImageClipboardFiles } from "./clipboard";
+import type { ImagePasteSink } from "./imagepaste";
+import { ClipboardJob } from "./clipboard-job";
+import { HEIC_MIME_TYPES } from "./heic";
+import { clipboardImagePath } from "./clipboard";
 export {
   disable_clipboard_paste_events,
   enable_clipboard_paste_events,
@@ -52,6 +53,9 @@ interface OfferTransfer {
 
 interface DataTransfer {
   requestedMime: string;
+  image?: ClipboardJob;
+  expectedSize?: number;
+  lastProgressAt?: number;
   chunks: Buffer[];
   sizeBytes: number;
   opened: boolean;
@@ -61,7 +65,7 @@ interface DataTransfer {
 
 export interface TerminalClipboardClientOptions {
   write: (sequence: string) => void;
-  onImage: (image: ImageAttachment) => void;
+  onImageStart: (mime?: string) => ImagePasteSink | null;
   onText: (text: string) => void;
   onError?: (message: string) => void;
 }
@@ -71,11 +75,11 @@ function encodeBase64(text: string): string {
 }
 
 function decodeBase64(value: string): Buffer | null {
-  if (value.length === 0) return Buffer.alloc(0);
-  if (value.length % 4 !== 0 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) {
-    return null;
-  }
-  return Buffer.from(value, "base64");
+  return validBase64(value) ? Buffer.from(value, "base64") : null;
+}
+
+function validBase64(value: string): boolean {
+  return value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
 }
 
 function parseClipboardPacket(sequence: string): ClipboardPacket | null {
@@ -161,6 +165,7 @@ export class TerminalClipboardClient {
   dispose(): void {
     this.clearTimeout();
     this.offer = null;
+    this.transfer?.image?.finish(null);
     this.transfer = null;
   }
 
@@ -172,7 +177,7 @@ export class TerminalClipboardClient {
     // previous reply lost DONE, never commit its partial bytes as the
     // new offer's image or ignore the retry until the ten-second timeout.
     if (status === "OK" && packet.metadata.pw && packet.metadata.pw !== this.transfer?.offer.password) {
-      this.transfer = null;
+      this.dispose();
     }
     if (this.transfer) {
       this.handleDataTransferPacket(packet, status);
@@ -232,8 +237,12 @@ export class TerminalClipboardClient {
       ?? textMimeFromOffer(mimeTypes);
     if (!requestedMime) return;
 
+    const image = requestedMime.startsWith("image/");
+    const sink = image ? this.options.onImageStart(requestedMime) : null;
+    if (image && !sink) return;
     this.transfer = {
       requestedMime,
+      image: sink ? new ClipboardJob(sink) : undefined,
       chunks: [],
       sizeBytes: 0,
       opened: false,
@@ -250,6 +259,12 @@ export class TerminalClipboardClient {
 
     if (status === "OK") {
       transfer.opened = true;
+      // st can announce the exact encoded size before the first DATA frame.
+      const size = Number(packet.metadata.size);
+      if (transfer.image && Number.isSafeInteger(size) && size > 0 && size <= MAX_CLIPBOARD_BYTES) {
+        transfer.expectedSize = size;
+        transfer.image.progress({ sizeBytes: size });
+      }
       this.armTimeout();
       return;
     }
@@ -261,8 +276,7 @@ export class TerminalClipboardClient {
       }
       const mime = decodeBase64(packet.metadata.mime ?? "")?.toString("utf8");
       if (mime !== transfer.requestedMime) return;
-      const chunk = this.decodeChunk(packet.payload);
-      if (!chunk || !this.appendTransferChunk(transfer, chunk)) return;
+      if (!this.appendTransferChunk(transfer, packet.payload)) return;
       this.armTimeout();
       return;
     }
@@ -274,36 +288,29 @@ export class TerminalClipboardClient {
       }
       this.transfer = null;
       this.clearTimeout();
-      const bytes = Buffer.concat(transfer.chunks);
+      if (transfer.image) {
+        if (!transfer.sizeBytes || (transfer.expectedSize && transfer.sizeBytes !== transfer.expectedSize)) {
+          transfer.image.finish(null, "Incomplete clipboard image. Please paste again.");
+          return;
+        }
+        transfer.image.progress({ sizeBytes: transfer.sizeBytes });
+        transfer.image.post({ type: "complete", mime: transfer.requestedMime });
+        return;
+      }
+      const text = Buffer.concat(transfer.chunks).toString("utf8");
       if (FILE_MIME_TYPES.includes(transfer.requestedMime)) {
         try {
-          const image = readImageClipboardFiles(
-            bytes.toString("utf8"), !process.env.SSH_CONNECTION && !process.env.SSH_TTY,
-          );
-          if (image) this.options.onImage(image);
-          else this.startTransfer(transfer.offer, transfer.remainingMimes);
+          const path = clipboardImagePath(text, !process.env.SSH_CONNECTION && !process.env.SSH_TTY);
+          if (!path) this.startTransfer(transfer.offer, transfer.remainingMimes);
+          else {
+            const sink = this.options.onImageStart();
+            if (sink) new ClipboardJob(sink).post({ type: "file", path });
+          }
         } catch (err) {
           this.fail(err instanceof Error ? err.message : String(err));
         }
-        return;
-      }
-      if (transfer.requestedMime.startsWith("image/")) {
-        if (!IMAGE_MIME_PRIORITY.includes(transfer.requestedMime) || bytes.length === 0) return;
-        if (HEIC_MIME_TYPES.some(mime => mime === transfer.requestedMime)) {
-          try {
-            this.options.onImage(convertHeic(bytes));
-          } catch (err) {
-            this.fail(err instanceof Error ? err.message : String(err));
-          }
-          return;
-        }
-        this.options.onImage({
-          mediaType: transfer.requestedMime as ImageMediaType,
-          base64: bytes.toString("base64"),
-          sizeBytes: bytes.length,
-        });
       } else {
-        this.options.onText(bytes.toString("utf8"));
+        this.options.onText(text);
       }
       return;
     }
@@ -313,6 +320,34 @@ export class TerminalClipboardClient {
     this.fail(transfer.requestedMime.startsWith("image/")
       ? `Could not read the copied image (terminal: ${status}). Paste one image file at a time.`
       : `Terminal clipboard read failed: ${status}`);
+  }
+
+  private appendTransferChunk(transfer: DataTransfer, payload: string): boolean {
+    // Check the wire limits here, then let the worker decode each padded frame.
+    if (!validBase64(payload)) {
+      this.fail("Terminal clipboard returned malformed base64");
+      return false;
+    }
+    const length = payload.length / 4 * 3 - (payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0);
+    if (length > MAX_PROTOCOL_CHUNK_BYTES) {
+      this.fail("Terminal clipboard returned an oversized protocol chunk");
+      return false;
+    }
+    transfer.sizeBytes += length;
+    if (transfer.sizeBytes > MAX_CLIPBOARD_BYTES) {
+      this.fail("Terminal clipboard image exceeds the 50 MB limit");
+      return false;
+    }
+    if (transfer.image) {
+      transfer.image.post({ type: "chunk", payload });
+      if (!transfer.expectedSize && performance.now() - (transfer.lastProgressAt ?? -Infinity) >= 50) {
+        transfer.lastProgressAt = performance.now();
+        transfer.image.progress({ receivedBytes: transfer.sizeBytes });
+      }
+    } else {
+      transfer.chunks.push(Buffer.from(payload, "base64"));
+    }
+    return true;
   }
 
   private decodeChunk(payload: string): Buffer | null {
@@ -339,18 +374,11 @@ export class TerminalClipboardClient {
     return true;
   }
 
-  private appendTransferChunk(transfer: DataTransfer, chunk: Buffer): boolean {
-    if (transfer.sizeBytes + chunk.length > MAX_CLIPBOARD_BYTES) {
-      this.fail("Terminal clipboard image exceeds the 50 MB limit");
-      return false;
-    }
-    transfer.chunks.push(chunk);
-    transfer.sizeBytes += chunk.length;
-    return true;
-  }
-
   private armTimeout(): void {
-    this.clearTimeout();
+    if (this.timeout) {
+      this.timeout.refresh();
+      return;
+    }
     this.timeout = setTimeout(() => this.fail("Terminal clipboard transfer timed out"), TRANSFER_TIMEOUT_MS);
     this.timeout.unref?.();
   }
@@ -362,9 +390,7 @@ export class TerminalClipboardClient {
   }
 
   private fail(message: string): void {
-    this.clearTimeout();
-    this.offer = null;
-    this.transfer = null;
+    this.dispose();
     this.options.onError?.(message);
   }
 }

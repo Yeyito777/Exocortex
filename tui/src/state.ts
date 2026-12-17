@@ -46,6 +46,7 @@ import type { TokenStatsView } from "./commands/tokens";
 import type { BtwPanelState } from "./btw/state";
 import { createConversationScrollState, type ConversationScrollState } from "./conversationscroll/types";
 import type { InlineImageTarget } from "./inlineimages";
+import type { PromptImage } from "./imagepaste";
 import type { ImageModalState } from "./imagemodal";
 import type { AccountsOpenRequest, AccountsScreenState } from "./accountsscreen";
 import type { InstructionsModalState } from "./instructions/state";
@@ -471,7 +472,7 @@ export interface RenderState {
   /** Edit message modal — non-null when the modal is showing. */
   editMessagePrompt: EditMessageState | null;
   /** Images pasted from clipboard, waiting to be sent with the next message. */
-  pendingImages: ImageAttachment[];
+  pendingImages: PromptImage[];
   /** The chat message his next message replies to (r in the history; chatreply.ts). */
   replyTarget: import("./chatreply").ReplyTarget | null;
   /** Active hold-to-talk placeholder rendered inline in the prompt, if any. */

@@ -15,6 +15,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import type { ImageAttachment, ImageMediaType } from "./messages";
+import type { ImageProgress } from "./imagepaste";
 import { log } from "./log";
 import {
   convertHeic, convertImage, HEIC_MIME_TYPES, isHeicPath, isImagePath, jpegOrientation,
@@ -23,6 +24,7 @@ import {
 
 // ── Backend detection ────────────────────────────────────────────
 
+type Progress = (info: ImageProgress) => void;
 type ImageClipboardBackend = "osascript" | "xclip" | "wl" | "powershell" | null;
 
 interface ClipboardSystem {
@@ -184,13 +186,15 @@ function invalidImageReason(expected: ImageMediaType, buf: Buffer): string | nul
  * (an EXIF-rotated JPEG is turned upright); anything else (HEIC, TIFF, …) is
  * decoded into a JPEG. A file that does not decode throws.
  */
-function readImageFile(path: string): ImageAttachment {
+export function readImageFile(path: string, progress?: Progress): ImageAttachment {
   const stat = clipboardSystem.statSync(path);
   if (!stat.isFile() || stat.size > MAX_HEIC_BYTES) {
     throw new Error("Copied image is not a regular file or exceeds the 50 MB limit");
   }
+  progress?.({ sizeBytes: stat.size });
   const bytes = clipboardSystem.readFileSync(path);
   const mediaType = detectImageMediaType(bytes);
+  progress?.({ mediaType: mediaType ?? (isHeicBytes(bytes) ? "image/heic" : undefined), sizeBytes: bytes.length });
   if (mediaType && bytes.length <= MAX_PASSTHROUGH_IMAGE_BYTES
     && (mediaType !== "image/jpeg" || jpegOrientation(bytes) === 1)) {
     return buildImageAttachment(mediaType, bytes)!;
@@ -247,24 +251,31 @@ function imageFileFromUris(text: string): string | null {
 }
 
 /** File URLs from an SSH terminal refer to the client, not this machine. */
-export function readImageClipboardFiles(text: string, allowLocalFiles = true): ImageAttachment | null {
+export function clipboardImagePath(text: string, allowLocalFiles: boolean): string | null {
   const path = imageFileFromUris(text);
   if (!path) return null;
   if (!allowLocalFiles) {
     throw new Error("Cannot read a client-side image file over SSH. Copy the image's data or upload the file first.");
   }
-  return readImageFile(path);
+  return path;
+}
+
+export function readImageClipboardFiles(text: string, allowLocalFiles = true, progress?: Progress): ImageAttachment | null {
+  const path = clipboardImagePath(text, allowLocalFiles);
+  return path ? readImageFile(path, progress) : null;
 }
 
 function readOriginalHeic(
   available: string,
   readTarget: (target: string) => SpawnSyncReturns<Buffer>,
+  progress?: Progress,
 ): ImageAttachment | null {
   const targets = new Set(available.split(/\s+/));
   for (const mime of HEIC_MIME_TYPES) {
     if (!targets.has(mime)) continue;
     const result = readTarget(mime);
     if (result.status !== 0) throw new Error(`Could not read clipboard ${mime}`);
+    progress?.({ mediaType: mime, sizeBytes: result.stdout.length });
     return convertHeic(Buffer.from(result.stdout), clipboardSystem.spawnSync);
   }
   for (const target of ["text/uri-list", "x-special/gnome-copied-files"]) {
@@ -272,13 +283,13 @@ function readOriginalHeic(
     const result = readTarget(target);
     if (result.status !== 0) continue;
     // A failed decode must not fall through to the file icon.
-    const image = readImageClipboardFiles(result.stdout.toString());
+    const image = readImageClipboardFiles(result.stdout.toString(), true, progress);
     if (image) return image;
   }
   return null;
 }
 
-function readImageXclip(): ImageAttachment | null {
+function readImageXclip(progress?: Progress): ImageAttachment | null {
   const targets = clipboardSystem.spawnSync("xclip", ["-selection", "clipboard", "-t", "TARGETS", "-o"], { timeout: 1000 });
   if (targets.status !== 0) {
     logImagePasteFailure(`xclip TARGETS query failed (${spawnFailureSummary(targets)})`);
@@ -292,13 +303,14 @@ function readImageXclip(): ImageAttachment | null {
   const original = readOriginalHeic(available, target => clipboardSystem.spawnSync(
     "xclip", ["-selection", "clipboard", "-t", target, "-o"],
     { timeout: 5000, maxBuffer: MAX_HEIC_BYTES },
-  ));
+  ), progress);
   if (original) return original;
   const attempted: string[] = [];
 
   for (const fmt of IMAGE_FORMATS) {
     if (!available.includes(fmt.target)) continue;
     attempted.push(fmt.target);
+    progress?.({ mediaType: fmt.mime });
     const result = clipboardSystem.spawnSync("xclip", ["-selection", "clipboard", "-t", fmt.target, "-o"], {
       timeout: 5000,
       maxBuffer: 50 * 1024 * 1024,  // 50 MB
@@ -317,6 +329,7 @@ function readImageXclip(): ImageAttachment | null {
       logImagePasteFailure(`xclip ${invalidReason}`);
       continue;
     }
+    progress?.({ mediaType: fmt.mime, sizeBytes: buf.length });
     const attachment = buildImageAttachment(fmt.mime, buf);
     if (attachment) return attachment;
   }
@@ -328,7 +341,7 @@ function readImageXclip(): ImageAttachment | null {
   return null;
 }
 
-function readImageWayland(): ImageAttachment | null {
+function readImageWayland(progress?: Progress): ImageAttachment | null {
   const targets = clipboardSystem.spawnSync("wl-paste", ["--list-types"], { timeout: 1000 });
   if (targets.status !== 0) {
     logImagePasteFailure(`wl-paste --list-types failed (${spawnFailureSummary(targets)})`);
@@ -341,13 +354,14 @@ function readImageWayland(): ImageAttachment | null {
   const available = targets.stdout.toString();
   const original = readOriginalHeic(available, target => clipboardSystem.spawnSync(
     "wl-paste", ["--type", target], { timeout: 5000, maxBuffer: MAX_HEIC_BYTES },
-  ));
+  ), progress);
   if (original) return original;
   const attempted: string[] = [];
 
   for (const fmt of IMAGE_FORMATS) {
     if (!available.includes(fmt.target)) continue;
     attempted.push(fmt.target);
+    progress?.({ mediaType: fmt.mime });
     const result = clipboardSystem.spawnSync("wl-paste", ["--type", fmt.target], {
       timeout: 5000,
       maxBuffer: 50 * 1024 * 1024,  // 50 MB
@@ -366,6 +380,7 @@ function readImageWayland(): ImageAttachment | null {
       logImagePasteFailure(`wl-paste ${invalidReason}`);
       continue;
     }
+    progress?.({ mediaType: fmt.mime, sizeBytes: buf.length });
     const attachment = buildImageAttachment(fmt.mime, buf);
     if (attachment) return attachment;
   }
@@ -377,7 +392,7 @@ function readImageWayland(): ImageAttachment | null {
   return null;
 }
 
-function readImagePowerShell(): ImageAttachment | null {
+function readImagePowerShell(progress?: Progress): ImageAttachment | null {
   // Always saves as PNG regardless of original clipboard format.
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
@@ -420,19 +435,21 @@ function readImagePowerShell(): ImageAttachment | null {
       logImagePasteFailure(`PowerShell ${invalidReason}`);
       return null;
     }
+    progress?.({ mediaType: "image/png", sizeBytes: buf.length });
     return buildImageAttachment("image/png", buf);
   } finally {
     try { clipboardSystem.unlinkSync(tmpPath); } catch { /* already gone */ }
   }
 }
 
-function readImageAppleScript(): ImageAttachment | null {
+function readImageAppleScript(progress?: Progress): ImageAttachment | null {
   // Finder offers a generic PNG icon beside a copied file.
   const file = clipboardSystem.spawnSync("osascript", [
     "-e", "POSIX path of (the clipboard as alias)",
   ], { timeout: 1000, maxBuffer: 64 * 1024 });
   const path = file.status === 0 ? file.stdout.toString().trim() : "";
-  if (isImagePath(path)) return readImageFile(path);
+  if (isImagePath(path)) return readImageFile(path, progress);
+  progress?.({ mediaType: "image/png" });
   const tmpPath = clipboardSystem.tmpPath();
   const script = [
     "set outFile to missing value",
@@ -470,6 +487,7 @@ function readImageAppleScript(): ImageAttachment | null {
       logImagePasteFailure(`AppleScript ${invalidReason}`);
       return null;
     }
+    progress?.({ mediaType: "image/png", sizeBytes: buf.length });
     return buildImageAttachment("image/png", buf);
   } finally {
     try { clipboardSystem.unlinkSync(tmpPath); } catch { /* already gone */ }
@@ -479,16 +497,16 @@ function readImageAppleScript(): ImageAttachment | null {
 // ── Public API ───────────────────────────────────────────────────
 
 /** Read an image from the system clipboard. Returns null if no image is available. */
-export function readClipboardImage(onError?: (message: string) => void): ImageAttachment | null {
+export function readClipboardImage(onError?: (message: string) => void, progress?: Progress): ImageAttachment | null {
   try {
     const be = detectBackend();
     if (!be) {
       logImagePasteFailure("no clipboard image backend available (need osascript on macOS, xclip on X11, wl-paste on Wayland, or PowerShell on Windows)");
       return null;
     }
-    if (be === "osascript") return readImageAppleScript();
-    if (be === "powershell") return readImagePowerShell();
-    return be === "wl" ? readImageWayland() : readImageXclip();
+    if (be === "osascript") return readImageAppleScript(progress);
+    if (be === "powershell") return readImagePowerShell(progress);
+    return be === "wl" ? readImageWayland(progress) : readImageXclip(progress);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logImagePasteFailure(`unexpected error while reading clipboard image: ${message}`);

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { spyOn, describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "./focus";
 import { parseInput, type KeyEvent } from "./input";
 import { buildMessageLines } from "./conversation";
@@ -9,7 +9,7 @@ import { theme } from "./theme";
 import { createInitialState } from "./state";
 import { clearPrompt } from "./promptstate";
 import { createPendingAI, type ConversationSummary, type FolderSummary, type ProviderInfo } from "./messages";
-import { setClipboardSystemForTest } from "./clipboard";
+import { ClipboardJob } from "./clipboard-job";
 
 const PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
@@ -252,8 +252,6 @@ describe("openable file path activation", () => {
 });
 
 describe("image paste guard", () => {
-  afterEach(() => setClipboardSystemForTest(null));
-
   test("Ctrl+V reports an error instead of attaching an image for unsupported models", () => {
     const state = createInitialState();
     state.providerRegistry = structuredClone(providers);
@@ -270,28 +268,26 @@ describe("image paste guard", () => {
     });
   });
 
-  test("Ctrl+V attaches a macOS clipboard image for vision-capable models", () => {
+  test("Ctrl+V reserves an image immediately and focuses the prompt for a caption", () => {
     const state = createInitialState();
     state.providerRegistry = structuredClone(providers);
     state.provider = "openai";
     state.model = "gpt-5.4";
 
-    setClipboardSystemForTest({
-      platform: "darwin",
-      env: {},
-      tmpPath: () => "/tmp/exocortex-focus-clipboard.png",
-      spawnSync: ((command: string) => (
-        command === "which"
-          ? { status: 0, stdout: Buffer.from("/usr/bin/osascript\n"), stderr: Buffer.alloc(0), output: [], signal: null, pid: 0 }
-          : { status: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), output: [], signal: null, pid: 0 }
-      )) as unknown as typeof import("child_process").spawnSync,
-      readFileSync: (() => PNG_BYTES) as unknown as typeof import("fs").readFileSync,
-      unlinkSync: (() => {}) as typeof import("fs").unlinkSync,
+    let job!: ClipboardJob;
+    const post = spyOn(ClipboardJob.prototype, "post").mockImplementation(function(this: ClipboardJob) {
+      job = this;
     });
-
-    const result = handleFocusedKey({ type: "ctrl-v" }, state);
-
-    expect(result).toEqual({ type: "handled" });
+    try {
+      expect(handleFocusedKey({ type: "ctrl-v" }, state)).toEqual({ type: "handled" });
+      expect(post).toHaveBeenCalledWith({ type: "system" });
+      expect(state.pendingImages[0]).toHaveProperty("done");
+      handleFocusedKey({ type: "char", char: "a" }, state);
+      expect(state.inputBuffer).toBe("a");
+      job.finish({ mediaType: "image/png", base64: PNG_BYTES.toString("base64"), sizeBytes: PNG_BYTES.length });
+    } finally {
+      post.mockRestore();
+    }
     expect(state.pendingImages).toEqual([{
       mediaType: "image/png",
       base64: PNG_BYTES.toString("base64"),

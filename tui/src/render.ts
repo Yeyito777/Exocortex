@@ -12,7 +12,8 @@
  */
 
 import { chatViewActive, isActiveConversationLoading, sidebarChatView, type RenderState } from "./state";
-import type { ImageAttachment, UserMessageAutomation } from "./messages";
+import type { PromptImage } from "./imagepaste";
+import type { UserMessageAutomation } from "./messages";
 import { ownerWords } from "./turncollapse";
 import { getViewStart, getViewStartFor } from "./chatscroll";
 import { chatNewBelowRow } from "./chatnewbelow";
@@ -463,19 +464,19 @@ function colorPlainPromptDecorations(
 
 // ── Image indicator ────────────────────────────────────────────────
 
-function renderImageIndicator(images: ImageAttachment[], width: number): string {
+export function renderImageIndicator(images: PromptImage[], width: number): string {
   if (width <= 0 || images.length === 0) return "";
 
-  let label: string;
-  if (images.length === 1) {
-    const img = images[0];
-    label = `📎 Image pasted (${imageLabel(img.mediaType)}, ${formatSize(img.sizeBytes)})`;
-  } else {
-    const parts = images.map(img =>
-      `${imageLabel(img.mediaType)} ${formatSize(img.sizeBytes)}`
-    );
-    label = `📎 ${images.length} images (${parts.join(", ")})`;
-  }
+  const parts = images.map(img => {
+    const type = img.mediaType ? imageLabel(img.mediaType) : "";
+    const size = img.sizeBytes ? formatSize(img.sizeBytes)
+      : "receivedBytes" in img && img.receivedBytes ? `${formatSize(img.receivedBytes)} received` : "";
+    const detail = [type, size].filter(Boolean).join(images.length === 1 ? ", " : " ");
+    return images.length > 1 && "done" in img ? detail + "…" : detail;
+  });
+  let label = images.length > 1 ? `📎 ${images.length} images (${parts.join(", ")})`
+    : "done" in images[0] ? `📎 Pasting image${parts[0] ? ` (${parts[0]})` : ""}…`
+    : `📎 Image pasted (${parts[0]})`;
 
   // Truncate if it doesn't fit (leave room for "│ " + " │")
   const innerWidth = width - 4;

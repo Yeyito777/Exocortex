@@ -24,6 +24,7 @@ import { takeReplyTarget } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
 import { expandMacros } from "./macros";
+import { imagesReady } from "./imagepaste";
 import { isStreaming } from "./state";
 import { conversationById } from "./sidebar/state";
 import { clearPrompt } from "./promptstate";
@@ -242,6 +243,7 @@ export function removeNewConversationQueuedMessage(state: RenderState, convId: s
  * while the modal is open.
  */
 export function openQueuePrompt(state: RenderState, text: string): void {
+  if (!imagesReady(state.pendingImages)) return;
   state.queuePrompt = {
     text,
     selection: queueTimingOptions(state.provider)[0],

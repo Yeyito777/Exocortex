@@ -16,6 +16,7 @@ import { queryLocalUpdateStatus, UpdateStatusMonitor } from "./update-status";
 import { setWireTrace, DaemonClient } from "./client";
 import { parseInput, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
 import { PresenceTracker, daemonTakesPresence } from "./presence";
+import { beginImagePaste, imagesReady, submitAfterPaste, type ImagePasteSink } from "./imagepaste";
 import { TerminalClipboardClient, TerminalControlBuffer } from "./terminalclipboard";
 import { CELL_SIZE_QUERY, TerminalGraphicsDetector, parseCellSizeResponse } from "./terminalgraphics";
 import { imagePreviewDiskFor } from "./imagecache";
@@ -64,7 +65,7 @@ import {
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
-import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
+import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
@@ -1134,19 +1135,19 @@ function canSendImages(images?: ImageAttachment[]): boolean {
   return false;
 }
 
-function attachTerminalClipboardImage(image: ImageAttachment): void {
-  if (state.sshConnecting) return;
+function startTerminalImagePaste(mediaType?: string): ImagePasteSink | null {
+  if (state.sshConnecting) return null;
   if (!modelSupportsImages(state)) {
     log("warn", `tui: terminal clipboard image paste failed: image inputs are not supported by ${state.provider}/${state.model}`);
     pushSystemMessage(state, `✗ Image inputs are not supported by ${state.provider}/${state.model}. Switch to a vision-capable model to paste images.`, theme.error);
     scheduleRender();
-    return;
+    return null;
   }
 
-  state.pendingImages.push(image);
-  focusPrompt(state);
+  const sink = beginImagePaste(state, mediaType, scheduleRender);
   maybePrewarmOpenAI();
   renderAfterLocalUiMutation();
+  return sink;
 }
 
 function openConversation(convId: string, input: "keyboard" | "mouse"): void {
@@ -1319,7 +1320,15 @@ function notePromptEdit(): void {
   }, MACRO_ERROR_DELAY_MS + 10);
 }
 
+let inputGeneration = 0;
 function handleSubmit(): void {
+  if (!imagesReady(state.pendingImages)) {
+    const generation = inputGeneration;
+    void submitAfterPaste(state, () => {
+      if (generation === inputGeneration) handleSubmit();
+    });
+    return;
+  }
   let text = state.inputBuffer.trim();
   const hasImages = state.pendingImages.length > 0;
 
@@ -1622,6 +1631,7 @@ function streamingSendTiming(): QueueTiming {
 }
 
 function openPendingVoiceQueuePrompt(previewText: string): void {
+  if (!imagesReady(state.pendingImages)) return;
   pendingVoiceQueuePrompt = true;
   openQueuePrompt(state, previewText);
   if (focusedInlineSleepStartedAt(state) !== null || chatViewActive(state)) {
@@ -1829,6 +1839,7 @@ function submitPendingVoiceTranscription(
   placeholderText: string,
   options: { queueTiming?: QueueTiming } = {},
 ): SubmittedVoiceTranscription | null {
+  if (!imagesReady(state.pendingImages)) return null;
   const images = state.pendingImages.length > 0 ? [...state.pendingImages] : undefined;
   if (!canSendImages(images)) {
     scheduleRender();
@@ -2093,6 +2104,7 @@ function deleteConversationFromUi(convId: string): void {
 }
 
 function handleKey(key: KeyEvent): void {
+  if (key.event !== "release") inputGeneration++;
   if (state.sshConnecting) {
     if (key.event === "release") return;
     if (key.type === "ctrl-c") cleanup();
@@ -2351,6 +2363,7 @@ function handleModifiers(ev: ModifierEvent): void {
 }
 
 function handleMouse(ev: MouseEvent): void {
+  if (ev.action === "press") inputGeneration++;
   // Hidden old-route controls must not remain clickable during the transition.
   if (state.sshConnecting) return;
   if (ev.action !== "motion") state.pendingHistoryNavigation = null;
@@ -2761,7 +2774,7 @@ async function main(): Promise<void> {
   const startupInputSanitizeUntil = Date.now() + STARTUP_INPUT_SANITIZE_MS;
   terminalClipboardClient = new TerminalClipboardClient({
     write: sequence => process.stdout.write(sequence),
-    onImage: attachTerminalClipboardImage,
+    onImageStart: startTerminalImagePaste,
     onText: text => handleKey({ type: "paste", text }),
     onError: message => {
       log("warn", `tui: terminal clipboard protocol failed: ${message}`);
@@ -2781,6 +2794,7 @@ async function main(): Promise<void> {
       processInput(data);
     },
     sequence => {
+      if (terminalClipboardClient?.handleControlSequence(sequence)) return;
       const imageClip = parseImageClipReport(sequence);
       if (imageClip !== null) {
         imageClipSupported = imageClip;
@@ -2812,7 +2826,6 @@ async function main(): Promise<void> {
         scheduleRender();
         return;
       }
-      terminalClipboardClient?.handleControlSequence(sequence);
     },
   );
 

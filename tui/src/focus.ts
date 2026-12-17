@@ -49,7 +49,8 @@ import { imageAtHistoryCursor, openableTargetAtHistoryCursor } from "./historyop
 import { acceptAutocomplete, type PathCompletionProvider } from "./autocomplete";
 import { handleQueuePromptKey } from "./queue";
 import { handleEditMessageKey, openEditMessageModal } from "./editmessage";
-import { readClipboardImage } from "./clipboard";
+import { ClipboardJob } from "./clipboard-job";
+import { beginImagePaste } from "./imagepaste";
 import { processVimKey, handleScrollAction, mapSidebarResult, type AsyncUiMutationCallback } from "./vimhandler";
 import { handleSearchBarKey, jumpToSearchMatch, openCommandBar, openSearchBar } from "./search";
 import { theme } from "./theme";
@@ -490,12 +491,8 @@ export function handleFocusedKey(
         pushSystemMessage(state, `✗ Image inputs are not supported by ${state.provider}/${state.model}. Switch to a vision-capable model to paste images.`, theme.error);
         return { type: "handled" };
       }
-      const img = readClipboardImage(message => pushSystemMessage(state, `✗ ${message}`, theme.error));
-      if (img) {
-        state.pendingImages.push(img);
-        // Force focus to prompt in insert mode so user can type a caption
-        focusPrompt(state);
-      }
+      const sink = beginImagePaste(state, undefined, () => onAsyncUiMutation?.());
+      new ClipboardJob(sink).post({ type: "system" });
       return { type: "handled" };
     }
     case "redo_delete":

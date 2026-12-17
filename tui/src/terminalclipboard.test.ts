@@ -1,6 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { HEIC_BYTES } from "../../test/heic-fixture";
-import { setClipboardSystemForTest } from "./clipboard";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { pathToFileURL } from "node:url";
+import type { ImageAttachment } from "./messages";
+import type { TerminalClipboardClientOptions } from "./terminalclipboard";
 import { parseInput } from "./input";
 
 import {
@@ -29,25 +34,47 @@ function pasteOffer(mimeTypes: string, password = b64("one-time")): string[] {
   ];
 }
 
+function testClient(options: Omit<TerminalClipboardClientOptions, "onImageStart"> & {
+  onImage(image: ImageAttachment): void;
+}) {
+  const jobs: Promise<void>[] = [];
+  const client = new TerminalClipboardClient({
+    ...options,
+    onImageStart() {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      jobs.push(promise);
+      return {
+        progress() {},
+        finish(image, error) {
+          if (image) options.onImage(image);
+          if (error) options.onError?.(error);
+          resolve();
+        },
+      };
+    },
+  });
+  return Object.assign(client, { settled: () => Promise.all(jobs) });
+}
+
 describe("OSC 5522 clipboard client", () => {
-  test("prefers a local HEIC file URI over its PNG icon", () => {
+  test("prefers a local HEIC file URI over its PNG icon", async () => {
     const images: Array<{ mediaType: string }> = [];
     const writes: string[] = [];
     const errors: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write: sequence => writes.push(sequence), onImage: image => images.push(image),
       onText() {}, onError: message => errors.push(message),
     });
-    setClipboardSystemForTest({
-      statSync: (() => ({ isFile: () => true, size: HEIC_BYTES.length })) as unknown as typeof import("fs").statSync,
-      readFileSync: (() => HEIC_BYTES) as unknown as typeof import("fs").readFileSync,
-    });
+    const dir = mkdtempSync(join(tmpdir(), "clipboard-"));
+    const file = join(dir, "photo.heic");
+    writeFileSync(file, HEIC_BYTES);
     try {
       for (const sequence of pasteOffer("image/png text/uri-list")) client.handleControlSequence(sequence);
       expect(writes[0]).toContain(`;${b64("text/uri-list")}${ST}`);
       client.handleControlSequence(packet("type=read:status=OK"));
-      client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("text/uri-list")}`, b64("file:///tmp/photo.heic")));
+      client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("text/uri-list")}`, b64(pathToFileURL(file).href)));
       client.handleControlSequence(packet("type=read:status=DONE"));
+      await client.settled();
       if (process.env.SSH_CONNECTION || process.env.SSH_TTY) {
         expect(images).toEqual([]);
         expect(errors[0]).toContain("over SSH");
@@ -57,13 +84,13 @@ describe("OSC 5522 clipboard client", () => {
       }
     } finally {
       client.dispose();
-      setClipboardSystemForTest(null);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   test("falls back to the offered PNG for non-image file URIs", () => {
     const writes: string[] = [];
-    const client = new TerminalClipboardClient({ write: sequence => writes.push(sequence), onImage() {}, onText() {} });
+    const client = testClient({ write: sequence => writes.push(sequence), onImage() {}, onText() {} });
     for (const sequence of pasteOffer("image/png text/uri-list")) client.handleControlSequence(sequence);
     client.handleControlSequence(packet("type=read:status=OK"));
     client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("text/uri-list")}`, b64("file:///tmp/notes.txt")));
@@ -73,24 +100,24 @@ describe("OSC 5522 clipboard client", () => {
     client.dispose();
   });
 
-  test("a PNG file URI attaches the file, not the offered icon", () => {
+  test("a PNG file URI attaches the file, not the offered icon", async () => {
     const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=", "base64");
     const images: Array<{ base64: string }> = [];
     const errors: string[] = [];
     const writes: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write: sequence => writes.push(sequence), onImage: image => images.push(image),
       onText() {}, onError: message => errors.push(message),
     });
-    setClipboardSystemForTest({
-      statSync: (() => ({ isFile: () => true, size: png.length })) as unknown as typeof import("fs").statSync,
-      readFileSync: (() => png) as unknown as typeof import("fs").readFileSync,
-    });
+    const dir = mkdtempSync(join(tmpdir(), "clipboard-"));
+    const file = join(dir, "IMG_1198.PNG");
+    writeFileSync(file, png);
     try {
       for (const sequence of pasteOffer("image/png text/uri-list")) client.handleControlSequence(sequence);
       client.handleControlSequence(packet("type=read:status=OK"));
-      client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("text/uri-list")}`, b64("file:///tmp/IMG_1198.PNG")));
+      client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("text/uri-list")}`, b64(pathToFileURL(file).href)));
       client.handleControlSequence(packet("type=read:status=DONE"));
+      await client.settled();
       expect(writes).toHaveLength(1);
       if (process.env.SSH_CONNECTION || process.env.SSH_TTY) {
         expect(errors[0]).toContain("over SSH");
@@ -100,13 +127,13 @@ describe("OSC 5522 clipboard client", () => {
       }
     } finally {
       client.dispose();
-      setClipboardSystemForTest(null);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   test("an image the terminal cannot read is reported plainly", () => {
     const errors: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write() {}, onImage() { throw new Error("no image expected"); }, onText() {}, onError: message => errors.push(message),
     });
     for (const sequence of pasteOffer("image/jpeg text/plain")) client.handleControlSequence(sequence);
@@ -116,11 +143,11 @@ describe("OSC 5522 clipboard client", () => {
   });
 
   for (const mime of ["image/heic", "image/heif", "image/heic-sequence", "image/heif-sequence"]) {
-    test(`prefers ${mime} over PNG preview and converts it before attaching`, () => {
+    test(`prefers ${mime} over PNG preview and converts it before attaching`, async () => {
       const images: Array<{ mediaType: string }> = [];
       const errors: string[] = [];
       const writes: string[] = [];
-      const client = new TerminalClipboardClient({
+      const client = testClient({
         write: sequence => writes.push(sequence), onImage: image => images.push(image),
         onText() {}, onError: message => errors.push(message),
       });
@@ -129,6 +156,7 @@ describe("OSC 5522 clipboard client", () => {
       client.handleControlSequence(packet("type=read:status=OK"));
       client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64(mime)}`, b64(HEIC_BYTES)));
       client.handleControlSequence(packet("type=read:status=DONE"));
+      await client.settled();
       expect(errors).toEqual([]);
       expect(images).toHaveLength(1);
       expect(images[0].mediaType).toBe("image/jpeg");
@@ -136,10 +164,10 @@ describe("OSC 5522 clipboard client", () => {
     });
   }
 
-  test("reports invalid HEIC without attaching its bytes", () => {
+  test("reports invalid HEIC without attaching its bytes", async () => {
     const images: unknown[] = [];
     const errors: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write() {}, onImage: image => images.push(image), onText() {},
       onError: message => errors.push(message),
     });
@@ -147,6 +175,7 @@ describe("OSC 5522 clipboard client", () => {
     client.handleControlSequence(packet("type=read:status=OK"));
     client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("image/heic")}`, b64("broken")));
     client.handleControlSequence(packet("type=read:status=DONE"));
+    await client.settled();
     expect(images).toEqual([]);
     expect(errors[0]).toContain("libheif");
     client.dispose();
@@ -159,7 +188,7 @@ describe("OSC 5522 clipboard client", () => {
   });
 
   test("detects supported and unsupported paste-event mode", () => {
-    const client = new TerminalClipboardClient({ write() {}, onImage() {}, onText() {} });
+    const client = testClient({ write() {}, onImage() {}, onText() {} });
     expect(client.isSupported()).toBeNull();
     expect(client.handleControlSequence("\x1b[?5522;2$y")).toBe(true);
     expect(client.isSupported()).toBe(true);
@@ -168,11 +197,11 @@ describe("OSC 5522 clipboard client", () => {
     client.dispose();
   });
 
-  test("selects the preferred image MIME type and reassembles padded chunks", () => {
+  test("selects the preferred image MIME type and reassembles padded chunks", async () => {
     const writes: string[] = [];
     const images: Array<{ mediaType: string; base64: string; sizeBytes: number }> = [];
     const errors: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write: (sequence) => writes.push(sequence),
       onImage: (image) => images.push(image),
       onText() {},
@@ -191,6 +220,7 @@ describe("OSC 5522 clipboard client", () => {
     client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("image/png")}`, b64(Buffer.from([1]))));
     client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64("image/png")}`, b64(Buffer.from([2, 3]))));
     client.handleControlSequence(packet("type=read:status=DONE"));
+    await client.settled();
 
     expect(errors).toEqual([]);
     expect(images).toEqual([{
@@ -204,7 +234,7 @@ describe("OSC 5522 clipboard client", () => {
   test("requests text when no supported image exists", () => {
     const writes: string[] = [];
     const pasted: string[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write: (sequence) => writes.push(sequence),
       onImage() {},
       onText: (text) => pasted.push(text),
@@ -225,7 +255,7 @@ describe("OSC 5522 clipboard client", () => {
   test("preserves the primary clipboard location in the read request", () => {
     const writes: string[] = [];
     const password = b64("primary-token");
-    const client = new TerminalClipboardClient({ write: (sequence) => writes.push(sequence), onImage() {}, onText() {} });
+    const client = testClient({ write: (sequence) => writes.push(sequence), onImage() {}, onText() {} });
     client.handleControlSequence(packet(`type=read:status=OK:loc=primary:pw=${password}`));
     client.handleControlSequence(packet(`type=read:status=DATA:mime=${b64(".")}:pw=${password}`, b64("image/webp")));
     client.handleControlSequence(packet(`type=read:status=DONE:loc=primary:pw=${password}`));
@@ -236,7 +266,7 @@ describe("OSC 5522 clipboard client", () => {
   test("rejects malformed base64 without producing an attachment", () => {
     const errors: string[] = [];
     let imageCount = 0;
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write() {},
       onImage: () => imageCount++,
       onText() {},
@@ -253,12 +283,12 @@ describe("OSC 5522 clipboard client", () => {
 });
 
 describe("terminal control stream framing", () => {
-  test("a new paste recovers from a large image transfer cut off mid-packet or before DONE", () => {
+  test("a new paste recovers from a large image transfer cut off mid-packet or before DONE", async () => {
     for (const partial of [false, true]) {
       const keys: string[] = [];
       const images: string[] = [];
       const errors: string[] = [];
-      const client = new TerminalClipboardClient({
+      const client = testClient({
         write() {}, onImage: image => images.push(image.base64), onText() {},
         onError: error => errors.push(error),
       });
@@ -273,6 +303,7 @@ describe("terminal control stream framing", () => {
       const retry = pasteOffer("image/png", b64("new-token")).join("") + start
         + data(next) + packet("type=read:status=DONE") + "typing";
       for (const char of retry) input.feed(char);
+      await client.settled();
       input.dispose();
       client.dispose();
       expect(keys.join("")).toBe("typing");
@@ -284,7 +315,7 @@ describe("terminal control stream framing", () => {
   test("a missing image packet terminator never attaches a partial image", () => {
     const errors: string[] = [];
     const images: unknown[] = [];
-    const client = new TerminalClipboardClient({
+    const client = testClient({
       write() {}, onImage: image => images.push(image), onText() {}, onError: error => errors.push(error),
     });
     const input = new TerminalControlBuffer(() => {}, seq => client.handleControlSequence(seq));

@@ -52,7 +52,7 @@ try {
     Invoke-Bun build --compile --target=bun-windows-x64 daemon/src/windows-entry.ts daemon/src/conversation-load-worker.ts daemon/src/conversation-schema-worker.ts --outfile (Join-Path $DistDir "exocortexd.exe")
 
     Write-Host "Building exocortex.exe..."
-    Invoke-Bun build --compile --target=bun-windows-x64 tui/src/main.ts --outfile (Join-Path $DistDir "exocortex.exe")
+    Invoke-Bun build --compile --target=bun-windows-x64 tui/src/main.ts tui/src/clipboard-worker.ts --outfile (Join-Path $DistDir "exocortex.exe")
 
     $ExoCliDir = Join-Path $RepoRoot "external-tools\exo-cli"
     if (-not (Test-Path (Join-Path $ExoCliDir "src\main.ts"))) {

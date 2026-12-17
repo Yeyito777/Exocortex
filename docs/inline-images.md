@@ -81,6 +81,14 @@ on macOS before the bytes reach the TUI (`macos/pasteboard5522.m`, ImageIO), so
 a TUI on another host gets the photo too. File URLs offered over SSH refer to
 the client, so they are an error there.
 
+The prompt reserves an attachment as soon as the terminal offers an image
+or the local clipboard read starts. The Mac st fork announces the converted
+byte count in `status=OK:size=N` before the first data packet. Other terminals
+show bytes received until the transfer finishes. A worker handles clipboard
+tools, image decoding and base64 assembly. Backspace can remove a pending
+attachment. Enter waits for the images to finish and only submits if the
+draft and destination are still current.
+
 ## Previews
 
 History never carries image bytes for attachments. Clients request
