@@ -118,6 +118,48 @@ describe("OpenAI multi-account auth", () => {
     expect(getOpenAIAuthSessionRevision()).not.toBe(revisionBefore);
   });
 
+  test("a forced sign-in replaces a still-valid session for the same account", async () => {
+    saveProviderAuth("openai", makeAuth("one@example.com", "acct_one", "valid-token"));
+    // Every request succeeds, so without forceReauth the stored session would verify.
+    globalThis.fetch = mock(() => Promise.resolve(new Response("{}", { status: 200 }))) as unknown as typeof fetch;
+    let deviceCalls = 0;
+    setOpenAIDeviceOAuthForTest(async () => {
+      deviceCalls++;
+      return {
+        access_token: jwt({ sub: "hardware-key-subject", email: "one@example.com" }),
+        refresh_token: "hardware-key-refresh",
+        expires_in: 3600,
+      };
+    });
+    const revisionBefore = getOpenAIAuthSessionRevision();
+
+    await expect(ensureAuthenticated(undefined, { method: "code", forceReauth: true, requireSameAccount: true })).resolves.toMatchObject({
+      status: "logged_in",
+      email: "one@example.com",
+    });
+
+    expect(deviceCalls).toBe(1);
+    const stored = loadProviderAuth<StoredOpenAIAuthPool>("openai");
+    expect(stored?.accounts).toHaveLength(1);
+    expect(stored?.tokens.refreshToken).toBe("hardware-key-refresh");
+    expect(stored?.accountId).toBe("acct_one");
+    expect(getOpenAIAuthSessionRevision()).not.toBe(revisionBefore);
+  });
+
+  test("a forced sign-in keeps the current session when OAuth returns another account", async () => {
+    saveProviderAuth("openai", makeAuth("one@example.com", "acct_one", "valid-token"));
+    setOpenAIDeviceOAuthForTest(async () => ({
+      access_token: jwt({ sub: "acct_two", email: "two@example.com" }),
+      refresh_token: "other-refresh",
+      expires_in: 3600,
+    }));
+
+    await expect(ensureAuthenticated(undefined, { method: "code", forceReauth: true })).rejects.toThrow(/different OpenAI account/i);
+
+    const stored = loadProviderAuth<StoredOpenAIAuthPool>("openai");
+    expect(stored?.tokens.accessToken).toBe("valid-token");
+  });
+
   test("does not replace an active account when browser OAuth returns another account", async () => {
     const stale = makeAuth("one@example.com", "acct_one", "stale-token");
     stale.tokens.expiresAt = Date.now() - 60_000;

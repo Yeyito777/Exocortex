@@ -323,6 +323,12 @@ export interface LoginOptions {
    * silently switch their account-scoped replay state.
    */
   requireSameAccount?: boolean;
+  /**
+   * Sign the current account in again even when its stored session is still
+   * valid, e.g. to upgrade it to a hardware-key sign-in. OpenAI only; the
+   * replacement must be the same account.
+   */
+  forceReauth?: boolean;
 }
 
 export interface EnsureAuthResult {

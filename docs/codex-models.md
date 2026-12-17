@@ -79,6 +79,12 @@ slug or a Responses Lite switch. Exocortex exposes it as a selectable model alia
 - Discovery must advertise `available_access_programs.cyber: ["daybreak_blue", ...]`
   on GPT-6 Sol. No fallback entitlement, and no automatic model substitution.
   The current account advertises Blue on **GPT-6 Sol**, but not GPT-6.1 Sol.
+- Personal Daybreak Blue needs a session signed in with a registered physical
+  FIDO2 key (synced passkeys don't count). Otherwise the server refuses with
+  "not authenticated with one of your authorized hardware keys", even on
+  non-Daybreak models. Fix: `/login openai code` (or `browser`), then sign in
+  with the key. Naming the method signs the same account in again even when the
+  stored session is valid; running turns reconnect on the new token.
 - Requests use **`model: "gpt-6-sol"`** plus
   `access_programs: { cyber: "daybreak_blue" }`, preserving Sol's effort,
   tools, speed, context and transport behavior. Standard Sol sends `"standard"` when

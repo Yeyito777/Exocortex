@@ -4825,6 +4825,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(cmd.apiKey ? { apiKey: cmd.apiKey } : {}),
           ...(cmd.method ? { method: cmd.method } : {}),
           ...(provider === "openai" && hasStreamingOpenAIConversation() ? { requireSameAccount: true } : {}),
+          // An explicit `/login openai browser|code` signs in again even when
+          // the stored session works, so a stronger sign-in (hardware key) can
+          // replace it. Same account only; active turns reconnect as above.
+          ...(provider === "openai" && cmd.method && !cmd.apiKey ? { forceReauth: true } : {}),
         };
         void ensureAuthenticated(provider, {
           onProgress: (msg) => {

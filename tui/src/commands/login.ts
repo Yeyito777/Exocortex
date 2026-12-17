@@ -35,6 +35,7 @@ function openAILoginInstruction(): string {
     "  /login openai remove <email>",
     "",
     "Use code login on remote or headless machines. Browser login remains the default.",
+    "Naming browser or code signs the current account in again even if it is still logged in.",
     "The most recent login is the one in use; /login shows which.",
     "Use /account to list or switch OpenAI accounts.",
   ].join("\n");

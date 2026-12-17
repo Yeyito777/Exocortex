@@ -341,8 +341,11 @@ async function ensureChatGPTAuthenticated(callbacks?: LoginCallbacks, options?: 
   const say = callbacks?.onProgress ?? (() => {});
   const stored = loadStoredAuth();
   const storedRefreshRejected = storedRefreshRejection(stored) !== null;
+  // A forced sign-in skips the stored session so OAuth runs even when that
+  // session still works (e.g. upgrading it to a hardware-key sign-in).
+  const reuseStored = !options?.forceReauth;
 
-  if (stored?.tokens?.accessToken && !storedRefreshRejected && !isTokenExpired(stored.tokens)) {
+  if (reuseStored && stored?.tokens?.accessToken && !storedRefreshRejected && !isTokenExpired(stored.tokens)) {
     say("Checking stored OpenAI session...");
     if (await verifyStoredSession(stored.tokens.accessToken, stored.accountId)) {
       const enriched = await enrichAndPersistAuth(stored);
@@ -351,7 +354,7 @@ async function ensureChatGPTAuthenticated(callbacks?: LoginCallbacks, options?: 
     }
   }
 
-  if (stored?.tokens?.refreshToken && !storedRefreshRejected) {
+  if (reuseStored && stored?.tokens?.refreshToken && !storedRefreshRejected) {
     say("Refreshing stored OpenAI session...");
     try {
       const refreshed = await refreshStoredAuth(stored.tokens.refreshToken, {
