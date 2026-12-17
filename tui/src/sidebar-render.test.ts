@@ -809,6 +809,17 @@ describe("Chat view: Discord-style unread counts", () => {
     return sidebar;
   }
 
+  test("inbox-only unread rows add no red badge to the conversation or its folder", () => {
+    const sidebar = chatSidebar();
+    sidebar.conversations = [
+      conversation("inbox", 1, { unread: true, unreadCount: 0 }),
+      conversation("nested", 2, { folderId: "work", unread: true, unreadCount: 0 }),
+    ];
+    const render = (chat: boolean) => renderSidebar(sidebar, 12, true, null, new Set(), null, null, placements[0], chat).join("");
+    expect(render(true)).not.toContain(theme.notificationBg);
+    expect(render(false)).toContain(theme.success + "◉");
+  });
+
   for (const placement of placements) {
     test(`blue streaming dots alongside red unread counts on chats and folders (${placement.conversations})`, () => {
       const rows = renderSidebar(chatSidebar(), 20, true, null, new Set(), null, null, placement, true);

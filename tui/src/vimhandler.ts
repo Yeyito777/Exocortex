@@ -13,7 +13,7 @@
 
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
-import { focusHistory, focusPrompt, noteUnreadMarked } from "./state";
+import { focusHistory, focusPrompt, noteUnreadMarked, sidebarChatView } from "./state";
 import type { Action } from "./keybinds";
 import type { KeyResult } from "./focus";
 import {
@@ -312,7 +312,7 @@ function handleVimAction(action: string, state: RenderState): KeyResult {
  */
 function trySidebarAction(action: string, state: RenderState): KeyResult {
   if (state.panelFocus !== "sidebar") return { type: "handled" };
-  const result = handleSidebarAction(action, state.sidebar);
+  const result = handleSidebarAction(action, state.sidebar, undefined, action === "toggle_unread" && sidebarChatView(state));
   if (result.type === "set_conversation_unread") noteUnreadMarked(state, result.convId, result.unread);
   return mapSidebarResult(result);
 }

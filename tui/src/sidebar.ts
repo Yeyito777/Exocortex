@@ -28,7 +28,7 @@ import { stepSidebarIndicatorPlacement } from "./sidebar/indicatorplacement";
 import { sameSidebarItem as sameItem } from "./sidebar/items";
 import { areConversationNotificationsMuted, reconcileNotificationMutes } from "./sidebar/folders";
 import { moveSelection, moveToActiveConversation, moveToFolder } from "./sidebar/navigation";
-import type { SidebarActivityInputs } from "./sidebar/activityindicator";
+import { unreadMessageCount, type SidebarActivityInputs } from "./sidebar/activityindicator";
 import { applyPendingSidebarItemReorder } from "./sidebar/optimisticmove";
 import {
   focusConversationAt,
@@ -257,6 +257,7 @@ export function handleSidebarAction(
   action: string,
   sidebar: SidebarState,
   activity: SidebarActivityInputs = NO_ACTIVITY_INPUTS,
+  chatView = false,
 ): SidebarKeyResult {
   // Any action that isn't "delete" clears the pending delete.
   if (action !== "delete") {
@@ -346,8 +347,8 @@ export function handleSidebarAction(
       // Muting hides unread, and the daemon keeps a muted conversation read.
       const conv = getSelectedVisibleConversation(sidebar);
       if (!conv || areConversationNotificationsMuted(sidebar, conv)) return { type: "handled" };
-      const unread = !conv.unread;
-      editConversation(sidebar, conv, { unread });
+      const unread = chatView ? unreadMessageCount(conv) === 0 : !conv.unread;
+      editConversation(sidebar, conv, { unread, unreadCount: undefined });
       return { type: "set_conversation_unread", convId: conv.id, unread };
     }
 

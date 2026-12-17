@@ -15,7 +15,7 @@ import { olderHistoryDue } from "./historypagination";
 import { confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId, turnRequestId } from "./request-ids";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
-import { chatPingsFor, chatUnansweredPingDue } from "./ping";
+import { chatPingsFor, shouldPingForConversationUpdate } from "./ping";
 import { theme } from "./theme";
 import { loginRequiredNotice, showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleMessageComplete, handleSystemMessage, handleToolResult, handleUserMessage } from "./events/streaming";
@@ -1106,7 +1106,7 @@ describe("on screen", () => {
     for (let i = 0; i < 12; i++) state.messages.push(user(`question ${i}`), reply(`answer ${i}`, true));
     screenOf(state);
     state.scrollOffset = 6;
-    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerReply: true });
+    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerMessage: true });
     const shown = screenOf(state);
     const separator = shown.findIndex((row, index) => index > 2 && /^─{20,}/.test(row));
     expect(shown[separator - 1]!.trim()).toBe("↓ 1 new message");
@@ -1463,25 +1463,24 @@ describe("sending while a turn runs", () => {
 });
 
 describe("a message to him below while he reads further up", () => {
-  const update = (state: RenderState, extra: { ownerReply?: boolean; ownerMessage?: boolean }) =>
+  const update = (state: RenderState, extra: { ownerMessage?: boolean; ownerTurnFailed?: boolean }) =>
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ...extra });
 
   test("one accent row counts what landed below, with no key hint, and goes at the bottom", () => {
     const state = chatState();
     state.messages.push(...day());
-    update(state, { ownerReply: true });
+    update(state, { ownerMessage: true });
     expect(chatNewBelowRow(state, 60)).toBeNull();
 
     state.scrollOffset = 12;
-    update(state, { ownerReply: true });
+    update(state, { ownerMessage: true });
     expect(stripAnsi(chatNewBelowRow(state, 60)!).trim()).toBe("↓ 1 new message");
     update(state, { ownerMessage: true });
-    // His turn ending in an error instead of a reply counts like the reply would have.
-    noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } }, true);
+    update(state, { ownerTurnFailed: true });
     // A quiet turn's end is not a message to him.
     noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true } });
     const row = chatNewBelowRow(state, 60)!;
-    expect(stripAnsi(row).trim()).toBe("↓ 3 new messages");
+    expect(stripAnsi(row).trim()).toBe("↓ 2 new messages");
     expect(stripAnsi(row)).toHaveLength(60);
 
     // Ctrl+O's view counts nothing and shows nothing.
@@ -1498,9 +1497,9 @@ describe("a message to him below while he reads further up", () => {
   test("another conversation's message, or one left behind, shows nothing here", () => {
     const state = chatState();
     state.scrollOffset = 5;
-    noteChatMessageBelow(state, { summary: { id: "elsewhere", ownerChat: true }, ownerReply: true });
+    noteChatMessageBelow(state, { summary: { id: "elsewhere", ownerChat: true }, ownerMessage: true });
     expect(chatNewBelowRow(state, 60)).toBeNull();
-    update(state, { ownerReply: true });
+    update(state, { ownerMessage: true });
     state.convId = "other";
     expect(chatNewBelowRow(state, 60)).toBeNull();
   });
@@ -1508,23 +1507,25 @@ describe("a message to him below while he reads further up", () => {
 
 describe("pings", () => {
   const view = { showAllMessages: false, showTurnWork: false, showToolOutput: false };
-  test("a conversation with a chat, read as a chat, pings only for his reply and sent messages", () => {
+  test("chat ping rules apply only in Chat", () => {
     expect(chatPingsFor({ ownerChat: true }, view)).toBe(true);
     expect(chatPingsFor({}, view)).toBe(false);
     expect(chatPingsFor({ ownerChat: true }, { ...view, showAllMessages: true })).toBe(false);
     expect(chatPingsFor({ ownerChat: true }, { ...view, showTurnWork: true })).toBe(false);
   });
 
-  test("his turn that ends in an error pings once, like a message; a clean end with nothing sent never pings", () => {
-    const update = (id: string, flags: { ownerReply?: true; ownerMessage?: true; ownerTurnFinished?: true; ownerTurnFailed?: true }) => ({ summary: { id }, ...flags });
-    // Ended cleanly having sent him nothing: nothing new to see, no ping.
-    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true }))).toBe(false);
-    // Ended in an error: its row is new, so it pings.
-    expect(chatUnansweredPingDue(update("a", { ownerTurnFinished: true, ownerTurnFailed: true }))).toBe(true);
-    // A message sent to him pings by itself; the chain's clean end adds nothing.
-    expect(chatUnansweredPingDue(update("d", { ownerMessage: true }))).toBe(false);
-    expect(chatUnansweredPingDue(update("d", { ownerTurnFinished: true }))).toBe(false);
-    expect(chatUnansweredPingDue(update("b", {}))).toBe(false);
+  test("only a send pings in Chat, even when the agent later fails", () => {
+    const state = chatState();
+    const summary = { ...state.sidebar.conversations[0]!, unread: true };
+    const update = { type: "conversation_updated" as const, summary };
+    const failed = { ...update, ownerTurnFinished: true as const, ownerTurnFailed: true as const };
+    expect(shouldPingForConversationUpdate({ ...update, summary: { ...summary, streaming: true }, ownerMessage: true }, state, true)).toBe(true);
+    expect(shouldPingForConversationUpdate(update, state, true)).toBe(false);
+    expect(shouldPingForConversationUpdate({ ...update, ownerTurnFinished: true }, state, true)).toBe(false);
+    expect(shouldPingForConversationUpdate({ ...update, ownerReply: true }, state, true)).toBe(false);
+    expect(shouldPingForConversationUpdate(failed, state, true)).toBe(false);
+    state.showAllMessages = true;
+    expect(shouldPingForConversationUpdate(failed, state, true)).toBe(true);
   });
 });
 

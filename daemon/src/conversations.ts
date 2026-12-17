@@ -114,7 +114,7 @@ const messageContentDirty = new Set<string>();
 /** Dirty state containing only rebuildable context-token attribution. */
 const contextAttributionDirty = new Set<string>();
 const unread = new Set<string>();
-/** Messages each unread conversation got since it was read, past the first; read only while it is unread. */
+/** Chat counts for unread conversations. An absent count means one, zero means inbox only. */
 const unreadCounts = new Map<string, number>();
 const renderSnapshotCache = new Map<string, Map<boolean, ConversationRenderSnapshot>>();
 
@@ -239,15 +239,15 @@ function saveUnreadState(): void {
   const counts: Record<string, number> = {};
   for (const id of ids) {
     const count = unreadCounts.get(id) ?? 1;
-    if (count > 1) counts[id] = count;
+    if (count !== 1) counts[id] = count;
   }
   persistence.saveUnreadCounts(counts);
 }
 
-/** The summary's unreadCount: shown only past one (a client takes an unread conversation without it as one). */
+/** Omit the default count of one. An unread inbox notice alone has no Chat badge. */
 function unreadCountSummaryField(id: string, isUnread: boolean): { unreadCount?: number } {
-  const count = isUnread ? unreadCounts.get(id) ?? 1 : 0;
-  return count > 1 ? { unreadCount: count } : {};
+  const count = isUnread ? unreadCounts.get(id) : undefined;
+  return count !== undefined && count !== 1 ? { unreadCount: count } : {};
 }
 
 // ── Summary/index persistence helpers ──────────────────────────────
@@ -3591,16 +3591,17 @@ export function getToolOutputs(id: string, toolCallIds?: readonly string[]): Too
  * his own "mark unread" on a conversation already unread.
  */
 export function markUnread(convId: string, newMessages = 1): void {
+  const count = unreadCount(convId);
+  setUnreadCount(convId, Math.max(1, count + newMessages));
+}
+
+/** Inbox delivery keeps the general unread bit without creating a Chat message. */
+function setUnreadCount(convId: string, count: number): void {
   if (!summaries.has(convId) && !conversations.has(convId)) return;
   if (areConversationNotificationsMuted(convId)) return;
-  if (!unread.has(convId)) {
-    unread.add(convId);
-    unreadCounts.set(convId, Math.max(1, newMessages));
-  } else if (newMessages > 0) {
-    unreadCounts.set(convId, (unreadCounts.get(convId) ?? 1) + newMessages);
-  } else {
-    return;
-  }
+  if (unread.has(convId) && (unreadCounts.get(convId) ?? 1) === count) return;
+  unread.add(convId);
+  unreadCounts.set(convId, count);
   saveUnreadState();
 }
 
@@ -3630,7 +3631,7 @@ export function appendExternalInboxNotification(
     })],
     { updatedAt: Math.max(conv.updatedAt, startedAt) },
   )) return false;
-  markUnread(convId);
+  setUnreadCount(convId, unreadCount(convId));
   return true;
 }
 

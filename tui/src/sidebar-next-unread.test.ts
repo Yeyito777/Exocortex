@@ -80,6 +80,13 @@ describe("finishedUnreadConversationFrom", () => {
     expect(finishedUnreadConversationFrom(sidebar, "f", -1, inputs, true)).toBe("c");
   });
 
+  test("an unread inbox notice without a message is only a target outside Chat", () => {
+    const sidebar = createSidebarState();
+    sidebar.conversations = [conversation("inbox", 1, { unread: true, unreadCount: 0 })];
+    expect(finishedUnreadConversationFrom(sidebar, null, 1, inputs, true)).toBeNull();
+    expect(finishedUnreadConversationFrom(sidebar, null, 1, inputs)).toBe("inbox");
+  });
+
   test("a queued global-idle message is the only thing keeping g from being a target", () => {
     expect(finishedUnreadConversationFrom(treeSidebar(), "c", 1, noActivity)).toBe("g");
   });

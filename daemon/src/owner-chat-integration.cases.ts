@@ -91,6 +91,13 @@ test("every turn's final response is its work log, his turns too: stamped false,
   expect(conversations.isUnread(id)).toBe(false);
 });
 
+test("a provider transcript with no assistant entry leaves no completion badge", async () => {
+  const id = newConversation("no-assistant");
+  await turn(id, "check", [{ ...reply(""), transcriptMessages: [{ role: "user", content: "follow-up" }] }]);
+  expect(lastAssistant(id)).toBeUndefined();
+  expect(conversations.isUnread(id)).toBe(false);
+});
+
 test("his Discord message relayed by a notification is not a chat message: no chat id, no reply target, answered on Discord", async () => {
   const id = newConversation("relay");
   await turn(id, OWNER_RELAY, [toolRound("x1", "react_to_message", { message_id: "5", emoji: "👍" }), reply("Answered on Discord.")], { automation: { kind: "external_notification" } });
@@ -128,8 +135,10 @@ test("a turn that fails keeps its error with the turn's times, so the chat can s
   expect(error?.metadata).toMatchObject({ startedAt, model: "gpt-6-sol" });
   expect(error!.metadata!.endedAt).toBeGreaterThanOrEqual(startedAt);
   expect(events.find(event => event.type === "system_message" && event.color === "error")?.metadata).toEqual(error!.metadata);
-  // The chain's last update says it failed, so clients ping for the error landing; a clean end says nothing of the kind.
+  // A failure remains visible in history and on the wire without announcing a send.
   expect(events.filter(event => event.type === "conversation_updated" && event.ownerTurnFinished)).toEqual([expect.objectContaining({ ownerTurnFailed: true })]);
+  expect(events.some(event => event.ownerMessage)).toBe(false);
+  expect(conversations.isUnread(id)).toBe(false);
   const clean: any[] = [];
   await turn(id, "and tomorrow?", [reply("Nothing.")], { events: clean });
   const finished = clean.filter(event => event.type === "conversation_updated" && event.ownerTurnFinished);

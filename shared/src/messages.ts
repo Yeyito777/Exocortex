@@ -1119,8 +1119,8 @@ export interface ConversationSummary {
   restartRecoverable?: boolean;
   unread: boolean;
   /**
-   * Messages for him since he last read it, when unread and more than one
-   * (Chat view's sidebar badge). Omitted: one, or none when read.
+   * Chat messages since the last read. An unread inbox notice alone has zero.
+   * Omitted means one when unread, otherwise none.
    */
   unreadCount?: number;
   /**

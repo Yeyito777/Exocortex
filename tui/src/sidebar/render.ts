@@ -4,6 +4,7 @@ import {
   conversationActivityIndicator,
   conversationActivityState,
   countedActivityIndicator,
+  unreadMessageCount,
   sidebarConversationActivityContext,
   type ConversationActivityState,
 } from "./activityindicator";
@@ -214,11 +215,6 @@ function buildFolderAggregates(
   const counts = sidebar.partial?.folderConversationCounts;
   if (counts) for (const [folderId, aggregate] of aggregates) aggregate.count = counts[folderId] ?? aggregate.count;
   return aggregates;
-}
-
-/** Messages for him in a conversation since he read it: its badge's number. */
-function unreadMessageCount(conv: Pick<ConversationSummary, "unread" | "unreadCount">): number {
-  return conv.unread ? Math.max(1, conv.unreadCount ?? 1) : 0;
 }
 
 /** Chat view's unread badge, as Discord's: a red pill with the count (99+ past 99). */

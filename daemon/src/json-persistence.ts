@@ -1218,7 +1218,7 @@ export function savePendingModelSelectionsJson(selections: Record<string, unknow
   renameSync(tmp, PENDING_MODEL_SELECTIONS_FILE);
 }
 
-/** How many messages each unread conversation got since it was read, where more than one. */
+/** Chat message counts that differ from the unread default of one. */
 export function loadUnreadCounts(): Record<string, number> {
   ensureDataDir();
   try {

@@ -2586,7 +2586,7 @@ export interface ConversationUpdatedEvent {
   ownerTurnFinished?: true;
   /**
    * With ownerTurnFinished: the chain's last turn ended in an error (its `✗`
-   * entry is in the history). Owner-chat clients ping for it as for a message.
+   * entry is in the history). This is a status update, not a chat message.
    */
   ownerTurnFailed?: true;
   /** Set on the update that follows a message the agent sent the owner (send_user_message): clients ping as for a finished owner turn. */
@@ -2594,7 +2594,7 @@ export interface ConversationUpdatedEvent {
   /**
    * Set on the update that follows a turn ending as the owner's reply
    * (MessageMetadata.ownerReply: true), even when queued turns carry the chain
-   * on: owner-chat clients ping for it, not for the chain's end.
+   * on. Legacy daemons used this before explicit owner messages.
    */
   ownerReply?: true;
 }

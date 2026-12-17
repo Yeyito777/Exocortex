@@ -275,7 +275,9 @@ export interface RenderState {
    * (nothing opened through the tracked path yet; loads apply as before).
    */
   conversationOpenRequest: { reqId: string | null; convId: string | null } | null;
-  /** A conversation the user marked unread (`m`) since this TUI last opened one; open, it keeps the mark. */
+  /** Opens awaiting the daemon, including ones superseded by a faster switch. */
+  pendingReads: Map<string, string>;
+  /** A conversation the user marked unread (`M`) since this TUI last opened one; open, it keeps the mark. */
   keptUnreadConvId: string | null;
   /**
    * Conversations this TUI stopped (Ctrl+Q, or an edit that cut a running
@@ -596,6 +598,7 @@ export function noConversationOpen(): { reqId: null; convId: null } {
 export function noteConversationOpenRequest(state: RenderState, convId: string, reqId: string): void {
   state.conversationOpenRequest = { reqId, convId };
   state.keptUnreadConvId = null;
+  state.pendingReads.set(convId, reqId);
   // The daemon clears unread when this open lands. Over /ssh that is a round
   // trip away: drop the sidebar's unread mark now.
   clearUnreadLocally(state, convId);
@@ -645,13 +648,28 @@ export function isOpenRequested(state: RenderState, convId: string): boolean {
   return state.conversationOpenRequest?.convId === convId;
 }
 
-/** Whether a summary's unread for `convId` is stale: this TUI opened it, and the user has not marked it unread since. */
-export function hidesUnread(state: RenderState, convId: string): boolean {
-  return isOpenRequested(state, convId) && state.keptUnreadConvId !== convId;
+/** Only a real daemon answer settles a read. A cached paint uses the same request id. */
+export function settleConversationRead(state: RenderState, convId: string, reqId: string): void {
+  if (state.pendingReads.get(convId) === reqId) state.pendingReads.delete(convId);
 }
 
-/** The user marked `convId` unread or read (`m`): an open conversation keeps an unread mark from then on. */
+/** An update sent before the daemon processed an open can still carry its old badge. */
+export function hidesUnread(state: RenderState, convId: string): boolean {
+  return (isOpenRequested(state, convId) || state.pendingReads.has(convId)) && state.keptUnreadConvId !== convId;
+}
+
+/** Apply the same read overlay after a sidebar snapshot or structural patch. */
+export function reapplyLocalReads(state: RenderState): void {
+  for (const id of state.pendingReads.keys()) {
+    if (hidesUnread(state, id)) clearUnreadLocally(state, id);
+  }
+  const open = state.conversationOpenRequest?.convId;
+  if (open && !state.pendingReads.has(open) && hidesUnread(state, open)) clearUnreadLocally(state, open);
+}
+
+/** The user marked `convId` unread or read (`M`): an open conversation keeps an unread mark from then on. */
 export function noteUnreadMarked(state: RenderState, convId: string, unread: boolean): void {
+  state.pendingReads.delete(convId);
   if (unread) state.keptUnreadConvId = convId;
   else if (state.keptUnreadConvId === convId) state.keptUnreadConvId = null;
 }
@@ -901,6 +919,7 @@ export function createInitialState(): RenderState {
     provisionalOpen: null,
     conversationOpenRequest: null,
     keptUnreadConvId: null,
+    pendingReads: new Map(),
     locallyStopped: new Map(),
     sshRemote: null,
     macroEnvironment: null,

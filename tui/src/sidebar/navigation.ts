@@ -1,4 +1,4 @@
-import { conversationActivityState, sidebarConversationActivityContext, type SidebarActivityInputs } from "./activityindicator";
+import { conversationActivityState, unreadMessageCount, sidebarConversationActivityContext, type SidebarActivityInputs } from "./activityindicator";
 import { sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import { focusSidebarItem } from "./selection";
@@ -132,7 +132,7 @@ export function finishedUnreadConversationFrom(
     if (!conv) continue;
     const context = sidebarConversationActivityContext(sidebar, conv, inputs);
     // As sidebar/render.ts draws them: the chat view's badge, the other views' green dot.
-    const shown = chatView ? conv.unread && !context.notificationsMuted : conversationActivityState(conv, context) === "unread";
+    const shown = chatView ? unreadMessageCount(conv) > 0 && !context.notificationsMuted : conversationActivityState(conv, context) === "unread";
     if (shown) return conv.id;
   }
   return null;

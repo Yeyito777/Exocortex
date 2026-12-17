@@ -82,7 +82,7 @@ function frames(state: RenderState, ms = 300): string {
 
 const overlayRows = () => screen.plainRows().flatMap((row, index) => /↓ \d+ new messages?/.test(row) ? [index + 1] : []);
 const landBelow = (state: RenderState) =>
-  noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerReply: true });
+  noteChatMessageBelow(state, { summary: { id: state.convId!, ownerChat: true }, ownerMessage: true });
 
 beforeEach(() => {
   now = 1000;

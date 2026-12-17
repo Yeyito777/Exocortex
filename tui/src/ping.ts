@@ -4,7 +4,9 @@ import { homedir } from "os";
 import { resolve } from "path";
 import { readExocortexConfig, updateExocortexConfig, type ExocortexConfig, type PingMode } from "@exocortex/shared/config";
 import { log } from "./log";
-import type { StreamingStopReason } from "./protocol";
+import type { ConversationUpdatedEvent, StreamingStopReason } from "./protocol";
+import type { RenderState } from "./state";
+import { hasInProgressModelWork } from "./taskvisibility";
 
 type SpawnedProcess = { exited?: Promise<number>; unref?: () => void; kill?: () => void };
 type SpawnFn = (command: string[], options?: { detached?: boolean }) => SpawnedProcess;
@@ -228,18 +230,7 @@ export interface StreamCompletionUpdate {
   ownerTurnFinished?: boolean;
 }
 
-/**
- * Ping only when a conversation is done and waiting for its owner: the
- * daemon-owned turn chain settled (queued turns and goal continuations keep it
- * streaming), the daemon marks the chain as one the owner started or joined
- * (never one made only of notifications, wakes or subagent reports, nor an
- * interrupted one), and nothing queued is about to start it again.
- */
-/**
- * Whether a conversation's pings follow the chat view's rule (only his reply
- * and sent messages): it has a chat (ConversationSummary.ownerChat) and this
- * TUI reads conversations as a chat (not Ctrl+O, Ctrl+I or Ctrl+Shift+I).
- */
+/** Chat receives notifications only for messages sent directly to the user. */
 export function chatPingsFor(
   summary: { ownerChat?: true },
   view: { showAllMessages: boolean; showTurnWork: boolean; showToolOutput: boolean },
@@ -247,16 +238,26 @@ export function chatPingsFor(
   return summary.ownerChat === true && !view.showAllMessages && !view.showTurnWork && !view.showToolOutput;
 }
 
-/** Conversations whose current turn chain already pinged his reply. */
-/**
- * Chat view: whether this update ends a turn chain he was waiting on in an
- * error (`ownerTurnFailed`): its `✗` row is new, so it pings like a message to
- * him. A clean end that sent him nothing shows nothing new and never pings.
- */
-export function chatUnansweredPingDue(update: { ownerTurnFinished?: true; ownerTurnFailed?: true }): boolean {
-  return update.ownerTurnFinished === true && update.ownerTurnFailed === true;
+export function shouldPingForConversationUpdate(
+  event: ConversationUpdatedEvent,
+  state: RenderState,
+  wasStreaming: boolean,
+): boolean {
+  // A send can arrive mid-turn. A later summary, even an error, adds no message.
+  if (event.ownerMessage === true) return true;
+  if (chatPingsFor(event.summary, state)) return false;
+  return shouldPingForStreamCompletion({
+    updatedConvId: event.summary.id,
+    wasStreaming,
+    isStreaming: event.summary.streaming,
+    hasPendingWork: hasInProgressModelWork(event.summary)
+      || state.queuedMessages.some(message => message.convId === event.summary.id),
+    streamStopReason: event.streamStopReason,
+    ownerTurnFinished: event.ownerTurnFinished,
+  });
 }
 
+/** Other views also ping when a turn chain the user joined has settled. */
 export function shouldPingForStreamCompletion(update: StreamCompletionUpdate): boolean {
   return update.ownerTurnFinished === true
     && update.streamStopReason === undefined

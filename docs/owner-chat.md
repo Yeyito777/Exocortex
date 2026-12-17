@@ -271,12 +271,14 @@ Four depths, each a superset of the one before:
 - In Chat the sidebar shows a blue ◉ while a conversation streams. A collapsed
   folder counts its streaming conversations beside the dot. The red pill at
   the row's right end counts the messages for him since
-  he read the conversation (each send counts one; a turn that sent none counts
-  one when it marks the conversation unread, an error ending his turn; a
-  reaction none), `99+` past 99, summed on a collapsed folder; muted rows show
-  none. The daemon keeps the count (summary `unreadCount`, persisted, cleared on
-  read). Task counts (◆ ◷ $), star, mark and bell stay. Messages and Work keep
-  the dots. The new-chat screen (Ctrl+P) shows the counts too, since the
+  he read the conversation. Each send counts once. Reactions, turn endings,
+  errors and inbox notices add nothing. He can still mark a chat unread by
+  hand. A collapsed folder sums the counts, capped at `99+`. Muted rows show
+  none. The daemon persists the count until read. An unread summary omits
+  `unreadCount` for one and sets it to zero for inbox-only unread in other
+  views. The TUI clears each badge on open and ignores older counts until
+  that request returns, even after switching to another chat. Task counts
+  (◆ ◷ $), star, mark and bell stay. Messages and Work keep the dots. The new-chat screen (Ctrl+P) shows the counts too, since the
   conversation it starts opens as a chat (`state.ts` `sidebarChatView`).
 - Ctrl+O from Work/Detail folds back to Chat in one press. Ctrl+I/Ctrl+Shift+I
   toggle back to whichever of Chat/Messages you came from.
@@ -422,9 +424,8 @@ Four depths, each a superset of the one before:
   top bar and the sidebar until its title lands (owner Dec 11: a blank name
   read as broken). While its draft is open, nothing in the sidebar list is
   marked current; the cursor shows again in the sidebar.
-- Chat view, scrolled up: each message to him that lands below (a reply, a
-  sent message, an error ending his turn: the same events that ping) is
-  counted in one accent row over the bottom of the history pane,
+- While scrolled up in Chat, messages sent to him below the viewport
+  count in one accent row over the bottom of the history pane,
   `↓ 1 new message` / `↓ 3 new messages`
   (`chatnewbelow.ts`). It goes when he reaches the bottom.
 - Chat view, a reply taller than the pane lands at its first row when he was
@@ -467,15 +468,10 @@ Four depths, each a superset of the one before:
   frame: the sidebar row the TUI adds before the daemon's summary arrives
   carries `ownerChat` when any listed conversation does, so its first turn
   never shows the messages view's Working and metadata rows.
-- Pings, chat view: only a message to him, that is a turn ending as his reply
-  (`conversation_updated` with `ownerReply: true`, sent even while queued turns
-  carry the chain on) or a sent message (`ownerMessage: true`). Before, the
-  ping came at the end of a turn chain he had typed into, so quiet turns queued
-  behind his reply delayed it to after their work. The other views keep that
-  chain-end ping. Sent messages ping in every view. His turn chain that ends
-  in an error pings once (and counts in the new-message row): the daemon sets
-  `ownerTurnFailed` beside `ownerTurnFinished`. One that ends cleanly having
-  sent him nothing shows nothing new and never pings.
+- Chat pings only on `conversation_updated` with `ownerMessage: true`
+  from `send_user_message`. An error stays visible in the transcript without
+  pinging or increasing the new-message count. The other views also ping
+  when a turn chain he joined finishes.
 - Outside the chat view sent messages keep one dim row, `↗ 3:41pm`, and
   `· phone` when pushed, `· phone failed` when the push failed.
 - Chat view, errors: while a turn answering him waits to retry a failed

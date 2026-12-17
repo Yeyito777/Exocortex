@@ -3615,9 +3615,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "set_conversation_unread": {
         const wasUnread = convStore.isUnread(cmd.convId);
+        const previousCount = convStore.unreadCount(cmd.convId);
         if (cmd.unread) convStore.markUnread(cmd.convId, 0);
         else convStore.clearUnread(cmd.convId);
-        if (convStore.isUnread(cmd.convId) !== wasUnread) broadcastConversationUpdated(server, cmd.convId);
+        if (convStore.isUnread(cmd.convId) !== wasUnread || convStore.unreadCount(cmd.convId) !== previousCount) {
+          broadcastConversationUpdated(server, cmd.convId);
+        }
         break;
       }
 

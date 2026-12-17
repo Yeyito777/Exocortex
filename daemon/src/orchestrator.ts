@@ -1168,6 +1168,7 @@ async function orchestrateAdmittedAssistantTurn(
   // chronological order in both live snapshots and persisted history.
   const transcriptMarkers: TranscriptMarker[] = [];
 
+  const ownerChat = qualifiesForOwnerChat(convId, conv);
   const toolContext: ToolExecutionContext = {
     goalAtTurnStart,
     provider: conv.provider,
@@ -1210,7 +1211,7 @@ async function orchestrateAdmittedAssistantTurn(
       }
     },
     onBackgroundTaskComplete: ext.onBackgroundTaskComplete,
-    ...(qualifiesForOwnerChat(convId, conv) ? {
+    ...(ownerChat ? {
       sendUserMessage: (message) => deliverUserMessage(message),
       reactToMessage: (reaction) => reactToOwnerMessage(reaction),
     } : {}),
@@ -1256,8 +1257,6 @@ async function orchestrateAdmittedAssistantTurn(
     ...liveConv.messages,
     ...interleaveTranscriptMarkers(completedDisplayMessages(), transcriptMarkers).slice(persistedTurnMessageCount),
   ];
-  /** Messages this turn counted toward his unread badge. */
-  let unreadMessagesCounted = 0;
   /**
    * A display-only entry of this turn (a sent message or reaction).
    * A message is new: it marks the conversation unread
@@ -1276,7 +1275,6 @@ async function orchestrateAdmittedAssistantTurn(
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", metadata });
     if (message && !server.hasSubscribers(convId)) {
       convStore.markUnread(convId);
-      unreadMessagesCounted++;
     }
     broadcastConversationUpdated(server, convId, undefined, false, message ? { ownerMessage: true } : {});
   };
@@ -2262,13 +2260,12 @@ async function orchestrateAdmittedAssistantTurn(
       }));
       const lastAssistant = [...storedMessages].reverse().find(m => m.role === "assistant");
       const interleavedMessages = interleaveTranscriptMarkers(storedMessages, transcriptMarkers);
-      // A turn that finished (not one suspended in a long sleep) in a top-level
-      // conversation is a work log: the owner hears only what it sent him
+      // A turn that finished (not one suspended in a long sleep) in a chat
+      // is a work log: the owner hears only what it sent him
       // (owner-chat.ts). One that leaves his message without a message or a
       // reaction is only logged, to spot a model that forgets.
-      const ownerChat = !!lastAssistant && !result.suspended && qualifiesForOwnerChat(convId, liveConv);
-      const ownerReply = ownerChat ? false : undefined;
-      if (ownerChat && ownerLeftUnanswered(liveConv.messages.slice(0, liveConv.messages.length - persistedTurnMessageCount), interleavedMessages)) {
+      const ownerReply = ownerChat && !result.suspended ? false : undefined;
+      if (ownerReply === false && ownerLeftUnanswered(liveConv.messages.slice(0, liveConv.messages.length - persistedTurnMessageCount), interleavedMessages)) {
         log("info", `owner-chat: unanswered: ${convId} ended without a message or reaction for the owner (${conv.provider}/${conv.model})`);
       }
       if (lastAssistant) {
@@ -2316,12 +2313,10 @@ async function orchestrateAdmittedAssistantTurn(
         }
       }
 
-      // Mark unread if no client is viewing this conversation. A work log is
-      // not for the owner: in a conversation with a chat only what the turn
-      // sent him (or a reaction) marks it.
-      if (!result.suspended && ownerReply !== false && !server.hasSubscribers(convId)) {
-        // Its messages already counted; the turn's end is one more only when it sent none.
-        convStore.markUnread(convId, unreadMessagesCounted > 0 ? 0 : 1);
+      // Chat counts sends at delivery. A turn ending without an assistant
+      // entry must not fall back to the legacy completion badge either.
+      if (!ownerChat && !result.suspended && !server.hasSubscribers(convId)) {
+        convStore.markUnread(convId);
       }
 
       // Persist and notify sidebar

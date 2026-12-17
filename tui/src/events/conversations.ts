@@ -21,7 +21,7 @@ import { rejectPendingSidebarMove } from "../sidebar/pendingmoves";
 import { focusTargetAfterRemovingSidebarItems } from "../sidebar/removal";
 import { focusSidebarItem } from "../sidebar/selection";
 import { removeConversationAt } from "../sidebar/state";
-import { clearUnreadLocally, hidesUnread, pushSystemMessage, reapplyLocalStops, withLocalStop, type RenderState } from "../state";
+import { reapplyLocalReads, hidesUnread, pushSystemMessage, reapplyLocalStops, withLocalStop, type RenderState } from "../state";
 import { theme } from "../theme";
 import { preserveViewportAcrossHistoryPrepend } from "../chatscroll";
 import { markRelayout } from "../smoothscroll";
@@ -143,8 +143,7 @@ export function handleConversationsList(event: Extract<Event, { type: "conversat
   // The list that answers a refused move is the authoritative rollback.
   const rejectedMove = rejectPendingSidebarMove(state.sidebar, event.reqId);
   updateConversationList(state.sidebar, event.conversations, event.folders ?? []);
-  const openConvId = state.conversationOpenRequest?.convId;
-  if (openConvId && hidesUnread(state, openConvId)) clearUnreadLocally(state, openConvId);
+  reapplyLocalReads(state);
   reapplyLocalStops(state);
   // A first page carries every folder but not every conversation: what it
   // leaves out isn't gone, and arrives with the rest of the same bootstrap.
@@ -289,6 +288,7 @@ export function handleConversationDeleted(event: Extract<Event, { type: "convers
 
 export function handleConversationMoved(event: Extract<Event, { type: "conversation_moved" }>, state: RenderState): void {
   updateConversationList(state.sidebar, event.conversations, event.folders ?? state.sidebar.folders);
+  reapplyLocalReads(state);
 }
 
 export function handleSidebarItemsReordered(event: Extract<Event, { type: "sidebar_items_reordered" }>, state: RenderState): void {
@@ -297,6 +297,7 @@ export function handleSidebarItemsReordered(event: Extract<Event, { type: "sideb
 
 export function handleSidebarStatePatched(event: Extract<Event, { type: "sidebar_state_patched" }>, state: RenderState): void {
   applySidebarStatePatch(state.sidebar, event);
+  reapplyLocalReads(state);
 }
 
 /** What a load says about the conversation besides its history: model, goal, BTW, context size. */

@@ -2,7 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { browserOpenCommand, handleEvent, type DaemonActions } from "./events";
 import { buildDiskSyncAssistantDiffPayload } from "./events/disk-sync-diagnostics";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, createPendingAI, type ConversationSummary, type FolderSummary } from "./messages";
-import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, resetDraftConversationState, type RenderState } from "./state";
+import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, settleConversationRead, resetDraftConversationState, type RenderState } from "./state";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
 import { requestVisibleToolOutputs } from "./events/tool-outputs";
@@ -355,6 +355,45 @@ describe("remote conversation open placeholder", () => {
     const unsubscribed: string[] = [];
     return { state, unsubscribed, actions: { ...daemon, unsubscribe: convId => unsubscribed.push(convId) } };
   }
+
+  test("switching again before an open lands cannot resurrect its unread badge", () => {
+    const { state, actions } = openedState();
+    const old = summary({ id: "target", ownerChat: true, unread: true, unreadCount: 2, streaming: true });
+    const target = () => state.sidebar.conversations.find(c => c.id === old.id)!;
+    handleEvent({ type: "conversation_updated", summary: old, ownerMessage: true }, state, actions);
+    for (const id of ["target", "other"]) {
+      beginConversationLoad(state, id, actions);
+      noteConversationOpenRequest(state, id, "load-" + id);
+    }
+    // While the opens cross the network, another agent update carries the old count.
+    handleEvent({ type: "conversation_updated", summary: { ...old, streaming: false } }, state, actions);
+    expect(target()).toMatchObject({ unread: false, streaming: false });
+    handleEvent({ type: "conversations_list", conversations: [old, summary({ id: "other" })] }, state, actions);
+    expect(target().unread).toBe(false);
+    handleEvent({ type: "sidebar_state_patched", conversations: [old] }, state, actions);
+    expect(target().unread).toBe(false);
+
+    // Even a superseded answer confirms the read. A later send counts normally.
+    settleConversationRead(state, "target", "load-target");
+    handleEvent({ ...loaded("target"), reqId: "load-target" }, state, actions);
+    expect(state.convId).toBe("other");
+    handleEvent({ type: "conversation_updated", summary: { ...old, unreadCount: 1 }, ownerMessage: true }, state, actions);
+    expect(target().unread).toBe(true);
+  });
+
+  test("a cached page and a previous open cannot confirm a later read of the same chat", () => {
+    const { state, actions } = openedState();
+    noteConversationOpenRequest(state, "target", "first");
+    noteConversationOpenRequest(state, "target", "second");
+    // A cached paint uses the request id but arrives outside the daemon event path.
+    handleEvent({ ...loaded("target"), reqId: "second" }, state, actions);
+    noteConversationOpenRequest(state, "other", "third");
+    settleConversationRead(state, "target", "first");
+    handleEvent({ type: "conversation_updated", summary: summary({ id: "target", unread: true }) }, state, actions);
+    expect(state.sidebar.conversations.find(conv => conv.id === "target")?.unread).toBe(false);
+    settleConversationRead(state, "target", "second");
+    expect(state.pendingReads.has("target")).toBe(false);
+  });
 
   test("switches to the chat immediately and shows a loading spinner", () => {
     const { state, unsubscribed, actions } = openedState();

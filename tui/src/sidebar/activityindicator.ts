@@ -6,6 +6,11 @@ import { hasInProgressModelWork, inlineLongSleepStartedAt, isDurablySleeping } f
 import { areConversationNotificationsMuted } from "./folders";
 import type { SidebarState } from "./state";
 
+/** Messages for him in a conversation since he read it: its badge's number. */
+export function unreadMessageCount(conv: Pick<ConversationSummary, "unread" | "unreadCount">): number {
+  return conv.unread ? Math.max(0, conv.unreadCount ?? 1) : 0;
+}
+
 /** The indicator glyph; its colour carries the state. */
 export const ACTIVITY_GLYPH = "◉";
 

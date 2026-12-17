@@ -64,7 +64,7 @@ import {
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
-import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
+import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, focusPrompt, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
@@ -108,11 +108,10 @@ import { prepareVoiceRecorder } from "./voice";
 import { editItemLooksLikePendingVoiceSubmission, pendingVoicePreviewTextsMatch, pendingVoiceSubmissionsMatch, removePendingVoiceEchoes } from "./pendingvoice";
 import { startReplayConversation } from "./replay";
 import { startManualCompaction } from "./compact";
-import { chatPingsFor, chatUnansweredPingDue, runStreamFinishedPing, shouldPingForStreamCompletion } from "./ping";
+import { runStreamFinishedPing, shouldPingForConversationUpdate } from "./ping";
 import { noteChatMessageBelow } from "./chatnewbelow";
 import { stripStartupLaunchEcho } from "./startupinput";
 import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverChanged } from "./activitypanel";
-import { hasInProgressModelWork } from "./taskvisibility";
 import {
   beginOlderHistoryLoad,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
@@ -701,6 +700,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   pendingNewConversationConvId = null;
   pendingLocalInterruptConvId = null;
   state.locallyStopped.clear();
+  state.pendingReads.clear();
   pendingEditMessageUnwind = null;
   restoreDeferredEditResend();
   reconnectNavigationTarget = null;
@@ -749,6 +749,11 @@ function onDaemonEvent(event: Event): void {
   // The switched status is the final frame from the old endpoint. Ignore any
   // already-in-flight old-route events until a fresh local socket reconnects.
   if (daemonRouteSwitchPending && event.type !== "ssh_status") return;
+  // Settle even superseded opens, before filtering their pages. A local
+  // cached paint bypasses onDaemonEvent and cannot confirm a remote read.
+  if ((event.type === "conversation_loaded" || event.type === "error") && event.convId && event.reqId) {
+    settleConversationRead(state, event.convId, event.reqId);
+  }
   localVideo?.observe(event);
   if (handleVideoEvent(event)) return;
   if (remoteFileLinks?.handleEvent(event)) return;
@@ -882,7 +887,7 @@ function onDaemonEvent(event: Event): void {
   }
 
   const activeConvIdBeforeEvent = state.convId;
-  const wasUpdatedConversationStreaming = event.type === "conversation_updated"
+  const wasUpdatedConversationStreaming = event.type === "conversation_updated" && event.summary
     ? state.sidebar.conversations.find((c) => c.id === event.summary.id)?.streaming ?? false
     : false;
 
@@ -980,52 +985,17 @@ function onDaemonEvent(event: Event): void {
     // the corresponding shadow individually.
   }
 
-  // A streaming true→false summary is the daemon's authoritative signal that
-  // the entire turn chain settled. Queued and goal-continuation handoffs remain
-  // streaming=true, so the notification can run immediately without a debounce.
-  // The daemon also marks whether the owner is waiting on that chain.
-  // The chat view pings only for a message to the owner: a turn ending as his
-  // reply (even with queued quiet turns after it) or a sent message, never at
-  // the end of the quiet work a chain carried on with (docs/owner-chat.md).
-  const chatPings = event.type === "conversation_updated" && chatPingsFor(event.summary, state);
-  // His turn chain that ended in an error (ownerTurnFailed): its ✗ row is new, so it pings like a message.
-  const chatUnanswered = event.type === "conversation_updated" && chatUnansweredPingDue(event);
-  if (event.type === "conversation_updated") noteChatMessageBelow(state, event, chatUnanswered);
-  if (event.type === "conversation_updated" && chatPings && (event.ownerReply === true || chatUnanswered)) {
-    renderImmediately();
-    runStreamFinishedPing({
-      completedConvId: event.summary.id,
-      activeConvId: activeConvIdBeforeEvent,
-      notificationsMuted: event.summary.notificationsMuted === true,
-    });
-  }
-  if (event.type === "conversation_updated" && !chatPings && shouldPingForStreamCompletion({
-    updatedConvId: event.summary.id,
-    wasStreaming: wasUpdatedConversationStreaming,
-    isStreaming: event.summary.streaming,
-    hasPendingWork: hasInProgressModelWork(event.summary)
-      || state.queuedMessages.some(message => message.convId === event.summary.id),
-    streamStopReason: event.streamStopReason,
-    ownerTurnFinished: event.ownerTurnFinished === true,
-  })) {
-    // Paint green before focus detection or sound setup can do synchronous I/O.
-    renderImmediately();
-    runStreamFinishedPing({
-      completedConvId: event.summary.id,
-      activeConvId: activeConvIdBeforeEvent,
-      isCompletedConvStreaming: event.summary.streaming,
-      notificationsMuted: event.summary.notificationsMuted === true,
-    });
-  }
-
-  // A message the agent sent the owner pings like a finished owner turn (docs/owner-chat.md).
-  if (event.type === "conversation_updated" && event.ownerMessage === true) {
-    renderImmediately();
-    runStreamFinishedPing({
-      completedConvId: event.summary.id,
-      activeConvId: activeConvIdBeforeEvent,
-      notificationsMuted: event.summary.notificationsMuted === true,
-    });
+  if (event.type === "conversation_updated" && event.summary) {
+    noteChatMessageBelow(state, event);
+    if (shouldPingForConversationUpdate(event, state, wasUpdatedConversationStreaming)) {
+      // Paint before focus detection or sound setup can do synchronous I/O.
+      renderImmediately();
+      runStreamFinishedPing({
+        completedConvId: event.summary.id,
+        activeConvId: activeConvIdBeforeEvent,
+        notificationsMuted: event.summary.notificationsMuted === true,
+      });
+    }
   }
 
   if (event.type === "tools_available") presence.connected();
@@ -2581,6 +2551,7 @@ async function reconnectToDaemon(): Promise<void> {
 
 function handleDaemonConnectionLost(shutdownMode: DaemonShutdownMode | null): void {
   state.daemonLinkDown = true;
+  state.pendingReads.clear();
   remoteFileLinks?.cancel();
   // The daemon's senders went with the connection.
   localVideo?.stopAll();

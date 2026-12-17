@@ -3077,7 +3077,7 @@ export class SqliteConversationStore implements ConversationRepository {
     else this.setMetadata(PENDING_MODEL_SELECTIONS_KEY, JSON.stringify(selections));
   }
 
-  /** How many messages each unread conversation got since it was read, where more than one. */
+  /** Chat message counts that differ from the unread default of one. */
   loadUnreadCounts(): Record<string, number> {
     return parseUnreadCounts(this.metadata(UNREAD_COUNTS_KEY));
   }
