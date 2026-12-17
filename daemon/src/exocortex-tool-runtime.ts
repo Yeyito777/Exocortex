@@ -445,8 +445,12 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           }
           markSubagentNotificationsReported(parentId, convId);
           if (targetStatus !== "idle") {
-            // The same durable queue as a prompt queued in the TUI or by `exo queue`.
-            const entry = convStore.pushQueuedMessage(convId, text, timing, undefined, undefined, undefined,
+            // A busy conversation can be answering the owner. The model sees
+            // the text, not automation.sourceId, and no idle ask starts here.
+            const header = agentMessageHeader({
+              from: parentId, title: convStore.getIndexedSummary(parentId)?.title, relation: "note",
+            });
+            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, undefined, undefined,
               undefined, undefined, automation);
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,

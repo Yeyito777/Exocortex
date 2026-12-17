@@ -2676,12 +2676,14 @@ describe("handler subagent completion delivery", () => {
       expect(queued).toMatchObject({ status: "queued", target_status: "streaming" });
       await queuePumps();
       expect(sendsTo(targetId)).toHaveLength(0);
-      expect(getQueuedMessageById(queued.queue_id)?.text).toBe("while busy");
+      const prompt = getQueuedMessageById(queued.queue_id)?.text;
+      expect(prompt).toStartWith(`[message from exo:${parentId};`);
+      expect(prompt).toEndWith(`use exo message {conversation: "${parentId}"}]\n\nwhile busy`);
 
       clearActiveJob(targetId);
       await queueSettles(() => sendsTo(targetId).length > 0);
       expect(sendsTo(targetId)).toHaveLength(1);
-      expect(sendsTo(targetId)[0][4]).toBe("while busy");
+      expect(sendsTo(targetId)[0][4]).toBe(prompt);
       expect(sendsTo(targetId)[0][8]).toMatchObject({ queueEntryId: queued.queue_id, automation: { kind: "exo_send", sourceId: parentId } });
       expect(getQueuedMessageById(queued.queue_id)).toBeUndefined();
 
@@ -2691,7 +2693,7 @@ describe("handler subagent completion delivery", () => {
       expect(sendsTo(targetId)[1][4]).toStartWith(`[message from exo:${parentId}`);
       expect(sendsTo(targetId)[1][4]).toEndWith("\n\nwhile idle");
       expect(sendsTo(targetId)[1][8]).toEqual({ subagentMaxDepth: null, automation: { kind: "exo_send", sourceId: parentId } });
-      await new Promise(resolve => setTimeout(resolve, 50));
+      await queueSettles(() => sendsTo(parentId).length > 0);
       // Its turn ended without answering by message: the caller hears so.
       expect(sendsTo(parentId).at(-1)?.[8]).toMatchObject({ automation: { kind: "subagent_completion", sourceId: targetId } });
       const notice = listPendingSubagentNotifications({ childConvId: targetId })[0]?.text;

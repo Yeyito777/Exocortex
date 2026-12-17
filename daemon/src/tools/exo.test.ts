@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
+import { splitAgentMessageHeader } from "@exocortex/shared/messages";
 import { clearConversationDefaults, saveConversationDefaults, updateExocortexConfig } from "@exocortex/shared/config";
 import { createExocortexToolRuntime, type ExocortexToolRuntimeDependencies } from "../exocortex-tool-runtime";
 import * as conversations from "../conversations";
@@ -836,7 +837,10 @@ describe("minimal native exo", () => {
       try {
         const response = await h.runtime.execute({ message: { conversation: target.id, text: "later", delivery: "after_turn" } }, caller.id);
         expect(JSON.parse(response.output)).toMatchObject({ status: "queued", target_status: "suspended" });
-        expect(queued(target.id)).toMatchObject([{ text: "later", timing: "message-end" }]);
+        expect(queued(target.id)).toMatchObject([{ timing: "message-end" }]);
+        expect(splitAgentMessageHeader(queued(target.id)[0].text)).toMatchObject({
+          header: { from: caller.id, relation: "note" }, body: "later",
+        });
         expect(hasPendingDeferredChronoSleep(target.id)).toBe(true);
         expect(h.runTurn).not.toHaveBeenCalled();
       } finally {
@@ -845,10 +849,12 @@ describe("minimal native exo", () => {
       }
     });
 
-    test("a streaming target gets a durable automated entry without an instant steer", async () => {
+    test("busy top-level conversations in one folder see the sender and reply route without an instant steer", async () => {
       const h = harness();
       const p = parent();
       const target = parent();
+      const folder = conversations.ensureTopLevelFolder(`project-${p.id}`)!;
+      for (const id of [p.id, target.id]) expect(conversations.moveConversationToFolder(id, folder.id)).toBe(true);
       conversations.setActiveJob(target.id, new AbortController(), Date.now());
       const steer = mock(() => {});
       conversations.setActiveSteerHandler(target.id, steer);
@@ -859,12 +865,18 @@ describe("minimal native exo", () => {
         expect(body).toMatchObject({ conversation_id: target.id, status: "queued", target_status: "streaming" });
         expect(body.delivers).toContain("next tool boundary");
         expect(queued(target.id)).toMatchObject([{
-          id: body.queue_id, text: "new info", timing: "next-turn", automation: { kind: "exo_send", sourceId: p.id },
+          id: body.queue_id,
+          text: `[message from exo:${p.id} (parent); if replying, use exo message {conversation: "${p.id}"}]\n\nnew info`,
+          timing: "next-turn", automation: { kind: "exo_send", sourceId: p.id },
         }]);
         expect(steer).not.toHaveBeenCalled();
         const later = await h.runtime.execute({ message: { conversation: target.id, text: "after", delivery: "after_turn" } }, p.id);
         expect(JSON.parse(later.output).delivers).toContain("after the active one ends");
         expect(queued(target.id).map(entry => entry.timing)).toEqual(["next-turn", "message-end"]);
+        expect(queued(target.id).map(entry => splitAgentMessageHeader(entry.text))).toEqual(
+          ["new info", "after"].map(body => ({ header: { from: p.id, title: "parent", relation: "note" }, body })),
+        );
+        expect(h.beginParentNotification).not.toHaveBeenCalled();
         expect(steer).not.toHaveBeenCalled();
         expect(h.runTurn).not.toHaveBeenCalled();
         const status = JSON.parse((await h.runtime.execute({ status: target.id }, p.id)).output);

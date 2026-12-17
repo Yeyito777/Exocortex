@@ -393,8 +393,8 @@ export function isLegacyAgentMessage(metadata: { kind?: string } | null | undefi
   return metadata?.kind === AGENT_MESSAGE_KIND;
 }
 
-/** Who an agent message went to: its parent, or a conversation it answers. */
-export type AgentMessageRelation = "parent" | "reply";
+/** A report to a parent, an answer, or a note joining another conversation. */
+export type AgentMessageRelation = "parent" | "reply" | "note";
 
 export interface AgentMessageInfo {
   /** The receiving conversation's id. */
@@ -411,6 +411,7 @@ export interface AgentMessageInfo {
 export function agentMessageHeader(info: { from: string; title?: string; relation: AgentMessageRelation; wokenBy?: string }): string {
   const title = info.title?.replace(/\s+/g, " ").replace(/[()\]]/g, "").trim().slice(0, 80);
   const who = title ? `exo:${info.from} (${title})` : `exo:${info.from}`;
+  if (info.relation === "note") return `[message from ${who}; if replying, use exo message {conversation: "${info.from}"}]`;
   if (info.relation === "reply") return `[reply from ${who} to your message]`;
   return `[message from ${who}, your subagent${info.wokenBy ? `; woken by: ${info.wokenBy.replace(/\]/g, "")}` : ""}]`;
 }
@@ -422,7 +423,7 @@ export interface AgentMessageHeader {
   wokenBy?: string;
 }
 
-const AGENT_MESSAGE_HEADER = /^\[(message|reply) from exo:([^\s,()\]]+)(?: \(([^()\]]*)\))?(?:, your subagent(?:; woken by: ([^\]]*))?| to your message)\]\n*/;
+const AGENT_MESSAGE_HEADER = /^\[(message|reply) from exo:([^\s,()\]]+)(?: \(([^()\]]*)\))?(?:, your subagent(?:; woken by: ([^\]]*))?| to your message|(; if replying, use exo message \{conversation: "\2"\}))\]\n*/;
 
 /** An agent message's prompt split into its header (null when it has none) and the message. */
 export function splitAgentMessageHeader(text: string): { header: AgentMessageHeader | null; body: string } {
@@ -430,7 +431,7 @@ export function splitAgentMessageHeader(text: string): { header: AgentMessageHea
   if (!match) return { header: null, body: text };
   const header: AgentMessageHeader = {
     from: match[2]!,
-    relation: match[1] === "reply" ? "reply" : "parent",
+    relation: match[1] === "reply" ? "reply" : match[5] ? "note" : "parent",
     ...(match[3] ? { title: match[3] } : {}),
     ...(match[4] ? { wokenBy: match[4] } : {}),
   };

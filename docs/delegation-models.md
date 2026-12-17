@@ -115,6 +115,10 @@ whole daemon at any depth. Finished subagents stop counting.
   reply with exo message {conversation: "<caller>"}. Your final text is a
   private work log it does not see.]`. Its `exo message` back to the caller
   is a reply (queued, asks nothing in return).
+- **Messaging a busy conversation.** Even between two top-level conversations,
+  the queued prompt names the sender and gives the exact `exo message` reply
+  target. This applies at the next tool boundary and with `after_turn`.
+  Delivery does not create an idle request or change existing report duties.
 - **The safety net (notices).** Each child turn has a durable record
   (`subagent-notifications.ts`, `subagent-notifications.json`) with
   `contract: 2`. A turn **owes a report** when it is the task, a turn the
