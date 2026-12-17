@@ -73,11 +73,12 @@ It talks to the owner only to answer him in conversation:
   message of his, typed or relayed, and nothing sent or reacted to him) shows
   the conversation between it and the agents it works for, instead of
   nothing: a prompt another agent sent it (its parent's brief and follow-ups,
-  a peer's note, a reply) is an automated bubble (header off, the first
-  `AGENT_CHAT_PROMPT_ROWS` = 6 lines, `…` after) labelled `from <sender> ·
-  <time>` (`· N more lines`, which Ctrl+O shows), and an `exo message` it
+  a peer's note, a reply) is an automated bubble (header off, its first 6
+  lines and at most 480 characters, `…` when cut; Ctrl+O shows it whole)
+  labelled `from <sender> · <time>`, and an `exo message` it
   sent is its message with a send's info row, `Astra-6.3 | 10:21am | →
-  <where it went>` (the round's end, `ToolCallBlock.sentAt`). Traffic with its
+  <where it went>` (the round's end, `ToolCallBlock.sentAt`; display rows
+  stored before Dec 17 2026 have none, so no time shows). Traffic with its
   own subagents, wakes, notifications, tool work and work logs stay out; a
   live turn shows the Working row. Once he writes in it, it is his chat and
   all of that is hidden as above (`turncollapse.ts` `planAgentChat`). The

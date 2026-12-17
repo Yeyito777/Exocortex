@@ -196,7 +196,7 @@ export interface NotificationPlan {
 export interface FromPlan {
   kind: "from";
   label: string;
-  /** Agent chat: the text its bubble shows (header off, cut to AGENT_CHAT_PROMPT_ROWS lines) when not the prompt's own. */
+  /** Agent chat: the text its bubble shows (header off, its start: clampPrompt) when not the prompt's own. */
   text?: string;
 }
 
@@ -434,8 +434,9 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
 
 // ── Agent chat ──────────────────────────────────────────────────────
 
-/** Lines of a prompt from another agent the agent chat shows; Ctrl+O shows it whole. */
+/** Lines and characters of a prompt from another agent the agent chat shows; Ctrl+O shows it whole. */
 export const AGENT_CHAT_PROMPT_ROWS = 6;
+export const AGENT_CHAT_PROMPT_CHARS = 480;
 
 /**
  * Whether a conversation only agents ran: no word of his, typed or relayed, in
@@ -455,18 +456,22 @@ function agentSendTarget(to: string, chat: AgentChatInput): string | null {
   return chat.isOwnChild(id) ? null : id;
 }
 
-/** The first lines of a prompt, and how many more it has. */
-function clampLines(text: string, rows: number): { text: string; more: number } {
-  const lines = text.replace(/\s+$/, "").split("\n");
-  if (lines.length <= rows) return { text: lines.join("\n"), more: 0 };
-  return { text: `${lines.slice(0, rows).join("\n")} …`, more: lines.length - rows };
+/** The start of a prompt: its first lines, at most `chars` characters, cut at a word, `…` when cut. */
+function clampPrompt(text: string, rows: number, chars: number): string {
+  const trimmed = text.replace(/\s+$/, "");
+  let cut = trimmed.split("\n").slice(0, rows).join("\n");
+  if (cut.length > chars) {
+    const space = cut.lastIndexOf(" ", chars);
+    cut = cut.slice(0, space > chars / 2 ? space : chars);
+  }
+  return cut.length < trimmed.length ? `${cut.replace(/\s+$/, "")} …` : trimmed;
 }
 
 /**
  * The chat of a conversation only agents ran (docs/owner-chat.md, Agent chat):
  * the conversation between it and the agents it works for. Prompts other
  * agents sent it (a parent's brief and follow-ups, a peer's note, a reply) are
- * automated bubbles labelled `from <sender> · <time>`, the first lines only;
+ * automated bubbles labelled `from <sender> · <time>`, only their start;
  * the exo messages it sent show as its messages. Its subagents' traffic, wakes,
  * notifications, tool work and final work logs stay out, as in his chats. A
  * live turn shows the Working row.
@@ -487,10 +492,9 @@ function planAgentChat(
       if (automation?.kind !== "exo_send" || !automation.sourceId || chat.isOwnChild(automation.sourceId)) continue;
       const { header, body } = splitAgentMessageHeader(msg.text);
       const sender = plainLine(conversationTitle?.(automation.sourceId) || header?.title || automation.sourceId);
-      const { text, more } = clampLines(body, AGENT_CHAT_PROMPT_ROWS);
+      const text = clampPrompt(body, AGENT_CHAT_PROMPT_ROWS, AGENT_CHAT_PROMPT_CHARS);
       const at = msg.metadata?.startedAt;
-      const label = [`from ${sender}`, at ? chat.formatTime(at) : null, more ? `${more} more line${more === 1 ? "" : "s"}` : null]
-        .filter(Boolean).join(" · ");
+      const label = at ? `from ${sender} · ${chat.formatTime(at)}` : `from ${sender}`;
       plans[index - start] = { kind: "from", label, ...(text !== msg.text ? { text } : {}) };
       signatures[index - start] = `F${label}`;
       continue;

@@ -2457,15 +2457,20 @@ describe("agent messages", () => {
       expect(shows(state, "Reported to my parent.")).toBe(false);
     });
 
-    test("a long brief shows its first lines and how many more Ctrl+O has", () => {
+    test("a long brief shows only its start, by lines and by length; Ctrl+O shows it whole", () => {
       const state = childChat();
       const lines = Array.from({ length: 10 }, (_, i) => `step ${i + 1}`);
       state.messages = [brief(lines.join("\n")), reportTurn("Done.", 2_000)];
-      expect(shows(state, "step 6")).toBe(true);
+      expect(shows(state, "step 6 …")).toBe(true);
       expect(shows(state, "step 7")).toBe(false);
-      expect(rows(state).some(row => row.includes("4 more lines"))).toBe(true);
       state.showAllMessages = true;
       expect(shows(state, "step 10")).toBe(true);
+      const paragraph = Array.from({ length: 200 }, (_, i) => `word${i}`).join(" ");
+      state.showAllMessages = false;
+      state.messages = [brief(paragraph), reportTurn("Done.", 2_000)];
+      expect(shows(state, "word20")).toBe(true);
+      expect(shows(state, "word150")).toBe(false);
+      expect(rows(state).some(row => row.trimEnd().endsWith("…"))).toBe(true);
     });
 
     test("its own subagents' traffic stays out: the brief it sent one and that one's report", () => {
