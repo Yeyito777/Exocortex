@@ -104,9 +104,11 @@ daemon answers without the image or ImageMagick.
 The TUI fetches a thumbnail at the largest box it can be drawn at for the
 current cell size (56 × 12 cells, fitted), so resizing never fetches again;
 smaller boxes let the terminal scale it down. It fetches only thumbnails on
-screen, then those within a screen's height above and below, nearest first;
-opening a long conversation does not download every image in it. When the
-history cursor rests on a thumbnail for 300 ms, the viewer's preview of it is
+screen. Once those requests settle, it fetches thumbnails within a screen's
+height above and below, nearest first. This keeps speculative downloads from
+blocking visible thumbnails on the shared SSH connection.
+If the history cursor rests on a thumbnail for 300 ms after the visible
+requests settle, the viewer's preview of it is
 fetched too (`prefetchViewerImage`), so Enter opens it sharp instead of
 stretching the thumbnail while a megabyte crosses the link.
 

@@ -110,6 +110,7 @@ export interface HistoryImageNotice {
 }
 
 export interface CollectedHistoryImages {
+  loadingThumbnails: boolean;
   placements: KittyPlacement[];
   notices: HistoryImageNotice[];
   /** Thumbnails with at least one row on screen. */
@@ -264,6 +265,7 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
     : imageHitAt(options.lineAnchors[options.cursorLineIndex]?.openImages, options.cursorCol ?? 0)?.layout;
   const placements: KittyPlacement[] = [];
   const notices: HistoryImageNotice[] = [];
+  let loadingThumbnails = false;
   const covers = [...options.obstructions, ...(options.covers ?? [])];
   for (const [layout, rows] of visible) {
     // A playing video goes over its poster (z 2 over 1), which shows until
@@ -274,6 +276,7 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
       layers.push({ image: layout.kitty, z: MATH_IMAGE_Z });
     } else {
       const preview = kittyThumbnail(layout.source, { urgent: true });
+      if (preview.phase === "loading") loadingThumbnails = true;
       if (preview.phase === "ready") layers.push({ image: preview.value });
       if (video) {
         layers.push({ image: video, z: 2 });
@@ -330,9 +333,10 @@ export function collectHistoryImages(options: CollectHistoryImagesOptions): Coll
       });
     });
   }
-  if (!options.mathOnly) prefetchNearby(options);
+  // On SSH even a request sent last can finish first and block the shared stream.
+  if (!options.mathOnly && !loadingThumbnails) prefetchNearby(options);
   const shown = [...visible.keys()].filter((layout): layout is InlineImageLayout => !("kitty" in layout));
-  return { placements, notices, visible: shown, videoCaptions: options.mathOnly ? [] : videoCaptions };
+  return { loadingThumbnails, placements, notices, visible: shown, videoCaptions: options.mathOnly ? [] : videoCaptions };
 }
 
 // ── Per-screen terminal state ───────────────────────────────────────

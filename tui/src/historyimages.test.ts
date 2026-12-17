@@ -147,6 +147,28 @@ describe("collectHistoryImagePlacements", () => {
     expect(both.placements[1]).toMatchObject({ image: video, z: 2, row: 5, col: 3, columns: 20, rows: 10, placementId: placementIdFor(layout.owner, 0) });
   });
 
+  test("saves speculative downloads until visible thumbnails settle", async () => {
+    const first = history(0);
+    const next = history(0);
+    next.layout.source = { ...source, imageId: "a".repeat(64) };
+    const options = { ...base, viewportRows: viewport(0, 10), lineAnchors: [...first.anchors, ...next.anchors] };
+    const asked: string[] = [];
+    const settled = Promise.withResolvers<void>();
+    configureInlineImages({
+      fetch: async request => {
+        asked.push(request.imageId);
+        return { format: "png", width: 200, height: 100, base64: "UE5H" };
+      },
+      onChange: () => settled.resolve(),
+    });
+    setInlineImageMode("kitty");
+    expect(collectHistoryImages(options).loadingThumbnails).toBe(true);
+    expect(asked).toEqual([source.imageId]);
+    await settled.promise;
+    expect(collectHistoryImages(options).loadingThumbnails).toBe(false);
+    expect(asked).toEqual([source.imageId, next.layout.source.imageId]);
+  });
+
   test("off-screen or not-yet-loaded images are not placed", async () => {
     const { anchors } = history(30);
     configureInlineImages({ fetch: () => new Promise(() => {}), onChange: () => {} });

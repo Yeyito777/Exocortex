@@ -2292,7 +2292,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
       extendBelow: smooth?.busy() || imageClips.length > 0 ? paneBottom : undefined,
       videoImage: inlineVideoImage,
     })
-    : { placements: [], notices: [], visible: [], videoCaptions: [] };
+    : { loadingThumbnails: false, placements: [], notices: [], visible: [], videoCaptions: [] };
   // Thumbnails without pixels yet say so on their first visible row. Only
   // the notice's own cells: erasing to the end of the row would change the
   // cells under thumbnails already placed to its right, and st draws a cell
@@ -2303,8 +2303,8 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // Attached videos: play where the screen says (the viewer, or inline while
   // the thumbnail is on screen), and show live status in the caption row.
   reconcileVideoPlayback(state, { modalPixels: modal?.pixels ?? null, visible: collectedImages.visible, cell: inlineImageCellSize() });
-  // The image under the history cursor is the one Enter opens: fetch the viewer's copy ahead.
-  const cursorImage = kittyHistory && historyFocused && !state.imageModal
+  // Wait for visible thumbnails before a speculative viewer download can block them over SSH.
+  const cursorImage = kittyHistory && historyFocused && !state.imageModal && !collectedImages.loadingThumbnails
     ? imageHitAt(lineAnchors[state.historyCursor.row]?.openImages, state.historyCursor.col)?.layout?.source ?? null
     : null;
   prefetchViewerImage(cursorImage, rows, cols, inlineImageCellSize(), inlineImageMode());
