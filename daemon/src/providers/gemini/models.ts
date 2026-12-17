@@ -9,6 +9,7 @@
  */
 
 import { DEFAULT_MODEL_BY_PROVIDER, type EffortLevel, type ModelInfo, type ReasoningEffortInfo } from "@exocortex/shared/messages";
+import { createConnectivityProbe, type ConnectivityProbe } from "../../connectivity";
 import { log } from "../../log";
 import { GeminiUnreachableError, isAgyUnreachableText, runAgy } from "./cli";
 
@@ -88,11 +89,43 @@ export class AgyNotSignedInError extends Error {
   override readonly name = "AgyNotSignedInError";
 }
 
-/** Runs `agy models`; throws AgyNotSignedInError when the CLI has no Google sign-in. */
+/** Google's token endpoint, which the CLI must reach to refresh its sign-in. */
+const GOOGLE_SIGN_IN_HOST = "oauth2.googleapis.com";
+let signInHostProbe: ConnectivityProbe = createConnectivityProbe([GOOGLE_SIGN_IN_HOST]);
+
+export function setGeminiSignInProbeForTest(probe: ConnectivityProbe | null): void {
+  signInHostProbe = probe ?? createConnectivityProbe([GOOGLE_SIGN_IN_HOST]);
+}
+
+async function signInHostReachable(signal?: AbortSignal): Promise<boolean> {
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    return await signInHostProbe(controller.signal);
+  } catch {
+    return false;
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * Runs `agy models`; throws AgyNotSignedInError when the CLI has no Google sign-in.
+ *
+ * The CLI says "Please sign in to view available models" both when signed
+ * out and when its access token is due for a refresh that fails offline (it
+ * then drops to "auth mode unspecified"). So that answer only counts as
+ * signed out while Google's token endpoint is reachable.
+ */
 export async function listAgyModels(signal?: AbortSignal): Promise<ModelInfo[]> {
   const result = await runAgy(["models"], { timeoutMs: 30_000, signal });
   const text = `${result.stdout}\n${result.stderr}`;
   if (/sign in/i.test(text) && !MODEL_LEVEL_RE.test(text.split("\n").find(line => line.startsWith("gemini-"))?.split("\t")[0] ?? "")) {
+    if (!(await signInHostReachable(signal))) {
+      signal?.throwIfAborted();
+      throw new GeminiUnreachableError(`agy models asked to sign in while ${GOOGLE_SIGN_IN_HOST} was unreachable, so its sign-in could not be refreshed`);
+    }
     throw new AgyNotSignedInError("The Antigravity CLI is not signed in to Google.");
   }
   const detail = text.replace(/^Fetching available models\.\.\.\s*/m, "").trim().slice(0, 300);

@@ -7,7 +7,7 @@ import type { ApiMessage } from "../../messages";
 import type { ProviderRound, StreamCallbacks } from "../types";
 import { attachBridgeTarget, closeBridgeForTest, HOOK_SCRIPT, MCP_BRIDGE_SCRIPT } from "./bridge";
 import { ensureExocortexHook, HOOK_COMMAND, HOOK_ENTRY_NAME } from "./hooks";
-import { agyModelLevel, FALLBACK_GEMINI_MODELS, listAgyModels, parseAgyModels } from "./models";
+import { AgyNotSignedInError, agyModelLevel, FALLBACK_GEMINI_MODELS, listAgyModels, parseAgyModels, setGeminiSignInProbeForTest } from "./models";
 import { invalidateGeminiSignIn, requireGeminiAuth } from "./auth";
 import { classifyNetworkFailure } from "../errors";
 import { getConversationTasks } from "../../conversation-activity";
@@ -49,6 +49,8 @@ afterEach(() => {
   delete process.env.FAKE_AGY_MODELS_TIMEOUT;
   delete process.env.FAKE_AGY_OFFLINE;
   delete process.env.FAKE_AGY_QUOTA_FILE;
+  delete process.env.FAKE_AGY_SIGNED_OUT;
+  setGeminiSignInProbeForTest(null);
   clearUsage();
 });
 
@@ -544,6 +546,34 @@ describe("network trouble", () => {
     // Back online: the next check runs again and passes (no cached "not signed in").
     delete process.env.FAKE_AGY_MODELS_TIMEOUT;
     await requireGeminiAuth();
+  });
+
+  test("a sign-in prompt while Google is unreachable is a network failure, not a cached sign-out", async () => {
+    // Offline with a token due for refresh, agy prints the signed-out wording (Dec 17 boot).
+    process.env.FAKE_AGY_SIGNED_OUT = "1";
+    setGeminiSignInProbeForTest(async () => false);
+    invalidateGeminiSignIn();
+    const error = await listAgyModels().then(() => null, (e: unknown) => e);
+    expect(error).not.toBeInstanceOf(AgyNotSignedInError);
+    expect(classifyNetworkFailure(error)).toBe("network");
+    const auth = await requireGeminiAuth().then(() => null, (e: unknown) => e);
+    expect((auth as Error).name).not.toBe("AuthError");
+    expect(classifyNetworkFailure(auth)).toBe("network");
+    // Back online and still signed in: the next check runs again and passes.
+    delete process.env.FAKE_AGY_SIGNED_OUT;
+    setGeminiSignInProbeForTest(async () => true);
+    await requireGeminiAuth();
+  });
+
+  test("a sign-in prompt while Google is reachable is a sign-out", async () => {
+    process.env.FAKE_AGY_SIGNED_OUT = "1";
+    setGeminiSignInProbeForTest(async () => true);
+    invalidateGeminiSignIn();
+    expect(await listAgyModels().then(() => null, (e: unknown) => e)).toBeInstanceOf(AgyNotSignedInError);
+    const auth = await requireGeminiAuth().then(() => null, (e: unknown) => e);
+    expect((auth as Error).name).toBe("AuthError");
+    expect((auth as Error).message).toContain("not signed in");
+    invalidateGeminiSignIn();
   });
 
   test("a turn whose sign-in check timed out offline waits for the network and runs again", async () => {

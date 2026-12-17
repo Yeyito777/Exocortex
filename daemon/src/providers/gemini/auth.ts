@@ -97,7 +97,8 @@ async function cliSignedIn(maxAgeMs = STATUS_TTL_MS, signal?: AbortSignal): Prom
       checkedOk = true;
       checkedAt = Date.now();
     } catch (error) {
-      // Only a definite answer is cached: a timeout (offline) says nothing about the sign-in.
+      // Only a definite answer is cached: offline (a timeout, or a sign-in prompt while
+      // Google is unreachable) says nothing about the sign-in.
       if (!(error instanceof AgyNotSignedInError)) throw error;
       checkedOk = false;
       checkedAt = Date.now();
