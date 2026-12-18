@@ -240,16 +240,17 @@ function buildDeferredHistorySuffix(
   let startMessageIndex = previousHistoryTurnStart(state, state.messages.length);
   let result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
 
-  // A chat may have hundreds of consecutive turns with no visible rows.
-  // Grow geometrically through them instead of laying out each suffix.
-  const chat = chatViewActive(state);
+  // A cached Chat page can also open under Ctrl+O. Until the missing
+  // replies arrive, hundreds of compact turns may contribute no rows in
+  // either view. Doubling the batch avoids rebuilding every suffix.
+  const growBatch = chatViewActive(state) || (state.showAllMessages && !state.showTurnWork);
   let batch = 1;
   while (startMessageIndex > 0 && result.lines.length < targetLines) {
     let nextStartMessageIndex = startMessageIndex;
     for (let i = 0; i < batch && nextStartMessageIndex > 0; i++) {
       nextStartMessageIndex = previousHistoryTurnStart(state, nextStartMessageIndex);
     }
-    if (chat) batch *= 2;
+    if (growBatch) batch *= 2;
     if (nextStartMessageIndex === startMessageIndex) break;
     startMessageIndex = nextStartMessageIndex;
     result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });

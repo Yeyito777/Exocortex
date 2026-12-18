@@ -143,6 +143,7 @@ import { formatConnectionLostNotice } from "./events/notices";
 import { RemotePathCompletionController } from "./remote-path-completion";
 import {
   completeInitialConversationBackfill,
+  conversationScrollRestoreMissingTurns,
   forgetConversationScroll,
   isConversationScrollRestoreWaitingForInitialBackfill,
   leaveConversationView,
@@ -645,6 +646,8 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
   if (!pushedReqId && isProvisionalStale(state)) return false;
   const request = beginOlderHistoryLoad(state, turns);
   if (!request) return false;
+  const restoreAnchor = isConversationScrollRestoreWaitingForInitialBackfill(state) && conversationScrollRestoreMissingTurns(state) > 0;
+  if (restoreAnchor) requestSource = "initial-backfill";
   // Automatic pages that fill a short Chat are part of its opening, even
   // when layout discovers the gap after the first page has arrived.
   if (!state.pendingHistoryNavigation && state.scrollOffset === 0 && chatViewActive(state)
@@ -658,6 +661,7 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
     request.beforeBlockIndex,
     viewport.folded === true,
     chatViewActive(state) ? viewport : undefined,
+    restoreAnchor,
   );
   return true;
 }
@@ -1236,21 +1240,24 @@ function paintCachedView(view: CachedView, reqId: string, current: boolean): voi
   if (catchup) handleEvent(catchup, state, daemon);
   if (backfill && requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", backfill.reqId)) {
     handleEvent(backfill, state, daemon);
-  } else if (!backfill) {
-    // Even a copy awaiting confirmation may have its own matching local
-    // pages. No network requests use those cursors until it is confirmed.
-    if (view.folded && view.rev && view.rev === loaded.historyRev && chatViewActive(state)
-        && !openingBackfillTurns(state, view.convId)) {
-      for (const page of daemon.cachedOpeningFill(loaded)) {
+  }
+  // A saved prompt can be many pages behind the watched copy. Reuse
+  // matching local pages before the first frame, including after a pushed
+  // backfill. No network requests use stale cursors before confirmation.
+  const tail = backfill ?? loaded;
+  if (view.rev && view.rev === loaded.historyRev && view.rev === tail.historyRev) {
+    const restore = state.conversationScroll.pendingRestore;
+    const anchor = restore?.mode === "anchor" && restore.anchor && conversationScrollRestoreMissingTurns(state) > 0
+      ? { userIndex: restore.anchor.userIndex, folded: view.folded, chat: chatViewActive(state) } : undefined;
+    if (anchor || (!backfill && view.folded && chatViewActive(state) && !openingBackfillTurns(state, view.convId))) {
+      for (const page of daemon.cachedOpeningFill(tail, anchor)) {
         if (!page.reqId || !requestOlderHistory(INITIAL_BUFFER_ADDITIONAL_TURNS, "initial-backfill", page.reqId)) break;
-        if (state.provisionalOpen) state.provisionalOpen.fillRevision = view.rev ?? undefined;
+        if (state.provisionalOpen) state.provisionalOpen.fillRevision = view.rev;
         handleEvent(page, state, daemon);
       }
     }
-    // A bottom-open copy may be revisited with a saved scroll position.
-    // An anchor outside the copy still waits for its missing pages.
-    completeInitialConversationBackfill(state, view.convId);
   }
+  if (!backfill) completeInitialConversationBackfill(state, view.convId);
   if (current) prefetchBottomScreen(state, daemon);
 }
 

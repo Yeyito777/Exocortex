@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setSystemTime, spyOn, test } from "bun:tes
 import * as conversation from "./conversation";
 import { beginConversationLoad } from "./events/conversations";
 import { handleEvent, type DaemonActions } from "./events";
+import { HistoryCache } from "./history-cache";
 import { stripAnsi } from "./historycursor";
 import {
   beginOlderHistoryLoad,
@@ -327,6 +328,74 @@ describe("remote conversation open frames", () => {
     state.showAllMessages = true;
     open.paint();
     expect(visibleHistory(state).join(" ")).toContain("internal");
+  });
+
+  test("a saved prompt eight work pages behind the cached backfill paints without another round trip", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.showAllMessages = state.showTurnWork = true;
+    state.conversationScroll.positions.set(CONV, { userIndex: 320, rowOffset: 0 });
+    const loaded = { ...open.loaded(CONV, shortTurns(2, "newest"), true), historyRev: "r", initialBackfillReqId: "backfill" };
+    handleEvent(loaded, state, daemon);
+    const cache = new HistoryCache();
+    const page = (end: number, reqId: string): Extract<Event, { type: "conversation_history_loaded" }> => ({
+      type: "conversation_history_loaded", convId: CONV, reqId, requestSource: "viewport", historyRev: "r",
+      entries: shortTurns(9, "page" + end), historyStartIndex: end - 18, historyStartUserIndex: end / 2 - 9,
+      historyEndIndex: end, historyTotalEntries: loaded.historyTotalEntries!, hasOlderHistory: true,
+    });
+    const prepend = (event: ReturnType<typeof page>) => {
+      expect(beginOlderHistoryLoad(state, 10)).not.toBeNull();
+      state.historyLoadingRequestId = event.reqId!;
+      handleEvent(event, state, daemon);
+    };
+    const backfill = { ...page(800, "backfill"), requestSource: "initial-backfill" as const };
+    prepend(backfill);
+    expect(open.paint()).toBe(false);
+    for (let i = 1; i <= 9; i++) {
+      const older = page(800 - 18 * i, "older" + i);
+      cache.prepare({ type: "load_conversation_history", convId: CONV, reqId: older.reqId,
+        beforeEntryIndex: older.historyEndIndex, requestSource: "viewport", turns: 15 });
+      cache.receive(older, () => { throw new Error("unexpected retry"); });
+    }
+    const anchor = { userIndex: 320, folded: false, chat: false };
+    expect(cache.openingFill(backfill, { ...anchor, folded: true })).toEqual([]);
+    expect(cache.openingFill({ ...backfill, historyRev: "new" }, anchor)).toEqual([]);
+    expect(cache.openingFill({ ...backfill, historyStartBlockIndex: 1 }, anchor)).toEqual([]);
+    const pages = cache.openingFill(backfill, anchor);
+    expect(pages).toHaveLength(8);
+    for (const older of pages) prepend(older);
+    expect(open.paint()).toBe(true);
+    expect(visibleHistory(state)[0]).toContain("page656 question 1");
+  });
+
+  test("Ctrl+O opens a cached Chat page without laying out every compact wake separately", () => {
+    const open = new RemoteOpen(false);
+    const { state } = open;
+    state.sidebar.conversations[0]!.ownerChat = true;
+    state.showAllMessages = true;
+    state.showTurnWork = state.showToolOutput = false;
+    open.click();
+    const entries = shortTurns(12, "visible");
+    const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
+    // The SSH copy can still contain Chat ranges until the daemon sends
+    // the Messages view. A whole quiet wake may have no rows in that copy.
+    for (let i = 0; i < 100; i++) {
+      entries.push(
+        { type: "user", text: "[chrono wake: periodic]", metadata: { ...meta, automation: { kind: "chrono_wake" } } },
+        { type: "ai", blocks: [{ type: "thinking", text: "", elided: { entry: entries.length + 1, block: 0, end: 8, tool: true } }],
+          metadata: { ...meta, ownerReply: false } },
+      );
+    }
+    handleEvent(open.loaded(CONV, entries, true), state, daemon);
+    const layout = spyOn(conversation, "buildMessageLines");
+    try {
+      expect(open.paint()).toBe(true);
+      expect(layout.mock.calls.length).toBeGreaterThan(0);
+      expect(layout.mock.calls.length).toBeLessThanOrEqual(10);
+    } finally {
+      layout.mockRestore();
+    }
+    expect(visibleHistory(state).join(" ")).toContain("visible answer 11");
   });
 
   test("a refresh cut inside the newest turn refills after layout without waiting for a key", () => {

@@ -20,7 +20,7 @@ import type { ChronoRequest } from "./chronoschedule";
 import { log } from "./log";
 import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 import { BtwMutationReplay, isBtwMutation } from "./btw/replay";
-import { HistoryCache } from "./history-cache";
+import { HistoryCache, type AnchorFill } from "./history-cache";
 import { btwRequestId, queueRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
 import { SidebarCache } from "./sidebar-cache";
 import { ViewCache, ViewCacheStore, viewCacheDir } from "./viewcache";
@@ -1256,8 +1256,8 @@ export class DaemonClient {
     };
   }
 
-  cachedOpeningFill(open: Extract<Event, { type: "conversation_loaded" }>) {
-    return this.sshAlias ? this.historyCache.openingFill(open) : [];
+  cachedOpeningFill(open: Extract<Event, { type: "conversation_loaded" | "conversation_history_loaded" }>, anchor?: AnchorFill) {
+    return this.sshAlias ? this.historyCache.openingFill(open, anchor) : [];
   }
 
   loadConversationHistory(
@@ -1268,6 +1268,7 @@ export class DaemonClient {
     beforeBlockIndex = 0,
     folded = false,
     viewport?: HistoryViewport,
+    restoreAnchor = false,
   ): string {
     const reqId = `history_${++this.nextReqId}_${Date.now()}`;
     if (this.performanceProfilingEnabled) {
@@ -1282,6 +1283,7 @@ export class DaemonClient {
       ...(beforeBlockIndex > 0 ? { beforeBlockIndex } : {}),
       turns,
       requestSource,
+      ...(restoreAnchor ? { restoreAnchor } : {}),
       ...(folded ? { folded } : {}),
       ...(viewport ? { viewport } : {}),
     });

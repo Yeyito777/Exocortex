@@ -4,9 +4,10 @@ import { historyEntryHash, MAX_CACHED_HISTORY_ENTRIES, type HistoryResponse } fr
 
 type HistoryRequest = Extract<Command, { type: "load_conversation" | "load_conversation_history" }>;
 type OlderPage = Extract<HistoryResponse, { type: "conversation_history_loaded" }>;
+export interface AnchorFill { userIndex: number; folded: boolean; chat: boolean }
 interface Page {
-  /** Only folded automatic fills can be replayed. Strings are shared with the delta base. */
-  fill?: { header: Omit<OlderPage, "entries">; entries: string[] };
+  /** The full older page for local replay. Strings are shared with the delta base. */
+  fill?: { header: Omit<OlderPage, "entries">; entries: string[]; folded: boolean; chat: boolean };
   entries: string[];
   hashes: string[];
   bytes: number;
@@ -169,21 +170,24 @@ export class HistoryCache {
       }
     }
     this.remember(pending.key, full, !pending.pushed && pending.command.type === "load_conversation_history"
-      && pending.command.folded === true && pending.command.requestSource === "initial-backfill");
+      ? pending.command : undefined);
     return full;
   }
 
   /** Replay only a contiguous prefix of the pages that filled this exact
    * opening. Bound the synchronous work even after a long run of quiet turns. */
-  openingFill(open: Extract<HistoryResponse, { type: "conversation_loaded" }>): OlderPage[] {
-    if (!open.historyRev || !open.hasOlderHistory || open.initialBackfillReqId) return [];
+  openingFill(open: HistoryResponse, anchor?: AnchorFill): OlderPage[] {
+    if (!open.historyRev || !open.hasOlderHistory || (open.type === "conversation_loaded" && open.initialBackfillReqId)) return [];
+    if (anchor && (open.historyStartUserIndex ?? 0) <= anchor.userIndex) return [];
     let index = open.historyStartIndex ?? 0;
     let block = open.historyStartBlockIndex ?? 0;
-    let remaining = 2 * 1024 * 1024;
+    let remaining = (anchor ? 4 : 2) * 1024 * 1024;
     const pages: OlderPage[] = [];
     const recent = [...this.pages.values()].reverse();
     while (index || block) {
       const page = recent.find(({ fill }) => fill && fill.header.convId === open.convId
+        && (anchor ? fill.folded === anchor.folded && fill.chat === anchor.chat
+          : fill.folded && fill.header.requestSource === "initial-backfill")
         && fill.header.historyRev === open.historyRev && fill.header.historyTotalEntries === open.historyTotalEntries
         && fill.header.historyEndIndex === index && (fill.header.historyEndBlockIndex ?? 0) === block);
       if (!page?.fill || page.bytes > remaining) break;
@@ -191,29 +195,29 @@ export class HistoryCache {
       const next = header.historyStartBlockIndex ?? 0;
       if (header.historyStartIndex > index || (header.historyStartIndex === index && next >= block)) break;
       remaining -= page.bytes;
-      pages.push({ ...header, reqId: `fill_${open.reqId}_${pages.length}`, entries: entries.map(text => JSON.parse(text)) });
-      if (!header.hasOlderHistory) break;
+      pages.push({ ...header, requestSource: "initial-backfill", reqId: `fill_${open.reqId}_${pages.length}`, entries: entries.map(text => JSON.parse(text)) });
+      if (!header.hasOlderHistory || (anchor && header.historyStartUserIndex <= anchor.userIndex)) break;
       index = header.historyStartIndex;
       block = next;
     }
     return pages;
   }
 
-  private remember(key: string, event: HistoryResponse, automatic = false): void {
+  private remember(key: string, event: HistoryResponse, request?: Extract<HistoryRequest, { type: "load_conversation_history" }>): void {
     // Serialize before UI handlers can mutate blocks (e.g. expanded tool output).
     const old = this.pages.get(key);
     if (old) { this.pages.delete(key); this.bytes -= old.bytes; }
     // A 64-character hash in the request is not worthwhile for tiny entries.
     const serialized = event.entries.map(entry => JSON.stringify(entry));
     const entries = serialized.filter(entry => entry.length > 256);
-    const replay = automatic && event.type === "conversation_history_loaded" && event.historyRev && serialized.length;
+    const replay = request && event.type === "conversation_history_loaded" && event.historyRev && serialized.length;
     if ((!entries.length && !replay) || entries.length > MAX_CACHED_HISTORY_ENTRIES) return;
     const bytes = (replay ? serialized : entries).reduce((total, entry) => total + entry.length * 2 + 128, 0);
     if (bytes > this.budget) return;
     const page: Page = { entries, bytes, hashes: entries.map(historyEntryHash) };
     if (replay && event.type === "conversation_history_loaded") {
       const { entries: _entries, ...header } = event;
-      page.fill = { header, entries: serialized };
+      page.fill = { header, entries: serialized, folded: request.folded === true, chat: request.viewport?.chat === true };
     }
     while (this.pages.size && (this.bytes + bytes > this.budget || this.pages.size >= this.maxPages)) {
       const oldest = this.pages.keys().next().value!;
