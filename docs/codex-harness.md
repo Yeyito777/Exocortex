@@ -82,10 +82,12 @@ app-server protocol changes between them are additive).
 - **Effort**: `ultra` is plain `max` (or `xhigh` on models without `max`). Fast
   and ultrafast map to Codex's service tiers.
 - **Steering**: an explicit steer goes to Codex immediately. Next-turn messages
-  wait for a tool call. Message-end entries stay with the daemon. Each queue ID is sent at most once per turn. When Codex takes
-  a message, running unified exec commands are recorded as backgrounded
-  and their eventual exit is recorded separately. Other open tools still
-  finish their round before the message joins history.
+  wait for a tool call. Message-end entries stay with the daemon. Each queue
+  ID is sent at most once per turn. When Codex takes a message, Exocortex
+  records any running unified exec commands and host tools (such as
+  `client_bash`) as backgrounded. Their results and attachments are recorded
+  separately when they finish. Other open tools still finish their round
+  before the message joins history.
 - **Abort** interrupts the turn and kills its background terminals. What
   streamed so far is kept, and the next turn continues the same thread.
 - **Costs** are counted per model request from Codex's token reports, at

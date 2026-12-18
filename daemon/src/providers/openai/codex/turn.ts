@@ -260,7 +260,7 @@ async function runTurn(
   const submitted = new Set<string>();
   // A whole tool call can precede the turn/start response in one RPC batch.
   const releasedBeforeStart = new Set<string>();
-  let hostCalls = 0;
+  const hostCalls = new Set<string>();
   let sawUserMessage = false;
   /** Notifications held while a taken queued message is committed. */
   let backlog: { method: string; params: Json }[] | null = null;
@@ -351,6 +351,10 @@ async function runTurn(
     if (!input) return false;
     steered.delete(input.id);
     noteQueuedInputTaken(state);
+    // A yielded host call no longer marks a tool boundary for later input.
+    for (const id of hostCalls) {
+      if (state.toolNames.has(id) && !state.openToolUses.has(id)) hostCalls.delete(id);
+    }
     // Mid-round (a command still running), it joins after the round's results.
     if (state.openToolUses.size > 0) deferredTaken.push(input);
     else deliverTaken([input]);
@@ -383,7 +387,7 @@ async function runTurn(
   const steerPending = (atTool = false): void => {
     const source = options.queuedInput;
     if (!source || state.done || signal?.aborted) return;
-    const inTool = atTool || state.openToolUses.size > 0 || hostCalls > 0;
+    const inTool = atTool || state.openToolUses.size > 0 || hostCalls.size > 0;
     for (const queued of source.pending()) {
       if (submitted.has(queued.id)) continue;
       if (queued.timing !== "steer" && !inTool && !releasedBeforeStart.has(queued.id)) continue;
@@ -419,13 +423,14 @@ async function runTurn(
     async onToolCall(params) {
       // The host call can arrive before its item. Write steers before the
       // tool reply lets Codex begin its next request.
-      hostCalls++;
+      const id = String(params.callId ?? "");
+      hostCalls.add(id);
       try {
         if (typeof params.turnId === "string") turnId ??= params.turnId;
         steerPending();
         return await callHostTool(params);
       } finally {
-        hostCalls--;
+        hostCalls.delete(id);
       }
     },
   });

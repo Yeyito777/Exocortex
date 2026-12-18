@@ -10,9 +10,9 @@
  * provider's. A round is handed to the agent loop (onProviderRound) once its
  * last open item finishes, carrying the thread's resume mark (prompt.ts).
  *
- * A command Codex leaves running while the model goes on (a yielded
- * exec_command) keeps its round open; results of items that finish meanwhile
- * are held, so the round's tool results follow its tool calls in one message.
+ * A yielded command or host tool keeps its round open until it finishes
+ * or Codex takes new input. In the latter case its eventual result gets a
+ * separate call/result pair, so the input stays where the model saw it.
  *
  * Every model request reports its usage (thread/tokenUsage/updated `last`):
  * each is counted against the API key as the native provider counts its own
@@ -57,8 +57,8 @@ export interface CodexStreamState {
   streamed: Map<string, string>;
   openToolUses: Set<string>;
   toolNames: Map<string, string>;
-  /** Commands whose process can outlive the request that started it. */
-  unifiedCommands: Set<string>;
+  /** Open or backgrounded calls that can outlive the request that started them. */
+  yieldableTools: Map<string, "command" | "host">;
   /** Partial command output, by item. */
   commandOutput: Map<string, string>;
   /** Host tool results Exocortex produced, by call id, for the item that closes them. */
@@ -114,7 +114,7 @@ export function createCodexStreamState(callbacks: StreamCallbacks, options: Code
     streamed: new Map(),
     openToolUses: new Set(),
     toolNames: new Map(),
-    unifiedCommands: new Set(),
+    yieldableTools: new Map(),
     commandOutput: new Map(),
     hostResults: new Map(),
     usage: { inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, requests: 0 },
@@ -380,13 +380,13 @@ function openTool(state: CodexStreamState, id: string, name: string, input: Json
   state.callbacks.onToolCall?.({ type: "tool_call", toolCallId: id, toolName: name, input, summary: shown, ...named });
 }
 
-function closeTool(state: CodexStreamState, id: string, output: string, isError: boolean): void {
+function closeTool(state: CodexStreamState, id: string, output: string, isError: boolean, attachmentId = id): void {
   if (!state.openToolUses.delete(id)) return;
   state.commandOutput.delete(id);
   // Text written while the call ran comes before its result.
   flushPending(state);
   const toolName = state.toolNames.get(id) ?? "";
-  const images: ImageRef[] | undefined = takeHostToolAttachments(id);
+  const images: ImageRef[] | undefined = takeHostToolAttachments(attachmentId);
   const shown = images?.length ? { images } : {};
   state.blocks.push({ type: "tool_result", toolUseId: id, toolName, output, isError, ...shown });
   state.heldResults.push({ type: "tool_result", tool_use_id: id, content: output, is_error: isError, ...(images?.length ? { attachments: images } : {}) });
@@ -418,7 +418,8 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
     return;
   }
   noteRequestOutput(state);
-  if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.unifiedCommands.add(id);
+  if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.yieldableTools.set(id, "command");
+  if (item.type === "dynamicToolCall") state.yieldableTools.set(id, "host");
   openTool(state, id, call.name, call.input);
 }
 
@@ -444,20 +445,23 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
     state.callbacks.onActivity?.();
     return;
   }
-  if (state.unifiedCommands.delete(id) && !state.openToolUses.has(id)) {
-    // The launch already has a result in a committed round. Keep the
-    // eventual exit and its output paired separately in replay history.
-    const completionId = id + "-completion";
-    const result = codexToolResult(item, state);
-    state.commandOutput.delete(id);
-    openTool(state, completionId, "command_completion", { commandId: id, cmd: commandOf(item) });
-    closeTool(state, completionId, result.output, result.isError);
-    return;
-  }
-  if (!state.toolNames.has(id)) openTool(state, id, call.name, call.input);
   const host = state.hostResults.get(id);
   state.hostResults.delete(id);
   const result = host ?? codexToolResult(item, state);
+  if (state.yieldableTools.delete(id) && !state.openToolUses.has(id)) {
+    // The launch already has a result in a committed round. Keep the
+    // eventual result paired separately, with the original attachments.
+    const completionId = id + "-completion";
+    state.commandOutput.delete(id);
+    if (item.type === "commandExecution") {
+      openTool(state, completionId, "command_completion", { commandId: id, cmd: commandOf(item) });
+    } else {
+      openTool(state, completionId, "tool_completion", { callId: id, tool: call.name });
+    }
+    closeTool(state, completionId, result.output, result.isError, id);
+    return;
+  }
+  if (!state.toolNames.has(id)) openTool(state, id, call.name, call.input);
   closeTool(state, id, result.output, result.isError);
 }
 
@@ -567,13 +571,23 @@ export function commitInterruptedTurn(state: CodexStreamState): void {
  */
 export function noteQueuedInputTaken(state: CodexStreamState): void {
   flushPending(state);
-  // A userMessage means Codex has advanced to another model request.
-  // Unified exec processes still open at this point have yielded and can
-  // run indefinitely (e.g. a dev server). Leave the process itself alone.
-  for (const id of state.unifiedCommands) {
-    if (!state.openToolUses.has(id)) continue;
+  // A userMessage means Codex advanced to another model request. A
+  // yielded exec cell can leave a host tool (e.g. client_bash) running
+  // just as long as a unified exec process. Leave both running.
+  for (const id of state.openToolUses) {
+    const kind = state.yieldableTools.get(id);
+    if (!kind) continue;
+    const host = state.hostResults.get(id);
+    if (host) {
+      // The executor finished before Codex sent item/completed.
+      state.hostResults.delete(id);
+      state.yieldableTools.delete(id);
+      closeTool(state, id, host.output, host.isError);
+      continue;
+    }
     const partial = state.commandOutput.get(id) ?? "";
-    closeTool(state, id, partial + (partial && !partial.endsWith("\n") ? "\n" : "") + "[Command continues in the background.]", false);
+    const note = kind === "command" ? "[Command continues in the background.]" : "[Tool continues in the background.]";
+    closeTool(state, id, partial + (partial && !partial.endsWith("\n") ? "\n" : "") + note, false);
   }
   if (state.openToolUses.size === 0 && state.messages.length > 0) commitRound(state);
 }

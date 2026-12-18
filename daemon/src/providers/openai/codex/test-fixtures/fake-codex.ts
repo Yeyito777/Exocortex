@@ -7,6 +7,7 @@
  *   client, a final answer, usage after each model request;
  * - steer: a command that runs until a turn/steer arrives, then the steered
  *   message is taken and the turn ends;
+ * - host-steer: two reports arrive while a host tool continues in the background;
  * - mixed-steer: wait for an immediate steer before starting the command;
  * - early-tool: a whole command before the turn id arrives;
  * - rejected-steer: reject the immediate steer and end without any tools;
@@ -25,7 +26,7 @@ const scenario = process.env.FAKE_CODEX_SCENARIO ?? "tools";
 const logFile = process.env.FAKE_CODEX_LOG;
 let nextId = 1000;
 const pending = new Map<number, (result: Json) => void>();
-const waiters = new Map<string, (params: Json) => void>();
+const waiters = new Map<string, Array<(params: Json) => void>>();
 let threadCount = 0;
 let externalAuth = false;
 
@@ -44,7 +45,9 @@ function request(method: string, params: Json): Promise<Json> {
 }
 
 function waitFor(method: string): Promise<Json> {
-  return new Promise(resolve => waiters.set(method, resolve));
+  const queue = waiters.get(method) ?? [];
+  waiters.set(method, queue);
+  return new Promise(resolve => queue.push(resolve));
 }
 
 function usage(threadId: string, turnId: string, input: number, cached: number, output: number): void {
@@ -68,6 +71,20 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
   item("item/started", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
   item("item/completed", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
+  if (scenario === "host-steer") {
+    const tool = { type: "dynamicToolCall", id: "d1", tool: "client_bash", arguments: { command: "benchmark" } };
+    item("item/started", threadId, turnId, { ...tool, status: "inProgress" });
+    const answer = request("item/tool/call", { threadId, turnId, callId: tool.id, tool: tool.tool, arguments: tool.arguments });
+    const reports = await Promise.all([waitFor("turn/steer"), waitFor("turn/steer")]);
+    for (const report of reports) {
+      item("item/started", threadId, turnId, { type: "userMessage", id: String(nextId++), clientId: report.clientUserMessageId, content: report.input });
+    }
+    item("item/completed", threadId, turnId, { type: "agentMessage", id: "progress", text: "Still running." });
+    const result = await answer;
+    item("item/completed", threadId, turnId, { ...tool, status: "completed", contentItems: result.contentItems, success: result.success });
+    notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
+    return;
+  }
   if (scenario === "mixed-steer" || scenario === "rejected-steer") {
     const direct = await waitFor("turn/steer");
     if (scenario === "rejected-steer") {
@@ -144,11 +161,7 @@ async function handle(message: Json): Promise<void> {
   if (logFile) appendFileSync(logFile, `${JSON.stringify({ method, params })}\n`);
   if (message.id === undefined) return;
   const reply = (result: Json) => send({ id: message.id, result });
-  const waiter = waiters.get(method);
-  if (waiter) {
-    waiters.delete(method);
-    waiter(params);
-  }
+  waiters.get(method)?.shift()?.(params);
   switch (method) {
     case "initialize": return reply({ userAgent: "fake" });
     case "account/login/start":

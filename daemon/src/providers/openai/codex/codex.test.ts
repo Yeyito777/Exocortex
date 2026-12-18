@@ -18,7 +18,7 @@ import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
-import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
+import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
 import { codexEffort, codexServiceTier, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
 const FIXTURES = join(import.meta.dir, "test-fixtures");
@@ -112,6 +112,21 @@ describe("Codex turn translation", () => {
       { type: "tool_result", content: "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\ntick 6\n" },
     ]);
     expect(result.text).toContain("notes.md");
+  });
+
+  test("an already returned host result joins before the report and its late notification does not duplicate it", () => {
+    const rounds: ProviderRound[] = [];
+    const state = createCodexStreamState({
+      onText: () => {}, onThinking: () => {}, onProviderRound: round => { rounds.push(round); },
+    }, { cwd: "/work", threadId: "host", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
+    const item = { type: "dynamicToolCall", id: "host-1", tool: "client_bash", arguments: {} };
+    pushCodexNotification(state, "item/started", { item });
+    state.hostResults.set(item.id, { output: "failed", isError: true });
+    noteQueuedInputTaken(state);
+    expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: item.id, content: "failed", is_error: true }]);
+    pushCodexNotification(state, "item/completed", { item });
+    expect(rounds).toHaveLength(1);
+    expect(finishCodexTurn(state).blocks).toEqual([]);
   });
 
   test("tool items map to Exocortex's OpenAI tool names", () => {
@@ -527,6 +542,42 @@ describe("Codex turns on the app-server", () => {
       }
     });
   }
+
+  test("reports join before later output even when a yielded client_bash is still running", async () => {
+    useFakeServer("host-steer");
+    const queue: QueuedInput[] = ["lock", "trees"].map(id => ({ id, text: id, timing: "next-turn" }));
+    const rounds: ProviderRound[] = [];
+    const order: string[] = [];
+    const image = { id: "plot", mediaType: "image/png" as const, width: 1, height: 1, sizeBytes: 1 };
+    let changed = () => {};
+    const benchmark = Promise.withResolvers<void>();
+    await runCodexTurn("conv-host", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds, {
+      onText: text => {
+        order.push(text);
+        // New next-turn input must wait for a fresh boundary.
+        queue.push({ id: "later", text: "later", timing: "next-turn" });
+        changed();
+        benchmark.resolve();
+      },
+      onToolResult: result => { order.push(result.toolCallId); },
+      onQueuedInput: async inputs => {
+        order.push(...inputs.map(input => input.id));
+        return inputs.map(input => ({ role: "user", content: input.text }));
+      },
+    }), {
+      tools: [{ ...toolDefs[0], name: "client_bash" }], workingDirectory: cwd,
+      toolExecutor: async ([call]) => {
+        await benchmark.promise;
+        return [{ toolCallId: call.id, toolName: call.name, output: "measured", isError: false, attachments: [image] }];
+      },
+      queuedInput: { pending: () => queue, subscribe: listener => { changed = listener; return () => {}; } },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(requests().filter(r => r.method === "turn/steer")).toHaveLength(2);
+    expect(order).toEqual(["d1", "lock", "trees", "Still running.", "d1-completion"]);
+    expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "d1", content: "[Tool continues in the background.]" }]);
+    expect(rounds[1].messages[0].content).toMatchObject([{ text: "Still running." }, { id: "d1-completion", name: "tool_completion" }]);
+    expect(rounds[1].messages[1].content).toMatchObject([{ tool_use_id: "d1-completion", content: "measured", attachments: [image] }]);
+  });
 
   test("an image steer is taken once before a background server exits, even on queue changes", async () => {
     useFakeServer("background-steer");
