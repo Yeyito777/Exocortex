@@ -213,6 +213,11 @@ daemon through `exocortexd proxy`; `/ssh cancel` returns to the local daemon.
 The selected route belongs to that TUI process, so other TUIs can remain local
 or connect to different aliases at the same time.
 
+To continue a local conversation on another machine, run
+`exocortexd chat copy SOURCE_ID SSH_ALIAS` in a shell on the source.
+This [copies the visible chat](docs/chat-transfer.md) once; `/ssh` alone
+switches hosts without moving history.
+
 Hold-to-talk transcription on an SSH route prefers the local daemon, falling
 back to the remote daemon if local transcription is unavailable. Prompt editing,
 pending-message recall, and optimistic queuing still work normally; final text

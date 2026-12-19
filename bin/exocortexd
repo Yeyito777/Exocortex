@@ -373,6 +373,12 @@ install_tui() {
 }
 
 case "${1:-}" in
+  chat)
+    shift
+    cd "$PROJECT_DIR/daemon"
+    # Don't put install/progress output in a chat archive piped over SSH.
+    exec bun run src/chat-transfer-cli.ts "$@"
+    ;;
   doctor|socket)
     # Bypass run-daemon.sh: callers parse stdout, and doctor must work even
     # when dependencies are missing.

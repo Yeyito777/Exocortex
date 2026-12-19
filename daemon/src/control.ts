@@ -152,7 +152,7 @@ async function abortConversation(convId: string, timeoutMs = 2_000): Promise<voi
 }
 
 /** Send one command and resolve with its matching reply (ack, or `replyTypes`). */
-async function sendCommand(
+export async function sendCommand(
   command: { type: string } & Record<string, unknown>,
   description: string,
   timeoutMs = 2_000,
@@ -176,6 +176,7 @@ async function sendCommand(
       finish({ error: new Error(`Timed out after ${timeoutMs}ms waiting for exocortexd to ${description}`) });
     }, timeoutMs);
 
+    socket.setEncoding("utf8");
     socket.on("connect", () => {
       socket.write(JSON.stringify({ ...command, reqId }) + "\n");
     });
