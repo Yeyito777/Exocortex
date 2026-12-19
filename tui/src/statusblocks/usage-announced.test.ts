@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { formatAnnouncedResetTime, usageBlock, usageSummary } from "./usage";
+import { ANNOUNCED_RESET_GLYPH, usageBlock, usageSummary } from "./usage";
 import type { UsageData } from "../messages";
 import { createInitialState } from "../state";
 import { stripAnsi } from "../historycursor";
+import { theme } from "../theme";
+import { termWidth } from "../textwidth";
 
 const realDateNow = Date.now;
 afterEach(() => { Date.now = realDateNow; });
 
-/** Saturday Dec 19 2026, 10:00 local. */
-const NOW = new Date(2026, 11, 19, 10, 0).getTime();
-const local = (day: number, hour: number, minute = 0) => new Date(2026, 11, day, hour, minute).getTime();
+const NOW = 1_797_700_000_000;
+const HOUR = 3_600_000;
+const G = ANNOUNCED_RESET_GLYPH;
 
 function stateWith(usage: UsageData) {
   const state = createInitialState();
@@ -20,57 +22,49 @@ function stateWith(usage: UsageData) {
 }
 
 const baseUsage: UsageData = {
-  fiveHour: { utilization: 10, resetsAt: NOW + 2 * 3_600_000 },
-  sevenDay: { utilization: 88, resetsAt: NOW + 3 * 86_400_000 },
+  fiveHour: { utilization: 10, resetsAt: NOW + 2 * HOUR },
+  sevenDay: { utilization: 88, resetsAt: NOW + 3 * 24 * HOUR },
 };
+const announced = (landsBy: number): UsageData => ({ ...baseUsage, announcedReset: { landsBy, setAt: NOW } });
 
-describe("announced reset time", () => {
-  test("today shows only the clock time", () => {
-    expect(formatAnnouncedResetTime(local(19, 19), NOW)).toBe("~7pm");
-    expect(formatAnnouncedResetTime(local(19, 16, 30), NOW)).toBe("~4:30pm");
-    expect(formatAnnouncedResetTime(local(19, 0), NOW)).toBe("~12am");
-    expect(formatAnnouncedResetTime(local(19, 12), NOW)).toBe("~12pm");
+describe("announced reset", () => {
+  test("is one cell wide", () => {
+    // The row's width counts it as one cell (string length), as the terminal must.
+    expect(G.length).toBe(1);
+    expect(termWidth(G)).toBe(1);
   });
 
-  test("another day this week names the weekday", () => {
-    expect(formatAnnouncedResetTime(local(20, 19), NOW)).toBe("~Sun 7pm");
-    expect(formatAnnouncedResetTime(local(25, 9, 5), NOW)).toBe("~Fri 9:05am");
-  });
-
-  test("a week or more off names the date", () => {
-    expect(formatAnnouncedResetTime(local(26, 19), NOW)).toBe("~Dec 26 7pm");
-    expect(formatAnnouncedResetTime(local(18, 23), NOW)).toBe("~Dec 18 11pm");
-  });
-});
-
-describe("announced reset in the usage block", () => {
-  test("follows the weekly row", () => {
+  test("the weekly row counts down to it, marked in the accent colour", () => {
     Date.now = () => NOW;
-    const block = usageBlock(stateWith({ ...baseUsage, announcedReset: { landsBy: local(20, 19), setAt: NOW } }))!;
+    const block = usageBlock(stateWith(announced(NOW + 9 * HOUR + 30 * 60_000)))!;
     const rows = block.rows.map(stripAnsi);
-    expect(rows[1]).toMatch(/Weekly: \[.*\] 88% resets in 3d:0h:00m · reset ~Sun 7pm$/);
-    expect(rows[0]).not.toContain("reset ~");
+    expect(rows[1]).toMatch(new RegExp(`Weekly: \\[.*\\] 88% resets in 9h:30m ${G}$`));
+    expect(block.rows[1]).toContain(`${theme.accent}9h:30m ${G}`);
+    expect(rows[0]).toContain("10% resets in 2h:00m");
+    expect(rows[0]).not.toContain(G);
     expect(rows.every(row => row.length === block.width)).toBe(true);
   });
 
-  test("is dropped first when the terminal is too narrow", () => {
+  test("a day or more off counts in days", () => {
     Date.now = () => NOW;
-    const block = usageBlock(stateWith({ ...baseUsage, announcedReset: { landsBy: local(19, 19), setAt: NOW } }))!;
-    expect(block.narrower).toHaveLength(1);
-    const plain = block.narrower![0];
-    expect(plain.width).toBe(block.width - " · reset ~7pm".length);
-    expect(plain.rows.map(stripAnsi).join("\n")).not.toContain("reset ~");
+    const rows = usageBlock(stateWith(announced(NOW + 26 * HOUR)))!.rows.map(stripAnsi);
+    expect(rows[1]).toContain(`resets in 1d:2h:00m ${G}`);
   });
 
-  test("nothing extra without an announcement", () => {
+  test("past its time (before the daemon drops it) it says now", () => {
     Date.now = () => NOW;
-    const block = usageBlock(stateWith(baseUsage))!;
-    expect(block.narrower).toBeUndefined();
-    expect(block.rows.map(stripAnsi).join("\n")).not.toContain("reset ~");
+    expect(stripAnsi(usageBlock(stateWith(announced(NOW - HOUR)))!.rows[1])).toContain(`resets in now ${G}`);
   });
 
-  test("the /tokens summary mentions it", () => {
-    const summary = usageSummary(stateWith({ ...baseUsage, announcedReset: { landsBy: local(19, 19), setAt: NOW } }), NOW);
-    expect(summary).toContain("weekly 88% (resets in 3d:0h:00m; announced reset ~7pm)");
+  test("without one the row counts down to the window's own reset", () => {
+    Date.now = () => NOW;
+    const rows = usageBlock(stateWith(baseUsage))!.rows.map(stripAnsi);
+    expect(rows[1]).toMatch(/88% resets in 3d:0h:00m\s*$/);
+    expect(rows.join("\n")).not.toContain(G);
+  });
+
+  test("the /tokens summary counts down to it too", () => {
+    expect(usageSummary(stateWith(announced(NOW + 9 * HOUR + 30 * 60_000)), NOW)).toContain(`weekly 88% (resets in 9h:30m ${G})`);
+    expect(usageSummary(stateWith(baseUsage), NOW)).toContain("weekly 88% (resets in 3d:0h:00m)");
   });
 });

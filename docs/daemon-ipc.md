@@ -120,11 +120,11 @@ period below.
 
 The announcement rides on that provider's `usage_update` as
 `usage.announcedReset` (`{ landsBy, setAt, url?, note? }`), so clients show it
-beside the weekly bar (the TUI: `· reset ~7pm` after the Weekly row, in local
-time). It clears itself, with a new `usage_update`, when the reset lands (the
-weekly window's end jumps over 6 hours later while it still had over 30
-minutes left, or its usage drops more than 15 points of the limit) or 6 hours after `landsBy`
-without one. It persists in the instance's `data/announced-resets.json`.
+on the weekly bar: the TUI's Weekly row (and `/tokens`) counts down to
+`landsBy` instead of the window's own reset, marked `✶`. It clears itself,
+with a new `usage_update`, when the reset lands (the weekly window's end jumps
+over 6 hours later while it still had over 30 minutes left, or its usage drops
+more than 15 points of the limit) or 6 hours after `landsBy` without one. It persists in the instance's `data/announced-resets.json`.
 Through [/proxy](provider-proxy.md), a daemon passes on the remote's
 announcement when it has none of its own.
 

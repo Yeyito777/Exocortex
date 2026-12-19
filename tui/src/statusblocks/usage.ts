@@ -17,9 +17,10 @@
  * that is down or connecting, or a remote that is not logged in, shows beside
  * them so it never fails silently.
  *
- * A weekly reset the provider announced ahead of time (`announcedReset`)
- * shows after the weekly row as "· reset ~7pm" in local time ("~Sat 7pm" on
- * another day); it is the first thing dropped when the terminal is narrow.
+ * While the provider's team has announced a weekly reset (`announcedReset`),
+ * the Weekly row counts down to it instead of the window's own reset, marked
+ * with ANNOUNCED_RESET_GLYPH; once it lands or lapses the daemon drops it and
+ * the row counts down to the window's reset again.
  *
  * While Claude turns run on API credits (every subscription account at a
  * limit), the bars give way to the credits: a Credit row (everything left
@@ -101,39 +102,16 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }
 
-const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-
-/** "7pm", "7:30pm", "12am": a local clock time. */
-function formatClock(date: Date): string {
-  const hours = date.getHours();
-  const minutes = date.getMinutes();
-  const hour12 = hours % 12 === 0 ? 12 : hours % 12;
-  return `${hour12}${minutes ? `:${pad2(minutes)}` : ""}${hours < 12 ? "am" : "pm"}`;
-}
-
 /**
- * When an announced reset is due, in local time: "~7pm" today, "~Sat 7pm"
- * within the coming week, "~Dec 28 7pm" further off.
+ * Marks a countdown to a reset the provider's team announced (a manual
+ * reset), after its time. One cell wide in st: JetBrains Mono has it, so
+ * no fallback font draws it wider.
  */
-export function formatAnnouncedResetTime(landsBy: number, now: number): string {
-  const at = new Date(landsBy);
-  const today = new Date(now);
-  const sameDay = at.getFullYear() === today.getFullYear() && at.getMonth() === today.getMonth() && at.getDate() === today.getDate();
-  if (sameDay) return `~${formatClock(at)}`;
-  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
-  const day = landsBy > startOfToday && landsBy < startOfToday + 7 * 86_400_000
-    ? WEEKDAYS[at.getDay()]
-    : `${MONTHS[at.getMonth()]} ${at.getDate()}`;
-  return `~${day} ${formatClock(at)}`;
-}
+export const ANNOUNCED_RESET_GLYPH = "\u2736";
 
-/** " · reset ~7pm" after the weekly row; null without an announcement. */
-function announcedResetMarker(usage: UsageData, now: number): { text: string; width: number } | null {
-  const reset = usage.announcedReset;
-  if (!reset) return null;
-  const time = formatAnnouncedResetTime(reset.landsBy, now);
-  const lead = " · reset ";
-  return { text: `${theme.muted}${lead}${theme.accent}${time}${theme.reset}`, width: lead.length + time.length };
+/** The weekly window counting down to an announced reset instead of its own. */
+function announcedWindow(window: UsageWindow | null, landsBy: number): UsageWindow {
+  return { utilization: window?.utilization ?? 0, resetsAt: landsBy };
 }
 
 function windowLineWidth(label: string, pctStr: string, resetStr: string): number {
@@ -146,11 +124,14 @@ function unavailableWindowLineWidth(label: string): number {
   return 2 + label.length + 2 + 1 + BAR_WIDTH + 1 + 1 + "not applicable".length;
 }
 
-function renderWindowLine(label: string, window: UsageWindow | null, now: number, capacity = 100, crossed = 0): { line: string; width: number } {
+/** `announcedAt`: count down to a reset the team announced, marked, instead of the window's own. */
+function renderWindowLine(label: string, window: UsageWindow | null, now: number, capacity = 100, crossed = 0, announcedAt: number | null = null): { line: string; width: number } {
   const pct = window ? Math.round(window.utilization) : null;
   const shown = pct !== null ? `${pct}` : "?";
   const pctStr = capacity !== 100 || crossed > 0 ? `${shown}/${capacity}%` : `${shown}%`;
-  const resetStr = formatResetLabel(window, now, crossed > 0);
+  const resetStr = announcedAt !== null
+    ? `${formatResetLabel(announcedWindow(window, announcedAt), now, crossed > 0)} ${ANNOUNCED_RESET_GLYPH}`
+    : formatResetLabel(window, now, crossed > 0);
   const bar = renderBar(pct, capacity, crossed);
   // A shorter label ("Fable") is padded, so the bars line up.
   const line = `${theme.muted}${labelCell(label)}${theme.text}[${bar}${theme.text}] ${theme.accent}${pctStr}${theme.muted} resets in ${theme.accent}${resetStr}${theme.reset}`;
@@ -164,10 +145,11 @@ function renderUnavailableWindowLine(label: string): { line: string; width: numb
   return { line, width: unavailableWindowLineWidth(label) };
 }
 
-function summarizeWindow(label: string, window: UsageWindow | null, now: number, capacity: number, announced = ""): string {
-  if (!window) return `${label} n/a${announced ? ` (${announced})` : ""}`;
+function summarizeWindow(label: string, window: UsageWindow | null, now: number, capacity: number, announcedAt: number | null = null): string {
+  const reset = announcedAt !== null ? `${formatTimeUntil(announcedAt, now)} ${ANNOUNCED_RESET_GLYPH}` : null;
+  if (!window) return `${label} n/a${reset ? ` (resets in ${reset})` : ""}`;
   const pct = Math.round(window.utilization);
-  return `${label} ${capacity !== 100 ? `${pct}/${capacity}` : pct}% (resets in ${formatResetLabel(window, now)}${announced ? `; ${announced}` : ""})`;
+  return `${label} ${capacity !== 100 ? `${pct}/${capacity}` : pct}% (resets in ${reset ?? formatResetLabel(window, now)})`;
 }
 
 /** The 5-hour bar when only some combined accounts have the limit: their capacity and the others' crossed-out cells. */
@@ -543,8 +525,7 @@ export function usageSummary(state: RenderState, now = Date.now()): string | nul
   const credits = usage.apiCredits?.active ? ` · ${apiCreditSummary(usage.apiCredits, now)}` : "";
   const fable = fableWindow(usage);
   const fableSummary = fable ? ` · ${summarizeFable(usage, fable, now, capacity)}` : "";
-  const announced = usage.announcedReset ? `announced reset ${formatAnnouncedResetTime(usage.announcedReset.landsBy, now)}` : "";
-  return `${summarizeFiveHour(usage, now, capacity)} · ${summarizeWindow("weekly", usage.sevenDay, now, capacity, announced)}${fableSummary}${credits}`;
+  return `${summarizeFiveHour(usage, now, capacity)} · ${summarizeWindow("weekly", usage.sevenDay, now, capacity, usage.announcedReset?.landsBy ?? null)}${fableSummary}${credits}`;
 }
 
 /** While Claude turns run on API credits: the key new ones take and why ("max2 (its credit expires soonest: …)"); null otherwise or from an older daemon. */
@@ -654,9 +635,7 @@ function usageBars(state: RenderState): StatusBlock | null {
 
   const capacity = usage.capacity && usage.capacity > 0 ? usage.capacity : 100;
   const share = fiveHourShare(usage, capacity);
-  const weeklyPlain = renderWindowLine("Weekly", usage?.sevenDay ?? null, now, capacity);
-  const marker = announcedResetMarker(usage, now);
-  const weekly = marker ? { line: weeklyPlain.line + marker.text, width: weeklyPlain.width + marker.width } : weeklyPlain;
+  const weekly = renderWindowLine("Weekly", usage?.sevenDay ?? null, now, capacity, 0, usage.announcedReset?.landsBy ?? null);
   const fable = fableWindow(usage);
   // No 5-hour limit to show: the Fable allowance takes the 5-hour row, above the weekly one (which always stays at the bottom).
   const fableOf = fableShare(usage, capacity);
@@ -668,20 +647,15 @@ function usageBars(state: RenderState): StatusBlock | null {
           : renderUnavailableWindowLine("5-Hour"),
         weekly,
       ];
-  const barsOf = (rows: Array<{ line: string; width: number }>): StatusBlock => {
-    const blockWidth = Math.max(...rows.map(row => row.width));
-    return {
-      id: "usage",
-      priority: 3,
-      width: blockWidth,
-      height: 2,
-      rows: rows.map(({ line, width }) => line + " ".repeat(Math.max(0, blockWidth - width))),
-    };
+  const blockWidth = Math.max(...lines.map(line => line.width));
+  const bars: StatusBlock = {
+    id: "usage",
+    priority: 3,
+    width: blockWidth,
+    height: 2,
+    rows: lines.map(({ line, width }) => line + " ".repeat(Math.max(0, blockWidth - width))),
   };
-  const bars = barsOf(lines);
-  // Too narrow: the announced reset goes last of all, after the allowance.
-  const plain = marker ? [barsOf(lines.map(line => line === weekly ? weeklyPlain : line))] : [];
-  if (!fable || !fiveHourApplies(usage, capacity)) return plain.length ? { ...bars, narrower: plain } : bars;
+  if (!fable || !fiveHourApplies(usage, capacity)) return bars;
   // Too narrow for both: the allowance goes, the bars stay.
-  return { ...withSide(bars, fableSideRows(fable, now, fableOf?.capacity ?? capacity, fableOf !== null)), narrower: [bars, ...plain] };
+  return { ...withSide(bars, fableSideRows(fable, now, fableOf?.capacity ?? capacity, fableOf !== null)), narrower: [bars] };
 }
