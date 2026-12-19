@@ -309,6 +309,11 @@ describe("inline math in prose", () => {
       .toBe("Use P ∧ Q, then x² + y₁; fee $5.");
   });
 
+  test("renders both standalone signs in a derivative sign change", () => {
+    expect(plainRows("- At $-2$, $f'$ changes from $-$ to $+$, so there’s a local minimum.", 100))
+      .toEqual(["- At −2, f′ changes from − to +, so there’s a local minimum."]);
+  });
+
   test("leaves currency, code spans and unclosed delimiters alone", () => {
     for (const input of [
       "It costs $5 and at most $10 today.",

@@ -131,6 +131,8 @@ function likelyDollarMath(content: string, after: string): boolean {
   if (/^[A-Za-z]+(?:\s+[A-Za-z0-9]+)+$/.test(content) || /["`]/.test(content)) return false;
   // Shell paths: "$HOME/bin:$PATH", $A:$B, "$DIR/$FILE".
   if (/[/:]$/.test(content)) return false;
+  // TeX uses an ASCII hyphen for a standalone minus sign, as in "$-$ to $+$".
+  if (content === "-") return true;
   return /[A-Za-z0-9α-ωΑ-Ω\\_^=+*/<>()[\]{}|−∞∑∫]/u.test(content);
 }
 
