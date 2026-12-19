@@ -55,7 +55,6 @@ interface DataTransfer {
   requestedMime: string;
   image?: ClipboardJob;
   expectedSize?: number;
-  lastProgressAt?: number;
   chunks: Buffer[];
   sizeBytes: number;
   opened: boolean;
@@ -340,10 +339,6 @@ export class TerminalClipboardClient {
     }
     if (transfer.image) {
       transfer.image.post({ type: "chunk", payload });
-      if (!transfer.expectedSize && performance.now() - (transfer.lastProgressAt ?? -Infinity) >= 50) {
-        transfer.lastProgressAt = performance.now();
-        transfer.image.progress({ receivedBytes: transfer.sizeBytes });
-      }
     } else {
       transfer.chunks.push(Buffer.from(payload, "base64"));
     }

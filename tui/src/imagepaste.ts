@@ -5,7 +5,6 @@ import { theme } from "./theme";
 export interface ImageProgress {
   mediaType?: string;
   sizeBytes?: number;
-  receivedBytes?: number;
 }
 
 export interface ImagePasteSink {

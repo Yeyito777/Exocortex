@@ -468,16 +468,14 @@ function colorPlainPromptDecorations(
 export function renderImageIndicator(images: PromptImage[], width: number): string {
   if (width <= 0 || images.length === 0) return "";
 
+  const multiple = images.length > 1;
   const parts = images.map(img => {
     const type = img.mediaType ? imageLabel(img.mediaType) : "";
-    const size = img.sizeBytes ? formatSize(img.sizeBytes)
-      : "receivedBytes" in img && img.receivedBytes ? `${formatSize(img.receivedBytes)} received` : "";
-    const detail = [type, size].filter(Boolean).join(images.length === 1 ? ", " : " ");
-    return images.length > 1 && "done" in img ? detail + "…" : detail;
+    const size = img.sizeBytes ? formatSize(img.sizeBytes) : "";
+    return [type, size].filter(Boolean).join(multiple ? " " : ", ");
   });
-  let label = images.length > 1 ? `📎 ${images.length} images (${parts.join(", ")})`
-    : "done" in images[0] ? `📎 Pasting image${parts[0] ? ` (${parts[0]})` : ""}…`
-    : `📎 Image pasted (${parts[0]})`;
+  let label = multiple ? `📎 ${images.length} images` : "📎 Image pasted";
+  if (parts.every(Boolean)) label += ` (${parts.join(", ")})`;
 
   // Truncate if it doesn't fit (leave room for "│ " + " │")
   const innerWidth = width - 4;
