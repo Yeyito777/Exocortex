@@ -104,10 +104,10 @@ function pad2(n: number): string {
 
 /**
  * Marks a countdown to a reset the provider's team announced (a manual
- * reset), after its time. One cell wide in st: JetBrains Mono has it, so
- * no fallback font draws it wider.
+ * reset), after its time. ↻ (U+21BB) comes from a fallback font in st
+ * (JetBrains Mono lacks it) but still draws one cell wide.
  */
-export const ANNOUNCED_RESET_GLYPH = "\u2736";
+export const ANNOUNCED_RESET_GLYPH = "\u21bb";
 
 /** The weekly window counting down to an announced reset instead of its own. */
 function announcedWindow(window: UsageWindow | null, landsBy: number): UsageWindow {
