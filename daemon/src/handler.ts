@@ -30,7 +30,8 @@ import { effectiveConversationDefaults } from "@exocortex/shared/config";
 import { isDurationMs } from "@exocortex/shared/duration";
 import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot, resetDaemonConversationDefaults, setDaemonConversationDefaults } from "./conversation-defaults";
-import { consumeUsageReset, refreshUsage, handleUsageHeaders, getLastUsage, clearUsage } from "./usage";
+import { consumeUsageReset, refreshUsage, handleUsageHeaders, getLastUsage, clearUsage, withAnnouncedReset } from "./usage";
+import { announcedResets, setAnnouncedResetChangeListener, validateAnnouncedReset } from "./announced-resets";
 import { connectivity } from "./connectivity";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
 import { complete } from "./llm";
@@ -42,7 +43,7 @@ import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instruct
 import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } from "./delegation-models";
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
-import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isQueuedObligation, type Block, type UserMessageAutomation } from "./messages";
+import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
@@ -445,10 +446,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   });
 
   const broadcastUsage = (provider: import("./messages").ProviderId, usage: import("./messages").UsageData | null) => {
-    broadcastUsageUpdate(server, provider, usage);
+    broadcastUsageUpdate(server, provider, withAnnouncedReset(provider, usage));
     // Gemini's limits show on the Accounts screen too (Claude's push through the account events).
     if (provider === "gemini") accountsWatch.changed();
   };
+  // An announced reset set, cleared, landed or expired: the usage bars follow.
+  setAnnouncedResetChangeListener((provider) => broadcastUsage(provider, getLastUsage(provider)));
   // A turn the plan refused shows on the usage bars and Accounts screen at once, and again after the /usage read it starts.
   setGeminiUsageListener((usage) => broadcastUsage("gemini", usage));
   // An API key's spend changes with every response, image and transcription:
@@ -2376,6 +2379,29 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }).finally(() => {
           openAIUsageResetInFlight = false;
         });
+        break;
+      }
+
+      case "announce_reset": {
+        const store = announcedResets();
+        const provider = cmd.provider;
+        if (provider !== undefined && !isProviderId(provider)) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Unknown provider: ${String(provider)}` });
+          break;
+        }
+        const landsBy = cmd.landsBy;
+        if (provider && landsBy === null) store.clear(provider);
+        if (provider && landsBy != null) {
+          const input = { landsBy, url: cmd.url ?? null, note: cmd.note?.trim() || null };
+          const problem = validateAnnouncedReset(input, Date.now());
+          if (problem) {
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, message: problem });
+            break;
+          }
+          store.set(provider, input);
+          log("info", `handler: ${provider} reset announced for ${new Date(landsBy).toISOString()}`);
+        }
+        server.sendTo(client, { type: "announced_resets", reqId: cmd.reqId, resets: store.list() });
         break;
       }
 

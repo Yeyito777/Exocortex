@@ -15,7 +15,7 @@ import type { UsageWindow } from "./messages";
  * Commands flow client → daemon. Events flow daemon → client.
  */
 
-import type { ProviderId, ProviderInfo, ModelId, EffortLevel, Block, MessageMetadata, UsageData, ConversationSummary, FolderSummary, SidebarItemRef, ToolDisplayInfo, ExternalToolStyle, ToolCallPresentation, ImageAttachment, ImageRef, TokenStatsSnapshot, TokenUsageSource, ConversationGoal, ConversationGoalStatus, ConversationBtw, UserMessageContextCheckpoint, ExternalNotificationDelivery, UserMessageAutomation } from "./messages";
+import type { ProviderId, ProviderInfo, ModelId, EffortLevel, Block, MessageMetadata, UsageData, AnnouncedReset, ConversationSummary, FolderSummary, SidebarItemRef, ToolDisplayInfo, ExternalToolStyle, ToolCallPresentation, ImageAttachment, ImageRef, TokenStatsSnapshot, TokenUsageSource, ConversationGoal, ConversationGoalStatus, ConversationBtw, UserMessageContextCheckpoint, ExternalNotificationDelivery, UserMessageAutomation } from "./messages";
 import type { UpdateStatus } from "./updatecheck";
 import type { ChronoRecurrence } from "./chrono";
 import type { SidebarDigest } from "./sidebar-digest";
@@ -28,7 +28,7 @@ export type { UserMacro };
 import type { AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemSpec, AppToolsSpec, TurnStopReason } from "./app-api";
 export type { AppBuiltinTool, AppClientInfo, AppConversationInfo, AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemBase, AppSystemSpec, AppToolDef, AppToolsSpec, TurnStopReason } from "./app-api";
 export type * from "./provider-proxy";
-export type { ProviderId, ProviderInfo, ModelId, EffortLevel, Block, MessageMetadata, UsageData, ConversationSummary, FolderSummary, SidebarItemRef, ToolDisplayInfo, ExternalToolStyle, ToolCallPresentation, ImageAttachment, ImageRef, TokenStatsSnapshot, TokenUsageSource, ConversationGoal, ConversationGoalStatus, ConversationBtw, UserMessageContextCheckpoint, ExternalNotificationDelivery, UserMessageAutomation };
+export type { ProviderId, ProviderInfo, ModelId, EffortLevel, Block, MessageMetadata, UsageData, AnnouncedReset, ConversationSummary, FolderSummary, SidebarItemRef, ToolDisplayInfo, ExternalToolStyle, ToolCallPresentation, ImageAttachment, ImageRef, TokenStatsSnapshot, TokenUsageSource, ConversationGoal, ConversationGoalStatus, ConversationBtw, UserMessageContextCheckpoint, ExternalNotificationDelivery, UserMessageAutomation };
 
 // ── Commands (client → daemon) ──────────────────────────────────────
 
@@ -1653,6 +1653,21 @@ export interface ConsumeUsageResetCommand {
   provider?: ProviderId;
 }
 
+/**
+ * Record a provider's announced weekly-limit reset (docs/daemon-ipc.md,
+ * "Announced resets"), clear it (`landsBy: null`), or with no `provider`
+ * only list them. Answered with `announced_resets`.
+ */
+export interface AnnounceResetCommand {
+  type: "announce_reset";
+  reqId?: string;
+  provider?: ProviderId;
+  /** When it is due (ms); null clears. Omitted with a provider: only list. */
+  landsBy?: number | null;
+  url?: string | null;
+  note?: string | null;
+}
+
 export interface LogoutCommand {
   type: "logout";
   reqId?: string;
@@ -1842,6 +1857,7 @@ export type Command =
   | AccountsCommand
   | ResourcesBreakdownCommand
   | ConsumeUsageResetCommand
+  | AnnounceResetCommand
   | LogoutCommand
   | AttachAppConversationCommand
   | EndAppSessionCommand
@@ -2345,6 +2361,13 @@ export interface UsageResetResultEvent {
   windowsReset: number;
   /** Remaining reset count after the provider state was refreshed, when known. */
   remainingResets?: number;
+}
+
+/** Answer to `announce_reset`: every provider's current announcement. */
+export interface AnnouncedResetsEvent {
+  type: "announced_resets";
+  reqId?: string;
+  resets: Partial<Record<ProviderId, AnnouncedReset>>;
 }
 
 export interface TokenStatsEvent {
@@ -3386,6 +3409,7 @@ export type Event =
   | ScratchpadsEvent
   | AccountsEvent
   | UsageResetResultEvent
+  | AnnouncedResetsEvent
   | TokenStatsEvent
   | ConversationsListEvent
   | ChatPreviewEvent

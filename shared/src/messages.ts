@@ -1333,6 +1333,21 @@ export interface UsageResetCredits {
   nextExpiresAt: number | null;
 }
 
+/**
+ * A weekly-limit reset the provider's staff announced ahead of time ("reset
+ * landing tomorrow by 4pm PST"), recorded with `announce_reset`. Cleared once
+ * the reset lands or some hours after `landsBy` passes.
+ */
+export interface AnnouncedReset {
+  /** When it is due to have landed (ms). */
+  landsBy: number;
+  /** When it was recorded (ms). */
+  setAt: number;
+  /** Where it was announced. */
+  url?: string;
+  note?: string;
+}
+
 export interface UsageData {
   fiveHour: UsageWindow | null;
   sevenDay: UsageWindow | null;
@@ -1374,6 +1389,8 @@ export interface UsageData {
    * is not in yet). Omitted when no account is known to be without one.
    */
   fableCapacity?: number;
+  /** A weekly reset announced ahead of time; omitted when none is. */
+  announcedReset?: AnnouncedReset | null;
 }
 
 /** Claude turns running on API credits while every subscription account is at a limit. */

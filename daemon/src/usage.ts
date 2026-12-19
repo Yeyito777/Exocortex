@@ -4,6 +4,7 @@ import type { UsageResetOutcome } from "./protocol";
 import { log } from "./log";
 import { getProxiedUsage, providerProxyHooks, providerProxyRoute, proxiedClaudeAccounts, setProxiedUsage } from "./provider-proxy/route";
 import { withProxyDownCredits } from "./providers/anthropic/account-pool";
+import { announcedResets } from "./announced-resets";
 
 // A provider that goes through /proxy reports the remote account's usage: the
 // remote answers refreshes, and response headers that come back through the
@@ -19,9 +20,20 @@ function proxiedUsage(provider: ProviderId): UsageData | null {
   return withProxyDownCredits(proxiedClaudeAccounts()?.pool.combined ?? getProxiedUsage(route.provider));
 }
 
+/**
+ * `usage` with the provider's announced weekly reset (announced-resets.ts):
+ * this daemon's, else a /proxy remote's. Every usage a client sees passes
+ * through here; it also lets the store notice a reset that has landed.
+ */
+export function withAnnouncedReset(provider: ProviderId, usage: UsageData | null): UsageData | null {
+  const route = providerProxyRoute(provider);
+  const remote = route ? getProxiedUsage(route.provider)?.announcedReset ?? null : null;
+  return announcedResets().decorate(provider, usage, remote);
+}
+
 export function getLastUsage(provider: ProviderId): UsageData | null {
-  if (providerProxyRoute(provider)) return proxiedUsage(provider);
-  return getProviderAdapter(provider).usage.getLastUsage();
+  if (providerProxyRoute(provider)) return withAnnouncedReset(provider, proxiedUsage(provider));
+  return withAnnouncedReset(provider, getProviderAdapter(provider).usage.getLastUsage());
 }
 
 export function refreshUsage(provider: ProviderId, onUpdate: (usage: UsageData | null) => void): void {

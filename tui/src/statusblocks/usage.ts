@@ -17,6 +17,10 @@
  * that is down or connecting, or a remote that is not logged in, shows beside
  * them so it never fails silently.
  *
+ * A weekly reset the provider announced ahead of time (`announcedReset`)
+ * shows after the weekly row as "· reset ~7pm" in local time ("~Sat 7pm" on
+ * another day); it is the first thing dropped when the terminal is narrow.
+ *
  * While Claude turns run on API credits (every subscription account at a
  * limit), the bars give way to the credits: a Credit row (everything left
  * over everything granted, every key's organization once) and an Expiry row
@@ -97,6 +101,41 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
 }
 
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/** "7pm", "7:30pm", "12am": a local clock time. */
+function formatClock(date: Date): string {
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const hour12 = hours % 12 === 0 ? 12 : hours % 12;
+  return `${hour12}${minutes ? `:${pad2(minutes)}` : ""}${hours < 12 ? "am" : "pm"}`;
+}
+
+/**
+ * When an announced reset is due, in local time: "~7pm" today, "~Sat 7pm"
+ * within the coming week, "~Dec 28 7pm" further off.
+ */
+export function formatAnnouncedResetTime(landsBy: number, now: number): string {
+  const at = new Date(landsBy);
+  const today = new Date(now);
+  const sameDay = at.getFullYear() === today.getFullYear() && at.getMonth() === today.getMonth() && at.getDate() === today.getDate();
+  if (sameDay) return `~${formatClock(at)}`;
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const day = landsBy > startOfToday && landsBy < startOfToday + 7 * 86_400_000
+    ? WEEKDAYS[at.getDay()]
+    : `${MONTHS[at.getMonth()]} ${at.getDate()}`;
+  return `~${day} ${formatClock(at)}`;
+}
+
+/** " · reset ~7pm" after the weekly row; null without an announcement. */
+function announcedResetMarker(usage: UsageData, now: number): { text: string; width: number } | null {
+  const reset = usage.announcedReset;
+  if (!reset) return null;
+  const time = formatAnnouncedResetTime(reset.landsBy, now);
+  const lead = " · reset ";
+  return { text: `${theme.muted}${lead}${theme.accent}${time}${theme.reset}`, width: lead.length + time.length };
+}
+
 function windowLineWidth(label: string, pctStr: string, resetStr: string): number {
   // "  label: [bar] pct resets in reset"
   return labelCell(label).length + 1 + BAR_WIDTH + 1 + 1 + pctStr.length + " resets in ".length + resetStr.length;
@@ -125,10 +164,10 @@ function renderUnavailableWindowLine(label: string): { line: string; width: numb
   return { line, width: unavailableWindowLineWidth(label) };
 }
 
-function summarizeWindow(label: string, window: UsageWindow | null, now: number, capacity: number): string {
-  if (!window) return `${label} n/a`;
+function summarizeWindow(label: string, window: UsageWindow | null, now: number, capacity: number, announced = ""): string {
+  if (!window) return `${label} n/a${announced ? ` (${announced})` : ""}`;
   const pct = Math.round(window.utilization);
-  return `${label} ${capacity !== 100 ? `${pct}/${capacity}` : pct}% (resets in ${formatResetLabel(window, now)})`;
+  return `${label} ${capacity !== 100 ? `${pct}/${capacity}` : pct}% (resets in ${formatResetLabel(window, now)}${announced ? `; ${announced}` : ""})`;
 }
 
 /** The 5-hour bar when only some combined accounts have the limit: their capacity and the others' crossed-out cells. */
@@ -504,7 +543,8 @@ export function usageSummary(state: RenderState, now = Date.now()): string | nul
   const credits = usage.apiCredits?.active ? ` · ${apiCreditSummary(usage.apiCredits, now)}` : "";
   const fable = fableWindow(usage);
   const fableSummary = fable ? ` · ${summarizeFable(usage, fable, now, capacity)}` : "";
-  return `${summarizeFiveHour(usage, now, capacity)} · ${summarizeWindow("weekly", usage.sevenDay, now, capacity)}${fableSummary}${credits}`;
+  const announced = usage.announcedReset ? `announced reset ${formatAnnouncedResetTime(usage.announcedReset.landsBy, now)}` : "";
+  return `${summarizeFiveHour(usage, now, capacity)} · ${summarizeWindow("weekly", usage.sevenDay, now, capacity, announced)}${fableSummary}${credits}`;
 }
 
 /** While Claude turns run on API credits: the key new ones take and why ("max2 (its credit expires soonest: …)"); null otherwise or from an older daemon. */
@@ -614,7 +654,9 @@ function usageBars(state: RenderState): StatusBlock | null {
 
   const capacity = usage.capacity && usage.capacity > 0 ? usage.capacity : 100;
   const share = fiveHourShare(usage, capacity);
-  const weekly = renderWindowLine("Weekly", usage?.sevenDay ?? null, now, capacity);
+  const weeklyPlain = renderWindowLine("Weekly", usage?.sevenDay ?? null, now, capacity);
+  const marker = announcedResetMarker(usage, now);
+  const weekly = marker ? { line: weeklyPlain.line + marker.text, width: weeklyPlain.width + marker.width } : weeklyPlain;
   const fable = fableWindow(usage);
   // No 5-hour limit to show: the Fable allowance takes the 5-hour row, above the weekly one (which always stays at the bottom).
   const fableOf = fableShare(usage, capacity);
@@ -626,15 +668,20 @@ function usageBars(state: RenderState): StatusBlock | null {
           : renderUnavailableWindowLine("5-Hour"),
         weekly,
       ];
-  const blockWidth = Math.max(...lines.map(line => line.width));
-  const bars: StatusBlock = {
-    id: "usage",
-    priority: 3,
-    width: blockWidth,
-    height: 2,
-    rows: lines.map(({ line, width }) => line + " ".repeat(Math.max(0, blockWidth - width))),
+  const barsOf = (rows: Array<{ line: string; width: number }>): StatusBlock => {
+    const blockWidth = Math.max(...rows.map(row => row.width));
+    return {
+      id: "usage",
+      priority: 3,
+      width: blockWidth,
+      height: 2,
+      rows: rows.map(({ line, width }) => line + " ".repeat(Math.max(0, blockWidth - width))),
+    };
   };
-  if (!fable || !fiveHourApplies(usage, capacity)) return bars;
+  const bars = barsOf(lines);
+  // Too narrow: the announced reset goes last of all, after the allowance.
+  const plain = marker ? [barsOf(lines.map(line => line === weekly ? weeklyPlain : line))] : [];
+  if (!fable || !fiveHourApplies(usage, capacity)) return plain.length ? { ...bars, narrower: plain } : bars;
   // Too narrow for both: the allowance goes, the bars stay.
-  return { ...withSide(bars, fableSideRows(fable, now, fableOf?.capacity ?? capacity, fableOf !== null)), narrower: [bars] };
+  return { ...withSide(bars, fableSideRows(fable, now, fableOf?.capacity ?? capacity, fableOf !== null)), narrower: [bars, ...plain] };
 }

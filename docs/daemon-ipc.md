@@ -100,9 +100,39 @@ example a backup job replicating from another machine. It reads them and the
 folders again, updates clients, and answers `store_changes_reloaded`; a
 conversation with work in flight stays as it is and is listed as `skipped`.
 
+`announce_reset` records a weekly-limit reset a provider's staff announced
+ahead of time (see [Announced resets](#announced-resets)); from the shell, use
+`exo usage announce`.
+
 `provider_proxy` lists, enables or disables [/proxy](provider-proxy.md);
 daemons also speak the `provider_proxy_*` link messages to each other over
 `exocortexd proxy`.
+
+## Announced resets
+
+`announce_reset` with a `provider` and `landsBy` (ms since the epoch: when
+the reset is due to have landed), plus optional `url` (where it was announced)
+and `note`, records an announced weekly reset for that provider, replacing any
+earlier one; `landsBy: null` clears it; without a `provider` it only lists.
+The answer is `announced_resets` with every provider's current announcement.
+`landsBy` may be up to 30 days ahead, and no further back than the grace
+period below.
+
+The announcement rides on that provider's `usage_update` as
+`usage.announcedReset` (`{ landsBy, setAt, url?, note? }`), so clients show it
+beside the weekly bar (the TUI: `· reset ~7pm` after the Weekly row, in local
+time). It clears itself, with a new `usage_update`, when the reset lands (the
+weekly window's end jumps over 6 hours later while it still had over 30
+minutes left, or its usage drops more than 15 points of the limit) or 6 hours after `landsBy`
+without one. It persists in the instance's `data/announced-resets.json`.
+Through [/proxy](provider-proxy.md), a daemon passes on the remote's
+announcement when it has none of its own.
+
+```bash
+exo usage announce openai --by 2026-12-20T16:00-08:00 --url https://x.com/…/status/…
+exo usage announce openai --clear
+exo usage announced            # list
+```
 
 ## Connecting and the bootstrap
 
