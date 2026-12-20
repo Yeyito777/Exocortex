@@ -8,10 +8,11 @@ import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } fr
 import { getToolDefs } from "../../../tools/registry";
 import type { ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
-import { codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint } from "../../../context-compaction";
+import { codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
+import { getMaxContext } from "../../registry";
 import { codexHandlesRequest } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
@@ -211,7 +212,7 @@ describe("Codex prompt planning", () => {
     expect(tools.find(t => t.name === "attach")!.description).toContain("playable waveform");
   });
 
-  test("continues a thread from its head; anything else starts a new one with the whole history", () => {
+  test("continues from the head but cannot fork an unidentified intermediate mark", () => {
     const messages: ApiMessage[] = [
       { role: "user", content: "one" },
       { role: "assistant", content: [{ type: "text", text: "ok" }], providerData: mark("t1", "m1") },
@@ -449,6 +450,78 @@ describe("Codex turns on the app-server", () => {
     expect(result.transcriptMessages?.at(-1)?.providerData?.codex?.fingerprint).toBe(fingerprint);
     expect(tools).toEqual(defs(["high", "ultra", "persistent"]));
   });
+
+  test("editing after a completed turn forks its compacted window and sends only the edit", async () => {
+    useFakeServer();
+    const model = "gpt-6.3-astra";
+    const options = { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor };
+    const auth = { auth: { type: "apiKey" as const, apiKey: "sk-test" }, accountKey: null };
+    const rounds: ProviderRound[] = [];
+    const first = await runCodexTurn("edit", [{ role: "user", content: "go" }], model, turnCallbacks(rounds), options, auth);
+    const point = first.assistantProviderData!.codex!;
+    expect(point.completedTurnId).toMatch(/^turn-/);
+    for (const round of rounds) expect(round.messages.at(-1)?.providerData?.codex?.completedTurnId).toBeUndefined();
+    setThreadHead(point.threadId, "later");
+    const edit: ApiMessage = { role: "user", content: "edited" };
+    const messages: ApiMessage[] = [
+      { role: "user", content: "x".repeat(2_330_000) }, ...first.transcriptMessages!, edit,
+    ];
+    const plan = planCodexThread(messages, cwd, "", toolDefs);
+    const limit = getMaxContext("openai", model);
+    expect(limit).toBe(272_000);
+    expect(shouldAutoCompact(estimateContextTokens(messages, "openai"), limit)).toBe(true);
+    expect(plan.pending).toEqual([edit]);
+    expect(shouldAutoCompact(estimateContextTokens(plan.pending, "openai"), limit)).toBe(false);
+    expect(shouldAutoCompact(244_800, limit)).toBe(true);
+    expect(planCodexThread(messages, cwd, "", toolDefs, "chatgpt:other").pending).toBe(messages);
+    expect(planCodexThread(messages, "/other", "", toolDefs).pending).toBe(messages);
+    expect(planCodexThread(messages, cwd, "changed", toolDefs).pending).toBe(messages);
+    const result = await runCodexTurn("edit", messages, model, turnCallbacks([]), options, auth);
+    const sent = requests();
+    const fork = result.assistantProviderData!.codex!.threadId;
+    expect(fork).not.toBe(point.threadId);
+    expect(sent.find(r => r.method === "thread/fork")?.params).toMatchObject({
+      threadId: point.threadId, lastTurnId: point.completedTurnId, model, cwd, excludeTurns: true,
+    });
+    expect(sent.filter(r => r.method === "turn/start").at(-1)?.params).toMatchObject({
+      threadId: fork, input: [{ type: "text", text: "edited" }],
+    });
+    expect(sent.some(r => r.method === "thread/inject_items")).toBe(false);
+    expect(planCodexThread([...messages, ...result.transcriptMessages!], cwd, "", toolDefs).resume?.threadId).toBe(fork);
+  });
+
+  function legacyEdit(): ApiMessage[] {
+    setThreadHead("original", "later");
+    return [
+      { role: "assistant", content: [{ type: "text", text: "kept answer" }],
+        metadata: { ownerReply: false, startedAt: 120000, endedAt: 123999, model: "gpt-6.3-astra", tokens: 20 },
+        providerData: { codex: { threadId: "original", mark: "old", cwd, fingerprint: codexFingerprint("", toolDefs) } } },
+      { role: "user", content: "edited" },
+    ];
+  }
+
+  test("an older final answer locates the exact completed turn before forking", async () => {
+    useFakeServer();
+    await runCodexTurn("legacy", legacyEdit(), "gpt-6.3-astra", turnCallbacks([]),
+      { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(requests().find(r => r.method === "thread/fork")?.params).toMatchObject({ threadId: "original", lastTurnId: "kept" });
+    expect(requests().some(r => r.method === "thread/start" || r.method === "thread/inject_items")).toBe(false);
+  });
+
+  for (const scenario of ["ambiguous", "wrong-tip"]) {
+    test(`an unsafe fork (${scenario}) cannot replay the oversized archive or use the discarded turn`, async () => {
+      useFakeServer(scenario);
+      const messages = legacyEdit();
+      messages.unshift({ role: "user", content: "x".repeat(1_200_000) });
+      await expect(runCodexTurn("unsafe", messages, "gpt-6.3-astra", turnCallbacks([]),
+        { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null },
+      )).rejects.toBeInstanceOf(ContextWindowProviderError);
+      const methods = requests().map(r => r.method);
+      expect(methods.includes("thread/fork")).toBe(scenario === "wrong-tip");
+      expect(methods).not.toContain("turn/start");
+      expect(methods).not.toContain("thread/inject_items");
+    });
+  }
 
   test("a lost rollout cannot turn a small pending prompt into an oversized injection", async () => {
     useFakeServer();

@@ -6,9 +6,9 @@
  * and a fresh mark on its last message; `heads` remembers each thread's
  * newest mark. A turn whose latest recorded mark is still its thread's head
  * (same workspace, same instructions and host tools) continues that thread
- * and sends only what came after. Anything else (an edit or rewind, another
- * provider's turns before any Codex one, a new workspace, changed
- * instructions) starts a new thread: the earlier history goes in as native
+ * and sends only what came after. After a rewind to a completed turn, fork
+ * through that turn to preserve Codex's own compacted context. Otherwise
+ * start a new thread: the earlier history goes in as native
  * Responses items (thread/inject_items), the trailing user messages as the
  * turn's input.
  */
@@ -29,6 +29,10 @@ export type CodexResumePoint = CodexAssistantProviderData["codex"];
 
 export interface CodexPromptPlan {
   resume: CodexResumePoint | null;
+  fork?: {
+    source: CodexResumePoint;
+    through: { turnId: string } | { completedAt: number; text: string };
+  };
   /** Messages the thread has not seen. */
   pending: ApiMessage[];
 }
@@ -103,8 +107,21 @@ export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint
   for (let i = messages.length - 1; i >= 0; i--) {
     const data = messages[i].providerData?.codex;
     if (!data) continue;
-    if (data.cwd !== cwd || (fingerprint !== undefined && data.fingerprint !== fingerprint) || threadHead(data.threadId) !== data.mark) break;
-    return { resume: data, pending: messages.slice(i + 1) };
+    if (data.cwd !== cwd || (fingerprint !== undefined && data.fingerprint !== fingerprint)) break;
+    const pending = messages.slice(i + 1);
+    if (threadHead(data.threadId) === data.mark) return { resume: data, pending };
+    const { role, metadata, content } = messages[i];
+    if (role !== "assistant") break;
+    if (data.completedTurnId) {
+      return { resume: null, fork: { source: data, through: { turnId: data.completedTurnId } }, pending };
+    }
+    // Older marks lack a turn id. Only owner-chat finals have ownerReply.
+    // Require an exact match against the thread before trusting this point.
+    if (metadata?.ownerReply === undefined || metadata.endedAt == null) break;
+    const text = typeof content === "string" ? content : content.findLast(block => block.type === "text")?.text;
+    if (!text) break;
+    const through = { completedAt: Math.floor(metadata.endedAt / 1000), text };
+    return { resume: null, fork: { source: data, through }, pending };
   }
   return { resume: null, pending: messages };
 }
@@ -137,9 +154,10 @@ export function planCodexThread(
 ): CodexPromptPlan & { fingerprint: string } {
   const fingerprint = codexFingerprint(system, tools, scope);
   const plan = planCodexPrompt(messages, cwd);
-  if (!plan.resume || plan.resume.fingerprint === fingerprint) return { ...plan, fingerprint };
+  const source = plan.resume ?? plan.fork?.source;
+  if (!source || source.fingerprint === fingerprint) return { ...plan, fingerprint };
   const prior = beforeAudioAttachments(tools);
-  if (plan.resume.fingerprint === codexFingerprint(system, prior, scope)) return { ...plan, fingerprint };
+  if (source.fingerprint === codexFingerprint(system, prior, scope)) return { ...plan, fingerprint };
   const exo = prior.find(tool => tool.name === "exo");
   if (exo) {
     const previous = structuredClone(exo);
@@ -150,7 +168,7 @@ export function planCodexThread(
     if (Array.isArray(efforts) && efforts.at(-1) === "persistent") {
       efforts.pop();
       const oldTools = prior.map(tool => tool === exo ? previous : tool);
-      if (plan.resume.fingerprint === codexFingerprint(system, oldTools, scope)) return { ...plan, fingerprint };
+      if (source.fingerprint === codexFingerprint(system, oldTools, scope)) return { ...plan, fingerprint };
     }
   }
   return { resume: null, pending: messages, fingerprint };

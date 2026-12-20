@@ -149,6 +149,8 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("turn/completed", { threadId, turn: { id: turnId, status: "completed", error: null } });
 }
 
+const forks = new Map<string, unknown>();
+
 async function handle(message: Json): Promise<void> {
   const method = typeof message.method === "string" ? message.method : null;
   if (!method) {
@@ -174,6 +176,17 @@ async function handle(message: Json): Promise<void> {
       return reply({});
     case "hooks/list": return reply({ data: [{ cwd: "/", hooks: [{ key: "hook-key", command: process.env.FAKE_CODEX_HOOK_COMMAND ?? "", currentHash: "hash-1", trustStatus: "untrusted" }] }] });
     case "thread/start": return reply({ thread: { id: `thread-${++threadCount}` } });
+    case "thread/fork": {
+      const id = `fork-${++threadCount}`;
+      forks.set(id, scenario === "wrong-tip" ? "discarded" : params.lastTurnId);
+      return reply({ thread: { id } });
+    }
+    case "thread/turns/list": {
+      const tip = forks.get(String(params.threadId));
+      if (tip) return reply({ data: [{ id: tip }], nextCursor: null });
+      const turn = { id: "kept", status: "completed", completedAt: 123, items: [{ type: "agentMessage", text: "kept answer" }] };
+      return reply({ data: scenario === "ambiguous" ? [turn, { ...turn, id: "other" }] : [turn], nextCursor: null });
+    }
     case "thread/resume":
       if (process.env.FAKE_CODEX_RESUME_FAIL) return send({ id: message.id, error: { code: -32600, message: "no rollout found" } });
       return reply({ thread: { id: params.threadId } });

@@ -4,6 +4,8 @@ export interface CodexAssistantProviderData {
     threadId: string;
     /** Unique per committed point; the thread continues only from its newest (prompt.ts). */
     mark: string;
+    /** Only final assistant messages can anchor a fork. Tool rounds are inside a turn. */
+    completedTurnId?: string;
     /** Threads run in their workspace. */
     cwd: string;
     /** Instructions and host tools the thread was started with (a thread keeps them). */

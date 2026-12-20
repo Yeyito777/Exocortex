@@ -21,7 +21,7 @@ import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachmen
 import { needsHardwareKey, AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
-import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexUserInput } from "./prompt";
+import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
 import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
@@ -152,20 +152,73 @@ interface ThreadChoice {
   fingerprint: string;
   threadId: string;
   pending: ApiMessage[];
-  resumed: boolean;
+  mode: "continued" | "forked" | "new thread";
+}
+
+type ForkPlan = NonNullable<CodexPromptPlan["fork"]>;
+
+async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan): Promise<string> {
+  if ("turnId" in through) return through.turnId;
+
+  // For pre-upgrade conversations, Codex's summary view includes the final
+  // assistant text. Match it and the completion second, never a turn count
+  // (a single Codex turn can contain multiple steered user messages).
+  type Turn = { id: string; status: string; completedAt: number | null; items: Json[] };
+  let cursor: string | null = null;
+  let match: string | undefined;
+  do {
+    const page: { data: Turn[]; nextCursor: string | null } = await server.request("thread/turns/list", {
+      threadId: source.threadId, sortDirection: "desc", itemsView: "summary", limit: 20, cursor,
+    });
+    const matches = page.data.filter(turn => turn.status === "completed" && turn.completedAt === through.completedAt
+      && turn.items.findLast(item => item.type === "agentMessage")?.text === through.text);
+    if (matches.length > 1 || (match && matches.length)) throw new Error("Ambiguous Codex turn");
+    match ??= matches[0]?.id;
+    if (page.data.some(turn => turn.completedAt != null && turn.completedAt < through.completedAt)) break;
+    cursor = page.nextCursor;
+  } while (cursor);
+  if (!match) throw new Error("No completed Codex turn matches the saved answer");
+  return match;
 }
 
 async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null): Promise<ThreadChoice> {
   const plan = planCodexThread(messages, cwd, system, tools, scope);
   if (plan.resume) {
     const { threadId, fingerprint } = plan.resume;
-    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, pending: plan.pending, resumed: true };
+    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, pending: plan.pending, mode: "continued" };
     try {
       await server.request("thread/resume", { threadId, model, ...threadSettings(cwd), excludeTurns: true });
       server.loadedThreads.add(threadId);
-      return { threadId, fingerprint, pending: plan.pending, resumed: true };
+      return { threadId, fingerprint, pending: plan.pending, mode: "continued" };
     } catch (error) {
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
+    }
+  }
+  if (plan.fork) {
+    const { source } = plan.fork;
+    try {
+      const lastTurnId = await forkTurnId(server, plan.fork);
+      const { thread } = await server.request<{ thread: { id: string } }>("thread/fork", {
+        threadId: source.threadId, lastTurnId, model, ...threadSettings(cwd),
+        developerInstructions: developerInstructions(system, tools) || null, excludeTurns: true,
+      });
+      const threadId = thread.id;
+      if (!threadId || threadId === source.threadId) throw new Error("Codex did not create a separate thread");
+      // An older binary can ignore lastTurnId. Never send the edit into a
+      // branch that still contains a discarded turn.
+      try {
+        const tip = await server.request<{ data: { id: string }[] }>("thread/turns/list", {
+          threadId, sortDirection: "desc", itemsView: "notLoaded", limit: 1,
+        });
+        if (tip.data[0]?.id !== lastTurnId) throw new Error("Codex fork ended at the wrong turn");
+      } catch (error) {
+        void server.request("thread/unsubscribe", { threadId }).catch(() => {});
+        throw error;
+      }
+      server.loadedThreads.add(threadId);
+      return { threadId, fingerprint: source.fingerprint, pending: plan.pending, mode: "forked" };
+    } catch (error) {
+      log("warn", `codex: forking thread ${source.threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
   }
   // Preflight may have counted only pending input. A missing rollout or
@@ -185,7 +238,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const threadId = (started.thread as Json | undefined)?.id;
   if (typeof threadId !== "string") throw new Error("Codex started no thread.");
   server.loadedThreads.add(threadId);
-  return { threadId, fingerprint: plan.fingerprint, pending: messages, resumed: false };
+  return { threadId, fingerprint: plan.fingerprint, pending: messages, mode: "new thread" };
 }
 
 async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
@@ -245,7 +298,7 @@ async function runTurn(
   const state = createCodexStreamState(callbacks, {
     cwd, threadId, fingerprint, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
   });
-  log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.resumed ? "continued" : "new thread"}, pending=${choice.pending.length}, history items=${history.length})`);
+  log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.mode}, pending=${choice.pending.length}, history items=${history.length})`);
 
   let turnId: string | null = null;
   let settle!: (value: { status: string; error: Json | null }) => void;
@@ -489,7 +542,7 @@ async function runTurn(
       commitInterruptedTurn(state);
       throw createAbortError();
     }
-    if (outcome.status === "completed") return finishCodexTurn(state);
+    if (outcome.status === "completed") return finishCodexTurn(state, turnId);
     commitInterruptedTurn(state);
     if (outcome.status === "interrupted") throw new Error("Codex interrupted the turn.");
     throw translateCodexError(outcome.error);

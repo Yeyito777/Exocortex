@@ -593,14 +593,16 @@ export function noteQueuedInputTaken(state: CodexStreamState): void {
 }
 
 /** turn/completed with status completed: close the turn. */
-export function finishCodexTurn(state: CodexStreamState): StreamResult {
+export function finishCodexTurn(state: CodexStreamState, turnId?: string | null): StreamResult {
   closeOpenTools(state, "ended");
   flushPending(state);
   releaseHeldResults(state);
   state.done = true;
   if (state.messages.at(-1)?.role !== "assistant") state.messages.push({ role: "assistant", content: [] });
   const final = state.messages[state.messages.length - 1];
-  final.providerData = resumePoint(state);
+  const point = resumePoint(state);
+  if (turnId) point.codex.completedTurnId = turnId;
+  final.providerData = point;
   const text = state.blocks.filter(b => b.type === "text").map(b => (b as { text: string }).text).join("\n\n");
   const thinking = state.blocks.filter(b => b.type === "thinking").map(b => (b as { text: string }).text).join("\n\n");
   const usage = state.usage;

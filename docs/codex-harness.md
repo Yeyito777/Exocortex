@@ -66,10 +66,15 @@ app-server protocol changes between them are additive).
 
 - **Conversation turns** with tools go to Codex. Each conversation keeps one
   Codex thread. The next turn continues it while the system prompt, tools, cwd
-  and the transcript up to the last turn are unchanged. Otherwise a new thread
-  starts and the transcript is injected into it. That happens after an edit,
-  an undo, a compaction, a model switch away and back, or a daemon restart
-  that lost the thread.
+  and the transcript up to the last turn are unchanged. After an edit or
+  undo, Exocortex forks through the last retained completed turn and checks
+  the fork ends there before sending new input. Codex keeps its existing
+  checkpoints and applies the selected model's window to the branch. Only
+  pending messages count toward Exocortex's replay estimate. Older owner
+  chats without saved turn IDs require a unique match on the final answer
+  and completion second. If the retained point is inside a turn, the thread
+  is unavailable, or its settings are incompatible, Exocortex falls back to
+  a size-checked transcript replay on a new thread.
 - **Exocortex's tools** (Chrono, exo, goals, browsing and the rest) are Codex
   dynamic tools, run by Exocortex as usual. Host tools are capped at 4m50s per
   call, under Codex's 5-minute tool timeout. Chrono, `client_bash` and similar
