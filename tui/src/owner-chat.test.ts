@@ -1210,6 +1210,15 @@ describe("sending while a turn runs", () => {
     expect(rows(state).some(row => /queued: (steer|next turn)/.test(row))).toBe(true);
   });
 
+  test("his own Discord message relayed by a queued notification stays out of the chat, as it does once delivered", () => {
+    const state = running();
+    const relay = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\ncheck the bench\n[msg:5]\n\nAction: answer on Discord.";
+    state.queuedMessages.push({ id: "relay", convId: state.convId!, text: relay, timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
+    const chat = rows(state);
+    expect(chat.some(row => row.includes("check the bench"))).toBe(false);
+    expect(chat.some(row => row.includes("Discord"))).toBe(false);
+  });
+
   test("a steer waiting for the tool boundary is a sent bubble above the Working row, and stays put once delivered", () => {
     // Compare both layouts at the same Working spinner frame.
     setSystemTime(new Date());

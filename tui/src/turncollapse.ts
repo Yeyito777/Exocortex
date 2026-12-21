@@ -67,6 +67,15 @@ export function ownerWords(text: string, automation: UserMessageAutomation | und
 }
 
 /**
+ * A prompt he typed himself (terminal or phone app), as the chat view counts
+ * him: his Discord/WhatsApp messages relayed by a notification are not chat
+ * messages (docs/owner-chat.md), queued or delivered.
+ */
+export function ownerTyped(text: string, automation: UserMessageAutomation | undefined): boolean {
+  return isOwnerPrompt(text, automation ? { automation } : null);
+}
+
+/**
  * The line under a prompt another conversation sent (a parent's delegation or
  * follow-up, a child's `exo queue` report): `⚙ Exo delegation · from 📡
  * paramount`, by the sender's title, else its id.

@@ -42,7 +42,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -61,7 +61,7 @@ export function workingRowVisible(state: RenderState): boolean {
  * takes it (a quiet turn otherwise shows nothing).
  */
 function ownerQueuedHere(state: RenderState): boolean {
-  return state.convId !== null && state.queuedMessages.some(qm => qm.convId === state.convId && ownerWords(qm.text, qm.automation));
+  return state.convId !== null && state.queuedMessages.some(qm => qm.convId === state.convId && ownerTyped(qm.text, qm.automation));
 }
 
 export function compactionSpinnerText(startedAt: number, now = Date.now()): string {
@@ -1349,10 +1349,11 @@ export function buildMessageLines(
   // Queued messages — dimmed user bubbles with timing label (after pendingAI)
   // Folded history hides queued notifications too: only prompts (the owner's own,
   // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
-  // The chat view shows only his own, as sent (docs/owner-chat.md): a plain bubble
+  // The chat view shows only what he typed, as sent (docs/owner-chat.md): a plain bubble
   // right after his last one, above the Working row, where it stays once delivered.
+  // His relayed Discord/WhatsApp messages stay out queued as they do delivered.
   const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
-    ? (!qm.id || !delivered.has(qm.id)) && ownerWords(qm.text, qm.automation)
+    ? (!qm.id || !delivered.has(qm.id)) && ownerTyped(qm.text, qm.automation)
     : !collapse
       || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
       || ownerWords(qm.text, qm.automation);
