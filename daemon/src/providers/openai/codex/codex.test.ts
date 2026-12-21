@@ -8,7 +8,7 @@ import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } fr
 import { getToolDefs } from "../../../tools/registry";
 import type { ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
-import { codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
+import { assertBoundedContextReplay, codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
@@ -16,7 +16,7 @@ import { getMaxContext } from "../../registry";
 import { codexHandlesRequest } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
-import { codexFingerprint, codexHistoryItems, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
+import { codexFingerprint, codexHistoryItems, codexShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
@@ -184,6 +184,80 @@ describe("Codex prompt planning", () => {
     expect(result.kind).toBe("plaintext");
     expect(JSON.stringify(result.messages)).toContain("latest request");
     expect(planCodexPrompt(result.messages, cwd).resume).toBeNull();
+  });
+
+  test("a lost thread recovers from a conversation whose dialogue alone exceeds the ceiling", () => {
+    const limit = 272_000;
+    const model = "gpt-6.3-astra";
+    // The shape of a week-long manager conversation: thousands of rounds, each
+    // with prose, a call and a big result; ~630k tokens of dialogue, millions in all.
+    const messages: ApiMessage[] = [{ role: "user", content: `opening request ${"r".repeat(200_000)}` }];
+    for (let i = 0; i < 1_400; i++) {
+      messages.push(
+        { role: "user", content: `wake ${i} ${"u".repeat(900)}` },
+        { role: "assistant", content: [{ type: "text", text: `progress ${i} ${"p".repeat(900)}` }, { type: "tool_use", name: "read", id: `t${i}`, input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: `t${i}`, content: "o".repeat(12_000) }], providerData: mark("lost", `m${i}`) },
+      );
+    }
+    messages.push({ role: "user", content: "latest request" });
+    const dialogueOnly = messages.filter(m => typeof m.content === "string" || m.content.some(b => b.type === "text"));
+    expect(estimateContextTokens(dialogueOnly, "openai")).toBeGreaterThan(2 * limit);
+
+    const recovery = codexRecoveryInput(messages, estimateContextTokens(messages, "openai"), limit, model);
+    const tokens = estimateContextTokens(recovery, "openai");
+    expect(tokens).toBeLessThan(limit * 1.02);
+    expect(tokens).toBeGreaterThan(limit * 0.8);
+    expect(() => assertBoundedContextReplay(tokens, limit)).not.toThrow();
+    expect(String(recovery[0].content)).toStartWith("opening request");
+    expect(recovery.at(-1)).toEqual(messages.at(-1)!);
+    const text = JSON.stringify(recovery);
+    expect(text).toContain("older messages between the opening request");
+    expect(text).toContain("progress 1399 ");
+    expect(text).not.toContain("progress 3 ");
+    // Dialogue stays in order and every result kept has its call.
+    const seen = [...text.matchAll(/progress (\d+) /g)].map(m => Number(m[1]));
+    expect(seen).toEqual([...seen].sort((a, b) => a - b));
+    const calls = new Set([...text.matchAll(/"id":"(t\d+)"/g)].map(m => m[1]));
+    for (const [, id] of text.matchAll(/"tool_use_id":"(t\d+)"/g)) expect(calls.has(id)).toBe(true);
+
+    // One enormous newest message cannot break the bound either.
+    const huge = [...messages, { role: "user" as const, content: "h".repeat(4_000_000) }];
+    const cut = codexRecoveryInput(huge, estimateContextTokens(huge, "openai"), limit, model);
+    expect(estimateContextTokens(cut, "openai")).toBeLessThan(limit * 1.02);
+    expect(JSON.stringify(cut)).toContain("cut here");
+  });
+
+  test("rewording a tool keeps its threads; a changed schema, instruction or account does not", () => {
+    const tools = getToolDefs(["attach", "exo", "send_user_message"], undefined, "openai");
+    const at = (list: typeof tools, extra: object = {}): ApiMessage[] => [{
+      role: "assistant", content: "done",
+      providerData: { codex: { threadId: "worded", mark: "head", cwd, fingerprint: codexFingerprint("system", list), ...extra } },
+    }];
+    setThreadHead("worded", "head");
+
+    // A mark that carries the shape survives any rewording.
+    const reworded = structuredClone(tools);
+    for (const tool of reworded) tool.description += " Reworded.";
+    (reworded.find(t => t.name === "exo")!.input_schema.properties as Record<string, { description: string }>).status.description = "Other words.";
+    const marked = at(tools, { shape: codexShape("system", tools) });
+    expect(planCodexThread(marked, cwd, "system", reworded).resume?.threadId).toBe("worded");
+    expect(planCodexThread(at(tools), cwd, "system", reworded).resume).toBeNull();
+    expect(planCodexThread(marked, cwd, "changed", tools).resume).toBeNull();
+    expect(planCodexThread(marked, cwd, "system", tools, "chatgpt:two").resume).toBeNull();
+    expect(planCodexThread(marked, cwd, "system", tools.slice(1)).resume).toBeNull();
+    const extended = structuredClone(tools);
+    (extended.find(t => t.name === "exo")!.input_schema.properties as Record<string, unknown>).extra = { type: "string", description: "New." };
+    expect(planCodexThread(marked, cwd, "system", extended).resume).toBeNull();
+    // A parameter called "description" is part of the shape.
+    const named = (key: string) => [{ name: "t", description: "", input_schema: { type: "object", properties: { [key]: { type: "string" } } } }] as unknown as typeof tools;
+    expect(codexShape("system", named("description"))).not.toBe(codexShape("system", named("other")));
+
+    // Dec 21 2026: marks without a shape, whose exo tool named Opus 5.5 as its example.
+    const before = JSON.parse(JSON.stringify(tools).replace("claude-opus-5-6", "claude-opus-5-5")) as typeof tools;
+    expect(before).not.toEqual(tools);
+    const plan = planCodexThread(at(before), cwd, "system", tools);
+    expect(plan.resume?.threadId).toBe("worded");
+    expect(plan.shape).toBe(codexShape("system", tools));
   });
 
   test("recognizes structured and wrapped remote compact overflow errors", () => {

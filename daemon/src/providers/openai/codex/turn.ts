@@ -150,6 +150,7 @@ function scheduleUnload(server: CodexAppServer, threadId: string): void {
 
 interface ThreadChoice {
   fingerprint: string;
+  shape: string;
   threadId: string;
   pending: ApiMessage[];
   mode: "continued" | "forked" | "new thread";
@@ -185,11 +186,12 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const plan = planCodexThread(messages, cwd, system, tools, scope);
   if (plan.resume) {
     const { threadId, fingerprint } = plan.resume;
-    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, pending: plan.pending, mode: "continued" };
+    const { shape } = plan;
+    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, shape, pending: plan.pending, mode: "continued" };
     try {
       await server.request("thread/resume", { threadId, model, ...threadSettings(cwd), excludeTurns: true });
       server.loadedThreads.add(threadId);
-      return { threadId, fingerprint, pending: plan.pending, mode: "continued" };
+      return { threadId, fingerprint, shape, pending: plan.pending, mode: "continued" };
     } catch (error) {
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
@@ -216,7 +218,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
         throw error;
       }
       server.loadedThreads.add(threadId);
-      return { threadId, fingerprint: source.fingerprint, pending: plan.pending, mode: "forked" };
+      return { threadId, fingerprint: source.fingerprint, shape: plan.shape, pending: plan.pending, mode: "forked" };
     } catch (error) {
       log("warn", `codex: forking thread ${source.threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
@@ -238,7 +240,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const threadId = (started.thread as Json | undefined)?.id;
   if (typeof threadId !== "string") throw new Error("Codex started no thread.");
   server.loadedThreads.add(threadId);
-  return { threadId, fingerprint: plan.fingerprint, pending: messages, mode: "new thread" };
+  return { threadId, fingerprint: plan.fingerprint, shape: plan.shape, pending: messages, mode: "new thread" };
 }
 
 async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
@@ -288,7 +290,7 @@ async function runTurn(
   const server = await getCodexServer(auth.auth, auth.refresher);
   if (signal?.aborted) throw createAbortError();
   const choice = await openThread(server, messages, model, cwd, system, tools, auth.threadScope);
-  const { threadId, fingerprint } = choice;
+  const { threadId, fingerprint, shape } = choice;
   clearTimeout(idleTimers.get(threadId));
   const { history, input } = splitCodexPending(choice.pending);
   await injectHistory(server, threadId, history);
@@ -296,7 +298,7 @@ async function runTurn(
 
   const tier = codexServiceTier(options.serviceTier, model);
   const state = createCodexStreamState(callbacks, {
-    cwd, threadId, fingerprint, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
+    cwd, threadId, fingerprint, shape, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
   });
   log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.mode}, pending=${choice.pending.length}, history items=${history.length})`);
 

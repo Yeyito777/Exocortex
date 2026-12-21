@@ -10,5 +10,7 @@ export interface CodexAssistantProviderData {
     cwd: string;
     /** Instructions and host tools the thread was started with (a thread keeps them). */
     fingerprint: string;
+    /** The same without the wording of tool descriptions (codexShape). Absent on marks from before Dec 21 2026. */
+    shape?: string;
   };
 }

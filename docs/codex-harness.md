@@ -65,8 +65,11 @@ app-server protocol changes between them are additive).
 ## What runs where
 
 - **Conversation turns** with tools go to Codex. Each conversation keeps one
-  Codex thread. The next turn continues it while the system prompt, tools, cwd
-  and the transcript up to the last turn are unchanged. After an edit or
+  Codex thread. The next turn continues it while the system prompt, tool names
+  and schemas, cwd and the transcript up to the last turn are unchanged.
+  Rewording a tool description or a parameter's description keeps existing
+  threads (`codexShape`); they go on with the wording they started with.
+  Anything else drops the thread of every OpenAI conversation. After an edit or
   undo, Exocortex forks through the last retained completed turn and checks
   the fork ends there before sending new input. Codex keeps its existing
   checkpoints and applies the selected model's window to the branch. Only
@@ -74,7 +77,9 @@ app-server protocol changes between them are additive).
   chats without saved turn IDs require a unique match on the final answer
   and completion second. If the retained point is inside a turn, the thread
   is unavailable, or its settings are incompatible, Exocortex falls back to
-  a size-checked transcript replay on a new thread.
+  a size-checked transcript replay on a new thread. A transcript over twice the
+  context window is first cut to about one window (`codexRecoveryInput`): the
+  opening request, the newest dialogue, and a verbatim recent suffix.
 - **Exocortex's tools** (Chrono, exo, goals, browsing and the rest) are Codex
   dynamic tools, run by Exocortex as usual. Host tools are capped at 4m50s per
   call, under Codex's 5-minute tool timeout. Chrono, `client_bash` and similar

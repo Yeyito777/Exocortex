@@ -39,6 +39,7 @@ export interface CodexStreamState {
   cwd: string;
   threadId: string;
   fingerprint: string;
+  shape?: string;
   model: string;
   /** API-key ledger account (api-key-usage.ts); null counts nothing. */
   accountKey: string | null;
@@ -85,6 +86,7 @@ export interface CodexStreamStateOptions {
   cwd: string;
   threadId: string;
   fingerprint: string;
+  shape?: string;
   model: string;
   accountKey: string | null;
   billingTier?: CodexBillingTier;
@@ -100,6 +102,7 @@ export function createCodexStreamState(callbacks: StreamCallbacks, options: Code
     cwd: options.cwd,
     threadId: options.threadId,
     fingerprint: options.fingerprint,
+    ...(options.shape ? { shape: options.shape } : {}),
     model: options.model,
     accountKey: options.accountKey,
     billingTier: options.billingTier ?? "standard",
@@ -198,7 +201,7 @@ function resumePoint(state: CodexStreamState): CodexAssistantProviderData {
   const mark = randomUUID();
   state.lastMark = mark;
   setThreadHead(state.threadId, mark);
-  return { codex: { threadId: state.threadId, mark, cwd: state.cwd, fingerprint: state.fingerprint } };
+  return { codex: { threadId: state.threadId, mark, cwd: state.cwd, fingerprint: state.fingerprint, ...(state.shape ? { shape: state.shape } : {}) } };
 }
 
 /** Hand the finished tool round to the agent loop. */

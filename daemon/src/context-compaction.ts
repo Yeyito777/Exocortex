@@ -328,11 +328,29 @@ function replayCeiling(limit?: number | null): number {
   return 2 * (limit != null && limit > 0 ? limit : 160_000);
 }
 
+/** Only the text and images of a message, cut to `tokenBudget`; null when nothing is left. */
+function dialogueWithin(message: ApiMessage, tokenBudget: number): ApiMessage | null {
+  const content = typeof message.content === "string" ? message.content
+    : message.content.filter(block => block.type === "text" || block.type === "image");
+  if (content.length === 0) return null;
+  const dialogue = { ...message, content };
+  if (estimateContextTokens([dialogue], "openai") <= tokenBudget) return dialogue;
+  // Room for the marker. A sliver of a message says too little to keep.
+  const chars = tokenBudget * 4 - 100;
+  if (chars < 400) return null;
+  const text = typeof content === "string" ? content
+    : content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+  return text ? { ...message, content: `${text.slice(0, chars)}\n[… cut here; the full message is in the transcript]` } : null;
+}
+
 /**
  * A long-lived Codex thread can compact many times without shortening the
  * canonical transcript. If that thread is lost, never send the entire archive
- * to either Codex or the summarizer. Keep the dialogue and a recent suffix
- * of complete tool rounds. The ordinary ceiling still applies to this input.
+ * to either Codex or the summarizer. Keep a recent suffix of complete tool
+ * rounds (half a window) and, before it, the dialogue: the opening request and
+ * the newest messages that fit in the other half. The result is at most about
+ * one window however long the conversation is, so it always passes the
+ * ceiling below.
  */
 export function codexRecoveryInput(
   messages: ApiMessage[], projectedTokens: number, limit: number | null, model: ModelId,
@@ -340,7 +358,8 @@ export function codexRecoveryInput(
   if (projectedTokens <= replayCeiling(limit) || !messages.some(m => m.providerData?.codex)
       || hasOpaqueCompactionItem(messages)) return messages;
 
-  let remaining = Math.floor((limit || 160_000) / 2);
+  const half = Math.floor((limit || 160_000) / 2);
+  let remaining = half;
   let start = messages.length;
   while (start > 0) {
     remaining -= estimateContextTokens([messages[start - 1]], "openai");
@@ -349,20 +368,28 @@ export function codexRecoveryInput(
   }
   // Never start the verbatim suffix with a result whose call was removed.
   while (start < messages.length && isToolResultMessage(messages[start])) start++;
-  const dialogue: ApiMessage[] = [];
-  for (const message of messages.slice(0, start)) {
-    if (typeof message.content === "string") {
-      dialogue.push(message);
-      continue;
+
+  const older = messages.slice(0, start);
+  const openingIndex = older.findIndex(isRealUserMessage);
+  const opening = openingIndex < 0 ? null : dialogueWithin(older[openingIndex], Math.floor(half / 8));
+  remaining = half - (opening ? estimateContextTokens([opening], "openai") : 0);
+  const recent: ApiMessage[] = [];
+  let index = older.length - 1;
+  for (; index > openingIndex; index--) {
+    const dialogue = dialogueWithin(older[index], remaining);
+    if (dialogue) {
+      recent.push(dialogue);
+      remaining -= estimateContextTokens([dialogue], "openai");
     }
-    const content = message.content.filter(block => block.type === "text" || block.type === "image");
-    if (content.length) dialogue.push({ ...message, content });
+    if (remaining < 200) break;
   }
   const notice = createModelVisibleSystemNotice(
-    "The previous Codex thread could not supply its compacted context. Earlier tool calls and results are omitted here. The full transcript remains available via exo history. Preserve this limitation in the handoff.",
+    "The previous Codex thread could not supply its compacted context. Earlier tool calls and results are omitted here"
+    + (index > openingIndex ? ", and so are the older messages between the opening request and the recent ones" : "")
+    + ". The full transcript remains available via exo history. Preserve this limitation in the handoff.",
     model, "context_checkpoint",
   );
-  return [...dialogue, notice, ...messages.slice(start)];
+  return [...(opening ? [opening] : []), ...recent.reverse(), notice, ...messages.slice(start)];
 }
 
 /** A safety ceiling, not the normal compaction threshold. Allow estimator

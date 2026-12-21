@@ -103,6 +103,26 @@ export function codexFingerprint(system: string, tools: readonly ToolDef[], scop
   return hash.digest("hex");
 }
 
+/** A tool schema without the prose in it: what a call may contain, not how it is explained. */
+function schemaShape(value: unknown, inProperties = false): unknown {
+  if (Array.isArray(value)) return value.map(item => schemaShape(item));
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value)
+    // Under `properties` a key is a parameter's name, "description" included.
+    .filter(([key, item]) => inProperties || key !== "description" || typeof item !== "string")
+    .map(([key, item]) => [key, schemaShape(item, !inProperties && key === "properties")]));
+}
+
+/**
+ * What must match for a thread to go on: instructions, tool names and
+ * schemas, account. Rewording a tool's description must not cost every
+ * conversation its thread, and with it the context Codex compacted (on Dec 21
+ * 2026 a new model id in an example did); the thread keeps the old wording.
+ */
+export function codexShape(system: string, tools: readonly ToolDef[], scope?: string | null): string {
+  return codexFingerprint(system, tools.map(t => ({ ...t, description: "", input_schema: schemaShape(t.input_schema) as ToolDef["input_schema"] })), scope);
+}
+
 export function planCodexPrompt(messages: ApiMessage[], cwd: string, fingerprint?: string): CodexPromptPlan {
   for (let i = messages.length - 1; i >= 0; i--) {
     const data = messages[i].providerData?.codex;
@@ -144,34 +164,56 @@ function beforeAudioAttachments(tools: readonly ToolDef[]): ToolDef[] {
   });
 }
 
+/** The exo tool's example model id before Opus 5.6 (Dec 21 2026). */
+function beforeOpus56Example(tools: readonly ToolDef[]): ToolDef[] {
+  return editExoArgs(tools, args => {
+    if (args.model?.description) args.model.description = args.model.description.replace("claude-opus-5-6", "claude-opus-5-5");
+  });
+}
+
+/** The delegation menu before the persistent effort. */
+function beforePersistentEffort(tools: readonly ToolDef[]): ToolDef[] {
+  return editExoArgs(tools, args => {
+    if (args.effort?.enum?.at(-1) === "persistent") args.effort.enum.pop();
+  });
+}
+
+type ExoArgs = Record<string, { description?: string; enum?: string[] } | undefined>;
+
+function editExoArgs(tools: readonly ToolDef[], edit: (args: ExoArgs) => void): ToolDef[] {
+  return tools.map(tool => {
+    if (tool.name !== "exo") return tool;
+    const old = structuredClone(tool);
+    const args = (old.input_schema as { properties?: { args?: { properties?: ExoArgs } } }).properties?.args?.properties;
+    if (args) edit(args);
+    return old;
+  });
+}
+
 /**
- * The audio and persistent-effort upgrades can reuse existing Codex threads.
- * They retain the descriptions and delegation menu they started with. Require
- * an exact hash including all other tools, instructions and account scope.
+ * Marks from before `shape` carry only the exact hash. Walk the tool wording
+ * back through its past upgrades, newest first, and look for that hash.
  */
+function matchesPastWording(fingerprint: string, system: string, tools: readonly ToolDef[], scope?: string | null): boolean {
+  let past = [...tools];
+  for (const undo of [beforeOpus56Example, beforeAudioAttachments, beforePersistentEffort]) {
+    past = undo(past);
+    if (fingerprint === codexFingerprint(system, past, scope)) return true;
+  }
+  return false;
+}
+
+/** planCodexPrompt, reusing a thread only if it was started with these instructions, tools and account. */
 export function planCodexThread(
   messages: ApiMessage[], cwd: string, system: string, tools: readonly ToolDef[], scope?: string | null,
-): CodexPromptPlan & { fingerprint: string } {
+): CodexPromptPlan & { fingerprint: string; shape: string } {
   const fingerprint = codexFingerprint(system, tools, scope);
+  const shape = codexShape(system, tools, scope);
   const plan = planCodexPrompt(messages, cwd);
   const source = plan.resume ?? plan.fork?.source;
-  if (!source || source.fingerprint === fingerprint) return { ...plan, fingerprint };
-  const prior = beforeAudioAttachments(tools);
-  if (source.fingerprint === codexFingerprint(system, prior, scope)) return { ...plan, fingerprint };
-  const exo = prior.find(tool => tool.name === "exo");
-  if (exo) {
-    const previous = structuredClone(exo);
-    const schema = previous.input_schema as {
-      properties?: { args?: { properties?: { effort?: { enum?: string[] } } } };
-    };
-    const efforts = schema.properties?.args?.properties?.effort?.enum;
-    if (Array.isArray(efforts) && efforts.at(-1) === "persistent") {
-      efforts.pop();
-      const oldTools = prior.map(tool => tool === exo ? previous : tool);
-      if (source.fingerprint === codexFingerprint(system, oldTools, scope)) return { ...plan, fingerprint };
-    }
-  }
-  return { resume: null, pending: messages, fingerprint };
+  if (!source || source.fingerprint === fingerprint || source.shape === shape
+      || matchesPastWording(source.fingerprint, system, tools, scope)) return { ...plan, fingerprint, shape };
+  return { resume: null, pending: messages, fingerprint, shape };
 }
 
 /**
