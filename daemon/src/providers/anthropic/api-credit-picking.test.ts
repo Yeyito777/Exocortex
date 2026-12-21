@@ -260,7 +260,7 @@ describe("credit routing for conversations", () => {
     const fable = await routeClaudeTurn("conv-fable", null, undefined, null, "conv-fable", "claude-fable-5-2");
     expect(fable.apiCredit).toBeNull();
     expect(fable.fableFallback?.reason).toBe("allowance");
-    expect(claudeTurnModel("claude-fable-5-2" as never, fable)).toBe("claude-opus-5-5");
+    expect(claudeTurnModel("claude-fable-5-2" as never, fable)).toBe("claude-opus-5-6");
     expect(apiCreditSwitchNotice("conv-fable", fable)).toBeNull();
     // Nor does it send anything else there.
     expect((await routeClaudeTurn("conv-opus", null, undefined, null, "conv-opus", "claude-opus-5-5")).apiCredit).toBeNull();
@@ -271,7 +271,7 @@ describe("credit routing for conversations", () => {
     const route = await routeClaudeTurn("conv-fable", null, undefined, null, "conv-fable", "claude-fable-5-2");
     expect(route.apiCredit?.id).toBe(MAX2_KEY);
     expect(route.fableFallback).toEqual({ reason: "api-credits", resetAt: null });
-    expect(claudeTurnModel("claude-fable-5-2" as never, route)).toBe("claude-opus-5-5");
+    expect(claudeTurnModel("claude-fable-5-2" as never, route)).toBe("claude-opus-5-6");
     expect(fableFallbackNotice("conv-fable", route, "claude-fable-5-2", "Opus 5.5")).toBe("On Claude API credits this conversation runs on Opus 5.5, not Fable.");
     // Another model's turn on credits keeps its model.
     const opus = await routeClaudeTurn("conv-opus", null, undefined, null, "conv-opus", "claude-sonnet-5-5");

@@ -283,7 +283,7 @@ describe("Accounts screen data", () => {
 
 describe("a Fable conversation when Fable allowance runs out", () => {
   const FABLE = "claude-fable-5-2";
-  const OPUS = "claude-opus-5-5";
+  const OPUS = "claude-opus-5-6";
 
   /** Plan usage with room, and the Fable allowance at `percent`, resetting in `resetIn` seconds. */
   function reportFable(account: string, weekly: number, percent: number, resetIn = 48 * H, extra: Record<string, unknown> = {}): void {

@@ -102,7 +102,7 @@ export const DEFAULT_PROVIDER_ORDER: readonly ProviderId[] = PROVIDER_IDS;
 /** Preferred default model per provider when the app needs a fallback selection. */
 export const DEFAULT_MODEL_BY_PROVIDER = {
   openai: "gpt-6.2-astra",
-  anthropic: "claude-opus-5-5",
+  anthropic: "claude-opus-5-6",
   gemini: "gemini-4-neon",
   deepseek: "deepseek-v4-pro",
   opencode: "ox-alpha",
@@ -146,7 +146,9 @@ export function supportsImageInputsForModel(
 export const MAX_CONTEXT: Record<string, number> = {
   "claude-fable-5-2": 1_000_000,
   "claude-fable-5-1": 1_000_000,
+  "claude-opus-5-6": 1_000_000,
   "claude-opus-5-5": 1_000_000,
+  "claude-sonnet-5-6": 1_000_000,
   "claude-sonnet-5-5": 1_000_000,
   "claude-haiku-5-5": 1_000_000,
   "gpt-5": 400_000,

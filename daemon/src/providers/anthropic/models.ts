@@ -21,10 +21,12 @@ function claudeModel(id: string): ModelInfo {
 }
 
 export const FALLBACK_ANTHROPIC_MODELS: ModelInfo[] = [
-  claudeModel("claude-opus-5-5"),
+  claudeModel("claude-opus-5-6"),
   claudeModel("claude-fable-5-2"),
-  claudeModel("claude-sonnet-5-5"),
+  claudeModel("claude-sonnet-5-6"),
   claudeModel("claude-haiku-5-5"),
+  claudeModel("claude-opus-5-5"),
+  claudeModel("claude-sonnet-5-5"),
 ];
 
 /** Fable models draw on an allowance of their own (usage.ts): turns on them are routed by it. */
@@ -36,7 +38,7 @@ export function isFableModel(model: string | null | undefined): boolean {
  * The model a Fable conversation's turn runs on while no account has Fable
  * allowance left, and on API credits (which pay Opus prices, not Fable's).
  */
-export const FABLE_FALLBACK_MODEL = "claude-opus-5-5";
+export const FABLE_FALLBACK_MODEL = "claude-opus-5-6";
 
 export async function fetchAnthropicModels(): Promise<ModelInfo[]> {
   return FALLBACK_ANTHROPIC_MODELS;

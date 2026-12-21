@@ -448,7 +448,7 @@ interface AnthropicEntry {
  * https://platform.claude.com/docs/en/about-claude/pricing: input and output
  * per million tokens; cache writes are 1.25× input (5 minutes) and 2× input
  * (1 hour); cache hits are 0.1× input except 0.025× on Fable/Mythos 5.1 and
- * 5.2 and 0.05× on Opus 5.5 and Sonnet 5.5. Fast mode has its own input and
+ * 5.2 and 0.05× on Opus 5.5/5.6 and Sonnet 5.5/5.6 (5.6: checked 2026-12-21, no fast mode). Fast mode has its own input and
  * output rates, and the cache multipliers apply on top of them.
  *
  * Subscription turns are not billed per token; /tokens cost prices them here
@@ -471,9 +471,11 @@ function registerClaude(ids: readonly ModelId[], standard: AnthropicRates, cache
 registerClaude(["claude-fable-5-2", "claude-mythos-5-2"], { input: 8, output: 40 }, 0.025, { fast: { input: 16, output: 80 } });
 registerClaude(["claude-fable-5-1", "claude-mythos-5-1"], { input: 10, output: 50 }, 0.025);
 registerClaude(["claude-fable-5", "claude-mythos-5"], { input: 10, output: 50 }, 0.1);
+registerClaude(["claude-opus-5-6"], { input: 4, output: 20 }, 0.05);
 registerClaude(["claude-opus-5-5"], { input: 4, output: 20 }, 0.05, { fast: { input: 8, output: 40 } });
 registerClaude(["claude-opus-5", "claude-opus-4-8"], { input: 5, output: 25 }, 0.1, { fast: { input: 10, output: 50 } });
 registerClaude(["claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5"], { input: 5, output: 25 }, 0.1);
+registerClaude(["claude-sonnet-5-6"], { input: 2, output: 10 }, 0.05);
 registerClaude(["claude-sonnet-5-5"], { input: 2, output: 10 }, 0.05);
 registerClaude(["claude-sonnet-5"], { input: 2, output: 10 }, 0.1);
 registerClaude(["claude-sonnet-4-6", "claude-sonnet-4-5"], { input: 3, output: 15 }, 0.1);
