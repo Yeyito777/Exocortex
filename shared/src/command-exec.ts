@@ -18,10 +18,12 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { homedir, hostname, userInfo } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { dataDir } from "./paths";
+import { ProcessGroup } from "./process-group";
 import type { ClientExecRequestEvent, ClientExecResultCommand, ClientHostInfo } from "./protocol";
 
 const MAX_CAPTURE_BYTES = 1_000_000;
 const KILL_GRACE_MS = 200;
+const OUTPUT_RELEASE_MS = 300;
 const windows = process.platform === "win32";
 
 /** How often a machine running commands says it is still alive. */
@@ -144,21 +146,34 @@ export function resolveClientCwd(cwd: string | undefined, home = homedir()): str
   }
 }
 
-function killTree(child: ChildProcess): void {
+interface RunningCommand {
+  child: ChildProcess;
+  /** Null on Windows, which has no process groups. */
+  group: ProcessGroup | null;
+}
+
+/** Stop everything a command started, also when only a background job of it is left. */
+function killTree({ child, group }: RunningCommand): void {
   const pid = child.pid;
-  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
-  if (windows) {
+  if (!pid) return;
+  if (group) {
+    group.signal("SIGTERM");
+  } else if (child.exitCode === null && child.signalCode === null) {
     try { spawn("taskkill", ["/T", "/F", "/PID", String(pid)], { stdio: "ignore", windowsHide: true }); } catch { /* already gone */ }
-    return;
   }
-  try { process.kill(-pid, "SIGTERM"); } catch { return; }
   setTimeout(() => {
-    try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
+    group?.signal("SIGKILL");
+    // A process out of reach (it left the group, or outlived its shell on
+    // Windows) can still hold the output pipes; the command must end anyway.
+    setTimeout(() => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }, OUTPUT_RELEASE_MS).unref();
   }, KILL_GRACE_MS).unref();
 }
 
 export class ClientExecutor {
-  private readonly running = new Map<string, ChildProcess>();
+  private readonly running = new Map<string, RunningCommand>();
   private readonly exitHandler = () => this.cancelAll();
   private aliveTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -186,7 +201,8 @@ export class ClientExecutor {
     }
 
     if (this.running.size === 0) process.once("exit", this.exitHandler);
-    this.running.set(request.execId, child);
+    const running: RunningCommand = { child, group: windows || !child.pid ? null : new ProcessGroup(child.pid) };
+    this.running.set(request.execId, running);
     this.reportAlive(request.execId);
     const chunks: Buffer[] = [];
     let captured = 0;
@@ -206,7 +222,7 @@ export class ClientExecutor {
 
     const timer = request.timeoutMs > 0 ? setTimeout(() => {
       timedOut = true;
-      killTree(child);
+      killTree(running);
     }, request.timeoutMs) : undefined;
     timer?.unref();
 
@@ -215,6 +231,7 @@ export class ClientExecutor {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      running.group?.stopWatching();
       this.running.delete(request.execId);
       if (this.running.size === 0) {
         process.off("exit", this.exitHandler);
@@ -235,16 +252,17 @@ export class ClientExecutor {
       // A process that never started emits no close event.
       if (child.pid === undefined) settle(null, null);
     });
+    child.on("exit", () => running.group?.leaderExited());
     child.on("close", (code, signal) => settle(code, signal));
   }
 
   cancel(execId: string): void {
-    const child = this.running.get(execId);
-    if (child) killTree(child);
+    const running = this.running.get(execId);
+    if (running) killTree(running);
   }
 
   cancelAll(): void {
-    for (const child of this.running.values()) killTree(child);
+    for (const running of this.running.values()) killTree(running);
   }
 
   /** Acknowledge a command just started, and keep reporting the running ones. */

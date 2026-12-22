@@ -211,6 +211,47 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     } finally { removeBackgroundTaskRecord(session.recordPath!); }
   });
 
+  test.skipIf(process.platform !== "linux")("a stop kills a worker that ignores SIGTERM and holds neither pipe", async () => {
+    let stopTask: ((suppress: boolean) => boolean) | undefined;
+    const ctx: ToolExecutionContext = { ...context, setBackgroundTaskActive: (_id, active, details) => { if (active) stopTask = details?.stop; } };
+    const dir = await mkdtemp(join(tmpdir(), "codex-stop-"));
+    const pidFile = join(dir, "pid");
+    const initial = JSON.parse((await run(`(trap '' TERM; echo "$BASHPID" > pid; exec sleep 30) >/dev/null 2>&1 & wait`, { workdir: dir, yield_time_ms: 0 }, ctx)).output);
+    let pid = 0;
+    // A killed worker that is not reaped yet doesn't count as running.
+    const running = async () => {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+      return stat !== "" && !stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ");
+    };
+    try {
+      for (let i = 0; i < 300 && !pid; i++) {
+        await Bun.sleep(10);
+        pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
+      }
+      expect(await running()).toBe(true);
+      expect(stopTask?.(false)).toBe(true);
+      await internals.sessions.get(initial.session_id)!.done;
+      for (let i = 0; i < 100 && await running(); i++) await Bun.sleep(10);
+      expect(await running()).toBe(false);
+    } finally {
+      if (pid && await running()) process.kill(pid, "SIGKILL");
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a poll continues exactly where the last one ended after bytes that are not UTF-8", async () => {
+    // Latin-1 bytes, then a character split across the two polls.
+    const first = JSON.parse((await run("printf '\\351\\351\\351\\351\\n\\342\\202'; read -r go; printf '\\254 RESULT=42\\n'", { yield_time_ms: 0 })).output);
+    let output: string = first.output;
+    for (let i = 0; i < 100 && !output.includes("\n"); i++) {
+      output += JSON.parse((await writeStdin.execute({ session_id: first.session_id, yield_time_ms: 50 }, context)).output).output;
+    }
+    expect(output).toBe("\uFFFD\uFFFD\uFFFD\uFFFD\n");
+    const second = JSON.parse((await writeStdin.execute({ session_id: first.session_id, chars: "go\n", yield_time_ms: 10_000 }, context)).output);
+    expect(second.exit_code).toBe(0);
+    expect(second.output).toStartWith("€ RESULT=42\n");
+  });
+
   test("output budget spills without discarding the full captured output", async () => {
     const result = await run("printf '%1000s' x", { max_output_tokens: 20 });
     const body = JSON.parse(result.output);

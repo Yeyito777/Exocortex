@@ -34,6 +34,7 @@
     "./video": "./src/video.ts",
     "./ssh-transport": "./src/ssh-transport.ts",
     "./command-exec": "./src/command-exec.ts",
+    "./process-group": "./src/process-group.ts",
     "./provider-proxy": "./src/provider-proxy.ts",
     "./app-api": "./src/app-api.ts"
   },

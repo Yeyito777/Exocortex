@@ -129,6 +129,16 @@ describe("edit tool", () => {
     expect(readText(filePath)).toBe("keep “𝒙”   \r\nchanged\nkeep\rtail  \r\n");
   });
 
+  test("leaves bytes that are not UTF-8 alone when editing another line", async () => {
+    const filePath = join(tempWorkspace(), "legacy.c");
+    const original = Buffer.from("/* Andr\xe9 Lef\xe8vre */\nint retries = 3;\n", "latin1");
+    writeFileSync(filePath, original);
+    const result = await edit.execute({ path: filePath, edits: [{ oldText: "retries = 3", newText: "retries = 5; // año" }] });
+    expect(result.isError).toBe(false);
+    expect(result.output).toContain("2\tint retries = 5; // año;");
+    expect(readFileSync(filePath)).toEqual(Buffer.concat([original.subarray(0, -"3;\n".length), Buffer.from("5; // año;\n")]));
+  });
+
   test("counts exact occurrences, not normalized lookalikes", async () => {
     const filePath = join(tempWorkspace(), "quotes.txt");
     writeFileSync(filePath, '"hello"\n“hello”\n');

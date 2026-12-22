@@ -111,7 +111,7 @@ describe("backgrounded bash output", () => {
     const path = /Output is being written to: (\S+)/.exec(result.output)?.[1];
     expect(path).toBeDefined();
     let text = "";
-    for (let i = 0; i < 6_000 && !text.includes("[process exited"); i++) {
+    for (let i = 0; i < 6_000 && !text.includes("[process "); i++) {
       await Bun.sleep(10);
       text = existsSync(path!) ? readFileSync(path!, "utf8") : "";
     }
@@ -140,6 +140,11 @@ describe("backgrounded bash output", () => {
     expect(text.startsWith("1\n2\n")).toBe(true);
     expect(text).toContain("\n1000\n");
     expect(text).not.toContain("earlier output dropped");
+  }, 60_000);
+
+  test.skipIf(isWindows)("a command killed by its timeout does not end with a success line", async () => {
+    const { text } = await capture("echo working; sleep 60", { background: true, timeout_seconds: 1 });
+    expect(text).toBe("working\n\n[process terminated by signal SIGTERM]\n");
   }, 60_000);
 
   test.skipIf(isWindows)("foreground output keeps its 1 MB cap", async () => {
