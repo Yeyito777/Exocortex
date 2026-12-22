@@ -20,7 +20,7 @@ import {
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
 import { onBackgroundTaskEnded, setChronoTaskActive, type CompletedConversationTask } from "./conversation-activity";
-import { waitForChronoWaitTarget } from "./chrono-wait-targets";
+import { checkChronoWaitTarget, waitForChronoWaitTarget } from "./chrono-wait-targets";
 import { onConversationRemoved, onConversationRemoving } from "./conversation-lifecycle";
 import { log } from "./log";
 import { evaluateToolCallSafety, formatSafetyBlock } from "./safety";
@@ -1323,8 +1323,17 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
   try {
     // Attaching the result needs the conversation loaded: after a restart it is cold.
     if (convStore.needsAsyncLoad(sleep.conversationId)) await convStore.getAsync(sleep.conversationId);
+    // A wait's target may have finished in time without its subscription seeing
+    // it: a deadline that passed while the daemon was down comes due at boot first.
+    const unresolved = (item: DeferredChronoSleep | undefined) => item?.state === "sleeping" && item.wait?.output === undefined ? item.wait : undefined;
+    const wait = unresolved(deferredSleeps.get(sleep.id));
+    const finished = wait ? await checkChronoWaitTarget(wait.taskId, wait.ownerConversationId).catch(() => null) : null;
     const current = deferredSleeps.get(sleep.id);
     if (!current) return;
+    const stillWaiting = unresolved(current);
+    if (finished && stillWaiting && finished.endedAt <= current.dueAt) {
+      Object.assign(stillWaiting, { output: finished.output, isError: false, endedAt: finished.endedAt });
+    }
     // Task completion may happen before the agent commits the assistant
     // tool_use and closes its provider turn. Do not prune it as an orphan or
     // launch a competing replay during that narrow handoff.

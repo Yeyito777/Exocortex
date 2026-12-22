@@ -419,6 +419,28 @@ describe("Chrono scheduler", () => {
     expect(waitResult(owner).is_error).toBe(false);
   });
 
+  test("a task that finished within max_wait is no timeout when the daemon comes back after it", async () => {
+    const owner = makeConversation("wait-finished-while-down");
+    const startedAt = Date.now() - 660_000;
+    waitCall(owner);
+    setBackgroundTaskActive(owner, "bash:build", true, { title: "build", startedAt });
+    let replays = 0;
+    configureChronoService(null, () => { replays++; });
+    deferChronoSleep({
+      conversationId: owner, toolCallId: "wait-call", startedAt, durationMs: 600_000,
+      wait: { taskId: "bash:build", maxWait: "10m" },
+    });
+    resetConversationActivityForTest();
+    // Boot recovers the finished task before it starts Chrono.
+    recordBackgroundTaskCompletion(owner, {
+      taskId: "bash:build", toolName: "bash", title: "build", startedAt, endedAt: startedAt + 480_000,
+      exitCode: 7, signal: null, outputPath: "/tmp/build.log",
+    });
+    await startChronoService({ deferWaitSubscriptions: true });
+    await waitUntil(() => replays === 1);
+    expect(JSON.parse(waitResult(owner).content)).toMatchObject({ status: "completed", exit_code: 7, output_path: "/tmp/build.log" });
+  });
+
   test("a completion after the safety deadline cannot overwrite a wait timeout", async () => {
     const owner = makeConversation("wait-late-completion");
     waitCall(owner);
