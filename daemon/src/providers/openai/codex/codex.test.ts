@@ -18,7 +18,7 @@ import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, uses
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, codexShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
-import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
+import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
 import { codexEffort, codexServiceTier, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
@@ -47,6 +47,27 @@ function useFakeServer(scenario = "tools"): void {
   requestLog = join(dir, `requests-${Math.random().toString(36).slice(2)}.jsonl`);
   process.env.FAKE_CODEX_SCENARIO = scenario;
   setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } }));
+}
+
+/** An in-process app-server whose one turn sends these notifications. */
+function useScriptedServer(notifications: [method: string, params: Record<string, unknown>][]): void {
+  let listener: CodexThreadListener | null = null;
+  setCodexServerFactoryForTest(() => ({
+    closed: false,
+    rpc: { isClosed: false, pid: 0 },
+    loadedThreads: new Set<string>(),
+    ready: async () => {},
+    close() {},
+    listen(_threadId: string, next: CodexThreadListener) { listener = next; return () => { listener = null; }; },
+    async request(method: string) {
+      if (method === "thread/start") return { thread: { id: "t1" } };
+      if (method !== "turn/start") return {};
+      queueMicrotask(() => {
+        for (const [name, params] of notifications) listener?.onNotification(name, { threadId: "t1", turnId: "turn-1", ...params });
+      });
+      return { turn: { id: "turn-1" } };
+    },
+  }) as unknown as CodexAppServer);
 }
 
 function requests(): { method: string; params: Record<string, unknown> }[] {
@@ -458,6 +479,23 @@ describe("Codex turns on the app-server", () => {
     expect(after.filter(r => r.method === "account/login/start")).toHaveLength(1);
     expect(after.filter(r => r.method === "turn/start").at(-1)?.params.input).toEqual([{ type: "text", text: "again", text_elements: [] }]);
   }, 10_000);
+
+  test("a reply cut off by a dropped stream is not kept beside the one Codex samples again", async () => {
+    useScriptedServer([
+      ["turn/started", { turn: { id: "turn-1" } }],
+      ["item/agentMessage/delta", { itemId: "m0", delta: "Looking." }],
+      ["item/completed", { item: { type: "agentMessage", id: "m0", text: "Looking." } }],
+      ["item/agentMessage/delta", { itemId: "m1", delta: "The answer is fo" }],
+      ["error", { willRetry: true, error: { message: "Reconnecting... 1/5" } }],
+      ["item/agentMessage/delta", { itemId: "m2", delta: "The answer is forty-two." }],
+      ["item/completed", { item: { type: "agentMessage", id: "m2", text: "The answer is forty-two." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const result = await runCodexTurn("conv-drop", [{ role: "user", content: "?" }], "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    // What had finished before the drop stays.
+    expect(result.transcriptMessages?.map(message => message.content)).toEqual([[{ type: "text", text: "Looking." }, { type: "text", text: "The answer is forty-two." }]]);
+    expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
+  });
 
   test("runs on the ChatGPT login's tokens, answers refreshes from Exocortex, and re-signs in across login switches", async () => {
     useFakeServer("refresh");

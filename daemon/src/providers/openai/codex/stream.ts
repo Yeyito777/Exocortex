@@ -169,6 +169,18 @@ function flushPending(state: CodexStreamState): void {
   state.textItem = null;
 }
 
+/**
+ * The model stream dropped and Codex samples the request again: the item cut
+ * off mid-stream comes back whole as a new item, so its partial text is not kept.
+ */
+export function discardUnfinishedText(state: CodexStreamState): void {
+  for (const itemId of [state.thinkingItem, state.textItem]) if (itemId !== null) state.streamed.delete(itemId);
+  state.pendingThinking = "";
+  state.pendingText = "";
+  state.thinkingItem = null;
+  state.textItem = null;
+}
+
 function streamText(state: CodexStreamState, itemId: string, text: string): void {
   if (!text) return;
   if (state.pendingThinking || (state.textItem !== null && state.textItem !== itemId)) flushPending(state);

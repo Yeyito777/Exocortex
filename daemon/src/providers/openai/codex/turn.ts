@@ -23,7 +23,7 @@ import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
 import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
-import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
+import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
 type Json = Record<string, unknown>;
 
@@ -346,6 +346,7 @@ async function runTurn(
         const error = (params.error as Json | undefined) ?? {};
         if (params.willRetry === true) {
           retries += 1;
+          discardUnfinishedText(state);
           callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient" });
         } else {
           lastError = error;
