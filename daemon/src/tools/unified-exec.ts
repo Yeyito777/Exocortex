@@ -157,9 +157,22 @@ async function detach(session: Session, signal?: AbortSignal): Promise<void> {
   }
 }
 
+/**
+ * Decode output up to an incomplete UTF-8 character at its end. `length` is the
+ * bytes decoded, which the text can't tell: a byte that is not UTF-8 becomes
+ * U+FFFD, three bytes long.
+ */
+function decodeOutput(bytes: Buffer): { text: string; length: number } {
+  const text = new TextDecoder().decode(bytes, { stream: true });
+  let length = bytes.length;
+  while (length > bytes.length - 3 && new TextDecoder().decode(bytes.subarray(0, length)) !== text) length--;
+  return { text, length };
+}
+
 async function result(session: Session, startedAt: number, tokens: number): Promise<ToolResult> {
   let output = "";
   let originalBytes = 0;
+  let clipped = false;
   try {
     const file = await open(session.outputPath, "r");
     try {
@@ -168,17 +181,17 @@ async function result(session: Session, startedAt: number, tokens: number): Prom
       // Approximate token budgets deliberately have a hard byte ceiling too.
       const bytes = Buffer.alloc(Math.min(originalBytes, tokens * 4 + 4));
       const { bytesRead } = await file.read(bytes, 0, bytes.length, session.cursor);
-      const decoded = new TextDecoder().decode(bytes.subarray(0, bytesRead), { stream: true });
-      output = safeSlice(decoded, tokens * 4);
+      const decoded = decodeOutput(bytes.subarray(0, bytesRead));
+      output = safeSlice(decoded.text, tokens * 4);
+      clipped = originalBytes > bytesRead || output.length < decoded.text.length;
       // Keep an incomplete UTF-8 tail for the next poll. Budget-clipped output
       // remains available in the output artifact instead of being replayed.
-      session.cursor = originalBytes > bytesRead || output.length < decoded.length
-        ? size : session.cursor + Buffer.byteLength(decoded);
+      session.cursor = clipped ? size : session.cursor + decoded.length;
     } finally { await file.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") session.error = String(error);
   }
-  const truncated = session.truncated || originalBytes > Buffer.byteLength(output);
+  const truncated = session.truncated || clipped;
   return {
     output: JSON.stringify({
       wall_time_seconds: (Date.now() - startedAt) / 1000,

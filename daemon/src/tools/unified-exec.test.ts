@@ -239,6 +239,19 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     }
   });
 
+  test("a poll continues exactly where the last one ended after bytes that are not UTF-8", async () => {
+    // Latin-1 bytes, then a character split across the two polls.
+    const first = JSON.parse((await run("printf '\\351\\351\\351\\351\\n\\342\\202'; read -r go; printf '\\254 RESULT=42\\n'", { yield_time_ms: 0 })).output);
+    let output: string = first.output;
+    for (let i = 0; i < 100 && !output.includes("\n"); i++) {
+      output += JSON.parse((await writeStdin.execute({ session_id: first.session_id, yield_time_ms: 50 }, context)).output).output;
+    }
+    expect(output).toBe("\uFFFD\uFFFD\uFFFD\uFFFD\n");
+    const second = JSON.parse((await writeStdin.execute({ session_id: first.session_id, chars: "go\n", yield_time_ms: 10_000 }, context)).output);
+    expect(second.exit_code).toBe(0);
+    expect(second.output).toStartWith("€ RESULT=42\n");
+  });
+
   test("output budget spills without discarding the full captured output", async () => {
     const result = await run("printf '%1000s' x", { max_output_tokens: 20 });
     const body = JSON.parse(result.output);
