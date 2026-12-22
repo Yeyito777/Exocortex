@@ -20,7 +20,9 @@ import { providerProxyRoute } from "../../../provider-proxy/route";
 import { getVerifiedSession, type VerifiedOpenAISession } from "../auth";
 import type { CodexChatGPTTokens } from "./server";
 import { usesCodexHarness } from "./binary";
-import { runCodexTurn } from "./turn";
+import { shouldRetryOpenAIUsageLimitReset, USAGE_LIMIT_RESET_BUFFER_MS, waitForUsageLimitReset } from "../usage-limit";
+import { usageLimitResetAt } from "../usage";
+import { CodexUsageLimitError, runCodexTurn } from "./turn";
 
 export function codexHandlesRequest(model: ModelId, options: StreamOptions): boolean {
   if (!usesCodexHarness()) return false;
@@ -50,15 +52,42 @@ export async function refreshCodexChatGPTTokens(rejectedAccessToken: string): Pr
   return chatGPTTokens(await getVerifiedSession({ chatgptOnly: true, forceRefresh: true }));
 }
 
+/**
+ * Run a conversation turn on Codex. At the ChatGPT plan's usage limit it waits
+ * for the reset and goes on: the tool rounds done so far are in `messages` (the
+ * agent loop's live array), so the next run continues the thread after them.
+ */
 export async function streamCodexMessage(
   messages: ApiMessage[],
   model: ModelId,
   callbacks: StreamCallbacks,
   options: StreamOptions,
 ): Promise<StreamResult> {
+  while (true) {
+    // Read again after a wait: hours later the login has a new token.
+    const session = await getVerifiedSession();
+    if (options.signal?.aborted) throw createAbortError();
+    try {
+      return await runOnLogin(session, messages, model, callbacks, options);
+    } catch (error) {
+      if (!(error instanceof CodexUsageLimitError) || !shouldRetryOpenAIUsageLimitReset()) throw error;
+      const resetAt = await usageLimitResetAt(session);
+      if (options.signal?.aborted) throw createAbortError();
+      if (resetAt === null) throw error;
+      const resetDelayMs = Math.max(0, resetAt - Date.now()) + USAGE_LIMIT_RESET_BUFFER_MS;
+      await waitForUsageLimitReset({ message: error.message, resetAt, resetDelayMs }, callbacks, options.signal);
+    }
+  }
+}
+
+function runOnLogin(
+  session: VerifiedOpenAISession,
+  messages: ApiMessage[],
+  model: ModelId,
+  callbacks: StreamCallbacks,
+  options: StreamOptions,
+): Promise<StreamResult> {
   const convId = options.tracking!.conversationId!;
-  const session = await getVerifiedSession();
-  if (options.signal?.aborted) throw createAbortError();
   if (session.kind === "api_key") {
     return runCodexTurn(convId, messages, model, callbacks, options, {
       auth: { type: "apiKey", apiKey: session.accessToken }, accountKey: session.accountKey ?? null,

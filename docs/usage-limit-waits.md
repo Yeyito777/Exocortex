@@ -49,7 +49,12 @@ Antigravity CLI, not an error) becomes a `GeminiQuotaError`, and
 `geminiUsageAvailability` holds turns until its reset. See
 [gemini.md](gemini.md#limits).
 
-OpenAI is unchanged: its existing `retryOnUsageLimitReset` opt-in remains.
+OpenAI keeps its own wait (`providers/openai/usage-limit.ts`), on with
+`providers.openai.retryOnUsageLimitReset`: the turn waits for the known reset
+and runs again. The native loop reads the reset from the 429. A Codex turn on
+the ChatGPT login reads it from the plan's usage endpoint, then continues its
+thread after the last finished tool round. With no known reset the turn ends
+with the limit's error.
 Weekly/model-specific resets rely on machine rate-limit metadata; arbitrary
 human-readable dated reset formats are not parsed.
 

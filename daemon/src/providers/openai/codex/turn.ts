@@ -23,7 +23,7 @@ import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
 import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
-import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
+import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
 type Json = Record<string, unknown>;
 
@@ -97,21 +97,29 @@ function dynamicTools(tools: readonly ToolDef[]): Json[] {
   return tools.map(tool => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.input_schema }));
 }
 
+/** The ChatGPT plan is at its usage limit: the turn can go on after the reset (api.ts). */
+export class CodexUsageLimitError extends NonRetryableProviderError {}
+
 /** A Codex turn error as the error Exocortex acts on. */
-export function translateCodexError(error: Json | null | undefined, fallback = "Codex ended the turn with an error."): Error {
-  const message = typeof error?.message === "string" && error.message ? error.message : fallback;
+export function translateCodexError(error: Json | null | undefined, login: CodexAuth["type"] = "apiKey"): Error {
+  const message = typeof error?.message === "string" && error.message ? error.message : "Codex ended the turn with an error.";
   const details = typeof error?.additionalDetails === "string" && error.additionalDetails ? ` (${error.additionalDetails})` : "";
   if (needsHardwareKey(message)) return new NonRetryableProviderError(`Codex: ${message}${details}`);
   const info = error?.codexErrorInfo;
   const kind = typeof info === "string" ? info : info && typeof info === "object" ? Object.keys(info)[0] : null;
   switch (kind) {
     case "unauthorized":
+      if (login === "chatgptAuthTokens") return new AuthError(`The ChatGPT login was rejected by Codex: ${message}. Log in again with \`/login openai\`.`);
       return new AuthError(`The OpenAI API key was rejected by Codex: ${message}. Log in again with \`/login openai key <api-key>\`.`);
     case "usageLimitExceeded":
     case "apiKeySpendLimitExceeded":
     case "projectSpendLimitExceeded":
     case "organizationSpendLimitExceeded":
     case "sessionBudgetExceeded":
+      if (login === "chatgptAuthTokens") {
+        const text = `ChatGPT usage limit reached: ${message}`;
+        return kind === "usageLimitExceeded" ? new CodexUsageLimitError(text) : new NonRetryableProviderError(text);
+      }
       return new NonRetryableProviderError(`OpenAI API quota exhausted for this API key: ${message}`);
     case "contextWindowExceeded":
       return new ContextWindowProviderError(`Codex: ${message}`);
@@ -346,7 +354,8 @@ async function runTurn(
         const error = (params.error as Json | undefined) ?? {};
         if (params.willRetry === true) {
           retries += 1;
-          callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient" });
+          discardUnfinishedText(state);
+          callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient", sameTurn: true });
         } else {
           lastError = error;
         }
@@ -547,7 +556,7 @@ async function runTurn(
     if (outcome.status === "completed") return finishCodexTurn(state, turnId);
     commitInterruptedTurn(state);
     if (outcome.status === "interrupted") throw new Error("Codex interrupted the turn.");
-    throw translateCodexError(outcome.error);
+    throw translateCodexError(outcome.error, auth.auth.type);
   } catch (error) {
     if (!state.done) commitInterruptedTurn(state);
     if (cancelled || signal?.aborted) throw createAbortError();

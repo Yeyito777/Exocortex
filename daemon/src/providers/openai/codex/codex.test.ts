@@ -1,24 +1,26 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SafetyConfig } from "@exocortex/shared/config";
+import { defaultExocortexConfig, writeExocortexConfig, type SafetyConfig } from "@exocortex/shared/config";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
+import { setOpenAIUsageFetchForTest } from "../usage";
 import { getToolDefs } from "../../../tools/registry";
-import type { ToolExecutor } from "../../../agent";
+import { clearProviderAuth, saveProviderAuth } from "../../../store";
+import { runAgentLoop, type ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
 import { assertBoundedContextReplay, codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
 import { getMaxContext } from "../../registry";
-import { codexHandlesRequest } from "./api";
+import { codexHandlesRequest, streamCodexMessage } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, codexShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
-import { CodexAppServer, setCodexServerFactoryForTest } from "./server";
+import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
 import { codexEffort, codexServiceTier, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
@@ -47,6 +49,32 @@ function useFakeServer(scenario = "tools"): void {
   requestLog = join(dir, `requests-${Math.random().toString(36).slice(2)}.jsonl`);
   process.env.FAKE_CODEX_SCENARIO = scenario;
   setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } }));
+}
+
+type Notifications = [method: string, params: Record<string, unknown>][];
+
+/** An in-process app-server whose turns send these notifications, one list per turn. Returns the requests it gets. */
+function useScriptedServer(...turns: Notifications[]): { method: string; params: Record<string, unknown> }[] {
+  const received: { method: string; params: Record<string, unknown> }[] = [];
+  let listener: CodexThreadListener | null = null;
+  setCodexServerFactoryForTest(() => ({
+    closed: false,
+    rpc: { isClosed: false, pid: 0 },
+    loadedThreads: new Set<string>(),
+    ready: async () => {},
+    close() {},
+    listen(_threadId: string, next: CodexThreadListener) { listener = next; return () => { listener = null; }; },
+    async request(method: string, params: Record<string, unknown>) {
+      received.push({ method, params });
+      if (method === "thread/start") return { thread: { id: "t1" } };
+      if (method !== "turn/start") return {};
+      queueMicrotask(() => {
+        for (const [name, params] of turns.shift() ?? []) listener?.onNotification(name, { threadId: "t1", turnId: "turn-1", ...params });
+      });
+      return { turn: { id: "turn-1" } };
+    },
+  }) as unknown as CodexAppServer);
+  return received;
 }
 
 function requests(): { method: string; params: Record<string, unknown> }[] {
@@ -403,6 +431,13 @@ describe("Codex request routing and settings", () => {
     }
     expect(translateCodexError({ message: "bad key", codexErrorInfo: "unauthorized" })).toBeInstanceOf(AuthError);
     expect(translateCodexError({ message: "spent", codexErrorInfo: "apiKeySpendLimitExceeded" })).toBeInstanceOf(NonRetryableProviderError);
+    // The same errors on a ChatGPT login do not talk about an API key.
+    const rejected = translateCodexError({ message: "expired", codexErrorInfo: "unauthorized" }, "chatgptAuthTokens");
+    expect(rejected).toBeInstanceOf(AuthError);
+    expect(rejected.message).toBe("The ChatGPT login was rejected by Codex: expired. Log in again with `/login openai`.");
+    const limited = translateCodexError({ message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" }, "chatgptAuthTokens");
+    expect(limited).toBeInstanceOf(NonRetryableProviderError);
+    expect(limited.message).toBe("ChatGPT usage limit reached: You've hit your usage limit.");
     expect(translateCodexError({ message: "long", codexErrorInfo: "contextWindowExceeded" })).toBeInstanceOf(ContextWindowProviderError);
     expect(classifyNetworkFailure(translateCodexError({ message: "dropped", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }))).toBe("maybe_network");
     expect(classifyNetworkFailure(translateCodexError({ message: "503", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } }))).toBeNull();
@@ -458,6 +493,57 @@ describe("Codex turns on the app-server", () => {
     expect(after.filter(r => r.method === "account/login/start")).toHaveLength(1);
     expect(after.filter(r => r.method === "turn/start").at(-1)?.params.input).toEqual([{ type: "text", text: "again", text_elements: [] }]);
   }, 10_000);
+
+  test("a turn on the ChatGPT login reports that login's errors", async () => {
+    useScriptedServer([["turn/completed", { turn: { id: "turn-1", status: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" } } }]]);
+    const tokens = { accessToken: "at", chatgptAccountId: "acct", chatgptPlanType: null };
+    await expect(runCodexTurn("conv-limit", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd }, {
+      auth: { type: "chatgptAuthTokens", ...tokens }, refresher: async () => tokens, accountKey: null, threadScope: "chatgpt:acct",
+    })).rejects.toThrow("ChatGPT usage limit reached: You've hit your usage limit.");
+  });
+
+  test("a reply cut off by a dropped stream is not kept beside the one Codex samples again", async () => {
+    useScriptedServer([
+      ["turn/started", { turn: { id: "turn-1" } }],
+      ["item/agentMessage/delta", { itemId: "m0", delta: "Looking." }],
+      ["item/completed", { item: { type: "agentMessage", id: "m0", text: "Looking." } }],
+      ["item/agentMessage/delta", { itemId: "m1", delta: "The answer is fo" }],
+      ["error", { willRetry: true, error: { message: "Reconnecting... 1/5" } }],
+      ["item/agentMessage/delta", { itemId: "m2", delta: "The answer is forty-two." }],
+      ["item/completed", { item: { type: "agentMessage", id: "m2", text: "The answer is forty-two." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const result = await runCodexTurn("conv-drop", [{ role: "user", content: "?" }], "gpt-6.2-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    // What had finished before the drop stays.
+    expect(result.transcriptMessages?.map(message => message.content)).toEqual([[{ type: "text", text: "Looking." }, { type: "text", text: "The answer is forty-two." }]]);
+    expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
+  });
+
+  test("a reconnect inside the turn does not count committed rounds' tokens twice", async () => {
+    const usage = (outputTokens: number): [string, Record<string, unknown>] =>
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens } } }];
+    const command = { type: "commandExecution", id: "c1", command: "ls", cwd };
+    useScriptedServer([
+      ["item/started", { item: command }],
+      usage(5_000),
+      ["item/completed", { item: { ...command, status: "completed", aggregatedOutput: "ok", exitCode: 0 } }],
+      ["error", { willRetry: true, error: { message: "Reconnecting... 1/5" } }],
+      ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+      usage(10),
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const noop = () => {};
+    const result = await runAgentLoop([{ role: "user", content: "go" }], "openai", "gpt-6.2-astra", {
+      onBlockStart: noop, onTextChunk: noop, onThinkingChunk: noop, onSignature: noop, onToolCall: noop,
+      onToolResult: noop, onTokensUpdate: noop, onContextUpdate: noop, onHeaders: noop,
+    }, {
+      tools: toolDefs,
+      workingDirectory: cwd,
+      streamMessageFn: (_provider, messages, model, callbacks, options) =>
+        runCodexTurn("conv-tokens", messages, model, callbacks, options ?? {}, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null }),
+    });
+    expect({ tokens: result.tokens, lastOutputTokens: result.lastOutputTokens }).toEqual({ tokens: 5_010, lastOutputTokens: 10 });
+  });
 
   test("runs on the ChatGPT login's tokens, answers refreshes from Exocortex, and re-signs in across login switches", async () => {
     useFakeServer("refresh");
@@ -782,4 +868,123 @@ describe("Codex turns on the app-server", () => {
     }), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toBeInstanceOf(AuthError);
     expect(retries).toEqual(["stream disconnected, retrying 1/5"]);
   }, 10_000);
+});
+
+describe("a Codex turn at the ChatGPT plan's usage limit", () => {
+  const HOUR = 3_600_000;
+  const cwd = "/work";
+  const command = { type: "commandExecution", id: "c1", command: "ls", cwd };
+  const usage = (outputTokens: number): Notifications[number] =>
+    ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens } } }];
+  /** A command finishes, then the next model request is refused. */
+  const limited: Notifications = [
+    ["item/started", { item: command }],
+    usage(50),
+    ["item/completed", { item: { ...command, status: "completed", aggregatedOutput: "ok", exitCode: 0 } }],
+    ["turn/completed", { turn: { id: "turn-1", status: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" } } }],
+  ];
+  const answered: Notifications = [
+    ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+    usage(7),
+    ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+  ];
+  const realFetch = globalThis.fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  /** Ends the wait for the reset, which is hours away. */
+  let reachReset: (() => void) | null = null;
+
+  beforeEach(() => {
+    reachReset = null;
+    writeExocortexConfig({ ...defaultExocortexConfig(), providers: { openai: { retryOnUsageLimitReset: true } } });
+    saveProviderAuth("openai", {
+      tokens: { accessToken: "at", refreshToken: null, expiresAt: Date.now() + 24 * HOUR, scopes: [], subscriptionType: "pro", rateLimitTier: null },
+      profile: null, updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct", idToken: null,
+    });
+    globalThis.fetch = (async () => new Response("{}")) as unknown as typeof fetch;
+    globalThis.setTimeout = ((run: () => void, ms?: number, ...args: unknown[]) => {
+      if (ms === undefined || Math.abs(ms - 3 * HOUR) > 60_000) return realSetTimeout(run, ms, ...args as []);
+      reachReset = run;
+      return realSetTimeout(() => {}, 0);
+    }) as unknown as typeof setTimeout;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+    setOpenAIUsageFetchForTest(null);
+    clearProviderAuth("openai");
+    writeExocortexConfig(defaultExocortexConfig());
+  });
+
+  /** The 5-hour window is used up until 3 hours from now; the weekly one is not. */
+  function planUsage(fiveHourPercent = 100): number {
+    const resetAt = Date.now() + 3 * HOUR;
+    setOpenAIUsageFetchForTest(async () => Response.json({ rate_limit: {
+      primary_window: { used_percent: fiveHourPercent, limit_window_seconds: 18_000, reset_at: resetAt },
+      secondary_window: { used_percent: 40, limit_window_seconds: 604_800, reset_at: resetAt + 48 * HOUR },
+    } }));
+    return resetAt;
+  }
+
+  function run(signal?: AbortSignal) {
+    const events: unknown[] = [];
+    const noop = () => {};
+    const result = runAgentLoop([{ role: "user", content: "go" }], "openai", "gpt-6.3-astra", {
+      onBlockStart: noop, onTextChunk: noop, onThinkingChunk: noop, onSignature: noop, onToolCall: noop,
+      onToolResult: noop, onTokensUpdate: noop, onContextUpdate: noop, onHeaders: noop,
+      onRetry: (_attempt, _max, message, _delay, metadata) => events.push([message, metadata]),
+      onRetryWaitStart: () => events.push("wait"),
+      onRetryWaitEnd: () => events.push("resume"),
+    }, {
+      tools: toolDefs, workingDirectory: cwd, signal,
+      tracking: { source: "conversation", conversationId: "conv-plan-limit" },
+      streamMessageFn: (_provider, messages, model, callbacks, options) => streamCodexMessage(messages, model, callbacks, options ?? {}),
+    });
+    result.catch(() => {});
+    return { events, result };
+  }
+  const waiting = async () => { while (!reachReset) await Bun.sleep(1); };
+
+  test("waits for the reset, then goes on after the finished tool round", async () => {
+    const resetAt = planUsage();
+    const received = useScriptedServer(limited, answered);
+    const { events, result } = run();
+    await waiting();
+    const notice = ["OpenAI usage limit reached", { kind: "usage_limit_reset", resetAt }];
+    expect(events).toEqual([notice, "wait"]);
+    expect(received.filter(request => request.method === "turn/start")).toHaveLength(1);
+    reachReset!();
+    const { newMessages, tokens } = await result;
+    expect(events).toEqual([notice, "wait", "resume"]);
+    // One thread, continued: the prompt is not sent again.
+    expect(received.filter(request => request.method === "thread/start")).toHaveLength(1);
+    const [, second] = received.filter(request => request.method === "turn/start");
+    expect(second.params).toMatchObject({ threadId: "t1", input: [{ type: "text", text: expect.stringContaining("Continue where you left off") }] });
+    expect(newMessages.map(message => message.content)).toMatchObject([
+      [{ type: "tool_use", id: "c1" }], [{ type: "tool_result", tool_use_id: "c1", content: "ok" }], [{ type: "text", text: "Done." }],
+    ]);
+    expect(tokens).toBe(57);
+  });
+
+  test("Stop ends the wait", async () => {
+    planUsage();
+    const received = useScriptedServer(limited, answered);
+    const stop = new AbortController();
+    const { events, result } = run(stop.signal);
+    await waiting();
+    stop.abort();
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(events.at(-1)).toBe("resume");
+    expect(received.filter(request => request.method === "turn/start")).toHaveLength(1);
+  });
+
+  test("without a known reset, or with waiting turned off, the turn ends with the limit's error", async () => {
+    planUsage(80);
+    useScriptedServer(limited);
+    await expect(run().result).rejects.toThrow("ChatGPT usage limit reached: You've hit your usage limit.");
+    planUsage();
+    writeExocortexConfig(defaultExocortexConfig());
+    useScriptedServer(limited);
+    await expect(run().result).rejects.toThrow("ChatGPT usage limit reached");
+    expect(reachReset).toBeNull();
+  });
 });

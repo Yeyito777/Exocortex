@@ -25,6 +25,8 @@ interface OpenAIReadState {
   stopReason: string;
   compactionDoneCount: number;
   responseCompleted: boolean;
+  /** The model declined: the reply's text is its refusal, not an answer. */
+  refused: boolean;
   toolCalls: ApiToolCall[];
   toolCallsByOutputIndex: Map<number, ApiToolCall>;
   textStarted: Set<string>;
@@ -48,6 +50,7 @@ function createReadState(canonicalDeltasForTest = false): OpenAIReadState {
     stopReason: "",
     compactionDoneCount: 0,
     responseCompleted: false,
+    refused: false,
     toolCalls: [],
     toolCallsByOutputIndex: new Map<number, ApiToolCall>(),
     textStarted: new Set<string>(),
@@ -178,10 +181,11 @@ function handleCompletedMessageItem(state: OpenAIReadState, item: Record<string,
   const textParts = [...(state.textStates.get(outputIndex) ?? [])];
   for (const [contentIndex, rawPart] of content.entries()) {
     if (!rawPart || typeof rawPart !== "object") continue;
-    const part = rawPart as { type?: string; text?: string };
-    if (part.type !== "output_text") continue;
+    const part = rawPart as { type?: string; text?: string; refusal?: string };
+    if (part.type !== "output_text" && part.type !== "refusal") continue;
+    if (part.type === "refusal") state.refused = true;
     ensureTextContentSlot(textParts, contentIndex);
-    textParts[contentIndex] = part.text ?? "";
+    textParts[contentIndex] = (part.type === "refusal" ? part.refusal : part.text) ?? "";
   }
 
   if (joinedTextContent(textParts).length === 0) return;
@@ -441,6 +445,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
       break;
     }
 
+    case "response.refusal.delta":
     case "response.output_text.delta": {
       const outputIndex = resolveTextOutputIndex(state, event);
       const delta = String(event.delta ?? "");
@@ -464,11 +469,12 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
       break;
     }
 
+    case "response.refusal.done":
     case "response.output_text.done": {
       const outputIndex = resolveTextOutputIndex(state, event);
       if (outputIndex == null) break;
       updateBlocks(state, cb, () => {
-        setTextContent(state, outputIndex, resolveTextContentIndex(event), String(event.text ?? ""));
+        setTextContent(state, outputIndex, resolveTextContentIndex(event), String(event.text ?? event.refusal ?? ""));
       });
       break;
     }
@@ -584,6 +590,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
           id: toolState?.id || String(item.call_id ?? ""),
           name: toolState?.name || String(item.name ?? ""),
           input,
+          ...(item.status === "incomplete" ? { incomplete: true as const } : {}),
         };
         state.toolCalls.push(toolCall);
         state.toolCallsByOutputIndex.set(outputIndex, toolCall);
@@ -648,6 +655,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
                 id: String(item.call_id ?? ""),
                 name: String(item.name ?? ""),
                 input,
+                ...(item.status === "incomplete" ? { incomplete: true as const } : {}),
               };
               state.toolCalls.push(toolCall);
               state.toolCallsByOutputIndex.set(outputIndex, toolCall);
@@ -660,7 +668,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
         }
       });
       state.stopReason = event.type === "response.completed"
-        ? (state.toolCalls.length > 0 ? "tool_use" : "stop")
+        ? (state.toolCalls.length > 0 ? "tool_use" : state.refused ? "refusal" : "stop")
         : String(response?.incomplete_details?.reason ?? "incomplete");
       state.responseCompleted = event.type === "response.completed";
       break;

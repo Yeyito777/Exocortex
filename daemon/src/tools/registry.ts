@@ -319,6 +319,16 @@ async function executeSingleTool(
     ? { ...toolContext, toolCallId: call.id, canDeferToolResult }
     : { toolCallId: call.id, canDeferToolResult };
 
+  // Answered rather than dropped, so the model can send it again.
+  if (call.incomplete) {
+    return {
+      toolCallId: call.id,
+      toolName: call.name,
+      output: "Not run: the response reached its limit before this call's input was complete. Send the call again, in smaller parts if its input is long.",
+      isError: true,
+    };
+  }
+
   if (allowedTools && !allowedTools.has(call.name)) {
     return {
       toolCallId: call.id,
