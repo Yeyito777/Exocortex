@@ -4,7 +4,8 @@ import { load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { streamMessage } from "./api";
-import { chronoInternalsForTest, configureChronoService, listDeferredChronoSleeps, startChronoService } from "./chrono-service";
+import { chronoInternalsForTest, configureChronoService, listDeferredChronoSleeps, startChronoService, stopChronoService } from "./chrono-service";
+import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { createHandler } from "./handler";
 import { USER_MESSAGE_AUTOMATION_KINDS, createStoredUserMessage } from "./messages";
 import { setBackgroundTaskActive } from "./conversation-activity";
@@ -2985,5 +2986,55 @@ describe("turns the daemon starts by itself, through the real handler", () => {
     await until(() => calls === 3 && !isStreaming(convId));
     expect(get(convId)!.goal?.status).toBe("complete");
     expect(listDeferredChronoSleeps(convId)).toEqual([]);
+  });
+
+  /** A conversation suspended in a ten-minute sleep. */
+  const suspended = async (label: string) => {
+    const convId = id(label);
+    create(convId, "openai", "gpt-5.6-sol", label);
+    answer = call => call === 1 ? sleeps : undefined;
+    expect(await orchestrateSendMessage(daemon as never, null, undefined, convId, "watch the build", Date.now(), callbacks(streamMessage)))
+      .toMatchObject({ suspended: true });
+    return { convId, dueAt: listDeferredChronoSleeps(convId)[0]!.dueAt };
+  };
+  const refused = async (convId: string, dueAt: number) => {
+    await chronoInternalsForTest.processPendingAndDue(dueAt + 1);
+    await until(() => listDeferredChronoSleeps(convId)[0]?.retryAt !== undefined);
+    expect(calls).toBe(1);
+  };
+
+  test("a sleep that ends while the daemon restarts resumes in the next daemon", async () => {
+    const { convId, dueAt } = await suspended("sleep-ends-in-restart");
+    beginDaemonShutdown("restart");
+    try {
+      await refused(convId, dueAt);
+      stopChronoService();
+    } finally {
+      resetDaemonShutdownModeForTest();
+    }
+    await startChronoService();
+    await chronoInternalsForTest.processPendingAndDue(Date.now() + 6_000);
+    await until(() => calls === 2 && listDeferredChronoSleeps(convId).length === 0);
+  });
+
+  test("a sleep that ends while logged out resumes after login", async () => {
+    const { convId, dueAt } = await suspended("sleep-ends-logged-out");
+    logout();
+    await refused(convId, dueAt);
+    login();
+    await chronoInternalsForTest.processPendingAndDue(Date.now() + 6_000);
+    await until(() => calls === 2 && listDeferredChronoSleeps(convId).length === 0);
+  });
+
+  test("a message sent before a refused sleep's retry resumes the turn itself, once", async () => {
+    const { convId, dueAt } = await suspended("sleep-refused-then-message");
+    logout();
+    await refused(convId, dueAt);
+    login();
+    await orchestrateSendMessage(daemon as never, null, undefined, convId, "how is it going?", Date.now(), callbacks(streamMessage));
+    expect(listDeferredChronoSleeps(convId)).toEqual([]);
+    await chronoInternalsForTest.processPendingAndDue(Date.now() + 6_000);
+    await Bun.sleep(20);
+    expect(calls).toBe(2);
   });
 });

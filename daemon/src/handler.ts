@@ -228,6 +228,14 @@ export function cliDelegationAutomation(
   return { kind: "exo_send", ...(sourceId ? { sourceId } : {}) };
 }
 
+/** Why a turn could not start yet, as opposed to never: whoever asked for it keeps it and tries again. */
+function isRetryableRefusal(error: string): boolean {
+  return error.includes("Not authenticated")
+    || error.includes("Already streaming")
+    || error.includes("shutting down")
+    || error.includes("account authentication");
+}
+
 export function createHandler(server: DaemonServer, options: HandlerOptions = {}): DaemonCommandHandler {
   const lifecycle = options;
   // A client gone is a terminal the owner is no longer at (owner-chat.ts).
@@ -407,8 +415,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Chrono owns a durable replay, but it does not own an unrelated active
       // detached-send notification. A lost admission must remain retryable;
       // settling by child id here would falsely report that active send failed.
-      if (!outcome.ok && outcome.error === "Already streaming") {
-        throw new Error(`Deferred Chrono sleep replay for ${sleep.conversationId} lost turn admission`);
+      // A turn that ran settled its own notices; its errors are never refusals.
+      if (!outcome.ok && !outcome.notificationsSettled && isRetryableRefusal(outcome.error ?? "")) {
+        throw new Error(`Deferred Chrono sleep replay for ${sleep.conversationId} lost turn admission: ${outcome.error}`);
       }
       if (!outcome.suspended) notificationRuntime.complete(sleep.conversationId, outcome);
     },
@@ -1896,11 +1905,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // retrying forever and blocking FIFO progress.
       if (!outcome.ok && convStore.getQueuedMessageById(entry.id)) {
         const error = outcome.error ?? "unknown error";
-        const retryable = error.includes("Not authenticated")
-          || error.includes("Already streaming")
-          || error.includes("shutting down")
-          || error.includes("account authentication");
-        if (retryable) {
+        if (isRetryableRefusal(error)) {
           // Authentication/account mutation is recoverable user state. Keep the
           // durable queue entry and retry at a low cadence instead of dropping
           // accepted intent or hot-looping while no client is connected.

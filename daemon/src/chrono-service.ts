@@ -884,13 +884,22 @@ export function interruptDeferredChronoSleep(
     prepareDeferredSleepResume(stopped, "user_stop", stopped.resumedAt ?? resumedAt);
     completeDeferredChronoSleepResume(stopped.id);
   }
-  // A sleep an earlier user turn already ended, whose turn then never started,
-  // is waiting for its 30 s retry replay. This turn is that replay: owning the
-  // record lets its finalizer retire it instead of chrono replaying again.
+  // A sleep that already ended, whose turn then never started (an earlier user
+  // turn's preflight, or a replay refused while logged out), is waiting for its
+  // retry replay. This turn is that replay: owning the record lets its
+  // finalizer retire it instead of chrono replaying again.
   const pendingRetry = [...deferredSleeps.values()].find((candidate) =>
     candidate.conversationId === conversationId && candidate.state === "resuming"
-    && candidate.resumeReason === "user_message" && conversationHasSleepToolResult(candidate));
-  if (pendingRetry) return structuredClone(pendingRetry);
+    && conversationHasSleepToolResult(candidate));
+  if (pendingRetry) {
+    if (pendingRetry.resumeReason !== "user_message") {
+      pendingRetry.resumeReason = "user_message";
+      pendingRetry.retryAt = resumedAt + 30_000;
+      persist();
+      armTimer();
+    }
+    return structuredClone(pendingRetry);
+  }
   for (const sleep of [...deferredSleeps.values()]
     .filter((candidate) => candidate.conversationId === conversationId && candidate.state === "sleeping")
     .sort((a, b) => a.startedAt - b.startedAt)) {
