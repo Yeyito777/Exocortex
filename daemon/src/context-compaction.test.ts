@@ -811,6 +811,26 @@ describe("automatic context compaction state", () => {
     expect(String(result.messages.at(-1)?.content)).toContain("LATE_REQUIRED_MARKER");
   });
 
+  test("segmented compaction leaves out another family's thinking and keeps the model's own", async () => {
+    const requests: string[] = [];
+    const fakeStream: typeof streamMessage = async (_provider, requestMessages) => {
+      requests.push(JSON.stringify(requestMessages));
+      return { text: "checkpoint", thinking: "", stopReason: "stop", blocks: [], toolCalls: [] };
+    };
+    const thought = (thinking: string, text: string, extra: Pick<StoredMessage, "providerData">) =>
+      ({ role: "assistant" as const, content: [{ type: "thinking" as const, thinking, signature: "" }, { type: "text" as const, text }], ...extra });
+    await compactContextMessages([
+      { role: "user", content: `question ${"a".repeat(60_000)}` },
+      thought("GEMINI_THOUGHT", "GEMINI_ANSWER", { providerData: { gemini: { sessionId: "s", mark: "m", cwd: "/work" } } }),
+      thought("OWN_THOUGHT", "OWN_ANSWER", {}),
+      { role: "user", content: "continue" },
+    ], { provider: "deepseek", model: "deepseek-v4-pro", contextLimit: 10_000, reason: "pre_turn", streamMessageFn: fakeStream });
+    const sent = requests.join("\n");
+    expect(requests.length).toBeGreaterThan(1);
+    for (const kept of ["GEMINI_ANSWER", "OWN_ANSWER", "OWN_THOUGHT"]) expect(sent).toContain(kept);
+    expect(sent).not.toContain("GEMINI_THOUGHT");
+  });
+
   test("adaptively resegments when the provider rejects a high-density summary input", async () => {
     let calls = 0;
     const fakeStream: typeof streamMessage = async (_provider, requestMessages) => {

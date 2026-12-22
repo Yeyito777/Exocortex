@@ -20,6 +20,7 @@ import {
 import { contextMessageChars } from "./context-token-attribution";
 import type { ProviderTurnSession, ServiceTier, StreamCallbacks, StreamOptions, StreamRequestBudget, StreamResult } from "./providers/types";
 import { isNonRetryableProviderError, isContextWindowProviderError } from "./providers/errors";
+import { assistantProvider } from "./providers/handoff";
 import { getMaxContext } from "./providers/registry";
 import { assertCanonicalMessage, isArchivedMessage, archiveWindow } from "./conversation-window";
 
@@ -630,15 +631,20 @@ function summarySafeUnknown(value: unknown): unknown {
   return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, summarySafeUnknown(item)]));
 }
 
-function serializeMessagesForHierarchicalSummary(messages: ApiMessage[]): string[] {
+function serializeMessagesForHierarchicalSummary(messages: ApiMessage[], provider: ProviderId): string[] {
   return messages.map((message, index) => {
+    // Another family's thinking never leaves it (docs/model-switching.md).
+    const writer = assistantProvider(message);
+    const content = writer !== null && writer !== provider && Array.isArray(message.content)
+      ? message.content.filter(block => block.type !== "thinking")
+      : message.content;
     const reasoningSummaries = message.providerData?.openai?.reasoningItems
       ?.flatMap((item) => item.summaries ?? [])
       .filter(Boolean);
     return JSON.stringify({
       sequence: index + 1,
       role: message.role,
-      content: summarySafeUnknown(message.content),
+      content: summarySafeUnknown(content),
       ...(reasoningSummaries?.length ? { provider_reasoning_summaries: reasoningSummaries } : {}),
       ...(message.metadata?.system ? { model_visible_system_notice: true, kind: message.metadata.kind } : {}),
     });
@@ -791,7 +797,7 @@ async function createFaithfulPlaintextSummary(
   // checkpoint (retainRecentUserMessages).
 
   const maxSegmentChars = Math.max(8_000, (budget - promptTokens - 1_000) * 4);
-  const segments = packSummaryUnits(serializeMessagesForHierarchicalSummary(messages), maxSegmentChars);
+  const segments = packSummaryUnits(serializeMessagesForHierarchicalSummary(messages, options.provider), maxSegmentChars);
   const summaries: string[] = [];
   for (let index = 0; index < segments.length; index++) {
     summaries.push(await summarizeTextAdaptively(
