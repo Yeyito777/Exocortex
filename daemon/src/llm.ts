@@ -41,6 +41,8 @@ export interface CompleteOptions {
 
 export interface CompleteResult {
   text: string;
+  /** The model declined: `text` is its refusal, not what was asked for. */
+  refused?: true;
   inputTokens?: number;
   outputTokens?: number;
 }
@@ -112,6 +114,7 @@ export async function complete(
 
   return {
     text: result.text,
+    ...(result.stopReason === "refusal" ? { refused: true as const } : {}),
     inputTokens: result.inputTokens,
     outputTokens: result.outputTokens,
   };

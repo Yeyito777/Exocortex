@@ -1,5 +1,9 @@
-import { describe, expect, test } from "bun:test";
-import { sanitizeGeneratedTitle, titleModelForProvider } from "./titlegen";
+import { afterEach, describe, expect, test } from "bun:test";
+import * as convStore from "./conversations";
+import "./providers/catalog";
+import { clearOpenAIApiKey, saveOpenAIApiKey } from "./providers/openai/api-key";
+import type { DaemonServer } from "./server";
+import { PENDING_TITLE, sanitizeGeneratedTitle, startTitleGeneration, titleModelForProvider } from "./titlegen";
 
 describe("titleModelForProvider", () => {
   test("uses GPT-6 Luna for OpenAI titles, not the unsupported mini model", () => {
@@ -22,4 +26,32 @@ describe("sanitizeGeneratedTitle", () => {
   test("strips sentence punctuation periods and quotes", () => {
     expect(sanitizeGeneratedTitle('"context tool."')).toBe("context tool");
   });
+});
+
+describe("startTitleGeneration", () => {
+  const originalFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    clearOpenAIApiKey();
+  });
+
+  for (const [convId, what, part, title] of [
+    ["titlegen-title", "a title", { type: "output_text", text: "Berlin airbnb" }, "berlin airbnb"],
+    ["titlegen-refusal", "a refusal, which never becomes the title", { type: "refusal", refusal: "I'm sorry, I can't help with that." }, "old title"],
+  ] as const) {
+    test(`the model answers with ${what}`, async () => {
+      saveOpenAIApiKey("sk-test-titlegen", ["gpt-6-luna"]);
+      const item = { type: "message", id: "msg_1", content: [part] };
+      const events = [{ type: "response.created", response: { id: "r" } }, { type: "response.completed", response: { id: "r", output: [item] } }];
+      // An API-key request is plain HTTPS.
+      globalThis.fetch = (async () => new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""))) as unknown as typeof fetch;
+      convStore.create(convId, "openai", "gpt-6.3-astra", "old title");
+      convStore.get(convId)!.messages.push({ role: "user", content: "find me a place in berlin", metadata: null });
+      const server = new Proxy({}, { get: () => () => false }) as DaemonServer;
+      expect(startTitleGeneration(server, convId, { force: true })).toBe(true);
+      const deadline = Date.now() + 3_000;
+      while (convStore.get(convId)!.title === PENDING_TITLE && Date.now() < deadline) await Bun.sleep(5);
+      expect(convStore.get(convId)!.title).toBe(title);
+    });
+  }
 });

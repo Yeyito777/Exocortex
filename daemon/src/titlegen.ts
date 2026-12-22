@@ -129,7 +129,7 @@ export function startTitleGeneration(server: DaemonServer, convId: string, optio
     tracking: { source: "title_generation", conversationId: convId },
   })
     .then((result) => {
-      let title = sanitizeGeneratedTitle(result.text);
+      let title = result.refused ? "" : sanitizeGeneratedTitle(result.text);
       if (!title) title = previousStableTitle || pendingTitle;
       if (markPrefix && !title.startsWith(markPrefix + " ")) title = `${markPrefix} ${title}`;
       broadcastTitle(server, convId, title, "generated title");
