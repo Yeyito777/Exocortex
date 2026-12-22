@@ -65,7 +65,7 @@ describe("minimal native exo", () => {
     expect(exo.summarize!({ message: { conversation: "c1", text: "status update" } }).detail).toBe("message: c1: status update");
     expect(exo.summarize!({ status: "c1" }).detail).toBe("status: c1");
     expect(Object.keys(properties.args.properties)).toEqual(["detach", "model", "effort", "folder", "title"]);
-    expect(properties.args.properties.model.description).toContain("claude-opus-5-5");
+    expect(properties.args.properties.model.description).toContain("claude-opus-5-6");
     expect(properties.args.properties.effort.enum).toContain("xhigh");
     expect(exo.systemHint).toContain("Do the user's task yourself by default");
     expect(exo.systemHint).toContain("when you are a manager conversation coordinating several streams of work");
@@ -145,8 +145,8 @@ describe("minimal native exo", () => {
     expect(opus.subagentMaxDepth).toBe(1);
     const sonnet = await spawn(h.runtime, claudeParent.id, { model: "sonnet", effort: "medium" });
     expect([sonnet.model, sonnet.effort]).toEqual([latestClaudeModel("sonnet", claude)!, "medium"]);
-    const exact = await spawn(h.runtime, parent().id, { model: "claude-opus-5-5", effort: "max" });
-    expect([exact.provider, exact.model, exact.effort]).toEqual(["anthropic", "claude-opus-5-5", "max"]);
+    const exact = await spawn(h.runtime, parent().id, { model: "claude-opus-5-6", effort: "max" });
+    expect([exact.provider, exact.model, exact.effort]).toEqual(["anthropic", "claude-opus-5-6", "max"]);
     const sol = await spawn(h.runtime, claudeParent.id, { model: "sol fast" });
     expect([sol.provider, sol.model, sol.fastMode]).toEqual(["openai", latestSizeModel("sol", openai)!, true]);
     const response = await h.runtime.execute({ subagent: "Inspect", args: { model: "opus" } }, claudeParent.id);
