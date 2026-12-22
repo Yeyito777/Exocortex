@@ -1119,6 +1119,13 @@ export function listChronoSchedules(ownerConversationId?: string): ChronoSchedul
     .map(schedule => structuredClone(schedule));
 }
 
+/** Schedules whose wake fired into this conversation's queue and still waits there; a one-shot's is no longer listed. */
+export function queuedChronoWakeScheduleIds(conversationId: string): string[] {
+  return convStore.listInternalQueuedMessages().flatMap(entry => entry.convId === conversationId
+    && (entry.automation?.kind === "chrono_wake" || entry.automation?.kind === "chrono_hard_wake")
+    && entry.automation.sourceId ? [entry.automation.sourceId] : []);
+}
+
 export function cancelChronoSchedule(id: string, ownerConversationId?: string): { cancelled?: { id: string; title: string }; error?: string } {
   const foundSchedule = schedules.get(id);
   const schedule = foundSchedule && (!ownerConversationId || foundSchedule.ownerConversationId === ownerConversationId)
@@ -1135,7 +1142,7 @@ export function cancelChronoSchedule(id: string, ownerConversationId?: string): 
   if (!schedule && occurrences.length === 0 && queuedWakes.length === 0) return { error: `Chrono schedule not found: ${id}` };
   if (queuedWakes.length > 0) convStore.removeQueuedMessagesById(queuedWakes.map(entry => entry.id));
   if (!schedule && occurrences.length === 0) {
-    return { cancelled: { id, title: queuedWakes[0]!.text.split("\n")[0]!.slice(0, 80) || id } };
+    return { cancelled: { id, title: defaultChronoTitle({ message: queuedWakes[0]!.text.replace(/^\[chrono [^\n]*\n/, "") }) } };
   }
   if (schedule) schedules.delete(id);
   for (const occurrence of occurrences) {

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { ChronoCommand } from "@exocortex/shared/protocol";
-import { create, remove } from "./conversations";
+import { create, getQueuedMessages, remove } from "./conversations";
+import { clearAllQueuedMessages } from "./message-queue";
 import { runChronoCommand } from "./chrono-commands";
-import { chronoInternalsForTest, createChronoSchedule, listChronoSchedules } from "./chrono-service";
+import { chronoInternalsForTest, createChronoSchedule, listChronoSchedules, startChronoService } from "./chrono-service";
 import { resetConversationActivityForTest } from "./conversation-activity";
 
 const ids: string[] = [];
@@ -20,6 +21,7 @@ function run(convId: string, command: Omit<ChronoCommand, "type" | "convId">) {
 
 afterEach(() => {
   chronoInternalsForTest.reset();
+  clearAllQueuedMessages();
   resetConversationActivityForTest();
   for (const id of ids.splice(0)) remove(id);
 });
@@ -86,6 +88,27 @@ describe("/chrono daemon command", () => {
     expect(run(convId, { action: "cancel", scheduleId: "all" }).event?.cancelled?.map(item => item.title)).toEqual(["second"]);
     expect(run(convId, { action: "cancel", scheduleId: "all" }).error).toBe("No Chrono schedules to cancel.");
     expect(listChronoSchedules(other).map(schedule => schedule.id)).toEqual([foreign.id]);
+  });
+
+  test("cancels a one-shot that fired and still waits in a busy conversation's queue", async () => {
+    const convId = makeConversation("cancel-queued");
+    const other = makeConversation("cancel-queued-other");
+    await startChronoService();
+    const fire = async (owner: string, message: string) => {
+      const { schedule } = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 60, message });
+      await chronoInternalsForTest.processPendingAndDue(schedule!.nextAt);
+      return schedule!.id;
+    };
+    const first = await fire(convId, "check the build");
+    await fire(convId, "check it again");
+    const foreign = await fire(other, "theirs");
+    expect(getQueuedMessages(convId)).toHaveLength(2);
+
+    expect(run(convId, { action: "cancel", scheduleId: foreign.slice(7, 15) }).error).toContain("No Chrono schedule");
+    expect(run(convId, { action: "cancel", scheduleId: first.slice(7, 15) }).event?.cancelled).toEqual([{ id: first, title: "check the build" }]);
+    expect(run(convId, { action: "cancel", scheduleId: "all" }).event?.cancelled?.map(item => item.title)).toEqual(["check it again"]);
+    expect(getQueuedMessages(convId)).toEqual([]);
+    expect(getQueuedMessages(other)).toHaveLength(1);
   });
 
   test("asks for more of an ambiguous id", () => {

@@ -9,6 +9,7 @@ import {
   cancelChronoSchedule,
   createChronoSchedule,
   listChronoSchedules,
+  queuedChronoWakeScheduleIds,
   type ChronoSchedule,
 } from "./chrono-service";
 
@@ -42,18 +43,18 @@ function wireRepeat(value: unknown): { repeat?: ChronoRepeat; error?: string } {
 }
 
 /** An exact id, `all`, or a unique prefix of a short id (with or without `chrono:`). */
-function matchScheduleIds(query: string, schedules: ChronoSchedule[]): { ids?: string[]; error?: string } {
+function matchScheduleIds(query: string, ids: string[]): { ids?: string[]; error?: string } {
   const typed = query.trim();
   if (!typed) return { error: "Usage: /chrono cancel <id|all>" };
   if (typed === "all") {
-    return schedules.length ? { ids: schedules.map(schedule => schedule.id) } : { error: "No Chrono schedules to cancel." };
+    return ids.length ? { ids } : { error: "No Chrono schedules to cancel." };
   }
-  if (schedules.some(schedule => schedule.id === typed)) return { ids: [typed] };
+  if (ids.includes(typed)) return { ids: [typed] };
   const prefix = typed.replace(/^chrono:/, "").toLowerCase();
-  const matches = schedules.filter(schedule => schedule.id.replace(/^chrono:/, "").toLowerCase().startsWith(prefix));
-  if (matches.length === 1) return { ids: [matches[0].id] };
+  const matches = ids.filter(id => id.replace(/^chrono:/, "").toLowerCase().startsWith(prefix));
+  if (matches.length === 1) return { ids: matches };
   if (matches.length === 0) return { error: `No Chrono schedule in this conversation matches ${typed}.` };
-  return { error: `${typed} matches ${matches.length} schedules (${matches.map(schedule => chronoShortId(schedule.id)).join(", ")}); type more of the id.` };
+  return { error: `${typed} matches ${matches.length} schedules (${matches.map(id => chronoShortId(id)).join(", ")}); type more of the id.` };
 }
 
 export function runChronoCommand(cmd: ChronoCommand): { event?: ChronoResultEvent; error?: string } {
@@ -86,7 +87,11 @@ export function runChronoCommand(cmd: ChronoCommand): { event?: ChronoResultEven
   }
 
   if (cmd.action === "cancel") {
-    const matched = matchScheduleIds(optionalString(cmd.scheduleId) ?? "", listChronoSchedules(cmd.convId));
+    const cancellable = new Set([
+      ...listChronoSchedules(cmd.convId).map(schedule => schedule.id),
+      ...queuedChronoWakeScheduleIds(cmd.convId),
+    ]);
+    const matched = matchScheduleIds(optionalString(cmd.scheduleId) ?? "", [...cancellable]);
     if (!matched.ids) return { error: matched.error };
     const cancelled: Array<{ id: string; title: string }> = [];
     for (const id of matched.ids) {
