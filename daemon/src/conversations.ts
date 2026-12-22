@@ -641,6 +641,11 @@ function applyConversationMutation(id: string, conv: Conversation, replayChanged
   if (replayChanged) {
     conv.lastContextTokens = null;
     conv.activeContext = null;
+    // The whole history replays again, so no compaction divider holds any
+    // more. One left without its checkpoint reads as corruption at the next load.
+    for (let i = conv.messages.length - 1; i >= 0; i--) {
+      if (conv.messages[i].metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) conv.messages.splice(i, 1);
+    }
     conv.updatedAt = Date.now();
   }
   markDirty(id, "messages");
