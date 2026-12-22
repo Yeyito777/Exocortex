@@ -6,7 +6,7 @@ import type { SafetyConfig } from "@exocortex/shared/config";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
 import { getToolDefs } from "../../../tools/registry";
-import type { ToolExecutor } from "../../../agent";
+import { runAgentLoop, type ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
 import { assertBoundedContextReplay, codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
@@ -495,6 +495,32 @@ describe("Codex turns on the app-server", () => {
     // What had finished before the drop stays.
     expect(result.transcriptMessages?.map(message => message.content)).toEqual([[{ type: "text", text: "Looking." }, { type: "text", text: "The answer is forty-two." }]]);
     expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
+  });
+
+  test("a reconnect inside the turn does not count committed rounds' tokens twice", async () => {
+    const usage = (outputTokens: number): [string, Record<string, unknown>] =>
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens } } }];
+    const command = { type: "commandExecution", id: "c1", command: "ls", cwd };
+    useScriptedServer([
+      ["item/started", { item: command }],
+      usage(5_000),
+      ["item/completed", { item: { ...command, status: "completed", aggregatedOutput: "ok", exitCode: 0 } }],
+      ["error", { willRetry: true, error: { message: "Reconnecting... 1/5" } }],
+      ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+      usage(10),
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const noop = () => {};
+    const result = await runAgentLoop([{ role: "user", content: "go" }], "openai", "gpt-6.2-astra", {
+      onBlockStart: noop, onTextChunk: noop, onThinkingChunk: noop, onSignature: noop, onToolCall: noop,
+      onToolResult: noop, onTokensUpdate: noop, onContextUpdate: noop, onHeaders: noop,
+    }, {
+      tools: toolDefs,
+      workingDirectory: cwd,
+      streamMessageFn: (_provider, messages, model, callbacks, options) =>
+        runCodexTurn("conv-tokens", messages, model, callbacks, options ?? {}, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null }),
+    });
+    expect({ tokens: result.tokens, lastOutputTokens: result.lastOutputTokens }).toEqual({ tokens: 5_010, lastOutputTokens: 10 });
   });
 
   test("runs on the ChatGPT login's tokens, answers refreshes from Exocortex, and re-signs in across login switches", async () => {

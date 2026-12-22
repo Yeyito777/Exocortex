@@ -347,7 +347,7 @@ async function runTurn(
         if (params.willRetry === true) {
           retries += 1;
           discardUnfinishedText(state);
-          callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient" });
+          callbacks.onRetry?.(retries, CODEX_STREAM_RETRIES, String(error.message ?? "Codex is retrying the request"), 0, { kind: "transient", sameTurn: true });
         } else {
           lastError = error;
         }

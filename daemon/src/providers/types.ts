@@ -96,6 +96,8 @@ export interface StreamRetryMetadata {
   kind?: "transient" | "usage_limit_reset";
   /** Unix epoch milliseconds when retry is expected, if known. */
   resetAt?: number;
+  /** The provider retries inside its own turn (Codex): its final usage still includes the rounds already committed. */
+  sameTurn?: boolean;
 }
 
 export interface StreamCallbacks {

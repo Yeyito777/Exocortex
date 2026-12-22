@@ -356,7 +356,8 @@ export async function runAgentLoop(
             // still compact rather than being blocked by already-discarded text.
             roundEmittedOutput = false;
             // A retried request reports its own totals; committed provider rounds stay counted.
-            providerRoundOutputTokens = 0;
+            // A retry inside the provider's own turn still reports them in its final total.
+            if (!metadata?.sameTurn) providerRoundOutputTokens = 0;
             generationTimer.retry();
             profile?.mark("retry");
             callbacks.onRetry?.(attempt, maxAttempts, errorMessage, delaySec, metadata);
