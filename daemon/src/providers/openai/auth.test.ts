@@ -341,6 +341,22 @@ describe("OpenAI multi-account auth", () => {
     expect(storedTokens()).toEqual(["token-a2-refresh", "token-b-refresh"]);
   });
 
+  test("removing another account during a login check does not overwrite a third one", async () => {
+    const accounts = ["z", "a", "b"].map(name => makeAuth(`${name}@example.com`, `acct_${name}`, `token-${name}`));
+    saveProviderAuth("openai", { ...accounts[1], multiAccountVersion: 1, accounts, currentIndex: 1 } satisfies StoredOpenAIAuthPool);
+    let answer!: () => void;
+    const held = new Promise<void>(resolve => { answer = resolve; });
+    let begin!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    globalThis.fetch = (async () => { begin(); await held; return new Response("{}", { status: 200 }); }) as unknown as typeof fetch;
+    const checking = getVerifiedSession();
+    await started;
+    removeAccount("z@example.com");
+    answer();
+    expect((await checking).accessToken).toBe("token-a");
+    expect(listAccounts().map(account => [account.email, account.current])).toEqual([["a@example.com", true], ["b@example.com", false]]);
+  });
+
   test("a refresh that ends after its account was removed does not bring it back", async () => {
     const { answer, started } = heldRefresh();
     const refreshing = getVerifiedSession();

@@ -140,14 +140,6 @@ function getAccountKey(auth: StoredOpenAIAuth): string {
     || auth.tokens.accessToken;
 }
 
-function saveAccountAt(index: number, auth: StoredOpenAIAuth): void {
-  const pool = loadStoredAuthPool();
-  if (index < 0 || index >= pool.accounts.length) return;
-  pool.accounts[index] = auth;
-  pool.currentIndex = index;
-  saveStoredAuthPool(pool);
-}
-
 function loadStoredAuth(): StoredOpenAIAuth | null {
   const pool = loadStoredAuthPool();
   if (pool.accounts.length === 0) return null;
@@ -783,8 +775,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
     throw new AuthError("OpenAI is not authenticated. Run `/login openai`.");
   }
 
-  const index = normalizeCurrentIndex(pool.currentIndex, pool.accounts.length);
-  const stored = pool.accounts[index];
+  const stored = pool.accounts[normalizeCurrentIndex(pool.currentIndex, pool.accounts.length)];
 
   const cached = !opts.forceRefresh && stored?.tokens?.accessToken && !isTokenExpired(stored.tokens)
     ? cachedVerifiedSessionFor(stored)
@@ -799,7 +790,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
   ) {
     const enriched = await enrichStoredAuth(stored);
     if (!isCurrentStoredSession(stored)) return getVerifiedChatGPTSession();
-    saveAccountAt(index, enriched);
+    saveStoredAuth(enriched);
     return cacheVerifiedSession({ kind: "chatgpt", accessToken: enriched.tokens.accessToken, accountId: enriched.accountId, accountKey: getAccountKey(enriched) });
   }
 
@@ -820,7 +811,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
   if (stored?.tokens?.accessToken && await verifyStoredSession(stored.tokens.accessToken, stored.accountId)) {
     const enriched = await enrichStoredAuth(stored);
     if (!isCurrentStoredSession(stored)) return getVerifiedChatGPTSession();
-    saveAccountAt(index, enriched);
+    saveStoredAuth(enriched);
     return cacheVerifiedSession({ kind: "chatgpt", accessToken: enriched.tokens.accessToken, accountId: enriched.accountId, accountKey: getAccountKey(enriched) });
   }
 
