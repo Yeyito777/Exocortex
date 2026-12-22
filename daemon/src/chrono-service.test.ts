@@ -150,6 +150,18 @@ describe("Chrono scheduler", () => {
     expect(new Date(chronoInternalsForTest.nextCalendar(recurrence, gapDay)).toISOString()).toBe("2026-03-09T06:30:00.000Z");
   });
 
+  test("a daily wake whose wall time happens twice when clocks go back fires once that day", async () => {
+    const owner = makeConversation("dst-fall-back");
+    const first = Date.parse("2027-10-31T02:30:00+02:00");
+    await startChronoService();
+    createChronoSchedule({
+      ownerConversationId: owner, at: new Date(first).toISOString(), repeat: { unit: "day" }, timezone: "Europe/Berlin", message: "daily",
+    });
+    await chronoInternalsForTest.processPendingAndDue(first);
+    expect(getQueuedMessages(owner)).toHaveLength(1);
+    expect(new Date(listChronoSchedules(owner)[0]!.nextAt).toISOString()).toBe("2027-11-01T01:30:00.000Z");
+  });
+
   test("every other week on several weekdays fires on all of them in the active weeks", () => {
     const owner = makeConversation("biweekly");
     // Wednesday Oct 21 2026: the first active week is Mon Oct 19 - Sun Oct 25.

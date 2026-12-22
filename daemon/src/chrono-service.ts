@@ -570,7 +570,13 @@ function nextOccurrence(schedule: ChronoSchedule, after: number): number | null 
     const elapsed = Math.max(0, after - recurrence.anchorAt);
     return recurrence.anchorAt + (Math.floor(elapsed / recurrence.everyMs) + 1) * recurrence.everyMs;
   }
-  if (recurrence.kind === "calendar") return nextCalendar(recurrence, after);
+  if (recurrence.kind === "calendar") {
+    const next = nextCalendar(recurrence, after);
+    // When clocks go back a wall time comes twice; the occurrence that just
+    // fired may have been the first (an explicit `at`), and once is enough.
+    const wallTime = formatter(recurrence.timezone);
+    return wallTime.format(next) === wallTime.format(schedule.nextAt) ? nextCalendar(recurrence, next) : next;
+  }
   return nextCron(recurrence.expression, after);
 }
 
