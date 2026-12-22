@@ -962,10 +962,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
   }
 
+  const isParentNotificationQueued = (record: PendingSubagentNotification): boolean => (
+    queuedEntriesFor(record.parentConvId).some((message) => message.subagentNotificationId === record.id)
+  );
+
   const queueReadyParentNotification = (record: PendingSubagentNotification): void => {
-    const alreadyQueued = queuedEntriesFor(record.parentConvId)
-      .some((message) => message.subagentNotificationId === record.id);
-    if (alreadyQueued) return;
     convStore.pushQueuedMessage(
       record.parentConvId,
       record.text!,
@@ -1061,6 +1062,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         log("warn", `handler: parent conversation ${record.parentConvId} not found for subagent ${record.childConvId}; keeping notification pending`);
         continue;
       }
+      // Its parent's queue delivers it, also once that parent is idle.
+      if (isParentNotificationQueued(record)) continue;
       if (convStore.isStreaming(record.parentConvId)) {
         queueReadyParentNotification(record);
         continue;

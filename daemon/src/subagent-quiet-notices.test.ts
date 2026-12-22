@@ -353,6 +353,19 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toHaveLength(1);
   });
 
+  test("a notice waiting in its idle parent's queue is not sent a second time directly", async () => {
+    const { top, child, runtime } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Round done."));
+    expect(getQueuedMessages(top)).toHaveLength(1);
+    // The parent's turn ended without taking it (its login expired); another
+    // child's notice makes the daemon deliver every one that is ready.
+    clearActiveJob(top);
+    runtime.deliverReady();
+    await until(() => getQueuedMessages(top).length === 0);
+    expect(noticesTo(top)).toHaveLength(1);
+  });
+
   test("a reparented child's held and ready notices go to its new parent", async () => {
     const { top, child, grandchild, runtime } = family();
     const manager = mkId("quiet-manager");
