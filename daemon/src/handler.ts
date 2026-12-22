@@ -397,9 +397,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         Date.now(),
         buildOrchestrationCallbacks(sleep.conversationId),
         // A wait is work: the run goes on and counts it. A sleep past five minutes starts a new timer.
-        sleep.wait
-          ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
-          : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) },
+        {
+          resumesChronoSleepId: sleep.id,
+          ...(sleep.wait
+            ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
+            : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) }),
+        },
       );
       // Chrono owns a durable replay, but it does not own an unrelated active
       // detached-send notification. A lost admission must remain retryable;

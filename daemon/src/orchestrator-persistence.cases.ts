@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { appendMessages, backgroundActiveTool, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
 import { load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { streamMessage } from "./api";
 import { chronoInternalsForTest, configureChronoService, listDeferredChronoSleeps, startChronoService } from "./chrono-service";
+import { createHandler } from "./handler";
 import { USER_MESSAGE_AUTOMATION_KINDS, createStoredUserMessage } from "./messages";
 import { setBackgroundTaskActive } from "./conversation-activity";
 import { getProviderAdapter } from "./providers/catalog";
 import { invalidateCredentialsCache } from "./auth";
+import { clearProviderAuth, saveProviderAuth } from "./store";
 import { createOpenAIEventAccumulator } from "./providers/openai/stream";
 import { getStaleStreams } from "./streaming";
 import { setMessageQueuePersistenceFailureForTest } from "./message-queue";
@@ -2914,5 +2916,74 @@ describe("/ping: the daemon marks only chains the owner is waiting on", () => {
       server(events) as never, null, undefined, convId, Date.now(), callbacks((async () => reply("summary")) as typeof streamMessage),
     );
     expect(marked(events, convId)).toEqual([]);
+  });
+});
+
+describe("turns the daemon starts by itself, through the real handler", () => {
+  /** Prompts the scripted provider answers; `answer` overrides the plain "ok". */
+  let calls = 0;
+  let answer: ((call: number) => object | void) | undefined;
+  const logout = () => { clearProviderAuth("openai"); invalidateCredentialsCache("openai"); };
+  const login = () => {
+    saveProviderAuth("openai", {
+      tokens: { accessToken: "test-access", refreshToken: "test-refresh", expiresAt: Date.now() + 3_600_000, scopes: [], subscriptionType: "pro", rateLimitTier: null },
+      profile: {
+        accountUuid: "acct", email: "test@example.com", displayName: null, organizationUuid: null, organizationName: null,
+        organizationType: null, organizationRole: null, workspaceRole: null,
+      },
+      updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct", idToken: null,
+    });
+    invalidateCredentialsCache("openai");
+  };
+  const until = async (done: () => boolean) => {
+    for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(5);
+    expect(done()).toBe(true);
+  };
+  /** No clients: every send is a no-op, every "has subscribers" question is false. */
+  const daemon = new Proxy({}, {
+    get: (_target, name) => name === "then" ? undefined : String(name).startsWith("on") ? () => () => {} : () => false,
+  });
+  let restore: () => void;
+  let handle: ReturnType<typeof createHandler>;
+
+  beforeEach(async () => {
+    calls = 0;
+    answer = undefined;
+    login();
+    const adapter = getProviderAdapter("openai");
+    const stream = spyOn(adapter, "streamMessage").mockImplementation((async () => ({
+      text: "ok", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "ok" }], toolCalls: [],
+      inputTokens: 10, outputTokens: 2, ...answer?.(++calls),
+    })) as never);
+    const usage = spyOn(adapter.usage, "refreshUsage").mockImplementation(() => {});
+    restore = () => { stream.mockRestore(); usage.mockRestore(); };
+    handle = createHandler(daemon as never);
+    await startChronoService();
+  });
+  afterEach(async () => {
+    chronoInternalsForTest.reset();
+    await handle.stop();
+    restore();
+    logout();
+  });
+
+  const sleeps = { text: "", blocks: [], stopReason: "tool_use", toolCalls: [{ id: "long-sleep", name: "chrono", input: { action: "sleep", duration: "10m" } }] };
+
+  test("an active goal goes on after the turn its long sleep resumed", async () => {
+    const convId = id("goal-after-sleep");
+    create(convId, "openai", "gpt-5.6-sol", "goal");
+    setGoal(convId, "ship it");
+    // 1: the goal's turn sleeps. 2: the sleep's end resumes it. 3: the goal's next turn.
+    answer = call => {
+      if (call === 1) return sleeps;
+      if (call === 3) updateGoalStatus(convId, "complete");
+    };
+    expect(await orchestrateGoalCycle(daemon as never, convId, callbacks(streamMessage))).toMatchObject({ suspended: true });
+    const [sleep] = listDeferredChronoSleeps(convId);
+
+    await chronoInternalsForTest.processPendingAndDue(sleep!.dueAt + 1);
+    await until(() => calls === 3 && !isStreaming(convId));
+    expect(get(convId)!.goal?.status).toBe("complete");
+    expect(listDeferredChronoSleeps(convId)).toEqual([]);
   });
 });

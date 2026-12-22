@@ -269,6 +269,8 @@ interface AssistantTurnOptions {
   resumesInterruptedRun?: boolean;
   /** With resumesInterruptedRun: the gap was work (a suspended Chrono wait), so the timer counts it. */
   resumedRunChargesGap?: boolean;
+  /** The suspended Chrono sleep/wait this replay resumes: the turn's end retires its record. */
+  resumesChronoSleepId?: string;
   /** Force one context compaction without requesting an assistant response. */
   manualCompaction?: boolean;
   /** This turn is the daemon-owned successor in an already-active stream chain. */
@@ -283,7 +285,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "queueEntryId" | "automation" | "replyAwaited" | "resumesInterruptedRun" | "resumedRunChargesGap" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "queueEntryId" | "automation" | "replyAwaited" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -2586,6 +2588,8 @@ async function orchestrateAdmittedAssistantTurn(
     // its record must stay running for the replay to report.
     if (outcome) outcome.notificationsSettled = true;
     if (interruptedSleep) completeDeferredChronoSleepResume(interruptedSleep.id);
+    // Before the successors below: a goal continuation doesn't start while a sleep is pending.
+    if (options.resumesChronoSleepId) completeDeferredChronoSleepResume(options.resumesChronoSleepId);
     // unwindTo persists a small truncation overlay after this finalizer stops.
     // Saving the interrupted suffix here would be both obsolete and a full-file
     // rewrite on the unwind critical path.
