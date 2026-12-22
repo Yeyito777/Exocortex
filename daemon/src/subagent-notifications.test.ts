@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync } from "fs";
+import { existsSync, mkdirSync, rmSync } from "fs";
 import { create, get, remove } from "./conversations";
 import { DEFAULT_EFFORT } from "./messages";
 import {
@@ -281,6 +281,24 @@ describe("durable subagent notifications", () => {
       expect(releaseHeldSubagentNotifications(childConvId)).toEqual([]);
       acknowledgeSubagentNotification(second[0].id);
       expect(listPendingSubagentNotifications({ childConvId }).filter(record => record.parentConvId === parentConvId)).toEqual([]);
+    });
+
+    test("a next turn that could not be saved leaves the held notice, also after a restart", () => {
+      const parentConvId = conversation("unsaved-parent");
+      const childConvId = conversation("unsaved-child");
+      beginLegacy({ convId: parentConvId }, childConvId, "task", 1, 0);
+      settlePendingSubagentNotifications(childConvId, working);
+      const [held] = listPendingSubagentNotifications({ childConvId });
+      // E.g. ENOSPC: the file's replacement cannot be written.
+      const tmp = `${pendingSubagentNotificationsPath()}.${process.pid}.tmp`;
+      mkdirSync(tmp);
+      try {
+        expect(() => beginLegacy({ convId: parentConvId }, childConvId, "status?", 2, 0)).toThrow();
+      } finally {
+        rmSync(tmp, { recursive: true });
+      }
+      expect(listPendingSubagentNotifications({ childConvId })).toEqual([held!]);
+      expect(reloadPendingSubagentNotifications()).toEqual([held!]);
     });
 
     test("a parent's abort drops held notices; a daemon stop keeps them", () => {

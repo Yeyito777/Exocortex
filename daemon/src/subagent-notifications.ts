@@ -245,13 +245,13 @@ export function beginPendingSubagentNotification(
   const superseded = [...notifications.values()].filter((record) =>
     record.childConvId === childConvId && record.state === "held" && record.parentConvId === parent.convId
   );
-  for (const record of superseded) notifications.delete(record.id);
-  if (superseded.length > 0) save();
   const alreadyRunning = [...notifications.values()].find((record) =>
     record.childConvId === childConvId && record.state === "running"
   );
   if (alreadyRunning) {
     if (alreadyRunning.parentConvId === parent.convId && alreadyRunning.childStartedAt === childStartedAt) {
+      for (const held of superseded) notifications.delete(held.id);
+      if (superseded.length > 0) save();
       return { ...alreadyRunning };
     }
     throw new Error(`Subagent ${childConvId} already has an interrupted parent notification pending; replay or abort it before starting another detached task.`);
@@ -277,8 +277,16 @@ export function beginPendingSubagentNotification(
     createdAt: now,
     updatedAt: now,
   };
+  // One write replaces the held notice: if it fails, the report stays owed.
+  for (const held of superseded) notifications.delete(held.id);
   notifications.set(record.id, record);
-  save();
+  try {
+    save();
+  } catch (err) {
+    notifications.delete(record.id);
+    for (const held of superseded) notifications.set(held.id, held);
+    throw err;
+  }
   return { ...record };
 }
 
