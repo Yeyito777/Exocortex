@@ -3,6 +3,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
 import { join } from "path";
 import { readExocortexConfig, type OpenAICreditConfig } from "@exocortex/shared/config";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { log } from "../../log";
 import type { UsageData, UsageResetCredits, UsageWindow } from "../../messages";
 import type { UsageResetOutcome } from "../../protocol";
 import { currentOpenAILoginKind, getActiveOpenAIApiKeyInfo, getCurrentAccountKey, getVerifiedSession, type VerifiedOpenAISession } from "./auth";
@@ -191,6 +192,23 @@ export async function refreshRemoteUsage(): Promise<UsageData | null> {
   const accountKey = accountKeyForSession(session);
   await refreshRemoteUsageForSession(session);
   return isCurrentAccount(accountKey) ? usageForAccount(accountKey) : usageForCurrentAccount();
+}
+
+/**
+ * When an account that was just refused at its plan's limit can go on: the
+ * latest reset of its used-up windows, freshly read, or null if none is known.
+ */
+export async function usageLimitResetAt(session: VerifiedOpenAISession): Promise<number | null> {
+  try {
+    await refreshRemoteUsageForSession(session, { force: true });
+  } catch (error) {
+    log("warn", `openai usage: could not read the limit's reset (${errorMessage(error)}); using the last known usage`);
+  }
+  const usage = usageForAccount(accountKeyForSession(session));
+  const now = Date.now();
+  const resets = [usage?.fiveHour, usage?.sevenDay]
+    .flatMap(window => window && window.utilization >= 100 && window.resetsAt !== null && window.resetsAt > now ? [window.resetsAt] : []);
+  return resets.length > 0 ? Math.max(...resets) : null;
 }
 
 async function refreshRemoteUsageForSession(

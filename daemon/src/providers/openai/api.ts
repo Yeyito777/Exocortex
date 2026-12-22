@@ -1,7 +1,6 @@
 import type { ApiMessage, ModelId } from "../../messages";
 import { createAbortError, isAbortLikeError } from "../../abort";
 import { log } from "../../log";
-import { readExocortexConfig } from "@exocortex/shared/config";
 import { createHash } from "crypto";
 import { isDeepStrictEqual } from "node:util";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
@@ -20,6 +19,7 @@ import { createOpenAIEventAccumulator, readOpenAIEventsForTest } from "./stream"
 import { connectOpenAIWebSocket, OpenAIWebSocketHttpError, type OpenAIWebSocketConnection } from "./websocket";
 import { OPENAI_USAGE_ACCOUNT_KEY_HEADER } from "./usage";
 import { recordApiKeyUsage } from "./api-key-usage";
+import { shouldRetryOpenAIUsageLimitReset, USAGE_LIMIT_RESET_BUFFER_MS, waitForUsageLimitReset, type OpenAIUsageLimitError } from "./usage-limit";
 import { codexHandlesRequest, streamCodexMessage } from "./codex/api";
 import type { ProviderTurnSession, StreamCallbacks, StreamOptions, StreamResult } from "../types";
 
@@ -135,7 +135,6 @@ export function setOpenAIWaitsForTest(waits: { backoffScale: number; prewarmWait
 // whole Exocortex conversation is aborted.
 const STREAM_STALL_TIMEOUT = 300_000;
 const MAX_RETRIES = 8;
-const USAGE_LIMIT_RESET_BUFFER_MS = 2_000;
 const RETRIABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504, 507, 520, 521, 522, 523, 524]);
 const WEBSOCKET_IDLE_TIMEOUT_MS = 5 * 60_000;
 const MAX_IDLE_WEBSOCKET_SESSIONS = 8;
@@ -350,13 +349,6 @@ function destroyReusableTurnSession(state: OpenAITurnSessionState): void {
 
 function sessionsHaveDifferentAccounts(left: OpenAIRequestSession | null, right: OpenAIRequestSession): boolean {
   return left != null && left.accountId !== right.accountId;
-}
-
-interface OpenAIUsageLimitError {
-  message: string;
-  planType?: string;
-  resetAt?: number;
-  resetDelayMs?: number;
 }
 
 interface OpenAIWebSocketLease {
@@ -1041,47 +1033,9 @@ function parseOpenAIWebSocketConnectionLimitError(text: string): string | null {
     : WEBSOCKET_CONNECTION_LIMIT_REACHED_MESSAGE;
 }
 
-function shouldRetryOpenAIUsageLimitReset(): boolean {
-  const config = readExocortexConfig();
-  return config.providers?.openai?.retryOnUsageLimitReset === true;
-}
-
 function formatResetTime(resetAt?: number): string {
   if (resetAt == null) return "the usage window resets";
   return new Date(resetAt).toLocaleString();
-}
-
-function formatUsageLimitMessage(_limit: OpenAIUsageLimitError): string {
-  return "OpenAI usage limit reached";
-}
-
-function abortableDelay(
-  delayMs: number,
-  signal?: AbortSignal,
-  onStart?: () => void,
-  onEnd?: () => void,
-): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(createAbortError());
-  }
-
-  onStart?.();
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      onEnd?.();
-      resolve();
-    }, delayMs);
-
-    const onAbort = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      onEnd?.();
-      reject(createAbortError());
-    };
-
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
 }
 
 function retryBackoff(
@@ -1121,24 +1075,6 @@ function retryBackoff(
 
     signal?.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-async function waitForUsageLimitReset(
-  limit: OpenAIUsageLimitError,
-  callbacks: StreamCallbacks,
-  signal?: AbortSignal,
-  retry?: { attempt: number; maxAttempts: number },
-): Promise<void> {
-  if (limit.resetDelayMs == null) {
-    throw new Error(`${limit.message}; reset time was not provided by OpenAI`);
-  }
-
-  const delaySec = Math.max(0, Math.ceil(limit.resetDelayMs / 1000));
-  callbacks.onRetry?.(retry?.attempt ?? 1, retry?.maxAttempts ?? 1, formatUsageLimitMessage(limit), delaySec, {
-    kind: "usage_limit_reset",
-    ...(limit.resetAt != null ? { resetAt: limit.resetAt } : {}),
-  });
-  await abortableDelay(limit.resetDelayMs, signal, callbacks.onRetryWaitStart, callbacks.onRetryWaitEnd);
 }
 
 export function buildOpenAIInputForTest(messages: ApiMessage[]): unknown[] {

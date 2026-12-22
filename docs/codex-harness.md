@@ -100,6 +100,9 @@ app-server protocol changes between them are additive).
   before the message joins history.
 - **Abort** interrupts the turn and kills its background terminals. What
   streamed so far is kept, and the next turn continues the same thread.
+- **ChatGPT usage limit**: with `providers.openai.retryOnUsageLimitReset`, the
+  turn waits for the reset and continues the thread
+  ([usage-limit waits](usage-limit-waits.md#scope-and-verification)).
 - **Costs** are counted per model request from Codex's token reports, at
   published rates (including cache writes), into the same API-key ledger and
   usage bars as the native loop (API key only; a ChatGPT turn counts against

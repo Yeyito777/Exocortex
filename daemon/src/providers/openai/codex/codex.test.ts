@@ -1,11 +1,13 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { SafetyConfig } from "@exocortex/shared/config";
+import { defaultExocortexConfig, writeExocortexConfig, type SafetyConfig } from "@exocortex/shared/config";
 import { runsOwnAgentLoop } from "@exocortex/shared/messages";
 import { estimateApiKeyRequestCostUsd, resetApiKeyUsageForTest, apiKeyUsage } from "../api-key-usage";
+import { setOpenAIUsageFetchForTest } from "../usage";
 import { getToolDefs } from "../../../tools/registry";
+import { clearProviderAuth, saveProviderAuth } from "../../../store";
 import { runAgentLoop, type ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
 import { assertBoundedContextReplay, codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
@@ -13,7 +15,7 @@ import { AuthError, ContextWindowProviderError, NonRetryableProviderError, class
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
 import { getMaxContext } from "../../registry";
-import { codexHandlesRequest } from "./api";
+import { codexHandlesRequest, streamCodexMessage } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, codexShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
@@ -49,8 +51,11 @@ function useFakeServer(scenario = "tools"): void {
   setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } }));
 }
 
-/** An in-process app-server whose one turn sends these notifications. */
-function useScriptedServer(notifications: [method: string, params: Record<string, unknown>][]): void {
+type Notifications = [method: string, params: Record<string, unknown>][];
+
+/** An in-process app-server whose turns send these notifications, one list per turn. Returns the requests it gets. */
+function useScriptedServer(...turns: Notifications[]): { method: string; params: Record<string, unknown> }[] {
+  const received: { method: string; params: Record<string, unknown> }[] = [];
   let listener: CodexThreadListener | null = null;
   setCodexServerFactoryForTest(() => ({
     closed: false,
@@ -59,15 +64,17 @@ function useScriptedServer(notifications: [method: string, params: Record<string
     ready: async () => {},
     close() {},
     listen(_threadId: string, next: CodexThreadListener) { listener = next; return () => { listener = null; }; },
-    async request(method: string) {
+    async request(method: string, params: Record<string, unknown>) {
+      received.push({ method, params });
       if (method === "thread/start") return { thread: { id: "t1" } };
       if (method !== "turn/start") return {};
       queueMicrotask(() => {
-        for (const [name, params] of notifications) listener?.onNotification(name, { threadId: "t1", turnId: "turn-1", ...params });
+        for (const [name, params] of turns.shift() ?? []) listener?.onNotification(name, { threadId: "t1", turnId: "turn-1", ...params });
       });
       return { turn: { id: "turn-1" } };
     },
   }) as unknown as CodexAppServer);
+  return received;
 }
 
 function requests(): { method: string; params: Record<string, unknown> }[] {
@@ -861,4 +868,123 @@ describe("Codex turns on the app-server", () => {
     }), { tools: toolDefs, workingDirectory: cwd, toolExecutor: executor }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toBeInstanceOf(AuthError);
     expect(retries).toEqual(["stream disconnected, retrying 1/5"]);
   }, 10_000);
+});
+
+describe("a Codex turn at the ChatGPT plan's usage limit", () => {
+  const HOUR = 3_600_000;
+  const cwd = "/work";
+  const command = { type: "commandExecution", id: "c1", command: "ls", cwd };
+  const usage = (outputTokens: number): Notifications[number] =>
+    ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens } } }];
+  /** A command finishes, then the next model request is refused. */
+  const limited: Notifications = [
+    ["item/started", { item: command }],
+    usage(50),
+    ["item/completed", { item: { ...command, status: "completed", aggregatedOutput: "ok", exitCode: 0 } }],
+    ["turn/completed", { turn: { id: "turn-1", status: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" } } }],
+  ];
+  const answered: Notifications = [
+    ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+    usage(7),
+    ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+  ];
+  const realFetch = globalThis.fetch;
+  const realSetTimeout = globalThis.setTimeout;
+  /** Ends the wait for the reset, which is hours away. */
+  let reachReset: (() => void) | null = null;
+
+  beforeEach(() => {
+    reachReset = null;
+    writeExocortexConfig({ ...defaultExocortexConfig(), providers: { openai: { retryOnUsageLimitReset: true } } });
+    saveProviderAuth("openai", {
+      tokens: { accessToken: "at", refreshToken: null, expiresAt: Date.now() + 24 * HOUR, scopes: [], subscriptionType: "pro", rateLimitTier: null },
+      profile: null, updatedAt: new Date().toISOString(), source: "oauth", authMode: null, accountId: "acct", idToken: null,
+    });
+    globalThis.fetch = (async () => new Response("{}")) as unknown as typeof fetch;
+    globalThis.setTimeout = ((run: () => void, ms?: number, ...args: unknown[]) => {
+      if (ms === undefined || Math.abs(ms - 3 * HOUR) > 60_000) return realSetTimeout(run, ms, ...args as []);
+      reachReset = run;
+      return realSetTimeout(() => {}, 0);
+    }) as unknown as typeof setTimeout;
+  });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    globalThis.setTimeout = realSetTimeout;
+    setOpenAIUsageFetchForTest(null);
+    clearProviderAuth("openai");
+    writeExocortexConfig(defaultExocortexConfig());
+  });
+
+  /** The 5-hour window is used up until 3 hours from now; the weekly one is not. */
+  function planUsage(fiveHourPercent = 100): number {
+    const resetAt = Date.now() + 3 * HOUR;
+    setOpenAIUsageFetchForTest(async () => Response.json({ rate_limit: {
+      primary_window: { used_percent: fiveHourPercent, limit_window_seconds: 18_000, reset_at: resetAt },
+      secondary_window: { used_percent: 40, limit_window_seconds: 604_800, reset_at: resetAt + 48 * HOUR },
+    } }));
+    return resetAt;
+  }
+
+  function run(signal?: AbortSignal) {
+    const events: unknown[] = [];
+    const noop = () => {};
+    const result = runAgentLoop([{ role: "user", content: "go" }], "openai", "gpt-6.3-astra", {
+      onBlockStart: noop, onTextChunk: noop, onThinkingChunk: noop, onSignature: noop, onToolCall: noop,
+      onToolResult: noop, onTokensUpdate: noop, onContextUpdate: noop, onHeaders: noop,
+      onRetry: (_attempt, _max, message, _delay, metadata) => events.push([message, metadata]),
+      onRetryWaitStart: () => events.push("wait"),
+      onRetryWaitEnd: () => events.push("resume"),
+    }, {
+      tools: toolDefs, workingDirectory: cwd, signal,
+      tracking: { source: "conversation", conversationId: "conv-plan-limit" },
+      streamMessageFn: (_provider, messages, model, callbacks, options) => streamCodexMessage(messages, model, callbacks, options ?? {}),
+    });
+    result.catch(() => {});
+    return { events, result };
+  }
+  const waiting = async () => { while (!reachReset) await Bun.sleep(1); };
+
+  test("waits for the reset, then goes on after the finished tool round", async () => {
+    const resetAt = planUsage();
+    const received = useScriptedServer(limited, answered);
+    const { events, result } = run();
+    await waiting();
+    const notice = ["OpenAI usage limit reached", { kind: "usage_limit_reset", resetAt }];
+    expect(events).toEqual([notice, "wait"]);
+    expect(received.filter(request => request.method === "turn/start")).toHaveLength(1);
+    reachReset!();
+    const { newMessages, tokens } = await result;
+    expect(events).toEqual([notice, "wait", "resume"]);
+    // One thread, continued: the prompt is not sent again.
+    expect(received.filter(request => request.method === "thread/start")).toHaveLength(1);
+    const [, second] = received.filter(request => request.method === "turn/start");
+    expect(second.params).toMatchObject({ threadId: "t1", input: [{ type: "text", text: expect.stringContaining("Continue where you left off") }] });
+    expect(newMessages.map(message => message.content)).toMatchObject([
+      [{ type: "tool_use", id: "c1" }], [{ type: "tool_result", tool_use_id: "c1", content: "ok" }], [{ type: "text", text: "Done." }],
+    ]);
+    expect(tokens).toBe(57);
+  });
+
+  test("Stop ends the wait", async () => {
+    planUsage();
+    const received = useScriptedServer(limited, answered);
+    const stop = new AbortController();
+    const { events, result } = run(stop.signal);
+    await waiting();
+    stop.abort();
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(events.at(-1)).toBe("resume");
+    expect(received.filter(request => request.method === "turn/start")).toHaveLength(1);
+  });
+
+  test("without a known reset, or with waiting turned off, the turn ends with the limit's error", async () => {
+    planUsage(80);
+    useScriptedServer(limited);
+    await expect(run().result).rejects.toThrow("ChatGPT usage limit reached: You've hit your usage limit.");
+    planUsage();
+    writeExocortexConfig(defaultExocortexConfig());
+    useScriptedServer(limited);
+    await expect(run().result).rejects.toThrow("ChatGPT usage limit reached");
+    expect(reachReset).toBeNull();
+  });
 });

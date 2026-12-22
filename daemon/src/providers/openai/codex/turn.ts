@@ -97,6 +97,9 @@ function dynamicTools(tools: readonly ToolDef[]): Json[] {
   return tools.map(tool => ({ type: "function", name: tool.name, description: tool.description, inputSchema: tool.input_schema }));
 }
 
+/** The ChatGPT plan is at its usage limit: the turn can go on after the reset (api.ts). */
+export class CodexUsageLimitError extends NonRetryableProviderError {}
+
 /** A Codex turn error as the error Exocortex acts on. */
 export function translateCodexError(error: Json | null | undefined, login: CodexAuth["type"] = "apiKey"): Error {
   const message = typeof error?.message === "string" && error.message ? error.message : "Codex ended the turn with an error.";
@@ -113,7 +116,10 @@ export function translateCodexError(error: Json | null | undefined, login: Codex
     case "projectSpendLimitExceeded":
     case "organizationSpendLimitExceeded":
     case "sessionBudgetExceeded":
-      if (login === "chatgptAuthTokens") return new NonRetryableProviderError(`ChatGPT usage limit reached: ${message}`);
+      if (login === "chatgptAuthTokens") {
+        const text = `ChatGPT usage limit reached: ${message}`;
+        return kind === "usageLimitExceeded" ? new CodexUsageLimitError(text) : new NonRetryableProviderError(text);
+      }
       return new NonRetryableProviderError(`OpenAI API quota exhausted for this API key: ${message}`);
     case "contextWindowExceeded":
       return new ContextWindowProviderError(`Codex: ${message}`);
