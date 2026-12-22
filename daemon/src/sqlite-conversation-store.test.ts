@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent } from "./sqlite-conversation-store";
 import { clonedConversationValue } from "./conversation-clone";
 import { buildConversationApiContext } from "./context-compaction";
@@ -459,6 +459,37 @@ describe("SQLite transaction fault boundaries", () => {
     `).all(conv.id);
     expect(after.slice(0, before.length)).toEqual(before);
     expect(after).toHaveLength(before.length + 1);
+    store.close();
+  });
+
+  test("removing a message right before a prompt or a compaction divider removes it from stored pages", () => {
+    const { path } = pathFor("moved-display-boundary");
+    const store = new SqliteConversationStore({ path });
+    const conv = createConversation("moved-boundary", "openai", "gpt-5.6-sol", 0, "Moved boundary");
+    const divider = (startedAt: number): StoredMessage => ({ role: "system", content: `compacted ${startedAt}`, metadata: {
+      startedAt, endedAt: startedAt, model: conv.model, tokens: 0, kind: CONTEXT_COMPACTION_FINISHED_KIND,
+    } });
+    const error = (text: string): StoredMessage => ({ role: "system", content: `✗ ${text}`, metadata: null });
+    const texts = (page = store.loadDisplayPage(conv.id, 20)!) => page.entries.map(entry => (entry as { text?: string }).text);
+    conv.messages.push(
+      { role: "user", content: "continue", metadata: null },
+      error("one"),
+      { role: "user", content: "report", metadata: null },
+      error("two"),
+      divider(1),
+      divider(2),
+      error("three"),
+    );
+    store.save(conv);
+    const shown = ["continue", "✗ one", "report", "✗ two", "compacted 1", "compacted 2", "✗ three"];
+    expect(texts()).toEqual(shown);
+    for (const removed of ["✗ one", "✗ two", "compacted 1"]) {
+      conv.messages.splice(conv.messages.findIndex(message => message.content === removed), 1);
+      store.save(conv, { forceMessages: true });
+      shown.splice(shown.indexOf(removed), 1);
+      expect(texts()).toEqual(shown);
+    }
+    expect(store.integrityCheck().ok).toBe(true);
     store.close();
   });
 
