@@ -319,8 +319,26 @@ function seekSequence(lines: string[], pattern: string[], start: number, eof: bo
   return null;
 }
 
-function computeReplacements(originalLines: string[], path: string, chunks: UpdateChunk[]): Array<[number, number, string[]]> {
-  const replacements: Array<[number, number, string[]]> = [];
+/** [first line, lines replaced, new lines] */
+type Replacement = [number, number, string[]];
+
+/** A hunk's replacement without the context lines it starts and ends with. */
+function withoutContext([start, oldLength, newLines]: Replacement, oldLines: string[]): Replacement {
+  const shared = Math.min(oldLength, newLines.length);
+  let head = 0;
+  while (head < shared && oldLines[head] === newLines[head]) head++;
+  let tail = 0;
+  while (tail < shared - head && oldLines[oldLength - 1 - tail] === newLines[newLines.length - 1 - tail]) tail++;
+  return [start + head, oldLength - head - tail, newLines.slice(head, newLines.length - tail)];
+}
+
+function overlaps(replacements: Replacement[]): boolean {
+  return replacements.some(([start], i) => i > 0 && replacements[i - 1]![0] + replacements[i - 1]![1] > start);
+}
+
+function computeReplacements(originalLines: string[], path: string, chunks: UpdateChunk[]): Replacement[] {
+  const replacements: Replacement[] = [];
+  const changesOnly: Replacement[] = [];
   let lineIndex = 0;
 
   for (const chunk of chunks) {
@@ -335,6 +353,7 @@ function computeReplacements(originalLines: string[], path: string, chunks: Upda
     if (chunk.oldLines.length === 0) {
       const insertionIndex = originalLines.at(-1) === "" ? originalLines.length - 1 : originalLines.length;
       replacements.push([insertionIndex, 0, chunk.newLines]);
+      changesOnly.push([insertionIndex, 0, chunk.newLines]);
       continue;
     }
 
@@ -353,13 +372,21 @@ function computeReplacements(originalLines: string[], path: string, chunks: Upda
     }
 
     replacements.push([found, pattern.length, newSlice]);
+    changesOnly.push(withoutContext([found, pattern.length, newSlice], pattern));
     lineIndex = found + pattern.length;
   }
 
-  return replacements.sort((lhs, rhs) => lhs[0] - rhs[0]);
+  const byPosition = (lhs: Replacement, rhs: Replacement) => lhs[0] - rhs[0];
+  replacements.sort(byPosition);
+  if (!overlaps(replacements)) return replacements;
+  // Hunks near the end of the file can repeat each other's context lines.
+  // Replacing the same line twice would lose others, so apply the changes alone.
+  changesOnly.sort(byPosition);
+  if (overlaps(changesOnly)) throw new Error(`Hunks change the same lines in ${path}. Merge them into one hunk.`);
+  return changesOnly;
 }
 
-function applyReplacements(lines: string[], replacements: Array<[number, number, string[]]>): string[] {
+function applyReplacements(lines: string[], replacements: Replacement[]): string[] {
   const result = [...lines];
   for (const [start, oldLength, newLines] of [...replacements].reverse()) {
     result.splice(start, oldLength, ...newLines);

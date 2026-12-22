@@ -123,6 +123,26 @@ describe("patch tool", () => {
     expect(readText(join(cwd, "doc.txt"))).toBe("goodbye - world\n");
   });
 
+  test("hunks that share context lines keep every line neither of them removes", async () => {
+    const path = join(tempWorkspace(), "save.ts");
+    const apply = (hunks: string) => patch.execute({ cwd: join(path, ".."), input: `*** Begin Patch\n*** Update File: save.ts\n${hunks}\n*** End Patch` });
+
+    writeFileSync(path, "prepare();\nlegacy();\ncommit();\n");
+    expect((await apply("@@\n prepare();\n+validate();\n legacy();\n@@\n-legacy();\n commit();")).isError).toBe(false);
+    expect(readText(path)).toBe("prepare();\nvalidate();\ncommit();\n");
+
+    writeFileSync(path, "a\nb\nc\n");
+    expect((await apply("@@\n-a\n+A\n b\n@@\n b\n-c\n+C")).isError).toBe(false);
+    expect(readText(path)).toBe("A\nb\nC\n");
+
+    // Both change the same line: refused, and nothing is written.
+    writeFileSync(path, "a\nb\nc\n");
+    const conflict = await apply("@@\n a\n-b\n+B\n@@\n-b\n+X\n c");
+    expect(conflict.isError).toBe(true);
+    expect(conflict.output).toContain("Hunks change the same lines");
+    expect(readText(path)).toBe("a\nb\nc\n");
+  });
+
   test("reports files changed before a later hunk fails", async () => {
     const cwd = tempWorkspace();
     writeFileSync(join(cwd, "first.txt"), "one\n");
