@@ -816,7 +816,12 @@ export function deferChronoSleep(input: DeferChronoSleepInput): { sleep?: Deferr
     ...(input.wait ? { wait: { ...input.wait } } : {}),
   };
   deferredSleeps.set(sleep.id, sleep);
-  persist();
+  try {
+    persist();
+  } catch (err) {
+    deferredSleeps.delete(sleep.id);
+    throw err;
+  }
   publishDeferredSleep(sleep, true);
   watchDeferredWait(sleep);
   armTimer();

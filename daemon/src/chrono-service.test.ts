@@ -914,6 +914,25 @@ describe("chrono persistence failures", () => {
   });
 });
 
+describe("a long sleep that could not be saved", () => {
+  test("leaves nothing behind: no later wake, and the next sleep works", async () => {
+    const owner = makeConversation("unsaved-sleep");
+    await startChronoService();
+    const sleep = (toolCallId: string) => deferChronoSleep({ conversationId: owner, toolCallId, startedAt: Date.now(), durationMs: 600_000 });
+    // E.g. ENOSPC: the state file cannot be replaced.
+    const statePath = chronoInternalsForTest.statePath();
+    rmSync(statePath, { force: true });
+    mkdirSync(join(statePath, "blocker"), { recursive: true });
+    try {
+      expect(() => sleep("unsaved")).toThrow();
+    } finally {
+      rmSync(statePath, { recursive: true, force: true });
+    }
+    expect(listDeferredChronoSleeps(owner)).toEqual([]);
+    expect(sleep("saved").error).toBeUndefined();
+  });
+});
+
 describe("chrono input bounds", () => {
   test("rejects an after_seconds too large to schedule instead of installing a broken wake", () => {
     const owner = makeConversation("huge-after");
