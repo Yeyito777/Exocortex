@@ -39,6 +39,27 @@ interface AdoptedTask {
 
 const CURRENT_DAEMON_COMPLETION_GRACE_MS = 1_000;
 
+/** The task's own runner is alive, not another process that got its pid. */
+function runnerVerified(record: PersistedBackgroundTask): boolean {
+  if (!processIdentityMatches(record.runnerPid, record.runnerStartTime)) return false;
+  if (process.platform === "linux") return true;
+  // Only Linux records a start time to match.
+  try {
+    return Bun.spawnSync(["ps", "-p", String(record.runnerPid), "-o", "command="]).stdout.toString().includes("bash-runner");
+  } catch {
+    return false;
+  }
+}
+
+/** Stop a recovered task's processes; false if none of them is left. */
+function stopTaskProcesses(record: PersistedBackgroundTask): boolean {
+  if (processIdentityMatches(record.pid, record.processStartTime)) return killProcessGroup(record.pid);
+  // The shell has exited, so its group's id is no longer proof of anything
+  // here. The runner knows whether the group is still the command's.
+  if (process.platform === "win32" || !runnerVerified(record)) return false;
+  try { return process.kill(record.runnerPid, "SIGTERM"); } catch { return false; }
+}
+
 /**
  * Rebuilds the daemon's ephemeral task catalog from independently-owned runners.
  * Completion delivery is explicitly enabled after interrupted streams have been
@@ -124,7 +145,9 @@ export class BackgroundTaskRecovery {
         if (record.state === "running") {
           const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
           const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
-          if (runnerAlive && commandAlive) {
+          // A runner outlives its shell while a job the shell left behind
+          // holds the output, and records the completion itself after that.
+          if (runnerAlive && (commandAlive || this.adopted.has(recordPath) || runnerVerified(record))) {
             this.adopt(recordPath, record);
             continue;
           }
@@ -172,14 +195,14 @@ export class BackgroundTaskRecovery {
 
     const stop = (suppressCompletionNotification: boolean): boolean => {
       const current = readBackgroundTaskRecord(recordPath) ?? record;
-      if (!processIdentityMatches(current.pid, current.processStartTime)) return false;
+      if (!processIdentityMatches(current.pid, current.processStartTime) && !runnerVerified(current)) return false;
       if (suppressCompletionNotification) {
         try { suppressBackgroundTaskNotification(recordPath); }
         catch (err) {
           log("warn", `background-task-recovery: could not suppress notification for ${current.taskId}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      return killProcessGroup(current.pid);
+      return stopTaskProcesses(current);
     };
 
     this.adopted.set(recordPath, { recordPath, record });
@@ -232,9 +255,7 @@ export class BackgroundTaskRecovery {
   private stopOrphan(recordPath: string, record: PersistedBackgroundTask): void {
     const adopted = this.adopted.get(recordPath);
     if (adopted) this.clearAdopted(adopted);
-    if (record.state === "running" && processIdentityMatches(record.pid, record.processStartTime)) {
-      killProcessGroup(record.pid);
-    }
+    if (record.state === "running") stopTaskProcesses(record);
     removeBackgroundTaskRecord(recordPath);
     log("warn", `background-task-recovery: stopped task ${record.taskId} for missing conversation ${record.ownerConversationId}`);
   }

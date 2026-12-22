@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { spawn } from "child_process";
 import { BackgroundTaskRecovery } from "./background-task-recovery";
 import {
   backgroundTaskRecordPath,
+  readBackgroundTaskRecord,
   readProcessStartTime,
   writeBackgroundTaskRecord,
   type PersistedBackgroundTask,
@@ -151,6 +152,53 @@ describe("background task restart recovery", () => {
         ...(outcome === "lost-runner" ? { failure: "background runner exited before recording command completion" } : { outputPath: join(directory, "output") }),
       });
     } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(process.platform === "win32").each(["finishes", "is stopped"] as const)("a task whose shell exited stays running until the job it left %s", async how => {
+    const directory = mkdtempSync(join(tmpdir(), `exocortex-drain-recovery-${process.pid}-`));
+    const taskId = "bash:123:draining";
+    const recordPath = backgroundTaskRecordPath(taskId, directory);
+    const outputPath = join(directory, "output");
+    const completions: BackgroundTaskCompletion[] = [];
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged: () => {},
+      onComplete: (_convId, completion) => completions.push(completion),
+    }, { directory, daemonPid: process.pid + 1, hasConversation: () => true, hasDeliveredCompletion: () => false });
+    const until = async (done: () => boolean) => { for (let i = 0; i < 500 && !done(); i++) await Bun.sleep(10); };
+    const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+    const runner = Bun.spawn([process.execPath, join(import.meta.dir, "tools/bash-runner.ts")], { stdin: "pipe", stdout: "ignore", cwd: directory, env: process.env });
+    try {
+      // The job holds the output for up to 10 s; its shell exits at once.
+      const command = "(i=0; until [ -e release ] || [ $i -ge 1000 ]; do sleep 0.01; i=$((i + 1)); done; echo final) & sleep 0.3";
+      runner.stdin.write(JSON.stringify({ type: "start", command, cwd: directory, windows: false, outputPath, terminateOnParentExit: true }) + "\n");
+      runner.stdin.write(JSON.stringify({ type: "background", recovery: {
+        recordPath, taskId, ownerConversationId: "drain-owner", title: command, startedAt: Date.now(),
+        backgroundedAt: Date.now(), originDaemonPid: process.pid, outputPath, cwd: directory,
+      } }) + "\n");
+      runner.stdin.end(); // the daemon that started it is gone
+      await until(() => existsSync(recordPath));
+      const shell = readBackgroundTaskRecord(recordPath)!.pid;
+      await until(() => !alive(shell));
+      expect(alive(shell)).toBe(false);
+
+      recovery.enableCompletionDelivery();
+      expect(completions).toEqual([]);
+      expect(listActiveConversationTasks("drain-owner")).toMatchObject([{ id: taskId, status: "running" }]);
+
+      if (how === "finishes") writeFileSync(join(directory, "release"), "");
+      else expect(stopBackgroundTask(taskId, false).result).toBe("stopping");
+      expect(await runner.exited).toBe(0);
+      recovery.scan();
+      expect(completions).toMatchObject([{ taskId, exitCode: 0, outputPath }]);
+      expect((await Bun.file(outputPath).text()).includes("final")).toBe(how === "finishes");
+    } finally {
+      writeFileSync(join(directory, "release"), "");
+      runner.kill();
+      await runner.exited;
       recovery.stop();
       rmSync(directory, { recursive: true, force: true });
     }
