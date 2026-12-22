@@ -333,9 +333,11 @@ function finish(code: number | null, signal: string | null): void {
   }
 
   if (backgrounded) {
-    stream.write(code !== 0 && code !== null
-      ? `\n[process exited with code ${code}]\n`
-      : "\n[process exited successfully]\n");
+    stream.write(signal !== null
+      ? `\n[process terminated by signal ${signal}]\n`
+      : code !== 0 && code !== null
+        ? `\n[process exited with code ${code}]\n`
+        : "\n[process exited successfully]\n");
   }
   stream.end(done);
 }
