@@ -590,6 +590,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
           id: toolState?.id || String(item.call_id ?? ""),
           name: toolState?.name || String(item.name ?? ""),
           input,
+          ...(item.status === "incomplete" ? { incomplete: true as const } : {}),
         };
         state.toolCalls.push(toolCall);
         state.toolCallsByOutputIndex.set(outputIndex, toolCall);
@@ -654,6 +655,7 @@ function handleStreamEvent(state: OpenAIReadState, event: Record<string, unknown
                 id: String(item.call_id ?? ""),
                 name: String(item.name ?? ""),
                 input,
+                ...(item.status === "incomplete" ? { incomplete: true as const } : {}),
               };
               state.toolCalls.push(toolCall);
               state.toolCallsByOutputIndex.set(outputIndex, toolCall);

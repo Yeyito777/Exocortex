@@ -12,6 +12,8 @@ export interface ApiToolCall {
   id: string;
   name: string;
   input: Record<string, unknown>;
+  /** The response ended before the call's input was complete: it must not run. */
+  incomplete?: true;
 }
 
 export type ContentBlock =

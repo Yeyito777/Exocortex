@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { readOpenAIEventsForTest } from "../providers/openai/stream";
 import type { ApiToolCall } from "../api";
 import {
+  buildExecutor,
   getToolDefaultTimeoutMs,
   getToolParallelSafety,
   getToolResourceClass,
@@ -141,4 +143,19 @@ describe("tool execution scheduling", () => {
     expect(result.output).toBe(abortMessage);
     expect(result.output.match(/Tool "browse" timed out/g)).toHaveLength(1);
   });
+});
+
+test("a call the response cut off is answered with an error, never run", async () => {
+  const complete = { type: "function_call", call_id: "call_0", name: "exec_command", status: "completed", arguments: '{"cmd":"echo ran"}' };
+  const cutOff = { type: "function_call", call_id: "call_1", name: "exec_command", status: "incomplete", arguments: '{"cmd":"rm -r build/ol' };
+  const end = { type: "response.incomplete", response: { incomplete_details: { reason: "max_output_tokens" }, output: [complete, cutOff] } };
+  const items = [complete, cutOff].map((item, output_index) => ({ type: "response.output_item.done", output_index, item }));
+  // With and without the per-item events.
+  for (const events of [[...items, end], [end]]) {
+    const { toolCalls } = readOpenAIEventsForTest(events);
+    const results = await buildExecutor({ provider: "openai" }, ["exec_command"])(toolCalls);
+    expect(results.map(result => [result.toolCallId, result.isError])).toEqual([["call_0", false], ["call_1", true]]);
+    expect(results[0].output).toContain("ran");
+    expect(results[1].output).toStartWith("Not run:");
+  }
 });
