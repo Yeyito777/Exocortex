@@ -14,8 +14,9 @@
  * *** End Patch
  */
 
+import { isUtf8 } from "buffer";
 import { dirname, isAbsolute, resolve } from "path";
-import { mkdir, rm, stat, writeFile } from "fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "fs/promises";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
 import { getString, summarizeParams } from "./util";
 import { isWindows } from "@exocortex/shared/paths";
@@ -395,7 +396,10 @@ function applyReplacements(lines: string[], replacements: Replacement[]): string
 }
 
 async function readFileText(path: string): Promise<string> {
-  return await Bun.file(path).text();
+  const bytes = await readFile(path);
+  // The whole file is written back, which would replace every such byte.
+  if (!isUtf8(bytes)) throw new Error(`Cannot patch ${path}: it is not valid UTF-8 text`);
+  return new TextDecoder().decode(bytes);
 }
 
 async function ensureParentDirectory(path: string): Promise<void> {

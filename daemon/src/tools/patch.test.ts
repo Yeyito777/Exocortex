@@ -143,6 +143,16 @@ describe("patch tool", () => {
     expect(readText(path)).toBe("a\nb\nc\n");
   });
 
+  test("refuses a file that is not UTF-8 instead of rewriting its bytes", async () => {
+    const cwd = tempWorkspace();
+    const original = Buffer.from("// Andr\xe9\nretries = 3\n", "latin1");
+    writeFileSync(join(cwd, "legacy.c"), original);
+    const result = await patch.execute({ cwd, input: "*** Begin Patch\n*** Update File: legacy.c\n@@\n-retries = 3\n+retries = 5\n*** End Patch" });
+    expect(result.isError).toBe(true);
+    expect(result.output).toContain("not valid UTF-8");
+    expect(readFileSync(join(cwd, "legacy.c"))).toEqual(original);
+  });
+
   test("reports files changed before a later hunk fails", async () => {
     const cwd = tempWorkspace();
     writeFileSync(join(cwd, "first.txt"), "one\n");
