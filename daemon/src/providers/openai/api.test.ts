@@ -2121,6 +2121,32 @@ describe("OpenAI replay input", () => {
   });
 });
 
+describe("OpenAI refusals", () => {
+  const refusal = "Sorry, I can't help with that request.";
+  const item = { type: "message", id: "msg_1", content: [{ type: "refusal", refusal }] };
+  const part = { item_id: "msg_1", output_index: 0, content_index: 0 };
+
+  test("a refusal is shown and kept as the reply's text", () => {
+    let streamed = "";
+    const result = readOpenAIEventsForTest([
+      { type: "response.output_item.added", output_index: 0, item: { ...item, content: [] } },
+      { type: "response.refusal.delta", ...part, delta: refusal.slice(0, 9) },
+      { type: "response.refusal.delta", ...part, delta: refusal.slice(9) },
+      { type: "response.refusal.done", ...part, refusal },
+      { type: "response.output_item.done", output_index: 0, item },
+      { type: "response.completed", response: { output: [item] } },
+    ], { onText: text => { streamed += text; } });
+    expect(streamed).toBe(refusal);
+    expect(result.blocks).toEqual([{ type: "text", text: refusal }]);
+    // Not "stop": a refused compaction must not install the refusal as the checkpoint.
+    expect(result.stopReason).toBe("refusal");
+  });
+
+  test("a refusal that only the completed response carries is kept too", () => {
+    expect(readOpenAIEventsForTest([{ type: "response.completed", response: { output: [item] } }]).text).toBe(refusal);
+  });
+});
+
 describe("OpenAI reasoning summaries", () => {
   test("captures a native compaction item without rendering assistant output", () => {
     const result = readOpenAIEventsForTest([
