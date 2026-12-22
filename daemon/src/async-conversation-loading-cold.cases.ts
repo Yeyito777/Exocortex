@@ -56,6 +56,25 @@ test("undoing a folder unwrap keeps every cold child loaded under cache pressure
   }
 });
 
+test("undoing a folder delete stores its instructions again, also after a restart before the undo", async () => {
+  for (const mode of ["recursive", "unwrap"] as const) {
+    const parent = convStore.createFolder(`rules ${mode}`)!;
+    const child = convStore.createFolder("nested rules", parent.id)!;
+    expect(convStore.setFolderInstructions(parent.id, "Write in Spanish.")).toBe(true);
+    expect(convStore.setFolderInstructions(child.id, "Include references.")).toBe(true);
+    const before = convStore.getEffectiveFolderInstructions(child.id);
+    expect(convStore.deleteFolder(parent.id, mode)).toBe(true);
+    // Redo deletes it again: that entry's undo must bring them back, too.
+    for (const step of [convStore.undoDeleteAsync, convStore.redoDeleteAsync, convStore.undoDeleteAsync]) {
+      convStore.loadFromDisk(); // what startup reads
+      expect((await step())?.type).toBe("sidebar_state");
+    }
+    convStore.loadFromDisk();
+    expect(convStore.getEffectiveFolderInstructions(child.id)).toBe(before);
+    convStore.deleteFolder(parent.id, "recursive", false);
+  }
+});
+
 test("undo and redo of a cold rename or mark apply without loading, and older entries stay reachable", async () => {
   const a = seed();
   const b = seed();

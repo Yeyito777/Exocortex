@@ -639,14 +639,20 @@ export interface TrashSidebarItemSnapshot {
   sortOrder: number;
 }
 
+/** Deleting a folder deletes its stored instructions; undo writes these back. */
+export interface TrashFolderInstructions {
+  folderId: string;
+  text: string;
+}
+
 export type TrashStackEntry =
   | { type: "conversation"; id: string }
   | { type: "conversations"; ids: string[] }
   | { type: "conversation_removed"; id: string }
   | { type: "conversations_removed"; ids: string[] }
-  | { type: "folder_recursive"; folderId: string; folders: PersistedFolderSummary[]; conversationIds: string[] }
+  | { type: "folder_recursive"; folderId: string; folders: PersistedFolderSummary[]; conversationIds: string[]; instructions?: TrashFolderInstructions[] }
   | { type: "folder_recursive_removed"; folderId: string }
-  | { type: "folder_unwrap"; folder: PersistedFolderSummary; children: TrashSidebarItemSnapshot[] }
+  | { type: "folder_unwrap"; folder: PersistedFolderSummary; children: TrashSidebarItemSnapshot[]; instructions?: TrashFolderInstructions[] }
   | { type: "folder_unwrapped"; folderId: string }
   | { type: "sidebar_items"; items: TrashSidebarItemSnapshot[] }
   | { type: "folder_create"; folder: PersistedFolderSummary; items: SidebarItemRef[] }
@@ -704,6 +710,13 @@ function normalizeSidebarItemRefs(raw: unknown): SidebarItemRef[] {
     .filter((item): item is SidebarItemRef => item !== null);
 }
 
+function normalizeTrashFolderInstructions(raw: unknown): { instructions?: TrashFolderInstructions[] } {
+  if (!Array.isArray(raw)) return {};
+  const instructions = raw.filter(entry => typeof entry?.folderId === "string" && typeof entry.text === "string")
+    .map(({ folderId, text }) => ({ folderId, text }));
+  return instructions.length > 0 ? { instructions } : {};
+}
+
 function normalizeTrashEntry(entry: unknown): TrashStackEntry | null {
   if (typeof entry === "string") return { type: "conversation", id: entry };
   if (!entry || typeof entry !== "object") return null;
@@ -726,13 +739,14 @@ function normalizeTrashEntry(entry: unknown): TrashStackEntry | null {
       folderId: record.folderId,
       folders: record.folders.map(folder => normalizeFolderSummary(folder as Partial<PersistedFolderSummary>)),
       conversationIds: Array.isArray(record.conversationIds) ? record.conversationIds.map(String) : [],
+      ...normalizeTrashFolderInstructions(record.instructions),
     };
   }
   if (record.type === "folder_recursive_removed" && typeof record.folderId === "string") {
     return { type: "folder_recursive_removed", folderId: record.folderId };
   }
   if (record.type === "folder_unwrap" && record.folder && Array.isArray(record.children)) {
-    return { type: "folder_unwrap", folder: normalizeFolderSummary(record.folder as Partial<PersistedFolderSummary>), children: normalizeSidebarItemSnapshots(record.children) };
+    return { type: "folder_unwrap", folder: normalizeFolderSummary(record.folder as Partial<PersistedFolderSummary>), children: normalizeSidebarItemSnapshots(record.children), ...normalizeTrashFolderInstructions(record.instructions) };
   }
   if (record.type === "folder_unwrapped" && typeof record.folderId === "string") {
     return { type: "folder_unwrapped", folderId: record.folderId };

@@ -379,6 +379,22 @@ function saveFolderInstructionsState(): void {
   persistence.saveFolderInstructions(folderInstructions);
 }
 
+/** For a folder deletion's undo entry: the instructions its stored folder rows take with them. */
+function folderInstructionSnapshots(folderIds: Iterable<string>): { instructions?: persistence.TrashFolderInstructions[] } {
+  const instructions = [...folderIds].flatMap(folderId => {
+    const text = folderInstructions.get(folderId);
+    return text ? [{ folderId, text }] : [];
+  });
+  return instructions.length > 0 ? { instructions } : {};
+}
+
+/** Undo of a folder deletion: write its instructions back, once its folders are saved. */
+function restoreFolderInstructions(instructions: persistence.TrashFolderInstructions[] | undefined): void {
+  if (!instructions?.length) return;
+  for (const { folderId, text } of instructions) folderInstructions.set(folderId, text);
+  saveFolderInstructionsState();
+}
+
 function getItemParent(item: SidebarItemRef): string | null | undefined {
   if (item.type === "conversation") return summaries.get(item.id)?.folderId ?? null;
   return folders.get(item.id)?.parentId ?? null;
@@ -1229,6 +1245,7 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
       folders.set(folder.id, { ...folder });
     }
     saveFolderState();
+    restoreFolderInstructions(entry.instructions);
     saveSummaryIndex();
     pushOppositeSidebarEntry(direction, { type: "folder_recursive_removed", folderId: entry.folderId });
     log("info", `conversations: restored folder tree from trash (${entry.folders.length} folders, ${restored.length} conversations)`);
@@ -1244,8 +1261,9 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
       .filter(summary => summary.folderId && folderIds.has(summary.folderId))
       .map(summary => summary.id);
     if (folderSnapshots.length === 0 && conversationIds.length === 0) return null;
+    const instructions = folderInstructionSnapshots(folderIds);
     if (!deleteFolder(entry.folderId, "recursive", false)) return null;
-    pushOppositeSidebarEntry(direction, { type: "folder_recursive", folderId: entry.folderId, folders: folderSnapshots, conversationIds });
+    pushOppositeSidebarEntry(direction, { type: "folder_recursive", folderId: entry.folderId, folders: folderSnapshots, conversationIds, ...instructions });
     return sidebarStateWithDeleted(conversationIds) ?? { type: "sidebar_state" };
   }
 
@@ -1270,6 +1288,7 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
       }
     }
     saveFolderState();
+    restoreFolderInstructions(entry.instructions);
     saveSummaryIndex();
     pushOppositeSidebarEntry(direction, { type: "folder_unwrapped", folderId: entry.folder.id });
     log("info", `conversations: restored unwrapped folder ${entry.folder.id}`);
@@ -1279,7 +1298,7 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
   if (entry.type === "folder_unwrapped") {
     const folder = folders.get(entry.folderId);
     if (!folder) return null;
-    const undoEntry: persistence.TrashStackEntry = { type: "folder_unwrap", folder: { ...folder }, children: childSnapshots(entry.folderId) };
+    const undoEntry: persistence.TrashStackEntry = { type: "folder_unwrap", folder: { ...folder }, children: childSnapshots(entry.folderId), ...folderInstructionSnapshots([entry.folderId]) };
     if (!deleteFolder(entry.folderId, "unwrap", false)) return null;
     pushOppositeSidebarEntry(direction, undoEntry);
     return { type: "sidebar_state" };
@@ -1422,6 +1441,7 @@ function applySidebarHistoryAsync(direction: SidebarUndoDirection): Promise<Asyn
         if (entry.type === "folder_recursive") {
           for (const folder of entry.folders) folders.set(folder.id, { ...folder });
           saveFolderState();
+          restoreFolderInstructions(entry.instructions);
           pushOppositeSidebarEntry(direction, { type: "folder_recursive_removed", folderId: entry.folderId });
           return { type: "sidebar_state" as const };
         }
@@ -3007,7 +3027,7 @@ export function deleteFolder(folderId: string, mode: "recursive" | "unwrap" = "r
     const children: SidebarItemRef[] = sidebarEntries(folderId).map(entry => ({ type: entry.type, id: entry.id }));
     if (recordUndo) {
       try {
-        persistence.pushTrashEntry({ type: "folder_unwrap", folder: { ...folder }, children: childSnapshots(folderId) });
+        persistence.pushTrashEntry({ type: "folder_unwrap", folder: { ...folder }, children: childSnapshots(folderId), ...folderInstructionSnapshots([folderId]) });
       } catch (err) {
         log("error", `conversations: failed to record undo entry before unwrapping folder ${folderId}: ${err}`);
         return false;
@@ -3038,7 +3058,7 @@ export function deleteFolder(folderId: string, mode: "recursive" | "unwrap" = "r
   }
 
   for (const convId of conversationIds) materializeConversationOverlaysForTrash(convId);
-  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds }, recordUndo)) {
+  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds, ...folderInstructionSnapshots(folderIds) }, recordUndo)) {
     return false;
   }
   for (const convId of conversationIds) stopConversationWorkspaceUsers(convId);

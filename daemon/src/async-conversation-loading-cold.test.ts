@@ -16,6 +16,6 @@ test("cold conversations through undo, deletion, subagents, Chrono sleeps and co
   const output = child.stdout.toString() + child.stderr.toString();
   expect(child.exitCode, output).toBe(0);
   expect(output).toContain("0 fail");
-  expect(output).toContain("16 pass");
-  // A child process running every case, each with its own limit: 16 x 5 s would be the budget in place.
+  expect(output).toContain("17 pass");
+  // A child process running every case, each with its own limit: 17 x 5 s would be the budget in place.
 }, 30_000);
