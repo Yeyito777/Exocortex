@@ -5,6 +5,8 @@
  * Each oldText is matched against the original file contents, not against the
  * incrementally edited result. Line ending differences may be matched without
  * rewriting any bytes outside the selected spans; Unicode is never normalized.
+ * The file is handled as bytes (one per character), so what is not valid UTF-8
+ * in it survives an edit elsewhere.
  */
 
 import { constants } from "fs";
@@ -63,9 +65,14 @@ function restoreLineEndings(text: string, ending: "\r\n" | "\n"): string {
   return ending === "\r\n" ? text.replace(/\n/g, "\r\n") : text;
 }
 
+/** Text as its UTF-8 bytes, one per character, and back. */
+const toBytes = (text: string): string => Buffer.from(text, "utf-8").toString("latin1");
+const fromBytes = (bytes: string): string => Buffer.from(bytes, "latin1").toString("utf-8");
+const BOM = toBytes("\uFEFF");
+
 function stripBom(text: string): { bom: string; text: string } {
-  return text.startsWith("\uFEFF")
-    ? { bom: "\uFEFF", text: text.slice(1) }
+  return text.startsWith(BOM)
+    ? { bom: BOM, text: text.slice(BOM.length) }
     : { bom: "", text };
 }
 
@@ -308,7 +315,7 @@ async function executeEdit(
       throwIfAborted();
 
       const buffer = await readFile(absolutePath);
-      const rawContent = buffer.toString("utf-8");
+      const rawContent = buffer.toString("latin1");
       throwIfAborted();
 
       const { bom, text: content } = stripBom(rawContent);
@@ -316,13 +323,13 @@ async function executeEdit(
       const normalizedContent = normalizeToLF(content);
       const { matches } = applyEditsToNormalizedContent(
         normalizedContent,
-        prepared.edits,
+        prepared.edits.map(edit => ({ oldText: toBytes(edit.oldText), newText: toBytes(edit.newText) })),
         prepared.path,
       );
       throwIfAborted();
 
-      // Map normalized LF positions back to the original byte-preserving JS
-      // string positions, including mixed CRLF/LF and lone CR terminators.
+      // Map normalized LF positions back to the original byte
+      // positions, including mixed CRLF/LF and lone CR terminators.
       const sourcePositions: number[] = [];
       for (let at = 0; at < content.length; at++) {
         sourcePositions.push(at);
@@ -338,10 +345,10 @@ async function executeEdit(
         newContent = newContent.slice(0, start) + restoreLineEndings(match.newText, ending) + newContent.slice(end);
       }
       const finalContent = bom + newContent;
-      await writeFile(absolutePath, finalContent, "utf-8");
+      await writeFile(absolutePath, finalContent, "latin1");
       throwIfAborted();
 
-      const excerpt = formatChangedExcerpt(content, newContent);
+      const excerpt = formatChangedExcerpt(fromBytes(content), fromBytes(newContent));
       const output = `Successfully replaced ${prepared.edits.length} block(s) in ${prepared.path}.${excerpt ? `\n${excerpt}` : ""}`;
       return { output: cap(output), isError: false };
     });
