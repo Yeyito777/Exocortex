@@ -4,7 +4,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { DaemonServer } from "./server";
 import { createHandler } from "./handler";
-import { applyAllPendingSystemInstructions, clearActiveJob, create, get, getEffectiveSystemInstructions, getSystemInstructions, loadFromDisk, remove, setActiveJob, setSystemInstructions } from "./conversations";
+import { applyAllPendingSystemInstructions, applyPendingSystemInstructions, clearActiveJob, create, get, getEffectiveSystemInstructions, getSystemInstructions, loadFromDisk, remove, setActiveJob, setSystemInstructions, undoDeleteAsync } from "./conversations";
 import { loadPendingConversationInstructions, savePendingConversationInstructions } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import type { streamMessage } from "./api";
@@ -202,6 +202,26 @@ describe("conversation instructions saved mid-turn", () => {
     clearActiveJob(convId);
     await waitFor(() => storedInstructions(convId) === null, "clear to land");
     expect(get(convId)!.messages.some(message => message.role === "system_instructions")).toBe(false);
+  });
+
+  test("a save outlives deleting the conversation mid-turn and undoing it", async () => {
+    const convId = mkId("deleted");
+    create(convId, "openai", "gpt-5.5");
+    setActiveJob(convId, new AbortController(), Date.now());
+    setSystemInstructions(convId, "Saved before the delete.");
+    expect(remove(convId)).toBe(true); // ends the turn
+    // The daemon tries to apply it to the deleted conversation, now and at a restart.
+    await Bun.sleep(0);
+    expect(await applyPendingSystemInstructions(convId)).toBe(false);
+    loadFromDisk();
+    applyAllPendingSystemInstructions();
+    await Bun.sleep(0);
+
+    expect((await undoDeleteAsync())?.type).toBe("conversation");
+    expect(getSystemInstructions(convId)).toBe("Saved before the delete.");
+    expect(await applyPendingSystemInstructions(convId)).toBe(true);
+    expect(storedInstructions(convId)).toBe("Saved before the delete.");
+    expect(loadPendingConversationInstructions().has(convId)).toBe(false);
   });
 
   test("a save still pending when the daemon stopped lands after it starts again", async () => {

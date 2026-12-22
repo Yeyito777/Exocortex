@@ -1586,6 +1586,8 @@ export function applyPendingModel(id: string, atTurnStart = false): boolean {
     // Not loaded yet: the next turn's start applies it.
     return false;
   }
+  // Deleted with undo mid-turn: it waits for the conversation to come back.
+  if (!conv && hasDeletedConversation(id)) return false;
   pendingModelSelections.delete(id);
   savePendingModelSelections();
   if (!conv || !hasProvider(selection.provider)) {
@@ -1713,7 +1715,8 @@ export async function applyPendingSystemInstructions(id: string): Promise<boolea
     return false;
   }
   if (!conv) {
-    if (pendingSystemInstructions.delete(id)) savePendingSystemInstructions();
+    // Deleted with undo mid-turn: they wait for it to come back.
+    if (!hasDeletedConversation(id) && pendingSystemInstructions.delete(id)) savePendingSystemInstructions();
     return false;
   }
   const text = pendingSystemInstructions.get(id);
