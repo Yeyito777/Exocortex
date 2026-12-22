@@ -149,6 +149,19 @@ test("indexed tail unwind and explicit archive rewrite preserve canonical histor
   expect(archiveWindow(loaded!.messages)).toBeNull();
 });
 
+test("a compacted conversation still loads after /trim and a restart, with all of its history editable", async () => {
+  for (const mode of ["messages", "toolresults"] as const) {
+    const id = seed();
+    await convStore.getFullAsync(id);
+    expect(convStore.trimConversation(id, mode, 2)?.changed).toBe(true);
+    const kept = convStore.get(id)!.messages.length;
+    convStore.conversationCacheInternalsForTest.evictClean();
+    expect(convStore.getCached(id)).toBeUndefined();
+    expect((await convStore.getAsync(id))?.messages).toHaveLength(kept);
+    expect((await convStore.unwindTo(id, 0, `trimmed-unwind-${mode}`))?.status).toBe("applied");
+  }
+});
+
 test("an asynchronous full-read preparation cannot overwrite a new stream handoff", async () => {
   const id = `async-runtime-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   ids.push(id);

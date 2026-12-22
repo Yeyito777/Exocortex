@@ -2550,19 +2550,33 @@ export class SqliteConversationStore implements ConversationRepository {
     return state.messages.length === conv.messages.length ? null : common + offset;
   }
 
+  /** The display boundary (rebuildDisplay) a stored message is, if any; null when there is no such message. */
+  private displayBoundary(id: string, sequence: number): string | null {
+    return this.db.query<{ boundary: string }, [string, number]>(`
+      SELECT CASE WHEN is_real_user=1 THEN 'user'
+        WHEN role='system' AND json_extract(metadata_json, '$.kind')='context_compaction_finished'
+          THEN 'divider ' || COALESCE(json_extract(metadata_json, '$.startedAt'), '')
+        ELSE '' END AS boundary
+      FROM messages WHERE conversation_id=? AND sequence=?
+    `).get(id, sequence)?.boundary ?? null;
+  }
+
   private rebuildDisplay(
     conv: Conversation,
     changedAt: number,
-    options: { validatedUnwind?: boolean } = {},
+    options: { validatedUnwind?: boolean; movedBoundary?: boolean } = {},
   ): void {
     // Rebuild only from the last affected real user turn. Resolve that boundary
     // and its absolute counters from indexed normalized rows rather than scanning
     // the complete in-memory prefix on every append.
+    // `movedBoundary`: the message now at changedAt came from further down, so
+    // its entry sits behind those of removed messages: start before it.
+    const lastStart = options.movedBoundary ? changedAt - 1 : changedAt;
     let startSequence = this.db.query<{ sequence: number }, [string, number]>(`
       SELECT sequence FROM messages
       WHERE conversation_id=? AND is_real_user=1 AND sequence<=?
       ORDER BY sequence DESC LIMIT 1
-    `).get(conv.id, Math.min(changedAt, Math.max(0, storedMessageCount(conv.messages) - 1)))?.sequence ?? 0;
+    `).get(conv.id, Math.min(lastStart, Math.max(0, storedMessageCount(conv.messages) - 1)))?.sequence ?? 0;
     // Compaction dividers are independently rendered boundaries. Rebuilding an
     // entire user group can otherwise rematerialize hundreds of MB after each
     // append in a long-running single user turn.
@@ -2574,7 +2588,7 @@ export class SqliteConversationStore implements ConversationRepository {
       WHERE m.conversation_id=? AND m.sequence>? AND m.sequence<=? AND m.role='system'
       AND json_extract(m.metadata_json, '$.kind')='context_compaction_finished'
       ORDER BY m.sequence DESC LIMIT 1
-    `).get(conv.id, startSequence, changedAt);
+    `).get(conv.id, startSequence, lastStart);
     if (divider) startSequence = divider.sequence;
     const userOffset = this.db.query<{ count: number }, [string, number]>(`
       SELECT COUNT(*) AS count FROM messages
@@ -2653,6 +2667,31 @@ export class SqliteConversationStore implements ConversationRepository {
     this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(displayCount, conv.id);
   }
 
+  /**
+   * Run a transaction that deletes messages of `ownerIds`. Tool outputs and
+   * images their clones share then move to the clones (the rehome trigger),
+   * which raises those clones' revisions though their content is the same. A
+   * loaded clone that was current stays current, or its next write is refused.
+   */
+  private transactKeepingClonesCurrent(ownerIds: readonly string[], body: () => void): void {
+    let kept: Array<{ state: LoadedConversationState; readRevision: string | null }> = [];
+    this.db.transaction(() => {
+      const clones = new Map<string, LoadedConversationState>();
+      for (const ownerId of ownerIds) {
+        for (const { id } of this.db.query<{ id: string }, [string]>(
+          "SELECT DISTINCT conversation_id AS id FROM message_blob_aliases WHERE owner_conversation_id=?",
+        ).all(ownerId)) {
+          const loaded = ownerIds.includes(id) ? undefined : this.loadedById.get(id)?.deref();
+          const state = loaded && this.loadedState.get(loaded);
+          if (state?.readRevision && state.readRevision === this.runtimeCacheToken(id)) clones.set(id, state);
+        }
+      }
+      body();
+      kept = [...clones].map(([id, state]) => ({ state, readRevision: this.runtimeCacheToken(id) }));
+    })();
+    for (const { state, readRevision } of kept) state.readRevision = readRevision ?? undefined;
+  }
+
   save(conv: Conversation, options: { forceMessages?: boolean; generation?: number } = {}): void {
     assertSafeId(conv.id);
     archiveWindow(conv.messages); // validate immutable prefix before ANY delete/upsert
@@ -2668,7 +2707,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const generation = options.generation ?? ((existing?.storage_generation ?? 0) + 1);
     const changedAt = this.firstChangedMessage(conv, options.forceMessages === true);
     let readRevision: string | undefined;
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent([conv.id], () => {
       if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
       this.upsertConversationRow(conv, generation);
       this.faultInjection?.("save.after-conversation");
@@ -2679,6 +2718,7 @@ export class SqliteConversationStore implements ConversationRepository {
               WHERE conversation_id=? AND sequence>=?
             `).get(conv.id, changedAt)!.bytes
           : 0;
+        const replaced = this.displayBoundary(conv.id, changedAt);
         this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(conv.id, changedAt);
         let insertedBytes = 0;
         const offset = messageSequenceOffset(conv.messages);
@@ -2688,7 +2728,9 @@ export class SqliteConversationStore implements ConversationRepository {
           insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]);
         }
         this.faultInjection?.("save.after-messages");
-        this.rebuildDisplay(conv, changedAt);
+        this.rebuildDisplay(conv, changedAt, {
+          movedBoundary: replaced !== null && replaced !== this.displayBoundary(conv.id, changedAt),
+        });
         this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
           .run((existing?.content_bytes ?? 0) - removedBytes + insertedBytes, conv.id);
         this.faultInjection?.("save.after-display");
@@ -2707,7 +2749,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       this.faultInjection?.("save.before-commit");
       if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
+    });
     const previousReceipt = loaded?.lastUnwindReceipt ?? null;
     this.loadedState.set(conv, {
       messageOffset: messageSequenceOffset(conv.messages),
@@ -2858,7 +2900,7 @@ export class SqliteConversationStore implements ConversationRepository {
       historyTotalEntries: options.historyTotalEntries,
     };
     let readRevision: string | undefined;
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent([base.id], () => {
       if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
       const removedBytes = this.db.query<{ bytes: number }, [string, number]>(`
         SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
@@ -2911,7 +2953,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       this.faultInjection?.("unwind.before-commit");
       if (loaded.readRevision) readRevision = this.runtimeCacheToken(base.id)!;
-    })();
+    });
     this.loadedState.set(base, {
       messageOffset: offset,
       generation,
@@ -3224,7 +3266,7 @@ export class SqliteConversationStore implements ConversationRepository {
    */
   purgeConversations(ids: string[]): string[] {
     const purged: string[] = [];
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent(ids, () => {
       for (const id of new Set(ids)) {
         const deleted = this.db.query("DELETE FROM conversations WHERE id=?").run(id).changes > 0;
         for (const table of ["queued_messages", "btw_sessions", "btw_receipts", "import_sources"]) {
@@ -3234,7 +3276,7 @@ export class SqliteConversationStore implements ConversationRepository {
         this.loadedById.delete(id);
         if (deleted) purged.push(id);
       }
-    })();
+    });
     return purged;
   }
 

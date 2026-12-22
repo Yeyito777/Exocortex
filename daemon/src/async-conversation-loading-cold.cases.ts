@@ -56,6 +56,25 @@ test("undoing a folder unwrap keeps every cold child loaded under cache pressure
   }
 });
 
+test("undoing a folder delete stores its instructions again, also after a restart before the undo", async () => {
+  for (const mode of ["recursive", "unwrap"] as const) {
+    const parent = convStore.createFolder(`rules ${mode}`)!;
+    const child = convStore.createFolder("nested rules", parent.id)!;
+    expect(convStore.setFolderInstructions(parent.id, "Write in Spanish.")).toBe(true);
+    expect(convStore.setFolderInstructions(child.id, "Include references.")).toBe(true);
+    const before = convStore.getEffectiveFolderInstructions(child.id);
+    expect(convStore.deleteFolder(parent.id, mode)).toBe(true);
+    // Redo deletes it again: that entry's undo must bring them back, too.
+    for (const step of [convStore.undoDeleteAsync, convStore.redoDeleteAsync, convStore.undoDeleteAsync]) {
+      convStore.loadFromDisk(); // what startup reads
+      expect((await step())?.type).toBe("sidebar_state");
+    }
+    convStore.loadFromDisk();
+    expect(convStore.getEffectiveFolderInstructions(child.id)).toBe(before);
+    convStore.deleteFolder(parent.id, "recursive", false);
+  }
+});
+
 test("undo and redo of a cold rename or mark apply without loading, and older entries stay reachable", async () => {
   const a = seed();
   const b = seed();
@@ -347,5 +366,35 @@ test("a cold instruction snapshot superseded before delivery is retried without 
   } finally {
     globalThis.Worker = NativeWorker;
     stopConversationLoader();
+  }
+});
+
+test("a loaded copy still takes messages after its original is edited, rewritten or purged", async () => {
+  const id = convStore.generateId();
+  ids.push(id);
+  convStore.create(id, "openai", "gpt-6.1-sol", "original");
+  const toolRound = (tool: string) => [
+    { role: "user" as const, content: `run ${tool}`, metadata: null },
+    { role: "assistant" as const, content: [{ type: "tool_use" as const, id: tool, name: "exec_command", input: {} }], metadata: null },
+    { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: tool, content: `output of ${tool}, long enough to trim` }], metadata: null },
+    { role: "assistant" as const, content: "done", metadata: null },
+  ];
+  convStore.appendMessages(id, ["one", "two", "three"].flatMap(toolRound));
+  const copies = [convStore.clone(id)!.id, convStore.clone(id)!.id];
+  ids.push(...copies);
+  for (const copy of copies) await convStore.getAsync(copy);
+  // Each of these deletes stored tool outputs the copies share.
+  const edits: Array<[string, () => unknown]> = [
+    ["edited", () => convStore.unwindTo(id, 2, "edit-original")],
+    ["trimmed", async () => { await convStore.getFullAsync(id); return convStore.trimConversation(id, "toolresults", 1)?.changed; }],
+    ["purged", () => convStore.purge(id)],
+  ];
+  for (const [text, edit] of edits) {
+    expect(await edit()).toBeTruthy();
+    for (const copy of copies) expect(convStore.appendMessages(copy, [{ role: "user", content: text, metadata: null }])).toBe(true);
+  }
+  for (const copy of copies) {
+    expect(convStore.getToolOutputs(copy)?.map(tool => tool.toolCallId)).toEqual(["one", "two", "three"]);
+    expect(persistence.load(copy)!.messages.slice(-3).map(message => message.content)).toEqual(["edited", "trimmed", "purged"]);
   }
 });

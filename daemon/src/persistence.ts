@@ -26,6 +26,7 @@ export type {
   PersistedUnwindReceipt,
   SaveUnwindOptions,
   TrashSidebarItemSnapshot,
+  TrashFolderInstructions,
   TrashStackEntry,
 } from "./json-persistence";
 export { SqliteConversationStore, sqliteConversationStorePath } from "./sqlite-conversation-store";

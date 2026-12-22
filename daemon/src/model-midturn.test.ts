@@ -12,6 +12,6 @@ test("model switches queued mid-turn wait for the turn, on both stores", () => {
     const output = child.stdout.toString() + child.stderr.toString();
     expect(child.exitCode, `${store}: ${output}`).toBe(0);
     expect(output).toContain("0 fail");
-    expect(output).toContain("5 pass");
+    expect(output).toContain("6 pass");
   }
 }, 60_000);

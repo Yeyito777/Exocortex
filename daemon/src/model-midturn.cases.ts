@@ -4,7 +4,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { DaemonServer } from "./server";
 import { createHandler } from "./handler";
-import { applyAllPendingModels, clearActiveJob, create, get, getPendingModel, getSummary, loadFromDisk, remove, setActiveJob, setModel, setPendingModel, setPendingModelAppliedListener } from "./conversations";
+import { applyAllPendingModels, applyPendingModel, clearActiveJob, create, get, getPendingModel, getSummary, loadFromDisk, remove, setActiveJob, setModel, setPendingModel, setPendingModelAppliedListener, undoDeleteAsync } from "./conversations";
 import { loadPendingModelSelectionsJson, savePendingModelSelectionsJson } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { broadcastConversationUpdated } from "./conversation-events";
@@ -221,6 +221,20 @@ describe("model switches queued mid-turn", () => {
     } finally {
       await h.close();
     }
+  });
+
+  test("a queued switch outlives deleting the conversation mid-turn and undoing it", async () => {
+    const convId = mkId("deleted");
+    create(convId, "openai", "gpt-5.5", undefined, "high");
+    setActiveJob(convId, new AbortController(), Date.now());
+    setPendingModel(convId, { provider: "openai", model: "gpt-5.4", effort: "low" });
+    expect(remove(convId)).toBe(true); // ends the turn, which tries to apply it
+    applyAllPendingModels();
+    expect((await undoDeleteAsync())?.type).toBe("conversation");
+    expect(getPendingModel(convId)).toEqual({ provider: "openai", model: "gpt-5.4", effort: "low" });
+    expect(applyPendingModel(convId, true)).toBe(true);
+    expect(get(convId)!.model).toBe("gpt-5.4");
+    expect(loadPendingModelSelectionsJson()[convId]).toBeUndefined();
   });
 
   test("a switch queued when the daemon stopped mid-turn takes effect after it starts again", () => {
