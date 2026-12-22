@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationsDir, dataDir, trashedConversationWorkspaceDir, trashDir } from "@exocortex/shared/paths";
 import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
-import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
+import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted } from "./persistence";
@@ -255,6 +255,21 @@ describe("folders", () => {
     expect(undoDelete()).toEqual({ type: "sidebar_state" });
     expect(listSidebarState().folders.find(candidate => candidate.id === folder.id)).toMatchObject({ id: folder.id, parentId: null });
     expect(getSummary(childId)).toMatchObject({ folderId: folder.id });
+  });
+
+  test("a failed queue write during a batch delete leaves no conversation behind to block its undo", () => {
+    const ids = [mkId("batch-queue-failure-a"), mkId("batch-queue-failure-b")];
+    for (const id of ids) create(id, "openai", "gpt-5.4", id);
+    pushQueuedMessage(ids[0], "Follow up", "message-end");
+    setMessageQueuePersistenceFailureForTest(new Error("disk full"));
+    try {
+      expect(removeMany(ids)).toEqual(ids);
+    } finally {
+      setMessageQueuePersistenceFailureForTest(null);
+    }
+    expect(ids.map(hasConversation)).toEqual([false, false]);
+    expect(undoDelete()?.type).toBe("conversations");
+    expect(ids.map(hasConversation)).toEqual([true, true]);
   });
 
   test("undo restores a batch conversation delete as one sidebar entry", () => {

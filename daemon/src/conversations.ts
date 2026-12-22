@@ -1029,12 +1029,19 @@ function removeConversationState(id: string): boolean {
   streaming.clearActiveJob(id);
   streaming.clearStreamHandoff(id);
   streaming.resetChunkCounter(id);
-  messageQueue.clearQueuedMessages(id);
-  if (persistence.hasConversationUnwindReceipt(id)) {
-    // Deletion can follow a recovered unwind whose prior queue write failed. Make
-    // the current snapshot durable before removing its last tombstone receipt.
-    messageQueue.persistQueuedMessagesSnapshot();
-    persistence.removeConversationUnwindReceipt(id);
+  try {
+    messageQueue.clearQueuedMessages(id);
+    if (persistence.hasConversationUnwindReceipt(id)) {
+      // Deletion can follow a recovered unwind whose prior queue write failed. Make
+      // the current snapshot durable before removing its last tombstone receipt.
+      messageQueue.persistQueuedMessagesSnapshot();
+      persistence.removeConversationUnwindReceipt(id);
+    }
+  } catch (err) {
+    // The deletion is already committed: stopping here would leave the rest of
+    // its batch in memory, where undo refuses to restore over it. The queue
+    // scheduler drops entries whose conversation is gone.
+    log("error", `conversations: failed to clear queued messages of deleted ${id}: ${err instanceof Error ? err.message : String(err)}`);
   }
   streaming.clearGoalContinuationAfterStream(id);
   streaming.clearHistoryUnwindPending(id);
