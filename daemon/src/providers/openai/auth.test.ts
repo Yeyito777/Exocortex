@@ -6,11 +6,13 @@ import {
   getOpenAIAuthSessionRevision,
   getVerifiedSession,
   listAccounts,
+  removeAccount,
   setOpenAIBrowserOAuthForTest,
   setOpenAIDeviceOAuthForTest,
   switchAccount,
   type StoredOpenAIAuthPool,
 } from "./auth";
+import { OPENAI_TOKEN_URL, OPENAI_USERINFO_URL } from "./constants";
 import type { StoredOpenAIAuth } from "./session";
 
 const originalFetch = globalThis.fetch;
@@ -284,5 +286,68 @@ describe("OpenAI multi-account auth", () => {
     await expect(getVerifiedSession()).resolves.toEqual({ kind: "chatgpt", accessToken: "token-two", accountId: "acct_two", accountKey: "acct_two" });
     await expect(getVerifiedSession()).resolves.toEqual({ kind: "chatgpt", accessToken: "token-two", accountId: "acct_two", accountKey: "acct_two" });
     expect(loadProviderAuth<StoredOpenAIAuthPool>("openai")?.currentIndex).toBe(1);
+  });
+
+  /** Account "a" of [z, a, b] is selected with an expired token; its refresh is held until `answer`. */
+  function heldRefresh() {
+    const accounts = ["z", "a", "b"].map(name => makeAuth(`${name}@example.com`, `acct_${name}`, `token-${name}`));
+    accounts[1].tokens.expiresAt = Date.now() - 1_000;
+    saveProviderAuth("openai", { ...accounts[1], multiAccountVersion: 1, accounts, currentIndex: 1 } satisfies StoredOpenAIAuthPool);
+    let answer!: () => void;
+    const held = new Promise<void>(resolve => { answer = resolve; });
+    let begin!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input) === OPENAI_USERINFO_URL) return Response.json({ sub: "acct_a", email: "a@example.com" });
+      if (String(input) !== OPENAI_TOKEN_URL) return new Response("{}", { status: 200 });
+      // OpenAI rotates: each refresh token works once.
+      if (new URLSearchParams(String(init?.body)).get("refresh_token") !== "token-a-refresh") {
+        return new Response(JSON.stringify({ error: { code: "refresh_token_reused" } }), { status: 401 });
+      }
+      begin();
+      await held;
+      return Response.json({ access_token: "token-a2", refresh_token: "token-a2-refresh", expires_in: 3_600 });
+    }) as unknown as typeof fetch;
+    return { answer, started };
+  }
+  const storedTokens = () => loadProviderAuth<StoredOpenAIAuthPool>("openai")!.accounts.map(account => account.tokens.refreshToken);
+
+  for (const [caller, refresh] of [
+    ["a request", () => getVerifiedSession()],
+    ["/login openai", () => ensureAuthenticated()],
+  ] as const) {
+    test(`switching accounts while ${caller} refreshes the login keeps the new refresh token`, async () => {
+      const { answer, started } = heldRefresh();
+      const refreshing = refresh();
+      await started;
+      switchAccount("b@example.com");
+      answer();
+      await refreshing;
+      // The switch stands, and the account left behind still works.
+      expect(listAccounts().find(account => account.current)?.email).toBe("b@example.com");
+      expect(storedTokens()).toEqual(["token-z-refresh", "token-a2-refresh", "token-b-refresh"]);
+      switchAccount("a@example.com");
+      expect((await getVerifiedSession()).accessToken).toBe("token-a2");
+    });
+  }
+
+  test("removing another account during a refresh stores the new login on its own account", async () => {
+    const { answer, started } = heldRefresh();
+    const refreshing = getVerifiedSession();
+    await started;
+    removeAccount("z@example.com");
+    answer();
+    expect((await refreshing).accessToken).toBe("token-a2");
+    expect(storedTokens()).toEqual(["token-a2-refresh", "token-b-refresh"]);
+  });
+
+  test("a refresh that ends after its account was removed does not bring it back", async () => {
+    const { answer, started } = heldRefresh();
+    const refreshing = getVerifiedSession();
+    await started;
+    removeAccount("a@example.com");
+    answer();
+    await refreshing;
+    expect(storedTokens()).toEqual(["token-z-refresh", "token-b-refresh"]);
   });
 });

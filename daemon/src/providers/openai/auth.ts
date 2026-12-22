@@ -164,6 +164,20 @@ function saveStoredAuth(auth: StoredOpenAIAuth): void {
   saveStoredAuthPool(pool);
 }
 
+/**
+ * Store a refreshed login on the account that held the used refresh token,
+ * selected or not: OpenAI rotates refresh tokens, so losing the new one signs
+ * that account out. Returns whether that account is still the selected one.
+ */
+function saveRefreshedAccount(usedRefreshToken: string, refreshed: StoredOpenAIAuth): boolean {
+  const pool = loadStoredAuthPool();
+  const index = pool.accounts.findIndex(account => account.tokens?.refreshToken === usedRefreshToken);
+  if (index < 0) return false;
+  pool.accounts[index] = refreshed;
+  saveStoredAuthPool(pool);
+  return index === normalizeCurrentIndex(pool.currentIndex, pool.accounts.length);
+}
+
 function authSessionFingerprint(stored: StoredOpenAIAuth | null | undefined): string | null {
   if (!stored) return null;
   return `sha256:${createHash("sha256").update(JSON.stringify([
@@ -363,8 +377,7 @@ async function ensureChatGPTAuthenticated(callbacks?: LoginCallbacks, options?: 
         authMode: stored.authMode,
         fallbackIdToken: stored.idToken,
       });
-      if (!isCurrentStoredSession(stored)) return ensureChatGPTAuthenticated(callbacks, options);
-      saveStoredAuth(refreshed);
+      if (!saveRefreshedAccount(stored.tokens.refreshToken, refreshed)) return ensureChatGPTAuthenticated(callbacks, options);
       return { status: "refreshed", email: refreshed.profile?.email ?? null };
     } catch {
       // Fall through to the user-selected interactive login flow.
@@ -800,8 +813,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
       authMode: stored.authMode,
       fallbackIdToken: stored.idToken,
     });
-    if (!isCurrentStoredSession(stored)) return getVerifiedChatGPTSession();
-    saveAccountAt(index, refreshed);
+    if (!saveRefreshedAccount(stored.tokens.refreshToken, refreshed)) return getVerifiedChatGPTSession();
     return cacheVerifiedSession({ kind: "chatgpt", accessToken: refreshed.tokens.accessToken, accountId: refreshed.accountId, accountKey: getAccountKey(refreshed) });
   }
 
