@@ -211,6 +211,34 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     } finally { removeBackgroundTaskRecord(session.recordPath!); }
   });
 
+  test.skipIf(process.platform !== "linux")("a stop kills a worker that ignores SIGTERM and holds neither pipe", async () => {
+    let stopTask: ((suppress: boolean) => boolean) | undefined;
+    const ctx: ToolExecutionContext = { ...context, setBackgroundTaskActive: (_id, active, details) => { if (active) stopTask = details?.stop; } };
+    const dir = await mkdtemp(join(tmpdir(), "codex-stop-"));
+    const pidFile = join(dir, "pid");
+    const initial = JSON.parse((await run(`(trap '' TERM; echo "$BASHPID" > pid; exec sleep 30) >/dev/null 2>&1 & wait`, { workdir: dir, yield_time_ms: 0 }, ctx)).output);
+    let pid = 0;
+    // A killed worker that is not reaped yet doesn't count as running.
+    const running = async () => {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(() => "");
+      return stat !== "" && !stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ");
+    };
+    try {
+      for (let i = 0; i < 300 && !pid; i++) {
+        await Bun.sleep(10);
+        pid = Number(await readFile(pidFile, "utf8").catch(() => ""));
+      }
+      expect(await running()).toBe(true);
+      expect(stopTask?.(false)).toBe(true);
+      await internals.sessions.get(initial.session_id)!.done;
+      for (let i = 0; i < 100 && await running(); i++) await Bun.sleep(10);
+      expect(await running()).toBe(false);
+    } finally {
+      if (pid && await running()) process.kill(pid, "SIGKILL");
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("output budget spills without discarding the full captured output", async () => {
     const result = await run("printf '%1000s' x", { max_output_tokens: 20 });
     const body = JSON.parse(result.output);

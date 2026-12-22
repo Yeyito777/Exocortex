@@ -9,6 +9,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { closeSync, createWriteStream, openSync, readSync, renameSync, statSync, writeFileSync, type WriteStream } from "fs";
 import { createInterface } from "readline";
+import { ProcessGroup } from "@exocortex/shared/process-group";
 import { jsonLine } from "./json-line";
 import {
   readProcessStartTime,
@@ -73,6 +74,10 @@ let fileBytes = 0;
 let rotation: Promise<void> | null = null;
 const heldOutput: Buffer[] = [];
 const commandPid = () => commandProcess?.pid ?? terminalProcess?.pid;
+/** The command's process group; null before it starts and on Windows. */
+let group: ProcessGroup | null = null;
+/** Set while a stopped command's group still has its SIGKILL coming. */
+let forceKill: Promise<void> | null = null;
 let outputStream: WriteStream | null = null;
 let outputStreamFailed = false;
 let outputError: string | undefined;
@@ -294,6 +299,13 @@ function finish(code: number | null, signal: string | null): void {
     void rotation.then(() => finish(code, signal));
     return;
   }
+  // A process that ignores SIGTERM and holds none of the pipes is still
+  // running here, and this runner exiting would spare it the SIGKILL.
+  if (forceKill && group?.alive()) {
+    void forceKill.then(() => finish(code, signal));
+    return;
+  }
+  group?.stopWatching();
   terminal?.close();
   if (commandTimeout) clearTimeout(commandTimeout);
   const done = () => {
@@ -357,9 +369,11 @@ function terminateCommandTree(): void {
     return;
   }
 
-  try { process.kill(-pid, "SIGTERM"); } catch { try { process.kill(pid, "SIGTERM"); } catch {} }
-  const forceKill = setTimeout(() => {
-    try { process.kill(-pid, "SIGKILL"); } catch { /* already exited */ }
+  if (!group?.signal("SIGTERM")) { try { commandProcess?.kill("SIGTERM"); terminalProcess?.kill("SIGTERM"); } catch { /* already exited */ } }
+  forceKill = new Promise((resolve) => setTimeout(() => {
+    group?.signal("SIGKILL");
+    forceKill = null;
+    resolve();
     // A descendant that left the process group (setsid, a daemonizing
     // command) survives the kill and keeps the output pipes open, so 'close'
     // would wait for it and the tool call would hang. Stop reading them once
@@ -371,8 +385,7 @@ function terminateCommandTree(): void {
       commandProcess.stderr.destroy();
     }, 300);
     release.unref?.();
-  }, 200);
-  forceKill.unref?.();
+  }, 200));
 }
 
 function start(request: StartRequest): void {
@@ -415,10 +428,12 @@ function start(request: StartRequest): void {
       terminalProcess = Bun.spawn([shell, ...args], {
         cwd: request.cwd, env: request.env ?? process.env, terminal, detached: true,
       });
+      group = new ProcessGroup(terminalProcess.pid);
       send({ type: "started", pid: terminalProcess.pid });
       if (request.timeoutMs) commandTimeout = setTimeout(terminateCommandTree, request.timeoutMs);
       if (request.stdin) terminal.write(request.stdin);
       void terminalProcess.exited.then(async code => {
+        group?.leaderExited();
         await terminalQuiet();
         // Newer Bun types also allow a signal number here.
         const signal = terminalProcess?.signalCode ?? null;
@@ -448,6 +463,7 @@ function start(request: StartRequest): void {
     return;
   }
 
+  if (!request.windows) group = new ProcessGroup(proc.pid);
   send({ type: "started", pid: proc.pid });
   if (request.timeoutMs !== undefined && Number.isFinite(request.timeoutMs) && request.timeoutMs > 0) {
     // Longer than setTimeout's maximum overflows to an immediate kill.
@@ -463,6 +479,7 @@ function start(request: StartRequest): void {
   proc.on("error", (err) => {
     send({ type: "error", message: err.message });
   });
+  proc.on("exit", () => group?.leaderExited());
   proc.on("close", finish);
 }
 
