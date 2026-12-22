@@ -67,6 +67,32 @@ describe.skipIf(process.platform === "win32")("ClientExecutor", () => {
     expect(executor.size).toBe(0);
   });
 
+  for (const how of ["timeout", "cancel", "lost connection"] as const) {
+    test(`${how} stops a background job whose shell has already exited`, async () => {
+      const home = tempHome();
+      const executor = new ClientExecutor(home);
+      const outcome = run(executor, "sleep 30 & echo $! $$ > pids; echo started", { execId: "x", timeoutMs: how === "timeout" ? 800 : 10_000 });
+      let job = 0;
+      let shell = 0;
+      for (let i = 0; i < 300 && !(job && !alive(shell)); i++) {
+        await Bun.sleep(10);
+        try { [job, shell] = readFileSync(join(home, "pids"), "utf8").trim().split(" ").map(Number) as [number, number]; } catch { /* not written yet */ }
+      }
+      expect(alive(job)).toBe(true);
+      if (how === "cancel") executor.cancel("x");
+      if (how === "lost connection") executor.cancelAll();
+      expect(await outcome).toMatchObject({ output: "started\n", timedOut: how === "timeout" });
+      for (let i = 0; i < 100 && alive(job); i++) await Bun.sleep(10);
+      expect(alive(job)).toBe(false);
+    });
+  }
+
+  test.skipIf(process.platform !== "linux")("a timeout answers even when a process that left the group holds the output", async () => {
+    const outcome = await run(new ClientExecutor(tempHome()), "setsid sleep 30 & echo $!", { timeoutMs: 300 });
+    process.kill(Number(outcome.output.trim()), "SIGKILL");
+    expect(outcome.timedOut).toBe(true);
+  });
+
   test("caps captured output at 1MB", async () => {
     const outcome = await run(new ClientExecutor(tempHome()), "head -c 1500000 /dev/zero | tr '\\0' a");
     expect(outcome.byteTruncated).toBe(true);
