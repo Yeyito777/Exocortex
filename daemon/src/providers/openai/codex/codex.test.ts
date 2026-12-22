@@ -424,6 +424,13 @@ describe("Codex request routing and settings", () => {
     }
     expect(translateCodexError({ message: "bad key", codexErrorInfo: "unauthorized" })).toBeInstanceOf(AuthError);
     expect(translateCodexError({ message: "spent", codexErrorInfo: "apiKeySpendLimitExceeded" })).toBeInstanceOf(NonRetryableProviderError);
+    // The same errors on a ChatGPT login do not talk about an API key.
+    const rejected = translateCodexError({ message: "expired", codexErrorInfo: "unauthorized" }, "chatgptAuthTokens");
+    expect(rejected).toBeInstanceOf(AuthError);
+    expect(rejected.message).toBe("The ChatGPT login was rejected by Codex: expired. Log in again with `/login openai`.");
+    const limited = translateCodexError({ message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" }, "chatgptAuthTokens");
+    expect(limited).toBeInstanceOf(NonRetryableProviderError);
+    expect(limited.message).toBe("ChatGPT usage limit reached: You've hit your usage limit.");
     expect(translateCodexError({ message: "long", codexErrorInfo: "contextWindowExceeded" })).toBeInstanceOf(ContextWindowProviderError);
     expect(classifyNetworkFailure(translateCodexError({ message: "dropped", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } }))).toBe("maybe_network");
     expect(classifyNetworkFailure(translateCodexError({ message: "503", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } }))).toBeNull();
@@ -479,6 +486,14 @@ describe("Codex turns on the app-server", () => {
     expect(after.filter(r => r.method === "account/login/start")).toHaveLength(1);
     expect(after.filter(r => r.method === "turn/start").at(-1)?.params.input).toEqual([{ type: "text", text: "again", text_elements: [] }]);
   }, 10_000);
+
+  test("a turn on the ChatGPT login reports that login's errors", async () => {
+    useScriptedServer([["turn/completed", { turn: { id: "turn-1", status: "failed", error: { message: "You've hit your usage limit.", codexErrorInfo: "usageLimitExceeded" } } }]]);
+    const tokens = { accessToken: "at", chatgptAccountId: "acct", chatgptPlanType: null };
+    await expect(runCodexTurn("conv-limit", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([]), { tools: toolDefs, workingDirectory: cwd }, {
+      auth: { type: "chatgptAuthTokens", ...tokens }, refresher: async () => tokens, accountKey: null, threadScope: "chatgpt:acct",
+    })).rejects.toThrow("ChatGPT usage limit reached: You've hit your usage limit.");
+  });
 
   test("a reply cut off by a dropped stream is not kept beside the one Codex samples again", async () => {
     useScriptedServer([
