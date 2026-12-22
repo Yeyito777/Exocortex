@@ -2653,6 +2653,31 @@ export class SqliteConversationStore implements ConversationRepository {
     this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(displayCount, conv.id);
   }
 
+  /**
+   * Run a transaction that deletes messages of `ownerIds`. Tool outputs and
+   * images their clones share then move to the clones (the rehome trigger),
+   * which raises those clones' revisions though their content is the same. A
+   * loaded clone that was current stays current, or its next write is refused.
+   */
+  private transactKeepingClonesCurrent(ownerIds: readonly string[], body: () => void): void {
+    let kept: Array<{ state: LoadedConversationState; readRevision: string | null }> = [];
+    this.db.transaction(() => {
+      const clones = new Map<string, LoadedConversationState>();
+      for (const ownerId of ownerIds) {
+        for (const { id } of this.db.query<{ id: string }, [string]>(
+          "SELECT DISTINCT conversation_id AS id FROM message_blob_aliases WHERE owner_conversation_id=?",
+        ).all(ownerId)) {
+          const loaded = ownerIds.includes(id) ? undefined : this.loadedById.get(id)?.deref();
+          const state = loaded && this.loadedState.get(loaded);
+          if (state?.readRevision && state.readRevision === this.runtimeCacheToken(id)) clones.set(id, state);
+        }
+      }
+      body();
+      kept = [...clones].map(([id, state]) => ({ state, readRevision: this.runtimeCacheToken(id) }));
+    })();
+    for (const { state, readRevision } of kept) state.readRevision = readRevision ?? undefined;
+  }
+
   save(conv: Conversation, options: { forceMessages?: boolean; generation?: number } = {}): void {
     assertSafeId(conv.id);
     archiveWindow(conv.messages); // validate immutable prefix before ANY delete/upsert
@@ -2668,7 +2693,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const generation = options.generation ?? ((existing?.storage_generation ?? 0) + 1);
     const changedAt = this.firstChangedMessage(conv, options.forceMessages === true);
     let readRevision: string | undefined;
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent([conv.id], () => {
       if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
       this.upsertConversationRow(conv, generation);
       this.faultInjection?.("save.after-conversation");
@@ -2707,7 +2732,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       this.faultInjection?.("save.before-commit");
       if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
+    });
     const previousReceipt = loaded?.lastUnwindReceipt ?? null;
     this.loadedState.set(conv, {
       messageOffset: messageSequenceOffset(conv.messages),
@@ -2858,7 +2883,7 @@ export class SqliteConversationStore implements ConversationRepository {
       historyTotalEntries: options.historyTotalEntries,
     };
     let readRevision: string | undefined;
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent([base.id], () => {
       if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
       const removedBytes = this.db.query<{ bytes: number }, [string, number]>(`
         SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
@@ -2911,7 +2936,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       this.faultInjection?.("unwind.before-commit");
       if (loaded.readRevision) readRevision = this.runtimeCacheToken(base.id)!;
-    })();
+    });
     this.loadedState.set(base, {
       messageOffset: offset,
       generation,
@@ -3224,7 +3249,7 @@ export class SqliteConversationStore implements ConversationRepository {
    */
   purgeConversations(ids: string[]): string[] {
     const purged: string[] = [];
-    this.db.transaction(() => {
+    this.transactKeepingClonesCurrent(ids, () => {
       for (const id of new Set(ids)) {
         const deleted = this.db.query("DELETE FROM conversations WHERE id=?").run(id).changes > 0;
         for (const table of ["queued_messages", "btw_sessions", "btw_receipts", "import_sources"]) {
@@ -3234,7 +3259,7 @@ export class SqliteConversationStore implements ConversationRepository {
         this.loadedById.delete(id);
         if (deleted) purged.push(id);
       }
-    })();
+    });
     return purged;
   }
 
