@@ -58,6 +58,10 @@ import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type Display
 import * as legacy from "./json-persistence";
 import { log } from "./log";
 import type { ConversationRepository } from "./conversation-repository";
+import {
+  LoadedChats, OUR_LAST_WRITE, contextIsValidated, messageSnapshot, optionalJson, projectedEditableHistoryStart,
+  type ChatBase, type ChatContextWrite, type ChatFields, type ChatWrite, type ChatWriteResult, type PreparedChatWrite,
+} from "./chat-writes";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import { pagedUserFingerprint, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
 import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiveCheckpoint, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
@@ -268,31 +272,15 @@ interface CheckpointReceipt {
   prefix_summary_json?: string | null;
 }
 
-interface LoadedMessageSnapshot {
-  ref: StoredMessage;
-  role: StoredMessage["role"];
-  contentRef: unknown;
-  contentString: string | null;
-  metadataJson: string | null;
-  providerDataRef: unknown;
-  hasProviderData: boolean;
-  contextTokensJson: string | null;
-  hasContextTokens: boolean;
-  checkpointJson: string | null;
-  hasCheckpoint: boolean;
-}
-
-interface LoadedConversationState {
-  messageOffset?: number;
+/** What a connection's last write to a conversation left behind. */
+interface WrittenChat {
   generation: number;
-  messages: LoadedMessageSnapshot[];
-  activeContextRef: Conversation["activeContext"];
-  lastUnwindReceipt: PersistedUnwindReceipt | null;
-  readRevision?: string;
-}
-
-function optionalJson(value: unknown): string | null {
-  return value === undefined || value === null ? null : JSON.stringify(value);
+  /** Its runtimeCacheToken; absent when the writer did not track one. */
+  revision?: string;
+  /** False: someone else had changed the conversation since our write before. */
+  ours: boolean;
+  /** Earlier revisions of the same content (transactKeepingClonesCurrent). */
+  same?: Set<string>;
 }
 
 /** A subagent's summary names its parent; a top-level conversation's leaves the field out. */
@@ -312,42 +300,6 @@ function assertSafeId(id: string): void {
   if (!id || id === "." || id.length > 240 || /[\/\\]|\.\.|\0/.test(id)) {
     throw new Error(`Invalid conversation ID: ${id}`);
   }
-}
-
-function messageSnapshot(message: StoredMessage): LoadedMessageSnapshot {
-  return {
-    ref: message,
-    role: message.role,
-    contentRef: message.content,
-    contentString: typeof message.content === "string" ? message.content : null,
-    metadataJson: optionalJson(message.metadata),
-    providerDataRef: message.providerData,
-    hasProviderData: Object.hasOwn(message, "providerData"),
-    contextTokensJson: optionalJson(message.contextTokens),
-    hasContextTokens: Object.hasOwn(message, "contextTokens"),
-    checkpointJson: optionalJson(message.contextCheckpoint),
-    hasCheckpoint: Object.hasOwn(message, "contextCheckpoint"),
-  };
-}
-
-function messageChangedExceptContextAttribution(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  if (snapshot.ref !== message || snapshot.role !== message.role) return true;
-  if (snapshot.contentRef !== message.content) return true;
-  if (typeof message.content === "string" && snapshot.contentString !== message.content) return true;
-  if (snapshot.providerDataRef !== message.providerData || snapshot.hasProviderData !== Object.hasOwn(message, "providerData")) return true;
-  if (snapshot.metadataJson !== optionalJson(message.metadata)) return true;
-  return snapshot.hasCheckpoint !== Object.hasOwn(message, "contextCheckpoint")
-    || snapshot.checkpointJson !== optionalJson(message.contextCheckpoint);
-}
-
-function messageContextAttributionChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  return snapshot.hasContextTokens !== Object.hasOwn(message, "contextTokens")
-    || snapshot.contextTokensJson !== optionalJson(message.contextTokens);
-}
-
-function messageShallowChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  return messageChangedExceptContextAttribution(snapshot, message)
-    || messageContextAttributionChanged(snapshot, message);
 }
 
 function storedMessageFromRow(row: MessageRow, blobs: MessageBlobRow[] = []): StoredMessage {
@@ -435,34 +387,6 @@ function normalizeFolder(folder: PersistedFolderSummary): PersistedFolderSummary
   };
 }
 
-function projectedEditableHistoryStart(conv: Conversation): number | null | undefined {
-  const active = conv.activeContext;
-  if (active) {
-    // The store validates an active context when it materializes the canonical
-    // conversation. Reuse that cached proof here instead of re-stringifying and
-    // hashing the complete compacted prefix inside every user-message append.
-    // A cache miss still takes the defensive validation path.
-    const count = validatedActiveContextCompactionHistoryCount(active, conv.messages);
-    return count == null ? null : count;
-  }
-  return conv.messages.some((message) => message.metadata?.kind === "context_compaction_finished")
-    ? null
-    : undefined;
-}
-
-/** The domain has already validated this active context before committing an unwind. */
-function validatedUnwindEditableHistoryStart(conv: Conversation): number | null | undefined {
-  const active = conv.activeContext;
-  if (active) {
-    // Modern contexts persist this immutable boundary. Legacy contexts still
-    // require the cheap divider scan in activeContextCompactionHistoryCount().
-    return active.compactionHistoryCount ?? activeContextCompactionHistoryCount(active, conv.messages);
-  }
-  return conv.messages.some((message) => message.metadata?.kind === "context_compaction_finished")
-    ? null
-    : undefined;
-}
-
 function compactOldImages(entry: any, index: number, total: number): any {
   if (entry?.type !== "user" || !entry.images?.length || index >= total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES) {
     return entry;
@@ -506,8 +430,9 @@ export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boo
 export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
-  private loadedState = new WeakMap<Conversation, LoadedConversationState>();
-  private loadedById = new Map<string, WeakRef<Conversation>>();
+  private readonly loaded = new LoadedChats();
+  /** Per conversation, what this connection's last write left (staleReason). */
+  private readonly written = new Map<string, WrittenChat>();
   private closed = false;
   private readonly readOnly: boolean;
   private readonly faultInjection?: (point: string) => void;
@@ -1646,7 +1571,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   indexEntryFromConversation(conv: Conversation): ConversationIndexEntry {
     const stat = this.getConversationFileStat(conv.id);
-    const generation = this.loadedState.get(conv)?.generation ?? this.row(conv.id, true)?.storage_generation ?? 1;
+    const generation = this.loaded.get(conv)?.generation ?? this.row(conv.id, true)?.storage_generation ?? 1;
     return { ...summarizeConversation(conv), ...stat, storageGeneration: generation };
   }
 
@@ -1717,8 +1642,7 @@ export class SqliteConversationStore implements ConversationRepository {
         userMessageIndex: receiptRow.user_message_index,
         historyTotalEntries: receiptRow.history_total_entries,
       } : null;
-      this.loadedState.set(conv, { generation: row.storage_generation, messages: messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: receipt });
-      this.loadedById.set(conv.id, new WeakRef(conv));
+      this.loaded.set(conv, { messageOffset: 0, generation: row.storage_generation, messages: messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: receipt });
       return conv;
     } catch (error) {
       log("error", `sqlite: failed to load ${id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2173,12 +2097,11 @@ export class SqliteConversationStore implements ConversationRepository {
       rememberValidatedActiveContext(conv.activeContext, conv.messages, userHashes);
     }
     if (result.archivedTitleContext) setArchivedTitleContext(conv, result.archivedTitleContext);
-    this.loadedState.set(conv, {
+    this.loaded.set(conv, {
       messageOffset: messageSequenceOffset(conv.messages),
       generation: result.generation, messages: conv.messages.map(messageSnapshot),
       activeContextRef: conv.activeContext, lastUnwindReceipt: result.receipt, readRevision: result.readRevision,
     });
-    this.loadedById.set(conv.id, new WeakRef(conv));
     return true;
   }
 
@@ -2249,27 +2172,30 @@ export class SqliteConversationStore implements ConversationRepository {
   updateConversationPresentation(id: string, fields: { title?: string; marked?: boolean; muted?: boolean }): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([key]) => !["title", "marked", "muted"].includes(key))) throw new Error("Invalid presentation patch");
-    const loaded = this.loadedById.get(id)?.deref();
-    const state = loaded ? this.loadedState.get(loaded) : undefined;
-    const saved = this.db.transaction(() => {
-      const row = this.row(id);
-      if (!row) return null;
-      const current = state?.generation === row.storage_generation
-        && (!state.readRevision || state.readRevision === this.runtimeCacheToken(id));
-      this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
-        .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
-      return { current, generation: row.storage_generation + 1,
-        readRevision: current && state?.readRevision ? this.runtimeCacheToken(id)! : undefined };
-    })();
-    if (!saved) return false;
+    const loaded = this.loaded.byId(id);
+    if (!this.updateChatColumns(id, fields, this.loaded.base(loaded))) return false;
     if (loaded) {
       Object.assign(loaded, fields);
-      if (state && saved.current) {
-        state.generation = saved.generation;
-        state.readRevision = saved.readRevision;
-      }
+      this.loaded.wroteColumns(loaded);
     }
     return true;
+  }
+
+  /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
+  updateChatColumns(id: string, fields: Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>, base: ChatBase | null): boolean {
+    const entries = Object.entries(fields);
+    let written: WrittenChat | null = null;
+    const found = this.db.transaction(() => {
+      const row = this.row(id);
+      if (!row) return false;
+      const current = base !== null && this.staleReason(row, base) === null;
+      this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
+        .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
+      if (base) written = { generation: row.storage_generation + 1, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
+      return true;
+    }).immediate();
+    if (written) this.written.set(id, written); else if (found) this.written.delete(id);
+    return found;
   }
 
   hasToolBlock(id: string, type: "tool_use" | "tool_result", toolId: string, name?: string): boolean {
@@ -2360,16 +2286,16 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
       if (boundedClone && compacted) {
-        this.upsertConversationRow(boundedClone, 1);
+        this.upsertConversationRow(boundedClone, 1, summarizeConversation(boundedClone).messageCount, boundedClone.messages.length);
         this.faultInjection?.("clone.after-conversation");
         let bytes = 0;
         for (let sequence = 0; sequence < boundedClone.messages.length; sequence++) {
           bytes += this.insertMessage(target.id, sequence, boundedClone.messages[sequence]);
         }
         this.faultInjection?.("clone.after-messages");
-        this.rebuildDisplay(boundedClone, 0);
+        this.rebuildDisplay(boundedClone, 0, { editableStart: projectedEditableHistoryStart(boundedClone), storedCount: boundedClone.messages.length });
         this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, target.id);
-        this.saveActiveContext(boundedClone);
+        this.saveActiveContext(boundedClone.id, { value: boundedClone.activeContext, validated: contextIsValidated(boundedClone) });
         this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
         this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
         this.faultInjection?.("clone.after-display");
@@ -2565,13 +2491,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return contentBytes;
   }
 
-  private upsertConversationRow(
-    conv: Conversation,
-    generation: number,
-    counts?: { messageCount: number; storedMessageCount: number },
-  ): void {
-    const messageCount = counts?.messageCount ?? summarizeConversation(conv).messageCount;
-    const storedCount = counts?.storedMessageCount ?? storedMessageCount(conv.messages);
+  private upsertConversationRow(conv: ChatFields, generation: number, messageCount: number, storedCount: number): void {
     this.db.query(`
       INSERT INTO conversations(
         id, provider, model, effort, fast_mode, created_at, updated_at,
@@ -2616,9 +2536,8 @@ export class SqliteConversationStore implements ConversationRepository {
     );
   }
 
-  private saveActiveContext(conv: Conversation): void {
-    this.db.query("DELETE FROM active_contexts WHERE conversation_id=?").run(conv.id);
-    const active = conv.activeContext;
+  private saveActiveContext(id: string, { value: active, validated }: ChatContextWrite): void {
+    this.db.query("DELETE FROM active_contexts WHERE conversation_id=?").run(id);
     if (!active) return;
     this.db.query(`
       INSERT INTO active_contexts(
@@ -2627,7 +2546,7 @@ export class SqliteConversationStore implements ConversationRepository {
         window_id, window_number, compacted_at, payload_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      conv.id,
+      id,
       active.kind,
       active.provider,
       active.model,
@@ -2642,37 +2561,7 @@ export class SqliteConversationStore implements ConversationRepository {
     );
     // Enrollment trusts the legacy baseline, but ordinary writes must only
     // mint a usable receipt for a checkpoint validated by its derivation/proof.
-    if (this.checkpointIsValidated(conv)) this.sealCheckpoint(conv.id);
-  }
-
-  private checkpointIsValidated(conv: Conversation): boolean {
-    try { return !!conv.activeContext && isValidActiveContextCached(conv.activeContext, conv.messages); }
-    catch { return false; } // retain invalid payload, never bless stale proofs
-  }
-
-  private firstChangedMessage(conv: Conversation, forceMessages: boolean): number | null {
-    const state = this.loadedState.get(conv);
-    if (!state) return 0;
-    const offset = messageSequenceOffset(conv.messages);
-    if (offset !== (state.messageOffset ?? 0)) throw new Error("Sparse archive descriptor was changed");
-    const common = Math.min(state.messages.length, conv.messages.length);
-    if (forceMessages) {
-      const rows = this.db.query<{ sequence: number; message_hash: string }, [string, number]>(
-        "SELECT sequence, message_hash FROM messages WHERE conversation_id=? AND sequence>=? ORDER BY sequence",
-      ).all(conv.id, offset);
-      for (let i = 0; i < common; i++) {
-        if (isArchivedMessage(conv.messages[i])) {
-          if (state.messages[i].ref !== conv.messages[i]) throw new Error("Archived row header changed");
-          continue;
-        }
-        if (rows[i]?.sequence !== i + offset || rows[i].message_hash !== messageFingerprint(conv.messages[i])) return i + offset;
-      }
-    } else {
-      for (let i = 0; i < common; i++) {
-        if (messageShallowChanged(state.messages[i], conv.messages[i])) return i + offset;
-      }
-    }
-    return state.messages.length === conv.messages.length ? null : common + offset;
+    if (validated) this.sealCheckpoint(id);
   }
 
   /** The display boundary (rebuildDisplay) a stored message is, if any; null when there is no such message. */
@@ -2687,9 +2576,9 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   private rebuildDisplay(
-    conv: Conversation,
+    conv: ChatFields,
     changedAt: number,
-    options: { validatedUnwind?: boolean; movedBoundary?: boolean } = {},
+    options: { editableStart: number | null | undefined; storedCount: number; movedBoundary?: boolean },
   ): void {
     // Rebuild only from the last affected real user turn. Resolve that boundary
     // and its absolute counters from indexed normalized rows rather than scanning
@@ -2701,7 +2590,7 @@ export class SqliteConversationStore implements ConversationRepository {
       SELECT sequence FROM messages
       WHERE conversation_id=? AND is_real_user=1 AND sequence<=?
       ORDER BY sequence DESC LIMIT 1
-    `).get(conv.id, Math.min(lastStart, Math.max(0, storedMessageCount(conv.messages) - 1)))?.sequence ?? 0;
+    `).get(conv.id, Math.min(lastStart, Math.max(0, options.storedCount - 1)))?.sequence ?? 0;
     // Compaction dividers are independently rendered boundaries. Rebuilding an
     // entire user group can otherwise rematerialize hundreds of MB after each
     // append in a long-running single user turn.
@@ -2737,10 +2626,7 @@ export class SqliteConversationStore implements ConversationRepository {
       this.db.query("DELETE FROM display_entries WHERE conversation_id=?").run(conv.id);
     }
 
-    const offset = messageSequenceOffset(conv.messages);
-    if (startSequence < offset) throw new Error("Display rebuild crossed the sparse archive boundary");
-    const suffix = conv.messages.slice(startSequence - offset);
-    if (suffix.some(isArchivedMessage)) throw new Error("Display rebuild crossed the materialized archive boundary");
+    const suffix = [...this.verifiedMessages(conv.id, Array.from({ length: options.storedCount - startSequence }, (_, index) => startSequence + index)).values()];
     const data = buildDisplayData(
       conv.id,
       conv.provider,
@@ -2754,9 +2640,7 @@ export class SqliteConversationStore implements ConversationRepository {
         includeToolOutputs: false,
         includeUnwindFingerprints: false,
         replayHistoryPrefixCount: replayOffset,
-        editableUserHistoryStart: options.validatedUnwind
-          ? validatedUnwindEditableHistoryStart(conv)
-          : projectedEditableHistoryStart(conv),
+        editableUserHistoryStart: options.editableStart,
       },
     );
     const realUsers = suffix.filter(isRealUserMessage);
@@ -2827,14 +2711,11 @@ export class SqliteConversationStore implements ConversationRepository {
    * the turn has to be rebuilt (rebuildDisplay): what they add may change an
    * entry before the open one.
    */
-  private appendDisplay(conv: Conversation, sequence: number): boolean {
-    const offset = messageSequenceOffset(conv.messages);
-    const previous = conv.messages[sequence - offset - 1];
-    const appended = conv.messages.slice(sequence - offset);
-    if (!previous || isArchivedMessage(previous) || appended.some(message => message.role === "system_instructions"
+  private appendDisplay(conv: ChatFields, sequence: number, appended: StoredMessage[], editableStart: number | null | undefined): boolean {
+    const previousRow = this.db.query<MessageRow, [string, number]>("SELECT * FROM messages WHERE conversation_id=? AND sequence=?").get(conv.id, sequence - 1);
+    if (!previousRow || appended.some(message => message.role === "system_instructions"
         || message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND)) return false;
-    // A compaction changes which earlier prompts can be edited.
-    if (this.loadedState.get(conv)?.activeContextRef !== conv.activeContext) return false;
+    const previous = storedMessageFromRow(previousRow);
     const results = previous.role === "user" && isToolResultMessage(previous) && !isModelVisibleSystemNotice(previous);
     const continues = previous.role === "assistant" || results;
     // Nothing in the display tells what this one left open.
@@ -2851,7 +2732,7 @@ export class SqliteConversationStore implements ConversationRepository {
       includeToolOutputs: false,
       includeUnwindFingerprints: false,
       replayHistoryPrefixCount: counts.replay,
-      editableUserHistoryStart: projectedEditableHistoryStart(conv),
+      editableUserHistoryStart: editableStart,
       ...(open ? { openTurn: { metadata: open.metadata, canMergeNextAssistant: results } } : {}),
     });
     let index = total;
@@ -3000,302 +2881,220 @@ export class SqliteConversationStore implements ConversationRepository {
    * Run a transaction that deletes messages of `ownerIds`. Tool outputs and
    * images their clones share then move to the clones (the rehome trigger),
    * which raises those clones' revisions though their content is the same. A
-   * loaded clone that was current stays current, or its next write is refused.
+   * clone read before that is still current, or its next write is refused.
    */
   private transactKeepingClonesCurrent(ownerIds: readonly string[], body: () => void): void {
-    let kept: Array<{ state: LoadedConversationState; readRevision: string | null }> = [];
+    let kept: Array<{ id: string; before: string; after: string }> = [];
     this.db.transaction(() => {
-      const clones = new Map<string, LoadedConversationState>();
+      const clones = new Map<string, string>();
       for (const ownerId of ownerIds) {
         for (const { id } of this.db.query<{ id: string }, [string]>(
           "SELECT DISTINCT conversation_id AS id FROM message_blob_aliases WHERE owner_conversation_id=?",
         ).all(ownerId)) {
-          const loaded = ownerIds.includes(id) ? undefined : this.loadedById.get(id)?.deref();
-          const state = loaded && this.loadedState.get(loaded);
-          if (state?.readRevision && state.readRevision === this.runtimeCacheToken(id)) clones.set(id, state);
+          const before = ownerIds.includes(id) ? null : this.runtimeCacheToken(id);
+          if (before) clones.set(id, before);
         }
       }
       body();
-      kept = [...clones].map(([id, state]) => ({ state, readRevision: this.runtimeCacheToken(id) }));
-    })();
-    for (const { state, readRevision } of kept) state.readRevision = readRevision ?? undefined;
+      kept = [...clones].map(([id, before]) => ({ id, before, after: this.runtimeCacheToken(id)! }));
+    }).immediate();
+    for (const { id, before, after } of kept) {
+      const written = this.written.get(id);
+      const known = written?.revision === before ? written : { generation: this.row(id, true)!.storage_generation, ours: false };
+      this.written.set(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
+    }
+  }
+
+  /** Why a write made on `base` must not be stored over `row`, or null. */
+  private staleReason(row: ConversationRow, base: ChatBase): string | null {
+    const written = this.written.get(row.id);
+    if (base.revision) {
+      const current = this.runtimeCacheToken(row.id);
+      const same = base.revision === OUR_LAST_WRITE ? written?.ours === true && written.revision === current
+        : base.revision === current || (written?.revision === current && written.same?.has(base.revision) === true);
+      if (!same) return `Stale conversation revision for ${row.id}`;
+    }
+    const generation = base.generation ?? (written?.ours ? written.generation : null);
+    return row.storage_generation === generation ? null
+      : `Stale conversation generation for ${row.id}: loaded=${generation}, current=${row.storage_generation}`;
+  }
+
+  /** Store what chat-writes.ts prepared, in one transaction, or refuse it when the conversation is not as its base says. */
+  applyChatWrite(write: ChatWrite): ChatWriteResult {
+    const { fields, base, storedCount } = write;
+    const id = fields.id;
+    assertSafeId(id);
+    let result!: ChatWriteResult;
+    let revision: string | undefined;
+    const body = () => {
+      const existing = this.row(id, write.kind === "save");
+      if (!existing && write.kind !== "save") throw new Error(`Conversation not found: ${id}`);
+      const stale = existing && base ? this.staleReason(existing, base) : null;
+      if (stale) throw new Error(stale);
+      const generation = (write.kind === "save" ? write.generation : undefined) ?? (existing?.storage_generation ?? 0) + 1;
+      let contentBytes = existing?.content_bytes ?? 0;
+      if (write.kind === "save") contentBytes += this.applySave(write, existing, generation);
+      else if (write.kind === "append") contentBytes += this.applyAppend(write, existing!, generation);
+      else if (write.kind === "unwind") contentBytes -= this.applyUnwind(write, existing!, generation);
+      else {
+        this.writeTokens(id, write.tokens);
+        this.upsertConversationRow(fields, generation, write.messageCount, storedCount);
+        if (write.context) this.saveActiveContext(id, write.context);
+      }
+      if (contentBytes !== existing?.content_bytes) this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(contentBytes, id);
+      this.faultInjection?.(`${write.kind}.before-commit`);
+      if (base?.revision) revision = this.runtimeCacheToken(id)!;
+      result = { generation, contentBytes };
+    };
+    if (write.kind === "save" || write.kind === "unwind") this.transactKeepingClonesCurrent([id], body);
+    else this.db.transaction(body).immediate();
+    this.written.set(id, { generation: result.generation, revision, ours: true });
+    return result;
+  }
+
+  private writeTokens(id: string, tokens: Extract<ChatWrite, { kind: "tokens" }>["tokens"]): void {
+    for (const { sequence, json, has } of tokens) {
+      this.db.query("UPDATE messages SET context_tokens_json=?, has_context_tokens=? WHERE conversation_id=? AND sequence=?")
+        .run(json, has ? 1 : 0, id, sequence);
+    }
+  }
+
+  private storedBytesFrom(id: string, sequence: number): number {
+    return this.db.query<{ bytes: number }, [string, number]>(
+      "SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages WHERE conversation_id=? AND sequence>=?",
+    ).get(id, sequence)!.bytes;
+  }
+
+  /** The first of these messages, edited in place, that is not what its row says. */
+  private firstChangedMessage(id: string, from: number, messages: readonly StoredMessage[]): number | null {
+    const rows = this.db.query<{ sequence: number; message_hash: string }, [string, number]>(
+      "SELECT sequence, message_hash FROM messages WHERE conversation_id=? AND sequence>=? ORDER BY sequence",
+    ).all(id, from);
+    const common = Math.min(rows.length, messages.length);
+    for (let i = 0; i < common; i++) {
+      if (rows[i]!.sequence !== i + from || rows[i]!.message_hash !== messageFingerprint(messages[i]!)) return i + from;
+    }
+    return rows.length === messages.length ? null : common + from;
+  }
+
+  /** Returns by how much the stored content grew. */
+  private applySave(write: Extract<ChatWrite, { kind: "save" }>, existing: ConversationRow | null, generation: number): number {
+    const { fields: { id }, from, messages, storedCount } = write;
+    const changedAt = from !== null && write.compare ? this.firstChangedMessage(id, from, messages) : from;
+    this.upsertConversationRow(write.fields, generation, write.messageCount, storedCount);
+    this.faultInjection?.("save.after-conversation");
+    let grown = 0;
+    if (changedAt !== null) {
+      if (existing && changedAt < existing.stored_message_count) grown -= this.storedBytesFrom(id, changedAt);
+      const replaced = this.displayBoundary(id, changedAt);
+      this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(id, changedAt);
+      for (let sequence = changedAt; sequence < storedCount; sequence++) {
+        grown += this.insertMessage(id, sequence, messages[sequence - from!]!);
+      }
+      this.faultInjection?.("save.after-messages");
+      this.rebuildDisplay(write.fields, changedAt, {
+        editableStart: write.editableStart, storedCount,
+        movedBoundary: replaced !== null && replaced !== this.displayBoundary(id, changedAt),
+      });
+      this.faultInjection?.("save.after-display");
+    }
+    if (write.context) this.saveActiveContext(id, write.context);
+    else if (changedAt !== null) {
+      const checkpoint = this.db.query<{ sequence_floor: number }, [string]>(
+        "SELECT sequence_floor FROM checkpoint_integrity WHERE conversation_id=?",
+      ).get(id);
+      // Explicit full rewrites (e.g. inserting system instructions) can move
+      // the absolute sequence boundary without changing replay cursors.
+      if (checkpoint && changedAt < checkpoint.sequence_floor) {
+        if (write.contextValidated) this.sealCheckpoint(id);
+        else this.db.query("DELETE FROM checkpoint_integrity WHERE conversation_id=?").run(id);
+      }
+    }
+    return grown;
+  }
+
+  /** Returns by how much the stored content grew. */
+  private applyAppend(write: Extract<ChatWrite, { kind: "append" }>, existing: ConversationRow, generation: number): number {
+    const { fields, at, messages } = write;
+    if (existing.stored_message_count !== at) {
+      throw new Error(`Stale conversation append boundary for ${fields.id}: expected=${at}, durable=${existing.stored_message_count}`);
+    }
+    this.upsertConversationRow(fields, generation, existing.message_count + write.messageCount, write.storedCount);
+    this.faultInjection?.("append.after-conversation");
+    let grown = 0;
+    messages.forEach((message, index) => { grown += this.insertMessage(fields.id, at + index, message); });
+    this.faultInjection?.("append.after-messages");
+    // A compaction changes which earlier prompts can be edited.
+    if (messages.length > 0 && (write.contextChanged || !this.appendDisplay(fields, at, messages, write.editableStart))) {
+      this.rebuildDisplay(fields, at, { editableStart: write.editableStart, storedCount: write.storedCount });
+    }
+    if (write.context) this.saveActiveContext(fields.id, write.context);
+    return grown;
+  }
+
+  /** Returns how much stored content is gone. */
+  private applyUnwind(write: Extract<ChatWrite, { kind: "unwind" }>, existing: ConversationRow, generation: number): number {
+    const { fields, storedCount, receipt, supersededQueueIds } = write;
+    if (storedCount > existing.stored_message_count) {
+      throw new Error(`Invalid unwind boundary for ${fields.id}: ${storedCount}/${existing.stored_message_count}`);
+    }
+    const removed = this.storedBytesFrom(fields.id, storedCount);
+    if (!Number.isSafeInteger(removed) || removed < 0 || removed > existing.content_bytes) {
+      throw new Error(`Invalid removed content byte count for ${fields.id}: ${removed}/${existing.content_bytes}`);
+    }
+    // The domain-calculated count excludes non-visible/system/tool-receipt
+    // messages. Preserve exactly the same unwind summary semantics as JSON.
+    this.upsertConversationRow(fields, generation, write.messageCount, storedCount);
+    this.faultInjection?.("unwind.after-conversation");
+    // Messages are gap-free and every dependent payload table cascades from
+    // this key. Preserve the immutable prefix and delete only the doomed tail.
+    this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(fields.id, storedCount);
+    this.writeTokens(fields.id, write.tokens);
+    this.faultInjection?.("unwind.after-messages");
+    this.rebuildDisplay(fields, storedCount, { editableStart: write.editableStart, storedCount });
+    if (write.context) this.saveActiveContext(fields.id, write.context);
+    this.db.query(`
+      INSERT INTO unwind_receipts(conversation_id, operation_id, user_message_index, history_total_entries, superseded_queue_ids_json)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET
+        operation_id=excluded.operation_id,
+        user_message_index=excluded.user_message_index,
+        history_total_entries=excluded.history_total_entries,
+        superseded_queue_ids_json=excluded.superseded_queue_ids_json
+    `).run(fields.id, receipt.operationId, receipt.userMessageIndex, receipt.historyTotalEntries, JSON.stringify(supersededQueueIds));
+    if (supersededQueueIds.length > 0) {
+      this.db.query(`DELETE FROM queued_messages WHERE id IN (${sqlPlaceholders(supersededQueueIds.length)})`).run(...supersededQueueIds);
+    }
+    return removed;
+  }
+
+  private storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
+    this.loaded.wrote(conv, prepared, this.applyChatWrite(prepared.write).generation);
   }
 
   save(conv: Conversation, options: { forceMessages?: boolean; generation?: number } = {}): void {
-    assertSafeId(conv.id);
-    archiveWindow(conv.messages); // validate immutable prefix before ANY delete/upsert
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) {
-      throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-    }
-    const existing = this.row(conv.id, true);
-    const loaded = this.loadedState.get(conv);
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (existing && loaded && existing.storage_generation !== loaded.generation) {
-      throw new Error(`Stale conversation generation for ${conv.id}: loaded=${loaded.generation}, current=${existing.storage_generation}`);
-    }
-    const generation = options.generation ?? ((existing?.storage_generation ?? 0) + 1);
-    const changedAt = this.firstChangedMessage(conv, options.forceMessages === true);
-    let readRevision: string | undefined;
-    this.transactKeepingClonesCurrent([conv.id], () => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      this.upsertConversationRow(conv, generation);
-      this.faultInjection?.("save.after-conversation");
-      if (changedAt !== null) {
-        const removedBytes = existing && changedAt < existing.stored_message_count
-          ? this.db.query<{ bytes: number }, [string, number]>(`
-              SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
-              WHERE conversation_id=? AND sequence>=?
-            `).get(conv.id, changedAt)!.bytes
-          : 0;
-        const replaced = this.displayBoundary(conv.id, changedAt);
-        this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(conv.id, changedAt);
-        let insertedBytes = 0;
-        const offset = messageSequenceOffset(conv.messages);
-        const endSequence = offset + conv.messages.length;
-        if (changedAt < offset) throw new Error("Cannot rewrite an unmaterialized archive");
-        for (let sequence = changedAt; sequence < endSequence; sequence++) {
-          insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]);
-        }
-        this.faultInjection?.("save.after-messages");
-        this.rebuildDisplay(conv, changedAt, {
-          movedBoundary: replaced !== null && replaced !== this.displayBoundary(conv.id, changedAt),
-        });
-        this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
-          .run((existing?.content_bytes ?? 0) - removedBytes + insertedBytes, conv.id);
-        this.faultInjection?.("save.after-display");
-      }
-      if (!existing || loaded?.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      else if (changedAt !== null && conv.activeContext) {
-        const checkpoint = this.db.query<{ sequence_floor: number }, [string]>(
-          "SELECT sequence_floor FROM checkpoint_integrity WHERE conversation_id=?",
-        ).get(conv.id);
-        // Explicit full rewrites (e.g. inserting system instructions) can move
-        // the absolute sequence boundary without changing replay cursors.
-        if (checkpoint && changedAt < checkpoint.sequence_floor) {
-          if (this.checkpointIsValidated(conv)) this.sealCheckpoint(conv.id);
-          else this.db.query("DELETE FROM checkpoint_integrity WHERE conversation_id=?").run(conv.id);
-        }
-      }
-      this.faultInjection?.("save.before-commit");
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    });
-    const previousReceipt = loaded?.lastUnwindReceipt ?? null;
-    this.loadedState.set(conv, {
-      messageOffset: messageSequenceOffset(conv.messages),
-      generation,
-      messages: conv.messages.map(messageSnapshot),
-      activeContextRef: conv.activeContext,
-      lastUnwindReceipt: previousReceipt,
-      readRevision,
-    });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.save(conv, options));
   }
 
   appendMessages(conv: Conversation, expectedStoredMessageCount: number): void {
-    assertSafeId(conv.id);
-    archiveWindow(conv.messages);
-    if (!Number.isSafeInteger(expectedStoredMessageCount) || expectedStoredMessageCount < 0
-        || storedMessageCount(conv.messages) < expectedStoredMessageCount
-        || expectedStoredMessageCount < messageSequenceOffset(conv.messages)) {
-      throw new Error(`Invalid conversation append boundary for ${conv.id}: ${expectedStoredMessageCount}/${conv.messages.length}`);
-    }
-    const existing = this.row(conv.id);
-    if (!existing) throw new Error(`Conversation not found: ${conv.id}`);
-    const loaded = this.loadedState.get(conv);
-    if (loaded && (loaded.messageOffset ?? 0) !== messageSequenceOffset(conv.messages)) throw new Error("Sparse archive descriptor was changed");
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (loaded && existing.storage_generation !== loaded.generation) {
-      throw new Error(`Stale conversation generation for ${conv.id}: loaded=${loaded.generation}, current=${existing.storage_generation}`);
-    }
-    if (existing.stored_message_count !== expectedStoredMessageCount
-        || (loaded && loaded.messages.length + messageSequenceOffset(conv.messages) !== expectedStoredMessageCount)) {
-      throw new Error(
-        `Stale conversation append boundary for ${conv.id}: expected=${expectedStoredMessageCount}, durable=${existing.stored_message_count}, loaded=${loaded?.messages.length ?? "unknown"}`,
-      );
-    }
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-
-    const offset = messageSequenceOffset(conv.messages);
-    const appended = conv.messages.slice(expectedStoredMessageCount - offset);
-    const generation = existing.storage_generation + 1;
-    const counts = {
-      messageCount: existing.message_count + countConversationMessages(appended),
-      storedMessageCount: storedMessageCount(conv.messages),
-    };
-    let insertedBytes = 0;
-    let readRevision: string | undefined;
-    this.db.transaction(() => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      this.upsertConversationRow(conv, generation, counts);
-      this.faultInjection?.("append.after-conversation");
-      for (let sequence = expectedStoredMessageCount; sequence < offset + conv.messages.length; sequence++) {
-        insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]!);
-      }
-      this.faultInjection?.("append.after-messages");
-      if (appended.length > 0 && !this.appendDisplay(conv, expectedStoredMessageCount)) this.rebuildDisplay(conv, expectedStoredMessageCount);
-      this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
-        .run(existing.content_bytes + insertedBytes, conv.id);
-      if (!loaded || loaded.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      this.faultInjection?.("append.before-commit");
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
-
-    const messageSnapshots = loaded
-      ? loaded.messages
-      : conv.messages.slice(0, expectedStoredMessageCount - offset).map(messageSnapshot);
-    messageSnapshots.push(...appended.map(messageSnapshot));
-    this.loadedState.set(conv, {
-      messageOffset: offset,
-      generation,
-      messages: messageSnapshots,
-      activeContextRef: conv.activeContext,
-      lastUnwindReceipt: loaded?.lastUnwindReceipt ?? null,
-      readRevision,
-    });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.append(conv, expectedStoredMessageCount));
   }
 
   saveContextAttribution(conv: Conversation): void {
-    archiveWindow(conv.messages);
-    const existing = this.row(conv.id);
-    const loaded = this.loadedState.get(conv);
-    const offset = messageSequenceOffset(conv.messages);
-    if (loaded && (loaded.messageOffset ?? 0) !== offset) throw new Error("Sparse archive descriptor was changed");
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (!existing) return this.save(conv);
-    if (loaded && loaded.generation !== existing.storage_generation) throw new Error(`Stale conversation generation for ${conv.id}`);
-    const generation = existing.storage_generation + 1;
-    let readRevision: string | undefined;
-    this.db.transaction(() => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      for (let sequence = 0; sequence < conv.messages.length; sequence++) {
-        const message = conv.messages[sequence];
-        if (isArchivedMessage(message)) continue;
-        this.db.query("UPDATE messages SET context_tokens_json=?, has_context_tokens=? WHERE conversation_id=? AND sequence=?")
-          .run(optionalJson(message.contextTokens), Object.hasOwn(message, "contextTokens") ? 1 : 0, conv.id, sequence + offset);
-      }
-      this.upsertConversationRow(conv, generation);
-      if (loaded?.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
-    this.loadedState.set(conv, { messageOffset: messageSequenceOffset(conv.messages), generation, messages: conv.messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: loaded?.lastUnwindReceipt ?? null,
-      readRevision });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.tokens(conv));
+  }
+
+  saveUnwind(base: Conversation, result: Conversation, _targetHistoryCount: number, options: SaveUnwindOptions): void {
+    this.storeChat(base, this.loaded.unwind(base, result, options));
   }
 
   getLastUnwindReceipt(conv: Conversation): PersistedUnwindReceipt | null {
-    const receipt = this.loadedState.get(conv)?.lastUnwindReceipt;
+    const receipt = this.loaded.get(conv)?.lastUnwindReceipt;
     if (receipt) return { ...receipt };
     const row = this.db.query<{ operation_id: string; user_message_index: number; history_total_entries: number }, [string]>(`
       SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?
     `).get(conv.id);
     return row ? { operationId: row.operation_id, userMessageIndex: row.user_message_index, historyTotalEntries: row.history_total_entries } : null;
-  }
-
-  saveUnwind(base: Conversation, result: Conversation, _targetHistoryCount: number, options: SaveUnwindOptions): void {
-    if (base.id !== result.id) throw new Error("Unwind result conversation ID mismatch");
-    const existing = this.row(base.id);
-    const loaded = this.loadedState.get(base);
-    if (!existing) throw new Error(`Cannot persist unwind for missing conversation ${base.id}`);
-    if (!loaded) throw new Error(`Cannot persist unwind for unloaded conversation ${base.id}`);
-    if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
-    if (loaded.generation !== existing.storage_generation) throw new Error(`Stale conversation generation for ${base.id}`);
-    const offset = messageSequenceOffset(base.messages);
-    const cutSequence = storedMessageCount(result.messages);
-    if (offset !== (loaded.messageOffset ?? 0) || messageSequenceOffset(result.messages) !== offset
-        || cutSequence > existing.stored_message_count || cutSequence > storedMessageCount(base.messages)) {
-      throw new Error(`Invalid unwind boundary for ${base.id}: ${cutSequence}/${existing.stored_message_count}`);
-    }
-    // A targeted unwind may only remove a suffix. Prefix replacement belongs to
-    // the ordinary generation-checked save path and must not be smuggled into this
-    // optimized delete-only transaction.
-    const contextAttributionUpdates: number[] = [];
-    for (let sequence = 0; sequence < result.messages.length; sequence++) {
-      const snapshot = loaded.messages[sequence];
-      if (result.messages[sequence] !== base.messages[sequence]
-          || !snapshot
-          || messageChangedExceptContextAttribution(snapshot, result.messages[sequence])) {
-        throw new Error(`Unwind changed retained message ${sequence} for ${base.id}`);
-      }
-      if (messageContextAttributionChanged(snapshot, result.messages[sequence])) {
-        contextAttributionUpdates.push(sequence);
-      }
-    }
-    const generation = existing.storage_generation + 1;
-    const receipt: PersistedUnwindReceipt = {
-      operationId: options.operationId,
-      userMessageIndex: options.userMessageIndex,
-      historyTotalEntries: options.historyTotalEntries,
-    };
-    let readRevision: string | undefined;
-    this.transactKeepingClonesCurrent([base.id], () => {
-      if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
-      const removedBytes = this.db.query<{ bytes: number }, [string, number]>(`
-        SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
-        WHERE conversation_id=? AND sequence>=?
-      `).get(base.id, cutSequence)!.bytes;
-      if (!Number.isSafeInteger(removedBytes) || removedBytes < 0 || removedBytes > existing.content_bytes) {
-        throw new Error(`Invalid removed content byte count for ${base.id}: ${removedBytes}/${existing.content_bytes}`);
-      }
-      this.upsertConversationRow(result, generation);
-      this.faultInjection?.("unwind.after-conversation");
-      // Messages are gap-free and every dependent payload table cascades from
-      // this key. Preserve the immutable prefix and delete only the doomed tail.
-      this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(base.id, cutSequence);
-      for (const sequence of contextAttributionUpdates) {
-        const message = result.messages[sequence];
-        // Match saveContextAttribution(): this field-level update deliberately
-        // avoids reserializing large tool/image content merely to refresh the
-        // force-save fingerprint.
-        this.db.query(`
-          UPDATE messages SET context_tokens_json=?, has_context_tokens=?
-          WHERE conversation_id=? AND sequence=?
-        `).run(
-          optionalJson(message.contextTokens),
-          Object.hasOwn(message, "contextTokens") ? 1 : 0,
-          base.id,
-          sequence + offset,
-        );
-      }
-      this.faultInjection?.("unwind.after-messages");
-      this.rebuildDisplay(result, cutSequence, { validatedUnwind: true });
-      // The domain-calculated count excludes non-visible/system/tool-receipt
-      // messages. Preserve exactly the same unwind summary semantics as JSON.
-      this.db.query("UPDATE conversations SET content_bytes=?, message_count=? WHERE id=?")
-        .run(existing.content_bytes - removedBytes, options.messageCount, base.id);
-      // An unwind beyond a lagging compact replay cursor leaves that immutable
-      // checkpoint byte-for-byte unchanged; avoid rewriting its potentially large
-      // payload. A rewind inside represented tail history installs a new object.
-      if (result.activeContext !== base.activeContext) this.saveActiveContext(result);
-      this.db.query(`
-        INSERT INTO unwind_receipts(conversation_id, operation_id, user_message_index, history_total_entries, superseded_queue_ids_json)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(conversation_id) DO UPDATE SET
-          operation_id=excluded.operation_id,
-          user_message_index=excluded.user_message_index,
-          history_total_entries=excluded.history_total_entries,
-          superseded_queue_ids_json=excluded.superseded_queue_ids_json
-      `).run(base.id, options.operationId, options.userMessageIndex, options.historyTotalEntries, JSON.stringify(options.supersededQueueIds));
-      if (options.supersededQueueIds.length > 0) {
-        this.db.query(`DELETE FROM queued_messages WHERE id IN (${sqlPlaceholders(options.supersededQueueIds.length)})`).run(...options.supersededQueueIds);
-      }
-      this.faultInjection?.("unwind.before-commit");
-      if (loaded.readRevision) readRevision = this.runtimeCacheToken(base.id)!;
-    });
-    this.loadedState.set(base, {
-      messageOffset: offset,
-      generation,
-      messages: loaded.messages.slice(0, result.messages.length),
-      activeContextRef: result.activeContext,
-      lastUnwindReceipt: receipt,
-      readRevision,
-    });
-    const savedSnapshots = this.loadedState.get(base)!.messages;
-    for (const sequence of contextAttributionUpdates) {
-      savedSnapshots[sequence] = messageSnapshot(result.messages[sequence]);
-    }
-    this.loadedById.set(base.id, new WeakRef(base));
   }
 
   /** Avoid selecting the potentially large active context or any display payload. */
@@ -3338,24 +3137,11 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   saveConversationSidebarState(state: ConversationSidebarState): void {
-    const loaded = this.loadedById.get(state.id)?.deref();
-    const loadedState = loaded ? this.loadedState.get(loaded) : undefined;
-    const saved = this.db.transaction(() => {
-      const row = this.row(state.id);
-      if (!row) throw new Error(`Conversation not found: ${state.id}`);
-      const current = loadedState?.generation === row.storage_generation
-        && (!loadedState.readRevision || loadedState.readRevision === this.runtimeCacheToken(state.id));
-      this.db.query(`
-        UPDATE conversations SET folder_id=?, pinned=?, sort_order=?, storage_generation=storage_generation+1
-        WHERE id=? AND deleted_at IS NULL
-      `).run(state.folderId, state.pinned ? 1 : 0, state.sortOrder, state.id);
-      return { current, generation: row.storage_generation + 1,
-        readRevision: current && loadedState?.readRevision ? this.runtimeCacheToken(state.id)! : undefined };
-    })();
-    if (loadedState && saved.current) {
-      loadedState.generation = saved.generation;
-      loadedState.readRevision = saved.readRevision;
+    const loaded = this.loaded.byId(state.id);
+    if (!this.updateChatColumns(state.id, { folder_id: state.folderId, pinned: state.pinned, sort_order: state.sortOrder }, this.loaded.base(loaded))) {
+      throw new Error(`Conversation not found: ${state.id}`);
     }
+    if (loaded) this.loaded.wroteColumns(loaded);
   }
 
   hasConversationSidebarState(_id: string): boolean {
@@ -3602,7 +3388,7 @@ export class SqliteConversationStore implements ConversationRepository {
           this.db.query(`DELETE FROM ${table} WHERE conversation_id=?`).run(id);
         }
         this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
-        this.loadedById.delete(id);
+        this.written.delete(id);
         if (deleted) purged.push(id);
       }
     });
