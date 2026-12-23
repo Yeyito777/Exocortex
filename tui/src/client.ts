@@ -98,10 +98,15 @@ interface ActiveSshConnection {
   finished: boolean;
 }
 
+/** A link that answers does so well within this, a loaded daemon included. */
+const LINK_CHECK_MS = 2_500;
+
 export interface DaemonClientTransportOptions {
   spawnSshProcess?: SpawnSshProcess;
   /** A second, fresh connection to race a probe with (one riding a shared ControlMaster). */
   sshProbeFallback?: (alias: string, primary: SshProcess) => SshProbeFallback | null;
+  /** Forget an alias's shared connection, dead or alive: the next one is fresh. */
+  dropSshMaster?: (alias: string) => void;
   sshProbeTimeoutMs?: number;
   localHostname?: string;
   localTranscriptionConnectTimeoutMs?: number;
@@ -189,9 +194,15 @@ export class DaemonClient {
   private pendingConversationHistoryLoads = new Map<string, { convId: string; requestSource: "initial-backfill" | "viewport"; startedAt: number }>();
   private pendingToolOutputLoads = new Map<string, { convId: string; requested: number | null; startedAt: number }>();
   private nextReqId = 0;
+  /** The last failed reconnect logged: a host gone for hours fails the same way thousands of times. */
+  private loggedProbeFailure: string | null = null;
+  /** Bytes have come from the daemon since the link was last doubted (checkLink). */
+  private heardSinceCheck = true;
+  private linkCheckTimer: ReturnType<typeof setTimeout> | null = null;
   private updateRequests = new Map<string, (status: UpdateStatus) => void>();
   private readonly spawnSshProcess: SpawnSshProcess;
   private readonly sshProbeFallback: DaemonClientTransportOptions["sshProbeFallback"];
+  private readonly dropSshMaster: DaemonClientTransportOptions["dropSshMaster"];
   private readonly sshProbeTimeoutMs: number;
   private readonly localHostname: string;
   private readonly localTranscriptionConnectTimeoutMs: number | undefined;
@@ -225,6 +236,7 @@ export class DaemonClient {
     this.socketPath = overrideSocketPath ?? socketPath();
     this.spawnSshProcess = transportOptions.spawnSshProcess ?? spawnSshProxy;
     this.sshProbeFallback = transportOptions.sshProbeFallback;
+    this.dropSshMaster = transportOptions.dropSshMaster;
     this.sshProbeTimeoutMs = transportOptions.sshProbeTimeoutMs ?? DEFAULT_SSH_PROBE_TIMEOUT_MS;
     this.localHostname = transportOptions.localHostname ?? hostname();
     this.localTranscriptionConnectTimeoutMs = transportOptions.localTranscriptionConnectTimeoutMs;
@@ -438,7 +450,8 @@ export class DaemonClient {
     } catch (error) {
       if (this.socket === transport && this.sshAlias === alias && !this.intentionalDisconnect) {
         const message = `Could not connect through SSH alias ${alias}: ${error instanceof Error ? error.message : String(error)}`;
-        log("warn", `ssh transport: ${message}`);
+        if (message !== this.loggedProbeFailure) log("warn", `ssh transport: ${message} (retrying; the same failure is not logged again)`);
+        this.loggedProbeFailure = message;
         // The established transport already reported the outage. Automatic
         // retries update route state, not conversation history; DNS/timeout
         // failures can continue indefinitely while a laptop is offline.
@@ -535,6 +548,7 @@ export class DaemonClient {
         }
         active.connected = true;
         this._connected = true;
+        this.loggedProbeFailure = null;
         this.handler(this.connectedRouteStatus(false, true));
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, clientHost: this.clientHostInfo() });
         this.viewCacheFor(alias).connected(command => this.writeCommand(command));
@@ -752,6 +766,27 @@ export class DaemonClient {
         this.traceWire("up", { type: "ping:updateStatusOnly", reqId }, line.length);
       } catch { finish("unknown"); }
     });
+  }
+
+  /**
+   * This machine slept, so the SSH connection may be dead without anyone
+   * knowing until its keepalive gives up (up to 45 s). Ask for a sign of life;
+   * without one the connection is dropped, its shared master too, and the
+   * ordinary reconnect makes a fresh one.
+   */
+  checkLink(timeoutMs = LINK_CHECK_MS): void {
+    const { socket, sshAlias } = this;
+    if (!sshAlias || !socket || !this._connected || this.linkCheckTimer) return;
+    this.heardSinceCheck = false;
+    this.linkCheckTimer = setTimeout(() => {
+      this.linkCheckTimer = null;
+      if (this.heardSinceCheck || this.socket !== socket) return;
+      log("info", `ssh transport: no answer from ${sshAlias} after waking; reconnecting`);
+      this.dropSshMaster?.(sshAlias);
+      socket.destroy();
+    }, timeoutMs);
+    this.linkCheckTimer.unref?.();
+    void this.requestUpdateStatus(timeoutMs);
   }
 
   private clearUpdateRequests(): void {
@@ -1690,6 +1725,7 @@ export class DaemonClient {
   }
 
   private onDataNow(data: Buffer | string): void {
+    this.heardSinceCheck = true;
     // The existing prefix was completely scanned on the preceding callback.
     // Resume at its old end instead of rescanning a growing multi-megabyte JSON
     // event on every socket chunk (quadratic work for large payloads).

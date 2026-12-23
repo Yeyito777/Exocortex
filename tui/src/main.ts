@@ -154,9 +154,9 @@ import { STALL_PROFILE, stallMark, stallSpan } from "./stallprofile";
 /** History payloads the stall profiler marks on arrival (first content, whole window). */
 const HISTORY_PROFILE_EVENTS = new Set(["conversation_loaded", "conversation_history_loaded", "history_updated", "display_blocks_loaded", "tool_outputs_loaded"]);
 import { takeEarlySshProcess } from "./early-ssh";
-import { spawnReusingSshProxy, sshProbeFallback } from "./ssh-mux";
+import { closeSshMaster, spawnReusingSshProxy, sshProbeFallback } from "./ssh-mux";
 import { applyTuiLaunchOptions, parseTuiLaunchArgs, TUI_USAGE, type TuiLaunchOptions } from "./launchargs";
-import { reconnectDelayMs } from "./reconnect-delay";
+import { reconnectDelayMs, SSH_BRISK_ATTEMPTS } from "./reconnect-delay";
 import { msUntilLocalMidnight } from "./metadata";
 
 // ── State ───────────────────────────────────────────────────────────
@@ -228,6 +228,7 @@ let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wakeTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
 let standbyRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let reconnecting = false;
@@ -428,6 +429,7 @@ function clearReconnectTimer(): void {
 const FRAME_DELAY_MS = 16;
 let lastFrameStartedAt = -Infinity;
 const EVENT_LOOP_CHECK_INTERVAL_MS = 1_000;
+const WAKE_CHECK_INTERVAL_MS = 1_000;
 const EVENT_LOOP_LAG_WARN_MS = 250;
 
 /**
@@ -2478,6 +2480,29 @@ function scheduleReconnectAttempt(): void {
   }, reconnectDelayMs(failedReconnectAttempts++, Boolean(daemon.remoteAlias)));
 }
 
+/** The user is back (a key, the machine woke): a retry still waiting its turn goes now, and briskly after. */
+function hurryReconnect(): void {
+  if (!reconnectTimer || failedReconnectAttempts < SSH_BRISK_ATTEMPTS) return;
+  clearReconnectTimer();
+  failedReconnectAttempts = 0;
+  reconnecting = false;
+  void reconnectToDaemon();
+}
+
+/** A clock that jumped means the machine slept: the SSH link may have died without a sign. */
+function startWakeMonitor(): void {
+  let last = Date.now();
+  wakeTimer = setInterval(() => {
+    const now = Date.now();
+    const slept = now - last > WAKE_CHECK_INTERVAL_MS + 5_000;
+    last = now;
+    if (!slept) return;
+    hurryReconnect();
+    daemon.checkLink();
+  }, WAKE_CHECK_INTERVAL_MS);
+  wakeTimer.unref?.();
+}
+
 function restoreDaemonSessionAfterReconnect(
   conversationWillReload: boolean,
   bootstrapAlreadyRequested = false,
@@ -2715,6 +2740,7 @@ async function main(): Promise<void> {
   }, undefined, undefined, {
     spawnSshProcess: alias => takeEarlySshProcess(alias) ?? spawnReusingSshProxy(alias),
     sshProbeFallback,
+    dropSshMaster: closeSshMaster,
   });
   daemon.setSidebarViewHint(sidebarViewHint);
   daemon.setScratchpadHashes(() => state.scratchpads.hashes());
@@ -2901,8 +2927,12 @@ async function main(): Promise<void> {
     if (!running) cleanup();
   }
 
-  process.stdin.on("data", (data: Buffer) => terminalControlBuffer?.feed(data));
+  process.stdin.on("data", (data: Buffer) => {
+    hurryReconnect();
+    terminalControlBuffer?.feed(data);
+  });
 
+  startWakeMonitor();
   startEventLoopLagMonitor();
   // Keep only the currently visible OpenAI view ready while idle, before the
   // daemon's five-minute parked-socket expiry. This never submits model work.
@@ -2961,6 +2991,7 @@ function cleanup(): void {
     clearInterval(standbyRefreshTimer);
     standbyRefreshTimer = null;
   }
+  if (wakeTimer) clearInterval(wakeTimer);
   if (eventLoopLagTimer) {
     clearInterval(eventLoopLagTimer);
     eventLoopLagTimer = null;
