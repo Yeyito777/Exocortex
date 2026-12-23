@@ -22,9 +22,11 @@ runs side by side.
   (`fake-claude`) in place of the OpenRouter-shaped model: what nearly every
   live chat does. Compare a turn's cost there; OpenRouter's rounds get dearer
   because each request carries the whole chat. `ROUNDS=480` lengthens the long turn.
-- `FIXTURE=~/.cache/exo-perf/fixture-v16.sqlite3` is the fixture with its display
-  entries already split. On the other one, a newer daemon splits them during the
-  run, from 10 s after its start.
+- The database is `~/.cache/exo-perf/fixture-v16.sqlite3`, in the live one's
+  format. A checkout that cannot open it (from before split display entries)
+  gets `fixture.sqlite3`; `FIXTURE=` names another. Don't compare the two: in the old
+  format a big chat's pages take several times longer to read, and a newer daemon converts it
+  during the run, from 10 s after its start.
 - `INLINE=1` writes the database on the daemon's main thread
   (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
@@ -42,6 +44,13 @@ real TUI in a pty (211x45), presses keys and reads the screen. Groups: `start
 switch sidebar scroll views type stream agents` (default all, about three minutes).
 Times run from the key press to the last byte of the frame that shows its
 effect; "CPU ms each" is the TUI's own CPU per press.
+
+- `agents` switches chats while 10 agents work and splits each switch into its
+  stages, from the logs of both processes (kept as LABEL.log and LABEL.tui.log),
+  with what the daemon was busy with during the slowest. After `scroll` it
+  includes two chats left scrolled far up.
+- `warm` (only when named, two minutes) opens the same chats in a TUI just
+  started and in one that has opened 20 others.
 
 - `DUMP=1` writes the screens (LABEL.screens.txt), `STALLS=1` the main thread's
   blocked stretches and spans ([tui-stall-profiling.md](tui-stall-profiling.md)),
@@ -62,6 +71,6 @@ freeze was made of. Repeat with the order reversed: the machine's load moves
 these times more than most changes do. `tui-ssh REPO SCRIPT.ts` runs another
 script in the same sandbox.
 
-The fixture holds real chats: `~/.cache/exo-perf/fixture.sqlite3` (0700
+The fixtures hold real chats: `~/.cache/exo-perf/fixture*.sqlite3` (0700
 directory), built by `make-fixture.py` from a copy of the live database. Never
-commit it or anything printed from it.
+commit them or anything printed from them.

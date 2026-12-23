@@ -10,6 +10,7 @@ import { createInitialState } from "./state";
 import { clearPrompt } from "./promptstate";
 import { createPendingAI, type ConversationSummary, type FolderSummary, type ProviderInfo } from "./messages";
 import { ClipboardJob } from "./clipboard-job";
+import { layOutFoldedWork } from "./testhelpers/foldedwork";
 
 const PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=",
@@ -762,6 +763,7 @@ describe("tool output toggle scroll preservation", () => {
     expect(topVisibleLine(state)).toBe("  after 28");
 
     const result = handleFocusedKey({ type: "ctrl-shift-i" }, state);
+    layOutFoldedWork(state);
 
     expect(result).toEqual({ type: "handled" });
     expect(state.showToolOutput).toBe(true);

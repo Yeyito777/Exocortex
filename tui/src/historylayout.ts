@@ -5,7 +5,10 @@
 
 import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
 import { hasReadyConversationScrollRestore } from "./conversationscroll";
+import { SIDEBAR_WIDTH } from "./sidebar";
 import { buildMessageLines, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
+import { layoutUntil } from "./blockrenderer";
+import type { Message } from "./messages";
 import { theme } from "./theme";
 import { localDayKey } from "./metadata";
 import { durableSleepMetadataFrame } from "./durable-sleep-metadata";
@@ -288,6 +291,37 @@ export function invalidateHistoryRenderCache(state: RenderState): void {
 export function hasDeferredHistoryRenderWork(state: RenderState): boolean {
   const deferred = state.deferredHistoryRender;
   return !!deferred && !deferred.complete && deferred.convId === state.convId;
+}
+
+/** What one slice of prepareLayout takes: a key pressed meanwhile waits no longer than this. */
+const PREPARE_SLICE_MS = 8;
+/** How far prepareLayout is with what a key object stands for, by view. */
+const prepared = new WeakMap<object, Map<string, { messages: Message[]; next: number }>>();
+
+/**
+ * Lay out the messages `about` stands for as `view` shows them, a slice per
+ * call. Returns whether they all are: showing them then only puts cached rows
+ * together. Nothing on screen changes.
+ */
+export function prepareLayout(state: RenderState, view: Partial<RenderState>, about: object, messagesOf: () => Message[]): boolean {
+  const width = Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0));
+  const views = prepared.get(about) ?? new Map<string, { messages: Message[]; next: number }>();
+  prepared.set(about, views);
+  const key = JSON.stringify([width, view]);
+  let at = views.get(key);
+  if (!at) views.set(key, at = { messages: messagesOf(), next: 0 });
+  const { messages } = at;
+  const deadline = performance.now() + PREPARE_SLICE_MS;
+  while (at.next < messages.length) {
+    // One at a time, on a copy: the rows on screen and what is cached for them stay.
+    if (!layoutUntil(deadline, () => { buildMessageLines({ ...state, ...view, messages: [messages[at.next]!] }, width); })) return false;
+    at.next++;
+    if (performance.now() >= deadline) break;
+  }
+  if (at.next < messages.length) return false;
+  at.messages = [];
+  at.next = 0;
+  return true;
 }
 
 export function advanceDeferredHistoryRender(state: RenderState): boolean {

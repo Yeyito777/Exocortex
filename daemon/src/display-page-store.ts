@@ -35,7 +35,7 @@ import {
   pagedUserFingerprintMatches,
 } from "./message-fingerprint";
 import { buildDisplayData } from "./display";
-import { pageWindowLimits, selectHistoryWindow, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
+import { pageWindowLimits, selectHistoryWindow, type HistoryWindowCandidate, type HistoryWindowLimits, type HistoryWindowOptions } from "./history-pagination";
 import { summarizeTool } from "./tools/registry";
 
 export {
@@ -460,21 +460,23 @@ function lowerBound(values: number[], target: number): number {
   return low;
 }
 
-function pageBounds(manifest: DisplayPageManifest, turns: number, beforeEntryIndex?: number): {
+function pageBounds(manifest: DisplayPageManifest, turns: number, beforeEntryIndex: number | undefined, windowOptions: HistoryWindowOptions): {
   startIndex: number;
   endIndex: number;
+  limits: HistoryWindowLimits;
 } {
   const endIndex = Math.max(0, Math.min(
     beforeEntryIndex === undefined ? manifest.historyTotalEntries : Math.floor(beforeEntryIndex),
     manifest.historyTotalEntries,
   ));
   const usersBeforeEnd = lowerBound(manifest.userEntryIndices, endIndex);
-  const safeTurns = Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
+  const limits = pageWindowLimits(windowOptions, usersBeforeEnd);
+  const safeTurns = limits.prompts ?? Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
   const startUserIndex = Math.max(0, usersBeforeEnd - safeTurns);
   const startIndex = usersBeforeEnd > 0
     ? manifest.userEntryIndices[startUserIndex]
     : 0;
-  return { startIndex, endIndex };
+  return { startIndex, endIndex, limits };
 }
 
 function* readHistoryRange(
@@ -518,13 +520,12 @@ export function loadDisplayPage(
     const source = getConversationSourceSignature(id);
     const manifest = readManifest(id);
     if (!source || !manifest || !signaturesEqual(source, manifest.source)) return null;
-    const bounds = pageBounds(manifest, turns, beforeEntryIndex);
-    const { endIndex } = bounds;
+    const bounds = pageBounds(manifest, turns, beforeEntryIndex, windowOptions);
+    const { endIndex, limits } = bounds;
     const endBlockIndex = endIndex < manifest.historyTotalEntries
       ? Math.max(0, Math.floor(windowOptions.beforeBlockIndex ?? 0))
       : 0;
     try {
-      const limits = pageWindowLimits(windowOptions);
       const first = limits.rowTarget?.chat ? 0 : bounds.startIndex;
       const range = readHistoryRange(id, manifest, first, endBlockIndex > 0 ? endIndex + 1 : endIndex);
       const { entries, startIndex, startBlockIndex } = selectHistoryWindow(range, turns, endIndex, endBlockIndex, limits);

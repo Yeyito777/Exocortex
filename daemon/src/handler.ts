@@ -1287,7 +1287,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   interface PageEmit {
     chatPreview?: boolean;
     chatViewport?: HistoryViewport;
-    restoreAnchor?: boolean;
+    throughUserIndex?: number;
     /** The client's copy of the live blocks: pendingAI goes against it. */
     liveBase?: LiveBlocksBase;
     copySeq?: number;
@@ -1320,10 +1320,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   /** How `target` gets a page that ends before the newest one, or before what it has. */
   const olderWindow = (target: ConnectedClient, convId: string, folded: boolean, emit: PageEmit): HistoryWindowOptions => {
     const options = historyWindowOptions(target, convId, folded);
-    // The first frame cannot paint until the saved prompt arrives. Batch
-    // up to eight ordinary pages on that path only. Chat already sizes
-    // its pages separately by visible rows.
-    if (emit.restoreAnchor && !emit.chatViewport && options.byteBudget) options.byteBudget *= 8;
+    options.throughUserIndex = emit.throughUserIndex;
     if (emit.chatViewport?.chat && options.elideFoldedWork && options.byteBudget !== undefined
         && ownerChatEnabled() && convStore.hasOwnerChatShape(convId)) {
       options.viewport = emit.chatViewport;
@@ -1358,7 +1355,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     && Number.isSafeInteger(turns) && turns >= 1 && turns <= 100;
   const olderEmit = (cmd: LoadConversationHistoryCommand): PageEmit => ({
     chatViewport: isValidHistoryViewport(cmd.viewport) && cmd.viewport.chat && cmd.viewport.folded ? cmd.viewport : undefined,
-    restoreAnchor: cmd.restoreAnchor === true,
+    throughUserIndex: Number.isSafeInteger(cmd.throughUserIndex) && cmd.throughUserIndex! >= 0 ? cmd.throughUserIndex : undefined,
   });
 
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */

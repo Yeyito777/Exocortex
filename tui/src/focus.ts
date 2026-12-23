@@ -60,7 +60,7 @@ import { log } from "./log";
 import { copyToClipboard } from "./vim/clipboard";
 import { handleBtwKey } from "./btw/keys";
 import { omittedToolOutputIdsNearViewport } from "./events/tool-outputs";
-import { hasElidedBlocks } from "./events/elided-blocks";
+import { canUnfoldNow } from "./events/elided-blocks";
 import { restoreHistoryAboveView } from "./events/history-trim";
 import { activeHistorySurface, isAnyHistoryFocused, isBtwHistoryFocused } from "./historysurface";
 import type { InlineImageTarget } from "./inlineimages";
@@ -436,13 +436,14 @@ export function handleFocusedKey(
       // Ctrl+I flips between every turn's work shown and folded. From the
       // detailed view it folds everything back in one press.
       state.showToolOutputAfterLoad = false;
-      // Folded pages leave out the work's content: show it once that is in.
+      // Folded pages leave out the work's content: show it once that is in
+      // and, scrolled up, laid out.
       // A second press while it loads stays folded.
       if (state.unfoldAfterElidedLoad !== null) {
         state.unfoldAfterElidedLoad = null;
         return { type: "handled" };
       }
-      if (!state.showTurnWork && !state.showToolOutput && hasElidedBlocks(state)) {
+      if (!state.showTurnWork && !state.showToolOutput && !canUnfoldNow(state, "turn_work")) {
         state.unfoldAfterElidedLoad = "turn_work";
         return { type: "handled" };
       }
@@ -460,7 +461,7 @@ export function handleFocusedKey(
         state.unfoldAfterElidedLoad = null;
         return { type: "handled" };
       }
-      if (!state.showToolOutput && !state.showToolOutputAfterLoad && hasElidedBlocks(state)) {
+      if (!state.showToolOutput && !state.showToolOutputAfterLoad && !canUnfoldNow(state, "tool_output")) {
         state.unfoldAfterElidedLoad = "tool_output";
         return { type: "handled" };
       }

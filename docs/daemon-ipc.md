@@ -221,11 +221,11 @@ the first thumbnail in each visible strip. A short page or a canonical
 refresh that lost its older rows triggers paging after layout without
 waiting for keyboard or mouse input.
 
-When a saved prompt is still outside the opening window, the TUI sets
-`restoreAnchor: true` on `load_conversation_history`. Outside Chat this
-allows up to eight ordinary pages (1 MiB) per request until the prompt is
-loaded. The usual turn limit and partial-entry cursors still apply. Older
-daemons ignore this hint and return the usual smaller pages.
+When a saved prompt is still outside the opening window, the TUI names it in
+`throughUserIndex` on `load_conversation_history`. The page then reaches back
+to that prompt in one answer, whatever its turns and rows, up to 2 MiB; the
+client asks again if it stops short of it. Partial-entry cursors still apply.
+Older daemons ignore the field and return the usual smaller pages.
 
 The TUI declares `history-chat-ranges` alongside `history-folded-elision`.
 In owner Chat, each hidden run of assistant blocks becomes one empty

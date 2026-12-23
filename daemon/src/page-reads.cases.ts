@@ -70,7 +70,7 @@ test("every kind of page is the one read here", async () => {
     { cmd: open({ viewport: { rows: 20, cols: 100 } }) },
     { cmd: open({ viewport: undefined, initialBackfill: undefined }) },
     { cmd: open({ viewport: undefined }), without: CAPS.slice(1) },
-    ...[{}, { folded: true }, { folded: true, viewport }, { folded: true, restoreAnchor: true }].map(more =>
+    ...[{}, { folded: true }, { folded: true, viewport }, { folded: true, throughUserIndex: 3 }, { folded: true, viewport, throughUserIndex: 3 }].map(more =>
       ({ cmd: { type: "load_conversation_history", convId: id, beforeEntryIndex: 70, turns: 10, ...more } as Command })),
     { cmd: { type: "load_conversation_history", convId: id, beforeEntryIndex: 71, beforeBlockIndex: 5, turns: 10 } as Command },
   ];
