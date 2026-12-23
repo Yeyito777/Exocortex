@@ -5,7 +5,7 @@
 import { markRelayout } from "./smoothscroll";
 import { buildMessageLines, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
-import { invalidateHistoryRenderCache, layoutHistory } from "./render";
+import { invalidateHistoryRenderCache, layoutHistory } from "./historylayout";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import type { RenderState } from "./state";
 import { isVisuallyBlankLine } from "./terminaltext";

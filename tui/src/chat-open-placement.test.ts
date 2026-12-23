@@ -1,6 +1,7 @@
 import { formatDividerDate } from "./metadata";
 import { describe, expect, test } from "bun:test";
-import { advanceDeferredHistoryRender, render } from "./render";
+import { advanceDeferredHistoryRender } from "./historylayout";
+import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";

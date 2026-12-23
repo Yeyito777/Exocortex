@@ -56,7 +56,8 @@ import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } fr
 import { expandMacros, macroEnvironmentForState } from "./macros";
 import { applyInlineCommands, type InlineCommandApplication } from "./inlineeffort";
 import { resolveSlashShorthands } from "./slashsearch";
-import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, render, invalidateHistoryRenderCache } from "./render";
+import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
+import { render } from "./render";
 import { getViewStart, preserveViewportAcrossResize } from "./chatscroll";
 import { holdFrames, invalidateFrame, releaseFrames, scrollRegionsEnabled } from "./frame";
 import {
