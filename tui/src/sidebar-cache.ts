@@ -24,9 +24,15 @@ interface Snapshot {
   alias: string;
   rows: Map<string, string>;
   foldersJson: string;
+  /** Rows parsed while the answer is on its way (prepare), for the list rebuilt from them. */
+  parsed: Map<string, Row>;
 }
 
+type Row = Extract<Event, { type: "conversations_list" }>["conversations"][number];
+
 const FORMAT = 1;
+/** Rows parsed per turn of the event loop: about a millisecond's worth. */
+const PARSE_ROWS = 100;
 /** A whole list is saved this long after it came: startup has better things to do. */
 const SAVE_DELAY_MS = 5_000;
 
@@ -67,8 +73,27 @@ export class SidebarCache {
   beginSync(alias: string): SidebarDigest | null {
     this.pinned = null;
     if (!this.holds(alias)) return this.beginSavedSync(alias);
-    this.pinned = { alias, rows: new Map(this.rows), foldersJson: this.foldersJson! };
-    return computeSidebarDigest(this.pinned.rows, this.pinned.foldersJson);
+    this.prepare({ alias, rows: new Map(this.rows), foldersJson: this.foldersJson!, parsed: new Map() });
+    return computeSidebarDigest(this.rows, this.foldersJson!);
+  }
+
+  /**
+   * Pin `base` for the answer to its digest, and parse its rows in the time
+   * the answer takes: thousands at once would freeze the first keystrokes.
+   */
+  private prepare(base: Snapshot): void {
+    this.pinned = base;
+    const rows = base.rows.entries();
+    const next = () => {
+      if (this.pinned !== base) return;
+      for (let i = 0; i < PARSE_ROWS; i++) {
+        const row = rows.next();
+        if (row.done) return;
+        base.parsed.set(row.value[0], JSON.parse(row.value[1]) as Row);
+      }
+      setImmediate(next);
+    };
+    setImmediate(next);
   }
 
   private beginSavedSync(alias: string): SidebarDigest | null {
@@ -80,10 +105,10 @@ export class SidebarCache {
       // The digest stands for these exact rows: a damaged file must not pass for the daemon's list.
       if (format !== FORMAT || hash !== String(Bun.hash(body))) return null;
       const [foldersJson, rows] = splitLine(body);
-      this.pinned = { alias, foldersJson, rows: new Map(rows.split("\n").map(line => {
+      this.prepare({ alias, foldersJson, parsed: new Map(), rows: new Map(rows.split("\n").map(line => {
         const tab = line.indexOf("\t");
         return [line.slice(0, tab), line.slice(tab + 1)];
-      })) };
+      })) });
       return digest;
     } catch { return null; } // none yet
   }
@@ -136,14 +161,22 @@ export class SidebarCache {
         if (!base) return null;
         const changed = new Set(event.sidebarBuckets);
         const rows = new Map<string, string>();
-        for (const [id, json] of base.rows) if (!changed.has(sidebarBucket(id))) rows.set(id, json);
-        for (const conversation of event.conversations) rows.set(conversation.id, JSON.stringify(conversation));
+        const conversations: Row[] = [];
+        for (const [id, json] of base.rows) {
+          if (changed.size > 0 && changed.has(sidebarBucket(id))) continue;
+          rows.set(id, json);
+          conversations.push(base.parsed.get(id) ?? JSON.parse(json) as Row);
+        }
+        for (const conversation of event.conversations) {
+          rows.set(conversation.id, JSON.stringify(conversation));
+          conversations.push(conversation);
+        }
         this.rows = rows;
         this.foldersJson = event.folders ? JSON.stringify(event.folders) : base.foldersJson;
         const { sidebarBuckets: _buckets, ...rest } = event;
         return {
           ...rest,
-          conversations: JSON.parse(`[${[...rows.values()].join(",")}]`),
+          conversations,
           folders: JSON.parse(this.foldersJson),
         };
       }

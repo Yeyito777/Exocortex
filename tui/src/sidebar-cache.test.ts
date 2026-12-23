@@ -103,6 +103,17 @@ describe("SidebarCache", () => {
       expect(next.holds("whale")).toBe(true);
     });
 
+    test("rows parsed while the answer is on its way, some or all of them, make the same list", async () => {
+      for (const turns of [1, 10]) {
+        const { path, now } = saved();
+        const next = new SidebarCache(path);
+        const daemon = now.map(c => c.id === "conv-250" ? summary(250, { title: "changed since" }) : c).filter(c => c.id !== "conv-8");
+        const answer = daemonAnswer(daemon, folders, next);
+        for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve));
+        expect(sorted(next.receive(answer, "whale"))).toEqual(sorted(list(daemon)));
+      }
+    });
+
     test("another host, a damaged file and rows of the last host offer nothing", () => {
       const { path, cache } = saved();
       expect(new SidebarCache(path).beginSync("laptop")).toBeNull();
