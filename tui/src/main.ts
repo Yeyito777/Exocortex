@@ -1961,7 +1961,7 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
         submission.queuedMessage.source = "daemon";
         submission.queuedMessage.createdAt ??= Date.now();
         noteImmediateQueuedDeliveries(state);
-        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId });
+        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId, createdAt: submission.queuedMessage.createdAt });
       }
     }
     scheduleRender();

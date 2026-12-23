@@ -149,3 +149,21 @@ test("stopping stores what is still queued", async () => {
   await stopped;
   expect(storedTexts(path, "a")).toEqual(["0", "1", "2", "3", "4"]);
 });
+
+test("a process with nothing else to do stays until the writer has opened, stored and closed", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "exo-writer-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  // As the daemon's main() does at startup. A top-level await would keep the process by itself.
+  const script = `
+    import { ConversationWriter } from ${JSON.stringify(join(import.meta.dir, "conversation-writer.ts"))};
+    async function main() {
+      const writer = new ConversationWriter({ path: ${JSON.stringify(join(dir, "store.sqlite3"))} });
+      await writer.ready();
+      await writer.stop();
+      console.log("stopped");
+    }
+    void main();`;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe", timeout: 10_000, env: { ...process.env, EXOCORTEX_CONFIG_DIR: dir } });
+  const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect([out.trim(), err, code]).toEqual(["stopped", "", 0]);
+}, 12_000);

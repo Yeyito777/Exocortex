@@ -1192,6 +1192,8 @@ export class DaemonClient {
     images?: ImageAttachment[],
     options: {
       queueId?: string;
+      /** Of an entry that may have been sent before; now for a new one. */
+      createdAt?: number;
       command?: QueuedCommandInvocation;
       source?: "daemon" | "global-idle";
       target?: "conversation" | "new-conversation";
@@ -1208,7 +1210,7 @@ export class DaemonClient {
       type: "queue_message",
       // Stable across replays: a rejection settles exactly this optimistic entry.
       ...(options.queueId ? { reqId: queueRequestId(options.queueId) } : {}),
-      convId, text, timing, ...(images?.length ? { images } : {}), ...options,
+      convId, text, timing, ...(images?.length ? { images } : {}), createdAt: Date.now(), ...options,
     });
   }
 

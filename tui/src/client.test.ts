@@ -250,6 +250,7 @@ describe("DaemonClient commands", () => {
         text: "later",
         timing: "message-end",
         queueId: "queue-1",
+        createdAt: expect.any(Number),
         source: "global-idle",
         target: "conversation",
         waitTarget: { type: "conversation", convId: "dependency", label: "Build" },
@@ -278,9 +279,11 @@ describe("DaemonClient commands", () => {
     internal.socket = { write: (value: string) => { reconnectWrites.push(value); } };
     const replayed = internal.flushPendingCommands();
     expect(replayed).toEqual([expect.objectContaining({ type: "queue_message", queueId: "queue-replay" })]);
+    // The same time as at first: the daemon searches the chat for it from then on.
     expect(reconnectWrites.map(line => JSON.parse(line))).toEqual([expect.objectContaining({
       type: "queue_message",
       queueId: "queue-replay",
+      createdAt: (replayed[0] as { createdAt: number }).createdAt,
     })]);
 
     internal.onData(Buffer.from(JSON.stringify({

@@ -134,6 +134,24 @@ test("a prompt is acknowledged and sent to the model once it is stored, and nobo
   expect(stored(id).slice(-2)).toEqual(["second", "hello"]);
 });
 
+test("a turn's end is announced once its answer is stored, and the next prompt is taken at once", async () => {
+  const { id, client, say } = await opened();
+  let disk!: Awaited<ReturnType<typeof stopDisk>>;
+  answer = async () => { disk = await stopDisk(path); return await reply("the answer"); };
+  say("second");
+  await until(() => requests.length === 1 && convStore.get(id)!.messages.map(text).includes("the answer") && convStore.saving(id), "the answer's save");
+  await Bun.sleep(50);
+  expect(client.events.filter(event => event.type === "message_complete" || event.type === "streaming_stopped")).toEqual([]);
+  answer = () => reply("hello");
+  disk.release();
+  await client.wait(event => event.type === "message_complete", "the end of the turn");
+  expect(stored(id).at(-1)).toBe("the answer");
+  const reqId = say("third");
+  expect((await client.wait(event => event.reqId === reqId, "the next prompt's answer")).type).toBe("ack");
+  await idle(id);
+  expect(prompts(id)).toEqual(["first", "second", "third"]);
+});
+
 test("Stop while a prompt is being saved keeps the prompt and asks the model nothing", async () => {
   const { id, client, say } = await opened();
   const disk = await stopDisk(path);
