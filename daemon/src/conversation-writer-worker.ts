@@ -5,8 +5,8 @@ import { BROKEN, DONE, type WriterOp, type WriterRequest, type WriterResult } fr
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { checkpointsBesideWriters } from "./wal-checkpointer";
 
-/** Another process may hold the database for this many busy timeouts (5 s each) before a write is refused. */
-const BUSY_TRIES = 6;
+/** Another process may hold the database this long before a write is refused. */
+const BUSY_MS = 30_000;
 /** Writes that share a commit. */
 const BATCH = 64;
 const IDLE_MS = 500;
@@ -29,9 +29,11 @@ process.on("exit", () => { if (progress) broken(); });
 const busy = (error: unknown) => (error as { code?: string }).code?.startsWith("SQLITE_BUSY") === true;
 
 function attempt<T>(body: () => T): T {
-  for (let tries = 1; ; tries++) {
+  for (const started = performance.now(); ;) {
     try { return body(); }
-    catch (error) { if (!busy(error) || tries >= BUSY_TRIES) throw error; }
+    catch (error) { if (!busy(error) || performance.now() - started > BUSY_MS) throw error; }
+    // SQLite only waits by itself (5 s) where a transaction starts with a write.
+    Bun.sleepSync(10);
   }
 }
 

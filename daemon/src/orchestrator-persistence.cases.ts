@@ -189,7 +189,7 @@ describe("sending never reorders the sidebar", () => {
   for (const delivery of ["direct", "queued"] as const) {
     test(`${delivery} human input keeps sidebar order`, async () => {
       const { convId, originalOrder } = targetBelowNewerConversation(delivery);
-      const entry = delivery === "queued" ? pushQueuedMessage(convId, "human prompt", "next-turn") : undefined;
+      const entry = delivery === "queued" ? await pushQueuedMessage(convId, "human prompt", "next-turn") : undefined;
       const queueEntryId = entry?.id;
       const fakeStream = (async () => {
         expect(loadPersisted(convId)!.sortOrder).toBe(originalOrder);
