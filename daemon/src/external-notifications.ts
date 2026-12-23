@@ -524,21 +524,33 @@ export function updateExternalNotificationSubscription(
 }
 
 export function getConversationExternalIntegrations(convId: string): ExternalIntegrationSummary[] {
-  ensureLoaded();
-  return listExternalNotificationSubscriptions({ convId }).map(subscription => {
-    const online = activeSources.has(sourceKey(subscription.toolName, subscription.sourceId));
-    return {
-      id: subscription.id,
-      toolName: subscription.toolName,
-      sourceId: subscription.sourceId,
-      label: subscription.name ?? subscription.sourceLabel,
-      ...(subscription.name ? { sourceLabel: subscription.sourceLabel } : {}),
-      ...(subscription.sourceDescription ? { description: subscription.sourceDescription } : {}),
-      delivery: subscription.delivery,
-      status: !subscription.enabled ? "disabled" : online ? "active" : "offline",
-      createdAt: subscription.createdAt,
-    };
-  });
+  return listExternalNotificationSubscriptions({ convId }).map(integrationSummary);
+}
+
+/** Every conversation's integrations at once; conversations without any are absent. */
+export function externalIntegrationsByConversation(): Map<string, ExternalIntegrationSummary[]> {
+  const byConversation = new Map<string, ExternalIntegrationSummary[]>();
+  for (const subscription of listExternalNotificationSubscriptions()) {
+    const summaries = byConversation.get(subscription.convId);
+    if (summaries) summaries.push(integrationSummary(subscription));
+    else byConversation.set(subscription.convId, [integrationSummary(subscription)]);
+  }
+  return byConversation;
+}
+
+function integrationSummary(subscription: ExternalNotificationSubscription): ExternalIntegrationSummary {
+  const online = activeSources.has(sourceKey(subscription.toolName, subscription.sourceId));
+  return {
+    id: subscription.id,
+    toolName: subscription.toolName,
+    sourceId: subscription.sourceId,
+    label: subscription.name ?? subscription.sourceLabel,
+    ...(subscription.name ? { sourceLabel: subscription.sourceLabel } : {}),
+    ...(subscription.sourceDescription ? { description: subscription.sourceDescription } : {}),
+    delivery: subscription.delivery,
+    status: !subscription.enabled ? "disabled" : online ? "active" : "offline",
+    createdAt: subscription.createdAt,
+  };
 }
 
 export function hasExternalNotificationReceipt(subscriptionId: string, eventId: string): boolean {

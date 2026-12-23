@@ -45,6 +45,11 @@ export interface BuildDisplayOptions {
   replayHistoryPrefixCount?: number;
   /** First replay-history cursor whose user message may be unwound; null locks all. */
   editableUserHistoryStart?: number | null;
+  /**
+   * The assistant entry these messages may continue. The first entry built is
+   * then what they add to it: its new blocks (maybe none) and its metadata now.
+   */
+  openTurn?: { metadata: MessageMetadata | null; canMergeNextAssistant: boolean };
 }
 
 /** Injected function that produces a display summary for a tool call. */
@@ -121,7 +126,8 @@ export function buildDisplayData(
     : null;
   let replayHistoryCount = options?.replayHistoryPrefixCount ?? 0;
 
-  let currentAI: { blocks: Block[]; metadata: MessageMetadata | null; canMergeNextAssistant: boolean } | null = null;
+  let currentAI: { blocks: Block[]; metadata: MessageMetadata | null; canMergeNextAssistant: boolean } | null = options?.openTurn
+    ? { blocks: [], ...options.openTurn } : null;
 
   function flushAI(): void {
     if (currentAI) {
