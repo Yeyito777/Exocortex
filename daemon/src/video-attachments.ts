@@ -17,6 +17,7 @@ import { createReadStream } from "node:fs";
 import { basename } from "node:path";
 import { audioWaveform } from "./audio-waveform";
 import type { AudioMediaType, ImageRef, VideoMediaType, VideoRef } from "./messages";
+import { refuseLiveDatabase } from "./live-database";
 import { attachmentsDir, putImageBytes, runMagick, sniffImage, storeImageFile, storedVideoPath } from "./attachments";
 
 /** Largest video the attach tool copies. */
@@ -291,6 +292,7 @@ async function storePlayable(path: string, container: VideoRef["mediaType"]): Pr
  */
 export async function storeAttachmentFile(path: string): Promise<ImageRef> {
   if (!statSync(path).isFile()) throw new Error("not a regular file");
+  await refuseLiveDatabase(path);
   const head = readHead(path, 64);
   const container = sniffVideoContainer(head) ?? sniffAudioContainer(head);
   if (container === "image/gif") {

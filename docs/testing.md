@@ -47,7 +47,7 @@ While iterating, run `bun run check --changed`; before merging, run the full
   removes it at the end, also after a failure, a timeout or Ctrl-C. Plain
   `bun test` sweeps its own leftover config dirs.
 - **A larger CPU share.** On Linux the check reruns itself in a transient
-  systemd scope with `CPUWeight=1000`. Every other user unit has 100 whatever
+  systemd scope with `CPUWeight=1000`, a tenth of the daemon's. Every other user unit has 100 whatever
   its nice level, so a niced replay unit would otherwise take as much CPU as
   the check. It only matters while the CPU is contended. Without
   `systemd-run` or a user manager the check runs in place, as with

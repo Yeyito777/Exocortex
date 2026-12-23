@@ -6,6 +6,7 @@
  * Supports offset/limit for partial reads.
  */
 
+import { refuseLiveDatabase } from "../live-database";
 import { runCommand, type CommandResult } from "../commands";
 import { isAbsolute, resolve } from "node:path";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
@@ -150,6 +151,7 @@ async function getImageDimensions(filePath: string): Promise<{ width: number; he
 
 export async function readImageFile(filePath: string): Promise<ToolResult> {
   try {
+    await refuseLiveDatabase(filePath);
     const file = Bun.file(filePath);
     if (!await file.exists()) return { output: `Error: file not found: ${filePath}`, isError: true };
 
@@ -220,6 +222,7 @@ async function readTextFile(
   limit: number,
 ): Promise<ToolResult> {
   try {
+    await refuseLiveDatabase(filePath);
     const file = Bun.file(filePath);
     if (!await file.exists()) return { output: `Error: file not found: ${filePath}`, isError: true };
 

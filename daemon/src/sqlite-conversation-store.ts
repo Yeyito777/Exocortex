@@ -15,7 +15,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { dataDir, conversationsDir, trashDir, isWindows } from "@exocortex/shared/paths";
+import { conversationsDir, trashDir, isWindows } from "@exocortex/shared/paths";
 import type {
   Block,
   Conversation,
@@ -73,7 +73,10 @@ import { canonicalArchiveContent } from "./canonical-archive-content";
 import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
+import { sqliteConversationStorePath } from "./live-database";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
+
+export { sqliteConversationStorePath } from "./live-database";
 
 const SCHEMA_VERSION = 16;
 /** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
@@ -110,7 +113,6 @@ RUNTIME_REVISION_TRIGGERS.runtime_revision_blob_dependents = `CREATE TRIGGER run
       AND owner_kind=OLD.kind AND owner_ordinal=OLD.ordinal
     ON CONFLICT(id) DO UPDATE SET revision=revision+1;
   END`;
-const DEFAULT_FILE = "exocortex.sqlite3";
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
 type RuntimeWindowRead = {
   result: ConversationLoadResult;
@@ -409,10 +411,6 @@ function compactOldImages(entry: any, index: number, total: number): any {
 
 function sqlPlaceholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(",");
-}
-
-export function sqliteConversationStorePath(): string {
-  return join(dataDir(), DEFAULT_FILE);
 }
 
 /**
