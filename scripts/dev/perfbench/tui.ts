@@ -203,7 +203,7 @@ if (want("start")) {
   put("start · first frame ms", first); put("start · chat and sidebar ms", usable);
 }
 saveState(typical[0]!);
-const live = want("type") || want("agents") ? await fresh("BENCHLIVE") : null;
+const live = want("type") || want("stream") || want("agents") ? await fresh("BENCHLIVE") : null;
 if (live) client.write(`${JSON.stringify({ type: "pin_conversation", convId: live, pinned: true })}\n`);
 const tui = new Tui(!!process.env.PROF);
 await tui.until(shows(titleOf(typical[0]!)), 20_000, "startup"); await tui.quiet(500);
@@ -330,6 +330,27 @@ await group("type", async () => {
   await watching("a reply streams", 4_000);
   dump(tui, "typing");
   await done; await tui.quiet();
+});
+/** Chat shows a running reply as one Working row; under Ctrl+I its text is drawn as it comes, until it fills the screen (the view then stays at its start). */
+await group("stream", async () => {
+  click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
+  tui.write("\x1b[105;5u"); await tui.quiet(300);
+  tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
+  const { sent, done } = say(live!, "talk 1500"); await sent;
+  const text = (screen: TerminalScreen) => chat(screen).split("\n").filter(row => !row.includes("Working")).join("\n");
+  const gaps: number[] = [];
+  for (let shown = text(tui.screen), last = 0;;) {
+    const at = await tui.until(screen => text(screen) !== shown, last ? 1_000 : 5_000).catch(() => null);
+    if (at === null) break;
+    if (last) gaps.push(at - last);
+    last = at; shown = text(tui.screen);
+  }
+  put("a reply's text streams · ms between frames with new text", gaps);
+  await watching("a reply streams below the screen", 3_000);
+  await typing("type while a reply streams below the screen", 40, 60);
+  dump(tui, "stream");
+  await done; await tui.quiet();
+  tui.write("\x1b[105;5u"); await tui.quiet(300);
 });
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();

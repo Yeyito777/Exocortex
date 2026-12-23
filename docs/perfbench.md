@@ -26,7 +26,7 @@ runs side by side.
 
 `scripts/dev/perfbench/run-tui REPO LABEL [groups]` starts REPO's daemon and its
 real TUI in a pty (211x45), presses keys and reads the screen. Groups: `start
-switch sidebar scroll views type agents` (default all, about three minutes).
+switch sidebar scroll views type stream agents` (default all, about three minutes).
 Times run from the key press to the last byte of the frame that shows its
 effect; "CPU ms each" is the TUI's own CPU per press.
 
