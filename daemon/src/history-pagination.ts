@@ -21,7 +21,7 @@ export const HISTORY_PAGE_BYTE_BUDGET = 128 * 1024;
  */
 export const CHAT_OPENING_BYTE_BUDGET_PAGES = 4;
 /** The same for one page back to a prompt (throughUserIndex): nothing shows until it is in, so it comes whole where it can. */
-export const THROUGH_PROMPT_BYTE_BUDGET = 8 * 1024 * 1024;
+export const THROUGH_PROMPT_BYTE_BUDGET = 2 * 1024 * 1024;
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
 /** Blocks `start` to `end` of the display entry at an absolute history index. */
 export interface DisplayBlockRange { entry: number; start: number; end: number }

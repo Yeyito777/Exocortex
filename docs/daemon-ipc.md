@@ -210,7 +210,7 @@ waiting for keyboard or mouse input.
 
 When a saved prompt is still outside the opening window, the TUI names it in
 `throughUserIndex` on `load_conversation_history`. The page then reaches back
-to that prompt in one answer, whatever its turns and rows, up to 8 MiB; the
+to that prompt in one answer, whatever its turns and rows, up to 2 MiB; the
 client asks again if it stops short of it. Partial-entry cursors still apply.
 Older daemons ignore the field and return the usual smaller pages.
 
