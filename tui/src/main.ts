@@ -967,6 +967,17 @@ function onDaemonEvent(event: Event): void {
       historyLines: state.historyLines.length,
     })}`);
   }
+  if (PERFORMANCE_PROFILING_ENABLED && event.type === "display_blocks_loaded") {
+    log("info", `perf: display_blocks tui_applied ${JSON.stringify({
+      reqId: event.reqId ?? null,
+      convId: event.convId,
+      // The request id ends in when it was asked.
+      elapsedMs: Date.now() - Number(event.reqId?.split("_").at(-1)),
+      blocks: event.ranges.reduce((sum, range) => sum + range.blocks.length, 0),
+      truncated: event.truncated === true,
+      applyMs: performance.now() - eventStartedAt,
+    })}`);
+  }
   if (PERFORMANCE_PROFILING_ENABLED && event.type === "conversation_history_loaded") {
     const applyMs = performance.now() - eventStartedAt;
     log(applyMs >= 100 ? "warn" : "info", `perf: conversation_history tui_applied ${JSON.stringify({
