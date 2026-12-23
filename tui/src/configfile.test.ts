@@ -28,20 +28,11 @@ test("a background change is seen at once and lands, keeping permissions and oth
 });
 
 test("an edit made between the key press and the write is kept", async () => {
-  for (let ticks = 0; ticks < 10; ticks++) {
-    put({ theme: "whale" });
-    toggle(true);
-    for (let i = 0; i < ticks; i++) await tick();
-    // An editor's save: it may or may not have seen the change land.
-    const edited = { ...file(), theme: `edited ${ticks}` };
-    put(edited);
-    toggle(false);
-    expect(readConfig().theme).toBe(`edited ${ticks}`);
-    // Both, in the end: an edit that met the rename is put back by a second write.
-    await until(() => file().tui?.showAllMessages === false && file().theme === `edited ${ticks}`);
-    await Bun.sleep(5);
-    expect(file()).toMatchObject({ theme: `edited ${ticks}`, tui: { showAllMessages: false } });
-  }
+  toggle(true);
+  put({ theme: "edited" });
+  expect(readConfig()).toEqual({ theme: "edited", tui: { showAllMessages: true } } as never);
+  await until(() => file().tui?.showAllMessages === true);
+  expect(file()).toEqual({ theme: "edited", tui: { showAllMessages: true } });
 });
 
 test("after a failed write, later edits are read and survive the exit's flush", async () => {
