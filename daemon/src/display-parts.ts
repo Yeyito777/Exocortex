@@ -8,10 +8,8 @@
  * part holds the blocks twice: folded (as foldedWorkBlock sends them, which is
  * what an open reads) and whole. An append rewrites the last part, not the turn.
  *
- * Entries stored before schema v16 stay whole in display_entries. Their parts,
- * added in the background (display-folding.ts), hold the folded blocks and,
- * except for the last part, no whole ones (full_json is NULL). A part numbered
- * -1 holds their head; for a prompt, all of it but its pasted images' bytes.
+ * Entries stored before schema v16 are whole in display_entries until the
+ * background pass splits them (display-splitting.ts).
  */
 import type { DisplayEntry } from "./display";
 import type { Block } from "./messages";
@@ -101,13 +99,6 @@ export function storedAIEntry(entry: AIEntry, entryIndex: number): { payload: st
 /** `parts` counts the blocks the parts hold together. */
 export function storedAIHead(entry: AIEntry, blockCount = entry.blocks.length): string {
   return JSON.stringify({ type: "ai", blocks: [], metadata: entry.metadata, parts: blockCount });
-}
-
-/** The folded parts of an entry stored whole before schema v16. Only the last one, which opens may show, repeats its blocks. */
-export function foldPartsOfWholeEntry(entry: DisplayEntry, entryIndex: number): Array<Omit<DisplayPart, "full"> & { full: string | null }> {
-  if (entry.type !== "ai") return [];
-  const parts = buildParts(entry.blocks, entryIndex);
-  return parts.map((part, i) => i === parts.length - 1 ? part : { ...part, full: null });
 }
 
 /** A user entry without its pasted images' base64, which message_blobs holds. */

@@ -64,7 +64,7 @@ import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiv
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
 import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
-import { buildParts, foldPartsOfWholeEntry, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
+import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
@@ -227,24 +227,19 @@ interface ProjectionRow {
   payload_hash: string | null;
 }
 
-/** As DISPLAY_ROWS reads it: the payload of a large entry is left out. */
-type DisplayRow = Omit<ProjectionRow, "payload_json"> & { payload_json: string | null };
+/** Of the entries stored whole before schema v16, those with a larger row are split. */
+const SPLIT_ROW_BYTES = 48 * 1024;
 
-/** What foldStoredEntry makes for an entry stored whole. */
-export interface FoldedCopy {
-  /** The entry it was made from. */
+/** What splitStoredEntry makes of an entry stored whole. */
+export interface SplitEntry {
+  /** The row it was made from. */
   payloadHash: string;
-  parts: ReturnType<typeof foldPartsOfWholeEntry>;
-  head: string;
+  payload: string;
+  parts: DisplayPart[];
 }
 
-/** Entries larger than this are read by their parts, or by themselves when they have none. */
-const DISPLAY_ROW_BYTES = 48 * 1024;
-/** display_parts.part of the row holding the head of an entry stored whole (display-parts.ts foldPartsOfWholeEntry). */
-const WHOLE_ENTRY_HEAD = -1;
 const DISPLAY_ROWS = `
-  SELECT d.pinned, d.entry_index, d.user_index, d.type, i.payload_hash,
-    CASE WHEN octet_length(d.payload_json)<=${DISPLAY_ROW_BYTES} THEN d.payload_json END AS payload_json
+  SELECT d.*, i.payload_hash
   FROM display_entries d LEFT JOIN display_integrity i
   ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index`;
 
@@ -1100,23 +1095,24 @@ export class SqliteConversationStore implements ConversationRepository {
     }
     if (current < 16 && targetVersion >= 16) {
       this.db.transaction(() => {
-        // Long entries in parts, each also folded (display-parts.ts). Entries
-        // already stored get theirs in the background: display_folds_pending
-        // lists the conversations still to do.
+        // Long entries in parts, each also folded (display-parts.ts). With row
+        // ids: finding a row of a table without them reads whole every row the
+        // search passes. Entries already stored are split in the background:
+        // display_splits_pending lists the conversations still to do.
         this.db.exec(`
           CREATE TABLE display_parts (
             conversation_id TEXT NOT NULL, pinned INTEGER NOT NULL, entry_index INTEGER NOT NULL, part INTEGER NOT NULL,
             first_block INTEGER NOT NULL,
-            fold_hash TEXT NOT NULL, full_hash TEXT,
-            fold_json TEXT NOT NULL, full_json TEXT,
+            fold_hash TEXT NOT NULL, full_hash TEXT NOT NULL,
+            fold_json TEXT NOT NULL, full_json TEXT NOT NULL,
             PRIMARY KEY(conversation_id, pinned, entry_index, part),
             FOREIGN KEY(conversation_id, pinned, entry_index)
               REFERENCES display_entries(conversation_id, pinned, entry_index) ON DELETE CASCADE
-          ) WITHOUT ROWID, STRICT;
-          CREATE TABLE display_folds_pending (
+          ) STRICT;
+          CREATE TABLE display_splits_pending (
             conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
           ) WITHOUT ROWID, STRICT;
-          INSERT INTO display_folds_pending SELECT id FROM conversations WHERE display_entry_count>0;
+          INSERT INTO display_splits_pending SELECT id FROM conversations WHERE display_entry_count>0;
         `);
         this.db.query("INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)")
           .run(16, "long display entries in parts, with folded copies", Date.now());
@@ -1197,9 +1193,9 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** The parts of a long entry that hold any of these blocks. */
-  private partsHolding(id: string, row: DisplayRow, ranges: ReadonlyArray<{ start: number; end: number }>): number[] {
+  private partsHolding(id: string, row: ProjectionRow, ranges: ReadonlyArray<{ start: number; end: number }>): number[] {
     const parts = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
-      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 ORDER BY part
+      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? ORDER BY part
     `).all(id, row.pinned, row.entry_index);
     return parts.filter((part, index) => {
       const end = parts[index + 1]?.first_block ?? Number.POSITIVE_INFINITY;
@@ -1227,30 +1223,10 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** Read one display entry, only as much of a long one as `options` ask for. */
-  private readDisplay(id: string, row: DisplayRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
-    const readWhole = () => this.verifiedDisplay({
-      ...row,
-      payload_json: row.payload_json ?? this.db.query<{ payload_json: string }, [string, number, number]>(
-        "SELECT payload_json FROM display_entries WHERE conversation_id=? AND pinned=? AND entry_index=?",
-      ).get(id, row.pinned, row.entry_index)!.payload_json,
-    });
-    let head: DisplayEntry & { parts?: number };
-    let whole = false;
-    if (row.payload_json !== null) {
-      head = readWhole();
-      if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: row.payload_json.length }) };
-    } else {
-      const stored = options.folded || row.type === "user" ? this.db.query<{ part: number; first_block: number; json: string; hash: string }, [string, number, number]>(`
-        SELECT part, first_block, fold_json AS json, fold_hash AS hash FROM display_parts
-        WHERE conversation_id=? AND pinned=? AND entry_index=? AND part=${WHOLE_ENTRY_HEAD}
-      `).get(id, row.pinned, row.entry_index) : null;
-      if (!stored) return { entry: readWhole() };
-      head = this.verifiedPart(row.entry_index, stored);
-      if (head.type !== "ai") return { entry: head };
-      whole = true;
-    }
+  private readDisplay(id: string, row: ProjectionRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
+    const head = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
+    if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: row.payload_json.length }) };
     const { parts: blockCount, ...entry } = head;
-    if (entry.type !== "ai" || blockCount === undefined) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: head`);
     const column = options.folded ? "fold" : "full";
     const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${what}`);
     const blocks: Block[] = new Array(blockCount);
@@ -1264,7 +1240,7 @@ export class SqliteConversationStore implements ConversationRepository {
     // Newest first, so a window's tail is read without what is before it.
     if (blockCount > 0) for (const part of this.iterateRows<PartRow, [string, number, number, number]>(`
       SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
-      WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 AND first_block<?
+      WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
       ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
     `, id, row.pinned, row.entry_index, Math.max(endBlock, 1))) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
@@ -1281,17 +1257,15 @@ export class SqliteConversationStore implements ConversationRepository {
       full = tail !== undefined && bytes > tail.bytes;
     }
     if (blockCount > 0 && !wanted && !full && next !== 0) throw broken("parts are missing");
-    let wholeEntry: Extract<DisplayEntry, { type: "ai" }> | undefined;
     const wholeParts = new Map<number, Block[]>();
     return {
       entry: { ...entry, blocks },
       ...(options.folded ? { wholeBlock: (block: number) => {
-        const part = this.db.query<PartRow & { json: string | null }, [string, number, number, number]>(`
+        const part = this.db.query<PartRow, [string, number, number, number]>(`
           SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
-          WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 AND first_block<=? ORDER BY part DESC LIMIT 1
+          WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<=? ORDER BY part DESC LIMIT 1
         `).get(id, row.pinned, row.entry_index, block);
         if (!part) throw broken("parts are missing");
-        if (part.json === null && whole) return (wholeEntry ??= readWhole()).blocks[block]!;
         let read = wholeParts.get(part.part);
         if (!read) wholeParts.set(part.part, read = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part)));
         return read[block - part.first_block]!;
@@ -2394,7 +2368,7 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       // Prompts get new identities below, so check them before they are signed again.
       // One stored with its pasted images is copied without them (its head).
-      for (const entry of this.iterateRows<DisplayRow, [string]>(
+      for (const entry of this.iterateRows<ProjectionRow, [string]>(
         `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
       )) this.readDisplay(sourceId, entry, { folded: true });
       this.db.query(`
@@ -2464,20 +2438,15 @@ export class SqliteConversationStore implements ConversationRepository {
         INSERT INTO display_entries(
           conversation_id, pinned, entry_index, user_index, type, payload_json
         )
-        SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, COALESCE(head.fold_json, d.payload_json)
-        FROM display_entries d LEFT JOIN display_parts head
-          ON d.type='user' AND head.conversation_id=d.conversation_id AND head.pinned=d.pinned
-          AND head.entry_index=d.entry_index AND head.part=${WHOLE_ENTRY_HEAD}
-        WHERE d.conversation_id=?
+        SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, d.payload_json
+        FROM display_entries d WHERE d.conversation_id=?
       `).run(target.id, sourceId);
       this.db.query(`
         INSERT INTO display_parts
-        SELECT ?, p.pinned, p.entry_index, p.part, p.first_block, p.fold_hash, p.full_hash, p.fold_json, p.full_json
-        FROM display_parts p JOIN display_entries d
-          ON d.conversation_id=p.conversation_id AND d.pinned=p.pinned AND d.entry_index=p.entry_index AND d.type='ai'
-        WHERE p.conversation_id=?
+        SELECT ?, pinned, entry_index, part, first_block, fold_hash, full_hash, fold_json, full_json
+        FROM display_parts WHERE conversation_id=?
       `).run(target.id, sourceId);
-      this.db.query("INSERT INTO display_folds_pending SELECT ? FROM display_folds_pending WHERE conversation_id=?").run(target.id, sourceId);
+      this.db.query("INSERT INTO display_splits_pending SELECT ? FROM display_splits_pending WHERE conversation_id=?").run(target.id, sourceId);
 
       // New page-v2 identities derive directly from already-stored content hashes,
       // so cloning never has to parse user text or image payloads.
@@ -2806,10 +2775,13 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   private insertDisplayEntry(id: string, pinned: number, index: number, userIndex: number | null, entry: DisplayEntry): void {
-    const { payload, parts } = entry.type === "ai" ? storedAIEntry(entry, index)
-      : { payload: JSON.stringify(withoutImageBytes(entry)), parts: [] };
+    const { payload, parts } = this.storedEntry(entry, index);
     this.writeDisplayRow(id, pinned, index, userIndex, entry.type, payload);
     this.insertDisplayParts(id, index, 0, parts);
+  }
+
+  private storedEntry(entry: DisplayEntry, index: number): { payload: string; parts: DisplayPart[] } {
+    return entry.type === "ai" ? storedAIEntry(entry, index) : { payload: JSON.stringify(withoutImageBytes(entry)), parts: [] };
   }
 
   private writeDisplayRow(id: string, pinned: number, index: number, userIndex: number | null, type: string, payload: string): void {
@@ -2823,13 +2795,13 @@ export class SqliteConversationStore implements ConversationRepository {
     );
   }
 
-  private insertDisplayParts(id: string, entryIndex: number, firstPart: number, parts: ReadonlyArray<Omit<DisplayPart, "full"> & { full: string | null }>): void {
+  private insertDisplayParts(id: string, entryIndex: number, firstPart: number, parts: readonly DisplayPart[]): void {
     parts.forEach((part, offset) => {
       const number = firstPart + offset;
       this.db.query("INSERT INTO display_parts VALUES (?,0,?,?,?,?,?,?,?)").run(
         id, entryIndex, number, part.firstBlock,
         this.partHash(entryIndex, number, part.firstBlock, part.fold),
-        part.full === null ? null : this.partHash(entryIndex, number, part.firstBlock, part.full),
+        this.partHash(entryIndex, number, part.firstBlock, part.full),
         part.fold, part.full,
       );
     });
@@ -2854,7 +2826,7 @@ export class SqliteConversationStore implements ConversationRepository {
     // Nothing in the display tells what this one left open.
     if (previous.role === "system" && isLegacyAgentMessage(previous.metadata)) return false;
     const total = this.db.query<{ display_entry_count: number }, [string]>("SELECT display_entry_count FROM conversations WHERE id=?").get(conv.id)!.display_entry_count;
-    const openRow = continues ? this.db.query<DisplayRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(conv.id, total - 1) : null;
+    const openRow = continues ? this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(conv.id, total - 1) : null;
     if (continues && openRow?.type !== "ai") return false;
     const open = openRow ? this.openDisplayEntry(conv.id, openRow) : null;
     const counts = this.db.query<{ users: number; replay: number }, [string, number, string, number]>(`
@@ -2888,70 +2860,77 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
-  /** The next conversation whose entries from before schema v16 have no folded copies yet, newest first (display-folding.ts). */
-  nextUnfolded(): string | null {
+  /** The next conversation that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
+  nextUnsplit(): string | null {
     return this.db.query<{ id: string }, []>(`
-      SELECT p.conversation_id AS id FROM display_folds_pending p JOIN conversations c ON c.id=p.conversation_id
+      SELECT p.conversation_id AS id FROM display_splits_pending p JOIN conversations c ON c.id=p.conversation_id
       ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC LIMIT 1
     `).get()?.id ?? null;
   }
 
-  /** Its large entries without parts. */
-  unfoldedEntries(id: string): number[] {
+  unsplitEntries(id: string): number[] {
     return this.db.query<{ entry_index: number }, [string]>(`
-      SELECT entry_index FROM display_entries d
-      WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user') AND octet_length(payload_json)>${DISPLAY_ROW_BYTES}
-        AND NOT EXISTS (SELECT 1 FROM display_parts p WHERE p.conversation_id=d.conversation_id AND p.pinned=0 AND p.entry_index=d.entry_index AND p.part=${WHOLE_ENTRY_HEAD})
+      SELECT entry_index FROM display_entries
+      WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user') AND octet_length(payload_json)>${SPLIT_ROW_BYTES}
       ORDER BY entry_index DESC
     `).all(id).map(row => row.entry_index);
   }
 
-  /** The folded copy of one entry stored whole, or null when it has one or needs none. Reads only: insertFoldedCopy stores it. */
-  foldStoredEntry(id: string, index: number): FoldedCopy | null {
-    const row = this.db.query<ProjectionRow, [string, number]>(`
-      SELECT d.*, i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-      ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-      WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?
-    `).get(id, index);
+  /** An entry as it would be stored now, or null when that is how it is. Reads only: storeSplitEntry stores it. */
+  splitStoredEntry(id: string, index: number): SplitEntry | null {
+    const row = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(id, index);
     if (!row) return null;
     const entry = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
     if (entry.parts !== undefined) return null;
-    const head = entry.type === "ai" ? storedAIHead(entry) : JSON.stringify(withoutImageBytes(entry));
-    return { payloadHash: row.payload_hash!, parts: foldPartsOfWholeEntry(entry, index), head };
+    const { payload, parts } = this.storedEntry(entry, index);
+    if (payload === row.payload_json) return null;
+    // The whole row goes, so what replaces it has to read back the same.
+    const stored = this.withStoredImages(id, JSON.parse(payload), row.user_index);
+    const reread = stored.type === "ai" && parts.length
+      ? { ...entry, blocks: parts.flatMap(part => unpackBlocks(JSON.parse(part.full) as Block[])) }
+      : stored.type === "ai" ? { ...stored, blocks: unpackBlocks(stored.blocks) } : stored;
+    if (!isDeepStrictEqual(reread, entry)) throw new ConversationIntegrityError(`Display entry ${index} of ${id} would not read back the same`);
+    return { payloadHash: row.payload_hash!, payload, parts };
   }
 
   /**
-   * Store some of a folded copy: `parts` from `firstPart` on, in as many calls
-   * as it takes, and `head` with the last ones. Readers take a copy only once
-   * its head is there. False when the entry changed since it was folded, or
-   * has its copy; what was stored of this one is then gone or replaced.
+   * Store some of a split entry: `parts` from `firstPart` on, in as many calls
+   * as it takes, and with the last ones the row that names them. Until then
+   * the entry is read from the whole row. False when the entry changed since
+   * it was split.
    */
-  insertFoldedCopy(id: string, index: number, copy: { payloadHash: string; firstPart: number; parts: FoldedCopy["parts"]; head?: string }): boolean {
+  storeSplitEntry(id: string, index: number, split: { payloadHash: string; firstPart: number; parts: DisplayPart[]; payload?: string }): boolean {
     return this.db.transaction(() => {
-      const current = this.db.query<{ payload_hash: string }, [string, number, string, number]>(`
-        SELECT payload_hash FROM display_integrity WHERE conversation_id=? AND pinned=0 AND entry_index=?
-          AND NOT EXISTS (SELECT 1 FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part=${WHOLE_ENTRY_HEAD})
-      `).get(id, index, id, index);
-      if (current?.payload_hash !== copy.payloadHash) return false;
+      const row = this.db.query<{ user_index: number | null; type: string }, [string, number, string]>(`
+        SELECT d.user_index, d.type FROM display_integrity i JOIN display_entries d
+          ON d.conversation_id=i.conversation_id AND d.pinned=i.pinned AND d.entry_index=i.entry_index
+        WHERE i.conversation_id=? AND i.pinned=0 AND i.entry_index=? AND i.payload_hash=?
+      `).get(id, index, split.payloadHash);
+      if (!row) return false;
       // Left by a pass that was stopped halfway.
-      if (copy.firstPart === 0) this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
-      this.insertDisplayParts(id, index, copy.firstPart, copy.parts);
-      if (copy.head !== undefined) this.insertDisplayParts(id, index, WHOLE_ENTRY_HEAD, [{ firstBlock: 0, fold: copy.head, full: null }]);
+      if (split.firstPart === 0) this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
+      this.insertDisplayParts(id, index, split.firstPart, split.parts);
+      if (split.payload !== undefined) {
+        // What the entry says stays the same, so the conversation's readers stay current.
+        const revision = this.db.query<{ revision: number }, [string]>("SELECT revision FROM conversation_runtime_revisions WHERE id=?").get(id)?.revision;
+        this.writeDisplayRow(id, 0, index, row.user_index, row.type, split.payload);
+        if (revision !== undefined) this.db.query("UPDATE conversation_runtime_revisions SET revision=? WHERE id=?").run(revision, id);
+      }
       return true;
     }).immediate();
   }
 
-  finishFolding(id: string): void {
-    this.db.query("DELETE FROM display_folds_pending WHERE conversation_id=?").run(id);
+  finishSplitting(id: string): void {
+    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id=?").run(id);
   }
 
   /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */
-  private openDisplayEntry(id: string, row: DisplayRow) {
+  private openDisplayEntry(id: string, row: ProjectionRow) {
     type AIEntry = Extract<DisplayEntry, { type: "ai" }>;
-    const head = row.payload_json === null ? null : this.verifiedDisplay({ ...row, payload_json: row.payload_json }) as AIEntry & { parts?: number };
-    const inline = head?.parts === undefined ? head ?? this.readDisplay(id, row).entry as AIEntry : null;
+    const head = this.verifiedDisplay(row) as AIEntry & { parts?: number };
+    const inline = head.parts === undefined ? head : null;
     return {
-      metadata: (inline ?? head!).metadata,
+      metadata: head.metadata,
       append: (continued: AIEntry) => {
         const index = row.entry_index;
         if (inline) {
@@ -2967,11 +2946,11 @@ export class SqliteConversationStore implements ConversationRepository {
             WHERE conversation_id=? AND pinned=0 AND entry_index=? ORDER BY part DESC LIMIT 1
           `).get(id, index)!;
           const blocks = [...unpackBlocks(this.verifiedPart<Block[]>(index, last)), ...continued.blocks];
-          if (last.first_block + blocks.length !== head!.parts! + continued.blocks.length) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${index}: parts are missing`);
+          if (last.first_block + blocks.length !== head.parts! + continued.blocks.length) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${index}: parts are missing`);
           this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part=?").run(id, index, last.part);
           this.insertDisplayParts(id, index, last.part, buildParts(blocks, index, last.first_block));
         }
-        this.writeDisplayRow(id, 0, index, null, "ai", storedAIHead(continued, head!.parts! + continued.blocks.length));
+        this.writeDisplayRow(id, 0, index, null, "ai", storedAIHead(continued, head.parts! + continued.blocks.length));
       },
     };
   }
@@ -3723,15 +3702,15 @@ export class SqliteConversationStore implements ConversationRepository {
           SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND user_index=? LIMIT 1
         `).get(id, startUserIndex)?.entry_index ?? 0
       : 0;
-    const pinnedEntries = this.db.query<DisplayRow, [string]>(`${DISPLAY_ROWS}
+    const pinnedEntries = this.db.query<ProjectionRow, [string]>(`${DISPLAY_ROWS}
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
     `).all(id).map((entry) => this.readDisplay(id, entry).entry);
     // Only images close to the newest edge are sent; clients fetch older ones by id.
-    const withImages = (entry: DisplayEntry, row: DisplayRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
+    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
       ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
     let window: HistoryWindow;
     if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
-      const selected = this.db.query<DisplayRow, [string, number, number]>(`${DISPLAY_ROWS}
+      const selected = this.db.query<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
         WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<? ORDER BY d.entry_index
       `).all(id, startIndex, endIndex);
       if(selected.length!==endIndex-startIndex || selected.some((entry,index)=>entry.entry_index!==startIndex+index))throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
@@ -3745,7 +3724,7 @@ export class SqliteConversationStore implements ConversationRepository {
       const store = this;
       const candidates = function* (): Generator<HistoryWindowCandidate> {
         let expected = lastIndex;
-        for (const row of store.iterateRows<DisplayRow, [string, number, number]>(`${DISPLAY_ROWS}
+        for (const row of store.iterateRows<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
           WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<=? ORDER BY d.entry_index DESC
         `, id, startIndex, lastIndex)) {
           if (row.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
@@ -3805,7 +3784,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.transaction(() => {
       const row = this.row(id);
       if (!row) return null;
-      const query = this.db.query<DisplayRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
+      const query = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
       const byEntry = new Map<number, DisplayBlockRange[]>();
       for (const range of ranges) {
         const wanted = byEntry.get(range.entry);

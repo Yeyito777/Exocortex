@@ -30,7 +30,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startDisplayFolding, stopBackgroundCheckpoints } from "./persistence";
+import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startDisplaySplitting, stopBackgroundCheckpoints } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
@@ -339,7 +339,7 @@ async function startDaemon(): Promise<void> {
   }
   convStore.requireAsyncConversationLoading();
   startBackgroundCheckpoints();
-  setTimeout(startDisplayFolding, 10_000).unref?.();
+  setTimeout(startDisplaySplitting, 10_000).unref?.();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);

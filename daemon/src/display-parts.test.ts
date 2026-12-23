@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDisplayData, type DisplayEntry } from "./display";
-import { foldStoredDisplay } from "./display-folding";
+import { splitStoredDisplay } from "./display-splitting";
 import { PART_BYTES } from "./display-parts";
 import { pageDisplayHistory, type HistoryWindowOptions } from "./history-pagination";
 import { pagedUserFingerprint } from "./message-fingerprint";
@@ -117,7 +117,7 @@ for (const seed of [1, 2, 4, 6]) test(`every view of appended and cut history ma
   check(conv, "cut");
 }, 15_000);
 
-/** A conversation as schema v15 stored it: every entry whole, pasted images included, no folded copies yet. */
+/** A conversation as schema v15 stored it: every entry whole, pasted images included, none in parts yet. */
 function storedWhole(id: string): Conversation {
   const r = random(9);
   const conv = createConversation(id, "anthropic", "claude-opus-5-5");
@@ -135,23 +135,23 @@ function storedWhole(id: string): Conversation {
     const stored = entry.type === "user" ? { ...(whole[index] as typeof entry), ...(entry.images ? { images: entry.images } : {}) } : entry;
     (store as unknown as { writeDisplayRow(...args: unknown[]): void }).writeDisplayRow(conv.id, 0, index, row.user_index, row.type, JSON.stringify(stored));
   });
-  store.db.query("INSERT INTO display_folds_pending VALUES (?)").run(conv.id);
+  store.db.query("INSERT INTO display_splits_pending VALUES (?)").run(conv.id);
   return conv;
 }
 
 const parts = () => store.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM display_parts").get()!.n;
-const fold = () => new Promise<boolean>(resolve => { foldStoredDisplay(store, resolve); });
+const split = () => new Promise<boolean>(resolve => { splitStoredDisplay(store, resolve); });
 
-test("entries stored whole before v16 read the same without and with their folded copies, cloned too", async () => {
+test("entries stored whole before v16 read the same before and after they are split, cloned too", async () => {
   const r = random(9);
   const conv = storedWhole("whole");
   check(conv, "whole");
-  expect(store.unfoldedEntries(conv.id).length).toBeGreaterThan(1);
-  expect(await fold()).toBe(true);
+  expect(store.unsplitEntries(conv.id).length).toBeGreaterThan(1);
+  expect(await split()).toBe(true);
   expect(parts()).toBeGreaterThan(10);
-  expect(store.unfoldedEntries(conv.id)).toEqual([]);
-  expect(store.nextUnfolded()).toBeNull();
-  check(conv, "folded");
+  expect(store.unsplitEntries(conv.id)).toEqual([]);
+  expect(store.nextUnsplit()).toBeNull();
+  check(conv, "split");
 
   store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 1, updatedAt: 1 });
   const copy = store.load("copy")!;
@@ -166,16 +166,16 @@ test("entries stored whole before v16 read the same without and with their folde
   }
 }, 15_000);
 
-test("folding stopped at any point goes on from there, and what it left is never read", async () => {
+test("splitting stopped at any point goes on from there, and what it left is never read", async () => {
   const conv = storedWhole("stopped");
   for (let stops = 0; ; stops++) {
-    const insert = store.insertFoldedCopy.bind(store);
+    const insert = store.storeSplitEntry.bind(store);
     const ended = await new Promise<boolean | "stopped">(resolve => {
-      const stop = foldStoredDisplay(store, resolve);
-      store.insertFoldedCopy = (id, index, copy) => {
+      const stop = splitStoredDisplay(store, resolve);
+      store.storeSplitEntry = (id, index, copy) => {
         // In two halves, so that it stops within an entry too.
         const half = Math.ceil(copy.parts.length / 2);
-        insert(id, index, { ...copy, parts: copy.parts.slice(0, half), head: undefined });
+        insert(id, index, { ...copy, parts: copy.parts.slice(0, half), payload: undefined });
         const end = () => { stop(); resolve("stopped"); return false; };
         if (stops === 0) return end();
         const stored = insert(id, index, { ...copy, firstPart: copy.firstPart + half, parts: copy.parts.slice(half) });
@@ -187,27 +187,27 @@ test("folding stopped at any point goes on from there, and what it left is never
     check(conv, `stop ${stops}`);
     expect(ended).toBe(stops < 2 ? "stopped" : true);
     if (stops === 2) break;
-    expect(store.nextUnfolded()).toBe(conv.id);
+    expect(store.nextUnsplit()).toBe(conv.id);
   }
-  expect(store.nextUnfolded()).toBeNull();
-  expect(store.unfoldedEntries(conv.id)).toEqual([]);
+  expect(store.nextUnsplit()).toBeNull();
+  expect(store.unsplitEntries(conv.id)).toEqual([]);
   check(conv, "done");
 }, 15_000);
 
-for (const stored of ["nothing", "its first part"]) test(`a turn that goes on while it is folded drops the copy (${stored} stored)`, () => {
+for (const stored of ["nothing", "its first part"]) test(`a turn that goes on while it is split keeps what it added (${stored} stored)`, () => {
   const conv = storedWhole("raced");
-  const index = store.unfoldedEntries(conv.id)[0]!;
-  const copy = store.foldStoredEntry(conv.id, index)!;
+  const index = store.unsplitEntries(conv.id)[0]!;
+  const copy = store.splitStoredEntry(conv.id, index)!;
   expect(copy.parts.length).toBeGreaterThan(2);
-  if (stored !== "nothing") expect(store.insertFoldedCopy(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 0, parts: copy.parts.slice(0, 1) })).toBe(true);
+  if (stored !== "nothing") expect(store.storeSplitEntry(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 0, parts: copy.parts.slice(0, 1) })).toBe(true);
   const count = conv.messages.length;
   conv.messages.push(...toolRound(random(5), true));
   store.appendMessages(conv, count);
   const before = parts();
-  expect(store.insertFoldedCopy(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 1, parts: copy.parts.slice(1), head: copy.head })).toBe(false);
-  expect(store.insertFoldedCopy(conv.id, index, { ...copy, firstPart: 0 })).toBe(false);
+  expect(store.storeSplitEntry(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 1, parts: copy.parts.slice(1), payload: copy.payload })).toBe(false);
+  expect(store.storeSplitEntry(conv.id, index, { ...copy, firstPart: 0 })).toBe(false);
   expect(parts()).toBe(before);
-  expect(store.foldStoredEntry(conv.id, index)).toBeNull();
+  expect(store.splitStoredEntry(conv.id, index)).toBeNull();
   check(conv, "raced");
 });
 

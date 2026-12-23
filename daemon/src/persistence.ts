@@ -16,7 +16,7 @@ import type { ConversationLoadResult } from "./conversation-load-protocol";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
 import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
-import { foldStoredDisplay } from "./display-folding";
+import { splitStoredDisplay } from "./display-splitting";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
 
 export type {
@@ -177,17 +177,17 @@ export async function stopBackgroundCheckpoints(): Promise<void> {
   checkpointer = null;
 }
 
-let stopDisplayFolding: (() => void) | null = null;
+let stopDisplaySplitting: (() => void) | null = null;
 
 /** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
-export function startDisplayFolding(): void {
-  if (backend !== "sqlite" || stopDisplayFolding || store().nextUnfolded() === null) return;
-  stopDisplayFolding = foldStoredDisplay(store());
+export function startDisplaySplitting(): void {
+  if (backend !== "sqlite" || stopDisplaySplitting || store().nextUnsplit() === null) return;
+  stopDisplaySplitting = splitStoredDisplay(store());
 }
 
 export function closeConversationPersistence(): void {
-  stopDisplayFolding?.();
-  stopDisplayFolding = null;
+  stopDisplaySplitting?.();
+  stopDisplaySplitting = null;
   sqlite?.close();
   sqlite = null;
 }
