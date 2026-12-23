@@ -7,6 +7,7 @@
  */
 
 import { dirname, isAbsolute, resolve } from "path";
+import { refuseLiveDatabase } from "../live-database";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
 import { getString, summarizeParams } from "./util";
 import { log } from "../log";
@@ -25,6 +26,7 @@ async function executeWrite(input: Record<string, unknown>, context?: ToolExecut
     : resolve(context?.cwd ?? process.cwd(), requestedPath);
 
   try {
+    await refuseLiveDatabase(filePath);
     const file = Bun.file(filePath);
     const existed = await file.exists();
 

@@ -12,6 +12,7 @@
 import { constants } from "fs";
 import { access, readFile, writeFile } from "fs/promises";
 import { isAbsolute, resolve } from "path";
+import { refuseLiveDatabase } from "../live-database";
 import type { Tool, ToolResult, ToolSummary, ToolExecutionContext } from "./types";
 import { cap, getString, summarizeParams } from "./util";
 import { log } from "../log";
@@ -314,6 +315,7 @@ async function executeEdit(
       }
       throwIfAborted();
 
+      await refuseLiveDatabase(absolutePath);
       const buffer = await readFile(absolutePath);
       const rawContent = buffer.toString("latin1");
       throwIfAborted();

@@ -79,6 +79,11 @@ snapshots from a committed database state; callers then own the returned mutable
 increments `storage_generation`. Overlay/unwind operations compare the expected
 loaded generation before committing.
 
+Only SQLite opens the database's files in the daemon process. Closing any other
+descriptor of them drops SQLite's own locks (POSIX locks belong to the process),
+and another program could then delete the log in use. Tools that open a path a
+model chose call `refuseLiveDatabase` first (`daemon/src/live-database.ts`).
+
 ## Message identity and append behavior
 
 A message is identified by `(conversation_id, sequence)`, where `sequence` is a
