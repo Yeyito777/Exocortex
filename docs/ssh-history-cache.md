@@ -147,6 +147,18 @@ No frame showed the placeholder or a smooth-scroll move on a cached open; at
 600 ms RTT the stale copy painted in 10 ms and showed `↻ updating` from 250 ms
 until its answer at ~617 ms.
 
+Dec 23, copies in memory, rows on screen fetched ahead, saved sidebar rows:
+`perfbench/tui-ssh` with real chats at 230x60 and the owner's Mac settings,
+three runs per version on a busy whale, so compare the columns, not the ms
+(After includes that day's other TUI changes on main):
+
+| | Before (4f922269) | After |
+| --- | ---: | ---: |
+| Open again, current copy | p50 37, p90 159 ms (n=79) | p50 22, p90 126 ms (n=82) |
+| Start: chat shown | p50 1222 ms | p50 1004 ms |
+| Start: first sidebar page | p50 1843 ms | p50 1306 ms |
+| Start: whole sidebar | p50 2930 ms (4.2 MB) | p50 1408 ms (68 bytes) |
+
 Streaming conversations, with pushes (Oct 30): the same harness against a
 worktree daemon whose three chats run scripted turns from a local fake model
 (prose at 40 tokens/s, a 3 s Bash call with ~19 KB of output per round), the

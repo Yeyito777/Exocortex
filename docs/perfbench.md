@@ -38,6 +38,17 @@ effect; "CPU ms each" is the TUI's own CPU per press.
   `BENCH_INSIDE=record-opens.ts scripts/dev/perfbench/run REPO LABEL` recorded
   (LABEL.events.jsonl). Its CPU column holds still on a busy machine.
 
+## The TUI over SSH
+
+`scripts/dev/perfbench/tui-ssh REPO` runs `ssh.ts`: the real TUI over a
+simulated 100 ms link (`ssh-wan-sim.ts`, no bandwidth limit), opening chats for
+the first time, again, left scrolled up and after a restart, then starting, then
+typing while it starts. About a minute per checkout. `REPOS=a,b` compares
+checkouts in one run, each with its own daemon; `VERBOSE=1` shows what each
+freeze was made of. Repeat with the order reversed: the machine's load moves
+these times more than most changes do. `tui-ssh REPO SCRIPT.ts` runs another
+script in the same sandbox.
+
 The fixture holds real chats: `~/.cache/exo-perf/fixture.sqlite3` (0700
 directory), built by `make-fixture.py` from a copy of the live database. Never
 commit it or anything printed from it.
