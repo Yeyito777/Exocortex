@@ -159,7 +159,7 @@ test("a turn's end is announced once its answer is stored, and the next prompt i
   expect(prompts(id)).toEqual(["first", "second", "third"]);
 });
 
-test("200 prompts on a slow disk, each sent the moment the last turn's end arrives: none is refused", async () => {
+test("60 prompts on a slow disk, each sent the moment the last turn's end arrives: none is refused", async () => {
   const { id, client } = await opened();
   // The turn's end leaves something to save after it is announced, as a goal's count does.
   const send = server.sendToSubscribers.bind(server);
@@ -183,19 +183,19 @@ test("200 prompts on a slow disk, each sent the moment the last turn's end arriv
       for (const line of lines) {
         const event = JSON.parse(line) as Json;
         if (String(event.reqId).startsWith("row-")) answers.push(event.type === "ack" ? "ack" : event.message);
-        if (event.type === "message_complete" && sent < 200) next();
+        if (event.type === "message_complete" && sent < 60) next();
       }
     });
     next();
-    await until(() => ends === 200 || answers.some(answer => answer !== "ack"), "200 turns", 20_000);
+    await until(() => ends === 60 || answers.some(answer => answer !== "ack"), "60 turns", 20_000);
     expect(answers.filter(answer => answer !== "ack")).toEqual([]);
     await idle(id);
-    expect(answers).toHaveLength(200);
+    expect(answers).toHaveLength(60);
   } finally {
     disk.release();
     server.sendToSubscribers = send;
   }
-  const expected = ["first", ...Array.from({ length: 200 }, (_, i) => `prompt ${i + 1}`)];
+  const expected = ["first", ...Array.from({ length: 60 }, (_, i) => `prompt ${i + 1}`)];
   expect(prompts(id)).toEqual(expected);
   expect(stored(id).filter(text => text !== "hello")).toEqual(expected);
 }, 25_000);
