@@ -380,7 +380,7 @@ test("a loaded copy still takes messages after its original is edited, rewritten
     { role: "assistant" as const, content: "done", metadata: null },
   ];
   convStore.appendMessages(id, ["one", "two", "three"].flatMap(toolRound));
-  const copies = [convStore.clone(id)!.id, convStore.clone(id)!.id];
+  const copies = [(await convStore.clone(id))!.id, (await convStore.clone(id))!.id];
   ids.push(...copies);
   for (const copy of copies) await convStore.getAsync(copy);
   // Each of these deletes stored tool outputs the copies share.
