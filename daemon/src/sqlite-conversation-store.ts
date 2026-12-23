@@ -110,6 +110,8 @@ const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
 type RuntimeWindowRead = {
   result: ConversationLoadResult;
   baseHash: ReplayHash;
+  /** The hash state after the last message, for hashing only what is added later. */
+  tailHash: ReplayHash;
   prefixHashes: Array<[number, string]>;
 };
 
@@ -1868,7 +1870,7 @@ export class SqliteConversationStore implements ConversationRepository {
           loadDiagnostics:{cacheHit:false,archiveRowsRead:full?messages.length:tailRows+instructionRows,archivedBodiesRead:full?floor:instructionRows,archivedHeadersRead:0},
           receipt:receipt?{operationId:receipt.operation_id,userMessageIndex:receipt.user_message_index,historyTotalEntries:receipt.history_total_entries}:null,
         },
-        baseHash, prefixHashes:[...hashes].filter(([n])=>n<=anchor.historyCount),
+        baseHash, tailHash: hash, prefixHashes:[...hashes].filter(([n])=>n<=anchor.historyCount),
       };
     } finally { this.db.exec("ROLLBACK"); }
   }
@@ -2070,6 +2072,7 @@ export class SqliteConversationStore implements ConversationRepository {
           } : null,
         },
         baseHash,
+        tailHash: hash,
         prefixHashes: [...hashes].filter(([count]) => count <= prefixHistoryCount),
       };
     } finally {

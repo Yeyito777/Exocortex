@@ -12,11 +12,13 @@ more to the daemon log:
   `diskFaults`, reading its own memory back from swap or the program from disk.
   macOS reports only the whole process's CPU time and calls the rest blocked.
 - `job` is the named work the freeze was in and `parts` the named work inside
-  it. `after X` means none was named: the freeze came some time after X.
+  it. `between X and Y` (or `after X`) means none was named: it lies between those.
 - `jobs` is the time per job since the previous one-second tick.
 
 Name main-thread work that may be slow with `job("what it does", () => …)`; it
-costs 0.15 µs. Only its synchronous part counts, up to the first `await`.
+costs 0.15 µs. Only its synchronous part counts, up to the first `await`;
+`mark("where")` names points in a long async function instead. Every call into
+the SQLite store is already a job (`store appendMessages`).
 
 The database is written in a worker
 ([design](./sqlite-conversation-store/design.md#connection-and-transaction-model)).

@@ -1,11 +1,13 @@
 import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 import { existsSync } from "node:fs";
 import { performanceProfilingEnabled } from "@exocortex/shared/config";
+import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
-import type { ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
+import type { ArchiveHashCursor, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import {
   archiveWindow, archiveHashesAreCurrent, archiveProofSnapshot, archiveProofSnapshotMatches, bindArchiveHashProof,
+  archiveHashCursor, extendArchiveHashProof,
 } from "./conversation-window";
 
 // Two bounded lanes prevent one large archive from serializing all admission.
@@ -46,13 +48,13 @@ function getWorker(lane: number): Worker {
   const entry = existsSync(source) ? source : new URL("./conversation-load-worker.js", import.meta.url);
   const current = new Worker(entry.href, { type: "module" });
   (current as Worker & { unref?: () => void }).unref?.();
-  current.onmessage = (event: MessageEvent<ConversationLoadResponse>) => {
+  current.onmessage = (event: MessageEvent<ConversationLoadResponse>) => job("receive loaded chat", () => {
     const request = pending.get(event.data.requestId);
     if (!request || request.lane !== lane || workers[lane] !== current) return;
     pending.delete(event.data.requestId); clearTimeout(request.timer);
     if (event.data.error) request.reject(new Error(event.data.error));
     else request.resolve(event.data);
-  };
+  });
   current.onerror = event => {
     if (workers[lane] === current) stopLane(lane, `Conversation loader failed: ${event.message}`);
   };
@@ -149,16 +151,27 @@ export async function prepareArchiveHashes(messages: StoredMessage[]): Promise<v
   if (!window || archiveHashesAreCurrent(messages)) return;
   const snapshot = archiveProofSnapshot(messages);
   const lane = owners.get(window.handle) ?? 0;
-  const response = await rpc({
+  const tailStart = window.sparse ? 0 : window.prefixSequence;
+  const hash = (from?: ArchiveHashCursor) => rpc({
     type: "hash", window: {
       handle: window.handle, conversationId: window.conversationId, prefixHash: window.prefixHash,
       path: window.path, archivedBytes: window.archivedBytes,
       prefixSequence: window.prefixSequence, prefixHistoryCount: window.prefixHistoryCount,
       hashAnchor: window.hashAnchor,
-    }, path: window.path, tail: window.sparse ? messages.slice() : messages.slice(window.prefixSequence),
+    }, path: window.path, tail: messages.slice(tailStart + (from?.position ?? 0)), ...(from ? { from } : {}),
   }, lane);
+  // Copying a long uncompacted tail to the worker takes the main thread most
+  // of a second; normally it only grew, and the worker knows the rest.
+  let from = archiveHashCursor(messages);
+  let response = await hash(from ?? undefined);
+  if ("staleCursor" in response) {
+    from = null;
+    if (!archiveProofSnapshotMatches(messages, snapshot)) throw new Error("Transcript changed during off-thread hashing");
+    response = await hash();
+  }
   if (!response.hashes) throw new Error("Invalid conversation hash response");
   if (!archiveProofSnapshotMatches(messages, snapshot)) throw new Error("Transcript changed during off-thread hashing");
   owners.set(window.handle, lane);
-  bindArchiveHashProof(messages, window, response.hashes);
+  if (from) extendArchiveHashProof(messages, from, response.hashes);
+  else bindArchiveHashProof(messages, window, response.hashes);
 }

@@ -17,6 +17,7 @@
  */
 
 import { exoMessageOf, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { ownerSentAt } from "./chatorder";
 import { sanitizeUntrustedText } from "./terminaltext";
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
@@ -565,7 +566,10 @@ export function ownerWaitingSince(messages: readonly Message[], end: number, run
     if (msg.role === "assistant" || (msg.role === "system" && msg.text === "✗ Daemon restarted")) {
       runStartedAt = msg.metadata.startedAt;
     }
-    if (found === "owner") since = msg.metadata.startedAt;
+    if (found === "owner") {
+      const sentAt = ownerSentAt(msg) ?? msg.metadata.startedAt;
+      since = since === null ? sentAt : Math.min(since, sentAt);
+    }
     if (since !== null && msg.role === "user" && msg.metadata.startedAt === runStartedAt) break;
   }
   return since;

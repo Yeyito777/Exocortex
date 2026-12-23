@@ -171,7 +171,7 @@ export class WriterConversationStore extends SqliteConversationStore {
         : method === "adoptLoadedConversation" ? (first as { conversation: Conversation }).conversation.id : undefined;
     if (this.reading === 0 && this.writer.busy(chat)) this.blocked(`wait for save: ${method}`, () => this.writer.settle(chat));
     this.reading++;
-    try { return body(); } finally { this.reading--; }
+    try { return job(`store ${method}`, body); } finally { this.reading--; }
   }
 }
 
