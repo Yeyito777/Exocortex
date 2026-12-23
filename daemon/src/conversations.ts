@@ -23,6 +23,7 @@ import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorabl
 import * as streaming from "./streaming";
 import * as messageQueue from "./message-queue";
 import { log } from "./log";
+import { job } from "./freeze-monitor";
 import { notifyConversationRemoved, notifyConversationRemoving } from "./conversation-lifecycle";
 import { hasProvider, normalizeEffort, supportsFastMode } from "./providers/registry";
 import type { PendingModelSelection } from "@exocortex/shared/messages";
@@ -2453,10 +2454,10 @@ export function flush(id: string, options: { summaryIndex?: SummaryIndexFlushMod
   if (!conv) return;
   const ephemeral = isEphemeralConversation(id);
   if (!ephemeral) {
-    persistence.save(conv, {
+    job("save chat", () => persistence.save(conv, {
       forceMessages: messageContentDirty.has(id),
       contextAttributionOnly: contextAttributionDirty.has(id),
-    });
+    }));
   }
   streaming.setStreamingCommittedMessageCount(id, storedMessageCount(conv.messages));
   if (!persistence.isSqliteConversationStore() && !ephemeral) scheduleDisplayIndex(id);
@@ -2495,7 +2496,7 @@ export function appendMessages(
   invalidateRender(id);
   const ephemeral = isEphemeralConversation(id);
   try {
-    if (!ephemeral) persistence.appendMessages(conv, expectedStoredMessageCount);
+    if (!ephemeral) job("append to chat", () => persistence.appendMessages(conv, expectedStoredMessageCount));
   } catch (error) {
     conv.messages.length = previousLocalCount;
     conv.updatedAt = previousUpdatedAt;

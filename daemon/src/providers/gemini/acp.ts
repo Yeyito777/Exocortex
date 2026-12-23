@@ -10,6 +10,8 @@
 
 import type { Subprocess } from "bun";
 import { log } from "../../log";
+import { job } from "../../freeze-monitor";
+import { outsideDaemonUnit } from "../../tools/shell-runner";
 
 export interface AcpRpcError {
   code: number;
@@ -65,7 +67,8 @@ export class AcpProcess {
 
   constructor(private readonly options: AcpProcessOptions) {
     this.label = options.label ?? "Antigravity CLI";
-    this.proc = Bun.spawn([options.binary, ...options.args], {
+    const unit = this.label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+    this.proc = Bun.spawn(outsideDaemonUnit(unit, [options.binary, ...options.args]), {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",
@@ -145,7 +148,7 @@ export class AcpProcess {
         while ((newline = buffer.indexOf("\n")) >= 0) {
           const line = buffer.slice(0, newline).trim();
           buffer = buffer.slice(newline + 1);
-          if (line) this.handleLine(line);
+          if (line) job(`${this.label} event`, () => this.handleLine(line));
         }
       }
     } catch (error) {

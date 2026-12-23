@@ -15,7 +15,7 @@ import { clonedConversationValue, type ConversationCloneTarget } from "./convers
 import type { ConversationLoadResult } from "./conversation-load-protocol";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
-import { WalCheckpointer } from "./wal-checkpointer";
+import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
 import type { DisplayFoldEvent } from "./display-fold-worker";
 import { log } from "./log";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
@@ -183,6 +183,7 @@ let checkpointer: WalCheckpointer | null = null;
 export function startBackgroundCheckpoints(): void {
   if (backend !== "sqlite" || checkpointer) return;
   const target = store();
+  if (!checkpointsBesideWriters(target.sqliteVersion())) return;
   checkpointer = new WalCheckpointer({ path: target.path, onActive: active => target.setBackgroundCheckpoints(active) });
 }
 

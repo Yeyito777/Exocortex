@@ -4,17 +4,21 @@
  * The TUI has one prompt buffer that follows the user across conversations;
  * this keeps that buffer (text, multi-line included, and cursor) in
  * config/runtime/prompt-drafts/<pid>.json, one file per running TUI so TUIs on
- * one machine never overwrite each other's. A change is written at most
- * PROMPT_DRAFT_WRITE_DELAY_MS after it (tmp file + rename), and on exit; an
- * emptied prompt (sent or cleared) removes the file at once.
+ * one machine never overwrite each other's. A change starts to be written at
+ * most PROMPT_DRAFT_WRITE_DELAY_MS after it, and on exit; an emptied prompt
+ * (sent or cleared) starts removing the file at once. Off the main thread
+ * (backgroundfile.ts) and without an fsync: a TUI crash loses at most the last
+ * moment's typing, a power cut the last few seconds'. The fsync froze typing
+ * for as long as the disk was busy (2.3 s seen Dec 23 2026).
  *
  * On start a TUI restores its own draft after an exec. Otherwise it claims
  * the newest draft whose TUI is gone, renaming it to its own file.
  * Pasted images waiting in the prompt are not kept.
  */
 
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { BackgroundFile } from "./backgroundfile";
 
 export const PROMPT_DRAFT_WRITE_DELAY_MS = 300;
 const FORMAT = 1;
@@ -67,7 +71,8 @@ export class PromptDraftStore {
   private readonly writeDelayMs: number;
   private readonly now: () => number;
   private readonly ownPath: string;
-  /** What the file holds now ("" = no file). */
+  private readonly file: BackgroundFile;
+  /** The prompt as last handed to the file ("" = no file). */
   private saved = "";
   private savedCursor = 0;
   private text = "";
@@ -80,6 +85,7 @@ export class PromptDraftStore {
     this.writeDelayMs = options.writeDelayMs ?? PROMPT_DRAFT_WRITE_DELAY_MS;
     this.now = options.now ?? Date.now;
     this.ownPath = join(dir, `${this.pid}.json`);
+    this.file = new BackgroundFile(this.ownPath);
   }
 
   /**
@@ -152,34 +158,27 @@ export class PromptDraftStore {
     }
     // Sent or cleared: forget it at once, so a crash cannot bring it back.
     if (text === "") {
-      this.flushSync();
+      this.save();
       return;
     }
-    if (!this.timer) this.timer = setTimeout(() => {
-      this.timer = null;
-      this.flushSync();
-    }, this.writeDelayMs);
+    if (!this.timer) this.timer = setTimeout(() => this.save(), this.writeDelayMs);
   }
 
-  /** Write (or remove) the draft now. Used on exit. */
-  flushSync(): void {
+  private save(): void {
     this.cancelTimer();
-    const text = this.text;
-    const cursor = this.cursor;
+    const { text, cursor } = this;
     if (text === this.saved && (text === "" || cursor === this.savedCursor)) return;
-    try {
-      if (text === "" || Buffer.byteLength(text) > MAX_DRAFT_BYTES) {
-        rmSync(this.ownPath, { force: true });
-        this.saved = "";
-        this.savedCursor = 0;
-        return;
-      }
-      this.writeAtomic(JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.now() }));
-      this.saved = text;
-      this.savedCursor = cursor;
-    } catch {
-      // Keeping a draft must never disturb the prompt; the next change retries.
-    }
+    this.saved = text;
+    this.savedCursor = cursor;
+    this.file.save(text === "" || Buffer.byteLength(text) > MAX_DRAFT_BYTES
+      ? null
+      : JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.now() }));
+  }
+
+  /** Have the draft on disk (or gone) now. Used on exit. */
+  flushSync(): void {
+    this.save();
+    this.file.flushSync();
   }
 
   dispose(): void {
@@ -195,23 +194,5 @@ export class PromptDraftStore {
   private tempOwnerAlive(name: string): boolean {
     const pid = Number(/^\.(\d+)\./.exec(name)?.[1]);
     return Number.isInteger(pid) && pid > 0 && (pid === this.pid || this.isAlive(pid));
-  }
-
-  private writeAtomic(contents: string): void {
-    mkdirSync(this.dir, { recursive: true });
-    const tempPath = join(this.dir, `.${this.pid}.json.tmp`);
-    let fd: number | null = null;
-    try {
-      fd = openSync(tempPath, "w", 0o600);
-      writeFileSync(fd, contents, "utf8");
-      fsyncSync(fd);
-      closeSync(fd);
-      fd = null;
-      renameSync(tempPath, this.ownPath);
-    } catch (error) {
-      if (fd !== null) try { closeSync(fd); } catch { /* best effort */ }
-      rmSync(tempPath, { force: true });
-      throw error;
-    }
   }
 }

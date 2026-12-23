@@ -12,6 +12,18 @@ export type WalCheckpointRequest =
   | { type: "stop" };
 export type WalCheckpointEvent = { type: "ready" } | { type: "stopped" } | { type: "failed"; error: string };
 
+/**
+ * Whether this SQLite may checkpoint on one connection while another writes.
+ * Up to 3.51.2 a log restarted between the two could corrupt the database
+ * (https://www.sqlite.org/wal.html#walresetbug). Bun brings its own SQLite on
+ * Linux and Windows but uses the system's on macOS: 3.43.2 on macOS 15.
+ */
+export function checkpointsBesideWriters(version: string): boolean {
+  const [major = 0, minor = 0, patch = 0] = version.split(".").map(Number);
+  if (major !== 3 || minor > 51) return major >= 3;
+  return patch >= ({ 51: 3, 50: 7, 44: 6 }[minor] ?? Infinity);
+}
+
 export interface WalCheckpointerOptions {
   path: string;
   /** Whether the worker has the log; when it does not, the store checkpoints by itself. */

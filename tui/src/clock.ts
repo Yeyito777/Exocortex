@@ -1,4 +1,5 @@
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "./configfile";
 
 /** Clock style of the finish time in AI metadata. TUI-only; set with /clock. */
 export type ClockFormat = "12h" | "24h";
@@ -10,7 +11,7 @@ export function loadClockPreference(): ClockFormat {
 }
 
 export function saveClockPreference(clock: ClockFormat): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.tui = { ...(config.tui ?? {}), clock };
   });
 }

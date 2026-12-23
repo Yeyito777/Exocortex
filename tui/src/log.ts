@@ -6,7 +6,8 @@
  * client-side stream repair/delivery issues can be correlated with daemon events.
  */
 
-import { appendFile as appendFileCb, appendFileSync, existsSync, mkdirSync, renameSync, statSync, unlinkSync } from "fs";
+import { appendFileSync, existsSync, mkdirSync } from "fs";
+import { appendFile, rename, stat } from "fs/promises";
 import { join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 
@@ -25,7 +26,7 @@ const minLevel = LEVEL_RANK[envLevel as LogLevel] ?? LEVEL_RANK.info;
 const PID = process.pid;
 let dirEnsured = false;
 const buffer: string[] = [];
-let flushScheduled = false;
+let flushing = false;
 
 function ensureDir(): void {
   if (dirEnsured) return;
@@ -33,35 +34,32 @@ function ensureDir(): void {
   dirEnsured = true;
 }
 
-function rotateIfNeeded(): void {
+async function rotateIfNeeded(): Promise<void> {
   try {
-    const stat = statSync(LOG_FILE);
-    if (stat.size < MAX_LOG_BYTES) return;
-    try { unlinkSync(`${LOG_FILE}.${MAX_LOG_FILES}`); } catch { /* best effort */ }
+    if ((await stat(LOG_FILE)).size < MAX_LOG_BYTES) return;
     for (let i = MAX_LOG_FILES - 1; i >= 1; i--) {
-      try { renameSync(`${LOG_FILE}.${i}`, `${LOG_FILE}.${i + 1}`); } catch { /* best effort */ }
+      await rename(`${LOG_FILE}.${i}`, `${LOG_FILE}.${i + 1}`).catch(() => {});
     }
-    try { renameSync(LOG_FILE, `${LOG_FILE}.1`); } catch { /* best effort */ }
+    await rename(LOG_FILE, `${LOG_FILE}.1`);
   } catch {
     // File does not exist yet.
   }
 }
 
-function flushAsync(): void {
-  flushScheduled = false;
-  if (buffer.length === 0) return;
-  const content = buffer.join("");
-  buffer.length = 0;
-  rotateIfNeeded();
-  appendFileCb(LOG_FILE, content, () => { /* fire-and-forget */ });
+/** Off the main thread, one write at a time so lines keep their order. */
+async function flush(): Promise<void> {
+  while (buffer.length > 0) {
+    const content = buffer.join("");
+    buffer.length = 0;
+    await rotateIfNeeded();
+    await appendFile(LOG_FILE, content).catch(() => { /* a log line may be lost */ });
+  }
+  flushing = false;
 }
 
 function flushSync(): void {
-  if (buffer.length === 0) return;
-  const content = buffer.join("");
+  if (buffer.length > 0) appendFileSync(LOG_FILE, buffer.join(""));
   buffer.length = 0;
-  rotateIfNeeded();
-  appendFileSync(LOG_FILE, content);
 }
 
 process.on("exit", flushSync);
@@ -71,8 +69,8 @@ export function log(level: LogLevel, msg: string): void {
   ensureDir();
   const ts = new Date().toISOString();
   buffer.push(`[${ts}] [${PID}] [${level.toUpperCase()}] ${msg}\n`);
-  if (!flushScheduled) {
-    flushScheduled = true;
-    queueMicrotask(flushAsync);
+  if (!flushing) {
+    flushing = true;
+    queueMicrotask(() => void flush());
   }
 }

@@ -95,8 +95,10 @@ whole daemon at any depth. Finished subagents stop counting.
   To reach the user, use send_user_message.").
 - **Messaging the parent and peers.** `exo message` to the caller's parent, a
   sibling or a folder peer queues an automated `exo_send` prompt tagged with
-  the sender: a busy receiver takes it at its next tool boundary (or after its
-  turn, with `after_turn`), an idle one starts a turn from the queue. It
+  the sender: a busy receiver takes it at its next tool boundary, an idle one
+  starts a turn from the queue. Agents have no way to hold a message to the
+  turn's end (`delivery: "after_turn"` until Dec 23 2026; owner: such messages
+  waited too long and went stale). It
   requests no reply, so the two cannot ping-pong. The receiver reads a
   header line first (`shared/src/messages.ts` `agentMessageHeader`):
   - to its parent: `[message from exo:<id> (<title>), your subagent; woken by:
@@ -117,7 +119,7 @@ whole daemon at any depth. Finished subagents stop counting.
   is a reply (queued, asks nothing in return).
 - **Messaging a busy conversation.** Even between two top-level conversations,
   the queued prompt names the sender and gives the exact `exo message` reply
-  target. This applies at the next tool boundary and with `after_turn`.
+  target.
   Delivery does not create an idle request or change existing report duties.
 - **The safety net (notices).** Each child turn has a durable record
   (`subagent-notifications.ts`, `subagent-notifications.json`) with

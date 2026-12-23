@@ -38,6 +38,10 @@ mkdir -p "$UNIT_DIR"
 # the clean exit 0 after a stray SIGTERM (which replays its interrupted turns).
 # `exocortexd stop` is `systemctl stop`, which systemd never restarts; exit 78
 # (configuration error) stays down too.
+# Every client waits for the daemon's one main thread, so it outranks other
+# programs for the CPU when the machine is busy and its memory is never swapped
+# out: a page read back from a busy disk froze it for most of a second. What
+# agents run is in units of its own (tools/shell-runner.ts) and gets neither.
 cat > "$UNIT_FILE" << EOF
 [Unit]
 Description=Exocortex daemon (exocortexd)
@@ -51,6 +55,8 @@ Restart=always
 RestartPreventExitStatus=78
 RestartSec=2
 TimeoutStopSec=10
+CPUWeight=1000
+MemorySwapMax=0
 
 [Install]
 WantedBy=default.target
