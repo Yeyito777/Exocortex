@@ -49,7 +49,7 @@ const READS_ONE = new Set<string>([
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "readPages", "ownSubagentTest",
 ]);
 
 export class WriterConversationStore extends SqliteConversationStore {

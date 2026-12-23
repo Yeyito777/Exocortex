@@ -34,6 +34,7 @@ import { contextMessageChars } from "./context-token-attribution";
 import { externalIntegrationsByConversation, getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
+import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
@@ -3289,6 +3290,8 @@ export type PendingStreamSnapshot = NonNullable<ConversationRenderSnapshot["pend
 
 /** Optional phase timings for diagnosing slow conversation opens/history loads. */
 export interface RenderSnapshotDiagnostics {
+  /** Where a stored page was read: "worker", or "here" and why. */
+  pageRead?: string;
   conversationCacheHit: boolean;
   snapshotCacheHit: boolean;
   /** Compact page projection hit; false means this request built the index. */
@@ -3319,6 +3322,7 @@ export function getStoredDisplayPage(
   beforeEntryIndex?: number,
   diagnostics?: Partial<RenderSnapshotDiagnostics>,
   windowOptions?: HistoryWindowOptions,
+  read?: PageRead,
 ): StoredDisplayHistoryPage | null {
   // Ephemeral conversations have no stored projection: callers build it from memory.
   if (isEphemeralConversation(id)) return null;
@@ -3330,7 +3334,11 @@ export function getStoredDisplayPage(
   if (persistence.isSqliteConversationStore()) {
     if (dirty.has(id)) return null;
     const readStartedAt = diagnostics ? performance.now() : 0;
-    const page = persistence.loadDisplayPage(id, turns, beforeEntryIndex, windowOptions);
+    const readThere = read?.stored && persistence.conversationReadIsCurrent(id, read.stored.revision)
+      ? pageFor(read.stored, pageRequest(turns, beforeEntryIndex, windowOptions)) : undefined;
+    const from = readThere !== undefined ? "worker" : !read ? "here" : read.failed ? "here: reader failed" : "here: changed meanwhile";
+    const page = readThere !== undefined ? readThere
+      : job(`page read ${from}`, () => persistence.loadDisplayPage(id, turns, beforeEntryIndex, windowOptions));
     const loadedConversation = conversations.get(id);
     // Preserve the existing safety fallback for direct in-memory mutations that
     // have not yet been marked dirty/flushed (notably test and maintenance code).
@@ -3341,6 +3349,7 @@ export function getStoredDisplayPage(
       diagnostics.conversationCacheHit = conversationCacheHit;
       diagnostics.snapshotCacheHit = false;
       diagnostics.displayPageHit = true;
+      diagnostics.pageRead = from;
       diagnostics.displayPageReadMs = performance.now() - readStartedAt;
       diagnostics.displayPageWriteMs = 0;
       diagnostics.streaming = streaming.isStreaming(id);
@@ -3572,6 +3581,29 @@ export function displayIsStored(id: string): boolean {
   const runtime = conversations.get(id);
   if (runtime && dirty.has(id) && archiveWindow(runtime.messages)) flush(id);
   return !dirty.has(id);
+}
+
+/** What reading a chat's pages ahead gave: them, or why there are none. */
+export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: number }
+
+/**
+ * Pages read in a worker, for getStoredDisplayPage to use in the step that
+ * follows. Null when the store does not have this chat's display. A chat that
+ * keeps changing is read here in the end; its pages are in memory by then.
+ */
+export async function readPagesAhead(request: PagesRequest): Promise<PageRead | null> {
+  const { id } = request;
+  const startedAt = performance.now();
+  const took = () => ({ ms: performance.now() - startedAt });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!displayIsStored(id)) return null;
+    // What is on its way to the disk is part of the page.
+    if (saving(id)) await saved(id).catch(() => {});
+    const stored = await readPages(request);
+    if (!stored) return { stored: null, failed: true, ...took() };
+    if (displayIsStored(id) && !saving(id) && persistence.conversationReadIsCurrent(id, stored.revision)) return { stored, ...took() };
+  }
+  return { stored: null, ...took() };
 }
 
 /** What getRenderSnapshot gives, but for the entries that follow `head`; null when `head` is no longer current. */

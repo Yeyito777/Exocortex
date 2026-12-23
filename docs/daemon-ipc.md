@@ -208,6 +208,8 @@ follows the loaded event, from the same snapshot, with exactly the
 returned cursor would give, as the answer to that `reqId`, and says so with
 `initialBackfillReqId` on the loaded event. Without that field (nothing older,
 an older daemon, or no requested backfill), the client can ask separately.
+Opens of two conversations may be answered in either order; commands for one
+conversation take effect in the order sent.
 
 An owner chat opening at the bottom requests two screens in the first page
 and skips the speculative older page. Saved scroll positions still request

@@ -54,6 +54,7 @@ import type {
   SaveUnwindOptions,
   TrashStackEntry,
 } from "./json-persistence";
+import type { PageRequest, PagesRequest, StoredPages } from "./page-reads";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
 import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
@@ -3580,6 +3581,34 @@ export class SqliteConversationStore implements ConversationRepository {
     windowOptions: HistoryWindowOptions = {},
   ): StoredDisplayHistoryPage | null {
     return this.db.transaction(() => this.loadVerifiedDisplayPage(id, turns, beforeEntryIndex, windowOptions))();
+  }
+
+  /** The pages page-reads.ts asks for and the chat's revision, all of one snapshot. */
+  readPages({ id, first, older }: PagesRequest): StoredPages {
+    return this.db.transaction((): StoredPages => {
+      const read = (request: PageRequest) => ({ request, page: this.loadVerifiedDisplayPage(id, request.turns, request.beforeEntryIndex,
+        { ...request.options, ...(request.asksForSubagents ? { isOwnSubagent: this.ownSubagentTest(id) } : {}) }) });
+      const pages = [read(first)];
+      const newest = pages[0]!.page;
+      if (older && newest?.hasOlder) {
+        pages.push(read({ ...older, beforeEntryIndex: newest.startIndex, options: { ...older.options, beforeBlockIndex: newest.startBlockIndex } }));
+      }
+      return { revision: this.runtimeCacheToken(id), pages };
+    })();
+  }
+
+  private ownSubagentTest(id: string): (sender: string) => boolean {
+    const known = new Map<string, boolean>();
+    return sender => {
+      let own = known.get(sender);
+      if (own === undefined) {
+        const parent = this.db.query<{ parent: string | null }, [string]>(
+          "SELECT json_extract(subagent_policy_json, '$.parentConversationId') AS parent FROM conversations WHERE id=? AND deleted_at IS NULL",
+        ).get(sender)?.parent;
+        known.set(sender, own = parent === id);
+      }
+      return own;
+    };
   }
 
   /**

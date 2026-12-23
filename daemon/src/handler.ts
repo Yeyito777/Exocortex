@@ -59,7 +59,7 @@ import { listStreamingConversationIds, setLiveChangeListener } from "./streaming
 import { isSidebarDigest, sidebarListDelta } from "@exocortex/shared/sidebar-digest";
 import { isSidebarViewHint, sidebarFirstPageConversationIds, sidebarFolderConversationCounts } from "@exocortex/shared/sidebar-first-page";
 import { isQueueTiming } from "./protocol";
-import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, ConversationLoadedEvent, Event, HistoryPushEvent, LiveBlocksBase, SidebarItemOrderUpdate } from "./protocol";
+import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, ConversationLoadedEvent, Event, HistoryPushEvent, LiveBlocksBase, LoadConversationCommand, LoadConversationHistoryCommand, SidebarItemOrderUpdate } from "./protocol";
 import { clearAuth, ensureAuthenticated, getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials, invalidateCredentialsCache } from "./auth";
 import { addAccount as addOpenAIAccount, listAccounts as listOpenAIAccounts, removeAccount as removeOpenAIAccount, switchAccount as switchOpenAIAccount } from "./providers/openai/auth";
 import { getProviderAdapter } from "./providers/catalog";
@@ -132,6 +132,8 @@ import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-pro
 import { randomUUID } from "crypto";
 import { openAllToolOutputs, openWholeDisplay, type StoredRead } from "./stored-reads";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
+import { pageRequest } from "./page-reads";
+import type { PageRead } from "./conversations";
 import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
   buildExternalNotificationEnvelope,
@@ -1295,7 +1297,68 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     fromCopy?: { seq: number; page: PageBase };
     /** The entries come from this read (stored-reads.ts), after the pinned ones. */
     whole?: StoredRead<WholeDisplayHead>;
+    /** The page, and the one before it, as read in a worker (readPagesAhead). */
+    read?: PageRead | null;
   }
+
+  /** How `target` gets the newest page of a chat. */
+  const openingWindow = (target: ConnectedClient, convId: string, turns: number | undefined, viewport: HistoryViewport | undefined) => {
+    const options = historyWindowOptions(target, convId, viewport?.folded === true);
+    // A byte-budgeted client's viewport sizes the window in rendered rows.
+    if (viewport && options.byteBudget !== undefined) {
+      // A client that shows owner chats as the chat sends chat for every open; only an owner chat is shown so.
+      options.viewport = viewport.chat && !(ownerChatEnabled() && convStore.hasOwnerChatShape(convId))
+        ? { ...viewport, chat: false }
+        : viewport;
+      if (viewport.folded) options.isOwnSubagent = convStore.ownSubagentTest(convId);
+      turns = MAX_HISTORY_REQUEST_TURNS;
+    }
+    return { turns: turns ?? INITIAL_HISTORY_TURNS, options };
+  };
+
+  /** How `target` gets a page that ends before the newest one, or before what it has. */
+  const olderWindow = (target: ConnectedClient, convId: string, folded: boolean, emit: PageEmit): HistoryWindowOptions => {
+    const options = historyWindowOptions(target, convId, folded);
+    // The first frame cannot paint until the saved prompt arrives. Batch
+    // up to eight ordinary pages on that path only. Chat already sizes
+    // its pages separately by visible rows.
+    if (emit.restoreAnchor && !emit.chatViewport && options.byteBudget) options.byteBudget *= 8;
+    if (emit.chatViewport?.chat && options.elideFoldedWork && options.byteBudget !== undefined
+        && ownerChatEnabled() && convStore.hasOwnerChatShape(convId)) {
+      options.viewport = emit.chatViewport;
+      // Older pages cannot contain the live tail.
+      options.turnRunning = false;
+    }
+    return options;
+  };
+
+  /** The pages an open or a load of older history will send, read in a worker; null when the store has none for it. */
+  const readPagesFor = async (client: ConnectedClient, cmd: LoadConversationCommand | LoadConversationHistoryCommand): Promise<PageRead | null> => {
+    const { convId } = cmd;
+    if (cmd.type === "load_conversation_history") {
+      if (!isValidHistoryPageRequest(cmd)) return null;
+      const options = olderWindow(client, convId, cmd.folded === true, olderEmit(cmd));
+      return convStore.readPagesAhead({ id: convId, first: pageRequest(cmd.turns, cmd.beforeEntryIndex, { ...options, beforeBlockIndex: cmd.beforeBlockIndex ?? 0 }) });
+    }
+    if (cmd.turns === undefined ? !client.capabilities?.has("history-pagination") : !isValidHistoryTurns(cmd.turns)) return null;
+    if (cmd.viewport !== undefined && !isValidHistoryViewport(cmd.viewport)) return null;
+    const { turns, options } = openingWindow(client, convId, cmd.turns, cmd.viewport);
+    const backfill = isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill : undefined;
+    return convStore.readPagesAhead({
+      id: convId,
+      first: pageRequest(turns, undefined, options),
+      ...(backfill ? { older: pageRequest(backfill.turns, undefined,
+        olderWindow(client, convId, cmd.viewport?.folded === true, { chatViewport: cmd.viewport })) } : {}),
+    });
+  };
+  const isValidHistoryTurns = (turns: number) => Number.isSafeInteger(turns) && turns >= 1 && turns <= MAX_HISTORY_REQUEST_TURNS;
+  const isValidHistoryPageRequest = ({ beforeEntryIndex, beforeBlockIndex = 0, turns }: LoadConversationHistoryCommand) =>
+    Number.isSafeInteger(beforeEntryIndex) && beforeEntryIndex >= 0 && Number.isSafeInteger(beforeBlockIndex) && beforeBlockIndex >= 0
+    && Number.isSafeInteger(turns) && turns >= 1 && turns <= 100;
+  const olderEmit = (cmd: LoadConversationHistoryCommand): PageEmit => ({
+    chatViewport: isValidHistoryViewport(cmd.viewport) && cmd.viewport.chat && cmd.viewport.folded ? cmd.viewport : undefined,
+    restoreAnchor: cmd.restoreAnchor === true,
+  });
 
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */
   const livePayload = (target: ConnectedClient, convId: string, pending: AIMessagePayload): AIMessagePayload => {
@@ -1338,19 +1401,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     emit: PageEmit = {},
   ) => {
     const paginated = target.capabilities?.has("history-pagination") || turns !== undefined;
-    const windowOptions = historyWindowOptions(target, convId, viewport?.folded === true);
-    // A byte-budgeted client's viewport sizes the window in rendered rows.
-    if (viewport && windowOptions.byteBudget !== undefined) {
-      // A client that shows owner chats as the chat sends chat for every open; only an owner chat is shown so.
-      windowOptions.viewport = viewport.chat && !(ownerChatEnabled() && convStore.hasOwnerChatShape(convId))
-        ? { ...viewport, chat: false }
-        : viewport;
-      if (viewport.folded) windowOptions.isOwnSubagent = convStore.ownSubagentTest(convId);
-      turns = MAX_HISTORY_REQUEST_TURNS;
-    }
+    const { turns: pageTurns, options: windowOptions } = openingWindow(target, convId, turns, viewport);
     if (paginated) {
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
-      const page = convStore.getStoredDisplayPage(convId, turns ?? INITIAL_HISTORY_TURNS, undefined, snapshotDiagnostics, windowOptions);
+      const page = convStore.getStoredDisplayPage(convId, pageTurns, undefined, snapshotDiagnostics, windowOptions, emit.read ?? undefined);
       if (page) {
         const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(page.convId);
         const summary = convStore.getSummary(page.convId);
@@ -1419,7 +1473,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const compactData = compactHistoryImages(data);
     const compactMs = metrics ? performance.now() - compactStartedAt : 0;
     const paginateStartedAt = metrics ? performance.now() : 0;
-    const page = paginated ? pageDisplayHistory(compactData.entries, turns ?? INITIAL_HISTORY_TURNS, undefined, windowOptions) : null;
+    const page = paginated ? pageDisplayHistory(compactData.entries, pageTurns, undefined, windowOptions) : null;
     const paginateMs = metrics ? performance.now() - paginateStartedAt : 0;
     const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(data.convId);
     const summary = convStore.getSummary(data.convId);
@@ -1484,20 +1538,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     folded = false,
     emit: PageEmit = {},
   ): ConversationHistoryLoadedEvent | null => {
-    const windowOptions: HistoryWindowOptions = { ...historyWindowOptions(target, convId, folded), beforeBlockIndex };
-    // The first frame cannot paint until the saved prompt arrives. Batch
-    // up to eight ordinary pages on that path only. Chat already sizes
-    // its pages separately by visible rows.
-    if (emit.restoreAnchor && !emit.chatViewport && windowOptions.byteBudget) windowOptions.byteBudget *= 8;
-    if (emit.chatViewport?.chat && windowOptions.elideFoldedWork && windowOptions.byteBudget !== undefined
-        && ownerChatEnabled() && convStore.hasOwnerChatShape(convId)) {
-      windowOptions.viewport = emit.chatViewport;
-      // Older pages cannot contain the live tail.
-      windowOptions.turnRunning = false;
-    }
+    const windowOptions: HistoryWindowOptions = { ...olderWindow(target, convId, folded, emit), beforeBlockIndex };
     {
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
-      const page = convStore.getStoredDisplayPage(convId, turns, beforeEntryIndex, snapshotDiagnostics, windowOptions);
+      const page = convStore.getStoredDisplayPage(convId, turns, beforeEntryIndex, snapshotDiagnostics, windowOptions, emit.read ?? undefined);
       if (page) {
         const sendStartedAt = metrics ? performance.now() : 0;
         const full: ConversationHistoryLoadedEvent = {
@@ -1594,7 +1638,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       for (const convId of dirty) {
         const record = records.get(convId);
         // An open conversation's events follow it; leaving it marks it again.
-        if (record && !client.subscriptions?.has(convId)) pushCopyUpdate(client, records, convId, record);
+        if (record && !client.subscriptions?.has(convId)) job("history_push page", () => pushCopyUpdate(client, records, convId, record));
       }
     }
   }
@@ -2108,8 +2152,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
+    let read: PageRead | null = null;
+    const readsPages = cmd.type === "load_conversation" || cmd.type === "load_conversation_history";
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms || waitsForSave())) {
+    if (convId !== null && (earlier || warms || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       void started.then(() => {
@@ -2119,7 +2165,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     try {
       if (earlier) await earlier;
       for (let tries = 0; tries < 5 && waitsForSave(); tries++) await convStore.saved(convId!).catch(() => {});
-      if (cmd.type === "load_instructions" && convId) {
+      if (cmd.type === "load_conversation" || cmd.type === "load_conversation_history") {
+        read = await readPagesFor(client, cmd);
+      } else if (cmd.type === "load_instructions" && convId) {
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
         await convStore.getAsync(convId);
@@ -4369,10 +4417,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "load_conversation": {
-        const startedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
+        const startedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() - (read?.ms ?? 0) : 0;
         const queueDelayMs = PERFORMANCE_PROFILING_ENABLED
           && typeof cmd.requestedAt === "number" && Number.isFinite(cmd.requestedAt)
-          ? Math.max(0, Date.now() - cmd.requestedAt)
+          ? Math.max(0, Date.now() - cmd.requestedAt - (read?.ms ?? 0))
           : null;
         if (PERFORMANCE_PROFILING_ENABLED) {
           log("info", `perf: conversation_open daemon_start ${JSON.stringify({
@@ -4384,7 +4432,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             queueDelayMs,
           })}`);
         }
-        if (cmd.turns !== undefined && (!Number.isSafeInteger(cmd.turns) || cmd.turns < 1 || cmd.turns > MAX_HISTORY_REQUEST_TURNS)) {
+        if (cmd.turns !== undefined && !isValidHistoryTurns(cmd.turns)) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid conversation history turn count" });
           break;
         }
@@ -4424,7 +4472,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (!loaded) read.close();
         }
         loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
-          { liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
+          { read, liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
         if (!loaded) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           if (PERFORMANCE_PROFILING_ENABLED) {
@@ -4498,7 +4546,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             undefined,
             backfill.cachedEntryHashes,
             cmd.viewport?.folded === true,
-            { chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
+            { read, chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
           );
           if (!sent) server.sendTo(client, { type: "error", reqId: backfill.reqId, convId: loadedConvId, message: `Conversation ${loadedConvId} not found` });
         }
@@ -4536,7 +4584,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "load_conversation_history": {
-        const startedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
+        const startedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() - (read?.ms ?? 0) : 0;
         if (PERFORMANCE_PROFILING_ENABLED) {
           log("info", `perf: conversation_history daemon_start ${JSON.stringify({
             reqId: cmd.reqId ?? null,
@@ -4549,9 +4597,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           })}`);
         }
         const beforeBlockIndex = cmd.beforeBlockIndex ?? 0;
-        if (!Number.isSafeInteger(cmd.beforeEntryIndex) || cmd.beforeEntryIndex < 0
-            || !Number.isSafeInteger(beforeBlockIndex) || beforeBlockIndex < 0
-            || !Number.isSafeInteger(cmd.turns) || cmd.turns < 1 || cmd.turns > 100) {
+        if (!isValidHistoryPageRequest(cmd)) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid conversation history page request" });
           break;
         }
@@ -4568,10 +4614,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           metrics,
           cmd.cachedEntryHashes,
           cmd.folded === true,
-          {
-            chatViewport: isValidHistoryViewport(cmd.viewport) && cmd.viewport.chat && cmd.viewport.folded ? cmd.viewport : undefined,
-            restoreAnchor: cmd.restoreAnchor === true,
-          },
+          { ...olderEmit(cmd), read },
         );
         if (!sent) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });

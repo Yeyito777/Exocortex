@@ -35,6 +35,7 @@ import { hasMessageMetadata, isSqliteConversationStore, prepareConversationStore
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { stopStoredReads } from "./stored-reads";
+import { startPageReader, stopPageReader } from "./page-reads";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
 import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
 import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
@@ -267,6 +268,7 @@ async function startDaemon(): Promise<void> {
       convStore.flushAll();
       stopConversationLoader();
       stopStoredReads();
+      stopPageReader();
       await stopConversationPersistence();
       profileMark("shutdown_persistence_closed");
       await server.stop();
@@ -346,6 +348,7 @@ async function startDaemon(): Promise<void> {
   }
   convStore.requireAsyncConversationLoading();
   startBackgroundCheckpoints();
+  if (isSqliteConversationStore()) startPageReader();
   setTimeout(startDisplaySplitting, 10_000).unref?.();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {

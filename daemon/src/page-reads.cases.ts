@@ -1,0 +1,159 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import * as convStore from "./conversations";
+import { createHandler } from "./handler";
+import { PageReader, pageRequest, startPageReader, stopPageReader, type PageWorkerResponse } from "./page-reads";
+import type { Command, Event } from "./protocol";
+import { stopDisk } from "./slow-disk-test-helper";
+import { sqliteConversationStorePath } from "./sqlite-conversation-store";
+import { WriterConversationStore } from "./writer-conversation-store";
+
+const path = sqliteConversationStorePath();
+const CAPS = ["history-pagination", "history-block-pagination", "history-folded-elision", "history-chat-ranges"];
+const viewport = { rows: 20, cols: 100, folded: true, chat: true };
+let id = "";
+let next = 0;
+/** Pages read on this thread. */
+let readHere: { mockClear(): void; mock: { calls: unknown[][] } };
+
+/** Patient: a worker may take seconds to start on a busy machine. */
+const reader = () => new PageReader(path, 10_000);
+const silent = () => new Worker(URL.createObjectURL(new Blob(["postMessage({ ready: true }); onmessage = () => {}"], { type: "application/javascript" })));
+
+beforeEach(() => {
+  startPageReader(reader);
+  readHere = spyOn(WriterConversationStore.prototype, "loadDisplayPage") as never;
+  readHere.mockClear();
+  id = `pages-${next++}`;
+  const conv = convStore.create(id, "anthropic", "claude-opus-5-5", "pages");
+  for (let turn = 0; turn < 60; turn++) {
+    const child = turn % 3 === 0 ? { metadata: { startedAt: turn, endedAt: turn, model: conv.model, tokens: 0, agentMessage: { fromConversationId: "pages-child" } } } : { metadata: null };
+    conv.messages.push({ role: "user", content: `prompt ${turn}`, ...child as { metadata: null } });
+    for (let round = 0; round < 6; round++) conv.messages.push(
+      { role: "assistant", metadata: null, content: [{ type: "text", text: `step ${turn}.${round} `.repeat(40) }, { type: "tool_use", id: `call-${turn}-${round}`, name: "Bash", input: { command: "x ".repeat(3000) } }] },
+      { role: "user", metadata: null, content: [{ type: "tool_result", tool_use_id: `call-${turn}-${round}`, content: "done" }] });
+    conv.messages.push({ role: "assistant", content: `answer ${turn}`, metadata: null });
+  }
+  convStore.markDirty(id, "messages");
+  convStore.flush(id);
+});
+afterEach(() => { convStore.remove(id); });
+/** For the rest of the case, and none after it. */
+function readWith(create: () => PageReader): Disposable {
+  stopPageReader();
+  startPageReader(create);
+  return { [Symbol.dispose]: stopPageReader };
+}
+
+function client(...without: string[]) {
+  const events: Event[] = [], calls: string[] = [];
+  const target = { capabilities: new Set(CAPS.filter(cap => !without.includes(cap))) };
+  const handle = createHandler({
+    sendTo: (_client: unknown, event: Event) => { events.push(event); if (event.type === "conversation_loaded") calls.push("loaded"); return 0; },
+    broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {}, sendHistoryUpdatedToSubscribers() {},
+    hasSubscribers: () => false, hasLegacyHistorySubscribers: () => false,
+    subscribe() { calls.push("subscribe"); }, unsubscribe() { calls.push("unsubscribe"); },
+  } as never);
+  return { events, calls, send: (cmd: Command) => handle(target as never, cmd) as unknown as Promise<void> };
+}
+const say = (content: string) => {
+  convStore.get(id)!.messages.push({ role: "user", content, metadata: null });
+  convStore.markDirty(id, "messages");
+  convStore.flush(id);
+};
+const open = (more: object = {}) => ({ type: "load_conversation", convId: id, turns: 15, viewport, initialBackfill: { reqId: "older", turns: 10 }, ...more }) as Command;
+
+test("every kind of page is the one read here", async () => {
+  const requests: Array<{ cmd: Command; without?: string[] }> = [
+    { cmd: open() },
+    { cmd: open({ viewport: { ...viewport, chat: false } }) },
+    { cmd: open({ viewport: { rows: 20, cols: 100 } }) },
+    { cmd: open({ viewport: undefined, initialBackfill: undefined }) },
+    { cmd: open({ viewport: undefined }), without: CAPS.slice(1) },
+    ...[{}, { folded: true }, { folded: true, viewport }, { folded: true, restoreAnchor: true }].map(more =>
+      ({ cmd: { type: "load_conversation_history", convId: id, beforeEntryIndex: 70, turns: 10, ...more } as Command })),
+    { cmd: { type: "load_conversation_history", convId: id, beforeEntryIndex: 71, beforeBlockIndex: 5, turns: 10 } as Command },
+  ];
+  const answers = async () => {
+    const all: Event[][] = [];
+    for (const { cmd, without = [] } of requests) { const { send, events } = client(...without); await send(cmd); all.push(events); }
+    return all;
+  };
+  const there = await answers();
+  expect(readHere.mock.calls.length).toBe(0);
+  using _failing = readWith(() => new PageReader(path, 20, silent));
+  const here = await answers();
+  expect(readHere.mock.calls.length).toBeGreaterThanOrEqual(requests.length);
+  expect(there).toEqual(here);
+  expect(there[0]!.map(event => event.type)).toEqual(["conversation_loaded", "conversation_history_loaded"]);
+});
+
+test("a chat that changes while it is read is read there again", async () => {
+  const { send, events } = client();
+  const opened = send(open());
+  say("said meanwhile");
+  await opened;
+  expect(JSON.stringify(events[0])).toContain("said meanwhile");
+  expect(readHere.mock.calls.length).toBe(0);
+});
+
+test("a chat that never holds still is read here in the end", async () => {
+  using _changing = readWith(() => {
+    const changing = reader(), read = changing.read.bind(changing);
+    changing.read = async request => { const pages = await read(request); say("again"); return pages; };
+    return changing;
+  });
+  const { send, events } = client();
+  await send(open({ initialBackfill: undefined }));
+  expect(readHere.mock.calls.length).toBe(1);
+  expect(JSON.stringify(events[0]).split('"again"').length - 1).toBe(3);
+});
+
+test("a save on its way to the disk is waited for without holding anyone up", async () => {
+  const disk = await stopDisk(path);
+  const { send, events } = client();
+  say("not stored yet");
+  const opened = send(open());
+  let ticks = 0;
+  const ticking = setInterval(() => ticks++, 5);
+  await Bun.sleep(100);
+  expect(events).toEqual([]);
+  expect(ticks).toBeGreaterThan(3);
+  clearInterval(ticking);
+  disk.release();
+  await opened;
+  expect(JSON.stringify(events[0])).toContain("not stored yet");
+  expect(readHere.mock.calls.length).toBe(0);
+});
+
+test("what a client sends after an open takes effect after it", async () => {
+  const { send, calls } = client();
+  await Promise.all([send(open()), send({ type: "unsubscribe", convId: id })]);
+  expect(calls).toEqual(["loaded", "subscribe", "unsubscribe"]);
+});
+
+test("a worker that hangs is replaced, one that is still starting is not", async () => {
+  const workers: Array<{ onmessage?: (event: { data: PageWorkerResponse }) => void; ended: boolean }> = [];
+  const pages = new PageReader(path, 20, () => {
+    const worker = { ended: false, addEventListener() {}, postMessage() {}, terminate() { worker.ended = true; } };
+    workers.push(worker);
+    return worker as unknown as Worker;
+  });
+  const read = () => pages.read({ id, first: pageRequest(1, undefined) });
+  expect(await read()).toBeNull();
+  expect(workers.map(worker => worker.ended)).toEqual([false]);
+  workers[0]!.onmessage!({ data: { ready: true } });
+  expect(await read()).toBeNull();
+  expect(workers.map(worker => worker.ended)).toEqual([true]);
+  const answer = { revision: "1", pages: [] };
+  const answered = read();
+  workers[1]!.onmessage!({ data: { read: 3, pages: answer } });
+  expect(await answered).toBe(answer);
+  expect(workers.map(worker => worker.ended)).toEqual([true, false]);
+  pages.stop();
+});
+
+test("a chat that is not there is answered, not waited for", async () => {
+  const { send, events } = client();
+  await send(open({ convId: "nobody" }));
+  expect(events.map(event => event.type)).toEqual(["error"]);
+});
