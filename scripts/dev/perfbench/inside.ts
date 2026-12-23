@@ -20,29 +20,38 @@ const put = (name: string, values: number[]) => {
   console.log(name.padEnd(46), `p50 ${String(results[name]!.p50).padStart(9)}  p95 ${String(results[name]!.p95).padStart(9)}  max ${String(results[name]!.max).padStart(9)}  n=${v.length}`);
 };
 
-// ── Fake model (OpenRouter-shaped, loopback of the sandbox's own network) ──
-let rounds = 8, tokensPerS = 200;
-const requestAt: number[] = [], requestCpu: number[] = [];
+// ── Fake model (OpenRouter-shaped, loopback of the sandbox's own network); PROVIDER=claude uses ./fake-claude ──
+const claude = process.env.PROVIDER === "claude";
+let rounds = 8, tokensPerS = 200, chunks = 40;
+const requestAt: number[] = [], requestCpu: Array<{ all: number; main: number }> = [];
+const roundStarted = () => { requestAt.push(performance.now()); requestCpu.push({ all: cpu(), main: cpu(`/task/${daemon.pid}`) }); };
+/** When the answer that made a tool call had been sent, and how long until the request with its result. */
+const calledAt = new Map<string, number>();
+let betweenRequests: number[] = [];
 let offered = false;
 Bun.serve({
   port: 47611, hostname: "127.0.0.1", idleTimeout: 0,
   async fetch(req) {
     const url = new URL(req.url);
     if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "nousresearch/hermes-4-70b", context_length: 131072, supported_parameters: ["tools", "reasoning"], top_provider: { max_completion_tokens: 8192 }, architecture: { input_modalities: ["text"] } }] });
+    if (url.pathname === "/round") { roundStarted(); offered = true; return Response.json({ rounds, tokensPerS, chunks }); }
     if (!url.pathname.endsWith("/chat/completions")) return Response.json({ data: { label: "fake" } });
-    requestAt.push(performance.now()); requestCpu.push(cpu());
-    const body = await req.json() as { messages: Array<{ role: string }>; tools?: Array<{ function: { name: string } }> };
+    roundStarted();
+    const body = await req.json() as { messages: Array<{ role: string; tool_call_id?: string }>; tools?: Array<{ function: { name: string } }> };
     const lastUser = [...body.messages].reverse().findIndex(m => m.role === "user");
     const round = body.messages.slice(body.messages.length - lastUser).filter(m => m.role === "tool").length;
+    const called = calledAt.get(body.messages.findLast(m => m.role === "tool")?.tool_call_id ?? "");
+    if (called !== undefined && round > 0) betweenRequests.push(requestAt.at(-1)! - called);
     const names = body.tools?.map(t => t.function.name) ?? []; const tool = ["bash", "Bash", "exec_command"].find(n => names.includes(n)); offered = !!tool;
     return new Response(new ReadableStream({
       async start(c) {
         const send = (o: unknown) => c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(o)}\n\n`));
-        for (let i = 0; i < 40; i++) { send({ choices: [{ delta: { content: `w${round}_${i}@${performance.now().toFixed(2)} ` } }] }); await Bun.sleep(1000 / tokensPerS); }
-        const more = tool && round < rounds;
-        if (more) send({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call_${crypto.randomUUID()}`, function: { name: tool, arguments: JSON.stringify({ [tool === "exec_command" ? "cmd" : "command"]: "seq 1 2000" }) } }] } }] });
+        for (let i = 0; i < chunks; i++) { send({ choices: [{ delta: { content: `w${round}_${i}@${(performance.timeOrigin + performance.now()).toFixed(2)} ` } }] }); await Bun.sleep(1000 / tokensPerS); }
+        const more = tool && round < rounds, id = `call_${crypto.randomUUID()}`;
+        if (more) send({ choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name: tool, arguments: JSON.stringify({ [tool === "exec_command" ? "cmd" : "command"]: "seq 1 2000" }) } }] } }] });
         send({ choices: [{ delta: {}, finish_reason: more ? "tool_calls" : "stop" }], usage: { prompt_tokens: 1000, completion_tokens: 40 } });
         c.enqueue(new TextEncoder().encode("data: [DONE]\n\n")); c.close();
+        if (more) calledAt.set(id, performance.now());
       },
     }), { headers: { "Content-Type": "text/event-stream" } });
   },
@@ -115,7 +124,7 @@ async function startDaemon(): Promise<{ socketMs: number; listMs: number }> {
 }
 async function stopDaemon(): Promise<number> { const t = performance.now(); daemon.kill("SIGTERM"); await daemon.exited; return performance.now() - t; }
 const rss = () => +(/VmRSS:\s+(\d+)/.exec(readFileSync(`/proc/${daemon.pid}/status`, "utf8"))![1]!) / 1024;
-const cpu = () => { const f = readFileSync(`/proc/${daemon.pid}/stat`, "utf8").split(") ")[1]!.split(" "); return (+f[11]! + +f[12]!) * 10; };
+const cpu = (thread = "") => { const f = readFileSync(`/proc/${daemon.pid}${thread}/stat`, "utf8").split(") ")[1]!.split(" "); return (+f[11]! + +f[12]!) * 10; };
 
 const db = new Database(process.env.BENCH_DB!, { readonly: true });
 const ids = (sql: string) => (db.query(sql).all() as Array<{ id: string }>).map(r => r.id);
@@ -199,15 +208,15 @@ const turn = async (c: Client, convId: string) => {
   const delta: number[] = [];
   c.listener = (event, at) => {
     const text = event.type === "text_chunk" ? String(event.text ?? event.chunk ?? "") : "";
-    for (const m of text.matchAll(/@([\d.]+) /g)) delta.push(at - Number(m[1]));
+    for (const m of text.matchAll(/@([\d.]+) /g)) delta.push(performance.timeOrigin + at - Number(m[1]));
   };
-  const done = c.wait(e => e.type === "message_complete" && e.convId === convId, 120_000);
+  const done = c.wait(e => e.type === "message_complete" && e.convId === convId, 300_000);
   const before = requestAt.length, t = performance.now();
   const ack = await c.ask({ type: "send_message", convId, text: "benchmark prompt", startedAt: Date.now(), acceptAck: true }, "ack");
   const end = await done;
   return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
 };
-const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, provider: "openrouter", model: "nousresearch/hermes-4-70b", title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
+const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, ...(claude ? { provider: "anthropic", model: "claude-opus-5-6" } : { provider: "openrouter", model: "nousresearch/hermes-4-70b" }), title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
 if (want("turn") || want("long")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
@@ -217,12 +226,19 @@ if (want("turn")) {
   const ack: number[] = [], first: number[] = [], delta: number[] = [], over: number[] = [];
   rounds = 8;
   const own = await fresh(client), c0 = cpu();
+  betweenRequests = [];
   for (let i = 0; i < 3; i++) {
     const r = await turn(client, own);
     ack.push(r.ack); first.push(r.first); delta.push(...r.delta); over.push((r.total - (rounds + 1) * 40 * 1000 / tokensPerS) / (rounds + 1));
   }
+  const between = betweenRequests, cpuPerTurn = (cpu() - c0) / 3;
+  // Prompts alone, one after another: three do not make a median.
+  rounds = 0; chunks = 2;
+  for (let i = 0; i < 40; i++) { const r = await turn(client, own); ack.push(r.ack); first.push(r.first); }
+  chunks = 40;
+  put("turn · a tool call to the next request ms", between);
   put("turn · prompt saved ms", ack); put("turn · send to model request ms", first);
-  put("turn · token to client ms", delta); put("turn · overhead per round ms", over); put("turn · daemon CPU per turn ms", [(cpu() - c0) / 3]);
+  put("turn · token to client ms", delta); put("turn · overhead per round ms", over); put("turn · daemon CPU per turn ms", [cpuPerTurn]);
   // What the owner has open while agents work: 12 busy chats, opens on top.
   rounds = 12;
   const clients = await Promise.all(Array.from({ length: 12 }, () => Client.open()));
@@ -239,12 +255,14 @@ if (want("turn")) {
 }
 if (want("long")) {
   // One agent working through many tool rounds: what a round costs must not grow with the chat.
-  rounds = 160; tokensPerS = 4000;
+  const last = rounds = Number(process.env.ROUNDS ?? 160); tokensPerS = 4000;
   const from = requestCpu.length, convId = await fresh(client);
   await stall("long turn", () => turn(client, convId));
   const at = (round: number) => requestCpu[from + round]!;
-  put("long turn · CPU per round, first 40 ms", [(at(40) - at(0)) / 40]);
-  put("long turn · CPU per round, last 40 ms", [(at(160) - at(120)) / 40]);
+  for (const [what, of] of [["CPU", "all"], ["main-thread CPU", "main"]] as const) {
+    put(`long turn · ${what} per round, first 40 ms`, [(at(40)[of] - at(0)[of]) / 40]);
+    put(`long turn · ${what} per round, last 40 ms`, [(at(last)[of] - at(last - 40)[of]) / 40]);
+  }
   rounds = 8; tokensPerS = 200;
 }
 put("memory · daemon MB", [rss()]);

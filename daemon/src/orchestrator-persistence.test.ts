@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { runSqliteCases } from "./sqlite-cases-test-helper";
 
 describe("DB-first orchestrator persistence", () => {
   test("passes isolated persistence and daemon-owned turn-chain cases", () => {
@@ -26,4 +27,7 @@ describe("DB-first orchestrator persistence", () => {
     // 114 cases in one child, each with its own 5 s limit: the default 5 s for
     // all of them ran out under a loaded check.
   }, 30_000);
+
+  test("passes them with the daemon's store", () =>
+    runSqliteCases(join(import.meta.dir, "orchestrator-persistence.cases.ts"), 114, { stores: ["writer"], timeout: 40_000 }), 45_000);
 });

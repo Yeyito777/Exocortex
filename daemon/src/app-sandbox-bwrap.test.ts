@@ -93,7 +93,7 @@ describe.skipIf(!linuxWithBwrap)("sandboxed shell and file tools (bubblewrap)", 
   });
 
   test("reads: the working directory and readable paths, never the home directory or a hidden path", async () => {
-    const result = await run(`cat ref/a.txt; cat ${join(home, "cache", "lib.txt")}; cat ${join(home, "secret.txt")}; cat link; cat hidden/key; ls ${home}`);
+    const result = await run(`cat ref/a.txt; cat ${join(home, "cache", "lib.txt")}; cat ${join(home, "secret.txt")}; cat link; cat hidden/key; echo; ls ${home}`);
     expect(result.body.output).toContain("reference");
     expect(result.body.output).toContain("cached");
     expect(result.body.output).not.toContain("HOME-SECRET");

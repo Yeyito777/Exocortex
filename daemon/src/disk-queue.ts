@@ -7,6 +7,10 @@
  * whole (written beside, then renamed), and only its newest content is written.
  * What was asked for last can be lost if the process is killed before the disk
  * takes it: a caller that promises something durable awaits diskSettled first.
+ *
+ * A state file often says that something is over whose result a conversation
+ * has (a sleep, a notification). It is never on the disk before that: it waits
+ * for the database writes made before its content was taken.
  */
 import { appendFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
@@ -29,6 +33,10 @@ interface Queue {
 }
 
 const queues = new Map<string, Queue>();
+
+/** The database's writes, when they are made elsewhere: `settled` resolves once those sent so far are stored, `settle` blocks until they are. */
+let database: { settled(): Promise<void>; settle(): void } | null = null;
+export function writeStateAfter(writes: typeof database): void { database = writes; }
 
 function queueFor(path: string, onError?: (error: unknown) => void): Queue {
   let queue = queues.get(path);
@@ -60,12 +68,14 @@ async function drain(path: string, queue: Queue): Promise<void> {
     try {
       if (state?.content) {
         const text = state.content(), tmp = temporary(path);
+        await database?.settled();
         await inDirectory(path, () => writeFile(tmp, text, { mode: state.mode }));
         // Unless flushDiskSync has put it, or something newer, there meanwhile.
         if (queue.writing) await rename(tmp, path).catch(error => { if (queue.writing) throw error; });
         else await rm(tmp, { force: true });
       } else if (state) {
-        await rm(path, { force: true });
+        await database?.settled();
+        if (queue.writing) await rm(path, { force: true });
       } else {
         await queue.beforeAppend?.(Buffer.byteLength(append));
         await inDirectory(path, () => appendFile(path, append, { mode: queue.appendMode }));
@@ -132,9 +142,14 @@ function flushQueue(path: string, queue: Queue): void {
     if (state?.content) {
       const tmp = `${temporary(path)}.now`;
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      writeFileSync(tmp, state.content(), { mode: state.mode });
+      const text = state.content();
+      database?.settle();
+      writeFileSync(tmp, text, { mode: state.mode });
       renameSync(tmp, path);
-    } else if (state) rmSync(path, { force: true });
+    } else if (state) {
+      database?.settle();
+      rmSync(path, { force: true });
+    }
     if (append) {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       appendFileSync(path, append, { mode: queue.appendMode });

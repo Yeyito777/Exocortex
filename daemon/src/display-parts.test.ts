@@ -10,6 +10,8 @@ import { pagedUserFingerprint } from "./message-fingerprint";
 import { createConversation, isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { summarizeTool } from "./tools/registry";
+import { ConversationWriter } from "./conversation-writer";
+import { WriterConversationStore } from "./writer-conversation-store";
 
 let root: string;
 let store: SqliteConversationStore;
@@ -208,6 +210,37 @@ test("splitting stopped at any point goes on from there, and what it left is nev
   expect(store.unsplitConversations()).toEqual([]);
   expect(store.unsplitEntries(conv.id)).toEqual([]);
   check(conv, "done");
+}, 15_000);
+
+test("the daemon's writer splits them, among the saves of a turn that goes on", async () => {
+  const other = storedWhole("other");
+  const conv = createConversation("running", "anthropic", "claude-opus-5-5");
+  store.save(conv);
+  store.close();
+  const writer = new ConversationWriter({ path: join(root, "store.sqlite3") });
+  await writer.ready();
+  const saves = new WriterConversationStore(writer, { saved() {}, failed(_, error) { throw error; } });
+  store = saves;
+  try {
+    const r = random(7);
+    let splits = 0;
+    const ended = await new Promise<boolean>(resolve => {
+      splitStoredDisplay(store, resolve, (method, args) => {
+        // Both chats go on, the one being split too.
+        for (const target of [conv, other]) {
+          const count = target.messages.length;
+          target.messages.push(...toolRound(r, true));
+          store.appendMessages(target, count);
+        }
+        if (method === "storeSplitEntry") splits++;
+        return saves.later(method, args);
+      });
+    });
+    await Promise.all([saves.saved(conv.id), saves.saved(other.id)]);
+    expect([ended, splits > 1, store.unsplitConversations(), store.unsplitEntries(other.id)]).toEqual([true, true, [], []]);
+    check(other, "split");
+    check(conv, "beside");
+  } finally { await writer.stop(); }
 }, 15_000);
 
 for (const stored of ["nothing", "its first part"]) test(`a turn that goes on while it is split keeps what it added (${stored} stored)`, () => {

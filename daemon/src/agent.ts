@@ -63,6 +63,8 @@ export interface AgentCallbacks {
   onNetworkTrouble?(): void;
   /** A tool-use round completed — all tool results received, next API call starting. */
   onRoundComplete?(): void;
+  /** Resolves once the history the next request is made from is stored; the turn fails when it cannot be. */
+  historySaved?(): Promise<void>;
   /** Completed raw messages (including queued injections) are safe to persist. */
   onRecoveryStateUpdate?(): void;
   /**
@@ -284,6 +286,8 @@ export async function runAgentLoop(
     mark("model round");
     try {
     log("info", `agent: round ${round}, messages=${messages.length}, provider=${provider}, model=${model}`);
+
+    await callbacks.historySaved?.();
 
     // ── Stream one API response ───────────────────────────────────
     // Stays null only when queued user input preempted the request.

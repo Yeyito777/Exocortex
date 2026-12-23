@@ -19,6 +19,7 @@ import {
   reloadStoreChanges,
   remove,
 } from "./conversations";
+import { settleSaves } from "./persistence";
 import { clearActiveJob, setActiveJob } from "./streaming";
 
 const IDS: string[] = [];
@@ -32,6 +33,7 @@ function mkId(suffix: string): string {
 function stored(id: string, title: string): string {
   create(id, "openai", "gpt-5.4", title);
   flush(id);
+  settleSaves();
   return id;
 }
 

@@ -1,12 +1,12 @@
 /**
  * Splits entries for display-splitting.ts, newest conversations first.
- * It only reads the database: the daemon's own connection stores each piece
+ * It only reads the database: whoever writes the daemon's database stores each piece
  * and answers before the next is sent.
  */
 import type { DisplaySplitEvent, DisplaySplitRequest } from "./display-splitting";
 import { SqliteConversationStore, type SplitEntry } from "./sqlite-conversation-store";
 
-/** What one insert may hold the daemon's main thread with, unless a single part is larger. */
+/** What one insert may hold other writes up with, unless a single part is larger. */
 const PIECE_CHARS = 256 * 1024;
 
 const size = (part: SplitEntry["parts"][number]) => part.fold.length + part.full.length;

@@ -1,10 +1,11 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { notifyConversationRemoved } from "./conversation-lifecycle";
 import {
   buildExternalNotificationEnvelope,
   externalNotificationsPath,
+  externalNotificationsSaved,
   getConversationExternalIntegrations,
   hasExternalNotificationReceipt,
   listExternalNotificationSources,
@@ -161,7 +162,7 @@ describe("external notification registry", () => {
     ].join("\n"));
   });
 
-  test("rolls back an event receipt when durable storage fails", () => {
+  test("a receipt that cannot be saved still stops a second delivery, and is saved with the next change", async () => {
     registerExternalNotificationSource({ toolName: "discord", id: "dm", label: "Discord DMs" });
     const subscription = subscribeExternalNotification({
       toolName: "discord",
@@ -169,12 +170,26 @@ describe("external notification registry", () => {
       convId: "receipt-storage-failure",
     });
     setExternalNotificationPersistenceFailureForTest(new Error("disk unavailable"));
-    expect(() => recordExternalNotificationReceipt(subscription.id, "message-1")).toThrow("disk unavailable");
-    expect(hasExternalNotificationReceipt(subscription.id, "message-1")).toBe(false);
+    recordExternalNotificationReceipt(subscription.id, "message-1");
+    await expect(externalNotificationsSaved()).rejects.toThrow("disk unavailable");
+    expect(hasExternalNotificationReceipt(subscription.id, "message-1")).toBe(true);
 
     setExternalNotificationPersistenceFailureForTest(null);
-    recordExternalNotificationReceipt(subscription.id, "message-1");
-    expect(hasExternalNotificationReceipt(subscription.id, "message-1")).toBe(true);
+    recordExternalNotificationReceipt(subscription.id, "message-2");
+    await externalNotificationsSaved();
+    reloadExternalNotificationsForTest();
+    expect([1, 2, 3].map(n => hasExternalNotificationReceipt(subscription.id, `message-${n}`))).toEqual([true, true, false]);
+  });
+
+  test("a source announced again as it was is not written again", () => {
+    const announce = (label: string) => registerExternalNotificationSource({ toolName: "discord", id: "dm", label });
+    announce("Discord DMs");
+    subscribeExternalNotification({ toolName: "discord", sourceId: "dm", convId: "announced-again" });
+    rmSync(externalNotificationsPath());
+    announce("Discord DMs");
+    expect(existsSync(externalNotificationsPath())).toBe(false);
+    announce("Direct messages");
+    expect(JSON.parse(readFileSync(externalNotificationsPath(), "utf-8")).subscriptions[0].sourceLabel).toBe("Direct messages");
   });
 
   test("does not leave a live in-memory route when subscription persistence fails", () => {

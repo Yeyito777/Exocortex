@@ -11,6 +11,7 @@ import { StringDecoder } from "node:string_decoder";
 import { isWindows } from "@exocortex/shared/paths";
 import { LineSplitter } from "./line-splitter";
 import { log } from "./log";
+import type { StoredRead } from "./stored-reads";
 import { job } from "./freeze-monitor";
 import { budgetHistoryUpdatedEvent } from "./history-pagination";
 import type { AppClientInfo, ClientCapability, Command, Event, ProviderId, QueueUpdatedEvent, TokenStatsSnapshot, UsageData } from "./protocol";
@@ -23,10 +24,28 @@ import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 
 let clientIdCounter = 0;
 
+/** How long a client may take no byte of a sendRead before it is cut off: the read holds a database snapshot open. */
+const STALLED_CLIENT_MS = 60_000;
+
+/** The client took what was written, or is gone. */
+function drained(socket: Socket): Promise<void> {
+  return new Promise(resolve => {
+    if (socket.destroyed) { resolve(); return; }
+    const timer = setTimeout(() => socket.destroy(), STALLED_CLIENT_MS);
+    const done = () => { clearTimeout(timer); socket.off("drain", done); socket.off("close", done); resolve(); };
+    socket.once("drain", done);
+    socket.once("close", done);
+  });
+}
+
 export interface ConnectedClient {
   id: string;
   socket: Socket;
   subscriptions: Set<string>;
+  /** Lines waiting for the one sendRead is writing. */
+  held?: string[];
+  /** Until that one is written. */
+  sendingRead?: Promise<unknown>;
   /** Subscribed pages opened folded, so canonical refreshes can omit hidden work too. */
   foldedSubscriptions?: Set<string>;
   chatSubscriptions?: Set<string>;
@@ -264,12 +283,57 @@ export class DaemonServer {
         event = queueSnapshot(client, event);
       }
       const payload = JSON.stringify(event) + "\n";
-      client.socket.write(payload);
+      if (client.held) client.held.push(payload);
+      else client.socket.write(payload);
       return measureBytes ? Buffer.byteLength(payload) : 0;
     } catch {
       // Socket dead — client will be cleaned up on close.
       return 0;
     }
+  }
+
+  /**
+   * Send an event whose array `field` goes on with what `read` gives, a piece
+   * at a time as the client takes them. What else is sent to the client
+   * meanwhile follows it; a second one waits for the first. Returns the bytes
+   * written.
+   */
+  async sendRead<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, read: StoredRead): Promise<number> {
+    while (client.sendingRead) await client.sendingRead;
+    const sending = this.writeRead(client, event, field, read);
+    client.sendingRead = sending;
+    try { return await sending; } finally { client.sendingRead = undefined; }
+  }
+
+  private async writeRead<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, read: StoredRead): Promise<number> {
+    const { socket } = client;
+    if (socket.destroyed) { read.close(); return 0; }
+    const held: string[] = client.held = [];
+    const { [field]: first, ...rest } = event;
+    const items = JSON.stringify(first).slice(1, -1);
+    let bytes = 0;
+    const write = (data: string | Uint8Array) => { bytes += data.length; return socket.write(data); };
+    try {
+      write(`${JSON.stringify(rest).slice(0, -1)},${JSON.stringify(field)}:[${items}`);
+      let any = items !== "";
+      for (let piece = await read.next(); piece && !socket.destroyed; piece = await read.next()) {
+        if (any) write(",");
+        any = true;
+        if (!write(piece)) await drained(socket);
+      }
+      write("]}\n");
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      log("error", `server: ${event.type} stopped: ${message}`);
+      // The line stays broken, which clients skip; the error answers the request.
+      const { reqId, convId } = event as { reqId?: string; convId?: string };
+      write(`\n${JSON.stringify({ type: "error", ...(reqId ? { reqId } : {}), ...(convId ? { convId } : {}), message })}\n`);
+    } finally {
+      read.close();
+      client.held = undefined;
+      for (const line of held) socket.write(line);
+    }
+    return bytes;
   }
 
   broadcast(event: Event): void {

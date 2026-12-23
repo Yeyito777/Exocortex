@@ -25,6 +25,15 @@ alone. Older daemons reply with an unknown command error. For recent history,
 `exo history <id> --last N` uses `load_conversation` with `turns` (1–100) and
 `peek: true`.
 
+A `load_conversation` without `turns`, from a client without
+`history-pagination`, answers with the whole chat, and `load_tool_outputs`
+without ids with all its tool output: up to a hundred megabytes on one line. A
+worker reads and serializes them (`daemon/src/stored-reads.ts`), and the daemon
+writes the line in pieces as the client takes it. Until it ends, that client's
+other events wait; no other client's do. A client that takes nothing for 60 s
+is disconnected. When the read fails halfway, the line stays incomplete and an
+`error` with the request's `reqId` follows on the next.
+
 Common commands include `list_conversations`, `load_conversation`,
 `load_conversation_history`, `new_conversation`, `send_message`, `create_folder`, and
 `move_sidebar_items`. Read their exact fields in the spec before sending.
