@@ -67,6 +67,26 @@ test("chat seeks past automated prompts but stops reading at its visible turn li
   expect(open(false)).toMatchObject({ startIndex: 299, startUserIndex: 150 });
 });
 
+test("one page reaches back to a named prompt past its turns, rows and automated prompts", () => {
+  const conv = fixture();
+  for (let i = 0; i < 120; i++) {
+    conv.messages.push(
+      { role: "user", content: i % 3 ? "[notification] Subagent completed" : `question ${i}`, metadata: i % 3
+        ? { startedAt: 1, endedAt: 2, model: "m", tokens: 0, automation: { kind: "subagent_completion" } } : null },
+      { role: "assistant", content: `answer ${i}`, metadata: null },
+    );
+  }
+  store.save(conv);
+  const viewport = { rows: 20, cols: 80, folded: true };
+  for (const options of [{}, { viewport }, { viewport: { ...viewport, chat: true }, elideFoldedWork: true, chatRanges: true }]) {
+    const page = store.loadDisplayPage(conv.id, 1, 250, { byteBudget: 128 * 1024, throughUserIndex: 7, ...options })!;
+    expect(page).toMatchObject({ startUserIndex: 7, startIndex: 14, startBlockIndex: 0, endIndex: 250, hasOlder: true });
+    expect(page.entries).toHaveLength(236);
+    // A prompt that is not older than the cursor asks for an ordinary page.
+    expect(store.loadDisplayPage(conv.id, 1, 250, { byteBudget: 128 * 1024, throughUserIndex: 125, ...options })!.startUserIndex).toBeGreaterThan(60);
+  }
+});
+
 test("large display entries verify legacy checksums across UTF-16 boundaries on every open", () => {
   const conv = fixture();
   const chunkSize = 16 * 1024;

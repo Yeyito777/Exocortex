@@ -1282,7 +1282,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   interface PageEmit {
     chatPreview?: boolean;
     chatViewport?: HistoryViewport;
-    restoreAnchor?: boolean;
+    throughUserIndex?: number;
     /** The client's copy of the live blocks: pendingAI goes against it. */
     liveBase?: LiveBlocksBase;
     copySeq?: number;
@@ -1477,11 +1477,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     folded = false,
     emit: PageEmit = {},
   ): ConversationHistoryLoadedEvent | null => {
-    const windowOptions: HistoryWindowOptions = { ...historyWindowOptions(target, convId, folded), beforeBlockIndex };
-    // The first frame cannot paint until the saved prompt arrives. Batch
-    // up to eight ordinary pages on that path only. Chat already sizes
-    // its pages separately by visible rows.
-    if (emit.restoreAnchor && !emit.chatViewport && windowOptions.byteBudget) windowOptions.byteBudget *= 8;
+    const windowOptions: HistoryWindowOptions = { ...historyWindowOptions(target, convId, folded), beforeBlockIndex, throughUserIndex: emit.throughUserIndex };
     if (emit.chatViewport?.chat && windowOptions.elideFoldedWork && windowOptions.byteBudget !== undefined
         && ownerChatEnabled() && convStore.hasOwnerChatShape(convId)) {
       windowOptions.viewport = emit.chatViewport;
@@ -4521,7 +4517,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           cmd.folded === true,
           {
             chatViewport: isValidHistoryViewport(cmd.viewport) && cmd.viewport.chat && cmd.viewport.folded ? cmd.viewport : undefined,
-            restoreAnchor: cmd.restoreAnchor === true,
+            throughUserIndex: Number.isSafeInteger(cmd.throughUserIndex) && cmd.throughUserIndex! >= 0 ? cmd.throughUserIndex : undefined,
           },
         );
         if (!sent) {

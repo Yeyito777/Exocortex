@@ -1320,7 +1320,7 @@ export class DaemonClient {
     beforeBlockIndex = 0,
     folded = false,
     viewport?: HistoryViewport,
-    restoreAnchor = false,
+    throughUserIndex?: number,
   ): string {
     const reqId = `history_${++this.nextReqId}_${Date.now()}`;
     if (this.performanceProfilingEnabled) {
@@ -1335,7 +1335,7 @@ export class DaemonClient {
       ...(beforeBlockIndex > 0 ? { beforeBlockIndex } : {}),
       turns,
       requestSource,
-      ...(restoreAnchor ? { restoreAnchor } : {}),
+      ...(throughUserIndex !== undefined ? { throughUserIndex } : {}),
       ...(folded ? { folded } : {}),
       ...(viewport ? { viewport } : {}),
     });

@@ -660,8 +660,9 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
   if (!pushedReqId && isProvisionalStale(state)) return false;
   const request = beginOlderHistoryLoad(state, turns);
   if (!request) return false;
-  const restoreAnchor = isConversationScrollRestoreWaitingForInitialBackfill(state) && conversationScrollRestoreMissingTurns(state) > 0;
-  if (restoreAnchor) requestSource = "initial-backfill";
+  const throughUserIndex = isConversationScrollRestoreWaitingForInitialBackfill(state) && conversationScrollRestoreMissingTurns(state) > 0
+    ? state.conversationScroll.pendingRestore!.anchor!.userIndex : undefined;
+  if (throughUserIndex !== undefined) requestSource = "initial-backfill";
   // Automatic pages that fill a short Chat are part of its opening, even
   // when layout discovers the gap after the first page has arrived.
   if (!state.pendingHistoryNavigation && state.scrollOffset === 0 && chatViewActive(state)
@@ -675,7 +676,7 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
     request.beforeBlockIndex,
     viewport.folded === true,
     chatViewActive(state) ? viewport : undefined,
-    restoreAnchor,
+    throughUserIndex,
   );
   return true;
 }

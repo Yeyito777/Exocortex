@@ -3546,9 +3546,9 @@ export class SqliteConversationStore implements ConversationRepository {
       ORDER BY user_index DESC LIMIT 1
     `).get(id, endIndex);
     const usersBeforeEnd = (lastUser?.user_index ?? -1) + 1;
-    const safeTurns = Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
+    const limits = pageWindowLimits(windowOptions, usersBeforeEnd);
+    const safeTurns = limits.prompts ?? Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
     const startUserIndex = Math.max(0, usersBeforeEnd - safeTurns);
-    const limits = pageWindowLimits(windowOptions);
     // The covering index counts automated prompts, too. In chat, let the lazy
     // reader stop at the visible turn, row or byte limit instead.
     const startIndex = !limits.rowTarget?.chat && usersBeforeEnd > 0

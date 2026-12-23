@@ -3903,17 +3903,16 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     expect(users(sent[0])).toBe(2);
     expect(JSON.stringify(sent[0].entries).length).toBeLessThanOrEqual(HISTORY_PAGE_BYTE_BUDGET);
 
-    // A saved prompt blocks presentation. Batch the intervening history
+    // A saved prompt blocks presentation: one page reaches back to it,
     // without changing the budget for ordinary scrolling.
     const older = { type: "load_conversation_history" as const, convId: longId, turns: 40, beforeEntryIndex: 80 };
     sent.length = 0;
     await handle(client as never, older);
     expect(users(sent[0])).toBe(2);
     sent.length = 0;
-    await handle(client as never, { ...older, restoreAnchor: true });
-    expect(users(sent[0])).toBeGreaterThanOrEqual(16);
-    expect(JSON.stringify(sent[0].entries).length).toBeLessThanOrEqual(8 * HISTORY_PAGE_BYTE_BUDGET);
-    expect(sent[0]).toMatchObject({ historyEndIndex: 80, hasOlderHistory: true });
+    await handle(client as never, { ...older, turns: 1, throughUserIndex: 3 });
+    expect(users(sent[0])).toBe(37);
+    expect(sent[0]).toMatchObject({ historyStartUserIndex: 3, historyStartIndex: 6, historyEndIndex: 80, hasOlderHistory: true });
 
     // The TUI clamps to the limit every daemon version enforces.
     sent.length = 0;
