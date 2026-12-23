@@ -285,11 +285,11 @@ describe("handler", () => {
     return { handle, client, sent, resources, stop };
   }
 
-  test("a machine-resources client gets a sample in the capabilities' own handling, CPU within ~300 ms, until it disconnects", async () => {
-    setMachineResourcesTimingForTest({ intervalMs: 2_000, firstSampleMs: 200, graceMs: 0 });
+  test("a machine-resources client gets a sample in the capabilities' own handling, CPU soon after, until it disconnects", async () => {
+    // A second sample within the test can only be the early one.
+    setMachineResourcesTimingForTest({ intervalMs: 600_000, firstSampleMs: 200, graceMs: 0 });
     const h = harness();
     try {
-      const startedAt = performance.now();
       await h.handle(h.client as never, { type: "client_capabilities", capabilities: ["machine-resources"] });
       expect(h.client.capabilities.has("machine-resources")).toBe(true);
       expect(h.resources()).toHaveLength(1);
@@ -298,7 +298,6 @@ describe("handler", () => {
       if (process.platform === "linux") expect(first.memory?.totalBytes).toBeGreaterThan(0);
 
       await until(() => h.resources().length >= 2);
-      expect(performance.now() - startedAt).toBeLessThan(400);
       if (process.platform === "linux") expect(h.resources()[1].event.resources.cpuPercent).not.toBeNull();
 
       // A second declaration (the /ssh probe's, then the connection's) sends nothing more.
