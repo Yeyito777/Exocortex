@@ -31,7 +31,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
+import { hasMessageMetadata, isSqliteConversationStore, readChatListAhead, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { stopStoredReads } from "./stored-reads";
@@ -288,7 +288,10 @@ async function startDaemon(): Promise<void> {
     return shutdownPromise;
   };
 
+  startCommandWorker();
   await prepareConversationStoreSchema();
+  // Not waited for: the list is loaded from the table's start, this reads from its end.
+  void readChatListAhead();
   if (!inlineSaves()) await startConversationWriter(convStore.saveEvents);
   profileMark("conversation_schema_ready");
   commandHandler = createHandler(server, {
@@ -322,7 +325,6 @@ async function startDaemon(): Promise<void> {
 
   startFreezeMonitor();
   keepFilesInMemory();
-  startCommandWorker();
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.

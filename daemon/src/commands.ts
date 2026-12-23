@@ -18,7 +18,8 @@ import { log } from "./log";
 
 export type { CommandResult } from "./command-run";
 
-const pending = new Map<number, { resolve(result: CommandResult): void; reject(error: Error): void }>();
+type Answer = Exclude<CommandReply, { error: unknown }>;
+const pending = new Map<number, { resolve(answer: Answer): void; reject(error: Error): void }>();
 let nextId = 0;
 let enabled = false;
 let worker: Worker | null = null;
@@ -50,8 +51,7 @@ function createWorker(): Worker {
     pending.delete(data.id);
     if (!request) return;
     if ("error" in data) return request.reject(Object.assign(new Error(data.error.message), { code: data.error.code }));
-    const { stdout, stderr, ...rest } = data.result;
-    request.resolve({ ...rest, stdout: asBuffer(stdout), stderr: asBuffer(stderr) });
+    request.resolve(data);
   };
   created.onerror = event => {
     if (worker !== created) return;
@@ -59,6 +59,19 @@ function createWorker(): Worker {
     lose(event.message);
   };
   return created;
+}
+
+function ask(worker: Worker, request: Extract<CommandRequest, { run: unknown } | { readAhead: unknown }>): Promise<Answer> {
+  const answer = new Promise<Answer>((resolve, reject) => pending.set(request.id, { resolve, reject }));
+  worker.postMessage(request);
+  return answer;
+}
+
+/** Have the worker bring a table into the file cache (table-read-ahead.ts). Only ever a help: resolves whatever happens. */
+export async function readTableAhead(path: string, table: string, column: string): Promise<void> {
+  if (!enabled) return;
+  try { await ask(worker ??= createWorker(), { id: ++nextId, readAhead: { path, table, column } }); }
+  catch (error) { log("debug", `reading ${table} ahead failed: ${error instanceof Error ? error.message : error}`); }
 }
 
 const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -76,8 +89,10 @@ export async function runCommand(argv: string[], options: Omit<CommandSpec, "arg
   if (enabled) {
     const to = worker ??= createWorker();
     const id = ++nextId;
-    done = new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-    to.postMessage({ id, run: spec } satisfies CommandRequest);
+    done = ask(to, { id, run: spec }).then(answer => {
+      const { stdout, stderr, ...rest } = (answer as Extract<Answer, { result: unknown }>).result;
+      return { ...rest, stdout: asBuffer(stdout), stderr: asBuffer(stderr) };
+    });
     kill = () => { if (worker === to) to.postMessage({ id, kill: true } satisfies CommandRequest); };
   } else {
     ({ kill, done } = job(`start ${basename(argv[0]!)}`, () => startCommand(spec)));

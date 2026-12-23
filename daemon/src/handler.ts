@@ -63,7 +63,7 @@ import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, Convers
 import { clearAuth, ensureAuthenticated, getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials, invalidateCredentialsCache } from "./auth";
 import { addAccount as addOpenAIAccount, listAccounts as listOpenAIAccounts, removeAccount as removeOpenAIAccount, switchAccount as switchOpenAIAccount } from "./providers/openai/auth";
 import { getProviderAdapter } from "./providers/catalog";
-import { getTokenStatsSnapshot } from "./token-stats";
+import { getTokenStatsSnapshot, readOtherTokenStats } from "./token-stats";
 import {
   broadcastConversationHistoryUpdated,
   broadcastConversationInstructionsUpdated,
@@ -2314,7 +2314,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // large and are independent, so never put them ahead of first paint.
         if (!restOfList) server.sendTo(client, conversationsList);
         if (!client.capabilities?.has("token-stats-on-demand")) {
-          server.sendTo(client, { type: "token_stats", stats: getTokenStatsSnapshot() });
+          void readOtherTokenStats().then(() => server.sendTo(client, { type: "token_stats", stats: getTokenStatsSnapshot() }));
         }
         server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
         server.sendTo(client, { type: "connectivity_status", ...connectivity.snapshot() });
@@ -2342,6 +2342,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "get_token_stats": {
+        await readOtherTokenStats();
         server.sendTo(client, { type: "token_stats", reqId: cmd.reqId, stats: getTokenStatsSnapshot() });
         break;
       }

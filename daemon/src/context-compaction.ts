@@ -341,13 +341,18 @@ function replayCeiling(limit?: number | null): number {
   return 2 * (limit != null && limit > 0 ? limit : 160_000);
 }
 
+/** Whether a replay cannot fit the model's window, however far off the estimate is. */
+export function exceedsReplayCeiling(projectedTokens: number, limit?: number | null): boolean {
+  return !Number.isFinite(projectedTokens) || projectedTokens > replayCeiling(limit);
+}
+
 /** Only the text and images of a message, cut to `tokenBudget`; null when nothing is left. */
-function dialogueWithin(message: ApiMessage, tokenBudget: number): ApiMessage | null {
+function dialogueWithin(message: ApiMessage, tokenBudget: number, provider: ProviderId): ApiMessage | null {
   const content = typeof message.content === "string" ? message.content
     : message.content.filter(block => block.type === "text" || block.type === "image");
   if (content.length === 0) return null;
   const dialogue = { ...message, content };
-  if (estimateContextTokens([dialogue], "openai") <= tokenBudget) return dialogue;
+  if (estimateContextTokens([dialogue], provider) <= tokenBudget) return dialogue;
   // Room for the marker. A sliver of a message says too little to keep.
   const chars = tokenBudget * 4 - 100;
   if (chars < 400) return null;
@@ -357,25 +362,26 @@ function dialogueWithin(message: ApiMessage, tokenBudget: number): ApiMessage | 
 }
 
 /**
- * A long-lived Codex thread can compact many times without shortening the
- * canonical transcript. If that thread is lost, never send the entire archive
- * to either Codex or the summarizer. Keep a recent suffix of complete tool
+ * A long-lived Codex thread or Claude Code session can compact many times
+ * without shortening the canonical transcript. If it is lost, never send the
+ * entire archive to either the agent or the summarizer. Keep a recent suffix of complete tool
  * rounds (half a window) and, before it, the dialogue: the opening request and
  * the newest messages that fit in the other half. The result is at most about
  * one window however long the conversation is, so it always passes the
  * ceiling below.
  */
-export function codexRecoveryInput(
-  messages: ApiMessage[], projectedTokens: number, limit: number | null, model: ModelId,
+export function lostSessionInput(
+  messages: ApiMessage[], projectedTokens: number, limit: number | null, provider: "openai" | "anthropic", model: ModelId,
 ): ApiMessage[] {
-  if (projectedTokens <= replayCeiling(limit) || !messages.some(m => m.providerData?.codex)
+  const ownSession = provider === "openai" ? "codex" : "anthropic";
+  if (!exceedsReplayCeiling(projectedTokens, limit) || !messages.some(m => m.providerData?.[ownSession])
       || hasOpaqueCompactionItem(messages)) return messages;
 
   const half = Math.floor((limit || 160_000) / 2);
   let remaining = half;
   let start = messages.length;
   while (start > 0) {
-    remaining -= estimateContextTokens([messages[start - 1]], "openai");
+    remaining -= estimateContextTokens([messages[start - 1]], provider);
     if (remaining < 0) break;
     start--;
   }
@@ -384,20 +390,20 @@ export function codexRecoveryInput(
 
   const older = messages.slice(0, start);
   const openingIndex = older.findIndex(isRealUserMessage);
-  const opening = openingIndex < 0 ? null : dialogueWithin(older[openingIndex], Math.floor(half / 8));
-  remaining = half - (opening ? estimateContextTokens([opening], "openai") : 0);
+  const opening = openingIndex < 0 ? null : dialogueWithin(older[openingIndex], Math.floor(half / 8), provider);
+  remaining = half - (opening ? estimateContextTokens([opening], provider) : 0);
   const recent: ApiMessage[] = [];
   let index = older.length - 1;
   for (; index > openingIndex; index--) {
-    const dialogue = dialogueWithin(older[index], remaining);
+    const dialogue = dialogueWithin(older[index], remaining, provider);
     if (dialogue) {
       recent.push(dialogue);
-      remaining -= estimateContextTokens([dialogue], "openai");
+      remaining -= estimateContextTokens([dialogue], provider);
     }
     if (remaining < 200) break;
   }
   const notice = createModelVisibleSystemNotice(
-    "The previous Codex thread could not supply its compacted context. Earlier tool calls and results are omitted here"
+    `The previous ${provider === "openai" ? "Codex thread" : "Claude Code session"} could not supply its compacted context. Earlier tool calls and results are omitted here`
     + (index > openingIndex ? ", and so are the older messages between the opening request and the recent ones" : "")
     + ". The full transcript remains available via exo history. Preserve this limitation in the handoff.",
     model, "context_checkpoint",
@@ -410,10 +416,9 @@ export function codexRecoveryInput(
  * Unknown-window models get the same bounded fallback as plaintext summaries.
  */
 export function assertBoundedContextReplay(projectedTokens: number, contextLimit?: number | null): void {
-  const ceiling = replayCeiling(contextLimit);
-  if (!Number.isFinite(projectedTokens) || projectedTokens > ceiling) {
+  if (exceedsReplayCeiling(projectedTokens, contextLimit)) {
     throw new Error(
-      `Refusing oversized context replay/compaction (${projectedTokens} estimated tokens; safety limit ${ceiling}). `
+      `Refusing oversized context replay/compaction (${projectedTokens} estimated tokens; safety limit ${replayCeiling(contextLimit)}). `
       + "No archive will be submitted or automatically re-summarized. Restore a bounded checkpoint, then /replay.",
     );
   }
