@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -470,7 +470,11 @@ describe("Antigravity process", () => {
   });
 
   test("a prompt sent right after a cancel (a steer) is not stopped by that cancel's grace timer", async () => {
-    setGeminiPromptWatchForTest({ cancelGraceMs: 40 });
+    // Rung by hand: a busy machine may take longer over a cancel than any short grace.
+    const cancelGraceMs = 54_321;
+    setGeminiPromptWatchForTest({ cancelGraceMs });
+    const timers = spyOn(globalThis, "setTimeout");
+    const graceTimers = () => timers.mock.calls.filter(([, ms]) => ms === cancelGraceMs).map(([ring]) => ring as () => void);
     const proc = openGeminiProcess("c4b", key(), "sys", []);
     await proc.initialize();
     await proc.openSession(null);
@@ -482,11 +486,13 @@ describe("Antigravity process", () => {
     const second = new AbortController();
     const steered = proc.prompt(createGeminiStreamState(callbacks(), cwd(), proc.sessionId!), [{ type: "text", text: "slow" }], undefined, second.signal);
     await until(() => proc.busy);
-    await Bun.sleep(120);
+    expect(graceTimers()).toHaveLength(1);
+    graceTimers()[0]!();
     expect(proc.closed).toBe(false);
     second.abort();
     await expect(steered).rejects.toThrow();
     expect(proc.closed).toBe(false);
+    timers.mockRestore();
   });
 
   test("a prompt the plan refuses keeps what ran with a resume point, and throws the limit with its reset", async () => {
