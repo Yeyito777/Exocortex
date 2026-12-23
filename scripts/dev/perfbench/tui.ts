@@ -290,6 +290,7 @@ await group("views", async () => { for (const [name, set] of [["typical", typica
   }
   for (const [view, list] of Object.entries(times)) put(`${view} · press to frame ms`, list);
 } });
+const inPrompt = (text: string) => (screen: TerminalScreen) => screen.plainRows().slice(-24).some(row => row.slice(28).includes(text));
 /** Type at the prompt's end, timing each character to the frame that shows it. */
 const typing = async (name: string, n: number, paceMs: number) => {
   const times: number[] = []; let text = " ";
@@ -297,15 +298,19 @@ const typing = async (name: string, n: number, paceMs: number) => {
   await cpuOf(name, n, async () => {
     for (let i = 0; i < n; i++) {
       const next = performance.now() + paceMs;
-      text += i % 6 === 5 ? " " : "abcdefghij"[(i * 7) % 10]!;
+      // Five-letter words that never repeat: only the frame with this key can show the tail.
+      text += i % 6 === 5 ? " " : "abcdefghij"[Number(String((12_345 + Math.floor(i / 6) * 7_919) % 100_000).padStart(5, "0")[i % 6])]!;
       const tail = text.slice(-18).trim();
       const pressed = tui.write(text.at(-1)!);
-      if (!text.endsWith(" ")) times.push(await tui.until(screen => screen.plainRows().slice(-24).some(row => row.slice(28).includes(tail)), 5_000, `"${tail}" in the prompt`) - pressed);
+      if (i > 5 && !text.endsWith(" ")) times.push(await tui.until(inPrompt(tail), 5_000, `"${tail}" in the prompt`) - pressed);
+      if (times.at(-1)! < 0) throw new Error(`"${tail}" was in the prompt before its key`);
       await Bun.sleep(Math.max(0, next - performance.now()));
     }
   });
   put(`${name} · key to glyph ms`, times);
-  tui.write("\x7f".repeat(n + 1)); await Bun.sleep(300);
+  // Gone again before the next case types the same letters.
+  const typed = text.slice(1, 19).trim();
+  tui.write("\x7f".repeat(n + 1)); await tui.until(screen => !inPrompt(typed)(screen), 10_000, "an empty prompt");
 };
 /** What drawing costs while something streams, with nobody typing. */
 const watching = async (name: string, ms: number) => {
@@ -321,10 +326,10 @@ await group("type", async () => {
   tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
   await typing("type", 80, 60);
   const long = Array.from({ length: 300 }, (_, i) => `line ${i}: ${WORDS.slice(0, 12 + i % 9).join(" ")}`).join("\n");
-  tui.write(`\x1b[200~${long}\x1b[201~`); await tui.quiet(300);
+  tui.write(`\x1b[200~${long}\n\x1b[201~`); await tui.quiet(300);
   await typing("type in a 300-line prompt", 80, 60);
   dump(tui, "long prompt");
-  tui.write("\x1b"); await Bun.sleep(100); tui.write("ggdGi"); await tui.quiet(300);
+  tui.write("\x1b"); await Bun.sleep(100); tui.write("Vggdi"); await tui.quiet(300);
   const { sent, done } = say(live!, "talk 1500"); await sent; await Bun.sleep(1500);
   await typing("type while a reply streams", 60, 60);
   await watching("a reply streams", 4_000);
