@@ -92,6 +92,13 @@ conversation_switch {convId, input, copy, paintMs, messages}`, `copy` being
 what painted it: `current` or `stale` copy, one `prefetched` after the click,
 `none` (the answer) or `local`.
 
+**Rows on screen.** With the recent copies fresh and nothing being fetched,
+the other conversations on the sidebar's screen get copies too: missing ones,
+and stale ones whose turn has ended. One at a time, 500 ms apart, unwatched,
+each once per revision. They count as last used a day ago, so chats opened
+since outlive them. On the owner's Mac 23 of 29 logged slow switches had no
+copy when they were clicked (Dec 23).
+
 **Pushes** (`history-push`, protocol `HistoryPushEvent`). Every open and peek
 asks with `watch`: the daemon then keeps a record of the copy it sent that
 connection (its page, backfill and live blocks, by hash; the 16 most recently

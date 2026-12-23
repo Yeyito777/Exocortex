@@ -224,6 +224,64 @@ describe("view cache session", () => {
     expect(loads()).toHaveLength(2);
   });
 
+  test("while idle, fetches copies of the sidebar rows on screen: missing or stale ones, one at a time, once each", async () => {
+    const store = new ViewCacheStore(tempDir());
+    const cache = new ViewCache(store, 1, 5);
+    const sent: Command[] = [];
+    const landed: string[] = [];
+    const streaming = new Set(["running"]);
+    let onScreen = ["open", "kept", "stale", "running", "new", "huge", "gone"];
+    cache.setContext(() => ({
+      openConvId: "open",
+      request: () => ({ turns: 5, viewport: { rows: 40, cols: 100, folded: true }, backfillTurns: 0 }),
+      summary: id => id === "gone" ? null : { streaming: streaming.has(id) },
+      onScreen: () => onScreen,
+      prefetched: id => landed.push(id),
+    }));
+    // Opened after the ones below, so it stays ahead of them. "stale" and "running" are outside the 12 kept fresh.
+    for (let i = 0; i < 12; i++) store.put(view(`recent${i}`, "e.1"), Date.now() - i);
+    store.put(view("kept", "e.1"), 3);
+    store.put(view("stale", "e.1"), 2);
+    store.put(view("running", "e.1"), 1);
+    cache.connected(command => { sent.push(command); cache.sent(command); });
+    const ask = sent[0] as Extract<Command, { type: "get_history_revisions" }>;
+    cache.receive({ type: "history_revisions", reqId: ask.reqId, revs: {
+      ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`recent${i}`, "e.1"])), kept: "e.1", stale: "e.2", running: "e.2",
+    } });
+    const loads = () => sent.filter(command => command.type === "load_conversation") as Array<Extract<Command, { type: "load_conversation" }>>;
+    const answer = (index: number, rev: string, entries = [entry("fetched")]) => {
+      const load = loads()[index]!;
+      return cache.receive(loaded(load.convId, load.reqId!, rev, entries));
+    };
+    await until(() => loads().length === 1);
+    expect(loads()[0]).toMatchObject({ convId: "stale", peek: true });
+    expect(loads()[0]).not.toHaveProperty("watch");
+    cache.poke();
+    await Bun.sleep(10);
+    expect(loads()).toHaveLength(1);
+    expect(answer(0, "e.2")).toBe(true);
+    // A running turn's copy stays as it is, and one just fetched is not one just opened.
+    await until(() => loads().length === 2);
+    expect(loads()[1]!.convId).toBe("new");
+    expect(answer(1, "e.5")).toBe(true);
+    expect(cache.isCurrent(cache.view("new", true)!)).toBe(true);
+    expect(store.ids().slice(0, 13)).toEqual([...Array.from({ length: 12 }, (_, i) => `recent${i}`), "new"]);
+    await until(() => loads().length === 3);
+    expect(loads()[2]!.convId).toBe("huge");
+    answer(2, "e.9", [entry("x", 9 * 1024 * 1024)]);
+    expect(store.has("huge")).toBe(false);
+    cache.poke();
+    await Bun.sleep(10);
+    expect(loads()).toHaveLength(3);
+    expect(landed).toEqual(["stale", "new"]);
+    // Its turn ended: now it is fetched.
+    streaming.clear();
+    onScreen = ["running"];
+    cache.poke();
+    await until(() => loads().length === 4);
+    expect(loads()[3]!.convId).toBe("running");
+  });
+
   test("an older daemon gets no peeks and its copies are never current", async () => {
     const { cache, store, sent, send } = session();
     store.put(view("a", null));

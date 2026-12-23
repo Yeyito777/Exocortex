@@ -10,7 +10,8 @@
  * a changed page, live text as it streams, a few times a second at most);
  * other stale ones in the working set (the most recently opened) are
  * refreshed in the background with peeks, which fetch only what changed
- * (cached entry hashes, see history-cache.ts). A copy is only ever a first
+ * (cached entry hashes, see history-cache.ts). With those done, copies of the
+ * other sidebar rows on screen are fetched, slowly, one at a time. A copy is only ever a first
  * paint: the open still asks the daemon, and its answer replaces whatever
  * differs.
  */
@@ -393,6 +394,8 @@ export interface ViewCacheContext {
   request(convId: string): Pick<LoadCommand, "turns" | "viewport"> & { backfillTurns: number };
   /** The sidebar's summary flags; a conversation it does not list is not refreshed. */
   summary(convId: string): { streaming: boolean } | null;
+  /** The conversations of the sidebar rows on screen, top first: any of them may be clicked next. */
+  onScreen?(): string[];
   /** A copy fetched for the sidebar selection was kept: its open, if already waiting, can paint it. */
   prefetched?(convId: string): void;
 }
@@ -403,6 +406,10 @@ const PEEK_CONCURRENCY = 2;
 const WARM_SET = 12;
 /** Most recently opened conversations read into memory at the start, so opening one reads no file. */
 const READ_AHEAD = 32;
+/** Pause between two copies fetched for sidebar rows on screen: each is a load for the daemon. */
+const ON_SCREEN_DELAY_MS = 500;
+/** A copy fetched for a row nobody clicked yet counts as last used this long ago: chats opened since outlive it. */
+const ON_SCREEN_AGE_MS = 24 * 60 * 60 * 1000;
 /** Changes are refreshed this long after the last one, so a burst costs one fetch. */
 const REFRESH_DELAY_MS = 1_500;
 /** A peek unanswered this long (its answer was dropped) no longer holds its conversation back. */
@@ -450,7 +457,9 @@ export class ViewCache {
   /** A load's answer waiting for its backfill page, by the backfill's reqId. */
   private awaitingBackfill = new Map<string, { loadReqId: string; view: CachedView; copySeq: number | undefined }>();
   /** Peeks in flight: conversation → request id and when it was sent. */
-  private peeks = new Map<string, { reqId: string; at: number }>();
+  private peeks = new Map<string, { reqId: string; at: number; onScreen?: boolean }>();
+  /** Copies fetched for rows on screen, by the revision then known: one too big to keep is not fetched again and again. */
+  private onScreenFetched = new Map<string, string | undefined>();
   /** Copies the daemon keeps current on this connection, by the number of the stored copy. */
   private copySeqs = new Map<string, number>();
   /** Copies whose pushes could not be applied: peeked again. */
@@ -512,6 +521,7 @@ export class ViewCache {
     this.awaitingPush.clear();
     for (const peek of this.peeks.values()) this.loads.delete(peek.reqId);
     this.peeks.clear();
+    this.onScreenFetched.clear();
     this.prefetching = null;
     this.send = null;
     if (this.timer) clearTimeout(this.timer);
@@ -523,14 +533,14 @@ export class ViewCache {
    * keyboard on it). A conversation with no copy to paint is fetched now, so
    * clicking it paints at once instead of a round trip later: a copy-less
    * open shows an empty chat until its answer. One at a time; the newest
-   * selection waits for the one in flight. Not watched: the daemon keeps 16
-   * copies current per connection, and the opened ones need those slots.
+   * selection waits for the one in flight.
    */
   selected(convId: string | null): void {
     if (!this.ahead || convId === this.prefetchWanted) return;
     this.prefetchWanted = convId;
     if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.prefetchTimer = null;
+    this.schedule();
     if (!convId) return;
     this.prefetchTimer = setTimeout(() => {
       this.prefetchTimer = null;
@@ -547,9 +557,14 @@ export class ViewCache {
     if (convId === context.openConvId || this.peeks.has(convId) || !context.summary(convId)) return;
     const request = context.request(convId);
     if (this.view(convId, request.viewport?.folded === true)) return;
-    const { watch: _watch, ...command } = this.peekCommand(convId, request);
     this.prefetching = convId;
-    this.peeks.set(convId, { reqId: command.reqId!, at: Date.now() });
+    this.fetchUnwatched(convId, request, send);
+  }
+
+  /** Not watched: the daemon keeps 16 copies current per connection, and the opened ones need those slots. */
+  private fetchUnwatched(convId: string, request: ReturnType<ViewCacheContext["request"]>, send: (command: Command) => void, onScreen = false): void {
+    const { watch: _watch, ...command } = this.peekCommand(convId, request);
+    this.peeks.set(convId, { reqId: command.reqId!, at: Date.now(), onScreen });
     send(command);
   }
 
@@ -837,33 +852,36 @@ export class ViewCache {
   }
 
   private keep(view: CachedView, load: TrackedLoad | undefined, copySeq: number | undefined): void {
+    const onScreen = load?.peek === true && this.peeks.get(view.convId)?.onScreen === true;
     // The click beat its prefetch: the open's answer, kept since, is newer and watched.
-    if (load?.peek && this.prefetching === view.convId && this.copySeqs.has(view.convId)) return;
+    if (load?.peek && (onScreen || this.prefetching === view.convId) && this.copySeqs.has(view.convId)) return;
     // A refresh is not a use: it must not keep a conversation nobody opens.
     // A prefetch is about to be one: kept as used, or a full cache would drop it at once.
-    const usedAt = load?.peek && this.prefetching !== view.convId ? 0 : Date.now();
+    const usedAt = !load?.peek || this.prefetching === view.convId ? Date.now() : onScreen ? Date.now() - ON_SCREEN_AGE_MS : 0;
     const kept = this.store.put(view, usedAt);
     if (kept && copySeq !== undefined) this.copySeqs.set(view.convId, copySeq);
     else this.copySeqs.delete(view.convId);
     if (kept) this.forced.delete(view.convId);
+    else if (onScreen) this.onScreenFetched.set(view.convId, view.rev ?? undefined);
   }
 
   private peekDone(convId: string): void {
+    const onScreen = this.peeks.get(convId)?.onScreen === true;
     this.peeks.delete(convId);
+    if ((onScreen || this.prefetching === convId) && this.store.has(convId)) this.context?.().prefetched?.(convId);
     if (this.prefetching === convId) {
       this.prefetching = null;
-      if (this.store.has(convId)) this.context?.().prefetched?.(convId);
       this.prefetch();
     }
-    this.schedule();
+    this.schedule(onScreen ? Math.min(ON_SCREEN_DELAY_MS, this.refreshDelayMs) : this.refreshDelayMs);
   }
 
-  private schedule(): void {
+  private schedule(delayMs = this.refreshDelayMs): void {
     if (!this.ahead || this.timer || !this.send || this.supported !== true) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.refresh();
-    }, this.refreshDelayMs);
+    }, delayMs);
     this.timer.unref?.();
   }
 
@@ -877,7 +895,7 @@ export class ViewCache {
     return latest !== undefined && latest !== this.store.rev(convId);
   }
 
-  /** Peek the stale views of the working set, a few at a time. */
+  /** Peek the stale views of the working set, a few at a time; with none left, fetch a row on screen. */
   private refresh(): void {
     const send = this.send;
     const context = this.context?.();
@@ -898,6 +916,21 @@ export class ViewCache {
       const command = this.peekCommand(convId, context.request(convId));
       this.peeks.set(convId, { reqId: command.reqId!, at: now });
       send(command);
+    }
+    if (this.peeks.size === 0) this.fetchOnScreen(context, send);
+  }
+
+  /** One sidebar row on screen whose copy is missing or stale, so whichever is clicked next paints at once. */
+  private fetchOnScreen(context: ViewCacheContext, send: (command: Command) => void): void {
+    for (const convId of context.onScreen?.() ?? []) {
+      const summary = convId === context.openConvId ? null : context.summary(convId);
+      if (!summary) continue;
+      const latest = this.latest.get(convId);
+      if (this.onScreenFetched.has(convId) && this.onScreenFetched.get(convId) === latest) continue;
+      // A running turn's copy is out of date again at once: having one is enough, until the turn ends.
+      if (this.store.has(convId) && (summary.streaming || latest === undefined || latest === this.store.rev(convId))) continue;
+      this.onScreenFetched.set(convId, latest);
+      return this.fetchUnwatched(convId, context.request(convId), send, true);
     }
   }
 }
