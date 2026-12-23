@@ -1,5 +1,6 @@
 import type { Conversation, StoredMessage } from "./messages";
 import type { PersistedUnwindReceipt } from "./json-persistence";
+import type { ArrivedMessages } from "./chat-writes";
 
 export interface ConversationLoadResult {
   conversation: Conversation;
@@ -19,6 +20,8 @@ export interface ConversationLoadResult {
     sparse?: import("./conversation-window").ArchiveWindow["sparse"];
   };
   hashes: Array<[number, string]>;
+  /** Of the conversation's messages, when they came from a worker. */
+  arrived?: ArrivedMessages;
   loadDiagnostics?: { cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number };
   readRevision?: string;
 }
@@ -40,7 +43,12 @@ export type ConversationLoadRequest =
   | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;
       /** Tail messages from `from` on, or all of them. */
       tail: StoredMessage[]; from?: ArchiveHashCursor }
+  /** A piece of a load's rows was taken: send another. */
+  | { type: "more"; requestId: number }
   | { type: "release"; handle: string };
+
+/** A load's rows come ahead of its result, in pieces that hold the main thread for about a millisecond each. */
+export interface ConversationLoadPiece { requestId: number; piece: { messages: StoredMessage[]; hashes: Array<[number, string]> } }
 
 export type ConversationLoadResponse =
   | { requestId: number; instructions: ConversationInstructionsRead | null; result?: never; hashes?: never; error?: never }

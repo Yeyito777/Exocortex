@@ -17,7 +17,10 @@ import { jobMethods } from "./freeze-monitor";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
 import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
+import { writeStateAfter } from "./disk-queue";
 import { splitStoredDisplay } from "./display-splitting";
+import { ConversationWriter } from "./conversation-writer";
+import type { WriterConversationStore } from "./writer-conversation-store";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
 
 export type {
@@ -79,17 +82,56 @@ export async function prepareConversationStoreSchema(path = sqliteConversationSt
   } finally { worker.terminate(); }
 }
 
+/** Given by conversations.ts, which owns what a refused save leaves in memory. */
+export interface SaveEvents {
+  /** Stored. */
+  saved(id: string): void;
+  /** Not stored: memory alone has what changed since the last save that was. */
+  failed(conv: Conversation, error: Error): void;
+}
+/** `sqlite`, when a worker makes its writes. */
+let written: WriterConversationStore | null = null;
+
+/**
+ * The daemon only, before anything opens the store: make its writes in a
+ * worker (conversation-writer.ts). Without it they are made on this thread.
+ */
+export async function startConversationWriter(events: SaveEvents, options: { createWorker?: () => Worker; restartMs?: number } = {}): Promise<void> {
+  if (backend !== "sqlite") return;
+  if (sqlite) throw new Error("The conversation store is already open");
+  const writer = new ConversationWriter({ path: sqliteConversationStorePath(), ...options });
+  // Not at the top: this module is part of what the class it extends imports.
+  const [{ WriterConversationStore }] = await Promise.all([import("./writer-conversation-store"), writer.ready()]);
+  sqlite = written = new WriterConversationStore(writer, events);
+  writeStateAfter(writer);
+  checkLegacyImport(sqlite);
+}
+
+/** Resolves once what this conversation last saved is stored, and rejects when it was refused. */
+export function saved(id: string): Promise<void> {
+  return written?.saved(id) ?? Promise.resolve();
+}
+
+/** Whether a save of this conversation is under way, so that reading it would wait. */
+export function saving(id: string): boolean {
+  return written?.saving(id) ?? false;
+}
+
+/** Tests: block until everything saved so far is stored. */
+export function settleSaves(): void { written?.writer.settle(); }
+
 function store(): SqliteConversationStore {
   if (backend !== "sqlite") throw new Error("SQLite conversation store is not selected");
-  if (!sqlite) {
-    sqlite = jobMethods("store", new SqliteConversationStore());
-    const report = sqlite.importLegacyIfNeeded();
-    if (report.status === "incomplete") {
-      const detail = report.skipped.slice(0, 5).map((item) => `${item.id}: ${item.error}`).join("; ");
-      throw new Error(`SQLite legacy import incomplete (${report.skipped.length} error(s)): ${detail}`);
-    }
-  }
+  if (!sqlite) checkLegacyImport(sqlite = jobMethods("store", new SqliteConversationStore()));
   return sqlite;
+}
+
+function checkLegacyImport(sqlite: SqliteConversationStore): void {
+  const report = sqlite.importLegacyIfNeeded();
+  if (report.status === "incomplete") {
+    const detail = report.skipped.slice(0, 5).map((item) => `${item.id}: ${item.error}`).join("; ");
+    throw new Error(`SQLite legacy import incomplete (${report.skipped.length} error(s)): ${detail}`);
+  }
 }
 
 export function conversationPersistenceBackend(): ConversationPersistenceBackend {
@@ -168,9 +210,18 @@ export function startBackgroundCheckpoints(): void {
   checkpointer = new WalCheckpointer({ path: target.path, onActive: active => target.setBackgroundCheckpoints(active) });
 }
 
-export async function stopBackgroundCheckpoints(): Promise<void> {
+/** Store everything handed over so far, then close the database. */
+export async function stopConversationPersistence(): Promise<void> {
+  stopDisplaySplitting?.();
+  stopDisplaySplitting = null;
+  const writer = written?.writer;
+  await writer?.settled();
   await checkpointer?.stop();
   checkpointer = null;
+  closeConversationPersistence();
+  // Last, as closing the last connection cleans up the log.
+  await writer?.stop();
+  writeStateAfter(null);
 }
 
 let stopDisplaySplitting: (() => void) | null = null;
@@ -178,14 +229,14 @@ let stopDisplaySplitting: (() => void) | null = null;
 /** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
 export function startDisplaySplitting(): void {
   if (backend !== "sqlite" || stopDisplaySplitting || !store().unsplitConversations().length) return;
-  stopDisplaySplitting = splitStoredDisplay(store());
+  stopDisplaySplitting = splitStoredDisplay(store(), undefined, written?.later);
 }
 
 export function closeConversationPersistence(): void {
   stopDisplaySplitting?.();
   stopDisplaySplitting = null;
   sqlite?.close();
-  sqlite = null;
+  sqlite = written = null;
 }
 
 export function getConversationFileStat(id: string): { fileSize: number; fileMtimeMs: number } {

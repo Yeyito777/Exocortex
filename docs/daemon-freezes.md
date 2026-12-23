@@ -20,6 +20,11 @@ costs 0.15 µs. Only its synchronous part counts, up to the first `await`;
 `mark("where")` names points in a long async function instead. Every call into
 the SQLite store is already a job (`store appendMessages`).
 
+The database is written in a worker
+([design](./sqlite-conversation-store/design.md#connection-and-transaction-model)).
+Where the main thread still waits for it, the job is `save: X` (a write that
+blocks) or `wait for save: X` (a read behind one).
+
 Starting a process stops the thread that starts it until the program is loaded
 from disk (Bun uses `vfork`). Commands whose output is only collected go through
 `runCommand` (`daemon/src/commands.ts`), which starts them in a worker. Others

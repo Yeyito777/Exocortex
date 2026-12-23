@@ -5,13 +5,20 @@ import { join } from "node:path";
 import { conversationsDir, dataDir, trashDir } from "@exocortex/shared/paths";
 import type { ConversationRepository } from "./conversation-repository";
 import { JsonConversationRepository } from "./json-conversation-repository";
+import { ConversationWriter } from "./conversation-writer";
+import { WriterConversationStore } from "./writer-conversation-store";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { createConversation, type Conversation } from "./messages";
 
+/** "writer": the daemon's store, whose writes are made in a worker. */
+type Backend = "json" | "sqlite" | "writer";
+
 interface Harness {
-  name: "json" | "sqlite";
+  name: Backend;
   repository: ConversationRepository;
   reopen(): ConversationRepository;
+  /** Saves that were refused after the call had returned. */
+  refused?(): Error[];
   cleanup(): void;
 }
 
@@ -20,7 +27,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
-function harness(name: "json" | "sqlite", id: string): Harness {
+function harness(name: Backend, id: string): Harness {
   if (name === "sqlite") {
     const root = mkdtempSync(join(tmpdir(), "exocortex-sqlite-contract-"));
     const path = join(root, "store.sqlite3");
@@ -40,6 +47,31 @@ function harness(name: "json" | "sqlite", id: string): Harness {
     };
     cleanups.push(() => value.cleanup());
     return value;
+  }
+
+  if (name === "writer") {
+    const root = mkdtempSync(join(tmpdir(), "exocortex-writer-contract-"));
+    const open = () => {
+      const writer = new ConversationWriter({ path: join(root, "store.sqlite3") });
+      writer.call("sqliteVersion", []); // the database exists from here on
+      return new WriterConversationStore(writer, { saved() {}, failed(_conv, error) { refused.push(error); } });
+    };
+    const refused: Error[] = [];
+    let current = open();
+    const close = () => {
+      current.writer.settle();
+      current.close();
+      current.writer.call("close", []);
+      void current.writer.stop();
+    };
+    cleanups.push(() => { close(); rmSync(root, { recursive: true, force: true }); });
+    return {
+      name,
+      get repository() { return current; },
+      reopen() { close(); current = open(); return current; },
+      refused() { current.writer.settle(); return refused.splice(0); },
+      cleanup() {},
+    };
   }
 
   let current = new JsonConversationRepository();
@@ -75,7 +107,7 @@ function fixture(id: string): Conversation {
   return conv;
 }
 
-for (const backend of ["json", "sqlite"] as const) {
+for (const backend of ["json", "sqlite", "writer"] as const) {
   describe(`${backend} conversation repository contract`, () => {
     test("persists metadata, ordered messages, and restart reads", () => {
       const id = `contract-${backend}-roundtrip-${Date.now()}`;

@@ -11,6 +11,9 @@ runs side by side.
   scripted fake model. A copied chat can never act on anything. Keep it that way.
 - "other clients wait" is the round trip of a ping sent every 5 ms from another
   thread while the group runs: how long the daemon was unavailable to anyone.
+- In the turn group, "a tool call to the next request" is the daemon's own cost
+  of a round (the tool's process included). "Overhead per round" also counts how
+  late the fake model's 40 short sleeps ran, so it follows the machine's load.
 - `STALLS=1` also runs `scripts/dev/stall-watch.py`, which says what each freeze
   was made of (running, waiting for a CPU, blocked on disk); it works on any
   daemon or TUI PID. `PROF=1` writes a CPU profile (LABEL.prof.md). `KEEP=1`
@@ -22,6 +25,8 @@ runs side by side.
 - `FIXTURE=~/.cache/exo-perf/fixture-v16.sqlite3` is the fixture with its display
   entries already split. On the other one, a newer daemon splits them during the
   run, from 10 s after its start.
+- `INLINE=1` writes the database on the daemon's main thread
+  (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
   duration (LABEL.strace; times are longer than normal under strace).
 - `PRELOAD=file.ts` loads a script into the daemon first, e.g. to count calls.

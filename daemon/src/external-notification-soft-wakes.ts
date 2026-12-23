@@ -8,8 +8,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type {
   ExternalNotificationJsonValue,
@@ -22,6 +22,7 @@ import {
   listExternalNotificationSubscriptions,
   setExternalNotificationRoutesChangedListener,
 } from "./external-notifications";
+import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 import { evaluateToolCallSafety, formatSafetyBlock } from "./safety";
 import { executeBashBackgroundable } from "./tools/bash";
@@ -147,6 +148,7 @@ function ensureLoaded(): void {
   pending.clear();
   nextSequence = 1;
   const path = externalNotificationSoftWakesPath();
+  flushDiskSync(path);
   if (!existsSync(path)) return;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<SoftWakeStateFile>;
@@ -164,39 +166,29 @@ function ensureLoaded(): void {
   }
 }
 
-function persist(): void {
-  ensureLoaded();
+function fileContent(): string {
   if (persistenceFailureForTest) throw persistenceFailureForTest;
-  const path = externalNotificationSoftWakesPath();
-  if (pending.size === 0) {
-    try {
-      unlinkSync(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    return;
-  }
-  mkdirSync(dirname(path), { recursive: true });
   const file: SoftWakeStateFile = {
     version: STATE_VERSION,
     updatedAt: Date.now(),
     nextSequence,
     pending: [...pending.values()],
   };
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  return JSON.stringify(file, null, 2) + "\n";
 }
 
-function mutatePendingDurably<T>(mutation: () => T): T {
-  const snapshot = new Map(pending);
+/** Resolves once `occurrence`, or that it is over, is stored. When it cannot be, `pending` is as before. */
+async function store(occurrence: PendingExternalNotificationSoftWake, over = false): Promise<void> {
+  ensureLoaded();
+  const path = externalNotificationSoftWakesPath(), before = pending.get(occurrence.id);
+  if (over) pending.delete(occurrence.id); else pending.set(occurrence.id, occurrence);
   try {
-    const result = mutation();
-    persist();
-    return result;
+    if (persistenceFailureForTest) throw persistenceFailureForTest;
+    if (pending.size) writeFileSoon(path, fileContent, { mode: 0o600 });
+    else removeFileSoon(path);
+    await diskSettled(path);
   } catch (error) {
-    pending.clear();
-    for (const [id, occurrence] of snapshot) pending.set(id, occurrence);
+    if (before) pending.set(occurrence.id, before); else pending.delete(occurrence.id);
     throw error;
   }
 }
@@ -206,10 +198,11 @@ function occurrenceId(subscriptionId: string, eventId: string): string {
   return `external-soft:${subscriptionId}:${eventHash}`;
 }
 
-export function enqueueExternalNotificationSoftWake(
+/** Resolves once it is stored. */
+export async function enqueueExternalNotificationSoftWake(
   subscription: ExternalNotificationSubscription,
   event: ExternalNotificationEvent,
-): { occurrenceId: string; duplicate: boolean } {
+): Promise<{ occurrenceId: string; duplicate: boolean }> {
   ensureLoaded();
   if (subscription.delivery !== "soft" || !subscription.softWake) {
     throw new Error(`External notification subscription ${subscription.id} is not a command soft-wake`);
@@ -217,6 +210,8 @@ export function enqueueExternalNotificationSoftWake(
   const id = occurrenceId(subscription.id, event.eventId);
   if (pending.has(id) || active.has(id)) {
     schedulePump();
+    // The first copy may be on its way to the disk still.
+    await diskSettled(externalNotificationSoftWakesPath());
     return { occurrenceId: id, duplicate: true };
   }
 
@@ -245,7 +240,7 @@ export function enqueueExternalNotificationSoftWake(
     throw new Error(`External notification soft-wake backlog exceeds ${MAX_PENDING_STATE_BYTES} bytes`);
   }
 
-  mutatePendingDurably(() => pending.set(id, occurrence));
+  await store(occurrence);
   schedulePump();
   return { occurrenceId: id, duplicate: false };
 }
@@ -270,13 +265,9 @@ function reconcileRoutes(): void {
   // durable cleanup cannot currently be committed; the retained record will be
   // reconciled again without re-running its command.
   for (const occurrence of revoked) active.get(occurrence.id)?.abort("External notification subscription was revoked");
-  try {
-    mutatePendingDurably(() => {
-      for (const occurrence of revoked) pending.delete(occurrence.id);
-    });
-  } catch (error) {
+  void Promise.all(revoked.map(occurrence => store(occurrence, true))).catch(error => {
     log("error", `external notification soft wakes: could not persist route revocation: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  });
 }
 
 function commandInput(occurrence: PendingExternalNotificationSoftWake): string {
@@ -362,7 +353,7 @@ function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake): void 
 async function executeOccurrence(occurrence: PendingExternalNotificationSoftWake, controller: AbortController): Promise<void> {
   try {
     if (!routeCanRun(occurrence) || !convStore.getSummary(occurrence.convId)) {
-      mutatePendingDurably(() => pending.delete(occurrence.id));
+      await store(occurrence, true);
       log("info", `external notification soft wake ${occurrence.id} dropped because its route no longer exists`);
       return;
     }
@@ -415,12 +406,12 @@ async function executeOccurrence(occurrence: PendingExternalNotificationSoftWake
       occurrence.commandResult = { failed, ...(selected ? { selected: true } : {}), output };
       delete occurrence.retryAt;
       delete occurrence.attempts;
-      mutatePendingDurably(() => pending.set(occurrence.id, occurrence));
+      await store(occurrence);
     }
 
     if (controller.signal.aborted || !started) return;
     if (routeCanRun(occurrence)) enqueueHardWake(occurrence);
-    mutatePendingDurably(() => pending.delete(occurrence.id));
+    await store(occurrence, true);
     log(
       failed ? "warn" : "info",
       `external notification soft wake ${occurrence.id} ${selected ? "selected the event" : failed ? "failed" : "completed"}`,
@@ -431,7 +422,7 @@ async function executeOccurrence(occurrence: PendingExternalNotificationSoftWake
     occurrence.retryAt = Date.now() + Math.min(backoff, MAX_RETRY_DELAY_MS);
     let persistenceError: unknown;
     try {
-      mutatePendingDurably(() => pending.set(occurrence.id, occurrence));
+      await store(occurrence);
     } catch (retryError) {
       // Keep the occurrence live in memory and retry. The original durable
       // record remains authoritative if the daemon exits before storage heals.
@@ -535,7 +526,8 @@ export function resetExternalNotificationSoftWakesForTest(): void {
   pumpQueued = false;
   persistenceFailureForTest = null;
   nextSequence = 1;
-  try { unlinkSync(externalNotificationSoftWakesPath()); } catch { /* absent */ }
+  removeFileSoon(externalNotificationSoftWakesPath());
+  flushDiskSync(externalNotificationSoftWakesPath());
 }
 
 export function reloadExternalNotificationSoftWakesForTest(): void {
@@ -549,9 +541,7 @@ export function reloadExternalNotificationSoftWakesForTest(): void {
 }
 
 export function retryExternalNotificationSoftWakesNowForTest(): void {
-  mutatePendingDurably(() => {
-    for (const occurrence of pending.values()) delete occurrence.retryAt;
-  });
+  for (const occurrence of pending.values()) delete occurrence.retryAt;
   schedulePump();
 }
 

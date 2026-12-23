@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type {
   ExternalIntegrationSummary,
@@ -13,6 +13,7 @@ import type {
   ExternalNotificationSubscription,
 } from "@exocortex/shared/protocol";
 import { onConversationRemoved } from "./conversation-lifecycle";
+import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
 // Keep the additive soft-wake fields on v1 so an older daemon can still load
@@ -215,6 +216,7 @@ function ensureLoaded(): void {
   subscriptions.clear();
   receipts.clear();
   const path = externalNotificationsPath();
+  flushDiskSync(path);
   if (!existsSync(path)) return;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<Omit<ExternalNotificationsFile, "version">> & { version?: number };
@@ -244,19 +246,10 @@ function ensureLoaded(): void {
   }
 }
 
-function save(): void {
-  ensureLoaded();
+let writeError: unknown = null;
+
+function fileContent(): string {
   if (persistenceFailureForTest) throw persistenceFailureForTest;
-  const path = externalNotificationsPath();
-  if (sources.size === 0 && subscriptions.size === 0) {
-    try {
-      unlinkSync(path);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    return;
-  }
-  mkdirSync(dirname(path), { recursive: true });
   const file: ExternalNotificationsFile = {
     version: FILE_VERSION,
     updatedAt: Date.now(),
@@ -264,9 +257,28 @@ function save(): void {
     subscriptions: [...subscriptions.values()],
     receipts: Object.fromEntries(receipts),
   };
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  return JSON.stringify(file, null, 2) + "\n";
+}
+
+function saveSoon(): void {
+  ensureLoaded();
+  writeError = null;
+  const onError = (error: unknown) => {
+    writeError = error;
+    log("error", `external notifications: could not save: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  if (sources.size === 0 && subscriptions.size === 0) removeFileSoon(externalNotificationsPath(), onError);
+  else writeFileSoon(externalNotificationsPath(), fileContent, { mode: 0o600, onError });
+}
+
+/** Resolves once every change so far is saved, rejects when it could not be. */
+export function externalNotificationsSaved(): Promise<void> { return diskSettled(externalNotificationsPath()); }
+
+/** For routes, which are changed rarely and by hand: a change that cannot be saved is not made. */
+function save(): void {
+  saveSoon();
+  flushDiskSync(externalNotificationsPath());
+  if (writeError) throw writeError;
 }
 
 function mutateRegistryDurably<T>(mutation: () => T): T {
@@ -329,7 +341,8 @@ export function registerExternalNotificationSource(input: {
     ...(input.persistent === true ? { persistent: true } : {}),
   };
   const affected: string[] = [];
-  mutateRegistryDurably(() => {
+  const changed = !previous || previous.label !== label || previous.description !== description || previous.persistent !== source.persistent;
+  const apply = () => {
     sources.set(key, source);
     activeSources.add(key);
     for (const [subscriptionId, subscription] of subscriptions) {
@@ -344,8 +357,12 @@ export function registerExternalNotificationSource(input: {
         });
       }
     }
-  });
-  if (!previous || previous.label !== label || previous.description !== description || previous.persistent !== source.persistent || affected.length > 0) notifyChanged(affected);
+  };
+  // Tools announce their sources again at every start: only the time is new then.
+  if (!changed && ![...subscriptions.values()].some(subscription => subscription.toolName === toolName && subscription.sourceId === id
+      && (subscription.sourceLabel !== label || subscription.sourceDescription !== description))) apply();
+  else mutateRegistryDurably(apply);
+  if (changed || affected.length > 0) notifyChanged(affected);
   return cloneSource(source);
 }
 
@@ -559,13 +576,15 @@ export function hasExternalNotificationReceipt(subscriptionId: string, eventId: 
   return receipts.get(subscriptionId)?.includes(cleanEvent) ?? false;
 }
 
+/** The event has been delivered. Stored once externalNotificationsSaved resolves: answer its publisher after that. */
 export function recordExternalNotificationReceipt(subscriptionId: string, eventId: string): void {
   ensureLoaded();
   if (!subscriptions.has(subscriptionId)) return;
   const cleanEvent = cleanRequired(eventId, "eventId");
   const current = receipts.get(subscriptionId) ?? [];
   if (current.includes(cleanEvent)) return;
-  mutateRegistryDurably(() => receipts.set(subscriptionId, [...current, cleanEvent].slice(-RECEIPTS_PER_SUBSCRIPTION)));
+  receipts.set(subscriptionId, [...current, cleanEvent].slice(-RECEIPTS_PER_SUBSCRIPTION));
+  saveSoon();
 }
 
 export function buildExternalNotificationEnvelope(
@@ -612,7 +631,8 @@ export function resetExternalNotificationsForTest(): void {
   changedListener = null;
   routesChangedListener = null;
   persistenceFailureForTest = null;
-  try { unlinkSync(externalNotificationsPath()); } catch { /* absent */ }
+  removeFileSoon(externalNotificationsPath());
+  flushDiskSync(externalNotificationsPath());
 }
 
 /** Drop in-memory state so the next access reloads the persisted file. */

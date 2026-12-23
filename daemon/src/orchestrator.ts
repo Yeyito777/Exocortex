@@ -484,9 +484,19 @@ async function orchestrateAssistantTurn(
   // could both observe idle, then one would persist/respond while the other
   // falsely completed its detached notification with "Already streaming".
   // Daemon-owned queue/goal successors already carry their existing handoff.
-  if (options.streamChainHandoff === true) {
-    return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options);
-  }
+  const ac = new RetryableStreamAbortController();
+  const run = async (options: AssistantTurnOptions) => {
+    try { return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, options, ac); }
+    catch (error) {
+      // It threw before the part of the turn that ends its job whatever happens.
+      if (convStore.getActiveJob(convId) === ac) {
+        convStore.clearActiveJob(convId, ac);
+        broadcastConversationUpdated(server, convId);
+      }
+      throw error;
+    }
+  };
+  if (options.streamChainHandoff === true) return await run(options);
   const admissionToken = convStore.tryBeginStreamHandoff(convId);
   if (!admissionToken) {
     const message = "Already streaming";
@@ -501,10 +511,7 @@ async function orchestrateAssistantTurn(
     };
   }
   try {
-    return await orchestrateAdmittedAssistantTurn(server, client, reqId, convId, startedAt, ext, {
-      ...options,
-      streamChainHandoff: true,
-    });
+    return await run({ ...options, streamChainHandoff: true });
   } finally {
     // setActiveJob consumes this exact marker. Clear only a reservation that
     // survived failed/cancelled preflight; never erase a newer successor.
@@ -523,6 +530,7 @@ async function orchestrateAdmittedAssistantTurn(
   startedAt: number,
   ext: OrchestrationCallbacks,
   options: AssistantTurnOptions,
+  ac: RetryableStreamAbortController,
 ): Promise<AssistantTurnOutcome> {
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
   let conv;
@@ -789,12 +797,30 @@ async function orchestrateAdmittedAssistantTurn(
     }
   }
 
+  const startJob = () => {
+    // A standalone compaction has no unfinished assistant turn to replay after a
+    // daemon restart. It is still an active job so abort, queueing, and shutdown
+    // can coordinate with it normally.
+    convStore.setActiveJob(convId, ac, startedAt, !manualCompaction);
+    convStore.initStreamingState(convId);
+  };
+
   conv.updatedAt = Date.now();
   if (acceptedUserMessage) {
     if (!convStore.appendMessages(convId, [acceptedUserMessage], { updatedAt: conv.updatedAt })) {
       throw new Error(`Conversation ${convId} disappeared before its user turn could be committed`);
     }
+    // Its turn runs from here on, so that Stop, undo and delete reach it during the wait.
+    if (!blockedByKey) startJob();
+    try { await convStore.saved(convId); }
+    catch (error) {
+      convStore.withdrawUnsaved(convId, [acceptedUserMessage]);
+      throw new Error(`Could not save the message: ${error instanceof Error ? error.message : String(error)}`);
+    }
     options.onUserMessageCommitted?.();
+    if (blockedByKey ? !convStore.hasConversation(convId) : convStore.getActiveJob(convId) !== ac) {
+      return { ...buildErrorOutcome("The conversation was deleted."), aborted: true };
+    }
     // A subagent woken by automated input after its task reported: its reply goes up too.
     if (automation) {
       if (!blockedByKey && !options.replyAwaited) getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
@@ -865,11 +891,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
 
   mark("turn admitted");
-  const ac = new RetryableStreamAbortController();
-  // A standalone compaction has no unfinished assistant turn to replay after a
-  // daemon restart. It is still an active job so abort, queueing, and shutdown
-  // can coordinate with it normally.
-  convStore.setActiveJob(convId, ac, startedAt, !manualCompaction);
+  if (!acceptedUserMessage) startJob();
   // The work timer counts the run: it starts at 0 when the conversation goes
   // from idle to working, and turns the chain hands off to (queued messages,
   // goal continuations) keep it.
@@ -882,7 +904,6 @@ async function orchestrateAdmittedAssistantTurn(
   // Set when a turn of the run went to API credits instead of the subscription; shown in its metadata.
   let billing: MessageBilling | undefined;
   convStore.setStreamingWorkTimerStartedAt(convId, workTimerStartedAt);
-  convStore.initStreamingState(convId);
   convStore.setStreamingCommittedMessageCount(convId, storedMessageCount(conv.messages));
   if (!manualCompaction) convStore.setStreamingTurn(convId, String(turnPromptStartedAt ?? ""), turnShownBefore);
 
@@ -1348,6 +1369,17 @@ async function orchestrateAdmittedAssistantTurn(
   /** Blocks that survived persistence on abort/error — sent to TUI so it can trim display. */
   let abortPersistedBlocks: import("./messages").Block[] | undefined;
   let outcome: AssistantTurnOutcome | undefined;
+  const turnIsCurrent = () => convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac);
+  /** message_complete is out: the next prompt may come at once, so the conversation is freed without waiting for the disk. */
+  let announced = false;
+  /** Everything the turn left is stored before anyone is told that it ended. */
+  const saveTurn = async () => {
+    if (!turnIsCurrent()) return;
+    convStore.markDirty(convId);
+    convStore.flush(convId);
+    // A refused save is kept in memory and tried again (conversations.ts).
+    await convStore.saved(convId).catch(() => {});
+  };
   let streamingSnapshotTimer: ReturnType<typeof setInterval> | null = null;
 
   // One provider turn session spans pre-turn compaction and every subsequent
@@ -1962,6 +1994,7 @@ async function orchestrateAdmittedAssistantTurn(
     onNetworkTrouble() {
       noteNetworkTrouble();
     },
+    historySaved: () => convStore.saved(convId),
     onRoundComplete() {
       // Clear partial content — completed rounds are tracked via agentState.completedMessages.
       // Without this, partialContent accumulates across rounds and abort would double-persist.
@@ -2051,6 +2084,13 @@ async function orchestrateAdmittedAssistantTurn(
       }
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);
       persistCompletedTurnPrefix(injectedStored);
+      try { await convStore.saved(convId); }
+      catch (error) {
+        // They are still queued, and go out again from there.
+        persistedTurnMessageCount -= convStore.withdrawUnsaved(convId, injectedStored);
+        release();
+        throw error;
+      }
       // The footer above a human prompt is final: abort metadata stamps only
       // what follows it. The work timer runs on; the prompt arrived mid-turn.
       if (latestHuman) {
@@ -2305,7 +2345,10 @@ async function orchestrateAdmittedAssistantTurn(
       conv.updatedAt = Date.now();
       // Only human input reorders the sidebar. Completion must leave automated
       // turns in place and preserve any manual reordering during the stream.
+      await saveTurn();
+      if (!turnIsCurrent()) return outcome;
 
+      announced = true;
       server.sendToSubscribers(convId, {
         type: "message_complete",
         convId,
@@ -2519,6 +2562,8 @@ async function orchestrateAdmittedAssistantTurn(
     }
     stopStreamingSnapshotHeartbeat();
     unsubscribeConnectivity();
+    // What changed since (a goal, unread) is saved below, and not waited for.
+    if (!announced) await saveTurn();
     if (convStore.getActiveJob(convId) !== ac) {
       // Deleted mid-turn (see supersededAtAbort): the conversation's streaming
       // state, queue, job and notifications now belong to nobody or to a newer

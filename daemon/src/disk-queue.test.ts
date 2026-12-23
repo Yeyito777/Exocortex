@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appendFileSoon, diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
+import { appendFileSoon, diskSettled, flushDiskSync, removeFileSoon, writeFileSoon, writeStateAfter } from "./disk-queue";
 
 let dir = "";
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "exo-disk-queue-")); });
@@ -98,4 +98,29 @@ test("a flush in the middle of a write wins over it", async () => {
     expect(text(path)).toBe(`new ${i}`);
   }
   expect(readdirSync(dir)).toEqual(["state.json"]);
+});
+
+test("a state file waits for the database writes made before it, and holds what was so then", async () => {
+  const path = join(dir, "state.json"), gone = join(dir, "gone.json"), log = join(dir, "a.log");
+  writeFileSoon(gone, () => "there");
+  await diskSettled();
+  const order: string[] = [];
+  let stored!: () => void;
+  const database = new Promise<void>(resolve => { stored = () => { order.push("stored"); resolve(); }; });
+  writeStateAfter({ settled: () => database, settle: () => { order.push("settled"); } });
+  try {
+    let value = "before";
+    writeFileSoon(path, () => value);
+    removeFileSoon(gone);
+    appendFileSoon(log, "line\n");
+    await diskSettled(log);
+    value = "after";
+    expect([existsSync(path), existsSync(gone)]).toEqual([false, true]);
+    stored();
+    await diskSettled();
+    expect([text(path), existsSync(gone)]).toEqual(["before", false]);
+    writeFileSoon(path, () => { order.push("content"); return "at exit"; });
+    flushDiskSync();
+    expect([text(path), order]).toEqual(["at exit", ["stored", "content", "settled"]]);
+  } finally { writeStateAfter(null); }
 });

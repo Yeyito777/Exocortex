@@ -106,7 +106,7 @@ describe("external notification command soft wakes", () => {
       data: { schemaVersion: 1, kind: "incoming_message", senderName: "Alice", senderJid: "123@s.whatsapp.net", content: "   /ai hello" },
     } as const;
 
-    const queued = enqueueExternalNotificationSoftWake(subscription, event);
+    const queued = await enqueueExternalNotificationSoftWake(subscription, event);
     recordExternalNotificationReceipt(subscription.id, event.eventId);
     expect(queued.duplicate).toBe(false);
     expect(existsSync(externalNotificationSoftWakesPath())).toBe(true);
@@ -129,7 +129,7 @@ describe("external notification command soft wakes", () => {
     expect(wake.text).not.toContain("exit code 10");
     expect(wake.text).not.toContain("command output (untrusted, JSON string)");
     expect(listPendingExternalNotificationSoftWakes()).toEqual([]);
-    expect(existsSync(externalNotificationSoftWakesPath())).toBe(false);
+    await waitUntil(() => !existsSync(externalNotificationSoftWakesPath()));
   });
 
   test("consumes a successful nonmatching event without invoking the model", async () => {
@@ -147,7 +147,7 @@ describe("external notification command soft wakes", () => {
       },
     });
 
-    enqueueExternalNotificationSoftWake(subscription, {
+    await enqueueExternalNotificationSoftWake(subscription, {
       eventId: "ordinary-message",
       text: "Sender: Alice\nMessage: hello",
       data: { body: "hello" },
@@ -172,7 +172,7 @@ describe("external notification command soft wakes", () => {
         hardWake: { when: "failure", message: "Handle failure.", includeOutput: true },
       },
     });
-    enqueueExternalNotificationSoftWake(subscription, { eventId: "removed-route", text: "message" });
+    await enqueueExternalNotificationSoftWake(subscription, { eventId: "removed-route", text: "message" });
     unsubscribeExternalNotification({ subscriptionId: subscription.id });
 
     startExternalNotificationSoftWakeService();
@@ -195,7 +195,7 @@ describe("external notification command soft wakes", () => {
         hardWake: { when: "failure", message: "Should be revoked.", includeOutput: true },
       },
     });
-    enqueueExternalNotificationSoftWake(subscription, { eventId: "disable-active", text: "message" });
+    await enqueueExternalNotificationSoftWake(subscription, { eventId: "disable-active", text: "message" });
     startExternalNotificationSoftWakeService();
     await waitUntil(() => existsSync(markerPath));
 
@@ -211,7 +211,7 @@ describe("external notification command soft wakes", () => {
     rmSync(markerPath, { force: true });
   });
 
-  test("applies per-subscription backpressure before acknowledging an unbounded event flood", () => {
+  test("applies per-subscription backpressure before acknowledging an unbounded event flood", async () => {
     const convId = makeConversation("soft-wake-backpressure");
     registerExternalNotificationSource({ toolName: "whatsapp", id: "incoming", label: "Incoming" });
     const subscription = subscribeExternalNotification({
@@ -223,17 +223,17 @@ describe("external notification command soft wakes", () => {
     });
 
     for (let index = 0; index < 64; index++) {
-      enqueueExternalNotificationSoftWake(subscription, { eventId: `flood-${index}`, text: `message ${index}` });
+      await enqueueExternalNotificationSoftWake(subscription, { eventId: `flood-${index}`, text: `message ${index}` });
     }
-    expect(() => enqueueExternalNotificationSoftWake(subscription, { eventId: "flood-overflow", text: "overflow" }))
-      .toThrow("backlog is full for subscription");
+    await expect(enqueueExternalNotificationSoftWake(subscription, { eventId: "flood-overflow", text: "overflow" }))
+      .rejects.toThrow("backlog is full for subscription");
     expect(listPendingExternalNotificationSoftWakes()).toHaveLength(64);
     expect(listPendingExternalNotificationSoftWakes().map(item => item.event.eventId)).toEqual(
       Array.from({ length: 64 }, (_, index) => `flood-${index}`),
     );
   });
 
-  test("rolls back an enqueue that could not be made durable", () => {
+  test("rolls back an enqueue that could not be made durable", async () => {
     const convId = makeConversation("soft-wake-storage-failure");
     registerExternalNotificationSource({ toolName: "whatsapp", id: "incoming", label: "Incoming" });
     const subscription = subscribeExternalNotification({
@@ -245,12 +245,12 @@ describe("external notification command soft wakes", () => {
     });
     setExternalNotificationSoftWakePersistenceFailureForTest(new Error("disk unavailable"));
 
-    expect(() => enqueueExternalNotificationSoftWake(subscription, { eventId: "not-durable", text: "message" }))
-      .toThrow("disk unavailable");
+    await expect(enqueueExternalNotificationSoftWake(subscription, { eventId: "not-durable", text: "message" }))
+      .rejects.toThrow("disk unavailable");
     expect(listPendingExternalNotificationSoftWakes()).toEqual([]);
 
     setExternalNotificationSoftWakePersistenceFailureForTest(null);
-    expect(enqueueExternalNotificationSoftWake(subscription, { eventId: "not-durable", text: "message" }).duplicate).toBe(false);
+    expect((await enqueueExternalNotificationSoftWake(subscription, { eventId: "not-durable", text: "message" })).duplicate).toBe(false);
     expect(listPendingExternalNotificationSoftWakes()).toHaveLength(1);
   });
 
@@ -269,7 +269,7 @@ describe("external notification command soft wakes", () => {
       },
     });
     for (let index = 0; index < 3; index++) {
-      enqueueExternalNotificationSoftWake(subscription, {
+      await enqueueExternalNotificationSoftWake(subscription, {
         eventId: `ordered-${index}`,
         text: `message ${index}`,
         data: { body: String(index) },
@@ -296,7 +296,7 @@ describe("external notification command soft wakes", () => {
         hardWake: { when: "failure", message: "Retry hard wake.", includeOutput: true },
       },
     });
-    enqueueExternalNotificationSoftWake(subscription, { eventId: "queue-retry", text: "message" });
+    await enqueueExternalNotificationSoftWake(subscription, { eventId: "queue-retry", text: "message" });
     setMessageQueuePersistenceFailureForTest(new Error("queue disk unavailable"));
     startExternalNotificationSoftWakeService();
 
@@ -321,7 +321,7 @@ describe("external notification command soft wakes", () => {
       delivery: "soft",
       softWake: { command: platformCommand("true", "exit 0"), timeoutMs: 2_000 },
     });
-    enqueueExternalNotificationSoftWake(subscription, { eventId: "runner-retry", text: "message" });
+    await enqueueExternalNotificationSoftWake(subscription, { eventId: "runner-retry", text: "message" });
     setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
     startExternalNotificationSoftWakeService();
 
@@ -354,7 +354,7 @@ describe("external notification command soft wakes", () => {
       },
     });
     const content = "Hey hey everyone!!  /ai after end";
-    enqueueExternalNotificationSoftWake(subscription, {
+    await enqueueExternalNotificationSoftWake(subscription, {
       eventId: "120363426825434285@newsletter:3AE4B11F90AB5D9E6D91",
       text: `120363426825434285 <120363426825434285@newsletter>:\n${content}`,
       data: { schemaVersion: 1, kind: "incoming_message", sender: { id: "120363426825434285@newsletter" }, content },
@@ -381,8 +381,8 @@ describe("external notification command soft wakes", () => {
         hardWake: { when: "failure", message: "Handle /ai.", includeOutput: true },
       },
     });
-    const first = enqueueExternalNotificationSoftWake(subscription, { eventId: "stuck", text: "stuck message" });
-    enqueueExternalNotificationSoftWake(subscription, { eventId: "behind", text: "later message" });
+    const first = await enqueueExternalNotificationSoftWake(subscription, { eventId: "stuck", text: "stuck message" });
+    await enqueueExternalNotificationSoftWake(subscription, { eventId: "behind", text: "later message" });
     setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
     startExternalNotificationSoftWakeService();
 
