@@ -48,7 +48,7 @@ for (const [view, { from, allMessages, work }] of Object.entries(views)) {
   for (const event of events) if (event.type === "conversations_list" || event.type === "tools_available") handleEvent(event, state, daemon);
   state.showAllMessages = allMessages; state.showTurnWork = work;
   for (let pass = 0; pass < flag("--passes", 3); pass++) {
-    const parse: number[] = [], apply: number[] = [], draw: number[] = [];
+    const parse: number[] = [], apply: number[] = [], draw: number[] = [], cpu = process.cpuUsage();
     for (const line of opens) {
       let t = performance.now();
       const event = JSON.parse(line); delete event.reqId;
@@ -64,6 +64,7 @@ for (const [view, { from, allMessages, work }] of Object.entries(views)) {
       if (state.convId !== event.convId) throw new Error("not opened");
     }
     const stat = (v: number[]) => { const s = [...v].sort((a, b) => a - b); return `${s[s.length >> 1]!.toFixed(1)} / ${s[Math.floor(s.length * .9)]!.toFixed(1)} / ${s.at(-1)!.toFixed(1)}`; };
-    out(`${view.padEnd(24)} ${(pass ? `again ${pass}` : "first").padEnd(8)} parse ${stat(parse).padEnd(20)} apply ${stat(apply).padEnd(20)} draw ${stat(draw).padEnd(22)} (p50 / p90 / max ms, n=${draw.length})\n`);
+    const used = process.cpuUsage(cpu);
+    out(`${view.padEnd(24)} ${(pass ? `again ${pass}` : "first").padEnd(8)} parse ${stat(parse).padEnd(20)} apply ${stat(apply).padEnd(20)} draw ${stat(draw).padEnd(22)} CPU ${((used.user + used.system) / 1000 / draw.length).toFixed(1)} each   (p50 / p90 / max ms, n=${draw.length})\n`);
   }
 }

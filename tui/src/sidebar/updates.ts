@@ -18,7 +18,14 @@ function sidebarSort<T extends { pinned: boolean; sortOrder: number }>(items: T[
   return items.sort(compareSidebarOrder);
 }
 
+function inSidebarOrder(items: ReadonlyArray<{ pinned: boolean; sortOrder: number }>): boolean {
+  for (let i = 1; i < items.length; i++) if (compareSidebarOrder(items[i - 1], items[i]) > 0) return false;
+  return true;
+}
+
+/** Usually already sorted: opening a chat asks too, and must not make the whole layout anew. */
 function sortSidebarCollections(sidebar: SidebarState): void {
+  if (inSidebarOrder(sidebar.conversations) && inSidebarOrder(sidebar.folders)) return;
   sidebarSort(sidebar.conversations);
   sidebarSort(sidebar.folders);
   touchSidebar(sidebar);

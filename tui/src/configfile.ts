@@ -7,7 +7,7 @@
  * change itself, never a copy of the config: every write applies it to the
  * file as it is then, and starts over when the file changed under it.
  */
-import { chmodSync, closeSync, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { chmod, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { exocortexConfigPath, readExocortexConfig, updateExocortexConfig, type ExocortexConfig } from "@exocortex/shared/config";
@@ -52,52 +52,28 @@ export function updateConfigInBackground(change: Change): void {
   if (!writing) void write();
 }
 
-/** All of an open file, whatever has been written to it since it was opened. */
-function readOpen(fd: number): string {
-  const bytes = Buffer.alloc(fstatSync(fd).size);
-  return bytes.toString("utf8", 0, readSync(fd, bytes, 0, bytes.length, 0));
-}
-
 async function write(): Promise<void> {
   writing = true;
   let temp = "";
-  let fd: number | null = null;
   try {
-    /** An edit that reached the file just as it was replaced, and what replaced it. */
-    let missed: { edit: string; replacedBy: string } | null = null;
     while (waiting.length > 0) {
       const before = flushes;
       const changes = [...waiting];
       readExocortexConfig(); // Creates the file on a first run.
       const file = target();
       temp = file.temp;
-      if (fd !== null) closeSync(fd);
-      fd = openSync(file.path, "r");
-      const text = readOpen(fd);
-      const next = withChanges(missed?.replacedBy === text ? missed.edit : text, changes);
+      const text = readFileSync(file.path, "utf8");
+      const next = withChanges(text, changes);
       if (next === null) break;
       await writeFile(temp, next, { mode: file.mode });
       await chmod(temp, file.mode);
       if (flushes !== before || readFileSync(file.path, "utf8") !== text) continue;
       await rename(temp, file.path);
-      if (flushes !== before) continue;
-      // The rename can take seconds on a busy disk. Someone who wrote to the
-      // file meanwhile wrote to the one it replaced: take their edit over.
-      let edit = readOpen(fd);
-      if (edit !== text && withChanges(edit, []) === null) {
-        await Bun.sleep(50); // Caught between emptying the file and writing it.
-        edit = readOpen(fd);
-      }
-      if (edit !== text && withChanges(edit, []) !== null) {
-        missed = { edit, replacedBy: next };
-        continue;
-      }
-      waiting = waiting.filter(change => !changes.includes(change));
+      if (flushes === before) waiting = waiting.filter(change => !changes.includes(change));
     }
   } catch {
     // Still waiting: the next change, or the exit, tries again.
   }
-  if (fd !== null) closeSync(fd);
   const tried = waiting.length;
   if (temp) await rm(temp, { force: true }).catch(() => {});
   writing = false;

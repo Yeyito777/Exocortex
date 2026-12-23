@@ -28,6 +28,7 @@ const has = "deleted_at IS NULL AND EXISTS (SELECT 1 FROM display_entries d WHER
 const ids = (sql: string) => (db.query(sql).all() as Array<{ id: string }>).map(r => r.id);
 const huge = ids(`SELECT id FROM conversations WHERE ${has} ORDER BY content_bytes DESC LIMIT 5`);
 const typical = ids(`SELECT id FROM conversations WHERE ${has} AND message_count BETWEEN 20 AND 4000 ORDER BY updated_at DESC LIMIT 60`).filter(id => !huge.includes(id)).slice(0, 24);
+const longest = ids(`SELECT id FROM conversations WHERE id IN (${typical.map(id => `'${id}'`).join()}) ORDER BY content_bytes DESC LIMIT 1`)[0]!;
 const title = (index: number) => `BENCH${String(index).padStart(3, "0")}`;
 db.run("UPDATE conversations SET pinned=0 WHERE pinned=1"); db.run("UPDATE folders SET pinned=0 WHERE pinned=1");
 [...typical, ...huge].forEach((id, i) => db.run("UPDATE conversations SET pinned=1, folder_id=NULL, sort_order=?, title=? WHERE id=?", [-1e12 + i, title(i), id]));
@@ -120,6 +121,7 @@ class Tui {
   private readonly decoder = new TextDecoder();
   lastOutput = performance.now();
   bytes = 0;
+  frames = 0;
   readonly startedAt = performance.now();
   readonly proc: ReturnType<typeof Bun.spawn>;
   constructor(profile = false) {
@@ -129,7 +131,7 @@ class Tui {
         const at = performance.now();
         this.lastOutput = at; this.bytes += data.length;
         const text = this.decoder.decode(data, { stream: true });
-        this.chunks.push({ at, text });
+        this.chunks.push({ at, text }); this.frames += text.split(END).length - 1;
         // Same answers as a terminal without images, so startup never waits for one.
         if (text.includes("\x1b[c")) this.write("\x1b[?62;22c");
       } },
@@ -228,76 +230,114 @@ await group("switch", async () => {
     put(`switch ${kind} ${pass} · press to paint ms`, paint); put(`switch ${kind} ${pass} · press to settled ms`, settled);
   }
 });
-/** Press a key repeatedly at a fixed pace; each press is timed to the next frame. */
-const presses = async (key: (i: number) => string, n: number, paceMs: number) => {
+/** What a press is meant to change: the marked sidebar rows (open and selected), or the chat's text. */
+const selected = (screen: TerminalScreen) => screen.plainRows().map((row, at) => row.startsWith("▸") || at === 4 || at === 30 ? at + row.slice(0, 27) : "").join("");
+const chat = (screen: TerminalScreen) => screen.plainRows().slice(1, -6).map(row => row.slice(28)).join("\n");
+/** Press a key repeatedly at a fixed pace; each press is timed to the frame that shows its effect. */
+const presses = async (name: string, look: (screen: TerminalScreen) => string, key: (i: number) => string, n: number, paceMs: number) => {
   const times: number[] = [];
+  await cpuOf(name, n, async () => {
+    for (let i = 0; i < n; i++) {
+      await tui.quiet(0);
+      const next = performance.now() + paceMs, before = look(tui.screen);
+      const pressed = tui.write(key(i));
+      const at = await tui.until(screen => look(screen) !== before, 2_000).catch(() => null);
+      if (at === null) break; // The end of the list or the chat.
+      times.push(at - pressed);
+      await Bun.sleep(Math.max(0, next - performance.now()));
+    }
+  });
+  if (times.length < n) console.error(`${name}: only ${times.length} of ${n} presses had an effect`);
+  put(`${name} · press to frame ms`, times);
   await tui.quiet();
-  for (let i = 0; i < n; i++) {
-    const next = performance.now() + paceMs;
-    const pressed = tui.write(key(i));
-    const at = await tui.until(() => true, 250).catch(() => null);
-    if (at !== null) times.push(at - pressed);
-    await Bun.sleep(Math.max(0, next - performance.now()));
-  }
-  await tui.quiet();
-  return times;
 };
 await group("sidebar", async () => {
-  await tui.write("\n"); // Ctrl+J: focus the sidebar
-  for (const [name, key] of [["j", "j"], ["k", "k"], ["big step", "J"]] as const) {
-    await cpuOf(`sidebar ${name}`, 60, async () => { put(`sidebar ${name} · press to frame ms`, await presses(() => key, 60, 33)); });
+  click(tui, title(0)); await tui.until(shows(title(0))); await tui.quiet();
+  const before = selected(tui.screen);
+  tui.write("j"); await tui.quiet();
+  if (selected(tui.screen) === before) { tui.write("\n"); await tui.quiet(); } // The click left the focus in the chat.
+  for (const place of ["top level", "big folder"]) {
+    if (place === "big folder") { click(tui, "subagents/"); await tui.quiet(300); }
+    await presses(`sidebar down, ${place}`, selected, () => "j", 25, 33);
+    await presses(`sidebar up, ${place}`, selected, () => "k", 20, 33);
+    if (place === "big folder") {
+      await presses(`sidebar half page down, ${place}`, selected, () => "\x04", 60, 50);
+      await presses(`sidebar half page up, ${place}`, selected, () => "\x15", 60, 50);
+    }
+    dump(tui, `sidebar ${place}`);
   }
-  dump(tui, "sidebar");
-  tui.write("gg"); await tui.quiet(); tui.write("\n"); await tui.quiet();
+  tui.write("\x02".repeat(6)); await tui.quiet(300);
+  click(tui, "subagents/"); await tui.quiet(300); // Closed again.
 });
-await group("scroll", async () => { for (const [name, id] of [["typical", typical[1]!], ["huge", huge[0]!]] as const) {
+await group("scroll", async () => { for (const [name, id] of [["typical", longest], ["huge", huge[0]!]] as const) {
   click(tui, titleOf(id)); await tui.until(shows(titleOf(id))); await tui.quiet();
-  await cpuOf(`wheel up ${name}`, 150, async () => { put(`wheel up ${name} · press to frame ms`, await presses(() => "\x1b[<64;120;20M", 150, 25)); });
-  await cpuOf(`half page up ${name}`, 60, async () => { put(`half page up ${name} · press to frame ms`, await presses(() => "\x15", 60, 60)); });
+  await presses(`wheel up ${name}`, chat, () => "\x1b[<64;120;20M", 150, 25);
+  await presses(`wheel down ${name}`, chat, () => "\x1b[<65;120;20M", 100, 25);
+  await presses(`fast wheel up ${name}`, chat, () => "\x1b[<64;120;20M".repeat(8), 100, 25);
   dump(tui, `scrolled ${name}`);
-  await cpuOf(`wheel down ${name}`, 100, async () => { put(`wheel down ${name} · press to frame ms`, await presses(() => "\x1b[<65;120;20M", 100, 25)); });
 } });
 await group("views", async () => { for (const [name, set] of [["typical", typical.slice(1, 9)], ["huge", huge]] as const) {
-  const all: number[] = [], work: number[] = [];
+  const times: Record<string, number[]> = {};
   for (const id of set) {
     click(tui, titleOf(id)); await tui.until(shows(titleOf(id))); await tui.quiet();
-    all.push(...await presses(() => "\x0f", 2, 400));
-    work.push(...await presses(() => "\x1b[105;5u", 2, 400));
+    // Each twice, there and back. A chat with nothing hidden doesn't change.
+    for (const [view, key] of [["Ctrl+O", "\x0f"], ["Ctrl+I", "\x1b[105;5u"]] as const) for (const way of ["on", "off"]) {
+      const before = chat(tui.screen), pressed = tui.write(key);
+      const at = await tui.until(screen => chat(screen) !== before, 600).catch(() => null);
+      if (at !== null) (times[`${view} ${way}, ${name}`] ??= []).push(at - pressed);
+      await tui.quiet();
+    }
   }
-  put(`Ctrl+O ${name} · press to frame ms`, all); put(`Ctrl+I ${name} · press to frame ms`, work);
+  for (const [view, list] of Object.entries(times)) put(`${view} · press to frame ms`, list);
 } });
-/** Type into the prompt, timing each character to the frame that shows it. */
-const typing = async (n: number, paceMs: number) => {
-  const times: number[] = []; let text = "";
-  for (let i = 0; i < n; i++) {
-    const next = performance.now() + paceMs;
-    text += i % 6 === 5 ? " " : "abcdefghij"[(i * 7) % 10]!;
-    const tail = text.slice(-24).trimEnd();
-    const pressed = tui.write(text.at(-1)!);
-    if (!text.endsWith(" ")) times.push(await tui.until(screen => screen.plainRows().slice(-12).some(row => row.slice(33).includes(tail)), 5_000, `"${tail}" in the prompt`) - pressed);
-    await Bun.sleep(Math.max(0, next - performance.now()));
-  }
-  tui.write("\x15"); await Bun.sleep(100); // cleared below by select-all where Ctrl+U scrolls
-  return times;
+/** Type at the prompt's end, timing each character to the frame that shows it. */
+const typing = async (name: string, n: number, paceMs: number) => {
+  const times: number[] = []; let text = " ";
+  tui.write(text);
+  await cpuOf(name, n, async () => {
+    for (let i = 0; i < n; i++) {
+      const next = performance.now() + paceMs;
+      text += i % 6 === 5 ? " " : "abcdefghij"[(i * 7) % 10]!;
+      const tail = text.slice(-18).trim();
+      const pressed = tui.write(text.at(-1)!);
+      if (!text.endsWith(" ")) times.push(await tui.until(screen => screen.plainRows().slice(-24).some(row => row.slice(28).includes(tail)), 5_000, `"${tail}" in the prompt`) - pressed);
+      await Bun.sleep(Math.max(0, next - performance.now()));
+    }
+  });
+  put(`${name} · key to glyph ms`, times);
+  tui.write("\x7f".repeat(n + 1)); await Bun.sleep(300);
 };
-const clearPrompt = async (n: number) => { tui.write("\x7f".repeat(n)); await Bun.sleep(300); };
+/** What drawing costs while something streams, with nobody typing. */
+const watching = async (name: string, ms: number) => {
+  await tui.quiet(0);
+  const cpu = tui.cpu(), bytes = tui.bytes, frames = tui.frames, at = performance.now();
+  await Bun.sleep(ms); await tui.quiet(0);
+  const seconds = (performance.now() - at) / 1000, drawn = tui.frames - frames;
+  put(`${name} · CPU ms per frame`, [(tui.cpu() - cpu) / drawn]); put(`${name} · CPU ms per second`, [(tui.cpu() - cpu) / seconds]);
+  put(`${name} · frames per second`, [drawn / seconds]); put(`${name} · KB per frame`, [(tui.bytes - bytes) / 1024 / drawn]);
+};
 await group("type", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
-  tui.write("i");  await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
-  await cpuOf("type idle", 80, async () => { put("type idle · key to glyph ms", await typing(80, 60)); });
-  await clearPrompt(90);
+  tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
+  await typing("type", 80, 60);
+  const long = Array.from({ length: 300 }, (_, i) => `line ${i}: ${WORDS.slice(0, 12 + i % 9).join(" ")}`).join("\n");
+  tui.write(`\x1b[200~${long}\x1b[201~`); await tui.quiet(300);
+  await typing("type in a 300-line prompt", 80, 60);
+  dump(tui, "long prompt");
+  tui.write("\x1b"); await Bun.sleep(100); tui.write("ggdGi"); await tui.quiet(300);
   const { sent, done } = say(live!, "talk 1500"); await sent; await Bun.sleep(1500);
-  await cpuOf("type while a reply streams", 80, async () => { put("type while a reply streams · key to glyph ms", await typing(80, 60)); });
+  await typing("type while a reply streams", 60, 60);
+  await watching("a reply streams", 4_000);
   dump(tui, "typing");
-  await clearPrompt(90); await done; await tui.quiet();
+  await done; await tui.quiet();
 });
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
   const agents = await Promise.all(Array.from({ length: 10 }, (_, i) => fresh(`agent ${i}`)));
   const turns = [say(live!, "talk 2500"), ...agents.map(id => say(id, "work 25"))];
   await Promise.all(turns.map(t => t.sent)); await Bun.sleep(1000);
-  await cpuOf("type while 10 agents work", 100, async () => { put("type while 10 agents work · key to glyph ms", await typing(100, 60)); });
-  await clearPrompt(110);
+  await typing("type while 10 agents work", 80, 60);
+  await watching("10 agents work", 3_000);
   const paint: number[] = [];
   for (const id of [...typical.slice(1, 13), ...huge]) { const pressed = click(tui, titleOf(id)); paint.push(await tui.until(shows(titleOf(id))) - pressed); await Bun.sleep(150); }
   put("switch while 10 agents work · press to paint ms", paint);
