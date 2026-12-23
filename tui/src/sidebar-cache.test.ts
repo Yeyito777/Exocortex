@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { sidebarListDelta, sidebarBucket } from "@exocortex/shared/sidebar-digest";
 import { SidebarCache } from "./sidebar-cache";
 import type { ConversationSummary, Event, FolderSummary } from "./protocol";
@@ -69,5 +72,53 @@ describe("SidebarCache", () => {
     expect(answer.type === "conversations_list" && answer.folders).toBeUndefined();
     const rebuilt = cache.receive(answer, "whale");
     expect(rebuilt?.type === "conversations_list" && rebuilt.folders).toEqual([...folders, added]);
+  });
+
+  describe("saved for the next start", () => {
+    const dirs: string[] = [];
+    afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+    const saved = () => {
+      const dir = mkdtempSync(join(tmpdir(), "sidebar-cache-"));
+      dirs.push(dir);
+      const path = (alias: string) => join(dir, "deeper", alias);
+      const cache = new SidebarCache(path);
+      cache.receive(list(base), "whale");
+      cache.receive({ type: "conversation_updated", summary: summary(3, { title: "tab\t line\n 🐋" }) }, "whale");
+      cache.flushSync();
+      return { path, cache, now: base.map(c => c.id === "conv-3" ? summary(3, { title: "tab\t line\n 🐋" }) : c) };
+    };
+
+    test("a new process gets only what changed, whatever arrives before the answer", () => {
+      const { path, now } = saved();
+      expect(statSync(path("whale")).mode & 0o777).toBe(0o600);
+      const next = new SidebarCache(path);
+      expect(next.holds("whale")).toBe(false);
+      const daemon = now.map(c => c.id === "conv-9" ? summary(9, { title: "changed since" }) : c);
+      const answer = daemonAnswer(daemon, folders, next);
+      expect(answer.type === "conversations_list" && answer.sidebarBuckets).toEqual([sidebarBucket("conv-9")]);
+      next.receive({ type: "conversation_updated", summary: summary(9, { title: "changed since" }) }, "whale");
+      const rebuilt = next.receive(answer, "whale");
+      expect(sorted(rebuilt)).toEqual(sorted(list(daemon)));
+      expect(rebuilt?.type === "conversations_list" && rebuilt.folders).toEqual(folders);
+      expect(next.holds("whale")).toBe(true);
+    });
+
+    test("another host, a damaged file and rows of the last host offer nothing", () => {
+      const { path, cache } = saved();
+      expect(new SidebarCache(path).beginSync("laptop")).toBeNull();
+      const next = new SidebarCache(path);
+      expect(next.beginSync("whale")).not.toBeNull();
+      // Its answer never came: rows from elsewhere are not what the digest stood for.
+      next.receive({ type: "conversation_updated", summary: summary(1) }, "laptop");
+      expect(next.receive({ type: "conversations_list", conversations: [], sidebarBuckets: [] }, "whale")).toBeNull();
+      writeFileSync(path("whale"), readFileSync(path("whale"), "utf8").replace('"title":"t7 ', '"title":"t8 '));
+      expect(new SidebarCache(path).beginSync("whale")).toBeNull();
+      // Moving on to another host saves this one's.
+      cache.receive({ type: "conversation_deleted", convId: "conv-1" }, "whale");
+      cache.receive(list(base.slice(0, 5)), "laptop");
+      cache.flushSync();
+      expect(existsSync(path("laptop"))).toBe(true);
+      expect(new SidebarCache(path).beginSync("whale")).not.toBeNull();
+    });
   });
 });

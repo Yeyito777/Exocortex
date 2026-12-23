@@ -151,7 +151,7 @@ export class DaemonClient {
   private readonly historyCache = new HistoryCache();
   private queueImages = new Map<string, string[]>();
   private queueResyncSettlements: Set<string> | null = null;
-  private readonly sidebarCache = new SidebarCache();
+  private readonly sidebarCache = new SidebarCache(alias => `${viewCacheDir(alias)}.sidebar`);
   /** The local daemon's opened conversations, in memory. */
   private readonly localViewCache = new ViewCache(new ViewCacheStore(null), undefined, undefined, false);
   /** Opened conversations kept on disk, per SSH alias (see viewcache.ts). */
@@ -272,6 +272,7 @@ export class DaemonClient {
   /** On exit: copies kept current by pushes are written lazily; write them now. */
   flushViewCaches(): void {
     for (const cache of this.viewCaches.values()) cache.store.flushSync();
+    this.sidebarCache.flushSync();
   }
 
   /** What the view caches need to know about the screen (see ViewCacheContext). */
@@ -353,12 +354,13 @@ export class DaemonClient {
 
   /**
    * Capabilities written ahead of the probe ping that requests the bootstrap,
-   * with a digest of the sidebar already held for this host. The client host
+   * with a digest of the sidebar held for this host, from this process or the
+   * last; the view asks for what it draws first unless it is there. The client host
    * is attached only once the connection is adopted.
    */
   private probeCapabilities(alias: string): Command {
+    const sidebarView = this.sidebarCache.holds(alias) ? null : this.sidebarViewHint?.(alias);
     const sidebarDigest = this.sidebarCache.beginSync(alias);
-    const sidebarView = sidebarDigest ? null : this.sidebarViewHint?.(alias);
     return {
       type: "client_capabilities",
       capabilities: CLIENT_CAPABILITIES,
@@ -595,6 +597,7 @@ export class DaemonClient {
         this.activeSshConnection = null;
         // Not the local socket a route switch closes: its probe's open is still on the way.
         if (this.sshAlias) this.viewCaches.get(this.sshAlias)?.disconnected();
+        this.sidebarCache.save();
       }
       this.buffer = "";
       this.decoder = new StringDecoder("utf8");
@@ -1738,11 +1741,11 @@ export class DaemonClient {
 
   private onDataNow(data: Buffer | string): void {
     this.heardSinceCheck = true;
-    // The existing prefix was completely scanned on the preceding callback.
-    // Resume at its old end instead of rescanning a growing multi-megabyte JSON
-    // event on every socket chunk (quadratic work for large payloads).
-    let newlineSearchFrom = this.buffer.length;
-    this.buffer += typeof data === "string" ? data : this.decoder.write(data);
+    const text = typeof data === "string" ? data : this.decoder.write(data);
+    this.buffer += text;
+    // Searching `buffer` would copy it together again on every chunk of a multi-megabyte event.
+    if (!text.includes("\n")) return;
+    let newlineSearchFrom = this.buffer.length - text.length;
 
     let idx: number;
     while ((idx = this.buffer.indexOf("\n", newlineSearchFrom)) !== -1) {

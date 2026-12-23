@@ -646,8 +646,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     return true;
   };
   /** The sidebar bootstrap, reduced to changed rows when the client sent a digest. */
-  const conversationsListFor = (client: ConnectedClient, reqId?: string): Extract<Event, { type: "conversations_list" }> => {
-    const state = convStore.listSidebarState();
+  const conversationsListFor = (client: ConnectedClient, reqId?: string, state = convStore.listSidebarState()): Extract<Event, { type: "conversations_list" }> => {
     const digest = client.sidebarDigest;
     if (!digest) return { type: "conversations_list", reqId, ...state };
     client.sidebarDigest = undefined;
@@ -655,16 +654,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     return { type: "conversations_list", reqId, ...(delta ?? state) };
   };
   /**
-   * The bootstrap's conversation list: with sidebar-incremental and a view
-   * (and no digest, whose delta is smaller still), a first page for that view
-   * and then the rest; both come from one snapshot, sent with nothing that
-   * changes the sidebar in between.
+   * The bootstrap's conversation list: with sidebar-incremental and a view, a
+   * first page for that view and then the rest (or, given a digest, what
+   * changed since), worked out once the page is on its way; both come from one
+   * snapshot, sent with nothing that changes the sidebar in between.
    */
-  const bootstrapConversationsLists = (client: ConnectedClient): Array<Extract<Event, { type: "conversations_list" }>> => {
+  const bootstrapConversationsLists = (client: ConnectedClient): [Extract<Event, { type: "conversations_list" }>, (() => Extract<Event, { type: "conversations_list" }>)?] => {
     const view = client.sidebarView;
     client.sidebarView = undefined;
-    if (!view || client.sidebarDigest || !client.capabilities?.has("sidebar-incremental")) return [conversationsListFor(client)];
-    const { conversations, folders } = convStore.listSidebarState();
+    if (!view || !client.capabilities?.has("sidebar-incremental")) return [conversationsListFor(client)];
+    const state = convStore.listSidebarState();
+    const { conversations, folders } = state;
     const first = new Set([
       ...sidebarFirstPageConversationIds(conversations, folders, view),
       ...view.conversationIds,
@@ -685,7 +685,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         folders,
         sidebarPartial: { remaining: rest.length, folderConversationCounts: sidebarFolderConversationCounts(conversations, folders) },
       },
-      { type: "conversations_list", conversations: rest, sidebarRest: true },
+      () => client.sidebarDigest ? conversationsListFor(client, undefined, state) : { type: "conversations_list", conversations: rest, sidebarRest: true },
     ];
   };
   const broadcastTokenStats = () => {
@@ -2233,7 +2233,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // An incremental first page is small and drawn together with the
         // conversation, so it leads; a whole list stays behind the small events.
         const [conversationsList, restOfList] = bootstrapConversationsLists(client);
-        if (restOfList) server.sendTo(client, conversationsList!);
+        if (restOfList) server.sendTo(client, conversationsList);
         const externalStyles = getExternalToolStyles();
         server.sendTo(client, {
           type: "tools_available",
@@ -2258,13 +2258,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (updateStatus) server.sendTo(client, { type: "update_status", status: updateStatus });
         // The sidebar is the startup-critical payload. Token statistics can be
         // large and are independent, so never put them ahead of first paint.
-        if (!restOfList) server.sendTo(client, conversationsList!);
+        if (!restOfList) server.sendTo(client, conversationsList);
         if (!client.capabilities?.has("token-stats-on-demand")) {
           server.sendTo(client, { type: "token_stats", stats: getTokenStatsSnapshot() });
         }
         server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
         server.sendTo(client, { type: "connectivity_status", ...connectivity.snapshot() });
-        if (restOfList) server.sendTo(client, restOfList);
+        if (restOfList) server.sendTo(client, restOfList());
         for (const provider of getProviders()) {
           if (!hasConfiguredCredentials(provider.id)) continue;
           refreshUsage(provider.id, (usage) => broadcastUsage(provider.id, usage));
