@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Benchmark one checkout's daemon on a throwaway copy of the fixture DB.
+#   run REPO LABEL [group,group…]     results: ~/.cache/exo-perf/results/LABEL.json
+# The daemon and clients run in a bwrap sandbox: no network, no real config,
+# logins or tools, so a copied chat can never act on anything.
+set -euo pipefail
+REPO="$(readlink -f "$1")"; LABEL="$2"; ONLY="${3:-}"
+HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+CACHE="$HOME/.cache/exo-perf"; FIXTURE="${FIXTURE:-$CACHE/fixture.sqlite3}"
+MAIN="$(dirname "$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)")"
+mkdir -p "$CACHE/runs" "$CACHE/results"
+ROOT="$(mktemp -d "$CACHE/runs/XXXXXX")"
+trap '[[ -n "${KEEP:-}" ]] && echo "kept $ROOT" || rm -rf -- "$ROOT"' EXIT
+DATA="$(cd "$REPO" && EXOCORTEX_CONFIG_DIR="$ROOT/config" bun -e 'import { dataDir } from "./shared/src/paths"; process.stdout.write(dataDir())')"
+mkdir -p "$DATA" "$ROOT/config/runtime" "$ROOT/config/secrets" "$ROOT/home"
+# Gently: a full-speed multi-GB write stalls every other process that saves to this disk.
+ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"; sync -d "$DATA/exocortex.sqlite3"
+cp "$MAIN/config/system.base.md" "$ROOT/config/"
+echo '{"diagnostics":{"performanceProfiling":true},"providers":{"openrouter":{"baseUrl":"http://127.0.0.1:47611"}}}' >"$ROOT/config/config.json"
+SCOPE=(); command -v systemd-run >/dev/null && SCOPE=(systemd-run --user --scope -q -p CPUWeight=1000)
+"${SCOPE[@]}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+  --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
+  --bind "$ROOT" "$ROOT" --bind "$CACHE/results" "$CACHE/results" \
+  --setenv EXOCORTEX_CONFIG_DIR "$ROOT/config" --setenv EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS 0 \
+  --setenv EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS 1 --setenv CLAUDE_CODE_BIN /nonexistent --setenv OPENROUTER_API_KEY sk-or-fake \
+  --setenv BENCH_REPO "$REPO" --setenv BENCH_LABEL "$LABEL" --setenv BENCH_ONLY "$ONLY" --setenv BENCH_OUT "$CACHE/results/$LABEL.json" \
+  --setenv BENCH_DB "$DATA/exocortex.sqlite3" --chdir "$ROOT" bun "$HERE/inside.ts"

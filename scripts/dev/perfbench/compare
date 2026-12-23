@@ -1,0 +1,9 @@
+#!/usr/bin/env bun
+// compare LABEL_A LABEL_B: p50 / p95 / max of two runs and how many times faster B is at p50 and max.
+import { join } from "node:path";
+import { homedir } from "node:os";
+const read = async (l: string) => (await Bun.file(join(homedir(), ".cache/exo-perf/results", `${l}.json`)).json()).results as Record<string, { p50: number; p95: number; max: number }>;
+const [a, b] = [await read(process.argv[2]!), await read(process.argv[3]!)];
+const f = (s?: { p50: number; p95: number; max: number }) => s ? `${s.p50} / ${s.p95} / ${s.max}`.padEnd(30) : "-".padEnd(30);
+const x = (p?: number, q?: number) => p && q ? `${(p / q).toFixed(1)}x` : "-";
+for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) console.log(k.padEnd(46), f(a[k]), f(b[k]), x(a[k]?.p50, b[k]?.p50).padStart(7), x(a[k]?.max, b[k]?.max).padStart(7));
