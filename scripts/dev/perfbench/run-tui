@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Benchmark one checkout's TUI in a pty, against that checkout's daemon on the sandboxed fixture.
-#   run-tui REPO LABEL [group,group…]     groups: start switch sidebar scroll views type agents
+#   run-tui REPO LABEL [group,group…]     groups: start switch sidebar scroll views type stream agents
 # The compiled copy a second start of this checkout would find (tui/src/bundle.ts); the sandbox cannot write it.
 [[ ! -f "$1/tui/src/bundle.ts" ]] || (cd "$1" && bun -e 'const { bundlePath, buildBundle } = await import("./tui/src/bundle"); const path = bundlePath(); if (!require("fs").existsSync(path)) await buildBundle(path);')
 BENCH_INSIDE=tui.ts exec "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run" "$@"
