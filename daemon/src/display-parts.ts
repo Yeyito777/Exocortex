@@ -9,7 +9,7 @@
  * what an open reads) and whole. An append rewrites the last part, not the turn.
  *
  * Entries stored before schema v16 stay whole in display_entries. Their parts,
- * added in the background (display-fold-worker.ts), hold the folded blocks and,
+ * added in the background (display-folding.ts), hold the folded blocks and,
  * except for the last part, no whole ones (full_json is NULL). A part numbered
  * -1 holds their head; for a prompt, all of it but its pasted images' bytes.
  */

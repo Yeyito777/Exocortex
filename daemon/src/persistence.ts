@@ -16,8 +16,7 @@ import type { ConversationLoadResult } from "./conversation-load-protocol";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
 import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
-import type { DisplayFoldEvent } from "./display-fold-worker";
-import { log } from "./log";
+import { foldStoredDisplay } from "./display-folding";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
 
 export type {
@@ -90,20 +89,6 @@ function store(): SqliteConversationStore {
     }
   }
   return sqlite;
-}
-
-/** Give the long entries stored before schema v16 their folded copies, once, in a worker; nothing waits for it. */
-export function startDisplayFolding(): void {
-  if (backend !== "sqlite" || store().nextUnfolded() === null) return;
-  const source = new URL("./display-fold-worker.ts", import.meta.url);
-  const worker = new Worker((existsSync(source) ? source : new URL("./display-fold-worker.js", import.meta.url)).href, { type: "module" });
-  (worker as Worker & { unref?: () => void }).unref?.();
-  const ended = (text: string, level: "info" | "warn") => { log(level, `display pages: ${text}`); worker.terminate(); };
-  worker.onmessage = (event: MessageEvent<DisplayFoldEvent>) => event.data.type === "done"
-    ? ended(`folded copies added to ${event.data.entries} long entries in ${Math.round(event.data.ms / 1000)} s${event.data.failed ? `, ${event.data.failed} unreadable` : ""}`, "info")
-    : ended(`adding folded copies stopped, and goes on at the next start: ${event.data.error}`, "warn");
-  worker.onerror = event => ended(`adding folded copies stopped, and goes on at the next start: ${event.message}`, "warn");
-  worker.postMessage({ path: store().path });
 }
 
 export function conversationPersistenceBackend(): ConversationPersistenceBackend {
@@ -192,7 +177,17 @@ export async function stopBackgroundCheckpoints(): Promise<void> {
   checkpointer = null;
 }
 
+let stopDisplayFolding: (() => void) | null = null;
+
+/** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
+export function startDisplayFolding(): void {
+  if (backend !== "sqlite" || stopDisplayFolding || store().nextUnfolded() === null) return;
+  stopDisplayFolding = foldStoredDisplay(store());
+}
+
 export function closeConversationPersistence(): void {
+  stopDisplayFolding?.();
+  stopDisplayFolding = null;
   sqlite?.close();
   sqlite = null;
 }

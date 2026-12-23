@@ -230,6 +230,14 @@ interface ProjectionRow {
 /** As DISPLAY_ROWS reads it: the payload of a large entry is left out. */
 type DisplayRow = Omit<ProjectionRow, "payload_json"> & { payload_json: string | null };
 
+/** What foldStoredEntry makes for an entry stored whole. */
+export interface FoldedCopy {
+  /** The entry it was made from. */
+  payloadHash: string;
+  parts: ReturnType<typeof foldPartsOfWholeEntry>;
+  head: string;
+}
+
 /** Entries larger than this are read by their parts, or by themselves when they have none. */
 const DISPLAY_ROW_BYTES = 48 * 1024;
 /** display_parts.part of the row holding the head of an entry stored whole (display-parts.ts foldPartsOfWholeEntry). */
@@ -2880,7 +2888,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
-  /** The next conversation whose entries from before schema v16 have no folded copies yet, newest first (display-fold-worker.ts). */
+  /** The next conversation whose entries from before schema v16 have no folded copies yet, newest first (display-folding.ts). */
   nextUnfolded(): string | null {
     return this.db.query<{ id: string }, []>(`
       SELECT p.conversation_id AS id FROM display_folds_pending p JOIN conversations c ON c.id=p.conversation_id
@@ -2893,32 +2901,43 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.query<{ entry_index: number }, [string]>(`
       SELECT entry_index FROM display_entries d
       WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user') AND octet_length(payload_json)>${DISPLAY_ROW_BYTES}
-        AND NOT EXISTS (SELECT 1 FROM display_parts p WHERE p.conversation_id=d.conversation_id AND p.pinned=0 AND p.entry_index=d.entry_index)
+        AND NOT EXISTS (SELECT 1 FROM display_parts p WHERE p.conversation_id=d.conversation_id AND p.pinned=0 AND p.entry_index=d.entry_index AND p.part=${WHOLE_ENTRY_HEAD})
       ORDER BY entry_index DESC
     `).all(id).map(row => row.entry_index);
   }
 
-  /** Add the folded copy of one entry stored whole. The write lock is held only to insert it. */
-  foldStoredEntry(id: string, index: number): void {
-    const read = this.db.query<ProjectionRow, [string, number]>(`
+  /** The folded copy of one entry stored whole, or null when it has one or needs none. Reads only: insertFoldedCopy stores it. */
+  foldStoredEntry(id: string, index: number): FoldedCopy | null {
+    const row = this.db.query<ProjectionRow, [string, number]>(`
       SELECT d.*, i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
       ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
       WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?
-    `);
-    const row = read.get(id, index);
-    if (!row) return;
+    `).get(id, index);
+    if (!row) return null;
     const entry = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
-    if (entry.parts !== undefined) return;
-    const parts = foldPartsOfWholeEntry(entry, index);
+    if (entry.parts !== undefined) return null;
     const head = entry.type === "ai" ? storedAIHead(entry) : JSON.stringify(withoutImageBytes(entry));
-    this.db.transaction(() => {
+    return { payloadHash: row.payload_hash!, parts: foldPartsOfWholeEntry(entry, index), head };
+  }
+
+  /**
+   * Store some of a folded copy: `parts` from `firstPart` on, in as many calls
+   * as it takes, and `head` with the last ones. Readers take a copy only once
+   * its head is there. False when the entry changed since it was folded, or
+   * has its copy; what was stored of this one is then gone or replaced.
+   */
+  insertFoldedCopy(id: string, index: number, copy: { payloadHash: string; firstPart: number; parts: FoldedCopy["parts"]; head?: string }): boolean {
+    return this.db.transaction(() => {
       const current = this.db.query<{ payload_hash: string }, [string, number, string, number]>(`
         SELECT payload_hash FROM display_integrity WHERE conversation_id=? AND pinned=0 AND entry_index=?
-          AND NOT EXISTS (SELECT 1 FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?)
+          AND NOT EXISTS (SELECT 1 FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part=${WHOLE_ENTRY_HEAD})
       `).get(id, index, id, index);
-      if (current?.payload_hash !== row.payload_hash) return;
-      this.insertDisplayParts(id, index, WHOLE_ENTRY_HEAD, [{ firstBlock: 0, fold: head, full: null }]);
-      this.insertDisplayParts(id, index, 0, parts);
+      if (current?.payload_hash !== copy.payloadHash) return false;
+      // Left by a pass that was stopped halfway.
+      if (copy.firstPart === 0) this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
+      this.insertDisplayParts(id, index, copy.firstPart, copy.parts);
+      if (copy.head !== undefined) this.insertDisplayParts(id, index, WHOLE_ENTRY_HEAD, [{ firstBlock: 0, fold: copy.head, full: null }]);
+      return true;
     }).immediate();
   }
 

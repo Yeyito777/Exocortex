@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDisplayData, type DisplayEntry } from "./display";
+import { foldStoredDisplay } from "./display-folding";
 import { PART_BYTES } from "./display-parts";
 import { pageDisplayHistory, type HistoryWindowOptions } from "./history-pagination";
 import { pagedUserFingerprint } from "./message-fingerprint";
@@ -116,9 +117,10 @@ for (const seed of [1, 2, 4, 6]) test(`every view of appended and cut history ma
   check(conv, "cut");
 }, 15_000);
 
-test("entries stored whole before v16 read the same without and with their folded copies, cloned too", () => {
+/** A conversation as schema v15 stored it: every entry whole, pasted images included, no folded copies yet. */
+function storedWhole(id: string): Conversation {
   const r = random(9);
-  const conv = createConversation("whole", "anthropic", "claude-opus-5-5");
+  const conv = createConversation(id, "anthropic", "claude-opus-5-5");
   for (let turns = 0; turns < 6; turns++) conv.messages.push(...turn(r).flat());
   conv.messages.push(...turn(random(3)).flat(), ...Array.from({ length: 30 }, () => toolRound(r, true)).flat());
   store.save(conv);
@@ -134,13 +136,20 @@ test("entries stored whole before v16 read the same without and with their folde
     (store as unknown as { writeDisplayRow(...args: unknown[]): void }).writeDisplayRow(conv.id, 0, index, row.user_index, row.type, JSON.stringify(stored));
   });
   store.db.query("INSERT INTO display_folds_pending VALUES (?)").run(conv.id);
+  return conv;
+}
+
+const parts = () => store.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM display_parts").get()!.n;
+const fold = () => new Promise<boolean>(resolve => { foldStoredDisplay(store, resolve); });
+
+test("entries stored whole before v16 read the same without and with their folded copies, cloned too", async () => {
+  const r = random(9);
+  const conv = storedWhole("whole");
   check(conv, "whole");
-  expect(store.nextUnfolded()).toBe(conv.id);
-  const entries = store.unfoldedEntries(conv.id);
-  expect(entries.length).toBeGreaterThan(1);
-  for (const index of entries) store.foldStoredEntry(conv.id, index);
+  expect(store.unfoldedEntries(conv.id).length).toBeGreaterThan(1);
+  expect(await fold()).toBe(true);
+  expect(parts()).toBeGreaterThan(10);
   expect(store.unfoldedEntries(conv.id)).toEqual([]);
-  store.finishFolding(conv.id);
   expect(store.nextUnfolded()).toBeNull();
   check(conv, "folded");
 
@@ -156,6 +165,51 @@ test("entries stored whole before v16 read the same without and with their folde
     check(target, "continued");
   }
 }, 15_000);
+
+test("folding stopped at any point goes on from there, and what it left is never read", async () => {
+  const conv = storedWhole("stopped");
+  for (let stops = 0; ; stops++) {
+    const insert = store.insertFoldedCopy.bind(store);
+    const ended = await new Promise<boolean | "stopped">(resolve => {
+      const stop = foldStoredDisplay(store, resolve);
+      store.insertFoldedCopy = (id, index, copy) => {
+        // In two halves, so that it stops within an entry too.
+        const half = Math.ceil(copy.parts.length / 2);
+        insert(id, index, { ...copy, parts: copy.parts.slice(0, half), head: undefined });
+        const end = () => { stop(); resolve("stopped"); return false; };
+        if (stops === 0) return end();
+        const stored = insert(id, index, { ...copy, firstPart: copy.firstPart + half, parts: copy.parts.slice(half) });
+        return stops === 1 ? end() : stored;
+      };
+    });
+    store.close();
+    store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+    check(conv, `stop ${stops}`);
+    expect(ended).toBe(stops < 2 ? "stopped" : true);
+    if (stops === 2) break;
+    expect(store.nextUnfolded()).toBe(conv.id);
+  }
+  expect(store.nextUnfolded()).toBeNull();
+  expect(store.unfoldedEntries(conv.id)).toEqual([]);
+  check(conv, "done");
+}, 15_000);
+
+for (const stored of ["nothing", "its first part"]) test(`a turn that goes on while it is folded drops the copy (${stored} stored)`, () => {
+  const conv = storedWhole("raced");
+  const index = store.unfoldedEntries(conv.id)[0]!;
+  const copy = store.foldStoredEntry(conv.id, index)!;
+  expect(copy.parts.length).toBeGreaterThan(2);
+  if (stored !== "nothing") expect(store.insertFoldedCopy(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 0, parts: copy.parts.slice(0, 1) })).toBe(true);
+  const count = conv.messages.length;
+  conv.messages.push(...toolRound(random(5), true));
+  store.appendMessages(conv, count);
+  const before = parts();
+  expect(store.insertFoldedCopy(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 1, parts: copy.parts.slice(1), head: copy.head })).toBe(false);
+  expect(store.insertFoldedCopy(conv.id, index, { ...copy, firstPart: 0 })).toBe(false);
+  expect(parts()).toBe(before);
+  expect(store.foldStoredEntry(conv.id, index)).toBeNull();
+  check(conv, "raced");
+});
 
 test("a round of a long turn rewrites its last part, not the turn", () => {
   const conv = createConversation("long", "anthropic", "claude-opus-5-5");
