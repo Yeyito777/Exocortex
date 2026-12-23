@@ -493,7 +493,7 @@ function performRender(): number {
   noteSwitchPainted();
   // The conversation the sidebar selection rests on: its copy is fetched ahead of a click (viewcache.ts).
   const selected = state.sidebar.open && state.sidebar.selectedItem?.type === "conversation" ? state.sidebar.selectedItem.id : null;
-  daemon?.viewCache?.selected(selected);
+  daemon?.viewCache.selected(selected);
   // Scrolling, streaming and overlays move what is under a still pointer.
   refreshMouseCursor(state);
   const startedAt = state.pendingAI?.metadata?.startedAt;
@@ -910,7 +910,7 @@ function onDaemonEvent(event: Event): void {
   }
   startupProfileEvent(event);
   // A turn ended: copies of conversations that changed are refreshed in the background.
-  if (event.type === "conversation_updated" && wasUpdatedConversationStreaming && !event.summary.streaming) daemon.viewCache?.poke();
+  if (event.type === "conversation_updated" && wasUpdatedConversationStreaming && !event.summary.streaming) daemon.viewCache.poke();
   if (state.sshConnecting?.phase === "loading" && (event.type === "conversation_loaded" || event.type === "tools_available")
       && state.toolsAvailableReceived && state.convId && !isActiveConversationLoading(state) && state.messages.length > 0) {
     // The conversation and its tool styles are here: draw it without waiting
@@ -1161,19 +1161,21 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   prepareConversationOpen(state, convId);
   const viewCache = daemon.viewCache;
   // The conversation being left: its copy is brought up to date by the daemon's next push (or a peek).
-  if (state.convId && state.convId !== convId) viewCache?.left(state.convId);
-  // Over /ssh a conversation opened before paints from its copy; the open
-  // still goes out, and its answer confirms or replaces the copy.
-  const cached = viewCache && state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
+  if (state.convId && state.convId !== convId) viewCache.left(state.convId);
+  // A conversation opened before paints from its copy; the open still goes
+  // out, and its answer confirms or replaces the copy.
+  let cached = state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
+  const current = cached ? viewCache.isCurrent(cached) : false;
+  // The local daemon's answer is a few ms away: a stale copy would only flash.
+  if (!daemon.remoteAlias && !current) cached = null;
   // Local loads land within a frame. Remote ones cross the network, so open
   // the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
   const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state));
-  const current = cached ? viewCache!.isCurrent(cached) : false;
-  switchPaint = { convId, input, startedAt: switchedAt, copy: !daemon.remoteAlias ? "local" : cached ? current ? "current" : "stale" : "none" };
+  switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
-  viewCache?.opened(convId);
+  viewCache.opened(convId);
   const renderMs = renderAfterLocalUiMutation();
   if (cached) afterCachedViewPainted();
   if (PERFORMANCE_PROFILING_ENABLED && renderMs >= 100) {
@@ -1194,7 +1196,7 @@ function afterCachedViewPainted(): void {
 function paintPrefetchedCopy(convId: string): void {
   const open = state.conversationOpenRequest;
   const viewCache = daemon.viewCache;
-  if (!viewCache || state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen || currentChatPreview(state)
+  if (state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen || currentChatPreview(state)
       || open?.convId !== convId || !open.reqId) return;
   const view = viewCache.view(convId, openingViewport(state).folded === true);
   if (!view) return;
