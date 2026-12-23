@@ -15,6 +15,7 @@ import { isAppConversation } from "./app-registry";
 import { messageSequenceOffset } from "./conversation-window";
 import { isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
 import { log } from "./log";
+import { listInternalQueuedMessages } from "./message-queue";
 
 const DEFAULT_AWAY_AFTER_MS = 10 * 60_000;
 const DEFAULT_PUSH_TIMEOUT_MS = 30_000;
@@ -77,7 +78,7 @@ export function storedOwnerReplyMark(message: StoredMessage): OwnerReplyMark {
  * input, relays included (they carry their own `[msg:…]`), is as sent. A queue
  * entry's id seeds the chat id, so a steer the provider already took matches
  * the message stored for it. A reply (`reply.id`, his r on a chat message
- * found in `reply.messages`) starts with a line naming what it answers
+ * found in `reply.messages` or still waiting in the queue) starts with a line naming what it answers
  * (ownerReplyLine); an id that names nothing here leaves his message as typed.
  */
 export function ownerChatPrompt(
@@ -90,7 +91,7 @@ export function ownerChatPrompt(
 ): { text: string; messageId?: string; replyTo?: MessageQuote } {
   if (automation || !qualifiesForOwnerChat(convId, conv)) return { text };
   const messageId = chatMessageId(queueEntryId);
-  const replyTo = reply?.id ? findChatTarget(reply.messages(), reply.id) ?? undefined : undefined;
+  const replyTo = reply?.id ? findChatTarget(reply.messages(), reply.id) ?? findWaitingTarget(convId, reply.id) ?? undefined : undefined;
   const body = replyTo ? withOwnerReply(text, replyTo) : text;
   return { text: ensureOwnerMessageId(body, messageId), messageId, ...(replyTo ? { replyTo } : {}) };
 }
@@ -155,6 +156,18 @@ export function findChatTarget(messages: readonly StoredMessage[], id: string, o
       const words = splitOwnerMessageId(storedText(message)).text;
       return { id, author: "owner", excerpt: quoteExcerpt(words) || (hasImages(message) ? "(image)" : ""), at };
     }
+  }
+  return null;
+}
+
+/**
+ * His message still waiting in the queue, by the chat id it will have. The
+ * chat shows it as sent, so he can reply to it before the turn takes it.
+ */
+function findWaitingTarget(convId: string, id: string): ChatTarget | null {
+  for (const entry of listInternalQueuedMessages()) {
+    if (entry.convId !== convId || entry.automation || entry.command || chatMessageId(entry.id) !== id) continue;
+    return { id, author: "owner", excerpt: quoteExcerpt(entry.text) || (entry.images?.length ? "(image)" : ""), at: entry.createdAt ?? 0 };
   }
   return null;
 }
