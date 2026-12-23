@@ -1,7 +1,7 @@
 /** Native delegation only. Administration uses the daemon's JSON-lines IPC. */
 import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
-import { hasPendingDeferredChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
+import { listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
@@ -163,6 +163,17 @@ function peerMessageHeader(senderId: string, relation: PeerRelation): string {
   return `[message from ${conversationLabel(senderId)}, ${relation === "sibling" ? "your sibling subagent" : "an agent in this project folder"}; answer with exo message if it needs a reply]`;
 }
 
+/**
+ * `message` had a `delivery` ("now" | "after_turn") until Dec 23 2026. A
+ * conversation that copies an older call from its context still sends it.
+ */
+function withoutDelivery(input: Record<string, unknown>): Record<string, unknown> {
+  const message = input.message;
+  if (message === null || typeof message !== "object" || !("delivery" in message)) return input;
+  const { delivery: _dropped, ...rest } = message;
+  return { ...input, message: rest };
+}
+
 export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencies): ExocortexToolRuntime {
   const { server } = deps;
   const track = (parentId: string, childId: string, active: boolean, details?: { title: string; startedAt: number }) => {
@@ -170,7 +181,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   };
   /**
    * Stop a conversation's turn (live or suspended) and pause an active goal.
-   * Automated input already queued for it (a parent's after_turn message, a
+   * Automated input already queued for it (a parent's message, a
    * finished subagent's or task's result, a wake) is dropped too: the turn's
    * end would otherwise start it again at once, unreported. The user's own
    * queued messages stay. Its running notice is cancelled: the caller stopped
@@ -333,6 +344,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
   const runtime: ExocortexToolRuntime = {
     async execute(input, parentId, signal, callerMaxDepth) {
       try {
+        input = withoutDelivery(input);
         validateCommandArgs(exo.inputSchema, input, "exo");
         const spawning = input.subagent !== undefined;
         const actions = [input.subagent, input.message, input.status, input.abort, input.restart, input.reparent]
@@ -385,7 +397,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         }
 
         if (input.message !== undefined) {
-          const message = input.message as { conversation: string; text: string; delivery?: "now" | "after_turn" };
+          const message = input.message as { conversation: string; text: string };
           const named = message.conversation.trim();
           const text = message.text.trim();
           if (!named) throw new Error("message requires an exact conversation ID.");
@@ -408,13 +420,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           if (parent.subagentPolicy && !toOwnParent && !toOwnChild && !peer) {
             throw new Error(`Subagents can message only their parent${ownParentId ? ` (exo:${ownParentId})` : ""}, their own children, their siblings, and agents in their project folder.`);
           }
-          const delivery = message.delivery ?? "now";
-          // A suspended response has no active job but has not finished.
-          // A normal follow-up can wake it. An explicit after_turn cannot.
-          const streaming = convStore.isStreaming(convId);
-          const suspended = !streaming && delivery === "after_turn" && hasPendingDeferredChronoSleep(convId);
-          const targetStatus = streaming ? "streaming" : suspended ? "suspended" : "idle";
-          const timing = delivery === "after_turn" && targetStatus !== "idle" ? "message-end" : "next-turn";
+          // Always the next tool boundary: a message held to the turn's end
+          // can sit for hours and go stale (owner, Dec 23 2026). A suspended
+          // response has no active job, so the message wakes it.
+          const targetStatus = convStore.isStreaming(convId) ? "streaming" : "idle";
           const automation: UserMessageAutomation = { kind: "exo_send", sourceId: parentId };
           // Answering a conversation that asked this one something (its turn reports to it).
           const replying = !toOwnParent && !toOwnChild && !peer && runningSubagentNotification(parentId, convId) !== null;
@@ -422,8 +431,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             // A report up or a note to a peer, labelled with its sender. It asks
             // for no reply: nothing reports the receiver's turn back to the
             // sender, so the two cannot ping-pong. An idle receiver starts a turn
-            // from the queue; a busy one takes it at its next tool boundary (or
-            // after its turn, for after_turn).
+            // from the queue; a busy one takes it at its next tool boundary.
             const header = peer ? peerMessageHeader(parentId, peer)
               : agentMessageHeader({
                 from: parentId,
@@ -431,7 +439,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
                 relation: toOwnParent ? "parent" : "reply",
                 ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
               });
-            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, target.subagentMaxDepth ?? null,
+            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
             // A report or an answer pays what this turn owes the receiver.
             markSubagentNotificationsReported(parentId, convId);
@@ -439,7 +447,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,
               delivers: targetStatus === "idle" ? `starts a turn in ${whom} now`
-                : timing === "next-turn" ? `at ${toOwnParent ? "your parent's" : "its"} next tool boundary` : `as a new turn after ${toOwnParent ? "your parent's" : "its"} active one ends`,
+                : `at ${toOwnParent ? "your parent's" : "its"} next tool boundary`,
               note: "No reply is requested, and none comes back automatically.",
             });
           }
@@ -450,11 +458,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             const header = agentMessageHeader({
               from: parentId, title: convStore.getIndexedSummary(parentId)?.title, relation: "note",
             });
-            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, timing, undefined, undefined, undefined,
+            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, undefined, undefined,
               undefined, undefined, automation);
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,
-              delivers: timing === "next-turn" ? "at the active turn's next tool boundary" : "as a new turn after the active one ends",
+              delivers: "at the active turn's next tool boundary",
             });
           }
           // An idle conversation starts its turn now, as a subagent does, and
