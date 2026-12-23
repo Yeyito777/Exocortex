@@ -58,6 +58,21 @@ function since(from: Reading, to: Reading, job: string): Stretch {
   };
 }
 
+/** Unnamed time ends here: remember it when it was long, between which two names. */
+function boundary(next: string, at: number): void {
+  if (at - last.at < READING_INTERVAL_MS) return;
+  const reading = read(at);
+  if (at - last.at >= STRETCH_MIN_MS) gap = since(last, reading, `between ${lastJob} and ${next}`);
+  last = reading;
+}
+
+/** Name a point in a long async function: a freeze outside any job() is reported between the two nearest names. */
+export function mark(name: string): void {
+  if (current !== null) return;
+  boundary(name, performance.now());
+  lastJob = name;
+}
+
 /** Name a piece of synchronous main-thread work. A job inside another one is listed as its part. */
 export function job<T>(name: string, run: () => T): T {
   const startedAt = performance.now();
@@ -67,11 +82,7 @@ export function job<T>(name: string, run: () => T): T {
       if (ms >= 1) (parts ??= new Map()).set(name, (parts.get(name) ?? 0) + ms);
     }
   }
-  if (startedAt - last.at >= READING_INTERVAL_MS) {
-    const reading = read(startedAt);
-    if (startedAt - last.at >= STRETCH_MIN_MS) gap = since(last, reading, `after ${lastJob}`);
-    last = reading;
-  }
+  boundary(name, startedAt);
   current = name;
   parts = null;
   try { return run(); } finally {
@@ -97,6 +108,18 @@ export function jobs<T extends object>(prefix: string, functions: T): T {
     const name = `${prefix} ${key}`;
     return [key, (...args: unknown[]) => job(name, () => (value as (...args: unknown[]) => unknown)(...args))];
   })) as T;
+}
+
+/** `target` with each of its class's methods running as a job. */
+export function jobMethods<T extends object>(prefix: string, target: T): T {
+  const wrapped = Object.create(target) as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(target))) {
+    const method = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(target), key)?.value as unknown;
+    if (key === "constructor" || typeof method !== "function") continue;
+    const name = `${prefix} ${key}`;
+    wrapped[key] = (...args: unknown[]) => job(name, () => (method as (...args: unknown[]) => unknown).apply(target, args));
+  }
+  return wrapped as T;
 }
 
 function rounded(times: Map<string, number>): Record<string, number> {

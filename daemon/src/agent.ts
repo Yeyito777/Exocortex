@@ -10,6 +10,7 @@
  */
 
 import { streamMessage, type ApiToolCall, type ProviderTurnSession } from "./api";
+import { mark } from "./freeze-monitor";
 import { log } from "./log";
 import { recordToolCallDiagnostics } from "./diagnostics";
 import { type ProviderId, type ModelId, type EffortLevel, type Block, type ToolCallBlock, type ToolResultBlock, type ToolCallPresentation, type ApiMessage, type ApiContentBlock, type TokenTrackingContext, type MessageBilling } from "./messages";
@@ -280,6 +281,7 @@ export async function runAgentLoop(
       round, provider, model,
     }) : undefined;
     let profileOutcome = "error";
+    mark("model round");
     try {
     log("info", `agent: round ${round}, messages=${messages.length}, provider=${provider}, model=${model}`);
 
