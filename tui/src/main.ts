@@ -154,9 +154,9 @@ import { STALL_PROFILE, stallMark, stallSpan } from "./stallprofile";
 /** History payloads the stall profiler marks on arrival (first content, whole window). */
 const HISTORY_PROFILE_EVENTS = new Set(["conversation_loaded", "conversation_history_loaded", "history_updated", "display_blocks_loaded", "tool_outputs_loaded"]);
 import { takeEarlySshProcess } from "./early-ssh";
-import { spawnReusingSshProxy, sshProbeFallback } from "./ssh-mux";
+import { closeSshMaster, spawnReusingSshProxy, sshProbeFallback } from "./ssh-mux";
 import { applyTuiLaunchOptions, parseTuiLaunchArgs, TUI_USAGE, type TuiLaunchOptions } from "./launchargs";
-import { reconnectDelayMs } from "./reconnect-delay";
+import { reconnectDelayMs, SSH_BRISK_ATTEMPTS } from "./reconnect-delay";
 import { msUntilLocalMidnight } from "./metadata";
 
 // ── State ───────────────────────────────────────────────────────────
@@ -228,6 +228,7 @@ let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let wakeTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
 let standbyRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let reconnecting = false;
@@ -428,6 +429,7 @@ function clearReconnectTimer(): void {
 const FRAME_DELAY_MS = 16;
 let lastFrameStartedAt = -Infinity;
 const EVENT_LOOP_CHECK_INTERVAL_MS = 1_000;
+const WAKE_CHECK_INTERVAL_MS = 1_000;
 const EVENT_LOOP_LAG_WARN_MS = 250;
 
 /**
@@ -500,7 +502,7 @@ function performRender(): number {
   noteSwitchPainted();
   // The conversation the sidebar selection rests on: its copy is fetched ahead of a click (viewcache.ts).
   const selected = state.sidebar.open && state.sidebar.selectedItem?.type === "conversation" ? state.sidebar.selectedItem.id : null;
-  daemon?.viewCache?.selected(selected);
+  daemon?.viewCache.selected(selected);
   // Scrolling, streaming and overlays move what is under a still pointer.
   refreshMouseCursor(state);
   const startedAt = state.pendingAI?.metadata?.startedAt;
@@ -919,7 +921,7 @@ function onDaemonEvent(event: Event): void {
   }
   startupProfileEvent(event);
   // A turn ended: copies of conversations that changed are refreshed in the background.
-  if (event.type === "conversation_updated" && wasUpdatedConversationStreaming && !event.summary.streaming) daemon.viewCache?.poke();
+  if (event.type === "conversation_updated" && wasUpdatedConversationStreaming && !event.summary.streaming) daemon.viewCache.poke();
   if (state.sshConnecting?.phase === "loading" && (event.type === "conversation_loaded" || event.type === "tools_available")
       && state.toolsAvailableReceived && state.convId && !isActiveConversationLoading(state) && state.messages.length > 0) {
     // The conversation and its tool styles are here: draw it without waiting
@@ -1170,19 +1172,21 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   prepareConversationOpen(state, convId);
   const viewCache = daemon.viewCache;
   // The conversation being left: its copy is brought up to date by the daemon's next push (or a peek).
-  if (state.convId && state.convId !== convId) viewCache?.left(state.convId);
-  // Over /ssh a conversation opened before paints from its copy; the open
-  // still goes out, and its answer confirms or replaces the copy.
-  const cached = viewCache && state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
+  if (state.convId && state.convId !== convId) viewCache.left(state.convId);
+  // A conversation opened before paints from its copy; the open still goes
+  // out, and its answer confirms or replaces the copy.
+  let cached = state.convId !== convId ? viewCache.view(convId, openingViewport(state).folded === true) : null;
+  const current = cached ? viewCache.isCurrent(cached) : false;
+  // The local daemon's answer is a few ms away: a stale copy would only flash.
+  if (!daemon.remoteAlias && !current) cached = null;
   // Local loads land within a frame. Remote ones cross the network, so open
   // the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
   const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state));
-  const current = cached ? viewCache!.isCurrent(cached) : false;
-  switchPaint = { convId, input, startedAt: switchedAt, copy: !daemon.remoteAlias ? "local" : cached ? current ? "current" : "stale" : "none" };
+  switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
-  viewCache?.opened(convId);
+  viewCache.opened(convId);
   const renderMs = renderAfterLocalUiMutation();
   if (cached) afterCachedViewPainted();
   if (PERFORMANCE_PROFILING_ENABLED && renderMs >= 100) {
@@ -1203,7 +1207,7 @@ function afterCachedViewPainted(): void {
 function paintPrefetchedCopy(convId: string): void {
   const open = state.conversationOpenRequest;
   const viewCache = daemon.viewCache;
-  if (!viewCache || state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen || currentChatPreview(state)
+  if (state.convId !== convId || !isActiveConversationLoading(state) || state.provisionalOpen || currentChatPreview(state)
       || open?.convId !== convId || !open.reqId) return;
   const view = viewCache.view(convId, openingViewport(state).folded === true);
   if (!view) return;
@@ -2489,6 +2493,29 @@ function scheduleReconnectAttempt(): void {
   }, reconnectDelayMs(failedReconnectAttempts++, Boolean(daemon.remoteAlias)));
 }
 
+/** The user is back (a key, the machine woke): a retry still waiting its turn goes now, and briskly after. */
+function hurryReconnect(): void {
+  if (!reconnectTimer || failedReconnectAttempts < SSH_BRISK_ATTEMPTS) return;
+  clearReconnectTimer();
+  failedReconnectAttempts = 0;
+  reconnecting = false;
+  void reconnectToDaemon();
+}
+
+/** A clock that jumped means the machine slept: the SSH link may have died without a sign. */
+function startWakeMonitor(): void {
+  let last = Date.now();
+  wakeTimer = setInterval(() => {
+    const now = Date.now();
+    const slept = now - last > WAKE_CHECK_INTERVAL_MS + 5_000;
+    last = now;
+    if (!slept) return;
+    hurryReconnect();
+    daemon.checkLink();
+  }, WAKE_CHECK_INTERVAL_MS);
+  wakeTimer.unref?.();
+}
+
 function restoreDaemonSessionAfterReconnect(
   conversationWillReload: boolean,
   bootstrapAlreadyRequested = false,
@@ -2734,6 +2761,7 @@ async function main(): Promise<void> {
   }, undefined, undefined, {
     spawnSshProcess: alias => takeEarlySshProcess(alias) ?? spawnReusingSshProxy(alias),
     sshProbeFallback,
+    dropSshMaster: closeSshMaster,
   });
   daemon.setSidebarViewHint(sidebarViewHint);
   daemon.setScratchpadHashes(() => state.scratchpads.hashes());
@@ -2920,8 +2948,12 @@ async function main(): Promise<void> {
     if (!running) cleanup();
   }
 
-  process.stdin.on("data", (data: Buffer) => terminalControlBuffer?.feed(data));
+  process.stdin.on("data", (data: Buffer) => {
+    hurryReconnect();
+    terminalControlBuffer?.feed(data);
+  });
 
+  startWakeMonitor();
   startEventLoopLagMonitor();
   // Keep only the currently visible OpenAI view ready while idle, before the
   // daemon's five-minute parked-socket expiry. This never submits model work.
@@ -2980,6 +3012,7 @@ function cleanup(): void {
     clearInterval(standbyRefreshTimer);
     standbyRefreshTimer = null;
   }
+  if (wakeTimer) clearInterval(wakeTimer);
   if (eventLoopLagTimer) {
     clearInterval(eventLoopLagTimer);
     eventLoopLagTimer = null;
