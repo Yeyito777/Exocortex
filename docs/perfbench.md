@@ -31,6 +31,13 @@ switch sidebar scroll views type stream agents` (default all, about three minute
 Times run from the key press to the last byte of the frame that shows its
 effect; "CPU ms each" is the TUI's own CPU per press.
 
+- `agents` switches chats while 10 agents work and splits each switch into its
+  stages, from the logs of both processes (kept as LABEL.log and LABEL.tui.log),
+  with what the daemon was busy with during the slowest. After `scroll` it
+  includes two chats left scrolled far up.
+- `warm` (only when named, two minutes) opens the same chats in a TUI just
+  started and in one that has opened 20 others.
+
 - `DUMP=1` writes the screens (LABEL.screens.txt), `STALLS=1` the main thread's
   blocked stretches and spans ([tui-stall-profiling.md](tui-stall-profiling.md)),
   `PROF=1` a CPU profile of the TUI.
