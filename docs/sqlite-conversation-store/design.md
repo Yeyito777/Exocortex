@@ -19,8 +19,44 @@ subscriber state remain ephemeral.
 
 ## Connection and transaction model
 
-One daemon process owns one lazily opened `bun:sqlite` connection to
-`<dataDir>/exocortex.sqlite3`.
+One daemon process owns `<dataDir>/exocortex.sqlite3`. A commit waits for the
+disk, so the daemon's main thread makes none: its connection is read-only, and
+one worker (`conversation-writer-worker.ts`) has the connection that writes.
+The main thread's side of it is `conversation-writer.ts`, and
+`writer-conversation-store.ts` is the store the daemon uses on top.
+
+- **Order.** Writes are stored strictly in the order they were sent. Those that
+  wait together share a commit; one that is refused undoes only itself.
+- **Conversation saves are posted.** `chat-writes.ts` compares the conversation
+  with what was last sent and makes one plain value of the difference, which
+  the worker checks and applies. The caller goes on at once, so a save says
+  nothing about being stored: whoever promises that awaits
+  `convStore.saved(id)`. A turn does so before it acknowledges a prompt, before
+  every model request and before it is reported as ended (`message_complete`).
+  After that it waits for no save: a client may send the next prompt at once,
+  so what changes later (a goal's count, unread) is only posted.
+- **Every other write blocks** until the worker has stored it.
+- **Reads see every write made before them.** A read of something with a write
+  under way blocks until that is stored; commands that open or page a
+  conversation await its save first. Such waits of 50 ms or more are logged
+  (`sqlite: waited 120 ms: save: saveQueuedMessages`).
+- **A refused save** leaves the conversation in memory, where it cannot be
+  evicted, tells its clients, and is tried again with growing pauses up to a
+  minute. A prompt or queued message that could not be stored is taken out of
+  the transcript again: its sender is told, a queued one stays queued.
+- **A lost worker** is replaced. Each save raises `storage_generation` by one,
+  so the stored value tells which of the saves under way were still committed;
+  the others count as refused.
+- **State files** that say something is over whose result a conversation has
+  (Chrono sleeps, notifications) go through `disk-queue.ts`, which writes them
+  only after the database writes made before them.
+- **Stopping** stores everything sent and then closes the database. Unlike
+  before, a daemon that is killed can lose saves that nobody had awaited yet: at
+  most what changed in the last commit's time.
+
+`diagnostics.inlineSaves: true` in the config, read at start, makes the main
+thread write through one connection of its own instead, as other programs that
+open the store (scripts, tests, migration) do. JSON storage is never affected.
 
 Connection policy:
 
@@ -28,8 +64,10 @@ Connection policy:
 - `synchronous=NORMAL`
 - `foreign_keys=ON`
 - `busy_timeout=5000`
-- bounded automatic checkpointing plus an explicit truncate checkpoint on clean
-  close/backup
+- checkpoints in a worker beside the writer (`wal-checkpointer.ts`), plus an
+  explicit truncate checkpoint on clean close/backup. SQLite up to 3.51.2, which
+  macOS has, can corrupt the database when one connection checkpoints while
+  another writes: there the writer checkpoints itself, when it is idle
 - all schema migrations and multi-row mutations use transactions
 
 SQLite serializes writes. Repository reads return newly deserialized immutable
@@ -105,8 +143,8 @@ output is indexed by FTS.
 Every save, unwind, delete, restore, queue snapshot, and stack mutation runs in a
 transaction. Conversation saves update metadata, changed message rows, tool
 output rows, display rows, active context, and generation in one commit.
-Transactions either return success after commit or throw before in-memory callers
-acknowledge. SQLite's rollback journal/WAL semantics supply crash atomicity;
+Transactions either return success after commit or throw; what a caller does
+with either is under "Connection and transaction model". SQLite's rollback journal/WAL semantics supply crash atomicity;
 tests inject failures inside transactions and reopen the database.
 
 ## Schema migration policy

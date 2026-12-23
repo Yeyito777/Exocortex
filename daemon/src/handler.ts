@@ -130,9 +130,12 @@ import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { randomUUID } from "crypto";
+import { openAllToolOutputs, openWholeDisplay, type StoredRead } from "./stored-reads";
+import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
   buildExternalNotificationEnvelope,
+  externalNotificationsSaved,
   hasExternalNotificationReceipt,
   listExternalNotificationSources,
   listExternalNotificationSubscriptions,
@@ -1289,6 +1292,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     build?: boolean;
     /** The daemon's record of the client's copy (baseCopy): the page goes against it instead of cachedEntryHashes. */
     fromCopy?: { seq: number; page: PageBase };
+    /** The entries come from this read (stored-reads.ts), after the pinned ones. */
+    whole?: StoredRead<WholeDisplayHead>;
   }
 
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */
@@ -1407,7 +1412,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
     // Tool-result bodies are fetched separately only when the TUI expands them.
     const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
-    const data = getRenderSnapshot(convId, snapshotDiagnostics);
+    const data = emit.whole ? convStore.wholeDisplaySnapshot(convId, emit.whole.head) : getRenderSnapshot(convId, snapshotDiagnostics);
     if (!data) return null;
     const compactStartedAt = metrics ? performance.now() : 0;
     const compactData = compactHistoryImages(data);
@@ -1446,7 +1451,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       goal: summary?.goal ?? null,
       btw,
     };
-    const responseBytes = emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
+    if (emit.whole) void server.sendRead(target, full, "entries", emit.whole);
+    const responseBytes = emit.whole ? 0 : emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
     if (metrics) {
       metrics.snapshot = snapshotDiagnostics ?? {};
       metrics.compactMs = compactMs;
@@ -2051,6 +2057,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     server.broadcast({ type: "connectivity_status", ...snapshot });
   });
 
+  convStore.setSaveRefusedListener((convId, reason) => {
+    server.sendToSubscribers(convId, { type: "error", convId, message: `This conversation could not be saved and is being tried again: ${reason}` });
+  });
+
   convStore.setQueuedMessagesChangedListener((messages) => {
     server.broadcast({ type: "queue_updated", messages: messages.filter(message => !isHiddenConversation(message.convId)) });
     // Automated input waits for a boundary, but would end a suspended chrono
@@ -2071,6 +2081,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     "set_fast_mode", "get_system_prompt", "load_tool_instructions",
     "save_tool_instructions",
   ]);
+  const READS_STORED = new Set([
+    "load_conversation", "load_conversation_history", "load_display_blocks", "load_tool_outputs", "get_conversation_info",
+  ]);
+  /** A turn that is storing this entry has taken it, and removes it from the queue once it has. */
+  const queueEntryTaken = async (queueId: string | undefined) => {
+    const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
+    if (convId && convStore.saving(convId)) await convStore.saved(convId).catch(() => {});
+  };
   // Commands for one conversation take effect in arrival order. An inline
   // `/model` arrives as set_model … send_message in one burst; without this the
   // warm-up let the turn be admitted first, under the old model. A command
@@ -2087,8 +2105,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
+    // The database's writer has what these are about to read: let it finish without holding everyone up.
+    const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms)) {
+    if (convId !== null && (earlier || warms || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       void started.then(() => {
@@ -2097,6 +2117,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     try {
       if (earlier) await earlier;
+      for (let tries = 0; tries < 5 && waitsForSave(); tries++) await convStore.saved(convId!).catch(() => {});
       if (cmd.type === "load_instructions" && convId) {
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
@@ -3092,7 +3113,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           });
           try {
             if (subscription.delivery === "soft") {
-              const queued = enqueueExternalNotificationSoftWake(subscription, {
+              const queued = await enqueueExternalNotificationSoftWake(subscription, {
                 eventId,
                 text,
                 ...(cmd.data !== undefined ? { data: cmd.data } : {}),
@@ -3105,8 +3126,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 status: queued.duplicate ? "duplicate" : "queued",
               });
             } else if (subscription.delivery === "inbox") {
-              await convStore.getAsync(subscription.convId);
-              if (!convStore.appendExternalInboxNotification(subscription.convId, envelope, Date.now(), subscription.id)) {
+              if (!await convStore.appendExternalInboxNotification(subscription.convId, envelope, Date.now(), subscription.id)) {
                 throw new Error("Conversation not found");
               }
               recordExternalNotificationReceipt(subscription.id, eventId);
@@ -3143,6 +3163,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        // The publisher does not send these again. What was delivered stays so if the note of it cannot be saved.
+        await externalNotificationsSaved().catch(() => {});
         server.sendTo(client, {
           type: "external_notification_publish_result",
           reqId: cmd.reqId,
@@ -3975,6 +3997,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "unqueue_message": {
+        await queueEntryTaken(cmd.queueId);
         const ok = cmd.queueId
           ? convStore.removeQueuedMessageById(cmd.queueId)
           : (cmd.convId && cmd.text ? convStore.removeQueuedMessage(cmd.convId, cmd.text) : false);
@@ -3987,6 +4010,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "update_queued_message": {
+        await queueEntryTaken(cmd.queueId);
         const existing = convStore.getQueuedMessageById(cmd.queueId);
         rememberSentImages(existing?.convId, cmd.images);
         if (existing?.command) {
@@ -4296,6 +4320,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const loadStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
         let outputs;
         try {
+          if (cmd.toolCallIds === undefined && isSqliteConversationStore()) {
+            const read = await openAllToolOutputs(cmd.convId);
+            if (!read) server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
+            else await server.sendRead(client, { type: "tool_outputs_loaded", reqId: cmd.reqId, convId: cmd.convId, outputs: [] }, "outputs", read);
+            break;
+          }
           outputs=isSqliteConversationStore()
             ? await loadToolOutputsOffThread(cmd.convId,cmd.toolCallIds)
             : convStore.getToolOutputs(cmd.convId,cmd.toolCallIds);
@@ -4374,7 +4404,23 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           : record?.previous?.seq === cmd.baseCopy ? record?.previous : undefined;
         const liveBase = fromCopy ? fromCopy.live ?? undefined
           : client.capabilities?.has("history-push") && isLiveBlocksBase(cmd.liveBase) ? cmd.liveBase : undefined;
-        const loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
+        // A whole chat can be a hundred megabytes: a worker reads it. When the
+        // chat changed since the read began, it is read once more; after that, here.
+        let loaded: ReturnType<typeof sendCompactConversationLoaded> = null;
+        const whole = cmd.turns === undefined && !client.capabilities?.has("history-pagination");
+        for (let attempt = 0; whole && !loaded && attempt < 2 && convStore.displayIsStored(cmd.convId); attempt++) {
+          await convStore.saved(cmd.convId).catch(() => {});
+          const read = await openWholeDisplay(cmd.convId).catch(error => {
+            log("warn", `handler: reading ${cmd.convId} off the main thread failed: ${error instanceof Error ? error.message : String(error)}`);
+            return null;
+          });
+          if (!read) break;
+          while (client.sendingRead) await client.sendingRead;
+          if (client.socket?.destroyed) { read.close(); return; }
+          loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, undefined, metrics, undefined, undefined, undefined, { whole: read });
+          if (!loaded) read.close();
+        }
+        loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
           { liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
         if (!loaded) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });

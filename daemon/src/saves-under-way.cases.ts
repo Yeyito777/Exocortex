@@ -1,0 +1,310 @@
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { connect as netConnect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DaemonServer, type ConnectedClient } from "./server";
+import { createHandler } from "./handler";
+import * as convStore from "./conversations";
+import { sqliteConversationStorePath } from "./persistence";
+import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
+import { runDirectSendOnce } from "./direct-send";
+import type { streamMessage } from "./api";
+import type { Command } from "./protocol";
+import { isRealUserMessage } from "./messages";
+import { withoutChatId } from "./chat-id-test-helpers";
+import { refuseMessages, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
+
+// Prompts whose save is slow, refused or overtaken, through the real server,
+// handler and orchestrator with a scripted model.
+
+type Json = Record<string, any>;
+interface Conn { events: Json[]; send(cmd: Json): void; wait(match: (event: Json) => boolean, label: string): Promise<Json> }
+
+const path = sqliteConversationStorePath();
+let dir: string, server: DaemonServer, handle: ReturnType<typeof createHandler>;
+let requests: string[][] = [];
+let answer: (round: number) => ReturnType<typeof streamMessage>;
+const sockets: Socket[] = [], ids: string[] = [];
+let clock = Date.now();
+
+const text = (message: { content: unknown }) => withoutChatId(typeof message.content === "string" ? message.content
+  : (message.content as Array<{ text?: string }>).map(block => block.text ?? "").join(""));
+const stored = (id: string) => storedTexts(path, id).map(withoutChatId);
+const reply = (value: string) => Promise.resolve({
+  text: value, thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: value }], toolCalls: [], inputTokens: 1, outputTokens: 1,
+});
+const callbacks: OrchestrationCallbacks = {
+  onHeaders() {}, onComplete() {},
+  streamMessageFn: ((_provider, messages) => {
+    requests.push(messages.filter(message => message.role === "user").map(text));
+    return answer(requests.length);
+  }) as typeof streamMessage,
+};
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), "exo-saves-"));
+  server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
+    if (cmd.type !== "send_message") return handle(client, cmd);
+    // The handler's own path for a direct send, with the scripted model.
+    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, onUserMessageCommitted =>
+      orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
+      .catch(error => server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: (error as Error).message }));
+  });
+  handle = createHandler(server);
+  await server.start();
+});
+afterAll(async () => {
+  await handle.stop();
+  await server.stop();
+  rmSync(dir, { recursive: true, force: true });
+});
+afterEach(() => {
+  for (const socket of sockets.splice(0)) socket.destroy();
+  for (const id of ids.splice(0)) if (convStore.hasConversation(id)) convStore.remove(id);
+  requests = [];
+});
+
+async function until(done: () => boolean, label: string, ms = 3_000): Promise<void> {
+  for (let i = 0; i < ms / 5 && !done(); i++) await Bun.sleep(5);
+  if (!done()) throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function connect(): Promise<Conn> {
+  const socket = netConnect(join(dir, "daemon.sock"));
+  sockets.push(socket);
+  await new Promise<void>((resolve, reject) => { socket.once("connect", resolve); socket.once("error", reject); });
+  const events: Json[] = [];
+  let buffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (data: string) => {
+    const lines = (buffer + data).split("\n");
+    buffer = lines.pop()!;
+    for (const line of lines) if (line.trim()) events.push(JSON.parse(line));
+  });
+  return {
+    events,
+    send: cmd => { socket.write(JSON.stringify(cmd) + "\n"); },
+    wait: async (match, label) => { await until(() => events.some(match), label); return events.find(match)!; },
+  };
+}
+
+/** A conversation that has had one exchange, open in a client. */
+async function opened(): Promise<{ id: string; client: Conn; say(text: string): string }> {
+  answer = () => reply("hello");
+  const id = `saves-${crypto.randomUUID()}`;
+  ids.push(id);
+  convStore.create(id, "openai", "gpt-6.1-sol", "saves");
+  convStore.flush(id);
+  const client = await connect();
+  client.send({ type: "subscribe", convId: id });
+  const say = (text: string) => {
+    const reqId = `${text}-${++clock}`;
+    client.send({ type: "send_message", reqId, convId: id, text, startedAt: clock });
+    return reqId;
+  };
+  const first = say("first");
+  await client.wait(event => event.type === "ack" && event.reqId === first, "the first ack");
+  await idle(id);
+  requests = [];
+  client.events.length = 0;
+  return { id, client, say };
+}
+const idle = (id: string) => until(() => !convStore.isStreaming(id) && !convStore.saving(id), "the turn to end");
+const prompts = (id: string) => convStore.get(id)!.messages.filter(isRealUserMessage).map(text);
+const underWay = (id: string) => until(() => convStore.saving(id), "a save under way");
+
+test("a prompt is acknowledged and sent to the model once it is stored, and nobody else waits", async () => {
+  const { id, client, say } = await opened();
+  const other = await connect();
+  const disk = await stopDisk(path);
+  const reqId = say("second");
+  await underWay(id);
+  const at = performance.now();
+  other.send({ type: "list_conversations", reqId: "list" });
+  await other.wait(event => event.reqId === "list", "another client's answer");
+  expect(performance.now() - at).toBeLessThan(1_000);
+  expect(client.events.some(event => event.reqId === reqId || event.type === "user_message")).toBe(false);
+  expect(requests).toEqual([]);
+  disk.release();
+  await client.wait(event => event.type === "ack" && event.reqId === reqId, "the ack");
+  expect(stored(id)).toContain("second");
+  await idle(id);
+  expect(requests).toHaveLength(1);
+  expect(stored(id).slice(-2)).toEqual(["second", "hello"]);
+});
+
+test("a turn's end is announced once its answer is stored, and the next prompt is taken at once", async () => {
+  const { id, client, say } = await opened();
+  let disk!: Awaited<ReturnType<typeof stopDisk>>;
+  answer = async () => { disk = await stopDisk(path); return await reply("the answer"); };
+  say("second");
+  await until(() => requests.length === 1 && convStore.get(id)!.messages.map(text).includes("the answer") && convStore.saving(id), "the answer's save");
+  await Bun.sleep(50);
+  expect(client.events.filter(event => event.type === "message_complete" || event.type === "streaming_stopped")).toEqual([]);
+  answer = () => reply("hello");
+  disk.release();
+  await client.wait(event => event.type === "message_complete", "the end of the turn");
+  expect(stored(id).at(-1)).toBe("the answer");
+  const reqId = say("third");
+  expect((await client.wait(event => event.reqId === reqId, "the next prompt's answer")).type).toBe("ack");
+  await idle(id);
+  expect(prompts(id)).toEqual(["first", "second", "third"]);
+});
+
+test("200 prompts on a slow disk, each sent the moment the last turn's end arrives: none is refused", async () => {
+  const { id, client } = await opened();
+  // The turn's end leaves something to save after it is announced, as a goal's count does.
+  const send = server.sendToSubscribers.bind(server);
+  let ends = 0;
+  server.sendToSubscribers = (convId, event) => {
+    send(convId, event);
+    if (event.type !== "message_complete") return;
+    convStore.get(id)!.title = `end ${++ends}`;
+    convStore.markDirty(id);
+  };
+  const disk = await slowDisk(path, 5);
+  try {
+    const socket = sockets.at(-1)!;
+    const answers: string[] = [];
+    let sent = 0, buffer = "";
+    const next = () => { client.send({ type: "send_message", reqId: `row-${++sent}`, convId: id, text: `prompt ${sent}`, startedAt: ++clock }); };
+    // Straight from the socket: a poll would give the daemon time.
+    socket.on("data", (data: string) => {
+      const lines = (buffer + data).split("\n");
+      buffer = lines.pop()!;
+      for (const line of lines) {
+        const event = JSON.parse(line) as Json;
+        if (String(event.reqId).startsWith("row-")) answers.push(event.type === "ack" ? "ack" : event.message);
+        if (event.type === "message_complete" && sent < 200) next();
+      }
+    });
+    next();
+    await until(() => ends === 200 || answers.some(answer => answer !== "ack"), "200 turns", 20_000);
+    expect(answers.filter(answer => answer !== "ack")).toEqual([]);
+    await idle(id);
+    expect(answers).toHaveLength(200);
+  } finally {
+    disk.release();
+    server.sendToSubscribers = send;
+  }
+  const expected = ["first", ...Array.from({ length: 200 }, (_, i) => `prompt ${i + 1}`)];
+  expect(prompts(id)).toEqual(expected);
+  expect(stored(id).filter(text => text !== "hello")).toEqual(expected);
+}, 25_000);
+
+test("Stop while a prompt is being saved keeps the prompt and asks the model nothing", async () => {
+  const { id, client, say } = await opened();
+  const disk = await stopDisk(path);
+  say("second");
+  await underWay(id);
+  client.send({ type: "abort", reqId: "stop", convId: id });
+  await client.wait(event => event.type === "ack" && event.reqId === "stop", "the stop's ack");
+  disk.release();
+  await client.wait(event => event.type === "streaming_stopped", "the end of the turn");
+  await idle(id);
+  expect(requests).toEqual([]);
+  expect(prompts(id)).toEqual(["first", "second"]);
+  expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
+});
+
+test("deleting a conversation while a prompt is being saved ends its turn, and undo brings the prompt back", async () => {
+  const { id, client, say } = await opened();
+  const disk = await stopDisk(path, 300);
+  const reqId = say("second");
+  await underWay(id);
+  client.send({ type: "delete_conversation", reqId: "delete", convId: id });
+  await client.wait(event => event.type === "conversation_deleted", "the deletion");
+  disk.release();
+  await client.wait(event => event.reqId === reqId, "an answer to the send");
+  expect([requests, convStore.isStreaming(id)]).toEqual([[], false]);
+  client.send({ type: "undo_delete", reqId: "undo" });
+  await until(() => convStore.hasConversation(id), "the undo");
+  await convStore.getAsync(id);
+  expect(prompts(id)).toEqual(["first", "second"]);
+});
+
+test("undoing a prompt while it is being saved takes it out, and the next one goes through", async () => {
+  const { id, client, say } = await opened();
+  const disk = await stopDisk(path, 300);
+  say("second");
+  await underWay(id);
+  client.send({ type: "unwind_conversation", reqId: "unwind", operationId: "op-1", convId: id, userMessageIndex: 1, expectedStartedAt: clock });
+  await client.wait(event => event.type === "conversation_unwound" || (event.type === "error" && event.reqId === "unwind"), "the unwind");
+  disk.release();
+  await idle(id);
+  expect(client.events.filter(event => event.type === "conversation_unwound")).toHaveLength(1);
+  expect([prompts(id), requests]).toEqual([["first"], []]);
+  say("third");
+  await until(() => requests.length === 1, "the third prompt's request");
+  await idle(id);
+  expect(prompts(id)).toEqual(["first", "third"]);
+  expect(stored(id).slice(-2)).toEqual(["third", "hello"]);
+});
+
+test("two clients sending at once: one prompt runs, the other is refused or queued, none is lost or doubled", async () => {
+  const { id, client, say } = await opened();
+  const other = await connect();
+  const disk = await stopDisk(path, 300);
+  const reqId = say("from one");
+  await underWay(id);
+  other.send({ type: "send_message", reqId: "direct", convId: id, text: "from two", startedAt: ++clock });
+  other.send({ type: "queue_message", reqId: "queued", convId: id, text: "from two, queued", timing: "next-turn" });
+  expect((await other.wait(event => event.reqId === "direct", "the refusal")).message).toBe("Already streaming");
+  disk.release();
+  await client.wait(event => event.type === "ack" && event.reqId === reqId, "the ack");
+  await other.wait(event => event.reqId === "queued", "the queue's answer");
+  await until(() => prompts(id).length === 3 && convStore.getQueuedMessages(id).length === 0, "the queued prompt");
+  await idle(id);
+  expect(prompts(id)).toEqual(["first", "from one", "from two, queued"]);
+  expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
+});
+
+test("a prompt that cannot be stored comes back to its sender, and the conversation goes on", async () => {
+  const { id, client, say } = await opened();
+  const allow = refuseMessages(path, "unlucky");
+  const reqId = say("unlucky");
+  const error = await client.wait(event => event.type === "error" && event.reqId === reqId, "the error");
+  expect(error.message).toContain("the disk is full");
+  await idle(id);
+  expect([requests, prompts(id), convStore.isStreaming(id)]).toEqual([[], ["first"], false]);
+  // Others are stored, and this one too when it is sent again.
+  say("lucky");
+  await until(() => requests.length === 1, "the next prompt");
+  await idle(id);
+  allow();
+  say("unlucky");
+  await until(() => requests.length === 2, "the prompt sent again");
+  await idle(id);
+  expect(stored(id).filter(value => value !== "hello")).toEqual(["first", "lucky", "unlucky"]);
+});
+
+test("a queued prompt that joins a turn and cannot be stored stays queued; the model is not asked past it", async () => {
+  const { id, client, say } = await opened();
+  let finish!: () => void;
+  const tool = new Promise<void>(resolve => { finish = resolve; });
+  answer = async round => {
+    if (round > 1) return reply("done");
+    await tool;
+    return { ...await reply("looking"), stopReason: "tool_use" as const, toolCalls: [{ id: "call-1", name: "no_such_tool", input: {} }] };
+  };
+  say("second");
+  await until(() => requests.length === 1, "the first request");
+  const allow = refuseMessages(path, "unlucky");
+  client.send({ type: "queue_message", reqId: "queued", convId: id, text: "unlucky", timing: "next-turn" });
+  await client.wait(event => event.reqId === "queued", "the queue's answer");
+  finish();
+  await until(() => client.events.some(event => event.type === "streaming_stopped"), "the turn to fail");
+  // It has been tried again by itself, too.
+  await idle(id);
+  expect(requests).toHaveLength(1);
+  expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["unlucky"]);
+  expect(prompts(id)).toEqual(["first", "second"]);
+  allow();
+  answer = () => reply("done");
+  say("third");
+  await until(() => prompts(id).includes("unlucky") && convStore.getQueuedMessages(id).length === 0, "the queued prompt");
+  await idle(id);
+  expect(prompts(id)).toEqual(["first", "second", "third", "unlucky"]);
+  expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
+});

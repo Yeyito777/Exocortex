@@ -240,6 +240,11 @@ interface ProjectionRow {
 /** Of the entries stored whole before schema v16, those with a larger row are split. */
 const SPLIT_ROW_BYTES = 48 * 1024;
 
+/** What a whole display says before its entries (readWholeDisplay). */
+export type WholeDisplayHead = Omit<StoredDisplayHistoryPage, "entries"> & { readRevision: string | null };
+
+type ToolOutputRow = { tool_call_id: string; message_sequence: number; ordinal: number };
+
 /** What splitStoredEntry makes of an entry stored whole. */
 export interface SplitEntry {
   /** The row it was made from. */
@@ -434,9 +439,11 @@ export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boo
 export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
-  private readonly loaded = new LoadedChats();
+  protected readonly loaded = new LoadedChats();
   /** Per conversation, what this connection's last write left (staleReason). */
   private readonly written = new Map<string, WrittenChat>();
+  /** While writes share a transaction: what `written` said before it. */
+  private writtenBefore: Map<string, WrittenChat | undefined> | null = null;
   private closed = false;
   private readonly readOnly: boolean;
   private readonly faultInjection?: (point: string) => void;
@@ -1344,7 +1351,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   close(): void {
     if (this.closed) return;
-    try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
+    if (!this.readOnly) try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
     this.db.close();
     this.closed = true;
     // sqlite3_close_v2 defers the underlying close while prepared transaction
@@ -1364,6 +1371,12 @@ export class SqliteConversationStore implements ConversationRepository {
    */
   setBackgroundCheckpoints(active: boolean): void {
     if (!this.closed && !this.readOnly) this.db.exec(`PRAGMA wal_autocheckpoint=${active ? 65_536 : 1000}`);
+  }
+
+  /** Between writes, for a connection that must do its own (checkpointsBesideWriters). */
+  checkpointLongLog(bytes = 4_000_000): void {
+    // Its first write after a whole checkpoint cuts the log.
+    if ((statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0) >= bytes) this.checkpoint("PASSIVE");
   }
 
   sqliteVersion(): string {
@@ -1871,20 +1884,25 @@ export class SqliteConversationStore implements ConversationRepository {
     } finally { this.db.exec("ROLLBACK"); }
   }
 
+  /** The messages at these sequences, given in ascending order. */
   private verifiedMessages(id: string, sequences: readonly number[]): Map<number, StoredMessage> {
     const result = new Map<number,StoredMessage>();
     for (let offset=0;offset<sequences.length;offset+=128) {
       const batch=sequences.slice(offset,offset+128);
+      // Consecutive ones as a range: SQLite looks up each member of a list from the top of the tree.
+      const range=batch.at(-1)!-batch[0]===batch.length-1;
+      const within=range?"BETWEEN ? AND ?":`IN (${sqlPlaceholders(batch.length)})`;
+      const values=(range?[batch[0],batch.at(-1)!]:batch).map(String);
       const rows=this.db.query<MessageRow,string[]>(`
         SELECT m.*,i.envelope_hash FROM messages m LEFT JOIN message_integrity i
         ON i.conversation_id=m.conversation_id AND i.sequence=m.sequence
-        WHERE m.conversation_id=? AND m.sequence IN (${sqlPlaceholders(batch.length)}) ORDER BY m.sequence
-      `).all(id,...batch.map(String));
+        WHERE m.conversation_id=? AND m.sequence ${within} ORDER BY m.sequence
+      `).all(id,...values);
       if (rows.length!==batch.length) throw new ConversationIntegrityError("Requested archive chunk is missing rows");
       const blobs=this.db.query<MessageBlobRow,string[]>(`
-        SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence IN (${sqlPlaceholders(batch.length)})
+        SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence ${within}
         ORDER BY message_sequence,kind,ordinal
-      `).all(id,...batch.map(String));
+      `).all(id,...values);
       const grouped=new Map<number,MessageBlobRow[]>();
       for(const blob of blobs){const list=grouped.get(blob.message_sequence)??[];list.push(blob);grouped.set(blob.message_sequence,list);}
       for(const item of rows)result.set(item.sequence,this.verifyMessage(item,grouped.get(item.sequence)??[]));
@@ -2207,6 +2225,9 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
+  /** The generation of a conversation's stored row. */
+  storedGeneration(id: string): number | null { return this.row(id, true)?.storage_generation ?? null; }
+
   /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
   updateChatColumns(id: string, fields: Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>, base: ChatBase | null): boolean {
     const entries = Object.entries(fields);
@@ -2220,7 +2241,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (base) written = { generation: row.storage_generation + 1, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
       return true;
     }).immediate();
-    if (written) this.written.set(id, written); else if (found) this.written.delete(id);
+    if (written) this.remember(id, written); else if (found) this.remember(id, undefined);
     return found;
   }
 
@@ -2330,7 +2351,6 @@ export class SqliteConversationStore implements ConversationRepository {
         return;
       }
       // Prompts get new identities below, so check them before they are signed again.
-      // One stored with its pasted images is copied without them (its head).
       for (const entry of this.iterateRows<ProjectionRow, [string]>(
         `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
       )) this.readDisplay(sourceId, entry, { folded: true });
@@ -2928,8 +2948,35 @@ export class SqliteConversationStore implements ConversationRepository {
     for (const { id, before, after } of kept) {
       const written = this.written.get(id);
       const known = written?.revision === before ? written : { generation: this.row(id, true)!.storage_generation, ours: false };
-      this.written.set(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
+      this.remember(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
     }
+  }
+
+  private remember(id: string, written: WrittenChat | undefined): void {
+    if (this.writtenBefore && !this.writtenBefore.has(id)) this.writtenBefore.set(id, this.written.get(id));
+    if (written) this.written.set(id, written); else this.written.delete(id);
+  }
+
+  /** Run several writes in one commit. One that throws undoes only itself. */
+  together(writes: ReadonlyArray<() => unknown>): Array<{ value?: unknown; error?: unknown }> {
+    const each = (write: () => unknown) => {
+      try { return { value: this.db.transaction(write).immediate() }; } catch (error) { return { error }; }
+    };
+    const before = this.writtenBefore = new Map();
+    try {
+      return this.db.transaction(() => writes.map(write => {
+        const outcome = each(write);
+        // A full disk undoes the shared transaction, not just this write.
+        if (!this.db.inTransaction) throw outcome.error;
+        return outcome;
+      })).immediate();
+    } catch (error) {
+      this.writtenBefore = null;
+      for (const [id, written] of before) this.remember(id, written);
+      // Not even begun: the caller may try again. Else none is stored, and each says for itself why.
+      if ((error as { code?: string }).code?.startsWith("SQLITE_BUSY")) throw error;
+      return writes.map(each);
+    } finally { this.writtenBefore = null; }
   }
 
   /** Why a write made on `base` must not be stored over `row`, or null. */
@@ -2975,7 +3022,7 @@ export class SqliteConversationStore implements ConversationRepository {
     };
     if (write.kind === "save" || write.kind === "unwind") this.transactKeepingClonesCurrent([id], body);
     else this.db.transaction(body).immediate();
-    this.written.set(id, { generation: result.generation, revision, ours: true });
+    this.remember(id, { generation: result.generation, revision, ours: true });
     return result;
   }
 
@@ -3095,7 +3142,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return removed;
   }
 
-  private storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
+  protected storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     this.loaded.wrote(conv, prepared, this.applyChatWrite(prepared.write).generation);
   }
 
@@ -3415,7 +3462,7 @@ export class SqliteConversationStore implements ConversationRepository {
           this.db.query(`DELETE FROM ${table} WHERE conversation_id=?`).run(id);
         }
         this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
-        this.written.delete(id);
+        this.remember(id, undefined);
         if (deleted) purged.push(id);
       }
     });
@@ -3470,36 +3517,49 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.transaction(() => this.loadVerifiedToolOutputs(id, toolCallIds))();
   }
 
+  /** loadToolOutputs of every call for stored-reads.ts: true, then the outputs, a few messages' at a time. */
+  *readAllToolOutputs(id: string): Generator<true | ToolOutputInfo, void> {
+    this.db.exec("BEGIN");
+    try {
+      if (!this.has(id)) return;
+      yield true;
+      const rows = this.toolOutputRows(id);
+      for (let start = 0; start < rows.length; start += 32) yield* this.verifiedToolOutputs(id, rows.slice(start, start + 32));
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
   private loadVerifiedToolOutputs(id: string, toolCallIds?: readonly string[]): ToolOutputInfo[] | null {
     if (!this.has(id)) return null;
     const requestedIds = toolCallIds ? [...new Set(toolCallIds)] : null;
     if (requestedIds?.length === 0) return [];
-
-    type ToolOutputRow = { tool_call_id: string; message_sequence:number; ordinal:number };
-    const selectRows = (ids?: readonly string[]): ToolOutputRow[] => {
-      const idFilter = ids ? ` AND t.tool_call_id IN (${sqlPlaceholders(ids.length)})` : "";
-      // Do not join the resolved_message_blobs UNION view here. SQLite
-      // materializes that compound view before applying this conversation's
-      // predicates, which turns an unwarmed Ctrl+I into a scan of every blob in
-      // the database. Point-join the local row/alias and its owner instead.
-      return this.db.query<ToolOutputRow, string[]>(`
-        SELECT t.tool_call_id,t.message_sequence,t.ordinal
-        FROM tool_outputs t
-        WHERE t.conversation_id=?${idFilter} ORDER BY t.message_sequence, t.ordinal
-      `).all(id, ...(ids ?? []));
-    };
 
     // Stay below conservative SQLite variable limits while still avoiding any
     // payload parsing for the thousands of off-screen results in a long chat.
     const rows: ToolOutputRow[] = [];
     if (requestedIds) {
       for (let offset = 0; offset < requestedIds.length; offset += 400) {
-        rows.push(...selectRows(requestedIds.slice(offset, offset + 400)));
+        rows.push(...this.toolOutputRows(id, requestedIds.slice(offset, offset + 400)));
       }
     } else {
-      rows.push(...selectRows());
+      rows.push(...this.toolOutputRows(id));
     }
+    return this.verifiedToolOutputs(id, rows);
+  }
 
+  private toolOutputRows(id: string, ids?: readonly string[]): ToolOutputRow[] {
+    const idFilter = ids ? ` AND t.tool_call_id IN (${sqlPlaceholders(ids.length)})` : "";
+    // Do not join the resolved_message_blobs UNION view here. SQLite
+    // materializes that compound view before applying this conversation's
+    // predicates, which turns an unwarmed Ctrl+I into a scan of every blob in
+    // the database. Point-join the local row/alias and its owner instead.
+    return this.db.query<ToolOutputRow, string[]>(`
+      SELECT t.tool_call_id,t.message_sequence,t.ordinal
+      FROM tool_outputs t
+      WHERE t.conversation_id=?${idFilter} ORDER BY t.message_sequence, t.ordinal
+    `).all(id, ...(ids ?? []));
+  }
+
+  private verifiedToolOutputs(id: string, rows: readonly ToolOutputRow[]): ToolOutputInfo[] {
     const verified=this.verifiedMessages(id,[...new Set(rows.map(row=>row.message_sequence))].sort((a,b)=>a-b));
     return rows.map((row) => {
       const message=verified.get(row.message_sequence)!;
@@ -3523,6 +3583,33 @@ export class SqliteConversationStore implements ConversationRepository {
     windowOptions: HistoryWindowOptions = {},
   ): StoredDisplayHistoryPage | null {
     return this.db.transaction(() => this.loadVerifiedDisplayPage(id, turns, beforeEntryIndex, windowOptions))();
+  }
+
+  /**
+   * A whole display for stored-reads.ts: what a page says about the
+   * conversation, then the entries as loadDisplayPage gives them, in one
+   * snapshot that lasts until the last one is read or the generator returned.
+   */
+  *readWholeDisplay(id: string): Generator<WholeDisplayHead | DisplayEntry, void> {
+    this.db.exec("BEGIN");
+    try {
+      const page = this.loadVerifiedDisplayPage(id, 1, 0, {});
+      if (!page) return;
+      const { entries: _none, ...head } = page;
+      yield { ...head, readRevision: this.runtimeCacheToken(id) };
+      let expected = 0;
+      for (const row of this.iterateRows<ProjectionRow, [string]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 ORDER BY d.entry_index`, id)) {
+        if (row.entry_index !== expected++) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+        yield this.withPageImages(id, this.readDisplay(id, row).entry, row, page.totalEntries);
+      }
+      if (expected !== page.totalEntries) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  /** Only images close to the newest edge are sent; clients fetch older ones by id. */
+  private withPageImages(id: string, entry: DisplayEntry, row: ProjectionRow, total: number): DisplayEntry {
+    return row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
+      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
   }
 
   private loadVerifiedDisplayPage(
@@ -3559,9 +3646,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const pinnedEntries = this.db.query<ProjectionRow, [string]>(`${DISPLAY_ROWS}
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
     `).all(id).map((entry) => this.readDisplay(id, entry).entry);
-    // Only images close to the newest edge are sent; clients fetch older ones by id.
-    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
-      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
+    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => this.withPageImages(id, entry, row, total);
     let window: HistoryWindow;
     if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
       const selected = this.db.query<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}

@@ -213,7 +213,7 @@ test("a cold owner chat opens for a client that sizes its window by the chat", a
   const { createHandler } = await import("./handler");
   const id = seed();
   const sent: Array<Record<string, unknown>> = [];
-  const handle = createHandler({ ...server(), sendTo: (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, subscribe() {}, unsubscribe() {} } as never);
+  const handle = createHandler({ ...server(), sendTo: (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, sendRead: async (_client: unknown, event: Record<string, unknown>) => { sent.push(event); }, subscribe() {}, unsubscribe() {} } as never);
   const client = { capabilities: new Set<string>(["history-block-pagination"]) };
   await handle(client as never, { type: "load_conversation", convId: id, viewport: { rows: 40, cols: 50, folded: true, chat: true } });
   expect(sent.find(event => event.type === "error")).toBeUndefined();

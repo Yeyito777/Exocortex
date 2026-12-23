@@ -54,13 +54,17 @@ for append/display invariants.
 
 ### Cooperative loading and verified reuse
 
-- Two lazy readonly worker lanes avoid globally serializing admission behind one
-  large archive. Reads yield between 128-row batches; urgent tail hashes
-  can run during another archive read. Lost-hash restoration uses a separate
-  connection so it cannot nest inside the cooperative read transaction.
+- Two lazy readonly worker lanes each work on up to eight chats at once, a
+  128-row batch at a time and each on a connection of its own. The one that has
+  read least goes next, so a small chat never waits for a large one; after
+  2,048 rows the large ones finish in the order they came. Tail hashes and
+  instruction reads run between batches on a separate connection.
+- A chat's rows reach the main thread 64 at a time, ahead of the result, with at
+  most eight such pieces unacknowledged. A 50,000-row chat in one message held
+  it for half a second.
 - A paginated open schedules a 120 ms debounced prewarm. At most one speculative
-  job runs, only compacted archives qualify, and another interactive load can
-  cancel it at a batch boundary. This is not a startup scan or provider request.
+  job runs, only compacted archives qualify, and it gives way to every other
+  load. This is not a startup scan or provider request.
   Same-conversation admission joins that lane rather than duplicating its read.
 - Each worker retains at most eight verified windows with a 64 MiB accounted
   budget (32 MiB maximum per entry). Full/uncompacted/invalid-checkpoint results

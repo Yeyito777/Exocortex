@@ -40,7 +40,12 @@ export type ConversationLoadRequest =
   | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;
       /** Tail messages from `from` on, or all of them. */
       tail: StoredMessage[]; from?: ArchiveHashCursor }
+  /** A piece of a load's rows was taken: send another. */
+  | { type: "more"; requestId: number }
   | { type: "release"; handle: string };
+
+/** A load's rows come ahead of its result, in pieces that hold the main thread for about a millisecond each. */
+export interface ConversationLoadPiece { requestId: number; piece: { messages: StoredMessage[]; hashes: Array<[number, string]> } }
 
 export type ConversationLoadResponse =
   | { requestId: number; instructions: ConversationInstructionsRead | null; result?: never; hashes?: never; error?: never }

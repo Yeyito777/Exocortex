@@ -4,13 +4,13 @@ import { performanceProfilingEnabled } from "@exocortex/shared/config";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
-import type { ArchiveHashCursor, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
+import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import {
   archiveWindow, archiveHashesAreCurrent, archiveProofSnapshot, archiveProofSnapshotMatches, bindArchiveHashProof,
-  archiveGrowth, extendArchiveHashProof,
+  archiveGrowth, extendArchiveHashProof, freezeReplayContent,
 } from "./conversation-window";
 
-// Two bounded lanes prevent one large archive from serializing all admission.
+// Two lanes, each of which gives its loads turns, so a large chat holds up no other.
 // Background warming uses lane 1; hashes retain their native-state owner.
 const workers: Array<Worker | null> = [null, null];
 const affinity = new Map<string, number>();
@@ -23,6 +23,7 @@ let backgroundKey: string | null = null;
 const pending = new Map<number, {
   lane: number; resolve: (response: ConversationLoadResponse) => void;
   reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>;
+  rows: ConversationLoadPiece["piece"];
 }>();
 
 function stopLane(lane: number, reason: string) {
@@ -48,12 +49,25 @@ function getWorker(lane: number): Worker {
   const entry = existsSync(source) ? source : new URL("./conversation-load-worker.js", import.meta.url);
   const current = new Worker(entry.href, { type: "module" });
   (current as Worker & { unref?: () => void }).unref?.();
-  current.onmessage = (event: MessageEvent<ConversationLoadResponse>) => job("receive loaded chat", () => {
-    const request = pending.get(event.data.requestId);
+  current.onmessage = ({ data }: MessageEvent<ConversationLoadResponse | ConversationLoadPiece>) => job("receive loaded chat", () => {
+    const request = pending.get(data.requestId);
     if (!request || request.lane !== lane || workers[lane] !== current) return;
-    pending.delete(event.data.requestId); clearTimeout(request.timer);
-    if (event.data.error) request.reject(new Error(event.data.error));
-    else request.resolve(event.data);
+    if ("piece" in data) {
+      current.postMessage({ type: "more", requestId: data.requestId } satisfies ConversationLoadRequest);
+      request.timer.refresh();
+      // Adoption freezes them all; here it is a little at a time.
+      freezeReplayContent(data.piece.messages);
+      for (const message of data.piece.messages) request.rows.messages.push(message);
+      for (const hash of data.piece.hashes) request.rows.hashes.push(hash);
+      return;
+    }
+    pending.delete(data.requestId); clearTimeout(request.timer);
+    if (data.error) { request.reject(new Error(data.error)); return; }
+    if ("result" in data && data.result) {
+      data.result.conversation.messages = request.rows.messages;
+      data.result.hashes = request.rows.hashes;
+    }
+    request.resolve(data);
   });
   current.onerror = event => {
     if (workers[lane] === current) stopLane(lane, `Conversation loader failed: ${event.message}`);
@@ -71,7 +85,7 @@ function rpc(request: Rpc, lane: number): Promise<ConversationLoadResponse> {
   const current = getWorker(lane), requestId = ++nextId;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => stopLane(lane, "Conversation loader timed out"), 120_000);
-    pending.set(requestId, { lane, resolve, reject, timer });
+    pending.set(requestId, { lane, resolve, reject, timer, rows: { messages: [], hashes: [] } });
     try { current.postMessage({ ...request, requestId }); }
     catch (error) {
       pending.delete(requestId); clearTimeout(timer);
