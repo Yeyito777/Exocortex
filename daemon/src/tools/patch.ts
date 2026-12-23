@@ -17,6 +17,7 @@
 import { isUtf8 } from "buffer";
 import { dirname, isAbsolute, resolve } from "path";
 import { mkdir, readFile, rm, stat, writeFile } from "fs/promises";
+import { refuseLiveDatabase } from "../live-database";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
 import { getString, summarizeParams } from "./util";
 import { isWindows } from "@exocortex/shared/paths";
@@ -396,6 +397,7 @@ function applyReplacements(lines: string[], replacements: Replacement[]): string
 }
 
 async function readFileText(path: string): Promise<string> {
+  await refuseLiveDatabase(path);
   const bytes = await readFile(path);
   // The whole file is written back, which would replace every such byte.
   if (!isUtf8(bytes)) throw new Error(`Cannot patch ${path}: it is not valid UTF-8 text`);
@@ -415,6 +417,7 @@ async function writeText(
   throwIfPatchAborted(signal);
   await ensureParentDirectory(path);
   throwIfPatchAborted(signal);
+  await refuseLiveDatabase(path);
   onWriteStart?.();
   await writeFile(path, content, "utf8");
 }
