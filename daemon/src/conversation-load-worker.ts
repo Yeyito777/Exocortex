@@ -1,12 +1,18 @@
-/** Readonly checkpoint/tail and requested-chunk verification, with cooperative I/O. */
+/**
+ * Readonly checkpoint/tail and requested-chunk verification, a batch at a time.
+ * A chat of 50,000 rows takes seconds, so the jobs take turns (see nextJob).
+ */
 import { randomUUID } from "node:crypto";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { isReplayHistoryMessage } from "./messages";
-import type { ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
+import type { ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import { checkpointTailHasher, type ReplayHash } from "./checkpoint-tail-integrity";
 
-const stores = new Map<string, SqliteConversationStore>();
-const restoreStores = new Map<string, SqliteConversationStore>();
+/** One connection per path for hashes and instructions, which never wait for a job. */
+const urgentStores = new Map<string, SqliteConversationStore>();
+/** A job reads one snapshot across its turns, so each has a connection of its own; two are kept for the next. */
+const idleStores: SqliteConversationStore[] = [];
+const IDLE_STORES = 2;
 type Prefix = { hash: ReplayHash; historyCount: number; hashes: Array<[number, string]> };
 const prefixes = new Map<string, Prefix>();
 type Read = NonNullable<ReturnType<SqliteConversationStore["loadRuntimeWindow"]>>;
@@ -19,14 +25,38 @@ const ENTRY_OVERHEAD = 4096;
 // Content alone can rule out admission. Still charge the actual serialized
 // result below, including provider state, metadata, and hash proofs.
 const MAX_CONTENT_BYTES = (MAX_ENTRY_BYTES - ENTRY_OVERHEAD) / 2;
-const jobs: Array<Extract<ConversationLoadRequest, { type: "load" | "prefetch" | "tools" }>> = [];
+type JobRequest = Extract<ConversationLoadRequest, { type: "load" | "prefetch" | "tools" }>;
+interface Job {
+  request: JobRequest;
+  key: string;
+  store: SqliteConversationStore;
+  turns: number;
+  read?: { rows: ReturnType<SqliteConversationStore["readRuntimeWindow"]>; token: string | null };
+}
+const queued: JobRequest[] = [];
+const active: Job[] = [];
+const ACTIVE_JOBS = 8;
+/** After this many turns (2,048 rows) a load counts as long: the long ones finish in the order they came. */
+const LONG_TURNS = 16;
 let working = false;
 
-function storeFor(path: string, restoring = false) {
-  const map = restoring ? restoreStores : stores;
-  let store = map.get(path);
-  if (!store) { store = new SqliteConversationStore({ path, readonly: true }); map.set(path, store); }
+/** Rows per message to the main thread, and how many of those it may have waiting, so that it is never held up for long. */
+const PIECE_ROWS = 64;
+const PIECES_AHEAD = 8;
+const deliveries = new Map<number, { ahead: number; more?: () => void }>();
+
+function urgentStore(path: string) {
+  let store = urgentStores.get(path);
+  if (!store) { store = new SqliteConversationStore({ path, readonly: true }); urgentStores.set(path, store); }
   return store;
+}
+function takeStore(path: string) {
+  const index = idleStores.findIndex(store => store.path === path);
+  return index < 0 ? new SqliteConversationStore({ path, readonly: true }) : idleStores.splice(index, 1)[0];
+}
+function giveStore(store: SqliteConversationStore) {
+  idleStores.push(store);
+  if (idleStores.length > IDLE_STORES) idleStores.shift()!.close();
 }
 function removeCached(key: string) {
   const entry = cache.get(key);
@@ -51,99 +81,143 @@ function retain(key: string, token: string, read: Read) {
   cache.set(key, { read, token, bytes }); cacheBytes += bytes;
   return true;
 }
-function send(response: ConversationLoadResponse) { globalThis.postMessage(response); }
+function send(response: ConversationLoadResponse | ConversationLoadPiece) { globalThis.postMessage(response); }
+
+const keyOf = (request: JobRequest) => JSON.stringify([request.path, request.id]);
+
+function admit() {
+  for (let i = 0; i < queued.length && active.length < ACTIVE_JOBS;) {
+    const request = queued[i], key = keyOf(request);
+    // A load of a chat being read waits for that read, and takes its result if it can.
+    if (request.type !== "tools" && active.some(job => job.key === key && job.request.type !== "tools")) { i++; continue; }
+    queued.splice(i, 1);
+    try { active.push({ request, key, store: takeStore(request.path), turns: 0 }); }
+    catch (error) { fail(request.requestId, error); }
+  }
+}
+
+/** The job that has read least, so a small chat never waits for a large one; speculation last. */
+function nextJob(): Job | undefined {
+  const rank = (job: Job) => job.request.type === "prefetch" && !queued.some(request => keyOf(request) === job.key)
+    ? LONG_TURNS + 1 : Math.min(job.turns, LONG_TURNS);
+  return active.reduce<Job | undefined>((best, job) => best && rank(best) <= rank(job) ? best : job, undefined);
+}
 
 async function pump() {
   if (working) return;
   working = true;
   try {
-    while (jobs.length) {
-      const interactive = jobs.findIndex(job => job.type !== "prefetch");
-      let request = jobs.splice(interactive < 0 ? 0 : interactive, 1)[0];
-      try {
-        const store = storeFor(request.path);
-        if(request.type==="tools"){send({requestId:request.requestId,outputs:store.loadToolOutputs(request.id,request.toolCallIds)});continue;}
-        if (request.type === "prefetch" && !store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
-          send({ requestId: request.requestId, warmed: false }); continue;
-        }
-        const key = JSON.stringify([request.path, request.id]);
-        const token = store.runtimeCacheToken(request.id);
-        const full = request.type === "load" && request.full;
-        let loaded = full ? null : cached(key, token);
-        const cacheHit = !!loaded;
-        let cancelled = false;
-        if (!loaded) {
-          const reader = store.readRuntimeWindow(request.id, randomUUID(), full);
-          try {
-            let step = reader.next();
-            while (!step.done) {
-              // Process urgent hashes/Stop-independent requests between batches.
-              await new Promise<void>(resolve => setImmediate(resolve));
-              if (request.type === "prefetch" && jobs.some(job => job.type === "load"
-                  && (job.id !== request.id || job.path !== request.path || job.full))) {
-                reader.return(null); cancelled = true; break;
-              }
-              step = reader.next();
-            }
-            if (step.done) loaded = step.value;
-          } finally { reader.return(null); }
-          // Never cache a snapshot changed during the read. Unrelated commits
-          // do not invalidate it; trigger coverage is checked with schema changes.
-          if (loaded && !full && token && loaded.result.window?.prefixSequence
-              && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
-            retain(key, token, loaded);
-          }
-        }
-        if (request.type === "prefetch") {
-          const current = store.runtimeCacheToken(request.id);
-          const warmed = !cancelled && !!cached(key, current);
-          send({ requestId: request.requestId, warmed });
-          // A large provider payload can put an apparently small tail over
-          // budget. Give a waiting same-chat load this verified snapshot once,
-          // without retaining it or making the foreground repeat the scan.
-          if (warmed || !loaded || !current || current !== loaded.result.readRevision) continue;
-          const joined = jobs.findIndex(job => job.type === "load" && !job.full
-            && job.path === request.path && job.id === request.id);
-          if (joined < 0) continue;
-          request = jobs.splice(joined, 1)[0];
-        }
-        let result: ConversationLoadResult | null = null;
-        if (loaded) {
-          const handle = randomUUID();
-          result = { ...loaded.result,
-            window: loaded.result.window ? { ...loaded.result.window, handle } : undefined,
-            loadDiagnostics: {
-              ...loaded.result.loadDiagnostics, cacheHit,
-              archiveRowsRead: cacheHit ? 0 : loaded.result.loadDiagnostics?.archiveRowsRead ?? loaded.result.conversation.messages.length,
-              ...(cacheHit ? { archivedBodiesRead: 0 } : {}),
-            },
-          };
-          if (result.window) prefixes.set(handle, {
-            hash: loaded.baseHash.copy(), historyCount: result.window.prefixHistoryCount, hashes: loaded.prefixHashes,
-          });
-        }
-        send({ requestId: request.requestId, result });
-      } catch (error) {
-        send({ requestId: request.requestId, error: error instanceof Error ? error.message : String(error) });
+    for (;;) {
+      admit();
+      const job = nextJob();
+      if (!job) return;
+      let done = true;
+      try { done = takeTurn(job); } catch (error) { fail(job.request.requestId, error); }
+      if (done) {
+        active.splice(active.indexOf(job), 1);
+        try { job.read?.rows.return(null); } finally { giveStore(job.store); }
       }
+      // Hashes, instructions and new requests come in between turns.
+      await new Promise<void>(resolve => setImmediate(resolve));
     }
   } finally { working = false; }
 }
 
+/** One batch of a job; true when the job is done. */
+function takeTurn(job: Job): boolean {
+  const { request, key, store } = job;
+  job.turns++;
+  if (request.type === "tools") {
+    send({ requestId: request.requestId, outputs: store.loadToolOutputs(request.id, request.toolCallIds) });
+    return true;
+  }
+  const full = request.type === "load" && request.full;
+  if (!job.read) {
+    if (request.type === "prefetch" && !store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
+      send({ requestId: request.requestId, warmed: false });
+      return true;
+    }
+    const token = store.runtimeCacheToken(request.id);
+    const hit = full ? null : cached(key, token);
+    if (hit) { finish(request, key, store, hit, true); return true; }
+    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full), token };
+  }
+  const step = job.read.rows.next();
+  if (!step.done) return false;
+  const loaded = step.value, { token } = job.read;
+  // Never cache a snapshot changed during the read. Unrelated commits
+  // do not invalidate it; trigger coverage is checked with schema changes.
+  if (loaded && !full && token && loaded.result.window?.prefixSequence
+      && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
+    retain(key, token, loaded);
+  }
+  finish(request, key, store, loaded, false);
+  return true;
+}
+
+function finish(request: JobRequest, key: string, store: SqliteConversationStore, loaded: Read | null, cacheHit: boolean) {
+  if (request.type === "prefetch") {
+    const current = store.runtimeCacheToken(request.id);
+    const warmed = !!cached(key, current);
+    send({ requestId: request.requestId, warmed });
+    // A large provider payload can put an apparently small tail over
+    // budget. Give a waiting same-chat load this verified snapshot once,
+    // without retaining it or making the foreground repeat the scan.
+    if (warmed || !loaded || !current || current !== loaded.result.readRevision) return;
+    const joined = queued.findIndex(other => other.type === "load" && !other.full && keyOf(other) === key);
+    if (joined < 0) return;
+    request = queued.splice(joined, 1)[0];
+  }
+  if (!loaded) { send({ requestId: request.requestId, result: null }); return; }
+  const handle = randomUUID();
+  const result: ConversationLoadResult = { ...loaded.result,
+    window: loaded.result.window ? { ...loaded.result.window, handle } : undefined,
+    loadDiagnostics: {
+      ...loaded.result.loadDiagnostics, cacheHit,
+      archiveRowsRead: cacheHit ? 0 : loaded.result.loadDiagnostics?.archiveRowsRead ?? loaded.result.conversation.messages.length,
+      ...(cacheHit ? { archivedBodiesRead: 0 } : {}),
+    },
+  };
+  if (result.window) prefixes.set(handle, {
+    hash: loaded.baseHash.copy(), historyCount: result.window.prefixHistoryCount, hashes: loaded.prefixHashes,
+  });
+  void deliver(request.requestId, result);
+}
+
+/** The rows in pieces, each acknowledged by a "more", then the result without them. */
+async function deliver(requestId: number, result: ConversationLoadResult) {
+  const { conversation, hashes } = result, { messages } = conversation;
+  const delivery: { ahead: number; more?: () => void } = { ahead: 0 };
+  deliveries.set(requestId, delivery);
+  try {
+    for (let start = 0; start < Math.max(messages.length, hashes.length); start += PIECE_ROWS) {
+      if (delivery.ahead === PIECES_AHEAD) await new Promise<void>(resolve => { delivery.more = resolve; });
+      delivery.ahead++;
+      send({ requestId, piece: { messages: messages.slice(start, start + PIECE_ROWS), hashes: hashes.slice(start, start + PIECE_ROWS) } });
+    }
+    send({ requestId, result: { ...result, conversation: { ...conversation, messages: [] }, hashes: [] } });
+  } catch (error) { fail(requestId, error); }
+  finally { deliveries.delete(requestId); }
+}
+
+function fail(requestId: number, error: unknown) {
+  send({ requestId, error: error instanceof Error ? error.message : String(error) });
+}
+
 globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
   const request = event.data;
+  if (request.type === "more") {
+    const delivery = deliveries.get(request.requestId);
+    if (delivery) { delivery.ahead--; delivery.more?.(); }
+    return;
+  }
   if (request.type === "instructions") {
-    // A cooperative runtime scan may be holding the normal connection's
-    // snapshot. Use the other connection, like an urgent hash restoration.
-    try {
-      send({ requestId: request.requestId, instructions: storeFor(request.path, true).loadSystemInstructions(request.id) });
-    } catch (error) {
-      send({ requestId: request.requestId, error: error instanceof Error ? error.message : String(error) });
-    }
+    try { send({ requestId: request.requestId, instructions: urgentStore(request.path).loadSystemInstructions(request.id) }); }
+    catch (error) { fail(request.requestId, error); }
     return;
   }
   if (request.type === "release") { prefixes.delete(request.handle); return; }
-  if (request.type === "load" || request.type === "prefetch" || request.type === "tools") { jobs.push(request); void pump(); return; }
+  if (request.type === "load" || request.type === "prefetch" || request.type === "tools") { queued.push(request); void pump(); return; }
   try {
     let prefix = prefixes.get(request.window.handle);
     if(!prefix && request.window.hashAnchor){
@@ -152,9 +226,7 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
       prefixes.set(request.window.handle,prefix);
     }
     if (!prefix) {
-      // Separate connection: an interrupted/cooperative cold read may still own
-      // a transaction on the normal connection. Never restore inside that txn.
-      const restored = storeFor(request.path, true).loadPrefixHash(request.window.conversationId, request.window.prefixSequence);
+      const restored = urgentStore(request.path).loadPrefixHash(request.window.conversationId, request.window.prefixSequence);
       if (restored.historyCount !== request.window.prefixHistoryCount
           || restored.hash.copy().digest("hex").slice(0, 24) !== request.window.prefixHash) {
         throw new Error("Archived prefix changed while restoring its hash state");
@@ -177,7 +249,5 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
       if(!request.window.hashAnchor || count>request.window.hashAnchor.historyCount)hashes.set(count, hash.copy().digest("hex").slice(0, 24));
     }
     send({ requestId: request.requestId, hashes: [...hashes] });
-  } catch (error) {
-    send({ requestId: request.requestId, error: error instanceof Error ? error.message : String(error) });
-  }
+  } catch (error) { fail(request.requestId, error); }
 };
