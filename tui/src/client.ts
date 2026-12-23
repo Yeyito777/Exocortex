@@ -150,6 +150,8 @@ export class DaemonClient {
   private queueImages = new Map<string, string[]>();
   private queueResyncSettlements: Set<string> | null = null;
   private readonly sidebarCache = new SidebarCache();
+  /** The local daemon's opened conversations, in memory. */
+  private readonly localViewCache = new ViewCache(new ViewCacheStore(null), undefined, undefined, false);
   /** Opened conversations kept on disk, per SSH alias (see viewcache.ts). */
   private readonly viewCaches = new Map<string, ViewCache>();
   private handler: EventHandler;
@@ -248,9 +250,9 @@ export class DaemonClient {
   get connected(): boolean { return this._connected; }
   get remoteAlias(): string | null { return this.sshAlias; }
 
-  /** The current SSH route's cache of opened conversations; none for a local daemon. */
-  get viewCache(): ViewCache | null {
-    return this.sshAlias ? this.viewCacheFor(this.sshAlias) : null;
+  /** The current route's cache of opened conversations. */
+  get viewCache(): ViewCache {
+    return this.sshAlias ? this.viewCacheFor(this.sshAlias) : this.localViewCache;
   }
 
   private viewCacheFor(alias: string): ViewCache {
@@ -273,6 +275,7 @@ export class DaemonClient {
   /** What the view caches need to know about the screen (see ViewCacheContext). */
   setViewCacheContext(context: Parameters<ViewCache["setContext"]>[0]): void {
     this.viewCacheContext = context;
+    this.localViewCache.setContext(context);
     for (const cache of this.viewCaches.values()) cache.setContext(context);
   }
 
@@ -318,6 +321,7 @@ export class DaemonClient {
         resolved = true;
         const sidebarView = this.sidebarViewHint?.(null);
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
+        this.localViewCache.connected(command => this.writeCommand(command));
         // Report the queue state atomically with the flush. Input can enqueue a
         // command while the socket attempt is still in flight, so a pre-connect
         // queue snapshot would already be stale here.
@@ -577,6 +581,7 @@ export class DaemonClient {
     const wasCurrentSocket = this.socket === socket;
     const shutdownMode = wasCurrentSocket ? this.announcedShutdownMode : null;
     if (wasCurrentSocket) {
+      if (!this.sshAlias) this.localViewCache.disconnected();
       this.clientExecutor.cancelAll();
       this.clearUpdateRequests();
       // A preview request dies with its daemon; fail it now so it is asked again after reconnecting.
@@ -1560,7 +1565,8 @@ export class DaemonClient {
       const pending = this.unresolvedTranscriptionCommands.get(command.reqId);
       if (pending) pending.attempts++;
     }
-    if (this.sshAlias && command.type === "load_conversation") {
+    if (!this.sshAlias) this.localViewCache.sent(command);
+    else if (command.type === "load_conversation") {
       const cache = this.viewCacheFor(this.sshAlias);
       command = cache.prepare(command);
       // A TUI that just started has no pages in memory: the kept ones still make it a delta.
@@ -1756,11 +1762,11 @@ export class DaemonClient {
           continue;
         }
         // Pages sent against a copy the view cache holds (baseCopy) are rebuilt from it first.
-        const fromCopy = this.sshAlias ? this.viewCacheFor(this.sshAlias).decodeCopyAnswer(parsed, command => {
+        const fromCopy = this.viewCache.decodeCopyAnswer(parsed, command => {
           // Asked for plainly: an answer that is still a delta settles quietly instead of asking again.
           if (command.type === "load_conversation" || command.type === "load_conversation_history") this.historyCache.plain(command);
           this.writeCommand(command);
-        }) : parsed;
+        });
         if (!fromCopy) continue;
         const received = this.historyCache.receive(fromCopy, command => this.writeCommand(command));
         const assembled = received?.type === "conversations_list" ? this.assembleConversationsList(received) : received;
@@ -1774,9 +1780,9 @@ export class DaemonClient {
           continue;
         }
         // A peek's pages and revision answers are the view cache's own.
-        if (this.sshAlias && this.viewCacheFor(this.sshAlias).receive(event, command => this.writeCommand(command))) continue;
+        if (this.viewCache.receive(event, command => this.writeCommand(command))) continue;
         // The caches keep that event's entries: the UI gets its own.
-        if (this.sshAlias && (event.type === "conversation_loaded" || event.type === "conversation_history_loaded")) event = shownPage(event);
+        if (event.type === "conversation_loaded" || event.type === "conversation_history_loaded") event = shownPage(event);
         if (event.type === "daemon_shutdown") {
           // This is transport metadata rather than a user-facing event. Retain it
           // until close so the reconnecting TUI can distinguish a planned daemon

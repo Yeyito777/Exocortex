@@ -113,7 +113,8 @@ export class ViewCacheStore {
   private bytes = 0;
 
   constructor(
-    readonly dir: string,
+    /** Null keeps the views in memory alone (the local daemon's). */
+    readonly dir: string | null,
     private readonly limits: ViewCacheLimits = DEFAULT_VIEW_CACHE_LIMITS,
     private readonly writeDelayMs = WRITE_DELAY_MS,
     private readonly memoryBytes = MEMORY_BYTES,
@@ -122,24 +123,25 @@ export class ViewCacheStore {
   private scan(): Map<string, StoredEntry> {
     if (this.entries) return this.entries;
     const entries = new Map<string, StoredEntry>();
+    const dir = this.dir;
     let names: string[] = [];
-    try { names = readdirSync(this.dir); } catch { /* none yet */ }
+    if (dir !== null) try { names = readdirSync(dir); } catch { /* none yet */ }
     for (const name of names) {
       const parsed = parseFileName(name);
       if (!parsed) {
         // A write that never got renamed into place.
-        if (name.includes(".tmp-")) rmSync(join(this.dir, name), { force: true });
+        if (name.includes(".tmp-")) rmSync(join(dir!, name), { force: true });
         continue;
       }
       let stat;
-      try { stat = statSync(join(this.dir, name)); } catch { continue; }
+      try { stat = statSync(join(dir!, name)); } catch { continue; }
       const entry = { file: name, rev: parsed.rev, folded: parsed.folded, bytes: stat.size, usedAt: stat.mtimeMs };
       const existing = entries.get(parsed.convId);
       if (existing && existing.usedAt >= entry.usedAt) {
-        rmSync(join(this.dir, name), { force: true });
+        rmSync(join(dir!, name), { force: true });
         continue;
       }
-      if (existing) rmSync(join(this.dir, existing.file), { force: true });
+      if (existing) rmSync(join(dir!, existing.file), { force: true });
       entries.set(parsed.convId, entry);
       this.onDisk.set(parsed.convId, name);
     }
@@ -173,7 +175,7 @@ export class ViewCacheStore {
       return held;
     }
     try {
-      return this.parse(convId, entry, readFileSync(join(this.dir, entry.file), "utf8"));
+      return this.parse(convId, entry, readFileSync(this.path(entry.file), "utf8"));
     } catch {
       this.remove(convId);
       return null;
@@ -187,7 +189,7 @@ export class ViewCacheStore {
       if (!entry || this.views.has(convId)) continue;
       if (this.viewBytes + entry.bytes > this.memoryBytes) return;
       try {
-        const text = await readFile(join(this.dir, entry.file), "utf8");
+        const text = await readFile(this.path(entry.file), "utf8");
         if (this.entries!.get(convId) === entry && !this.views.has(convId)) this.parse(convId, entry, text);
       } catch { /* gone or damaged: its open finds out */ }
     }
@@ -209,7 +211,7 @@ export class ViewCacheStore {
 
   /** Whether the copy of `convId` held is the one this store last put, not another TUI's that replaced it. */
   own(convId: string): boolean {
-    return this.unwritten.has(convId) || this.written.has(convId);
+    return this.dir === null || this.unwritten.has(convId) || this.written.has(convId);
   }
 
   /** Mark a view used now (opened), so it is the last to go. */
@@ -217,9 +219,9 @@ export class ViewCacheStore {
     const entry = this.scan().get(convId);
     if (!entry) return;
     entry.usedAt = Date.now();
-    if (this.unwritten.has(convId)) return;
+    if (this.dir === null || this.unwritten.has(convId)) return;
     const time = new Date(entry.usedAt);
-    this.queueWrite(convId, () => utimes(join(this.dir, entry.file), time, time));
+    this.queueWrite(convId, () => utimes(this.path(entry.file), time, time));
   }
 
   /**
@@ -239,9 +241,9 @@ export class ViewCacheStore {
     const entry = { file: fileName(view.convId, view.rev, view.folded), rev: view.rev, folded: view.folded, bytes, usedAt: Math.max(usedAt, previous?.usedAt ?? 0) };
     entries.set(view.convId, entry);
     this.bytes += bytes;
-    this.unwritten.set(view.convId, entry);
+    if (this.dir !== null) this.unwritten.set(view.convId, entry);
     this.hold(view);
-    if (!this.writeTimer) {
+    if (this.dir !== null && !this.writeTimer) {
       this.writeTimer = setTimeout(() => this.writeUnwritten(), this.writeDelayMs);
       this.writeTimer.unref?.();
     }
@@ -259,7 +261,7 @@ export class ViewCacheStore {
     this.bytes -= entry.bytes;
     const file = this.onDisk.get(convId);
     this.onDisk.delete(convId);
-    if (file) this.queueWrite(convId, () => rm(join(this.dir, file), { force: true }));
+    if (file) this.queueWrite(convId, () => rm(this.path(file), { force: true }));
   }
 
   /** Everything on disk (tests, and a clean exit). */
@@ -275,14 +277,14 @@ export class ViewCacheStore {
     for (const [convId, entry] of this.unwritten) {
       const replaced = this.onDisk.get(convId);
       try {
-        mkdirSync(this.dir, { recursive: true });
-        const tmp = join(this.dir, `${entry.file}.tmp-${process.pid}`);
+        mkdirSync(this.dir!, { recursive: true });
+        const tmp = this.path(`${entry.file}.tmp-${process.pid}`);
         writeFileSync(tmp, serialize(this.views.get(convId)!));
-        renameSync(tmp, join(this.dir, entry.file));
+        renameSync(tmp, this.path(entry.file));
         const time = new Date(entry.usedAt);
-        utimesSync(join(this.dir, entry.file), time, time);
+        utimesSync(this.path(entry.file), time, time);
         this.onDisk.set(convId, entry.file);
-        if (replaced && replaced !== entry.file) rmSync(join(this.dir, replaced), { force: true });
+        if (replaced && replaced !== entry.file) rmSync(this.path(replaced), { force: true });
       } catch { /* the next start reads the older copy */ }
       this.unwritten.delete(convId);
     }
@@ -306,19 +308,23 @@ export class ViewCacheStore {
     const stale = replaced && replaced !== entry.file ? replaced : null;
     this.onDisk.set(convId, entry.file);
     this.queueWrite(convId, async () => {
-      await mkdir(this.dir, { recursive: true });
-      const tmp = join(this.dir, `${entry.file}.tmp-${process.pid}`);
+      await mkdir(this.dir!, { recursive: true });
+      const tmp = this.path(`${entry.file}.tmp-${process.pid}`);
       await writeFile(tmp, json);
       const time = new Date(entry.usedAt);
       await utimes(tmp, time, time);
-      await rename(tmp, join(this.dir, entry.file));
+      await rename(tmp, this.path(entry.file));
       if (this.unwritten.get(convId) === entry) {
         this.unwritten.delete(convId);
         this.written.set(convId, Bun.hash(json));
         this.trimMemory();
       }
-      if (stale) await rm(join(this.dir, stale), { force: true });
+      if (stale) await rm(this.path(stale), { force: true });
     });
+  }
+
+  private path(file: string): string {
+    return join(this.dir!, file);
   }
 
   private queueWrite(convId: string, write: () => Promise<unknown>): void {
@@ -346,7 +352,8 @@ export class ViewCacheStore {
     if (this.viewBytes <= this.memoryBytes) return;
     for (const convId of [...this.views.keys()]) {
       if (this.viewBytes <= this.memoryBytes) return;
-      if (!this.unwritten.has(convId)) this.drop(convId);
+      if (this.dir === null) this.remove(convId);
+      else if (!this.unwritten.has(convId)) this.drop(convId);
     }
   }
 
@@ -460,7 +467,16 @@ export class ViewCache {
   private context: (() => ViewCacheContext) | null = null;
   private send: ((command: Command) => void) | null = null;
 
-  constructor(readonly store: ViewCacheStore, private readonly refreshDelayMs = REFRESH_DELAY_MS, private readonly prefetchDwellMs = PREFETCH_DWELL_MS) {}
+  constructor(
+    readonly store: ViewCacheStore,
+    private readonly refreshDelayMs = REFRESH_DELAY_MS,
+    private readonly prefetchDwellMs = PREFETCH_DWELL_MS,
+    /**
+     * Fetch copies ahead and have the daemon keep them current. Off for the
+     * local daemon: its answer is a few ms away, and that work would be its own.
+     */
+    private readonly ahead = true,
+  ) {}
 
   setContext(context: (() => ViewCacheContext) | null): void {
     this.context = context;
@@ -470,7 +486,7 @@ export class ViewCache {
   connected(send: (command: Command) => void): void {
     this.reset();
     this.send = send;
-    void this.store.warm(READ_AHEAD);
+    if (this.store.dir !== null) void this.store.warm(READ_AHEAD);
     const ids = this.store.ids();
     if (ids.length === 0) return;
     this.revisionsReqId = `view_revs_${++this.nextReqId}_${Date.now()}`;
@@ -511,7 +527,7 @@ export class ViewCache {
    * copies current per connection, and the opened ones need those slots.
    */
   selected(convId: string | null): void {
-    if (convId === this.prefetchWanted) return;
+    if (!this.ahead || convId === this.prefetchWanted) return;
     this.prefetchWanted = convId;
     if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.prefetchTimer = null;
@@ -592,6 +608,7 @@ export class ViewCache {
    * (its record needs no description), else the live part by content.
    */
   prepare(command: LoadCommand): LoadCommand {
+    if (!this.ahead) return command;
     const view = this.view(command.convId, command.viewport?.folded === true);
     const copySeq = view ? this.copySeqs.get(command.convId) : undefined;
     const { baseCopy: _base, liveBase: _live, ...plain } = command;
@@ -842,7 +859,7 @@ export class ViewCache {
   }
 
   private schedule(): void {
-    if (this.timer || !this.send || this.supported !== true) return;
+    if (!this.ahead || this.timer || !this.send || this.supported !== true) return;
     this.timer = setTimeout(() => {
       this.timer = null;
       this.refresh();
