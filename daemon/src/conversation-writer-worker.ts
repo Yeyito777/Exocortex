@@ -100,6 +100,8 @@ globalThis.onmessage = ({ data }: MessageEvent<WriterRequest>) => {
     // On an older SQLite nobody else may checkpoint: between writes, then, or they wait for it.
     checkpointsItself = !checkpointsBesideWriters(store.sqliteVersion());
     if (checkpointsItself) store.setBackgroundCheckpoints(true);
+    // What the first save with a tool call needs, once the daemon knows this is up.
+    setTimeout(() => void import("./tools/registry"), 0);
   } catch (error) {
     broken();
     throw error;
