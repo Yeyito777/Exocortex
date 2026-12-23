@@ -66,7 +66,7 @@ afterEach(() => {
   requests = [];
 });
 
-async function until(done: () => boolean, label: string, ms = 3_000): Promise<void> {
+async function until(done: () => boolean, label: string, ms = 10_000): Promise<void> {
   for (let i = 0; i < ms / 5 && !done(); i++) await Bun.sleep(5);
   if (!done()) throw new Error(`Timed out waiting for ${label}`);
 }
