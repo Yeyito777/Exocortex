@@ -20,7 +20,8 @@ import {
 let dir: string;
 
 function magick(args: string[]): void {
-  const proc = Bun.spawnSync(["magick", ...args], { stderr: "pipe", timeout: 10_000 });
+  // One thread: on a busy machine its dozen wait for each other, and timed out the hook.
+  const proc = Bun.spawnSync(["magick", ...args], { stderr: "pipe", timeout: 10_000, env: { ...process.env, MAGICK_THREAD_LIMIT: "1" } });
   if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
 }
 
@@ -34,7 +35,7 @@ beforeAll(() => {
   // Many colours, like a downscaled screenshot. (plasma:fractal took 0.6 s of
   // CPU, most of this hook, and timed it out under load.)
   magick(["-size", "600x300", "gradient:red-blue", "-swirl", "90", join(dir, "busy.png")]);
-});
+}, 20_000);
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
