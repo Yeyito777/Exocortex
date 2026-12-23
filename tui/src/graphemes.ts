@@ -113,15 +113,35 @@ function graphemeBoundaryAtOrAfterFallback(buffer: string, pos: number): number 
   return buffer.length;
 }
 
+/**
+ * Printable ASCII and "\n": between two of these there is always a grapheme
+ * boundary, so ordinary text needs no segmenting. (Only "\r\n" joins ASCII.)
+ */
+function isPlain(buffer: string, pos: number): boolean {
+  const code = buffer.charCodeAt(pos);
+  return code === 0x0a || (code >= 0x20 && code <= 0x7e);
+}
+
+/**
+ * The graphemes of the line around `pos` and of the end of the one before it.
+ * A grapheme never reaches past "\n", and segmenting a long prompt from its
+ * start made every key cost as much as the whole prompt.
+ */
+function* graphemesAround(segmenter: Intl.Segmenter, buffer: string, pos: number): Generator<{ start: number; end: number }> {
+  const from = pos < 2 ? 0 : buffer.lastIndexOf("\n", pos - 2) + 1;
+  const newline = buffer.indexOf("\n", pos);
+  const line = buffer.slice(from, newline === -1 ? buffer.length : newline + 1);
+  for (const { index, segment } of segmenter.segment(line)) yield { start: from + index, end: from + index + segment.length };
+}
+
 export function previousGraphemeStart(buffer: string, pos: number): number {
   const clamped = Math.max(0, Math.min(pos, buffer.length));
   if (clamped <= 0) return 0;
+  if (isPlain(buffer, clamped - 1) && (clamped === 1 || isPlain(buffer, clamped - 2))) return clamped - 1;
   if (!graphemeSegmenter) return previousGraphemeStartFallback(buffer, clamped);
 
   let previous = 0;
-  for (const segment of graphemeSegmenter.segment(buffer)) {
-    const start = segment.index;
-    const end = start + segment.segment.length;
+  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
     if (start >= clamped) return previous;
     if (end >= clamped) return start;
     previous = start;
@@ -132,11 +152,10 @@ export function previousGraphemeStart(buffer: string, pos: number): number {
 export function nextGraphemeEnd(buffer: string, pos: number): number {
   const clamped = Math.max(0, Math.min(pos, buffer.length));
   if (clamped >= buffer.length) return buffer.length;
+  if (isPlain(buffer, clamped) && (clamped + 1 === buffer.length || isPlain(buffer, clamped + 1))) return clamped + 1;
   if (!graphemeSegmenter) return nextGraphemeEndFallback(buffer, clamped);
 
-  for (const segment of graphemeSegmenter.segment(buffer)) {
-    const start = segment.index;
-    const end = start + segment.segment.length;
+  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
     if (start <= clamped && clamped < end) return end;
     if (start >= clamped) return end;
   }
@@ -147,11 +166,10 @@ export function nextGraphemeEnd(buffer: string, pos: number): number {
 export function graphemeStartAtOrAfter(buffer: string, pos: number): number {
   const clamped = Math.max(0, Math.min(pos, buffer.length));
   if (clamped === 0 || clamped >= buffer.length) return clamped;
+  if (isPlain(buffer, clamped - 1) && isPlain(buffer, clamped)) return clamped;
   if (!graphemeSegmenter) return graphemeStartAtOrAfterFallback(buffer, clamped);
 
-  for (const segment of graphemeSegmenter.segment(buffer)) {
-    const start = segment.index;
-    const end = start + segment.segment.length;
+  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
     if (start >= clamped) return start;
     if (end > clamped) return start;
   }
@@ -162,11 +180,10 @@ export function graphemeStartAtOrAfter(buffer: string, pos: number): number {
 export function graphemeBoundaryAtOrAfter(buffer: string, pos: number): number {
   const clamped = Math.max(0, Math.min(pos, buffer.length));
   if (clamped === 0 || clamped >= buffer.length) return clamped;
+  if (isPlain(buffer, clamped - 1) && isPlain(buffer, clamped)) return clamped;
   if (!graphemeSegmenter) return graphemeBoundaryAtOrAfterFallback(buffer, clamped);
 
-  for (const segment of graphemeSegmenter.segment(buffer)) {
-    const start = segment.index;
-    const end = start + segment.segment.length;
+  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
     if (start === clamped) return clamped;
     if (start > clamped) return start;
     if (end > clamped) return end;

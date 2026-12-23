@@ -1,11 +1,12 @@
-// Worker: pings the daemon every 5 ms on its own socket and thread. The round trip is what any client waits.
+// Worker: asks the daemon something trivial every 5 ms on its own socket and thread. The round trip is what any
+// client waits. Not a plain ping: that is a new client's whole bootstrap, 4 MB of sidebar each time.
 import net from "node:net";
 let samples: number[] = [];
 let socket: net.Socket;
 let sentAt = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let on = false;
-const ping = () => { if (!on) return; sentAt = performance.now(); socket.write('{"type":"ping","reqId":"probe"}\n'); };
+const ping = () => { if (!on) return; sentAt = performance.now(); socket.write('{"type":"get_history_revisions","reqId":"probe","convIds":[]}\n'); };
 self.onmessage = (event: MessageEvent) => {
   const m = event.data;
   if (m.path) {

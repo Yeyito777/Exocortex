@@ -1025,7 +1025,8 @@ export class SqliteConversationStore implements ConversationRepository {
       this.db.transaction(() => {
         // Long entries in parts, each also folded (display-parts.ts). With row
         // ids: finding a row of a table without them reads whole every row the
-        // search passes. Entries already stored are split in the background:
+        // search passes, which is also why they belong to the entry's small
+        // display_integrity row and not to the entry's own. Entries already stored are split in the background:
         // display_splits_pending lists the conversations still to do.
         this.db.exec(`
           CREATE TABLE display_parts (
@@ -1035,7 +1036,7 @@ export class SqliteConversationStore implements ConversationRepository {
             fold_json TEXT NOT NULL, full_json TEXT NOT NULL,
             PRIMARY KEY(conversation_id, pinned, entry_index, part),
             FOREIGN KEY(conversation_id, pinned, entry_index)
-              REFERENCES display_entries(conversation_id, pinned, entry_index) ON DELETE CASCADE
+              REFERENCES display_integrity(conversation_id, pinned, entry_index) ON DELETE CASCADE
           ) STRICT;
           CREATE TABLE display_splits_pending (
             conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
@@ -1166,11 +1167,14 @@ export class SqliteConversationStore implements ConversationRepository {
     let bytes = 0;
     let full = false;
     // Newest first, so a window's tail is read without what is before it.
-    if (blockCount > 0) for (const part of this.iterateRows<PartRow, [string, number, number, number]>(`
+    const sql = `
       SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
       WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
       ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
-    `, id, row.pinned, row.entry_index, Math.max(endBlock, 1))) {
+    `;
+    const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
+    if (blockCount > 0) for (const part of tail || wanted ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
+      : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
       if (!options.folded) unpackBlocks(read);
       const end = part.first_block + read.length;
@@ -2370,11 +2374,6 @@ export class SqliteConversationStore implements ConversationRepository {
         SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, d.payload_json
         FROM display_entries d WHERE d.conversation_id=?
       `).run(target.id, sourceId);
-      this.db.query(`
-        INSERT INTO display_parts
-        SELECT ?, pinned, entry_index, part, first_block, fold_hash, full_hash, fold_json, full_json
-        FROM display_parts WHERE conversation_id=?
-      `).run(target.id, sourceId);
       this.db.query("INSERT INTO display_splits_pending SELECT ? FROM display_splits_pending WHERE conversation_id=?").run(target.id, sourceId);
 
       // New page-v2 identities derive directly from already-stored content hashes,
@@ -2396,6 +2395,11 @@ export class SqliteConversationStore implements ConversationRepository {
       `).run(target.id, target.id);
       this.db.query(`INSERT OR IGNORE INTO message_integrity SELECT ?,sequence,envelope_hash FROM message_integrity WHERE conversation_id=?`).run(target.id,sourceId);
       this.db.query(`INSERT INTO display_integrity SELECT ?,pinned,entry_index,payload_hash FROM display_integrity WHERE conversation_id=?`).run(target.id,sourceId);
+      this.db.query(`
+        INSERT INTO display_parts
+        SELECT ?, pinned, entry_index, part, first_block, fold_hash, full_hash, fold_json, full_json
+        FROM display_parts WHERE conversation_id=?
+      `).run(target.id, sourceId);
       // Only user projections changed during clone rebinding.
       for(const item of this.iterateRows<{pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string},[string]>(
         "SELECT * FROM display_entries WHERE conversation_id=? AND type='user'",
@@ -2677,7 +2681,11 @@ export class SqliteConversationStore implements ConversationRepository {
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(conversation_id, pinned, entry_index) DO UPDATE SET payload_json=excluded.payload_json
     `).run(id, pinned, index, userIndex, type, payload);
-    this.db.query("INSERT OR REPLACE INTO display_integrity VALUES (?,?,?,?)").run(
+    // Not REPLACE, which deletes the old row and with it the entry's parts.
+    this.db.query(`
+      INSERT INTO display_integrity VALUES (?,?,?,?)
+      ON CONFLICT(conversation_id, pinned, entry_index) DO UPDATE SET payload_hash=excluded.payload_hash
+    `).run(
       id, pinned, index, this.displayHash({ pinned, entry_index: index, user_index: userIndex, type, payload_json: payload }),
     );
   }
@@ -2744,12 +2752,12 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
-  /** The next conversation that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
-  nextUnsplit(): string | null {
+  /** Conversations that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
+  unsplitConversations(): string[] {
     return this.db.query<{ id: string }, []>(`
       SELECT p.conversation_id AS id FROM display_splits_pending p JOIN conversations c ON c.id=p.conversation_id
-      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC LIMIT 1
-    `).get()?.id ?? null;
+      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC
+    `).all().map(row => row.id);
   }
 
   unsplitEntries(id: string): number[] {
@@ -2785,18 +2793,19 @@ export class SqliteConversationStore implements ConversationRepository {
    */
   storeSplitEntry(id: string, index: number, split: { payloadHash: string; firstPart: number; parts: DisplayPart[]; payload?: string }): boolean {
     return this.db.transaction(() => {
-      const row = this.db.query<{ user_index: number | null; type: string }, [string, number, string]>(`
-        SELECT d.user_index, d.type FROM display_integrity i JOIN display_entries d
-          ON d.conversation_id=i.conversation_id AND d.pinned=i.pinned AND d.entry_index=i.entry_index
-        WHERE i.conversation_id=? AND i.pinned=0 AND i.entry_index=? AND i.payload_hash=?
-      `).get(id, index, split.payloadHash);
-      if (!row) return false;
+      const current = this.db.query<{ payload_hash: string }, [string, number]>(
+        "SELECT payload_hash FROM display_integrity WHERE conversation_id=? AND pinned=0 AND entry_index=?",
+      ).get(id, index);
+      if (current?.payload_hash !== split.payloadHash) return false;
       // Left by a pass that was stopped halfway.
       if (split.firstPart === 0) this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
       this.insertDisplayParts(id, index, split.firstPart, split.parts);
       if (split.payload !== undefined) {
         // What the entry says stays the same, so the conversation's readers stay current.
         const revision = this.db.query<{ revision: number }, [string]>("SELECT revision FROM conversation_runtime_revisions WHERE id=?").get(id)?.revision;
+        const row = this.db.query<{ user_index: number | null; type: string }, [string, number]>(
+          "SELECT user_index, type FROM display_entries WHERE conversation_id=? AND pinned=0 AND entry_index=?",
+        ).get(id, index)!;
         this.writeDisplayRow(id, 0, index, row.user_index, row.type, split.payload);
         if (revision !== undefined) this.db.query("UPDATE conversation_runtime_revisions SET revision=? WHERE id=?").run(revision, id);
       }
@@ -2804,8 +2813,34 @@ export class SqliteConversationStore implements ConversationRepository {
     }).immediate();
   }
 
-  finishSplitting(id: string): void {
-    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id=?").run(id);
+  finishSplitting(ids: readonly string[]): void {
+    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids));
+  }
+
+  /**
+   * Back to schema v15, for an older daemon (docs/sqlite-conversation-store/schema.md):
+   * every display entry whole in its row again, pasted images included.
+   * Stopped halfway, the store is still a v16 one. Returns the rows rewritten.
+   */
+  downgradeDisplayToV15(): number {
+    let rewritten = 0;
+    for (const { id } of this.db.query<{ id: string }, []>("SELECT id FROM conversations WHERE display_entry_count>0").all()) {
+      this.db.transaction(() => {
+        const indexes = this.db.query<{ entry_index: number }, [string]>("SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user')").all(id);
+        for (const { entry_index: index } of indexes) {
+          const row = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(id, index)!;
+          const payload = JSON.stringify(this.withStoredImages(id, this.readDisplay(id, row).entry, row.user_index));
+          if (payload === row.payload_json) continue;
+          this.writeDisplayRow(id, 0, index, row.user_index, row.type, payload);
+          rewritten++;
+        }
+        this.db.query("DELETE FROM display_parts WHERE conversation_id=?").run(id);
+      })();
+    }
+    this.db.transaction(() => {
+      this.db.exec("DROP TABLE display_parts; DROP TABLE display_splits_pending; DELETE FROM schema_migrations WHERE version=16");
+    })();
+    return rewritten;
   }
 
   /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */

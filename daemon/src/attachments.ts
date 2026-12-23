@@ -75,7 +75,8 @@ export function runMagick(args: string[], input: Uint8Array): Promise<Buffer> {
   return withMagickSlot(async () => {
     let proc: ReturnType<typeof Bun.spawn>;
     try {
-      proc = Bun.spawn(["magick", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      // One thread: more save no time on images this size, and wait for each other on a busy machine.
+      proc = Bun.spawn(["magick", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, MAGICK_THREAD_LIMIT: "1" } });
     } catch (error) {
       throw new Error(`ImageMagick is required to process images: ${error instanceof Error ? error.message : String(error)}`);
     }

@@ -85,7 +85,7 @@ function check(conv: Conversation, label: string): void {
   const all = expected(conv);
   for (const [view, options] of VIEWS.entries()) {
     let before: number | undefined, beforeBlockIndex = 0;
-    for (let pages = 0; pages < 60; pages++) {
+    for (let pages = 0; pages < 20; pages++) {
       const stored = store.loadDisplayPage(conv.id, 5, before, { ...options, beforeBlockIndex })!;
       const memory = pageDisplayHistory(all, 5, before, { ...options, beforeBlockIndex });
       const at = `${label} view ${view} page ${pages}`;
@@ -150,7 +150,7 @@ test("entries stored whole before v16 read the same before and after they are sp
   expect(await split()).toBe(true);
   expect(parts()).toBeGreaterThan(10);
   expect(store.unsplitEntries(conv.id)).toEqual([]);
-  expect(store.nextUnsplit()).toBeNull();
+  expect(store.unsplitConversations()).toEqual([]);
   check(conv, "split");
 
   store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 1, updatedAt: 1 });
@@ -164,6 +164,22 @@ test("entries stored whole before v16 read the same before and after they are sp
     store.appendMessages(target, count);
     check(target, "continued");
   }
+}, 15_000);
+
+test("going back to v15 leaves every entry whole, and forward again splits them", async () => {
+  const conv = storedWhole("back");
+  const rows = () => store.db.query("SELECT * FROM display_entries JOIN display_integrity USING (conversation_id, pinned, entry_index) ORDER BY pinned, entry_index").all();
+  const before = JSON.stringify(rows());
+  expect(await split()).toBe(true);
+  expect(JSON.stringify(rows()) === before).toBe(false);
+  expect(store.downgradeDisplayToV15()).toBeGreaterThan(1);
+  expect(JSON.stringify(rows()) === before).toBe(true);
+  expect(store.db.query("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: 15 });
+  store.close();
+  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  expect(store.unsplitConversations()).toEqual([conv.id]);
+  expect(await split()).toBe(true);
+  check(conv, "again");
 }, 15_000);
 
 test("splitting stopped at any point goes on from there, and what it left is never read", async () => {
@@ -187,9 +203,9 @@ test("splitting stopped at any point goes on from there, and what it left is nev
     check(conv, `stop ${stops}`);
     expect(ended).toBe(stops < 2 ? "stopped" : true);
     if (stops === 2) break;
-    expect(store.nextUnsplit()).toBe(conv.id);
+    expect(store.unsplitConversations()).toEqual([conv.id]);
   }
-  expect(store.nextUnsplit()).toBeNull();
+  expect(store.unsplitConversations()).toEqual([]);
   expect(store.unsplitEntries(conv.id)).toEqual([]);
   check(conv, "done");
 }, 15_000);

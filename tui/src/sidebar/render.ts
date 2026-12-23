@@ -180,36 +180,43 @@ function buildFolderAggregates(
     return muted;
   };
 
-  const lastVisitedBy = new Map<string, object>();
+  /** Apply to a folder and every folder above it, once each (parents could loop). */
+  const forEachAbove = (folderId: string, apply: (aggregate: FolderAggregate) => void): void => {
+    const seen = new Set<string>();
+    for (let id: string | null = folderId; id && !seen.has(id); id = parentById.get(id) ?? null) {
+      const aggregate = aggregates.get(id);
+      if (!aggregate) return;
+      seen.add(id);
+      apply(aggregate);
+    }
+  };
+
+  const ownCounts = new Map<string, number>();
   for (const conv of sidebar.conversations) {
+    const folderId = conv.folderId;
+    if (!folderId) continue;
+    ownCounts.set(folderId, (ownCounts.get(folderId) ?? 0) + 1);
+    const hasOptimisticStreaming = conv.id === optimisticStreamingConvId;
+    // Nearly all of thousands of chats are at rest and add nothing but their count.
+    if (!conv.streaming && !conv.providerWaiting && !conv.unread && !conv.subagentCount && !conv.backgroundTaskCount
+      && !conv.tasks?.length && !hasOptimisticStreaming && !globalIdleConvIds.has(conv.id)) continue;
     // A muted conversation (itself or through a folder) counts toward its
     // folders' totals but adds none of its activity to their indicators.
-    const muted = conv.muted === true || isFolderMuted(conv.folderId ?? null);
-    const hasGlobalIdle = globalIdleConvIds.has(conv.id);
-    const hasOptimisticStreaming = conv.id === optimisticStreamingConvId;
+    if (conv.muted === true || isFolderMuted(folderId)) continue;
     const chronoTaskCount = countChronoTasks(conv.tasks);
     const work = conversationWorkCounts(conv);
-    const dot = muted ? null : conversationActivityState(conv, {
-      globalIdle: hasGlobalIdle, optimisticStreaming: hasOptimisticStreaming, notificationsMuted: false,
+    const dot = conversationActivityState(conv, {
+      globalIdle: globalIdleConvIds.has(conv.id), optimisticStreaming: hasOptimisticStreaming, notificationsMuted: false,
     });
-    let folderId = conv.folderId ?? null;
-    // Guards against a parent cycle without allocating a set per conversation.
-    while (folderId && aggregates.has(folderId) && lastVisitedBy.get(folderId) !== conv) {
-      lastVisitedBy.set(folderId, conv);
-      const aggregate = aggregates.get(folderId)!;
-      aggregate.count++;
-      if (muted) {
-        folderId = parentById.get(folderId) ?? null;
-        continue;
-      }
+    forEachAbove(folderId, aggregate => {
       if (dot) aggregate.dots[dot]++;
       aggregate.unreadMessages += unreadMessageCount(conv);
       aggregate.subagentCount += work.subagents;
       aggregate.backgroundTaskCount += work.commands;
       aggregate.chronoTaskCount += chronoTaskCount;
-      folderId = parentById.get(folderId) ?? null;
-    }
+    });
   }
+  for (const [folderId, count] of ownCounts) forEachAbove(folderId, aggregate => { aggregate.count += count; });
 
   // Until the rest of a first page arrives, its counts come from the daemon.
   const counts = sidebar.partial?.folderConversationCounts;

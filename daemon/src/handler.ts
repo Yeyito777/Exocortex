@@ -124,6 +124,7 @@ import { createMachineResourcesWatch } from "./machine-resources";
 import { createResourcesBreakdownWatch, readRelayRecords } from "./resources-breakdown";
 import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
+import { currentCodexServer } from "./providers/openai/codex/server";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -480,6 +481,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     conversationTitle: (convId) => convStore.getIndexedSummary(convId)?.title ?? "",
     relays: () => readRelayRecords(relaysDir()),
     shellRunners: shellRunnerOwners,
+    codexConversation: threadId => currentCodexServer()?.threadConversations.get(threadId),
   });
   /**
    * The Scratchpad panel (scratchpad.ts): every conversation's scratchpad.md,

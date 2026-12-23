@@ -33,6 +33,13 @@ handshake (~0.37 s to the first frame).
   the old master is told to exit (`ssh -O exit`) so the next connection makes a
   healthy one. Measured with a silently dropped connection: 5.2 s to the first
   frame instead of the 15 s probe timeout.
+- **After a sleep**: the TUI sees its clock jump and asks the daemon for a sign
+  of life. With none in 2.5 s it drops the connection and the shared master
+  (`DaemonClient.checkLink`), and reconnects afresh, instead of showing a dead
+  screen until the keepalive gives up (up to 45 s).
+- **A host that stays away** is retried every second for two minutes, then every
+  15 s (`tui/src/reconnect-delay.ts`); a key press or the machine waking tries
+  at once. The same failure is logged once.
 
 ## Security tradeoff
 

@@ -34,18 +34,25 @@ async function run(path: string): Promise<void> {
   const started = performance.now();
   let entries = 0, failed = 0;
   const store = new SqliteConversationStore({ path, readonly: true });
-  for (let id = store.nextUnsplit(); id; id = store.nextUnsplit()) {
-    for (const index of store.unsplitEntries(id)) {
-      const at = performance.now();
-      let split: SplitEntry | null = null;
-      // An unreadable entry stays as it is: reading it reports it.
-      try { split = store.splitStoredEntry(id, index); } catch { failed++; }
-      // A quarter of one CPU at most.
-      await Bun.sleep(Math.max(10, 3 * (performance.now() - at)));
-      if (split && await send(id, index, split)) entries++;
+  // Again until none is left: a conversation cloned meanwhile brings its own.
+  for (let ids = store.unsplitConversations(); ids.length; ids = store.unsplitConversations()) {
+    let finished: string[] = [];
+    for (const [nth, id] of ids.entries()) {
+      for (const index of store.unsplitEntries(id)) {
+        const at = performance.now();
+        let split: SplitEntry | null = null;
+        // An unreadable entry stays as it is: reading it reports it.
+        try { split = store.splitStoredEntry(id, index); } catch { failed++; }
+        // A quarter of one CPU at most.
+        await Bun.sleep(Math.max(10, 3 * (performance.now() - at)));
+        if (split && await send(id, index, split)) entries++;
+      }
+      finished.push(id);
+      if (finished.length < 100 && nth < ids.length - 1) continue;
+      await ask({ type: "finished", ids: finished });
+      finished = [];
+      await Bun.sleep(10);
     }
-    await ask({ type: "finished", id });
-    await Bun.sleep(2);
   }
   store.close();
   post({ type: "done", entries, failed, ms: performance.now() - started });

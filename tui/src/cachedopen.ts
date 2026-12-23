@@ -17,6 +17,7 @@ import type { PendingConversationOpen } from "./conversationscroll/types";
 import type { CachedView, HistoryPageEvent, LoadedEvent } from "./viewcache";
 import { applyLoadedMetadata } from "./events/conversations";
 import { findSnapshotAlignment } from "./events/streaming-snapshot";
+import { sameEntries, shownEntries } from "./shownentries";
 import { markRelayout } from "./smoothscroll";
 
 export interface ProvisionalOpen {
@@ -25,13 +26,12 @@ export interface ProvisionalOpen {
   reqId: string;
   /** Known current when painted (its revision is the daemon's latest): never marked. */
   current: boolean;
-  /** pageKey of the painted opening page and backfill. */
-  loadedKey: string;
+  /** The painted copy, as kept: what the answer is compared with. */
+  view: CachedView;
   /** Extra pages painted locally, outside the watched opening page. */
   fillRevision?: string;
   /** The painted live part of a running turn: an answer may only extend it. */
   live: { blocks: Block[]; blockOffset: number } | null;
-  backfillKey: string | null;
   /** The request id the painted backfill pretended to answer. */
   cachedBackfillReqId: string | null;
   /** The open's placement intent, for an answer that replaces the view before the reader moves. */
@@ -41,14 +41,29 @@ export interface ProvisionalOpen {
   confirmed: { loaded: LoadedEvent; backfillReqId: string } | null;
 }
 
-/** Everything a page shows: its entries and where it sits in the history. */
-export function pageKey(event: Pick<LoadedEvent | HistoryPageEvent, "entries" | "historyStartIndex" | "historyStartBlockIndex" | "historyStartUserIndex" | "historyTotalEntries" | "hasOlderHistory"> & { historyEndIndex?: number; historyEndBlockIndex?: number }): string {
-  return JSON.stringify([
-    event.historyStartIndex ?? 0, event.historyStartBlockIndex ?? 0, event.historyStartUserIndex ?? 0,
-    event.historyEndIndex ?? null, event.historyEndBlockIndex ?? 0,
-    event.historyTotalEntries ?? null, event.hasOlderHistory ?? false,
-    event.entries,
-  ]);
+type Page = Pick<LoadedEvent | HistoryPageEvent, "entries" | "historyStartIndex" | "historyStartBlockIndex" | "historyStartUserIndex" | "historyTotalEntries" | "hasOlderHistory"> & { historyEndIndex?: number; historyEndBlockIndex?: number };
+
+/** Whether two pages show the same: their entries and cursors. */
+export function samePage(a: Page, b: Page): boolean {
+  return (a.historyStartIndex ?? 0) === (b.historyStartIndex ?? 0) && (a.historyStartBlockIndex ?? 0) === (b.historyStartBlockIndex ?? 0)
+    && (a.historyStartUserIndex ?? 0) === (b.historyStartUserIndex ?? 0) && a.historyEndIndex === b.historyEndIndex
+    && (a.historyEndBlockIndex ?? 0) === (b.historyEndBlockIndex ?? 0) && a.historyTotalEntries === b.historyTotalEntries
+    && (a.hasOlderHistory ?? false) === (b.hasOlderHistory ?? false) && sameEntries(a.entries, b.entries);
+}
+
+/** A page the caches keep, as the UI may show and change it. */
+export function shownPage<T extends LoadedEvent | HistoryPageEvent>(page: T): T {
+  const live = page.type === "conversation_loaded" ? page.pendingAI : undefined;
+  return {
+    ...page,
+    entries: shownEntries(page.entries),
+    // A running turn's blocks grow in place as it streams.
+    ...(live ? { pendingAI: { ...live, blocks: ownBlocks(live.blocks), metadata: live.metadata ? { ...live.metadata } : live.metadata } } : {}),
+  };
+}
+
+function ownBlocks(blocks: Block[]): Block[] {
+  return blocks.map(block => ({ ...block }));
 }
 
 /**
@@ -64,15 +79,15 @@ export function cachedOpenEvents(
   // A live part shows only while the turn still runs; one that ended is stale anyway.
   const live = view.live && summary?.streaming ? view.live : null;
   const loaded: LoadedEvent = {
-    ...view.loaded,
+    ...shownPage(view.loaded),
     reqId,
     ...(backfillReqId ? { initialBackfillReqId: backfillReqId } : {}),
     ...(summary ? {
       provider: summary.provider, model: summary.model, effort: summary.effort, fastMode: summary.fastMode, goal: summary.goal ?? null,
     } : {}),
-    ...(live ? { pendingAI: { blocks: live.blocks, blockOffset: live.blockOffset ?? 0, metadata: live.metadata } } : {}),
+    ...(live ? { pendingAI: { blocks: ownBlocks(live.blocks), blockOffset: live.blockOffset ?? 0, metadata: live.metadata ? { ...live.metadata } : live.metadata } } : {}),
   };
-  const backfill = backfillReqId ? { ...view.backfill!, reqId: backfillReqId, requestSource: "initial-backfill" as const } : null;
+  const backfill = backfillReqId ? { ...shownPage(view.backfill!), reqId: backfillReqId, requestSource: "initial-backfill" as const } : null;
   return { loaded, backfill, catchup: live ? liveCatchup(loaded, live, false) : null };
 }
 
@@ -104,9 +119,8 @@ export function beginProvisionalOpen(state: RenderState, view: CachedView, reqId
     convId: view.convId,
     reqId,
     current,
-    loadedKey: pageKey(view.loaded),
-    live: live ? { blocks: structuredClone(live.blocks), blockOffset: live.blockOffset ?? 0 } : null,
-    backfillKey: view.backfill ? pageKey(view.backfill) : null,
+    view,
+    live: live ? { blocks: ownBlocks(live.blocks), blockOffset: live.blockOffset ?? 0 } : null,
     cachedBackfillReqId: backfillReqId,
     intent: state.conversationScroll.pendingOpen ? { ...state.conversationScroll.pendingOpen } : null,
     scrollOffset: 0,
@@ -146,8 +160,8 @@ export function reconcileProvisionalOpen(state: RenderState, event: Event): Prov
       : live === null;
     const matches = event.convId === provisional.convId && liveMatches
       && (!provisional.fillRevision || event.historyRev === provisional.fillRevision)
-      && Boolean(event.initialBackfillReqId) === (provisional.backfillKey !== null)
-      && pageKey(event) === provisional.loadedKey;
+      && Boolean(event.initialBackfillReqId) === (provisional.view.backfill !== null)
+      && samePage(event, provisional.view.loaded);
     if (!matches) return replace(state, provisional, [event]);
     applyLoadedMetadata(state, event);
     const wasStale = !provisional.current;
@@ -163,7 +177,7 @@ export function reconcileProvisionalOpen(state: RenderState, event: Event): Prov
   if (event.type === "conversation_history_loaded" && provisional.confirmed
       && event.reqId === provisional.confirmed.backfillReqId) {
     // Older history changed under an unchanged opening page: apply the answer whole.
-    if (event.convId !== provisional.convId || pageKey(event) !== provisional.backfillKey) {
+    if (event.convId !== provisional.convId || !provisional.view.backfill || !samePage(event, provisional.view.backfill)) {
       return replace(state, provisional, [provisional.confirmed.loaded, event]);
     }
     state.provisionalOpen = null;

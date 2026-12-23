@@ -69,6 +69,8 @@ export class CodexAppServer {
   private readonly listeners = new Map<string, CodexThreadListener>();
   /** Threads this process has started or resumed. */
   readonly loadedThreads = new Set<string>();
+  /** The conversation of each thread that ran a turn; its commands can outlive the turn. */
+  readonly threadConversations = new Map<string, string>();
   private authFingerprint: string | null = null;
   /** The ChatGPT tokens Codex holds, when it is signed in with them. */
   private chatGPTTokens: CodexChatGPTTokens | null = null;
@@ -188,7 +190,8 @@ export class CodexAppServer {
     }
   }
 
-  listen(threadId: string, listener: CodexThreadListener): () => void {
+  listen(threadId: string, listener: CodexThreadListener, convId?: string): () => void {
+    if (convId) this.threadConversations.set(threadId, convId);
     this.listeners.set(threadId, listener);
     return () => {
       if (this.listeners.get(threadId) === listener) this.listeners.delete(threadId);
