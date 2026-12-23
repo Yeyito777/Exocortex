@@ -12,9 +12,9 @@ import { openSync, readSync } from "node:fs";
 import { log } from "./log";
 
 const TICK_MS = 1_000;
-export const FREEZE_WARN_MS = 250;
+export const FREEZE_WARN_MS = 100;
 /** Shorter stretches are not worth keeping a breakdown of. */
-const STRETCH_MIN_MS = 100;
+const STRETCH_MIN_MS = 50;
 const READING_INTERVAL_MS = 10;
 
 interface Reading { at: number; runMs: number; waitMs: number }
