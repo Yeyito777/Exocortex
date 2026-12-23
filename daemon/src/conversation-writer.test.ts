@@ -176,6 +176,24 @@ test("a posted write that is refused is made again with its newest value, by its
   expect([store.loadUnreadCounts(), failed]).toEqual([{ a: 2 }, []]);
 });
 
+test("a rename under way holds up neither what does not read it nor who waits for it properly", async () => {
+  const { store, writer, path } = await open();
+  chat(store, "a");
+  await writer.settled();
+  const disk = await stopDisk(path);
+  store.updateChatColumns("a", { title: "new" }, null);
+  const at = performance.now();
+  expect([store.saving("a"), store.policyMetadata("a")!.provider]).toEqual([true, "openai"]);
+  let stored = false;
+  const saved = store.saved("a").then(() => { stored = true; });
+  await Bun.sleep(20);
+  expect(performance.now() - at).toBeLessThan(1_000);
+  expect(stored).toBe(false);
+  disk.release();
+  await saved;
+  expect([store.saving("a"), store.getSummary("a")!.title]).toEqual([false, "new"]);
+});
+
 test("columns of a conversation that is not loaded, refused and made again, do not undo what was set since", async () => {
   const { store, writer, path } = await open();
   for (const id of ["a", "b"]) chat(store, id);

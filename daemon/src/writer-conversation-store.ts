@@ -54,6 +54,9 @@ const READS_ONE = new Set<string>([
   "loadDisplayPage", "loadDisplayEntries", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
+/** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first. */
+const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "policyMetadata"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
+
 /** Built on the writes and reads above, or on memory. */
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
@@ -94,8 +97,8 @@ export class WriterConversationStore extends SqliteConversationStore {
   /** Whether a save of this conversation is still under way. */
   saving(id: string): boolean { return this.writer.busy(id); }
 
-  /** Resolves once the last save of this conversation is stored; rejects when it was refused. */
-  saved(id: string): Promise<void> { return this.promises.get(id) ?? Promise.resolve(); }
+  /** Resolves once the last write to this conversation is stored; rejects when that was a save and it was refused. */
+  saved(id: string): Promise<void> { return this.promises.get(id) ?? (this.saving(id) ? this.writer.settled() : Promise.resolve()); }
 
   protected override storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     const before = this.loaded.get(conv);
@@ -329,9 +332,7 @@ export class WriterConversationStore extends SqliteConversationStore {
     const chat = READS_ONE.has(method) ? first as string
       : method === "getLastUnwindReceipt" ? (first as Conversation).id
         : method === "adoptLoadedConversation" ? (first as { conversation: Conversation }).conversation.id : undefined;
-    // Prompts on their way are in memory, where conversations.ts looks first.
-    const known = method === "hasMessageMetadata" && this.loaded.byId(first as string) !== undefined;
-    if (this.reading === 0 && !known && this.writer.busy(chat)) this.blocked(`wait for save: ${method}`, () => this.writer.settle(chat));
+    if (this.reading === 0 && !NEVER_BEHIND.has(method) && this.writer.busy(chat)) this.blocked(`wait for save: ${method}`, () => this.writer.settle(chat));
     this.reading++;
     try { return job(`store ${method}`, body); } finally { this.reading--; }
   }
