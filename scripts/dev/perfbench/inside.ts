@@ -228,6 +228,22 @@ if (want("edit")) {
   }
   for (const [key, values] of Object.entries(t)) put(`edit · ${key} ms`, values);
 }
+if (want("move")) {
+  // Ten programs that asked for one thing (llm_complete) and wait, while the owner sorts the sidebar.
+  const programs = await Promise.all(Array.from({ length: 10 }, () => Client.open(false)));
+  let received = 0;
+  for (const program of programs) program.socket.on("data", chunk => { received += chunk.length; });
+  const t: number[] = [], main = `/task/${daemon!.pid}`, c0 = cpu(main);
+  for (const convId of typical.slice(0, 20)) {
+    const patched = client.wait(e => e.type === "sidebar_state_patched"), s = performance.now();
+    client.send({ type: "pin_conversation", convId, pinned: true });
+    t.push((await patched).at - s);
+    await Bun.sleep(50);
+  }
+  put("move in the sidebar · shown ms", t); put("move in the sidebar · main-thread CPU ms each", [(cpu(main) - c0) / t.length]);
+  put("move in the sidebar · KB to each waiting program", [received / 1024 / programs.length / t.length]);
+  for (const program of programs) program.socket.destroy();
+}
 const turn = async (c: Client, convId: string) => {
   const delta: number[] = [];
   c.listener = (event, at) => {
