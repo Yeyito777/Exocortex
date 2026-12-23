@@ -393,10 +393,14 @@ function summaryProjection(task: InternalTaskRecord): ConversationTaskSummary {
  * subagents by call time, followed by Chrono schedules by next due time.
  */
 export function getConversationTasks(convId: string): ConversationTaskSummary[] {
+  const background = backgroundTasksByConversation.get(convId);
+  const subagents = subagentsByParent.get(convId);
+  const chrono = chronoTasksByConversation.get(convId);
+  if (!background && !subagents && !chrono) return [];
   return [
-    ...[...(backgroundTasksByConversation.get(convId)?.values() ?? [])].sort(byStart),
-    ...[...(subagentsByParent.get(convId)?.values() ?? [])].sort(byStart),
-    ...[...(chronoTasksByConversation.get(convId)?.values() ?? [])].sort(byDueAt),
+    ...[...(background?.values() ?? [])].sort(byStart),
+    ...[...(subagents?.values() ?? [])].sort(byStart),
+    ...[...(chrono?.values() ?? [])].sort(byDueAt),
   ].map(summaryProjection);
 }
 
