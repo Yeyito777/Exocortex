@@ -74,7 +74,7 @@ describe("scratchpad index", () => {
     return { root, changes, index, write };
   }
 
-  test("fills from every workspace on start without telling anyone, and hashes what summaries carry", async () => {
+  test("fills from every workspace on start, telling each it finds, and hashes what summaries carry", async () => {
     const { index, write, changes } = setup();
     write("a", "- [ ] one\n");
     write("b", "  \n");
@@ -83,7 +83,7 @@ describe("scratchpad index", () => {
       expect(index.conversationIds()).toEqual(["a"]);
       expect(index.hash("a")).toBe(scratchpadHash("- [ ] one\n"));
       expect(index.hash("b")).toBeUndefined();
-      expect(changes).toEqual([]);
+      expect(changes).toEqual([["a", "- [ ] one\n"]]);
     } finally {
       index.stop();
     }
@@ -95,6 +95,7 @@ describe("scratchpad index", () => {
     write("run", "- [ ] first\n");
     write("idle", "- [ ] idle\n");
     await index.start();
+    changes.length = 0;
     try {
       write("run", "- [x] first\n");
       await until(() => changes.length === 1);
@@ -127,6 +128,7 @@ describe("scratchpad index", () => {
     const { index, write, changes, root } = setup();
     write("conv", "- [ ] one\n");
     await index.start();
+    changes.length = 0;
     try {
       index.watch("conv");
       index.watch("conv");
@@ -181,7 +183,7 @@ describe("scratchpad through a real daemon", () => {
     let commandHandler: ReturnType<typeof createHandler> | null = null;
     const server = new DaemonServer(socketPath, (client, cmd) => commandHandler?.(client, cmd));
     commandHandler = createHandler(server);
-    await commandHandler.ready;
+    await commandHandler.startScratchpads();
     await server.start();
 
     const events: Event[] = [];

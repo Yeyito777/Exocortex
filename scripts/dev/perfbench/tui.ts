@@ -203,7 +203,7 @@ if (want("start")) {
   put("start · first frame ms", first); put("start · chat and sidebar ms", usable);
 }
 saveState(typical[0]!);
-const live = want("type") || want("agents") ? await fresh("BENCHLIVE") : null;
+const live = want("type") || want("stream") || want("agents") ? await fresh("BENCHLIVE") : null;
 if (live) client.write(`${JSON.stringify({ type: "pin_conversation", convId: live, pinned: true })}\n`);
 const tui = new Tui(!!process.env.PROF);
 await tui.until(shows(titleOf(typical[0]!)), 20_000, "startup"); await tui.quiet(500);
@@ -290,6 +290,7 @@ await group("views", async () => { for (const [name, set] of [["typical", typica
   }
   for (const [view, list] of Object.entries(times)) put(`${view} · press to frame ms`, list);
 } });
+const inPrompt = (text: string) => (screen: TerminalScreen) => screen.plainRows().slice(-24).some(row => row.slice(28).includes(text));
 /** Type at the prompt's end, timing each character to the frame that shows it. */
 const typing = async (name: string, n: number, paceMs: number) => {
   const times: number[] = []; let text = " ";
@@ -297,15 +298,19 @@ const typing = async (name: string, n: number, paceMs: number) => {
   await cpuOf(name, n, async () => {
     for (let i = 0; i < n; i++) {
       const next = performance.now() + paceMs;
-      text += i % 6 === 5 ? " " : "abcdefghij"[(i * 7) % 10]!;
+      // Five-letter words that never repeat: only the frame with this key can show the tail.
+      text += i % 6 === 5 ? " " : "abcdefghij"[Number(String((12_345 + Math.floor(i / 6) * 7_919) % 100_000).padStart(5, "0")[i % 6])]!;
       const tail = text.slice(-18).trim();
       const pressed = tui.write(text.at(-1)!);
-      if (!text.endsWith(" ")) times.push(await tui.until(screen => screen.plainRows().slice(-24).some(row => row.slice(28).includes(tail)), 5_000, `"${tail}" in the prompt`) - pressed);
+      if (i > 5 && !text.endsWith(" ")) times.push(await tui.until(inPrompt(tail), 5_000, `"${tail}" in the prompt`) - pressed);
+      if (times.at(-1)! < 0) throw new Error(`"${tail}" was in the prompt before its key`);
       await Bun.sleep(Math.max(0, next - performance.now()));
     }
   });
   put(`${name} · key to glyph ms`, times);
-  tui.write("\x7f".repeat(n + 1)); await Bun.sleep(300);
+  // Gone again before the next case types the same letters.
+  const typed = text.slice(1, 19).trim();
+  tui.write("\x7f".repeat(n + 1)); await tui.until(screen => !inPrompt(typed)(screen), 10_000, "an empty prompt");
 };
 /** What drawing costs while something streams, with nobody typing. */
 const watching = async (name: string, ms: number) => {
@@ -321,15 +326,36 @@ await group("type", async () => {
   tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
   await typing("type", 80, 60);
   const long = Array.from({ length: 300 }, (_, i) => `line ${i}: ${WORDS.slice(0, 12 + i % 9).join(" ")}`).join("\n");
-  tui.write(`\x1b[200~${long}\x1b[201~`); await tui.quiet(300);
+  tui.write(`\x1b[200~${long}\n\x1b[201~`); await tui.quiet(300);
   await typing("type in a 300-line prompt", 80, 60);
   dump(tui, "long prompt");
-  tui.write("\x1b"); await Bun.sleep(100); tui.write("ggdGi"); await tui.quiet(300);
+  tui.write("\x1b"); await Bun.sleep(100); tui.write("Vggdi"); await tui.quiet(300);
   const { sent, done } = say(live!, "talk 1500"); await sent; await Bun.sleep(1500);
   await typing("type while a reply streams", 60, 60);
   await watching("a reply streams", 4_000);
   dump(tui, "typing");
   await done; await tui.quiet();
+});
+/** Chat shows a running reply as one Working row; under Ctrl+I its text is drawn as it comes, until it fills the screen (the view then stays at its start). */
+await group("stream", async () => {
+  click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
+  tui.write("\x1b[105;5u"); await tui.quiet(300);
+  tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
+  const { sent, done } = say(live!, "talk 1500"); await sent;
+  const text = (screen: TerminalScreen) => chat(screen).split("\n").filter(row => !row.includes("Working")).join("\n");
+  const gaps: number[] = [];
+  for (let shown = text(tui.screen), last = 0;;) {
+    const at = await tui.until(screen => text(screen) !== shown, last ? 1_000 : 5_000).catch(() => null);
+    if (at === null) break;
+    if (last) gaps.push(at - last);
+    last = at; shown = text(tui.screen);
+  }
+  put("a reply's text streams · ms between frames with new text", gaps);
+  await watching("a reply streams below the screen", 3_000);
+  await typing("type while a reply streams below the screen", 40, 60);
+  dump(tui, "stream");
+  await done; await tui.quiet();
+  tui.write("\x1b[105;5u"); await tui.quiet(300);
 });
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
