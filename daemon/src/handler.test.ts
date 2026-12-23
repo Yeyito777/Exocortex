@@ -121,6 +121,8 @@ test("token statistics are pushed only to clients that predate get_token_stats",
   const capable = { capabilities: new Set() };
   await handle(capable as never, { type: "client_capabilities", capabilities: ["token-stats-on-demand"] });
   await handle(legacy as never, { type: "ping" });
+  // Follows once the other instances' files are read.
+  while (!sent.some(event => event.type === "token_stats")) await Bun.sleep(1);
   expect(sent.filter(event => event.type === "token_stats")).toHaveLength(1);
   sent.length = 0;
   await handle(capable as never, { type: "ping" });

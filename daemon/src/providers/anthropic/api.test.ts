@@ -7,7 +7,7 @@ import type { ConversationRouteNotice } from "@exocortex/shared/protocol";
 import type { StreamOptions } from "../types";
 import { emitProxiedClaudeApiCredits, resetProviderProxyRoutesForTest, setProviderProxyRoute } from "../../provider-proxy/route";
 import { conversationOnApiCredits, flushAssignments, setAssignmentsFileForTests, type ClaudeTurnRoute } from "./account-pool";
-import { agentTurnOptions, creditSwitchNotices, prunedSessionAlias } from "./api";
+import { agentTurnOptions, creditSwitchNotices, isLostSessionError, prunedSessionAlias } from "./api";
 import { CLAUDE_SESSION_ALIASES_FILE, claudeProjectDirName, writeClaudeSessionAliases } from "./session-prune";
 
 describe("Claude Code turn options", () => {
@@ -23,6 +23,13 @@ describe("Claude Code turn options", () => {
     );
     expect(options.disallowedTools).toEqual(expect.arrayContaining(["Agent", "Task", "AskUserQuestion", "ScheduleWakeup"]));
   });
+});
+
+test("only Claude Code saying the session is gone counts as a lost session", () => {
+  expect(isLostSessionError("Claude Code exited with code 1\nNo conversation found with session ID: 1234")).toBe(true);
+  expect(isLostSessionError("No message found with message.uuid of: 1234")).toBe(true);
+  expect(isLostSessionError("API Error: 529 Overloaded")).toBe(false);
+  expect(isLostSessionError("Claude Code exited with code 1")).toBe(false);
 });
 
 describe("resuming a pruned session", () => {

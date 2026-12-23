@@ -10,7 +10,7 @@ import { getToolDefs } from "../../../tools/registry";
 import { clearProviderAuth, saveProviderAuth } from "../../../store";
 import { runAgentLoop, type ToolExecutor } from "../../../agent";
 import type { ActiveContext, ApiMessage } from "../../../messages";
-import { assertBoundedContextReplay, codexRecoveryInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
+import { assertBoundedContextReplay, lostSessionInput, compactContextMessages, estimateContextTokens, isActiveContextCompatible, isContextWindowError, needsPortableCheckpoint, shouldAutoCompact } from "../../../context-compaction";
 import { AuthError, ContextWindowProviderError, NonRetryableProviderError, classifyNetworkFailure } from "../../errors";
 import type { ProviderRound, QueuedInput, StreamCallbacks } from "../../types";
 import "../../catalog";
@@ -194,8 +194,8 @@ describe("Codex prompt planning", () => {
     ];
     const model = "gpt-6.3-astra";
     const tokens = estimateContextTokens(messages, "openai");
-    expect(codexRecoveryInput(messages, 100, 10_000, model)).toBe(messages);
-    const recovery = codexRecoveryInput(messages, tokens, 10_000, model);
+    expect(lostSessionInput(messages, 100, 10_000, "openai", model)).toBe(messages);
+    const recovery = lostSessionInput(messages, tokens, 10_000, "openai", model);
     expect(recovery.slice(-3)).toEqual(messages.slice(-3));
     expect(recovery[1].content).toEqual([{ type: "text", text: "earlier progress" }]);
     expect(JSON.stringify(recovery)).not.toContain("old output");
@@ -231,7 +231,7 @@ describe("Codex prompt planning", () => {
     const dialogueOnly = messages.filter(m => typeof m.content === "string" || m.content.some(b => b.type === "text"));
     expect(estimateContextTokens(dialogueOnly, "openai")).toBeGreaterThan(2 * limit);
 
-    const recovery = codexRecoveryInput(messages, estimateContextTokens(messages, "openai"), limit, model);
+    const recovery = lostSessionInput(messages, estimateContextTokens(messages, "openai"), limit, "openai", model);
     const tokens = estimateContextTokens(recovery, "openai");
     expect(tokens).toBeLessThan(limit * 1.02);
     expect(tokens).toBeGreaterThan(limit * 0.8);
@@ -250,7 +250,7 @@ describe("Codex prompt planning", () => {
 
     // One enormous newest message cannot break the bound either.
     const huge = [...messages, { role: "user" as const, content: "h".repeat(4_000_000) }];
-    const cut = codexRecoveryInput(huge, estimateContextTokens(huge, "openai"), limit, model);
+    const cut = lostSessionInput(huge, estimateContextTokens(huge, "openai"), limit, "openai", model);
     expect(estimateContextTokens(cut, "openai")).toBeLessThan(limit * 1.02);
     expect(JSON.stringify(cut)).toContain("cut here");
   });

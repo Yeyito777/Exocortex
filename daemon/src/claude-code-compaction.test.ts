@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 
-async function runCheck(scenario: "resumed" | "fresh") {
+async function runCheck(scenario: "resumed" | "fresh" | "elsewhere" | "lost") {
   const daemonDir = resolve(import.meta.dir, "..");
   const child = Bun.spawn([process.execPath, "run", "src/claude-code-compaction-check.ts", scenario], {
     cwd: daemonDir,
@@ -46,5 +46,22 @@ describe("Claude Code context compaction", () => {
     expect(result.conversationCalls).toBe(1);
     expect(result.activeContextKind).toBe("plaintext");
     expect(JSON.stringify(result.lastAssistant)).toContain("answered");
+    expect(result.transcriptNotices.join()).not.toContain("shortened history");
   }, 30_000);
+
+  // Before, both ended in "Refusing oversized context replay": the chat could not go on at all.
+  for (const [scenario, what, calls] of [["elsewhere", "no session for its folder", 1], ["lost", "a session that is gone", 2]] as const) {
+    test(`a chat of several windows with ${what} goes on from a shortened history, and says so`, async () => {
+      const result = await runCheck(scenario);
+      expect(result.outcome).toEqual({ ok: true, error: null });
+      expect(result.conversationCalls).toBe(calls);
+      expect(result.activeContextKind).toBe("plaintext");
+      expect(result.largestRequest).toBeLessThan(1_000_000);
+      // The dialogue and the newest messages are summarised; old tool output is not, and the summary says that.
+      expect(result.summarized).toEqual(["earlier request", "early finding", "earlier answer", "new request", "Claude Code session could not supply"]);
+      expect(result.notices.join()).toContain("goes on from a shortened history");
+      expect(result.transcriptNotices.join()).toContain("goes on from a shortened history");
+      expect(JSON.stringify(result.lastAssistant)).toContain("answered");
+    }, 30_000);
+  }
 });

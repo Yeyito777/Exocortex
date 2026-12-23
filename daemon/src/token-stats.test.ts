@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { tokenStatsDir } from "@exocortex/shared/paths";
-import { getTokenStatsSnapshot, recordTokenUsage, resetTokenStatsForTest } from "./token-stats";
+import { getTokenStatsSnapshot, readOtherTokenStats, recordTokenUsage, resetTokenStatsForTest } from "./token-stats";
 
 function todayKey(): string {
   const now = new Date();
@@ -201,7 +201,7 @@ describe("token stats", () => {
     expect(byModel["gpt-6.2-sol"].pricedOutputTokens).toBe(100_000);
   });
 
-  test("reuses the merged snapshot until this or another instance records usage", () => {
+  test("reuses the merged snapshot until this or another instance records usage", async () => {
     recordTokenUsage("openai", "gpt-5.4", { inputTokens: 10, outputTokens: 5 }, { source: "conversation" });
     const first = getTokenStatsSnapshot();
     expect(getTokenStatsSnapshot()).toBe(first);
@@ -215,12 +215,14 @@ describe("token stats", () => {
     writeFileSync(join(tokenStatsDir(), "other-instance.json"), JSON.stringify({
       version: 2, instance: "other-instance", updatedAt: Date.now(), days: { [todayKey()]: { inputTokens: 7, outputTokens: 3, requests: 1 } },
     }));
+    expect(getTokenStatsSnapshot()).toBe(second);
+    await readOtherTokenStats();
     const third = getTokenStatsSnapshot();
     expect(third).not.toBe(second);
     expect(third.today.requests).toBe(3);
   });
 
-  test("merges token stats from other instance files into the lifetime snapshot", () => {
+  test("merges token stats from other instance files into the lifetime snapshot", async () => {
     recordTokenUsage("openai", "gpt-5.4", { inputTokens: 10, outputTokens: 5 }, { source: "conversation" });
 
     mkdirSync(tokenStatsDir(), { recursive: true });
@@ -270,6 +272,7 @@ describe("token stats", () => {
       },
     }, null, 2));
 
+    await readOtherTokenStats();
     const snapshot = getTokenStatsSnapshot();
     expect(snapshot.today.totalTokens).toBe(45);
     expect(snapshot.today.requests).toBe(2);

@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
+import { existsSync, readFileSync, rmSync } from "fs";
+import { readFile, readdir, stat } from "node:fs/promises";
 import { join } from "path";
 import { tokenStatsDir, worktreeName } from "@exocortex/shared/paths";
 import { resolveModelTokenPricing, type ModelTokenPricing, type TokenPricingServiceTier } from "@exocortex/shared/token-pricing";
@@ -188,7 +189,7 @@ let currentFileCache: TokenStatsFile | null = null;
 /** Bumped whenever this instance's in-memory file changes. */
 let currentRevision = 0;
 /** Other instances' files, reparsed only when their size or mtime changes. */
-const otherFiles = new Map<string, { signature: string; file: TokenStatsFile | null }>();
+const otherFiles = new Map<string, { signature: string; file: TokenStatsFile }>();
 let snapshotCache: { key: string; snapshot: TokenStatsSnapshot } | null = null;
 
 function getCurrentFile(): TokenStatsFile {
@@ -272,52 +273,42 @@ function mergeDays(files: TokenStatsFile[]): Map<string, TokenStatsBucket> {
   return merged;
 }
 
-function loadOtherFiles(): { files: TokenStatsFile[]; signature: string } {
-  const files: TokenStatsFile[] = [];
-  const signatures: string[] = [];
-  const seen = new Set<string>();
-  try {
-    const dir = statsDirPath();
-    if (!existsSync(dir)) return { files, signature: "" };
-    const current = `${INSTANCE_ID}.json`;
-    for (const name of readdirSync(dir)) {
-      if (!name.endsWith(".json") || name === current) continue;
-      const path = join(dir, name);
-      let signature: string;
-      try {
-        const stat = statSync(path);
-        signature = `${name}:${stat.size}:${stat.mtimeMs}`;
-      } catch {
-        continue;
-      }
-      seen.add(name);
-      signatures.push(signature);
-      let cached = otherFiles.get(name);
-      if (cached?.signature !== signature) {
-        cached = { signature, file: readFileIfPresent(path) };
-        otherFiles.set(name, cached);
-      }
-      if (cached.file) files.push(cached.file);
+/**
+ * Read what the other instances (worktrees) recorded, whatever changed since
+ * the last look. Never on the main thread's time: this instance saves into the
+ * same directory, and listing it waited for that save's disk write (up to 0.7 s).
+ */
+export async function readOtherTokenStats(): Promise<void> {
+  const dir = statsDirPath(), current = `${INSTANCE_ID}.json`;
+  const names = (await readdir(dir).catch(() => [])).filter(name => name.endsWith(".json") && name !== current);
+  await Promise.all(names.map(async name => {
+    const path = join(dir, name);
+    try {
+      const { size, mtimeMs } = await stat(path);
+      const signature = `${name}:${size}:${mtimeMs}`;
+      if (otherFiles.get(name)?.signature === signature) return;
+      otherFiles.set(name, { signature, file: normalizeFile(JSON.parse(await readFile(path, "utf8"))) });
+    } catch (err) {
+      otherFiles.delete(name);
+      log("warn", `token stats: failed to read ${path}: ${err instanceof Error ? err.message : err}`);
     }
-  } catch (err) {
-    log("warn", `token stats: failed to enumerate stats dir: ${err instanceof Error ? err.message : err}`);
-  }
-  for (const name of otherFiles.keys()) if (!seen.has(name)) otherFiles.delete(name);
-  return { files, signature: signatures.join("|") };
+  }));
+  for (const name of otherFiles.keys()) if (!names.includes(name)) otherFiles.delete(name);
 }
 
 /**
- * Merged statistics for every instance. Each turn completion broadcasts this,
- * so serve this instance from memory and only re-merge after a change: reading
- * and re-merging ~0.75 MB of history from disk cost 7-22 ms per call.
+ * Merged statistics for every instance, the others as readOtherTokenStats()
+ * last found them. Turn completions broadcast this to older clients, so it is
+ * served from memory and only merged again after a change: re-merging ~0.75 MB
+ * of history cost 7-22 ms per call.
  * Callers must treat the returned snapshot as immutable.
  */
 export function getTokenStatsSnapshot(): TokenStatsSnapshot {
-  const others = loadOtherFiles();
+  const others = [...otherFiles.values()];
   const todayKey = localDay(Date.now());
-  const key = `${currentRevision}|${todayKey}|${others.signature}`;
+  const key = [currentRevision, todayKey, ...others.map(other => other.signature).sort()].join("|");
   if (snapshotCache?.key === key) return snapshotCache.snapshot;
-  const files = [getCurrentFile(), ...others.files];
+  const files = [getCurrentFile(), ...others.map(other => other.file)];
   const mergedDays = mergeDays(files);
   const sortedDays = [...mergedDays.keys()].sort((a, b) => b.localeCompare(a));
   const days: TokenStatsDay[] = sortedDays.map((day) => ({ day, ...cloneBucket(mergedDays.get(day)!) }));
