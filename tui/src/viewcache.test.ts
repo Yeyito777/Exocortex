@@ -239,7 +239,8 @@ describe("view cache session", () => {
       prefetched: id => landed.push(id),
     }));
     // Opened after the ones below, so it stays ahead of them. "stale" and "running" are outside the 12 kept fresh.
-    for (let i = 0; i < 12; i++) store.put(view(`recent${i}`, "e.1"), Date.now() - i);
+    const now = Date.now();
+    for (let i = 0; i < 12; i++) store.put(view(`recent${i}`, "e.1"), now - i);
     store.put(view("kept", "e.1"), 3);
     store.put(view("stale", "e.1"), 2);
     store.put(view("running", "e.1"), 1);
