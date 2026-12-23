@@ -18,7 +18,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync } from "fs";
+import { access } from "fs/promises";
 import { join } from "path";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCodeSafetyHooks } from "./safety-hooks";
@@ -227,13 +227,14 @@ function helperOptions(model: ModelId, options: StreamOptions, cwd: string, stde
 }
 
 /** When a resume point's session file was pruned, the kept session that holds the same point (session-prune.ts). */
-export function prunedSessionAlias(resume: NonNullable<ClaudePromptPlan["resume"]>, account: string): string | null {
+export async function prunedSessionAlias(resume: NonNullable<ClaudePromptPlan["resume"]>, account: string): Promise<string | null> {
   // Under /proxy the local Claude Code runs in the main configuration directory.
   const configDir = isProviderProxied("anthropic") ? mainClaudeConfigDir() : getClaudeAccount(account)?.configDir ?? mainClaudeConfigDir();
   const dir = join(configDir, "projects", claudeProjectDirName(resume.cwd));
-  if (existsSync(join(dir, `${resume.sessionId}.jsonl`))) return null;
+  const stored = (sessionId: string) => access(join(dir, `${sessionId}.jsonl`)).then(() => true, () => false);
+  if (await stored(resume.sessionId)) return null;
   const alias = claudeSessionAlias(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE), resume.sessionId);
-  return alias && existsSync(join(dir, `${alias}.jsonl`)) ? alias : null;
+  return alias && await stored(alias) ? alias : null;
 }
 
 function hasOutput(state: ClaudeStreamState): boolean {
@@ -384,7 +385,7 @@ export async function streamMessage(
   if (fableNotice) callbacks.onProviderNotice?.(fableNotice);
   // A turn on API credits does not use the account's login, only its configuration directory.
   if (!apiCredit) await requireSubscriptionAuth(signal, account);
-  await loadClaudeSdks();
+  const [prunedAlias] = await Promise.all([plan?.resume ? prunedSessionAlias(plan.resume, account) : null, loadClaudeSdks()]);
   if (apiCredit) {
     const moved = route.apiCreditMovedFrom ? ` moves from API-credit key "${route.apiCreditMovedFrom.label}" and` : "";
     log("info", `anthropic: ${convId ?? "a helper request"}${moved} runs on API credits "${apiCredit.label}" (${route.proxyDownAlias ? `/proxy ${route.proxyDownAlias} is down` : apiCreditFallbackReason()}; key: ${route.apiCreditDetail ?? "?"}; configuration from account ${account})`);
@@ -406,7 +407,7 @@ export async function streamMessage(
     callbacks.onProviderNotice?.(accountSwitchNotice({ account: move.to, movedFrom: move.from, reason: "new", detail: move.detail }), { kind: "account", account: move.to, movedFrom: move.from });
   }) : null;
   try {
-    return await runStreamMessage(messages, runModel, callbacks, options, cwd, plan, convId, live, account, apiCredit);
+    return await runStreamMessage(messages, runModel, callbacks, options, cwd, plan, convId, live, account, apiCredit, prunedAlias);
   } catch (error) {
     if (apiCredit) {
       // The key's refusal, never the subscription account's: out of credits, rejected, or rate-limited.
@@ -458,6 +459,7 @@ async function runStreamMessage(
   live: ReturnType<typeof getClaudeCodeSession>,
   account: string,
   apiCredit: ApiCreditKey | null,
+  prunedAlias: string | null,
 ): Promise<StreamResult> {
   const { signal } = options;
   let stderr = "";
@@ -506,7 +508,7 @@ async function runStreamMessage(
   const start = (resumePlan: ClaudePromptPlan) => {
     const history = resumePlan.resume ? null : historyMark(resumePlan.pending);
     // A pruned session resumes from the kept file holding the same point (session-prune.ts).
-    const resumeFrom = resumePlan.resume ? prunedSessionAlias(resumePlan.resume, account) : null;
+    const resumeFrom = resumePlan.resume ? prunedAlias : null;
     if (resumeFrom && resumePlan.resume) log("info", `anthropic: Claude Code session ${resumePlan.resume.sessionId} was pruned; resuming ${resumeFrom}, which holds the same point`);
     const processPlan: ClaudePromptPlan = resumeFrom && resumePlan.resume ? { ...resumePlan, resume: { ...resumePlan.resume, sessionId: resumeFrom } } : resumePlan;
     // A conversation's process runs under a relay, so it can outlive this daemon. An

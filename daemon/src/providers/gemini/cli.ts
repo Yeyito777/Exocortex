@@ -4,6 +4,7 @@
  * sign-in; Exocortex never reads its credentials.
  */
 
+import { job } from "../../freeze-monitor";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -91,13 +92,13 @@ export interface AgyCommandResult {
 
 export async function runAgy(args: string[], options: { timeoutMs?: number; signal?: AbortSignal; cwd?: string } = {}): Promise<AgyCommandResult> {
   if (!hasAgyBinary()) throw new AuthError(agyMissingMessage());
-  const proc = Bun.spawn([agyBinary(), ...args], {
+  const proc = job("start agy", () => Bun.spawn([agyBinary(), ...args], {
     cwd: options.cwd ?? homedir(),
     env: agyEnv(),
     stdin: "ignore",
     stdout: "pipe",
     stderr: "pipe",
-  });
+  }));
   let timedOut = false;
   const kill = () => { try { proc.kill(); } catch { /* gone */ } };
   const timer = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs ?? 30_000);

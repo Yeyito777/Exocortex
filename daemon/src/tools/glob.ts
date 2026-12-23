@@ -16,6 +16,7 @@
  * queries, configurable sorting, and optional metadata output.
  */
 
+import { job } from "../freeze-monitor";
 import type { Tool, ToolResult, ToolSummary, ToolExecutionContext } from "./types";
 import { cap, getString, getBoolean, summarizeParams } from "./util";
 import { log } from "../log";
@@ -82,10 +83,10 @@ class GlobScanBudgetError extends Error {
  */
 async function getGitFiles(cwd: string, signal?: AbortSignal): Promise<string[] | null> {
   try {
-    const proc = Bun.spawn(
+    const proc = job("start git", () => Bun.spawn(
       ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
       { cwd, stdout: "pipe", stderr: "pipe" },
-    );
+    ));
     // Kill git on abort
     const onAbort = () => proc.kill();
     if (signal) {
@@ -463,7 +464,7 @@ async function sudoFilesystemScan(
 ): Promise<ScanResult> {
   const root = resolve(cwd);
   const args = ["-n", "find", ...(followSymlinks ? ["-L"] : []), root, "-mindepth", "1", ...findPruneArgs(root, excludePatterns), "-type", "f", "-printf", "%P\\0"];
-  const proc = Bun.spawn(["sudo", ...args], { stdout: "pipe", stderr: "pipe" });
+  const proc = job("start sudo", () => Bun.spawn(["sudo", ...args], { stdout: "pipe", stderr: "pipe" }));
   const onAbort = () => proc.kill();
   if (signal) {
     if (signal.aborted) onAbort();
@@ -649,14 +650,14 @@ async function executeGlob(input: Record<string, unknown>, context?: ToolExecuti
     : [process.execPath, runner];
   let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
-    proc = Bun.spawn(runnerCommand, {
+    proc = job("start glob", () => Bun.spawn(runnerCommand, {
       cwd,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       detached: process.platform !== "win32",
       env: { ...process.env },
-    });
+    }));
   } catch (err) {
     return { output: `Error starting isolated glob runner: ${errorReason(err)}`, isError: true };
   }

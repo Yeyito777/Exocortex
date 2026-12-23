@@ -9,6 +9,7 @@
  * message to his phone when he is not.
  */
 
+import { job } from "./freeze-monitor";
 import { readExocortexConfig, type OwnerMessagesConfig } from "@exocortex/shared/config";
 import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, withOwnerReply, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
 import { isAppConversation } from "./app-registry";
@@ -240,7 +241,7 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
   if (pushRunnerForTest) return pushRunnerForTest(command, request);
   const timeoutMs = typeof push?.timeoutMs === "number" && push.timeoutMs > 0 ? push.timeoutMs : DEFAULT_PUSH_TIMEOUT_MS;
   try {
-    const child = Bun.spawn(command, {
+    const child = job("start push command", () => Bun.spawn(command, {
       stdin: new Blob([request.message]),
       stdout: "ignore",
       stderr: "pipe",
@@ -250,7 +251,7 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
         EXOCORTEX_CONVERSATION_TITLE: request.title,
         EXOCORTEX_ATTACHMENTS: request.attachmentPaths.join("\n"),
       },
-    });
+    }));
     const timer = setTimeout(() => child.kill(), timeoutMs);
     const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
     clearTimeout(timer);

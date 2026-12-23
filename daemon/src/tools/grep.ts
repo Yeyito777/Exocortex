@@ -5,6 +5,7 @@
  * file type filters, context lines, and three output modes.
  */
 
+import { job } from "../freeze-monitor";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -59,11 +60,11 @@ function globPathHint(path: string): string {
 }
 
 async function runSudoTest(path: string, signal?: AbortSignal): Promise<{ ok: boolean; stderr: string; code: number }> {
-  const proc = Bun.spawn(["sudo", "-n", "test", "-e", path], {
+  const proc = job("start sudo", () => Bun.spawn(["sudo", "-n", "test", "-e", path], {
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env, TERM: "dumb" },
-  });
+  }));
   const onAbort = () => proc.kill();
   if (signal) {
     if (signal.aborted) onAbort();
@@ -345,13 +346,13 @@ async function executeGrep(input: Record<string, unknown>, context?: ToolExecuti
 
   try {
     const command = sudo ? ["sudo", "-n", "rg", ...args] : ["rg", ...args];
-    const proc = Bun.spawn(command, {
+    const proc = job("start rg", () => Bun.spawn(command, {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, TERM: "dumb" },
       detached: process.platform !== "win32",
-    });
+    }));
 
     let terminating = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;

@@ -14,6 +14,7 @@ import {
   statSync,
   type Dirent,
 } from "node:fs";
+import { stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   conversationWorkspaceDir,
@@ -58,6 +59,16 @@ export class ConversationWorkspaceRestoreError extends Error {
     super(message);
     this.name = "ConversationWorkspaceRestoreError";
   }
+}
+
+/**
+ * The conversation's live workspace when nothing has to be made or recovered
+ * for it, which is nearly always, else null: call ensureConversationWorkspace.
+ */
+export async function readyConversationWorkspace(conversationId: string): Promise<string | null> {
+  const live = conversationWorkspaceDir(conversationId);
+  const [found, trashed] = await Promise.all([live, trashedConversationWorkspaceDir(conversationId)].map(path => stat(path).catch(error => (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined)));
+  return found?.isDirectory() && (found.mode & 0o777) === 0o700 && trashed === null ? live : null;
 }
 
 /** Create (or lazily recover) a conversation's live workspace and return it. */

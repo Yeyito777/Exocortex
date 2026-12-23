@@ -5,6 +5,7 @@
  * the transcripts. Sessions its running processes hold are named to it and stay.
  */
 
+import { job } from "../../freeze-monitor";
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import { constants, setPriority } from "node:os";
@@ -33,7 +34,7 @@ export function ensureClaudeRetentionSettings(): void {
 }
 
 function runPrune(): void {
-  const child = spawn(process.execPath, [CLI, "--apply", "--json", "--protect", heldClaudeSessionIds().join(",")], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = job("start session prune", () => spawn(process.execPath, [CLI, "--apply", "--json", "--protect", heldClaudeSessionIds().join(",")], { stdio: ["ignore", "pipe", "pipe"] }));
   if (child.pid) try { setPriority(child.pid, constants.priority.PRIORITY_LOW); } catch { /* already gone */ }
   let stdout = "";
   let stderr = "";

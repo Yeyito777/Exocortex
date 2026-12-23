@@ -10,6 +10,7 @@
  * nothing of video still show a picture of it.
  */
 
+import { job } from "./freeze-monitor";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -111,7 +112,7 @@ function readHead(path: string, length: number): Buffer {
 async function run(command: string[], timeoutMs: number, what: string): Promise<Buffer> {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    proc = job(`start ${basename(command[0]!)}`, () => Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
   } catch (error) {
     throw new Error(`${what} needs ${command[0]} (ffmpeg): ${error instanceof Error ? error.message : String(error)}`);
   }

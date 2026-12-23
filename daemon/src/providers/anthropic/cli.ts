@@ -6,6 +6,7 @@
  * an API key that happens to be present in the daemon environment.
  */
 
+import { job } from "../../freeze-monitor";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync } from "fs";
 import { homedir } from "os";
@@ -160,13 +161,13 @@ export async function runClaudeCommand(
 ): Promise<ClaudeCommandResult> {
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    proc = Bun.spawn([CLAUDE_BINARY, ...args], {
+    proc = job("start claude", () => Bun.spawn([CLAUDE_BINARY, ...args], {
       cwd: options.cwd ?? process.cwd(),
       env: { ...claudeSubscriptionEnv(), ...claudeAccountEnv(options.account) },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
-    });
+    }));
   } catch (error) {
     if (isLikelyCommandMissing(error)) throw new AuthError(commandMissingMessage());
     throw error;
@@ -258,12 +259,12 @@ export async function getClaudeAuthStatus(signal?: AbortSignal, account?: string
 
 export function getClaudeAuthStatusSync(): ClaudeAuthStatus | null {
   try {
-    const result = Bun.spawnSync([CLAUDE_BINARY, "auth", "status", "--json"], {
+    const result = job("start and wait for claude auth", () => Bun.spawnSync([CLAUDE_BINARY, "auth", "status", "--json"], {
       cwd: process.cwd(),
       env: claudeSubscriptionEnv(),
       stdout: "pipe",
       stderr: "pipe",
-    });
+    }));
     const stdout = result.stdout.toString();
     if (result.exitCode === 0 || stdout.trim().startsWith("{")) return parseClaudeAuthStatus(stdout);
     return null;
@@ -295,7 +296,7 @@ export async function loginWithClaudeCli(callbacks?: LoginCallbacks): Promise<vo
 
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    proc = Bun.spawn(args, { env: claudeSubscriptionEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    proc = job("start claude", () => Bun.spawn(args, { env: claudeSubscriptionEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
   } catch (error) {
     if (isLikelyCommandMissing(error)) throw new AuthError(commandMissingMessage());
     throw error;

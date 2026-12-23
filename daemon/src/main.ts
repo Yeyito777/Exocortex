@@ -40,6 +40,7 @@ import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
+import { keepFilesInMemory } from "@exocortex/shared/kept-files";
 import { job, mark, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
@@ -314,6 +315,8 @@ async function startDaemon(): Promise<void> {
   });
 
   startFreezeMonitor();
+  keepFilesInMemory();
+  await commandHandler.ready;
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.

@@ -70,7 +70,7 @@ import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-lifecycle";
 import { appTurnWorkingDirectory } from "./app-workspaces";
 import { appToolCallView } from "./app-tools";
-import { ensureConversationWorkspace } from "./workspace-service";
+import { ensureConversationWorkspace, readyConversationWorkspace } from "./workspace-service";
 import { BUFFERED_HISTORY_TURNS, buildHistoryUpdatedEvents, buildStoredHistoryUpdatedEvent } from "./history-pagination";
 import {
   RetryableStreamAbortController,
@@ -526,9 +526,10 @@ async function orchestrateAdmittedAssistantTurn(
 ): Promise<AssistantTurnOutcome> {
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
   let conv;
+  let readyWorkspace: string | null = null;
   try {
     conv = await convStore.getAsync(convId);
-    if (conv) await prepareArchiveHashes(conv.messages);
+    if (conv) [readyWorkspace] = await Promise.all([readyConversationWorkspace(convId), prepareArchiveHashes(conv.messages)]);
   } catch (error) {
     const message = `Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`;
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
@@ -637,7 +638,7 @@ async function orchestrateAdmittedAssistantTurn(
   try {
     // Existing conversations are migrated lazily; startup remains summary-only
     // and does not create one directory per archived conversation.
-    workingDirectory = appTurnWorkingDirectory(convId) ?? job("open workspace", () => ensureConversationWorkspace(convId));
+    workingDirectory = appTurnWorkingDirectory(convId) ?? readyWorkspace ?? job("open workspace", () => ensureConversationWorkspace(convId));
   } catch (err) {
     const message = `Could not prepare conversation workspace: ${err instanceof Error ? err.message : String(err)}`;
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });

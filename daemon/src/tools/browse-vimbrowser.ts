@@ -9,6 +9,7 @@
  * preserve the original HTTP error.
  */
 
+import { job } from "../freeze-monitor";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { worktreeName } from "@exocortex/shared/paths";
@@ -120,7 +121,7 @@ function defaultRunVimbrowser(
 ): Promise<string> {
   const executable = process.env.EXOCORTEX_VIMBROWSER_CLI?.trim() || "vimbrowser-cli";
   return new Promise((resolve, reject) => {
-    const child = execFile(executable, args, {
+    const child = job("start vimbrowser-cli", () => execFile(executable, args, {
       encoding: "utf8",
       maxBuffer: VIMBROWSER_COMMAND_MAX_BUFFER,
       signal: options.signal,
@@ -137,7 +138,7 @@ function defaultRunVimbrowser(
         return;
       }
       resolve(String(stdout));
-    });
+    }));
 
     if (options.input !== undefined) child.stdin?.end(options.input);
   });

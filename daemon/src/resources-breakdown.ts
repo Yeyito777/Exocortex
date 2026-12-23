@@ -30,6 +30,7 @@
  * per process); macOS runs `ps` (twice when interpreters need their script).
  */
 
+import { job } from "./freeze-monitor";
 import { execFile } from "child_process";
 import { readdirSync, readFileSync } from "fs";
 import { cpus, hostname, totalmem } from "os";
@@ -255,10 +256,10 @@ export function parsePsRows(text: string): Array<{ pid: number; ppid: number; cp
 
 function runPs(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile("ps", args, { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }, (error, stdout) => {
+    job("start ps", () => execFile("ps", args, { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }, (error, stdout) => {
       if (error) reject(error);
       else resolve(stdout);
-    });
+    }));
   });
 }
 

@@ -1,5 +1,6 @@
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type Dirent } from "fs";
+import { readdir, readFile } from "fs/promises";
 import { dirname, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import type { BackgroundTaskCompletion } from "./tools/types";
@@ -105,23 +106,29 @@ function isRecord(value: unknown): value is PersistedBackgroundTask {
     && typeof record.cwd === "string";
 }
 
+function parseRecord(text: string): PersistedBackgroundTask | null {
+  const parsed = JSON.parse(text) as unknown;
+  return isRecord(parsed) ? parsed : null;
+}
+
 export function readBackgroundTaskRecord(recordPath: string): PersistedBackgroundTask | null {
-  try {
-    const parsed = JSON.parse(readFileSync(recordPath, "utf8")) as unknown;
-    return isRecord(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
+  try { return parseRecord(readFileSync(recordPath, "utf8")); } catch { return null; }
+}
+
+export async function readBackgroundTaskRecordAsync(recordPath: string): Promise<PersistedBackgroundTask | null> {
+  try { return parseRecord(await readFile(recordPath, "utf8")); } catch { return null; }
+}
+
+function recordPathsAmong(directory: string, entries: Dirent[]): string[] {
+  return entries.filter(entry => entry.isFile() && entry.name.endsWith(".json")).map(entry => join(directory, entry.name));
 }
 
 export function listBackgroundTaskRecordPaths(directory = backgroundTasksDir()): string[] {
-  try {
-    return readdirSync(directory, { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
-      .map(entry => join(directory, entry.name));
-  } catch {
-    return [];
-  }
+  try { return recordPathsAmong(directory, readdirSync(directory, { withFileTypes: true })); } catch { return []; }
+}
+
+export async function listBackgroundTaskRecordPathsAsync(directory: string): Promise<string[]> {
+  try { return recordPathsAmong(directory, await readdir(directory, { withFileTypes: true })); } catch { return []; }
 }
 
 export function removeBackgroundTaskRecord(recordPath: string): void {
