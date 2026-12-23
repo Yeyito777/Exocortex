@@ -425,6 +425,17 @@ describe("laying out work below a scrolled-up reader", () => {
     });
   }
 
+  test("a remembered copy shows its loaded work without waiting for the open's answer", () => {
+    const state = readingFromTheTop("loaded");
+    const { daemon, requests } = fakeDaemon();
+    state.provisionalOpen = { convId: state.convId, current: false } as RenderState["provisionalOpen"];
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    expect(state.showTurnWork).toBe(false);
+    expect(layOutFoldedWork(state, daemon)).toBeGreaterThan(10);
+    expect(state.showTurnWork).toBe(true);
+    expect(requests).toHaveLength(0);
+  });
+
   test("a second press, or another chat, gives it up", () => {
     const state = readingFromTheTop("loaded");
     const { daemon } = fakeDaemon();

@@ -182,8 +182,10 @@ export function requestElidedBlocksIfNeeded(
     handleDisplayBlocksLoaded(state, held, daemon);
     return state.preparingBlocks === null;
   }
-  // A cached copy's entry indexes may be stale: wait for the open's answer.
-  if (!state.convId || state.elidedBlocksRequestId !== null || isProvisionalStale(state) || !needsElidedBlocks(state)) return false;
+  if (state.elidedBlocksRequestId !== null || !needsElidedBlocks(state)) return false;
+  // A cached copy's entry indexes may be stale: wait for the open's answer before
+  // asking for blocks. Work that is all here shows without it.
+  if ((!state.convId || isProvisionalStale(state)) && hasElidedBlocks(state)) return false;
   // About to show the work: the history above the view goes rather than all its
   // work coming (history-trim.ts), and the work shows once what is in view and
   // above it is in; the rest below fills in after. The trim waits for the work
@@ -209,7 +211,7 @@ export function requestElidedBlocksIfNeeded(
     return settled;
   }
   state.elidedBlocksRequestRanges = ranges;
-  state.elidedBlocksRequestId = daemon.loadDisplayBlocks!(state.convId, ranges) ?? null;
+  state.elidedBlocksRequestId = daemon.loadDisplayBlocks!(state.convId!, ranges) ?? null;
   return false;
 }
 
