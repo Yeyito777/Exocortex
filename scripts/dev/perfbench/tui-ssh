@@ -17,7 +17,8 @@ ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"; sync -d "$
 cp "$MAIN/config/system.base.md" "$ROOT/config/"
 [[ -n "${TUI_CONFIG:-}" ]] || TUI_CONFIG="{}"
 echo "{\"diagnostics\":{\"performanceProfiling\":true},\"tui\":$TUI_CONFIG}" >"$ROOT/config/config.json"
-bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+# LIMIT counts from here, not from the wait for the lock.
+timeout "${LIMIT:-600}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
   --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
   --bind "$ROOT" "$ROOT" --bind "$CACHE/results" "$CACHE/results" \
   --setenv EXOCORTEX_CONFIG_DIR "$ROOT/config" --setenv EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS 0 \
