@@ -693,8 +693,8 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
 }
 
 /** Open (or reload) a conversation with a window sized to fill this screen. */
-function loadConversationWindow(convId: string, chatPreview = false): string {
-  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), openingBackfillTurns(state, convId), chatPreview);
+function loadConversationWindow(convId: string, chatPreview = false, backfillTurns = openingBackfillTurns(state, convId)): string {
+  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), backfillTurns, chatPreview);
   noteConversationOpenRequest(state, convId, reqId);
   // A reload (reconnect, reopen) of a cached copy still on screen: this answer settles it.
   const provisional = state.provisionalOpen;
@@ -1196,7 +1196,12 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   // the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
-  const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state));
+  // Ask for the pages the copy has: with another number of them the answer would replace it. (A place kept
+  // as a percentage is one of both pages.)
+  const position = state.conversationScroll.positions.get(convId);
+  const backfillTurns = cached && !daemon.remoteAlias && (typeof position !== "number" || position === 1)
+    ? cached.backfill ? INITIAL_BUFFER_ADDITIONAL_TURNS : 0 : undefined;
+  const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state), backfillTurns);
   switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
   viewCache.opened(convId);
