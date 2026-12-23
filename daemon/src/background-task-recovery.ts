@@ -48,7 +48,7 @@ function runnerVerified(record: PersistedBackgroundTask): boolean {
   if (process.platform === "linux") return true;
   // Only Linux records a start time to match.
   try {
-    return Bun.spawnSync(["ps", "-p", String(record.runnerPid), "-o", "command="]).stdout.toString().includes("bash-runner");
+    return job("start and wait for ps", () => Bun.spawnSync(["ps", "-p", String(record.runnerPid), "-o", "command="])).stdout.toString().includes("bash-runner");
   } catch {
     return false;
   }

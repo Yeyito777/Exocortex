@@ -21,6 +21,7 @@
  * for STALL_MS reconnects, as for a dropped connection.
  */
 
+import { job } from "../freeze-monitor";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { appendSshStderr, spawnSshProxy, sshStderrSuffix, type SpawnSshProcess, type SshProcess } from "@exocortex/shared/ssh-transport";
@@ -608,7 +609,7 @@ export class ProviderProxyLink {
 
     let process: SshProcess;
     try {
-      process = this.spawnProcess(this.alias);
+      process = job("start ssh", () => this.spawnProcess(this.alias));
     } catch (error) {
       this.teardown(generation, `Could not start ssh for ${this.alias}: ${error instanceof Error ? error.message : String(error)}`, { transient: false });
       return;

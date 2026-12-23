@@ -1,3 +1,4 @@
+import { job } from "./freeze-monitor";
 import { runMagick } from "./attachments";
 
 const BARS = 128;
@@ -29,8 +30,8 @@ async function peaksFrom(samples: ReadableStream<Uint8Array>): Promise<{ bars: n
 
 /** The preview stays in place during playback. Only AAC packets cross the terminal. */
 export async function audioWaveform(path: string): Promise<{ poster: Buffer; durationMs: number }> {
-  const proc = Bun.spawn(["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0",
-    "-ac", "1", "-ar", String(RATE), "-f", "u8", "-"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const proc = job("start ffmpeg", () => Bun.spawn(["ffmpeg", "-v", "error", "-nostdin", "-i", path, "-map", "0:a:0",
+    "-ac", "1", "-ar", String(RATE), "-f", "u8", "-"], { stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
   const timer = setTimeout(() => proc.kill("SIGKILL"), 60_000);
   try {
     const [{ bars, durationMs }, code, error] = await Promise.all([

@@ -16,6 +16,7 @@
  *   its memory is the system's, so both are null.
  */
 
+import { job } from "./freeze-monitor";
 import { spawn } from "child_process";
 import { readdirSync, readFileSync } from "fs";
 import { cpus, totalmem } from "os";
@@ -227,7 +228,7 @@ export interface MacSourceOptions {
 }
 
 function spawnVmStat(seconds: number, onLine: (line: string) => void, onExit: () => void): () => void {
-  const child = spawn("vm_stat", [String(seconds)], { stdio: ["ignore", "pipe", "ignore"] });
+  const child = job("start vm_stat", () => spawn("vm_stat", [String(seconds)], { stdio: ["ignore", "pipe", "ignore"] }));
   let buffered = "";
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", (chunk: string) => {

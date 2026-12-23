@@ -1,3 +1,4 @@
+import { job } from "./freeze-monitor";
 import { closeSync, mkdirSync, openSync, readFileSync } from "fs";
 import { spawn, type ChildProcess } from "child_process";
 import { log } from "./log";
@@ -222,12 +223,12 @@ export class ExternalToolDaemonSupervisor {
     const logFd = openSync(logPath, "a");
 
     try {
-      const child = spawn(spec.cmd, spec.args, {
+      const child = job("start tool daemon", () => spawn(spec.cmd, spec.args, {
         cwd: managed.toolDir,
         stdio: ["ignore", logFd, logFd],
         env: { ...process.env, ...managed.config.env },
         detached: true,
-      });
+      }));
 
       managed.child = child;
       managed.lastStartTime = Date.now();

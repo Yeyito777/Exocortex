@@ -32,6 +32,7 @@
  * what the ledger counted, marked as an estimate.
  */
 
+import { job } from "../../freeze-monitor";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { readExocortexConfig } from "@exocortex/shared/config";
@@ -188,7 +189,7 @@ async function runSecrets(args: string[]): Promise<{ stdout: string; exitCode: n
   const bin = secretsBinary();
   if (!bin) return null;
   try {
-    const proc = Bun.spawn([bin, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: SECRETS_TIMEOUT_MS });
+    const proc = job("start secrets", () => Bun.spawn([bin, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: SECRETS_TIMEOUT_MS }));
     const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     return { stdout, exitCode };
   } catch {

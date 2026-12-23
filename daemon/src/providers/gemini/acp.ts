@@ -68,13 +68,13 @@ export class AcpProcess {
   constructor(private readonly options: AcpProcessOptions) {
     this.label = options.label ?? "Antigravity CLI";
     const unit = this.label.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-    this.proc = Bun.spawn(outsideDaemonUnit(unit, [options.binary, ...options.args]), {
+    this.proc = job(`start ${this.label}`, () => Bun.spawn(outsideDaemonUnit(unit, [options.binary, ...options.args]), {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
-    });
+    }));
     void this.readStdout();
     void this.readStderr();
     this.exited = this.proc.exited.then((code) => {
