@@ -1880,20 +1880,25 @@ export class SqliteConversationStore implements ConversationRepository {
     } finally { this.db.exec("ROLLBACK"); }
   }
 
+  /** The messages at these sequences, given in ascending order. */
   private verifiedMessages(id: string, sequences: readonly number[]): Map<number, StoredMessage> {
     const result = new Map<number,StoredMessage>();
     for (let offset=0;offset<sequences.length;offset+=128) {
       const batch=sequences.slice(offset,offset+128);
+      // Consecutive ones as a range: SQLite looks up each member of a list from the top of the tree.
+      const range=batch.at(-1)!-batch[0]===batch.length-1;
+      const within=range?"BETWEEN ? AND ?":`IN (${sqlPlaceholders(batch.length)})`;
+      const values=(range?[batch[0],batch.at(-1)!]:batch).map(String);
       const rows=this.db.query<MessageRow,string[]>(`
         SELECT m.*,i.envelope_hash FROM messages m LEFT JOIN message_integrity i
         ON i.conversation_id=m.conversation_id AND i.sequence=m.sequence
-        WHERE m.conversation_id=? AND m.sequence IN (${sqlPlaceholders(batch.length)}) ORDER BY m.sequence
-      `).all(id,...batch.map(String));
+        WHERE m.conversation_id=? AND m.sequence ${within} ORDER BY m.sequence
+      `).all(id,...values);
       if (rows.length!==batch.length) throw new ConversationIntegrityError("Requested archive chunk is missing rows");
       const blobs=this.db.query<MessageBlobRow,string[]>(`
-        SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence IN (${sqlPlaceholders(batch.length)})
+        SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence ${within}
         ORDER BY message_sequence,kind,ordinal
-      `).all(id,...batch.map(String));
+      `).all(id,...values);
       const grouped=new Map<number,MessageBlobRow[]>();
       for(const blob of blobs){const list=grouped.get(blob.message_sequence)??[];list.push(blob);grouped.set(blob.message_sequence,list);}
       for(const item of rows)result.set(item.sequence,this.verifyMessage(item,grouped.get(item.sequence)??[]));
@@ -2319,7 +2324,6 @@ export class SqliteConversationStore implements ConversationRepository {
         return;
       }
       // Prompts get new identities below, so check them before they are signed again.
-      // One stored with its pasted images is copied without them (its head).
       for (const entry of this.iterateRows<ProjectionRow, [string]>(
         `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
       )) this.readDisplay(sourceId, entry, { folded: true });

@@ -60,6 +60,27 @@ test("foreground loads use a free lane, while same-chat admission joins a prefet
   } finally { globalThis.Worker = NativeWorker; }
 }, 20_000);
 
+test("a small chat never waits for large ones being read in both lanes", async () => {
+  const { store, conv } = fixture(8, 3000);
+  const other = { ...structuredClone(conv), id: "also-large" };
+  store.save(other);
+  const small = createConversation("small", "openai", "gpt-6.1-sol", 1);
+  small.messages.push({ role: "user", content: "small", metadata: null });
+  store.save(small);
+  const finished: string[] = [];
+  const results = await Promise.all([conv, other, small].map(async ({ id }) => {
+    const result = await loadConversationOffThread(id, true, store.path);
+    finished.push(id);
+    return result!;
+  }));
+  // It shares the first lane with the first large one.
+  expect(finished.indexOf(small.id)).toBeLessThan(finished.indexOf(conv.id));
+  // The large ones arrive in pieces, all there and in order.
+  expect(results[0].conversation.messages).toEqual(conv.messages);
+  expect(results[1].conversation.messages).toEqual(other.messages);
+  expect(store.adoptLoadedConversation(results[0])).toBe(true);
+}, 20_000);
+
 test("worker cache has a hard LRU entry bound and never retains full/uncompacted archives", async () => {
   const { store, conv } = fixture(1024, 2);
   for (let index = 0; index < 9; index++) {
