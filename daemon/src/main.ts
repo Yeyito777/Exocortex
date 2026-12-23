@@ -30,7 +30,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema } from "./persistence";
+import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, stopBackgroundCheckpoints } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
@@ -263,6 +263,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_external_tools_stopped");
       convStore.flushAll();
       stopConversationLoader();
+      await stopBackgroundCheckpoints();
       closeConversationPersistence();
       profileMark("shutdown_persistence_closed");
       await server.stop();
@@ -337,6 +338,7 @@ async function startDaemon(): Promise<void> {
     log("error", `exocortexd: owner-reply restamp failed: ${formatFatal(err)}`);
   }
   convStore.requireAsyncConversationLoading();
+  startBackgroundCheckpoints();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);
