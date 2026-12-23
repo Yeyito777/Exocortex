@@ -824,7 +824,7 @@ export interface MessageMetadata {
   /**
    * On a user message accepted from the queue: when its entry was queued
    * (when he sent it), where `startedAt` is when it was delivered. The chat
-   * view uses it for grouping and dates (docs/owner-chat.md).
+   * view places, groups and dates his message by it (docs/owner-chat.md).
    */
   queuedAt?: number;
   /** Provenance for a non-human prompt intentionally represented as a user turn. */

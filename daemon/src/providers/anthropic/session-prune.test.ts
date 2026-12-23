@@ -15,6 +15,7 @@ import {
   restoreQuarantine,
   type ConversationResumePoints,
 } from "./session-prune";
+import { firstPruneDelay } from "./session-prune-schedule";
 
 const DAY = 24 * 60 * 60_000;
 const NOW = Date.UTC(2026, 9, 29, 12);
@@ -346,4 +347,18 @@ describe("ensureClaudeTranscriptRetention", () => {
     expect(ensureClaudeTranscriptRetention([main]).map(r => r.outcome)).toEqual(["unreadable"]);
     expect(readFileSync(join(main, "settings.json"), "utf8")).toBe("{ // not JSON");
   });
+});
+
+test("a restarted daemon prunes a day after the last prune, never right after its start", () => {
+  const minute = 60_000, now = Date.now();
+  const aliases = join(scratch().root, "aliases.json");
+  expect(firstPruneDelay(aliases, now)).toBe(10 * minute);
+  writeFileSync(aliases, "{}");
+  const lastPruned = (at: number) => utimesSync(aliases, at / 1000, at / 1000);
+  lastPruned(now - DAY + 60 * minute);
+  expect(firstPruneDelay(aliases, now)).toBeCloseTo(60 * minute, -1);
+  lastPruned(now - 3 * DAY);
+  expect(firstPruneDelay(aliases, now)).toBe(10 * minute);
+  lastPruned(now + 5 * DAY); // The clock was wrong then.
+  expect(firstPruneDelay(aliases, now)).toBe(DAY);
 });

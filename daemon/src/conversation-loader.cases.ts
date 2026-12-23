@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { loadConversationOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
 import { archiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, systemInstructionMessages } from "./conversation-window";
+import type { ConversationLoadRequest } from "./conversation-load-protocol";
 import { titleContext } from "./conversation-title-context";
 import { CONTEXT_COMPACTION_FINISHED_KIND, createConversation, createStoredUserContextCheckpoint, currentReplayHistoryPrefix, historyPrefixHash, isValidActiveContextCached, rewindActiveContextToHistoryCount, type StoredMessage } from "./messages";
 import { buildConversationApiContext } from "./context-compaction";
@@ -73,6 +74,72 @@ test("off-thread proofs refresh after appends, copy to unwind plans, reject repl
   expect(() => { archiveWindow(loaded.messages)!.prefixSequence = 0; }).toThrow();
   expect(() => { archiveWindow(loaded.messages)!.sparse!.userCount = 0; }).toThrow();
   expect(() => { archiveWindow(loaded.messages)!.hashAnchor!.hash = "changed"; }).toThrow();
+});
+
+/** The tail lengths sent to the hash worker while `run` works. */
+async function hashedTails(run: () => Promise<void>): Promise<number[]> {
+  const post = spyOn(Worker.prototype, "postMessage");
+  try {
+    await run();
+    return post.mock.calls.map(([request]) => request as ConversationLoadRequest).flatMap(request => request.type === "hash" ? [request.tail.length] : []);
+  } finally { post.mockRestore(); }
+}
+
+test("an append hashes only the added messages, and equals hashing the whole tail", async () => {
+  const { store, conv } = fixture();
+  const loaded = await load(store, conv);
+  const start = loaded.messages.length;
+  const add = (messages: StoredMessage[], content: string) => messages.push({ role: "user", content, metadata: null });
+  const proven = (messages: StoredMessage[]) =>
+    expect(currentReplayHistoryPrefix(messages)).toEqual(checkpointPrefix(conv, [...conv.messages, ...messages.slice(start)]));
+
+  // The first append after a load, then a queued message hashed on a copy, then the real one.
+  add(loaded.messages, "one");
+  expect(await hashedTails(() => prepareArchiveHashes(loaded.messages))).toEqual([1]);
+  proven(loaded.messages);
+  const queued = [...loaded.messages];
+  inheritArchiveHashProof(loaded.messages, queued);
+  add(queued, "queued");
+  add(queued, "queued too");
+  expect(await hashedTails(() => prepareArchiveHashes(queued))).toEqual([2]);
+  proven(queued);
+
+  // The transcript the copy came from grows differently, and neither sees the other's hashes.
+  loaded.messages.push({ role: "system", content: "a notice", metadata: null });
+  add(loaded.messages, "two");
+  expect(await hashedTails(() => prepareArchiveHashes(loaded.messages))).toEqual([2]);
+  proven(loaded.messages);
+  proven(queued);
+
+  // Cut short, then grown again: the hashes past the cut are gone.
+  const cut = queued.slice(0, -2);
+  inheritArchiveHashProof(queued, cut);
+  add(cut, "instead");
+  await prepareArchiveHashes(cut);
+  proven(cut);
+  add(cut, "and more");
+  expect(await hashedTails(() => prepareArchiveHashes(cut))).toEqual([1]);
+  proven(cut);
+
+  // A changed message, or a new worker, needs the whole tail again.
+  loaded.messages.at(-1)!.content = "edited";
+  expect(await hashedTails(() => prepareArchiveHashes(loaded.messages))).toEqual([loaded.messages.length]);
+  proven(loaded.messages);
+  stopConversationLoader("simulated worker crash");
+  add(loaded.messages, "three");
+  expect(await hashedTails(() => prepareArchiveHashes(loaded.messages))).toEqual([1, loaded.messages.length]);
+  proven(loaded.messages);
+});
+
+test("an append to a chat that was never compacted hashes only the added messages", async () => {
+  const { store, conv } = fixture();
+  conv.activeContext = null;
+  conv.messages = conv.messages.filter(message => message.metadata?.kind !== CONTEXT_COMPACTION_FINISHED_KIND);
+  store.save(conv, { forceMessages: true });
+  const loaded = await load(store, conv);
+  loaded.messages.push({ role: "user", content: "one", metadata: null });
+  expect(await hashedTails(() => prepareArchiveHashes(loaded.messages))).toEqual([1]);
+  expect(currentReplayHistoryPrefix(loaded.messages)).toEqual(currentReplayHistoryPrefix([...conv.messages, loaded.messages.at(-1)!]));
 });
 
 test("worker loss restores checkpoint-tail state without reading superseded canonical bytes", async () => {

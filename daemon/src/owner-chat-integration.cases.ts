@@ -4,7 +4,7 @@ import { dirname } from "node:path";
 import { exocortexConfigPath } from "@exocortex/shared/config";
 import * as conversations from "./conversations";
 import { REACTION_KIND, SENT_MESSAGE_KIND, type StoredMessage } from "./messages";
-import { splitOwnerMessageId } from "@exocortex/shared/messages";
+import { chatMessageId, splitOwnerMessageId } from "@exocortex/shared/messages";
 import { buildDisplayData } from "./display";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { resetOwnerPresenceForTest, setClientPresence, setPushRunnerForTest } from "./owner-chat";
@@ -588,6 +588,32 @@ test("his reply names what it answers: the model reads a first line, the message
   await turn(id, "plain", [reply("ok")], { replyTo: "zzzzz" });
   expect(latestUser(id).content).toBe(`plain\n\n[msg:${latestUser(id).metadata!.messageId}]`);
   expect(latestUser(id).metadata?.replyTo).toBeUndefined();
+});
+
+test("his reply to a message of his still waiting in the queue quotes it when both are taken together, in either order", async () => {
+  for (const swap of [false, true]) {
+    const id = newConversation(`reply-to-waiting-${swap}`);
+    const first = `${id}-first`;
+    const target = chatMessageId(first);
+    let call = 0;
+    await orchestrateSendMessage(fakeServer([]), null, undefined, id, "start", Date.now(), {
+      onHeaders() {}, onComplete() {},
+      streamMessageFn: (async () => {
+        if (call++ > 0) return reply("ok");
+        const pushes = [
+          () => conversations.pushQueuedMessage(id, "book the\nCopa one", "next-turn", undefined, undefined, undefined, first),
+          () => conversations.pushQueuedMessage(id, "the 2pm", "next-turn", undefined, undefined, undefined, undefined, undefined, undefined, target),
+        ];
+        for (const push of swap ? pushes.reverse() : pushes) push();
+        return toolRound("w1", "no_such_tool", {});
+      }) as any,
+    });
+    const his = conversations.get(id)!.messages.filter(message => message.role === "user" && typeof message.content === "string");
+    expect(his.find(message => (message.content as string).startsWith("book the"))!.metadata?.messageId).toBe(target);
+    const answer = his.find(message => (message.content as string).includes("the 2pm"))!;
+    expect(answer.content).toStartWith(`[Replying to their message ${target}: "book the Copa one"]\nthe 2pm\n\n[msg:`);
+    expect(answer.metadata?.replyTo).toEqual({ id: target, author: "owner", excerpt: "book the Copa one", at: expect.any(Number) });
+  }
 });
 
 test("his reply sent while a turn runs steers in with its line, quoting a message that turn sent", async () => {
