@@ -62,7 +62,7 @@ export interface ClaudeCodeSessionHooks {
   /** A conversation's task list changed. */
   tasksChanged(convId: string): void;
   /** Queue a turn to show work Claude Code started by itself; false when the conversation cannot take one. */
-  wake(convId: string, text: string, wakeId: string): boolean;
+  wake(convId: string, text: string, wakeId: string): false | Promise<unknown>;
   /** Withdraw a queued wake whose work another turn already showed. */
   cancelWake(convId: string, wakeId: string): void;
   /** Claude Code refused to move a tool call to the background. */
@@ -1093,10 +1093,14 @@ export class ClaudeCodeSession {
     const note = this.notes.find(candidate => !candidate.shown);
     if (note) note.shown = true;
     const text = buildWakeText(note ? [note] : []);
-    if (this.convId && hooks?.wake(this.convId, text, wakeId)) return;
-    // A restarting daemon queues nothing; the next one adopts the process and shows the turn.
-    if (getDaemonShutdownMode() === "restart") this.detach("the daemon is restarting");
-    else this.close("no turn can show what it started by itself");
+    const refused = () => {
+      // A restarting daemon queues nothing; the next one adopts the process and shows the turn.
+      if (getDaemonShutdownMode() === "restart") this.detach("the daemon is restarting");
+      else this.close("no turn can show what it started by itself");
+    };
+    const queued = this.convId && hooks?.wake(this.convId, text, wakeId);
+    if (queued) queued.catch(() => { if (this.wakeId === wakeId) refused(); });
+    else refused();
   }
 
   private markDelivered(keys: string[]): void {

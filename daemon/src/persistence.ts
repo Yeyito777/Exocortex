@@ -210,12 +210,12 @@ export function startBackgroundCheckpoints(): void {
   checkpointer = new WalCheckpointer({ path: target.path, onActive: active => target.setBackgroundCheckpoints(active) });
 }
 
-/** Store everything handed over so far, then close the database. */
-export async function stopConversationPersistence(): Promise<void> {
+/** Store everything handed over so far, then close the database. `saveChats` saves the conversations that are not stored yet. */
+export async function stopConversationPersistence(saveChats: () => void = () => {}): Promise<void> {
   stopDisplaySplitting?.();
   stopDisplaySplitting = null;
   const writer = written?.writer;
-  await writer?.settled();
+  await written?.finish(saveChats);
   await checkpointer?.stop();
   checkpointer = null;
   closeConversationPersistence();
@@ -326,9 +326,12 @@ export function loadQueuedMessages(): PersistedQueuedMessage[] {
   return backend === "sqlite" ? store().loadQueuedMessages() : jsonPersistence.loadQueuedMessages();
 }
 
-export function saveQueuedMessages(messages: PersistedQueuedMessage[]): void {
-  if (backend === "sqlite") store().saveQueuedMessages(messages);
-  else jsonPersistence.saveQueuedMessages(messages);
+/** Resolves once they are stored. Without a writer that is at once, and a refusal throws. */
+export function saveQueuedMessages(messages: PersistedQueuedMessage[]): Promise<void> | undefined {
+  // The writer's store posts it.
+  if (backend === "sqlite") return store().saveQueuedMessages(messages) as void | Promise<void> || undefined;
+  jsonPersistence.saveQueuedMessages(messages);
+  return undefined;
 }
 
 export function pushTrashEntry(entry: TrashStackEntry): void {

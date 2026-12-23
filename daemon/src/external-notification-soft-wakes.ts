@@ -302,7 +302,7 @@ function hardWakeAlreadyDelivered(occurrence: PendingExternalNotificationSoftWak
   );
 }
 
-function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake): void {
+async function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake): Promise<void> {
   const hardWake = occurrence.softWake.hardWake;
   const result = occurrence.commandResult;
   if (!hardWake || !result || (hardWake.when === "failure" && !result.failed && !result.selected)) return;
@@ -337,7 +337,7 @@ function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake): void 
       occurrence.event.text.trim(),
     ].join("\n");
   }
-  convStore.pushQueuedMessage(
+  await convStore.pushQueuedMessage(
     occurrence.convId,
     text,
     "next-turn",
@@ -410,7 +410,7 @@ async function executeOccurrence(occurrence: PendingExternalNotificationSoftWake
     }
 
     if (controller.signal.aborted || !started) return;
-    if (routeCanRun(occurrence)) enqueueHardWake(occurrence);
+    if (routeCanRun(occurrence)) await enqueueHardWake(occurrence);
     await store(occurrence, true);
     log(
       failed ? "warn" : "info",

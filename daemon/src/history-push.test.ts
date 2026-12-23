@@ -80,7 +80,7 @@ describe("watched copies (history_push)", () => {
     const id = conversation();
     const { run, open, nextPush } = harness();
     startTurn(id, "working");
-    const queued = pushQueuedMessage(id, "screenshot", "message-end", [
+    const queued = await pushQueuedMessage(id, "screenshot", "message-end", [
       { mediaType: "image/png", base64: "A".repeat(1024 * 1024), sizeBytes: 786432 },
     ]);
     try {

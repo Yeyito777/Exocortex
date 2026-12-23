@@ -436,6 +436,9 @@ export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boo
   }
 }
 
+/** What the sidebar sets of a conversation without the rest of it. */
+export type ChatColumns = Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>;
+
 export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
@@ -2229,20 +2232,26 @@ export class SqliteConversationStore implements ConversationRepository {
   storedGeneration(id: string): number | null { return this.row(id, true)?.storage_generation ?? null; }
 
   /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
-  updateChatColumns(id: string, fields: Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>, base: ChatBase | null): boolean {
+  updateChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): boolean {
+    return this.applyChatColumns(id, fields, base) !== null;
+  }
+
+  /** Returns the generation it leaves; null: no such conversation. */
+  applyChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): number | null {
     const entries = Object.entries(fields);
-    let written: WrittenChat | null = null;
-    const found = this.db.transaction(() => {
+    let written: WrittenChat | undefined;
+    const generation = this.db.transaction(() => {
       const row = this.row(id);
-      if (!row) return false;
+      if (!row) return null;
       const current = base !== null && this.staleReason(row, base) === null;
       this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
         .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
-      if (base) written = { generation: row.storage_generation + 1, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
-      return true;
+      const generation = row.storage_generation + 1;
+      if (base) written = { generation, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
+      return generation;
     }).immediate();
-    if (written) this.remember(id, written); else if (found) this.remember(id, undefined);
-    return found;
+    if (generation !== null) this.remember(id, written);
+    return generation;
   }
 
   hasToolBlock(id: string, type: "tool_use" | "tool_result", toolId: string, name?: string): boolean {

@@ -314,9 +314,9 @@ describe("next boot", () => {
     const token = await restartedRecord(caller, true);
     const record = prepareRequestedRestartBoot(PID + 1)!;
     const startedAt = NOW + RESTART_TURN_END_WAIT_MS + 5_000;
-    finishRequestedRestartBoot(record, undefined, startedAt, PID + 1);
+    await finishRequestedRestartBoot(record, undefined, startedAt, PID + 1);
     // A crash before the record was cleared must not notify twice.
-    finishRequestedRestartBoot(record, undefined, startedAt, PID + 1);
+    await finishRequestedRestartBoot(record, undefined, startedAt, PID + 1);
 
     const queued = conversations.getQueuedMessages(caller);
     expect(queued).toHaveLength(1);

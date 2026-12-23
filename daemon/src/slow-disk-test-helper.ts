@@ -35,18 +35,22 @@ async function holdDisk(path: string, maxMs: number, repeat: boolean): Promise<{
   return { release() { Atomics.store(flag, 0, 1); Atomics.notify(flag, 0); } };
 }
 
+/** Make the database refuse to store messages whose text contains `text`, until the returned function is called. */
+export const refuseMessages = (path: string, text: string, how: "ABORT" | "ROLLBACK" = "ABORT") =>
+  refuseWrites(path, "INSERT ON messages", `instr(NEW.content_json, '${text}')`, how);
+
 /**
- * Make the database refuse to store messages whose text contains `text`, until
- * the returned function is called. ROLLBACK undoes the whole transaction around
- * the write as well, as a full disk can.
+ * Make the database refuse the writes that match, until the returned function
+ * is called. ROLLBACK undoes the whole transaction around the write as well,
+ * as a full disk can.
  */
-export function refuseMessages(path: string, text: string, how: "ABORT" | "ROLLBACK" = "ABORT"): () => void {
+export function refuseWrites(path: string, what: string, when: string, how: "ABORT" | "ROLLBACK" = "ABORT"): () => void {
   const run = (sql: string) => {
     const db = new Database(path);
     try { db.exec(`PRAGMA busy_timeout=5000; ${sql}`); } finally { db.close(); }
   };
-  run(`CREATE TRIGGER refuse_messages BEFORE INSERT ON messages WHEN instr(NEW.content_json, '${text}') BEGIN SELECT RAISE(${how}, 'the disk is full'); END`);
-  return () => run("DROP TRIGGER refuse_messages");
+  run(`CREATE TRIGGER refuse_writes BEFORE ${what} WHEN ${when} BEGIN SELECT RAISE(${how}, 'the disk is full'); END`);
+  return () => run("DROP TRIGGER refuse_writes");
 }
 
 /** What another process finds stored. */

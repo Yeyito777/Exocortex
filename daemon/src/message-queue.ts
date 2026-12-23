@@ -4,9 +4,10 @@ import { isFastMode, type FastMode } from "@exocortex/shared/messages";
  * Durable daemon-owned message queue.
  *
  * Both stream-relative messages (steer/next-turn/message-end) and `/queue` idle-wait
- * messages live here. Every mutation is synchronously persisted before clients
- * are notified, so disconnecting a client or restarting the daemon cannot lose
- * accepted user intent.
+ * messages live here. Every mutation is saved at once, but only an added entry
+ * is waited for: whoever adds one is told that it is queued, and clients see
+ * it, once it is stored, so nothing accepted is ever lost. An entry whose
+ * removal a crash undoes is recognized by its delivered message.
  */
 
 import { randomUUID } from "node:crypto";
@@ -41,6 +42,8 @@ let changedListener: QueueChangedListener | null = null;
 const observers = new Set<() => void>();
 /** Ephemeral delivery gates used by destructive operations such as unwind. */
 const deliverySuspended = new Set<string>();
+/** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
+const arriving = new Map<string, Promise<void>>();
 let persistenceFailureForTest: Error | null = null;
 
 function publicEntry(entry: QueuedMessage): QueuedMessageInfo {
@@ -81,17 +84,67 @@ function mutateAndCommit<T>(mutation: () => T, memoryOnly = false): T {
   try {
     result = mutation();
     if (!memoryOnly) {
-      if (persistenceFailureForTest) throw persistenceFailureForTest;
-      persistence.saveQueuedMessages(durableMessages(messages));
+      void saveQueue();
     }
   } catch (error) {
     messages = previous;
     throw error;
   }
-  changedListener?.(listQueuedMessages());
-  notifyObservers();
+  changed();
   return result;
 }
+
+function saveQueue(): Promise<void> | undefined {
+  if (persistenceFailureForTest) throw persistenceFailureForTest;
+  return persistence.saveQueuedMessages(durableMessages(messages));
+}
+
+function changed(): void {
+  changedListener?.(listQueuedMessages());
+  notifyObservers();
+}
+
+/**
+ * The one way into the queue. Resolves once the entry is stored; rejects, with
+ * the entry taken out again, when it cannot be. An ID already queued is left as
+ * it is.
+ */
+async function add(entry: QueuedMessage): Promise<QueuedMessage> {
+  const { id, convId } = entry;
+  const existing = messages.find(candidate => candidate.id === id);
+  if (existing) {
+    await arriving.get(id);
+    return cloneEntry(existing);
+  }
+  messages.push(entry);
+  const queued = cloneEntry(entry);
+  if (!isEphemeralConversation(convId)) {
+    let saving: Promise<void> | undefined;
+    try { saving = saveQueue(); }
+    catch (error) {
+      messages = messages.filter(candidate => candidate.id !== id);
+      throw error;
+    }
+    if (saving) {
+      const arrival = saving.catch(error => withdraw(id, convId, error)).finally(() => { arriving.delete(id); });
+      arriving.set(id, arrival);
+      await arrival;
+    }
+  }
+  changed();
+  return queued;
+}
+
+async function withdraw(id: string, convId: string, error: unknown): Promise<void> {
+  // A turn that has taken it stores it as a prompt, or leaves it here.
+  await persistence.saved(convId).catch(() => {});
+  if (!messages.some(entry => entry.id === id)) return;
+  mutateAndCommit(() => { messages = messages.filter(entry => entry.id !== id); });
+  throw error;
+}
+
+/** For an entry that is being added: resolves once it is stored or refused. */
+export function queuedMessageSettled(id: string): Promise<void> | undefined { return arriving.get(id)?.catch(() => {}); }
 
 function notifyObservers(): void {
   for (const observer of [...observers]) observer();
@@ -124,18 +177,17 @@ export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string
     return true;
   });
   if (kept.length !== loaded.length || unwindTombstones.size > 0) {
-    persistence.saveQueuedMessages(durableMessages(kept));
+    void persistence.saveQueuedMessages(durableMessages(kept));
     persistence.acknowledgeRecoveredUnwindQueueCleanup();
   }
   messages = [...kept, ...messages.filter(entry => isEphemeralConversation(entry.convId) && !seen.has(entry.id))];
-  changedListener?.(listQueuedMessages());
-  notifyObservers();
+  changed();
   return messages.length;
 }
 
-/** Full canonical snapshot in FIFO insertion order. */
+/** Full canonical snapshot in FIFO insertion order, of what is stored: clients see an entry from then on. */
 export function listQueuedMessages(): QueuedMessageInfo[] {
-  return messages.map(publicEntry);
+  return messages.filter(entry => !arriving.has(entry.id)).map(publicEntry);
 }
 
 /** Internal snapshot including delegation/notification metadata. */
@@ -196,7 +248,7 @@ export function adoptQueuedMessages(entries: readonly QueuedMessage[]): number {
   return adopted.length;
 }
 
-/** Push an ordinary stream-relative queue entry. Returns its durable identity. */
+/** Push an ordinary stream-relative queue entry (`add`). Returns its durable identity. */
 export function pushQueuedMessage(
   convId: string,
   text: string,
@@ -208,10 +260,8 @@ export function pushQueuedMessage(
   createdAt = Date.now(),
   automation?: UserMessageAutomation,
   replyTo?: string,
-): QueuedMessage {
-  const existing = messages.find(entry => entry.id === id);
-  if (existing) return cloneEntry(existing);
-  const entry: QueuedMessage = {
+): Promise<QueuedMessage> {
+  return add({
     id,
     convId,
     text,
@@ -223,11 +273,7 @@ export function pushQueuedMessage(
     ...(replyTo ? { replyTo } : {}),
     subagentMaxDepth,
     subagentNotificationId,
-  };
-  return mutateAndCommit(() => {
-    messages.push(entry);
-    return cloneEntry(entry);
-  }, isEphemeralConversation(convId));
+  });
 }
 
 /** Push a `/queue` entry whose readiness is evaluated by the daemon. */
@@ -236,12 +282,9 @@ export function pushGlobalIdleQueuedMessage(
   text: string,
   images?: ImageAttachment[],
   options: GlobalIdleQueueOptions = {},
-): QueuedMessage {
-  const id = options.id ?? randomUUID();
-  const existing = messages.find(entry => entry.id === id);
-  if (existing) return cloneEntry(existing);
-  const entry: QueuedMessage = {
-    id,
+): Promise<QueuedMessage> {
+  return add({
+    id: options.id ?? randomUUID(),
     convId,
     text,
     ...(options.command ? { command: { ...options.command } } : {}),
@@ -256,11 +299,7 @@ export function pushGlobalIdleQueuedMessage(
     ...(isFastMode(options.fastMode) ? { fastMode: options.fastMode } : {}),
     ...("folderId" in options ? { folderId: options.folderId ?? null } : {}),
     ...(options.waitTarget && options.waitTarget.type !== "global" ? { waitTarget: options.waitTarget } : {}),
-  };
-  return mutateAndCommit(() => {
-    messages.push(entry);
-    return cloneEntry(entry);
-  }, isEphemeralConversation(convId));
+  });
 }
 
 /** Remove one entry by stable identity. */
@@ -282,7 +321,7 @@ export function removeQueuedMessagesById(ids: Iterable<string>): number {
 
 /** Force the current in-memory queue snapshot to the durable queue file. */
 export function persistQueuedMessagesSnapshot(): void {
-  persistence.saveQueuedMessages(durableMessages(messages));
+  void persistence.saveQueuedMessages(durableMessages(messages));
 }
 
 /** Remove the first ordinary queue entry with matching text. */

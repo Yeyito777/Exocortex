@@ -425,8 +425,8 @@ describe("graceful restarts", () => {
     created.push(ordinary);
     // Both mid-turn, so the entries wait for their turns' ends.
     const jobs = [ephemeral, ordinary].map(convId => { const job = new AbortController(); convStore.setActiveJob(convId, job, Date.now()); return [convId, job] as const; });
-    const handed = convStore.pushQueuedMessage(ephemeral, "after this turn", "message-end");
-    const kept = convStore.pushQueuedMessage(ordinary, "an ordinary entry", "message-end");
+    const handed = await convStore.pushQueuedMessage(ephemeral, "after this turn", "message-end");
+    const kept = await convStore.pushQueuedMessage(ordinary, "an ordinary entry", "message-end");
     expect(convStore.setSystemInstructions(ephemeral, "Answer in one word.")).toBe(true);
     expect(persistence.loadQueuedMessages().map(entry => entry.id)).toEqual([kept.id]);
     expect(persistence.loadPendingConversationInstructions().has(ephemeral)).toBe(false);
@@ -522,8 +522,8 @@ describe("what ephemeral conversations never write", () => {
     const ordinary = convStore.create(convStore.generateId(), "openai", "gpt-5.4").id;
     created.push(ordinary);
     const jobs = [ephemeral, ordinary].map(convId => { const job = new AbortController(); convStore.setActiveJob(convId, job, Date.now()); return [convId, job] as const; });
-    const own = convStore.pushQueuedMessage(ephemeral, "the app's", "message-end");
-    const other = convStore.pushQueuedMessage(ordinary, "the user's", "message-end");
+    const own = await convStore.pushQueuedMessage(ephemeral, "the app's", "message-end");
+    const other = await convStore.pushQueuedMessage(ordinary, "the user's", "message-end");
     const snapshot = async (asker: FakeClient, convId: string) => {
       const reply = (await run(asker, { type: "queue_message", reqId: "q", convId, text: "x", timing: "sometime" })).find(event => event.type === "queue_updated");
       return (reply as Extract<Event, { type: "queue_updated" }>).messages.map(entry => entry.id);
