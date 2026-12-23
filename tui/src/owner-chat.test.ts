@@ -1946,7 +1946,7 @@ describe("message groups", () => {
     expect(waiting).toEqual(lines(state));
   });
 
-  test("an update across midnight advances the day once even while the prompt waits", () => {
+  test("a message he sent before midnight stays in its day, above an update sent after it", () => {
     const midnight = new Date(2026, 9, 1).getTime();
     setSystemTime(new Date(midnight + 3 * min));
     const state = chatState();
@@ -2562,7 +2562,9 @@ describe("agent messages", () => {
   });
 });
 
-describe("chat order across queue delivery", () => {
+// His rule (Dec 23 2026): the order messages were sent in, with no trace of the queue.
+describe("chat order: when each message was sent, queued or not", () => {
+  afterEach(() => setSystemTime());
   const T = Date.now() - 60_000;
   function sentAt(text: string, startedAt: number, id = "l9lxp"): Message {
     return { role: "system", text, color: "muted", metadata: { ...meta(startedAt), endedAt: startedAt, kind: "sent_message", sent: { route: "terminal", id } } } as Message;
@@ -2590,22 +2592,162 @@ describe("chat order across queue delivery", () => {
     return texts.map(text => shown.findIndex(row => row.includes(text)));
   };
 
-  test("an update posted before the agent received feedback stays above it on reopen", () => {
-    // Same timing as the water chat. The prompt waited 12s in the queue,
-    // and the update went out just 302ms before the agent took the prompt.
+  /** Dec 23 2026: three messages in a row, and a reply that went out while the last two waited. */
+  const D = Date.parse("2026-12-23T21:11:00.398Z");
+  const [second, third, answer] = [D + 7_343, D + 9_326, D + 11_758];
+  const burstTexts = ["I could still go tomorrow no?", "idk the thing is I can't connect to wifi", "so I'm disconnected", "Not irrational."];
+  const answered = () => {
+    const msg = sentAt("Not irrational. Give the phone 5 minutes.", answer, "3je93");
+    msg.metadata!.sent!.replyTo = { id: "a1111", author: "owner", excerpt: burstTexts[0]!, at: D };
+    return msg;
+  };
+  const inOrder = (state: RenderState, texts: string[]) => {
+    const at = order(state, texts);
+    expect(at).not.toContain(-1);
+    expect(at).toEqual([...at].sort((x, y) => x - y));
+  };
+  /** Everything on screen but the Working row's spinner and clock. */
+  const frame = (state: RenderState) => buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd()).map(row => /^  . Working/.test(row) ? "  Working" : row);
+
+  test("three messages in a row and a reply sent after them: that order while they wait, once taken, and on reopen", () => {
+    setSystemTime(new Date(answer + 1_000));
     const state = chatState();
-    const queuedAt = T + 10_000;
-    state.messages = [
-      sentAt("Water v4 is live", queuedAt + 11_740),
-      work(T),
-      delivered("depth works", "9gldf", queuedAt, queuedAt + 12_042),
-      at(wake("report"), queuedAt + 12_500),
-      sentAt("I see the clumps", queuedAt + 42_823, "o6t9t"),
+    state.provider = "anthropic";
+    state.messages = [at(wake("report"), D - 20_000), delivered(burstTexts[0]!, "a1111", D, D + 6_000)];
+    state.pendingAI = createPendingAI(D - 20_000, MODEL);
+    state.queuedMessages = [second, third].map((createdAt, index) => ({ id: `q-b${index}`, convId: state.convId!, text: burstTexts[index + 1]!, timing: "next-turn" as const, source: "daemon" as const, createdAt }));
+    state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: {}, summary: "" });
+    const entry = answered();
+    handleSystemMessage({ type: "system_message", convId: state.convId!, text: (entry as { text: string }).text, color: "muted", metadata: entry.metadata! }, state);
+    inOrder(state, burstTexts);
+    const waiting = frame(state);
+    // His three stack as one group; the reply has its quote and one info line, 11s after the first.
+    expect(waiting.filter(row => /I could still|idk the thing|so I'm/.test(row) && !row.startsWith("▎") && !row.includes("▎"))).toHaveLength(3);
+    const first = waiting.findIndex(row => row.endsWith(burstTexts[0]!));
+    expect(waiting.slice(first + 1, first + 3).map(row => row.trim())).toEqual([burstTexts[1]!, burstTexts[2]!]);
+    expect(waiting.some(row => /\| 11s \|/.test(row))).toBe(true);
+
+    // The turn takes them one after the other: nothing on screen changes.
+    for (const [index, queuedAt] of [second, third].entries()) {
+      handleUserMessage({ type: "user_message", convId: state.convId!, text: burstTexts[index + 1]!, queueId: `q-b${index}`, startedAt: answer + 500 + index, queuedAt, messageId: `b${index}c3d` }, state);
+      expect(frame(state)).toEqual(waiting);
+    }
+    // The turn ends, and a reopened copy (another client, no cached rows) reads the same.
+    state.messages.push(reply("Logged.", false, D - 20_000));
+    state.pendingAI = null;
+    const done = waiting.filter(row => row !== "  Working");
+    while (done.at(-1) === "") done.pop();
+    const trimmed = (rows: string[]) => { while (rows.at(-1) === "") rows.pop(); return rows; };
+    expect(trimmed(frame(state))).toEqual(done);
+    const reopened = chatState();
+    reopened.messages = [...state.messages];
+    expect(trimmed(frame(reopened))).toEqual(done);
+    // The transcript itself keeps the order the model saw.
+    expect(state.messages.findIndex(isSent)).toBeLessThan(state.messages.findIndex(msg => msg.metadata?.queueEntryId === "q-b0"));
+  });
+  const isSent = (msg: Message) => msg.metadata?.kind === "sent_message";
+
+  test("his message and the agent's on different pages: in order once both are loaded, however the pages came", () => {
+    setSystemTime(new Date(answer + 60_000));
+    const all = [
+      at(user("earlier"), D - 60_000), { ...reply("earlier answer", true, D - 60_000) },
+      delivered(burstTexts[0]!, "a1111", D, D + 6_000), work(D + 6_000), answered(), work(D + 6_000),
+      delivered(burstTexts[1]!, "b1111", second, answer + 400), delivered(burstTexts[2]!, "c1111", third, answer + 401), work(D + 6_000),
+      sentAt("Try the VPN.", answer + 20_000, "zz111"), reply("Logged.", false, D + 6_000),
     ];
-    const [update, feedback, answer] = order(state, ["Water v4", "depth works", "I see the clumps"]);
-    expect(update).toBeGreaterThan(-1);
-    expect(update).toBeLessThan(feedback);
-    expect(feedback).toBeLessThan(answer);
+    const whole = chatState();
+    whole.messages = [...all];
+    inOrder(whole, ["earlier answer", ...burstTexts, "Try the VPN."]);
+    for (let cut = 1; cut < all.length; cut++) {
+      const state = chatState();
+      state.historyHasOlder = true;
+      state.historyStartIndex = cut;
+      state.messages = all.slice(cut);
+      buildMessageLines(state, 100);
+      state.messages = [...all.slice(0, cut), ...state.messages];
+      state.historyHasOlder = false;
+      state.historyStartIndex = 0;
+      expect({ cut, rows: frame(state) }).toEqual({ cut, rows: frame(whole) });
+    }
+  });
+
+  test("rows kept from the frame before are the rows a fresh build draws, at every step of a turn", () => {
+    setSystemTime(new Date(answer + 60_000));
+    const state = chatState();
+    const queue = (id: string, text: string, createdAt: number) => ({ id, convId: state.convId!, text, timing: "next-turn" as const, source: "daemon" as const, createdAt });
+    const check = (step: string) => {
+      const fresh = chatState();
+      Object.assign(fresh, { messages: [...state.messages], queuedMessages: state.queuedMessages, pendingAI: state.pendingAI });
+      expect({ step, rows: buildMessageLines(state, 100, { reuseArrays: true }).lines.slice() }).toEqual({ step, rows: buildMessageLines(fresh, 100).lines });
+    };
+    state.messages = [at(user("go"), D - 9_000), { ...reply("Older reply.", true, D - 9_000) }, at(user("start"), D)];
+    state.pendingAI = createPendingAI(D, MODEL);
+    check("running");
+    state.queuedMessages = [queue("q1", "one", D + 1_000)];
+    check("one waits");
+    state.messages.push(work(D), sentAt("Update A", D + 2_000, "aa111"));
+    check("update after it");
+    state.queuedMessages = [...state.queuedMessages, queue("q2", "two", D + 3_000)];
+    state.messages.push(work(D), sentAt("Update B", D + 4_000, "bb111"));
+    check("two wait");
+    state.queuedMessages = state.queuedMessages.slice(1);
+    state.messages.push({ ...delivered("one", "one11", D + 1_000, D + 5_000), metadata: { ...delivered("one", "one11", D + 1_000, D + 5_000).metadata!, queueEntryId: "q1" } } as Message);
+    check("first taken");
+    state.queuedMessages = [];
+    state.messages.push({ ...delivered("two", "two11", D + 3_000, D + 5_001), metadata: { ...delivered("two", "two11", D + 3_000, D + 5_001).metadata!, queueEntryId: "q2" } } as Message);
+    check("second taken");
+    inOrder(state, ["start", "one", "Update A", "two", "Update B"]);
+    state.messages.push({ role: "assistant", blocks: [{ type: "text", text: "All done." }], metadata: meta(D, { endedAt: D + 9_000, ownerReply: true }) });
+    state.pendingAI = null;
+    check("done");
+    inOrder(state, ["start", "one", "Update A", "two", "Update B", "All done."]);
+  });
+
+  test("a stop or an error after his waiting message stays after it", () => {
+    const state = chatState();
+    const stop: Message = { role: "system", text: "✗ Interrupted", color: "error", metadata: { ...meta(T + 20_000), endedAt: T + 20_000, tokens: 0 } } as Message;
+    state.messages = [at(user("start"), T), work(T), stop];
+    state.queuedMessages = [{ id: "q-n1", convId: state.convId!, text: "wait, one more thing", timing: "next-turn", source: "daemon", createdAt: T + 10_000 }];
+    const texts = ["start", "wait, one more thing", "✗ Interrupted"];
+    inOrder(state, texts);
+    state.queuedMessages = [];
+    state.messages.push(delivered("wait, one more thing", "n1", T + 10_000, T + 21_000), sentAt("Sure.", T + 30_000));
+    inOrder(state, [...texts, "Sure."]);
+  });
+
+  test("waiting messages with different timings show in the order he sent them", () => {
+    const state = chatState();
+    state.messages = [at(user("start"), T)];
+    state.pendingAI = createPendingAI(T, MODEL);
+    state.queuedMessages = (["message-end", "next-turn", "steer"] as const).map((timing, index) => ({ id: timing, convId: state.convId!, text: `follow-up ${index}`, timing, source: "daemon" as const, createdAt: T + index * 1_000 }));
+    inOrder(state, ["start", "follow-up 0", "follow-up 1", "follow-up 2"]);
+    // Taken out of order: still as he sent them.
+    state.queuedMessages = state.queuedMessages.slice(0, 1);
+    state.messages.push(delivered("follow-up 1", "f1", T + 1_000, T + 5_000), delivered("follow-up 2", "f2", T + 2_000, T + 5_001));
+    inOrder(state, ["start", "follow-up 0", "follow-up 1", "follow-up 2"]);
+  });
+
+  test("Working and the reply's time count from when he sent it, before and after the turn takes it", () => {
+    const now = T + 30_000;
+    setSystemTime(new Date(now));
+    const state = chatState();
+    state.messages = [at(wake("report"), T)];
+    state.pendingAI = createPendingAI(T, MODEL);
+    state.queuedMessages = [{ id: "q-w1", convId: state.convId!, text: "you there?", timing: "next-turn", source: "daemon", createdAt: T + 10_000 }];
+    expect(rows(state).at(-1)).toMatch(/Working · 20s$/);
+    state.queuedMessages = [];
+    state.messages.push(delivered("you there?", "w1", T + 10_000, T + 29_000));
+    expect(rows(state).at(-1)).toMatch(/Working · 20s$/);
+    // It starts a turn of its own instead: the same clock.
+    state.pendingAI = createPendingAI(T + 29_000, MODEL);
+    expect(rows(state).at(-1)).toMatch(/Working · 20s$/);
+    state.messages.push(sentAt("Here.", now));
+    expect(rows(state).some(row => / \| 20s \| /.test(row))).toBe(true);
+    state.messages.pop();
+    state.pendingAI = null;
+    state.messages.push(reply("Here.", true, T + 29_000));
+    (state.messages.at(-1)!.metadata as MessageMetadata).endedAt = now;
+    expect(rows(state).some(row => / \| 20s \| /.test(row))).toBe(true);
   });
 
   test("a message he sent after the agent's stays below it", () => {
@@ -2615,19 +2757,12 @@ describe("chat order across queue delivery", () => {
     expect(agent).toBeLessThan(his);
   });
 
-  test("queued prompts stay together after the update even if their send times straddle it", () => {
+  test("queued prompts taken together sit either side of an update sent between them", () => {
     const state = burst();
     state.messages.splice(5, 0,
       delivered("second", "p1p1p", T + 45_000, T + 54_000),
       delivered("third, after", "p2p2p", T + 52_000, T + 54_000));
-    const shown = buildMessageLines(state, 100).lines.map(line => stripAnsi(line).trimEnd());
-    const [first, agent, wtf, second, third] = ["why is it broken", "On it:", "like wtf", "second", "third, after"]
-      .map(text => shown.findIndex(row => row.includes(text)));
-    expect(first).toBeGreaterThan(-1);
-    expect(first).toBeLessThan(agent);
-    expect(agent).toBeLessThan(wtf);
-    expect(second).toBe(wtf + 1);
-    expect(third).toBe(second + 1);
+    inOrder(state, ["why is it broken", "like wtf", "second", "On it:", "third, after"]);
   });
 
   test("Ctrl+O keeps the transcript order", () => {
@@ -2674,7 +2809,7 @@ describe("chat order across queue delivery", () => {
     expect(count()).toBe(3);
   });
 
-  test("partly delivering a batch keeps the update above both bubbles", () => {
+  test("partly delivering a batch keeps both bubbles above the later update", () => {
     const state = chatState();
     state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000));
     state.pendingAI = createPendingAI(T, MODEL);
@@ -2682,7 +2817,7 @@ describe("chat order across queue delivery", () => {
       state.queuedMessages.push({ id: text, convId: state.convId!, text, timing: "next-turn", source: "daemon", createdAt: T + 10_000 });
     }
     const visible = () => rows(state).map(row => row.trim()).filter(row => /follow-up|Progress update/.test(row));
-    const expected = ["Progress update", "first follow-up", "second follow-up"];
+    const expected = ["first follow-up", "second follow-up", "Progress update"];
     expect(visible()).toEqual(expected);
     for (const id of ["a1111", "a2222"]) {
       const entry = state.queuedMessages.shift()!;
@@ -2691,7 +2826,7 @@ describe("chat order across queue delivery", () => {
     }
   });
 
-  test("a hidden report keeps the update above the queued follow-up", () => {
+  test("a hidden report in between changes nothing", () => {
     const state = chatState();
     state.messages.push(at(user("start"), T), sentAt("Progress update", T + 20_000), at(wake("report"), T + 30_000));
     state.pendingAI = createPendingAI(T, MODEL);
@@ -2700,11 +2835,11 @@ describe("chat order across queue delivery", () => {
     state.queuedMessages = [];
     state.messages.push(delivered("my follow-up", "b2c3d", T + 10_000, T + 40_000));
     expect(waiting).toEqual(order(state, ["my follow-up", "Progress update"]));
-    expect(waiting[1]).toBeGreaterThan(-1);
-    expect(waiting[1]).toBeLessThan(waiting[0]!);
+    expect(waiting[0]).toBeGreaterThan(-1);
+    expect(waiting[0]).toBeLessThan(waiting[1]!);
   });
 
-  test("live: an update precedes the waiting bubble and stays there when the turn takes it", () => {
+  test("live: an update sent after his waiting message goes below it, and stays there when the turn takes it", () => {
     const state = chatState();
     const start = Date.now() - 10_000;
     state.messages = [at(user("why is it broken"), start)];
@@ -2714,6 +2849,8 @@ describe("chat order across queue delivery", () => {
     const queued = confirmQueueMessage(state);
     if (queued.action !== "queue") throw new Error("not queued");
     const queuedAt = state.queuedMessages[0]!.createdAt!;
+    // The daemon's queue snapshot has it.
+    state.queuedMessages = state.queuedMessages.map(({ optimistic: _, ...entry }) => entry);
     state.pendingAI.blocks.push({ type: "tool_call", toolCallId: "s1", toolName: "send_user_message", input: {}, summary: "" });
     handleSystemMessage({ type: "system_message", convId: state.convId!, text: "On it: the build broke.", color: "muted", metadata: { ...meta(queuedAt + 1), endedAt: queuedAt + 1, kind: "sent_message", sent: { route: "terminal", id: "l9lxp" } } }, state);
     const live = (texts: string[]) => {
@@ -2722,17 +2859,17 @@ describe("chat order across queue delivery", () => {
     };
     let [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
     expect(first).toBeGreaterThan(-1);
-    expect(first).toBeLessThan(agent);
-    expect(agent).toBeLessThan(wtf);
-    expect(wtf).toBeLessThan(working);
+    expect(first).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(agent);
+    expect(agent).toBeLessThan(working);
     // The turn takes it: the echo carries when he queued it.
     handleUserMessage({ type: "user_message", convId: state.convId!, text: "like wtf that's my job", queueId: queued.queueId, startedAt: queuedAt + 4_000, queuedAt, messageId: "o6kmn" }, state);
     expect(state.queuedMessages).toEqual([]);
     expect(state.messages.at(-1)!.metadata?.queuedAt).toBe(queuedAt);
     [first, wtf, agent, working] = live(["why is it broken", "like wtf", "On it:", "Working"]);
     expect(first).toBeGreaterThan(-1);
-    expect(first).toBeLessThan(agent);
-    expect(agent).toBeLessThan(wtf);
-    expect(wtf).toBeLessThan(working);
+    expect(first).toBeLessThan(wtf);
+    expect(wtf).toBeLessThan(agent);
+    expect(agent).toBeLessThan(working);
   });
 });

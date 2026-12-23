@@ -6,6 +6,7 @@
  * of the prompt, or Esc in normal mode, drops it. docs/owner-chat.md.
  */
 
+import { waitingEntryOf } from "./chatorder";
 import { activeHistorySurface } from "./historysurface";
 import { isSentMessageEntry, type Message, type MessageQuote } from "./messages";
 import { focusPrompt, pushSystemMessage, type RenderState } from "./state";
@@ -35,7 +36,7 @@ function excerptOf(text: string): string {
  */
 export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages">, owner: object | undefined): MessageQuote | "pending" | null {
   if (!owner) return null;
-  if (state.queuedMessages.includes(owner as never)) return "pending";
+  if (waitingEntryOf(owner) || state.queuedMessages.includes(owner as never)) return "pending";
   const msg = owner as Message;
   if (msg.role === "system" && isSentMessageEntry(msg)) {
     const id = msg.metadata?.sent?.id;
