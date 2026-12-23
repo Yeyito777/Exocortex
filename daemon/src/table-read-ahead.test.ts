@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test as anyTest } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { heldLocks } from "./held-locks-test-helper";
 import { readTableAhead } from "./table-read-ahead";
 
 const test = anyTest.skipIf(process.platform !== "linux");
@@ -35,11 +36,9 @@ test("the locks this process holds on the database stay", () => {
     db.run("PRAGMA journal_mode=WAL");
     db.run("CREATE TABLE list (id TEXT PRIMARY KEY, body TEXT)");
     db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-    const inode = statSync(path).ino;
-    const locks = () => readFileSync("/proc/locks", "utf8").split("\n").filter(line => line.includes(` ${process.pid} `) && line.includes(`:${inode} `)).length;
-    expect(locks()).toBe(1);
+    expect(heldLocks([path])).toHaveLength(1);
     readTableAhead(path, "list", "body");
-    expect(locks()).toBe(1);
+    expect(heldLocks([path])).toHaveLength(1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
