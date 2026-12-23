@@ -149,16 +149,16 @@ describe("conversation history pagination", () => {
     expect(beginOlderHistoryLoad(state, 15)?.beforeEntryIndex).toBe(399);
   });
 
-  test("requests on demand when scrolling within half a viewport of the top", () => {
+  test("requests on demand when scrolling within four viewports of the top", () => {
     const state = createInitialState();
     state.convId = "conv-1";
     state.historyStartIndex = 20;
     state.historyHasOlder = true;
-    state.layout = { ...state.layout, totalLines: 100, messageAreaHeight: 20 };
+    state.layout = { ...state.layout, totalLines: 200, messageAreaHeight: 20 };
 
-    state.scrollOffset = 69; // viewStart = 11
+    state.scrollOffset = 99; // viewStart = 81
     expect(shouldLoadOlderHistory(state)).toBe(false);
-    state.scrollOffset = 70; // viewStart = 10
+    state.scrollOffset = 100; // viewStart = 80
     expect(shouldLoadOlderHistory(state)).toBe(true);
   });
 
