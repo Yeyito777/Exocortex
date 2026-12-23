@@ -58,8 +58,9 @@ conversations:
   25-40 MB file per new process. Resuming in place instead would append to one
   file, but Claude Code then loads only its newest branch, cannot resume the
   entries of a process still running, and cannot reach points from before its
-  own compaction, so every new process still forks. Once a day (the first time
-  10 minutes after the daemon starts) a separate process prunes
+  own compaction, so every new process still forks. Once a day (however
+  often the daemon restarts, and never in its first 10 minutes) a separate
+  low-priority process prunes
   (`daemon/src/providers/anthropic/session-prune.ts`): per conversation it
   keeps the fewest files that hold every resume point its history records
   (the next turn's, plus one per Claude Code compaction for unwinds past it)
