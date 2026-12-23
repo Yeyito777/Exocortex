@@ -2975,6 +2975,7 @@ function cleanup(): void {
   state.scratchpads.flushSync();
   promptDrafts.observe(state.inputBuffer, state.cursorPos);
   promptDrafts.flushSync();
+  resourcesShapes.flushSync();
   daemon?.disconnect();
   restoreTerminal();
   process.exit(0);
