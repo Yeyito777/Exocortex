@@ -10,6 +10,7 @@ import { requestElidedBlocksIfNeeded } from "./events/elided-blocks";
 import type { DaemonActions } from "./events/types";
 import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
 import type { DisplayEntry } from "./protocol";
+import { layOutFoldedWork } from "./testhelpers/foldedwork";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { captureRender, glides } from "./testhelpers/smoothframes";
 
@@ -121,23 +122,18 @@ function ownerConversation(prefetched = true): Owner {
   return { state, full, daemon, requests };
 }
 
-/** The ticks main.ts takes to lay work out below a scrolled-up reader. */
-function layOut(owner: Owner): void {
-  while (owner.state.preparingLayout) requestElidedBlocksIfNeeded(owner.state, owner.daemon);
-}
-
 /** The daemon answers a load_display_blocks request. */
 function answer(owner: Owner, request: Owner["requests"][number]): void {
   const ranges = request.ranges.map(range => ({ entry: range.entry, start: range.start, blocks: owner.full.get(range.entry)!.slice(range.start, range.end) }));
   handleEvent({ type: "display_blocks_loaded", reqId: request.reqId, convId: "c0", ranges }, owner.state, owner.daemon);
-  layOut(owner);
+  layOutFoldedWork(owner.state, owner.daemon);
 }
 
 /** A key, then what main.ts does after it: the fetches it needs, older history if due. */
 function press(owner: Owner, key: "ctrl-i" | "ctrl-shift-i"): void {
   handleFocusedKey({ type: key }, owner.state);
   requestElidedBlocksIfNeeded(owner.state, owner.daemon);
-  layOut(owner);
+  layOutFoldedWork(owner.state, owner.daemon);
   if (olderHistoryDue(owner.state)) beginOlderHistoryLoad(owner.state, 15);
 }
 

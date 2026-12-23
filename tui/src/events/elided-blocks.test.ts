@@ -5,6 +5,7 @@ import { jumpToSearchMatch } from "../search";
 import { render } from "../render";
 import { getViewStart } from "../chatscroll";
 import { buildMessageLines } from "../conversation";
+import { layOutFoldedWork } from "../testhelpers/foldedwork";
 import { createInitialState, resetToolOutputState, type RenderState } from "../state";
 import type { Block } from "../messages";
 import type { DaemonActions } from "./types";
@@ -393,12 +394,6 @@ describe("laying out work below a scrolled-up reader", () => {
     slow.restore = () => now.mockRestore();
     return state;
   }
-  /** main.ts goes on a tick later; returns how many ticks it took. */
-  function layOut(state: RenderState, daemon: DaemonActions): number {
-    let ticks = 0;
-    for (; state.preparingLayout; ticks++) requestElidedBlocksIfNeeded(state, daemon);
-    return ticks;
-  }
   const topRow = (state: RenderState) => state.historyLines[getViewStart(state)];
 
   for (const key of ["ctrl-i", "ctrl-shift-i"] as const) {
@@ -415,7 +410,7 @@ describe("laying out work below a scrolled-up reader", () => {
         expect(state.historyLines).toBe(rows);
         expect(state.historyLines).toEqual(before);
       }
-      expect(layOut(state, daemon)).toBeGreaterThan(10);
+      expect(layOutFoldedWork(state, daemon)).toBeGreaterThan(10);
       expect(state.showTurnWork || state.showToolOutput).toBe(true);
       expect(requests).toHaveLength(0);
       render(state);
@@ -455,7 +450,7 @@ describe("laying out work below a scrolled-up reader", () => {
     expect(state.preparingBlocks).not.toBeNull();
     expect(hasElidedBlocks(state)).toBe(true);
     expect(state.historyLines).toBe(rows);
-    expect(layOut(state, daemon)).toBeGreaterThan(10);
+    expect(layOutFoldedWork(state, daemon)).toBeGreaterThan(10);
     expect(hasElidedBlocks(state)).toBe(false);
     expect(state.preparingBlocks).toBeNull();
     expect(requests).toHaveLength(1);

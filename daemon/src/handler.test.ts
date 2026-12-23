@@ -21,7 +21,7 @@ import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { getConversationActivityCounts, getConversationTasks, resetConversationActivityForTest, setBackgroundTaskActive, setChronoTaskActive } from "./conversation-activity";
 import { getProviderAdapter } from "./providers/catalog";
 import { openClaudeCodeSession } from "./providers/anthropic/session";
-import { HISTORY_PAGE_BYTE_BUDGET, estimateEntryRows } from "./history-pagination";
+import { HISTORY_PAGE_BYTE_BUDGET, THROUGH_PROMPT_BYTE_BUDGET, estimateEntryRows } from "./history-pagination";
 import { computeSidebarDigest } from "@exocortex/shared/sidebar-digest";
 import type { DisplayEntry } from "./display";
 
@@ -3910,9 +3910,14 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     await handle(client as never, older);
     expect(users(sent[0])).toBe(2);
     sent.length = 0;
-    await handle(client as never, { ...older, turns: 1, throughUserIndex: 3 });
-    expect(users(sent[0])).toBe(37);
-    expect(sent[0]).toMatchObject({ historyStartUserIndex: 3, historyStartIndex: 6, historyEndIndex: 80, hasOlderHistory: true });
+    await handle(client as never, { ...older, turns: 1, throughUserIndex: 10 });
+    expect(users(sent[0])).toBe(30);
+    expect(sent[0]).toMatchObject({ historyStartUserIndex: 10, historyStartIndex: 20, historyEndIndex: 80, hasOlderHistory: true });
+    // Its own larger limit holds: the client asks for the rest.
+    sent.length = 0;
+    await handle(client as never, { ...older, turns: 1, throughUserIndex: 0 });
+    expect(users(sent[0])).toBeLessThan(40);
+    expect(JSON.stringify(sent[0].entries).length).toBeLessThanOrEqual(THROUGH_PROMPT_BYTE_BUDGET);
 
     // The TUI clamps to the limit every daemon version enforces.
     sent.length = 0;
