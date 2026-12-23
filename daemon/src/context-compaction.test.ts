@@ -19,6 +19,7 @@ import {
   type ActiveContext,
   type StoredMessage,
 } from "./messages";
+import { freezeReplayContent } from "./conversation-window";
 import type { streamMessage } from "./api";
 import { findStoredImage, imageIdForBytes } from "./attachments";
 import { readFileSync } from "node:fs";
@@ -40,6 +41,21 @@ test("standard and Daybreak Sol share reasoning scope without broadening model o
   expect(buildConversationApiContext(conv, "account-a").messages[1].providerData).toBeUndefined();
   conv.model = before.model;
   expect(conv).toEqual(before);
+});
+
+test("the replay shares what the transcript has frozen and copies what can still change", () => {
+  const conv = createConversation("replay-sharing", "anthropic", "claude-opus-5-5");
+  conv.messages = [
+    { role: "user", content: [{ type: "text", text: "proven" }], metadata: null },
+    { role: "assistant", content: [{ type: "text", text: "new" }], metadata: { startedAt: 1, endedAt: 2, model: "claude-opus-5-5", tokens: 3 } },
+  ];
+  freezeReplayContent(conv.messages.slice(0, 1));
+  const { messages } = buildConversationApiContext(conv);
+  expect(messages.map(({ role, content, metadata }) => ({ role, content, metadata }))).toEqual(conv.messages as typeof messages);
+  expect(messages[0].content).toBe(conv.messages[0].content);
+  (messages[1].content as Array<{ text: string }>)[0].text = "changed";
+  messages[1].metadata!.tokens = 0;
+  expect(conv.messages[1]).toMatchObject({ content: [{ text: "new" }], metadata: { tokens: 3 } });
 });
 
 test("a Claude Code conversation longer than twice its window still replays (its session holds the context)", () => {

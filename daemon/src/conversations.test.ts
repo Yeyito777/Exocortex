@@ -35,6 +35,22 @@ beforeEach(() => {
   }
 });
 
+test("a summary counts messages appended, removed and replaced since the last one", () => {
+  const id = mkId("counts");
+  const conv = create(id, "openai", "gpt-5.4", "counts");
+  const say = (content: string) => ({ role: "user" as const, content, metadata: null });
+  appendMessages(id, [say("one"), say("two")]);
+  expect(getSummary(id)?.messageCount).toBe(2);
+  appendMessages(id, [say("three"), { role: "system", content: CONTEXT_COMPACTION_FINISHED_TEXT, metadata: { startedAt: 1, endedAt: 1, model: "gpt-5.4", tokens: 0, kind: CONTEXT_COMPACTION_FINISHED_KIND } }]);
+  expect(getSummary(id)?.messageCount).toBe(3);
+  conv.messages.splice(1, 1);
+  expect(getSummary(id)?.messageCount).toBe(2);
+  // As long as before, ending in the same message.
+  conv.messages[0] = { ...conv.messages[2] };
+  markDirty(id, "messages");
+  expect(getSummary(id)?.messageCount).toBe(1);
+});
+
 describe("canonical conversation cache", () => {
   test("evicts least-recently-used clean transcripts while retaining indexed existence", () => {
     conversationCacheInternalsForTest.evictClean();

@@ -38,9 +38,16 @@ export interface ArchiveWindow {
   headers: StoredMessage[];
 }
 
+/**
+ * `snapshot` and `hashes` only ever grow, and copies of a transcript share
+ * them: this proof covers the first `length` snapshots, `historyCount` replay
+ * messages, and what lies past that belongs to a longer copy.
+ */
 interface Proof {
   window: ArchiveWindow;
   snapshot: ArchiveProofSnapshot[];
+  length: number;
+  historyCount: number;
   hashes: Map<number, string>;
 }
 
@@ -49,6 +56,12 @@ const proofs = new WeakMap<StoredMessage[], Proof>();
 
 function snapshot(messages: StoredMessage[]): ArchiveProofSnapshot[] {
   return messages.map(ref => ({ ref, role: ref.role, content: ref.content, providerData: ref.providerData, replay: replay(ref) }));
+}
+
+function replayCount(window: ArchiveWindow, saved: ArchiveProofSnapshot[], length = saved.length): number {
+  let count = window.sparse ? window.prefixHistoryCount : 0;
+  for (let i = 0; i < length; i++) if (saved[i].replay) count++;
+  return count;
 }
 
 function replay(message: StoredMessage): boolean {
@@ -74,23 +87,27 @@ export function freezeReplayContent(messages: StoredMessage[]): void {
 function matches(messages: StoredMessage[], saved: ArchiveProofSnapshot[], through = messages.length): boolean {
   if (through > saved.length) return false;
   for (let i = 0; i < through; i++) {
-    const message = messages[i], old = saved[i];
-    if (!message || message !== old.ref || message.role !== old.role
-        || message.content !== old.content || message.providerData !== old.providerData
-        || replay(message) !== old.replay) return false;
+    if (!same(messages[i], saved[i])) return false;
   }
   return true;
 }
 
-function matchesCheckpointCovered(messages: StoredMessage[], saved: ArchiveProofSnapshot[], window: ArchiveWindow): boolean {
+function same(message: StoredMessage | undefined, old: ArchiveProofSnapshot): boolean {
+  return !!message && message === old.ref && message.role === old.role
+    && message.content === old.content && message.providerData === old.providerData
+    && replay(message) === old.replay;
+}
+
+function matchesCheckpointCovered(messages: StoredMessage[], proof: Proof, window: ArchiveWindow): boolean {
+  const { snapshot: saved, length } = proof;
   const count = window.hashAnchor?.historyCount;
-  if (count === undefined) return matches(messages, saved, window.prefixSequence);
+  if (count === undefined) return window.prefixSequence <= length && matches(messages, saved, window.prefixSequence);
   let seen = window.sparse ? window.prefixHistoryCount : 0, oldIndex = 0;
   for (const message of messages) {
     if (seen === count) break;
     if (!replay(message)) continue;
-    while (oldIndex < saved.length && !saved[oldIndex].replay) oldIndex++;
-    const old = saved[oldIndex++];
+    while (oldIndex < length && !saved[oldIndex].replay) oldIndex++;
+    const old = oldIndex < length ? saved[oldIndex++] : undefined;
     if (!old || message !== old.ref || message.role !== old.role
         || message.content !== old.content || message.providerData !== old.providerData) return false;
     seen++;
@@ -193,43 +210,52 @@ export function bindArchiveHashProof(
   const combined = new Map<number, string>();
   // A restored worker prefix can prove new tail cursors without recomputing all
   // historical user boundaries. Retain only still-bound immutable old proofs.
-  if (previous && matchesCheckpointCovered(messages, previous.snapshot, window)) {
+  if (previous && matchesCheckpointCovered(messages, previous, window)) {
     for (const [count, hash] of previous.hashes) if (count <= (window.hashAnchor?.historyCount ?? window.prefixHistoryCount)) combined.set(count, hash);
   }
   for (const [count, hash] of hashes) combined.set(count, hash);
-  proofs.set(messages, { window, snapshot: snapshot(messages), hashes: combined });
+  const saved = snapshot(messages);
+  proofs.set(messages, { window, snapshot: saved, length: saved.length, historyCount: replayCount(window, saved), hashes: combined });
 }
 
-/**
- * The proven part of a transcript that only grew since: where hashing can go
- * on. Null when nothing is proven yet or a proven message changed.
- */
-export function archiveHashCursor(messages: StoredMessage[]): ArchiveHashCursor | null {
+/** What a transcript gained since its proof: `from` is where hashing goes on, `added` what it has to cover. */
+export interface ArchiveGrowth { from: ArchiveHashCursor; added: ArchiveProofSnapshot[] }
+
+/** Null when nothing is proven yet, or a proven message changed: then all of it needs hashing. */
+export function archiveGrowth(messages: StoredMessage[]): ArchiveGrowth | null {
   const proof = proofs.get(messages);
-  if (!proof || proof.snapshot.length > messages.length || !matches(messages, proof.snapshot, proof.snapshot.length)) return null;
-  const { window, snapshot: saved } = proof;
-  const offset = window.sparse ? 0 : window.prefixSequence;
-  if (saved.length < offset) return null;
-  const historyCount = (window.sparse ? window.prefixHistoryCount : 0) + saved.reduce((n, entry) => n + Number(entry.replay), 0);
+  if (!proof || proof.length > messages.length || !matches(messages, proof.snapshot, proof.length)) return null;
+  const { window, length, historyCount } = proof;
+  const position = length - (window.sparse ? 0 : window.prefixSequence);
   const hash = proof.hashes.get(historyCount);
-  return hash ? { position: saved.length - offset, historyCount, hash } : null;
+  if (position < 0 || !hash) return null;
+  const added = messages.slice(length);
+  freezeReplayContent(added);
+  return { from: { position, historyCount, hash }, added: snapshot(added) };
 }
 
-/** Bind hashes of the messages after the proven part; everything before keeps its proof. */
-export function extendArchiveHashProof(messages: StoredMessage[], from: ArchiveHashCursor, hashes: Array<[number, string]>): void {
+/** Bind the hashes of `growth.added`. False when the transcript is no longer the one it was taken from. */
+export function extendArchiveHashProof(messages: StoredMessage[], { from, added }: ArchiveGrowth, hashes: Array<[number, string]>): boolean {
   const proof = proofs.get(messages);
-  if (!proof) throw new Error("Archived conversation was released during off-thread hashing");
-  // A copy, up to the proven part: transcript copies share the map, and one
-  // that was cut short and grew differently must not keep the other's hashes.
-  const combined = new Map<number, string>();
-  for (const [count, hash] of proof.hashes) if (count <= from.historyCount) combined.set(count, hash);
+  if (!proof || proof.historyCount !== from.historyCount || messages.length !== proof.length + added.length
+      || !matches(messages, proof.snapshot, proof.length)
+      || added.some((old, i) => !same(messages[proof.length + i], old))) return false;
+  // Another copy grew past this point already: what it added is not ours.
+  const shared = proof.snapshot.length === proof.length && !proof.hashes.has(from.historyCount + 1);
+  const saved = shared ? proof.snapshot : proof.snapshot.slice(0, proof.length);
+  const combined = shared ? proof.hashes : new Map([...proof.hashes].filter(([count]) => count <= from.historyCount));
+  for (const old of added) saved.push(old);
   for (const [count, hash] of hashes) combined.set(count, hash);
-  proofs.set(messages, { window: proof.window, snapshot: [...proof.snapshot, ...snapshot(messages.slice(proof.snapshot.length))], hashes: combined });
+  proofs.set(messages, {
+    window: proof.window, snapshot: saved, length: saved.length, hashes: combined,
+    historyCount: from.historyCount + added.filter(old => old.replay).length,
+  });
+  return true;
 }
 
 export function archiveProofSnapshot(messages: StoredMessage[]): ArchiveProofSnapshot[] {
   const proof = proofs.get(messages);
-  if (proof?.window.hashAnchor && !matchesCheckpointCovered(messages, proof.snapshot, proof.window)) {
+  if (proof?.window.hashAnchor && !matchesCheckpointCovered(messages, proof, proof.window)) {
     throw new Error("Checkpoint-covered conversation history was changed");
   }
   freezeReplayContent(messages);
@@ -247,19 +273,30 @@ export function archiveProofSnapshotMatches(messages: StoredMessage[], saved: Ar
   return messages.length === saved.length && matches(messages, saved);
 }
 
-export function archiveHashesAreCurrent(messages: StoredMessage[]): boolean {
+function currentProof(messages: StoredMessage[]): Proof | null {
   const proof = proofs.get(messages);
-  return !!proof && messages.length === proof.snapshot.length && matches(messages, proof.snapshot);
+  return proof && messages.length === proof.length && matches(messages, proof.snapshot) ? proof : null;
+}
+
+export function archiveHashesAreCurrent(messages: StoredMessage[]): boolean {
+  return currentProof(messages) !== null;
+}
+
+/** The replay edge of a transcript that is proven to its end; null for any other. */
+export function provenReplayEdge(messages: StoredMessage[]): { historyCount: number; hash: string } | null {
+  const proof = currentProof(messages);
+  const hash = proof?.hashes.get(proof.historyCount);
+  return proof && hash ? { historyCount: proof.historyCount, hash } : null;
 }
 
 /** Carry an already validated proof to a shallow prefix/copy, never changed content. */
 export function inheritArchiveHashProof(from: StoredMessage[], to: StoredMessage[]): void {
   const proof = proofs.get(from);
   if (!proof) return;
-  if (!matches(from, proof.snapshot) || !matches(to, proof.snapshot)) {
-    throw new Error("Cannot inherit a hash proof after transcript changes");
-  }
-  proofs.set(to, { window: proof.window, snapshot: proof.snapshot.slice(0, to.length), hashes: proof.hashes });
+  let same = from.length <= proof.length && to.length <= from.length && matches(from, proof.snapshot);
+  for (let i = 0; same && i < to.length; i++) same = to[i] === from[i];
+  if (!same) throw new Error("Cannot inherit a hash proof after transcript changes");
+  proofs.set(to, { ...proof, length: to.length, historyCount: to.length === proof.length ? proof.historyCount : replayCount(proof.window, proof.snapshot, to.length) });
 }
 
 export function provenArchiveHashes(
@@ -270,12 +307,8 @@ export function provenArchiveHashes(
   const proof = proofs.get(messages);
   const maxCount = Math.max(0, ...counts);
   let through = 0, seen = window.sparse ? window.prefixHistoryCount : 0;
-  while (through < messages.length && seen < maxCount) {
-    const message = messages[through++];
-    if (message.role !== "system" && message.role !== "system_instructions"
-        && message.metadata?.kind !== "context_warning") seen++;
-  }
-  if (!proof || !matches(messages, proof.snapshot, through)) {
+  while (through < messages.length && seen < maxCount) if (replay(messages[through++])) seen++;
+  if (!proof || through > proof.length || !matches(messages, proof.snapshot, through)) {
     throw new Error("Conversation hash proof requires an off-thread refresh");
   }
   const result = new Map<number, string>();
