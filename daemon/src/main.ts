@@ -40,7 +40,7 @@ import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
-import { startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
+import { job, mark, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
 import { connectivity } from "./connectivity";
@@ -325,7 +325,7 @@ async function startDaemon(): Promise<void> {
 
   // Load persisted conversations; app conversations' records first, so hidden ones stay hidden.
   loadAppRegistry();
-  const conversationLoadStats = convStore.loadFromDisk();
+  const conversationLoadStats = job("start: load chat list", () => convStore.loadFromDisk());
   // Once, before any turn resumes: replies a steered-in automated input took over.
   try {
     runOwnerReplyRestampOnce({
@@ -350,7 +350,7 @@ async function startDaemon(): Promise<void> {
     onConversationChanged: (convId) => { broadcastConversationUpdated(server, convId); },
     onComplete: (convId, completion) => { commandHandler?.backgroundTaskComplete(convId, completion); },
   });
-  const adoptedBackgroundTaskCount = backgroundTaskRecovery.start();
+  const adoptedBackgroundTaskCount = job("start: background tasks", () => backgroundTaskRecovery!.start());
   profileMark("background_tasks_recovered", { adoptedCount: adoptedBackgroundTaskCount });
   // Development/source installs can migrate legacy histories off the event loop.
   // Compiled Windows builds may not ship the worker's TypeScript entrypoint;
@@ -377,6 +377,7 @@ async function startDaemon(): Promise<void> {
   profileMark("external_notification_soft_wakes_started", { pendingCount: pendingExternalSoftWakeCount });
   const chronoScheduleCount = await startChronoService({ deferWaitSubscriptions: true });
   profileMark("chrono_started", { scheduleCount: chronoScheduleCount });
+  mark("start: chrono ready");
   recoverPendingTitles(server);
   profileMark("pending_titles_recovered");
 
@@ -398,10 +399,10 @@ async function startDaemon(): Promise<void> {
 
   // Initialize external tools (scan + watch for changes)
   if (!isWindows) {
-    initExternalTools(() => {
+    job("start: external tools", () => initExternalTools(() => {
       // Broadcast updated tool styles to all connected clients
       broadcastToolsAvailable();
-    });
+    }));
     // Claude Code reports Bash calls synchronously; let it style known tools from the first call.
     void warmToolManifestCache([externalToolsDir(), join(repoRoot(), "helper-tools")]).catch((err) => {
       log("warn", `exocortexd: tool manifest warm-up failed: ${err instanceof Error ? err.message : err}`);
@@ -417,6 +418,7 @@ async function startDaemon(): Promise<void> {
   });
 
   // Start stale stream watchdog. Durable scheduling is owned by Chrono.
+  mark("start: watchers");
   startWatchdog();
   // Keep the update status ready for connecting clients and push its changes.
   onDaemonUpdateStatusChange(status => server.broadcastUpdateStatus(status));
@@ -454,7 +456,7 @@ async function startDaemon(): Promise<void> {
   });
   profileMark("claude_code_processes_adopted", { runningTurns: adoptedClaudeCodeTurns.length });
   const requestedRestart = prepareRequestedRestartBoot();
-  const recoveredStreams = recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit]);
+  const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit]));
   if (recoveredStreams.length > 0) {
     console.log(`  replay: scheduled ${recoveredStreams.length} interrupted conversation(s): ${recoveredStreams.join(", ")}`);
     profileMark("interrupted_streams_recovered", { count: recoveredStreams.length });

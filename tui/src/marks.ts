@@ -47,10 +47,8 @@ const MARK_EMOJI_SET = new Set(MARKS.map(m => m.emoji));
  * Matches "🕐 Some title" → "🕐".
  */
 export function getMarkPrefix(title: string): string | null {
-  for (const emoji of MARK_EMOJI_SET) {
-    if (title.startsWith(emoji + " ")) return emoji;
-  }
-  return null;
+  const prefix = title.slice(0, Math.max(0, title.indexOf(" ")));
+  return MARK_EMOJI_SET.has(prefix) ? prefix : null;
 }
 
 /** Get the full Mark object for a title's prefix, or null. */

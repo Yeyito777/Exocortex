@@ -125,7 +125,7 @@ class Tui {
   readonly startedAt = performance.now();
   readonly proc: ReturnType<typeof Bun.spawn>;
   constructor(profile = false) {
-    this.proc = Bun.spawn(["bun", ...(profile ? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "tui/src/main.ts")], {
+    this.proc = Bun.spawn(["bun", ...(profile ? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "tui/src/launch.ts")], {
       cwd: repo, env: { ...env, TERM: "xterm-256color" }, stderr: Bun.file(join(config, "tui.err")),
       terminal: { cols: COLS, rows: ROWS, data: (_t: unknown, data: Uint8Array) => {
         const at = performance.now();
@@ -333,6 +333,7 @@ await group("type", async () => {
 });
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
+  tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
   const agents = await Promise.all(Array.from({ length: 10 }, (_, i) => fresh(`agent ${i}`)));
   const turns = [say(live!, "talk 2500"), ...agents.map(id => say(id, "work 25"))];
   await Promise.all(turns.map(t => t.sent)); await Bun.sleep(1000);

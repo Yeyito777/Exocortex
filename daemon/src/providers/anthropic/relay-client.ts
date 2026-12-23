@@ -19,6 +19,7 @@ import { PassThrough, Writable } from "node:stream";
 import type { SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { LineSplitter } from "../../line-splitter";
+import { job } from "../../freeze-monitor";
 import { log } from "../../log";
 import {
   RELAY_LINE_PREFIX,
@@ -70,9 +71,9 @@ function socketPathFor(id: string): string {
 function startRelayProcess(id: string, startPath: string): ChildProcess {
   const script = join(import.meta.dir, "relay.ts");
   if (process.platform === "linux" && process.env.INVOCATION_ID && process.env.EXOCORTEX_TEST !== "1") {
-    return spawn("systemd-run", ["--user", "--quiet", "--collect", `--unit=exocortex-claude-${id}`, process.execPath, script, startPath], {
+    return job("start command", () => spawn("systemd-run", ["--user", "--quiet", "--collect", `--unit=exocortex-claude-${id}`, process.execPath, script, startPath], {
       stdio: "ignore",
-    });
+    }));
   }
   const child = spawn(process.execPath, [script, startPath], { detached: true, stdio: "ignore" });
   child.unref();
@@ -244,7 +245,7 @@ export class ClaudeRelay extends EventEmitter implements SpawnedProcess {
     }
     this.socket = socket;
     socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => this.read(chunk));
+    socket.on("data", (chunk: string) => job("Claude Code output", () => this.read(chunk)));
     socket.on("error", () => { /* close follows */ });
     socket.on("close", () => {
       if (this.socket === socket) this.fail("The Claude Code relay closed unexpectedly.");
