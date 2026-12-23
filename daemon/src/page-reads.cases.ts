@@ -149,11 +149,11 @@ test("the newest page does not wait for the older one, which is of the same snap
   expect(readHere.mock.calls.length).toBe(0);
 });
 
-test("a client that opens a chat and then asks for the sidebar gets the pong, the chat, the sidebar", async () => {
+test("a client that opens a chat and then asks for the sidebar gets the pong, the chat, the page before, the sidebar", async () => {
   const { send, events } = client();
   await Promise.all([send(open()), send({ type: "ping" })]);
   const types = events.map(event => event.type);
-  expect(types.slice(0, 2)).toEqual(["pong", "conversation_loaded"]);
+  expect(types.slice(0, 3)).toEqual(["pong", "conversation_loaded", "conversation_history_loaded"]);
   expect(types).toContain("conversations_list");
 });
 

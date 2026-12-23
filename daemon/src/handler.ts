@@ -2142,7 +2142,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // warm-up let the turn be admitted first, under the old model. A command
   // waits only behind an earlier one that is still warming.
   const startingConversationCommands = new Map<string, Promise<void>>();
-  /** Per client, the opens and older pages asked for whose (first) page has not been sent. */
+  /** Per client, the opens and older pages asked for that are not answered yet. */
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
@@ -2159,13 +2159,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
     const readsPages = cmd.type === "load_conversation" || cmd.type === "load_conversation_history";
-    let pageSent: (() => void) | undefined;
+    let answered: (() => void) | undefined;
     if (readsPages) {
       const { promise, resolve } = Promise.withResolvers<void>();
       let underWay = pagesUnderWay.get(client);
       if (!underWay) pagesUnderWay.set(client, underWay = new Set());
       underWay.add(promise);
-      pageSent = () => { underWay.delete(promise); resolve(); };
+      answered = () => { underWay.delete(promise); resolve(); };
     }
     let markStarted: (() => void) | undefined;
     if (convId !== null && (earlier || warms || readsPages || waitsForSave())) {
@@ -2207,7 +2207,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         ...("convId" in cmd && typeof cmd.convId === "string" ? { convId: cmd.convId } : {}),
         message: `Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`,
       });
-      pageSent?.();
+      answered?.();
       return;
     } finally {
       // Waiters resume in a microtask, after this command's synchronous body.
@@ -4551,7 +4551,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Of the same snapshot as the loaded page, so it ends where that begins.
         let backfillPage: ConversationHistoryLoadedEvent | null = null;
         if (backfill && loaded.olderCursor) {
-          pageSent?.();
           const answer = read?.used ? await read.stored?.older : null;
           if (client.socket?.destroyed) return;
           const sent = backfillPage = sendCompactConversationHistory(
@@ -5170,7 +5169,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         message:`Could not load verified archive chunk: ${error.message}`,
       });
     } finally {
-      pageSent?.();
+      answered?.();
       markStarted?.();
     }
   };
