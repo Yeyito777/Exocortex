@@ -100,8 +100,8 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
 
   const pathOf = (convId: string) => join(deps.workspacesDir(), convId, SCRATCHPAD_FILE);
 
-  /** Stat the file; read it only when that changed. `notify` false fills the index without telling anyone. */
-  const update = async (convId: string, notify: boolean): Promise<void> => {
+  /** Stat the file; read it only when that changed. */
+  const update = async (convId: string): Promise<void> => {
     const path = pathOf(convId);
     const signature = await fileSignature(path);
     const known = entries.get(convId);
@@ -113,7 +113,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
       entries.delete(convId);
       if (signature === "missing") empty.delete(convId);
       else empty.set(convId, signature);
-      if (entry && notify) deps.onChange(convId, null);
+      if (entry) deps.onChange(convId, null);
       return;
     }
     empty.delete(convId);
@@ -123,12 +123,12 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
     }
     const next = { signature, content, hash: scratchpadHash(content) };
     entries.set(convId, next);
-    if (notify) deps.onChange(convId, { content, hash: next.hash });
+    deps.onChange(convId, { content, hash: next.hash });
   };
 
   /** Checks under way. One at a time per conversation, so an older answer never replaces a newer one. */
   const checks = new Map<string, { again: boolean; done: Promise<void> }>();
-  const check = (convId: string, notify = true): Promise<void> => {
+  const check = (convId: string): Promise<void> => {
     const running = checks.get(convId);
     if (running) {
       running.again = true;
@@ -140,7 +140,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
       try {
         do {
           state.again = false;
-          await update(convId, notify);
+          await update(convId);
         } while (state.again && !stopped);
       } catch (error) {
         log("debug", `scratchpad: check failed for ${convId}: ${error instanceof Error ? error.message : error}`);
@@ -152,7 +152,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
   };
 
   /** Every workspace's file; conversations whose workspace is gone lose theirs. */
-  const sweep = async (notify: boolean): Promise<void> => {
+  const sweep = async (): Promise<void> => {
     if (sweeping) return;
     sweeping = true;
     try {
@@ -163,7 +163,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
       const waiting = [...entries.keys(), ...empty.keys()].filter(convId => !present.has(convId));
       for (const convId of ids) if (!convId.startsWith(".")) waiting.push(convId);
       const next = async () => {
-        for (let convId = waiting.pop(); convId !== undefined && !stopped; convId = waiting.pop()) await check(convId, notify);
+        for (let convId = waiting.pop(); convId !== undefined && !stopped; convId = waiting.pop()) await check(convId);
       };
       await Promise.all(Array.from({ length: SWEEP_PARALLEL }, next));
     } finally {
@@ -208,14 +208,14 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
   };
 
   return {
-    /** Fill the index from every workspace without telling anyone, then keep it current. Resolves once it is filled. */
-    async start(): Promise<void> {
-      await sweep(false);
-      if (stopped) return;
+    /** Fill the index from every workspace, telling each scratchpad as it is found, and keep it current. Resolves once it is filled. */
+    start(): Promise<void> {
+      const filled = sweep();
       pollTimer = setInterval(poll, timing.pollMs);
-      sweepTimer = setInterval(() => void sweep(true), timing.sweepMs);
+      sweepTimer = setInterval(() => void sweep(), timing.sweepMs);
       (pollTimer as { unref?: () => void }).unref?.();
       (sweepTimer as { unref?: () => void }).unref?.();
+      return filled;
     },
     stop(): void {
       stopped = true;
@@ -241,7 +241,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
       return [...entries.keys()];
     },
     /** Check one conversation's file now; resolves once a change was told. */
-    check: (convId: string): Promise<void> => check(convId),
+    check,
     /** A client follows the conversation: watch its file closely until the last one leaves. */
     watch(convId: string): void {
       let entry = watched.get(convId);

@@ -13,6 +13,7 @@
  * cache (`attachments/previews/`), so a daemon restart does not redo them.
  */
 
+import { runCommand } from "./commands";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -75,28 +76,13 @@ async function withMagickSlot<T>(fn: () => Promise<T>): Promise<T> {
 /** Run `magick <args>` with `input` on stdin; resolves with stdout. */
 export function runMagick(args: string[], input: Uint8Array): Promise<Buffer> {
   return withMagickSlot(async () => {
-    let proc: ReturnType<typeof Bun.spawn>;
-    try {
-      // One thread: more save no time on images this size, and wait for each other on a busy machine.
-      proc = job("start magick", () => Bun.spawn(["magick", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, MAGICK_THREAD_LIMIT: "1" } }));
-    } catch (error) {
+    // One thread: more save no time on images this size, and wait for each other on a busy machine.
+    const env = { ...process.env, MAGICK_THREAD_LIMIT: "1" };
+    const result = await runCommand(["magick", ...args], { env, stdin: input, timeoutMs: MAGICK_TIMEOUT_MS, killSignal: "SIGKILL" }).catch(error => {
       throw new Error(`ImageMagick is required to process images: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const timer = setTimeout(() => proc.kill("SIGKILL"), MAGICK_TIMEOUT_MS);
-    try {
-      const stdin = proc.stdin as import("bun").FileSink;
-      stdin.write(input);
-      await stdin.end();
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer(),
-        new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-        proc.exited,
-      ]);
-      if (exitCode !== 0) throw new Error(stderr.trim().split("\n")[0] || `ImageMagick exited with code ${exitCode}`);
-      return Buffer.from(stdout);
-    } finally {
-      clearTimeout(timer);
-    }
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim().split("\n")[0] || `ImageMagick exited with code ${result.exitCode}`);
+    return result.stdout;
   });
 }
 

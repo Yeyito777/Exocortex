@@ -6,6 +6,7 @@
  * an API key that happens to be present in the daemon environment.
  */
 
+import { runCommand } from "../../commands";
 import { job } from "../../freeze-monitor";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync } from "fs";
@@ -159,41 +160,18 @@ export async function runClaudeCommand(
   args: readonly string[],
   options: { signal?: AbortSignal; cwd?: string; account?: string } = {},
 ): Promise<ClaudeCommandResult> {
-  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  if (options.signal?.aborted) throw createAbortError();
   try {
-    proc = job("start claude", () => Bun.spawn([CLAUDE_BINARY, ...args], {
+    const { stdout, stderr, exitCode } = await runCommand([CLAUDE_BINARY, ...args], {
       cwd: options.cwd ?? process.cwd(),
       env: { ...claudeSubscriptionEnv(), ...claudeAccountEnv(options.account) },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    }));
+      signal: options.signal,
+    });
+    if (options.signal?.aborted) throw createAbortError();
+    return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
   } catch (error) {
     if (isLikelyCommandMissing(error)) throw new AuthError(commandMissingMessage());
     throw error;
-  }
-
-  const onAbort = () => {
-    try { proc.kill(); } catch { /* best-effort */ }
-  };
-  if (options.signal) {
-    if (options.signal.aborted) {
-      onAbort();
-      throw createAbortError();
-    }
-    options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (options.signal?.aborted) throw createAbortError();
-    return { stdout, stderr, exitCode };
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 

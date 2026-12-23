@@ -10,7 +10,7 @@
  * nothing of video still show a picture of it.
  */
 
-import { job } from "./freeze-monitor";
+import { runCommand } from "./commands";
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -110,24 +110,11 @@ function readHead(path: string, length: number): Buffer {
 }
 
 async function run(command: string[], timeoutMs: number, what: string): Promise<Buffer> {
-  let proc: ReturnType<typeof Bun.spawn>;
-  try {
-    proc = job(`start ${basename(command[0]!)}`, () => Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
-  } catch (error) {
+  const { stdout, stderr, exitCode } = await runCommand(command, { timeoutMs, killSignal: "SIGKILL" }).catch(error => {
     throw new Error(`${what} needs ${command[0]} (ffmpeg): ${error instanceof Error ? error.message : String(error)}`);
-  }
-  const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer(),
-      new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-      proc.exited,
-    ]);
-    if (exitCode !== 0) throw new Error(`${what} failed: ${stderr.trim().split("\n").at(-1) || `${command[0]} exited with code ${exitCode}`}`);
-    return Buffer.from(stdout);
-  } finally {
-    clearTimeout(timer);
-  }
+  });
+  if (exitCode !== 0) throw new Error(`${what} failed: ${stderr.toString().trim().split("\n").at(-1) || `${command[0]} exited with code ${exitCode}`}`);
+  return stdout;
 }
 
 /** Whether ffprobe and ffmpeg can be started on this host. */
