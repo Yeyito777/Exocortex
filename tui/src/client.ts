@@ -98,8 +98,10 @@ interface ActiveSshConnection {
   finished: boolean;
 }
 
-/** A link that answers does so well within this, a loaded daemon included. */
+/** A link that answers mostly does so well within this. */
 const LINK_CHECK_MS = 2_500;
+/** Silent that long, it is asked again and given this many times as long: a busy daemon can freeze for 1-3 s on a healthy link. */
+const LINK_RECHECK_FACTOR = 2;
 
 export interface DaemonClientTransportOptions {
   spawnSshProcess?: SpawnSshProcess;
@@ -149,7 +151,7 @@ export class DaemonClient {
   private readonly historyCache = new HistoryCache();
   private queueImages = new Map<string, string[]>();
   private queueResyncSettlements: Set<string> | null = null;
-  private readonly sidebarCache = new SidebarCache();
+  private readonly sidebarCache = new SidebarCache(alias => `${viewCacheDir(alias)}.sidebar`);
   /** The local daemon's opened conversations, in memory. */
   private readonly localViewCache = new ViewCache(new ViewCacheStore(null), undefined, undefined, false);
   /** Opened conversations kept on disk, per SSH alias (see viewcache.ts). */
@@ -270,6 +272,7 @@ export class DaemonClient {
   /** On exit: copies kept current by pushes are written lazily; write them now. */
   flushViewCaches(): void {
     for (const cache of this.viewCaches.values()) cache.store.flushSync();
+    this.sidebarCache.flushSync();
   }
 
   /** What the view caches need to know about the screen (see ViewCacheContext). */
@@ -351,12 +354,13 @@ export class DaemonClient {
 
   /**
    * Capabilities written ahead of the probe ping that requests the bootstrap,
-   * with a digest of the sidebar already held for this host. The client host
+   * with a digest of the sidebar held for this host, from this process or the
+   * last; the view asks for what it draws first unless it is there. The client host
    * is attached only once the connection is adopted.
    */
   private probeCapabilities(alias: string): Command {
+    const sidebarView = this.sidebarCache.holds(alias) ? null : this.sidebarViewHint?.(alias);
     const sidebarDigest = this.sidebarCache.beginSync(alias);
-    const sidebarView = sidebarDigest ? null : this.sidebarViewHint?.(alias);
     return {
       type: "client_capabilities",
       capabilities: CLIENT_CAPABILITIES,
@@ -593,6 +597,7 @@ export class DaemonClient {
         this.activeSshConnection = null;
         // Not the local socket a route switch closes: its probe's open is still on the way.
         if (this.sshAlias) this.viewCaches.get(this.sshAlias)?.disconnected();
+        this.sidebarCache.save();
       }
       this.buffer = "";
       this.decoder = new StringDecoder("utf8");
@@ -775,23 +780,27 @@ export class DaemonClient {
 
   /**
    * This machine slept, so the SSH connection may be dead without anyone
-   * knowing until its keepalive gives up (up to 45 s). Ask for a sign of life;
-   * without one the connection is dropped, its shared master too, and the
-   * ordinary reconnect makes a fresh one.
+   * knowing until its keepalive gives up (up to 45 s). Ask for a sign of life,
+   * twice; without one the connection is dropped, its shared master too, and
+   * the ordinary reconnect makes a fresh one.
    */
   checkLink(timeoutMs = LINK_CHECK_MS): void {
     const { socket, sshAlias } = this;
     if (!sshAlias || !socket || !this._connected || this.linkCheckTimer) return;
     this.heardSinceCheck = false;
-    this.linkCheckTimer = setTimeout(() => {
-      this.linkCheckTimer = null;
-      if (this.heardSinceCheck || this.socket !== socket) return;
+    const ask = (waitMs: number, silent: () => void) => {
+      this.linkCheckTimer = setTimeout(() => {
+        this.linkCheckTimer = null;
+        if (!this.heardSinceCheck && this.socket === socket) silent();
+      }, waitMs);
+      this.linkCheckTimer.unref?.();
+      void this.requestUpdateStatus(waitMs);
+    };
+    ask(timeoutMs, () => ask(timeoutMs * LINK_RECHECK_FACTOR, () => {
       log("info", `ssh transport: no answer from ${sshAlias} after waking; reconnecting`);
       this.dropSshMaster?.(sshAlias);
       socket.destroy();
-    }, timeoutMs);
-    this.linkCheckTimer.unref?.();
-    void this.requestUpdateStatus(timeoutMs);
+    }));
   }
 
   private clearUpdateRequests(): void {
@@ -1734,11 +1743,11 @@ export class DaemonClient {
 
   private onDataNow(data: Buffer | string): void {
     this.heardSinceCheck = true;
-    // The existing prefix was completely scanned on the preceding callback.
-    // Resume at its old end instead of rescanning a growing multi-megabyte JSON
-    // event on every socket chunk (quadratic work for large payloads).
-    let newlineSearchFrom = this.buffer.length;
-    this.buffer += typeof data === "string" ? data : this.decoder.write(data);
+    const text = typeof data === "string" ? data : this.decoder.write(data);
+    this.buffer += text;
+    // Searching `buffer` would copy it together again on every chunk of a multi-megabyte event.
+    if (!text.includes("\n")) return;
+    let newlineSearchFrom = this.buffer.length - text.length;
 
     let idx: number;
     while ((idx = this.buffer.indexOf("\n", newlineSearchFrom)) !== -1) {

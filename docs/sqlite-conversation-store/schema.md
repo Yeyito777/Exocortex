@@ -2,7 +2,7 @@
 
 Canonical database: `<dataDir>/exocortex.sqlite3`
 
-Current schema version: **10**
+Current schema version: **16**
 
 ## Lifecycle tables
 
@@ -67,9 +67,22 @@ message prefixes before use.
 ## Transactional derived tables
 
 - `display_entries(conversation_id, pinned, entry_index, user_index, type,
-  payload_json)` — compact page-addressable display rows, rebuilt only from an
-  affected user-turn suffix on append and fully rebuilt after destructive edits.
-  Tool output is omitted. Old image base64 is stripped at query time.
+  payload_json)` — compact page-addressable display rows. An append adds only
+  what is new to the open entry; the affected user-turn suffix is rebuilt when the
+  new messages may change an earlier entry, and everything after destructive
+  edits. Tool output is omitted, and so are pasted images' bytes, which reads take
+  from `message_blobs`.
+- `display_parts(conversation_id, pinned, entry_index, part, first_block,
+  fold_hash, full_hash, fold_json, full_json)` — the blocks of assistant entries
+  over 32 KB, cut between tool rounds into parts of about that size (schema v16,
+  `display-parts.ts`). Their `display_entries` row keeps only the head and the
+  number of blocks. Each part holds its blocks twice, folded as a folded client
+  gets them and whole, so an open reads no tool input it leaves out and an append
+  rewrites the last part, not the turn. It has row ids, unlike `display_entries`:
+  finding a row of a table without them reads whole every row the search passes.
+- `display_splits_pending(conversation_id)` — conversations that may still hold
+  long entries stored whole before v16. A background pass (`display-splitting.ts`)
+  splits them, newest first: a worker reads, the daemon's connection stores.
 - `tool_outputs(conversation_id, message_sequence, ordinal, tool_call_id, output,
   is_error)` — direct deferred tool-result identity lookup. As of schema v5 its
   legacy `output` column is intentionally empty; payload bytes are not duplicated.
@@ -154,9 +167,30 @@ publishing it.
 5. Removal of duplicate tool-output payload bytes from the direct lookup table.
 6. Separate message payload rows for tool results and image base64.
 
+Migrations 7 to 15 are described where they are made, in
+`SqliteConversationStore`'s `migrate`.
+
+16. Long display entries in parts, with folded copies. The migration only creates
+    the two tables and lists the conversations; the background pass does the rest
+    while the daemon runs, and a stop at any point loses nothing.
+
 Each migration is transactional. Startup rejects a database whose highest version
 is newer than the binary and leaves both SQLite and legacy JSON data untouched on
 failure.
+
+### Going back from v16
+
+Messages are the same in v15 and v16; only the display tables differ. With the
+daemon stopped, and with a checkout that knows v16:
+
+```bash
+bun scripts/dev/sqlite-store-admin.ts backup /path/before-downgrade.sqlite3
+bun scripts/dev/sqlite-store-admin.ts downgrade-to-15 --daemon-stopped
+```
+
+It writes every display entry whole again, drops `display_parts` and
+`display_splits_pending`, and removes migration 16's row; an older daemon then
+opens the store. Stopped halfway it is still a v16 store, and can be run again.
 
 ## Inspection
 

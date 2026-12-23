@@ -33,7 +33,7 @@ function admissionKey(send: DirectSend): string {
 }
 
 function alreadySent(send: DirectSend): boolean {
-  return convStore.hasMessageMetadata(send.convId, { startedAt: send.startedAt }, "user", send.startedAt);
+  return convStore.hasMessageMetadata(send.convId, { startedAt: send.startedAt }, { since: send.startedAt });
 }
 
 function ack(server: DaemonServer, client: ConnectedClient, send: DirectSend): void {

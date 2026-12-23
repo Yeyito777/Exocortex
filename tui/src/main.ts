@@ -56,7 +56,8 @@ import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } fr
 import { expandMacros, macroEnvironmentForState } from "./macros";
 import { applyInlineCommands, type InlineCommandApplication } from "./inlineeffort";
 import { resolveSlashShorthands } from "./slashsearch";
-import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, render, invalidateHistoryRenderCache } from "./render";
+import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
+import { render } from "./render";
 import { getViewStart, preserveViewportAcrossResize } from "./chatscroll";
 import { holdFrames, invalidateFrame, releaseFrames, scrollRegionsEnabled } from "./frame";
 import {
@@ -137,7 +138,7 @@ import { applyTuiStartingState, availableStartingConversationId, applyRouteViewS
 import { closeBtwSession, startBtwSession } from "./btw/controller";
 import { createSidebarState } from "./sidebar/state";
 import { DONE_FOLDER_NAME } from "./sidebar/doneaction";
-import { addOptimisticConversation, focusConversationById, rememberEnteredConversation } from "./sidebar";
+import { addOptimisticConversation, focusConversationById, rememberEnteredConversation, sidebarConversationsOnScreen } from "./sidebar";
 import { newConversationFolderId } from "./sidebar/tree";
 import { formatConnectionLostNotice } from "./events/notices";
 import { RemotePathCompletionController } from "./remote-path-completion";
@@ -2772,6 +2773,7 @@ async function main(): Promise<void> {
       const summary = state.sidebar.conversations.find(conversation => conversation.id === convId);
       return summary ? { streaming: summary.streaming } : null;
     },
+    onScreen: () => state.sidebar.open ? sidebarConversationsOnScreen(state.rows, state.sidebar) : [],
     // After the answer being parsed: the open's own answer may be right behind it.
     prefetched: convId => queueMicrotask(() => paintPrefetchedCopy(convId)),
   }));

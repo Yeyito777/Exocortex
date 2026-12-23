@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { render, invalidateHistoryRenderCache } from "./render";
+import { invalidateHistoryRenderCache } from "./historylayout";
+import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
 import { invalidateFrame } from "./frame";
 import { TerminalScreen } from "./testhelpers/terminalscreen";

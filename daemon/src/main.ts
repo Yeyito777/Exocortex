@@ -31,7 +31,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, stopBackgroundCheckpoints } from "./persistence";
+import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startDisplaySplitting, stopBackgroundCheckpoints } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
@@ -331,7 +331,7 @@ async function startDaemon(): Promise<void> {
     runOwnerReplyRestampOnce({
       candidates: () => convStore.listAllSummaries()
         .filter(summary => summary.updatedAt >= OWNER_CHAT_SINCE && !summary.parentConversationId && ownerChatShape(summary.id))
-        .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, "assistant"))
+        .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, { role: "assistant" }))
         .map(summary => summary.id),
       load: id => convStore.get(id),
       save: id => { convStore.markDirty(id, "messages"); convStore.flush(id); },
@@ -341,6 +341,7 @@ async function startDaemon(): Promise<void> {
   }
   convStore.requireAsyncConversationLoading();
   startBackgroundCheckpoints();
+  setTimeout(startDisplaySplitting, 10_000).unref?.();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);
@@ -366,7 +367,7 @@ async function startDaemon(): Promise<void> {
   // removing its queue copy, the transcript's durable queueEntryId wins.
   const deliveredQueueIds = new Set<string>();
   for (const queued of convStore.listQueuedMessages()) {
-    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id }, undefined, queued.createdAt)) {
+    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id }, { since: queued.createdAt })) {
       deliveredQueueIds.add(queued.id);
     }
   }

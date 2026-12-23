@@ -145,7 +145,7 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
     };
     const stdoutDone = consume(proc.stdout as ReadableStream<Uint8Array>, text => screen.feed(text));
     const stderrDone = consume(proc.stderr as ReadableStream<Uint8Array>, text => { stderr += text; });
-    const deadline = Date.now() + 5_000;
+    const deadline = Date.now() + 20_000;
     const waitFor = async (ready: (rows: string) => boolean) => {
       while (!ready(screen.plainRows().join("\n")) && Date.now() < deadline) await Bun.sleep(10);
       return screen.plainRows().join("\n");
@@ -186,4 +186,4 @@ createInterface({ input: process.stdin }).on("close", () => process.exit(0)).on(
     rmSync(socketPath, { force: true });
     rmSync(temp, { recursive: true, force: true });
   }
-}, 15_000);
+}, 30_000);

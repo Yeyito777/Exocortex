@@ -41,8 +41,8 @@ test("sparse cached metadata dedupe and streaming boundaries retain absolute dur
   const id = seed();
   const loaded = (await convStore.getAsync(id))!;
   expect(loaded.messages).toHaveLength(3);
-  expect(convStore.hasMessageMetadata(id, { queueEntryId: "archived-queue" }, "user")).toBe(true);
-  expect(convStore.hasMessageMetadata(id, { queueEntryId: "absent" }, "user")).toBe(false);
+  expect(convStore.hasMessageMetadata(id, { queueEntryId: "archived-queue" })).toBe(true);
+  expect(convStore.hasMessageMetadata(id, { queueEntryId: "absent" })).toBe(false);
   const outcome = await send(id, "after sparse load", async () => {
     expect(convStore.getStreamingCommittedMessageCount(id)).toBe(persistence.load(id)!.messages.length);
     return response("after sparse response");

@@ -21,6 +21,7 @@ function usage(): never {
   sqlite-store-admin.ts [--database PATH] search QUERY [LIMIT]
   sqlite-store-admin.ts [--database PATH] backup DESTINATION.sqlite3
   sqlite-store-admin.ts [--database PATH] restore-to-new SOURCE.sqlite3 DESTINATION.sqlite3
+  sqlite-store-admin.ts [--database PATH] downgrade-to-15 --daemon-stopped
   sqlite-store-admin.ts [--database PATH] export-one CONVERSATION_ID DESTINATION.json
   sqlite-store-admin.ts [--database PATH] export-all DESTINATION_DIRECTORY
 
@@ -79,6 +80,11 @@ try {
     case "restore-to-new": {
       if (rest.length !== 2) usage();
       console.log(JSON.stringify({ path: store.restoreToNewFile(rest[0], rest[1]) }, null, 2));
+      break;
+    }
+    case "downgrade-to-15": {
+      if (rest[0] !== "--daemon-stopped") throw new Error("Stop the daemon and take a backup first, then pass --daemon-stopped");
+      console.log(JSON.stringify({ schemaVersion: 15, rewrittenEntries: store.downgradeDisplayToV15() }, null, 2));
       break;
     }
     case "export-one": {

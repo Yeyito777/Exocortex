@@ -20,7 +20,6 @@ import { chatNewBelowRow } from "./chatnewbelow";
 import { smoothScrollerFor, type ScrollRect } from "./smoothscroll";
 import {
   applyChatConversationScroll,
-  hasReadyConversationScrollRestore,
   isConversationScrollRestoreWaitingForInitialBackfill,
 } from "./conversationscroll";
 import { renderTopbar } from "./topbar";
@@ -28,8 +27,9 @@ import { renderSidebar, renderSidebarActionMenu, sidebarActionMenuAnchorRow, SID
 import { createSidebarState } from "./sidebar/state";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
 import { renderPromptSeparator } from "./chatreply";
+import { hasDeferredHistoryRenderWork, layoutHistory } from "./historylayout";
 import { getSidebarSearchBarViewport } from "./sidebarsearch";
-import { buildMessageLines, dayDivider, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { dayDivider, type BuildMessageLinesResult, type MessageBound, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { PROMPT_PREFIX_WIDTH } from "./promptline";
 import { show_cursor, hide_cursor, cursor_block, cursor_underline, cursor_bar, applyLineBg } from "./terminal";
@@ -81,10 +81,7 @@ import {
   scrollRegionsEnabled,
 } from "./frame";
 import { pinBottomRelativeScrollOffset } from "./viewportscroll";
-import { localDayKey } from "./metadata";
-import { durableSleepMetadataFrame } from "./durable-sleep-metadata";
-import { liveChronoFrame } from "./chronocalls";
-import { inlineImageCellSize, inlineImageGeneration, inlineImageMode, inlineImagesActive } from "./inlineimages";
+import { inlineImageCellSize, inlineImageMode, inlineImagesActive } from "./inlineimages";
 import { renderAccountsScreen } from "./accountsscreen";
 import { renderResourcesPanel } from "./resourcespanel";
 import { prefetchViewerImage, renderImageModal } from "./imagemodal";
@@ -97,301 +94,9 @@ import {
   syncHistoryImages,
   type ScreenRect,
 } from "./historyimages";
-import { mathImageGeneration, mathImagesActive } from "./mathimages";
+import { mathImagesActive } from "./mathimages";
 
-interface HistoryRenderCacheEntry {
-  width: number;
-  convId: string | null;
-  messagesRef: RenderState["messages"];
-  messageCount: number;
-  queuedMessagesRef: RenderState["queuedMessages"];
-  failedSendsRef: RenderState["failedSends"];
-  queuedMessageCount: number;
-  deliveringQueueCount: number;
-  streamingTailRef: RenderState["streamingTailMessages"];
-  streamingTailCount: number;
-  voiceMessageRef: RenderState["voiceMessage"];
-  voiceMessageFrameIndex: number | null;
-  voiceMessagePhase: string | null;
-  historyLoadingFrame: number | null;
-  conversationLoadingFrame: number | null;
-  durableSleepMetadataFrame: number | null;
-  liveChronoFrame: string;
-  showToolOutput: boolean;
-  showTurnWork: boolean;
-  chatView: boolean;
-  showDiagnostics: boolean;
-  clock: RenderState["clock"];
-  /** Finish times say "yesterday"/dates relative to the local day. */
-  metadataDay: string;
-  olderHistoryUnloaded: boolean;
-  toolRegistryRef: RenderState["toolRegistry"];
-  externalToolStylesRef: RenderState["externalToolStyles"];
-  themeName: string;
-  terminalRows: number;
-  imageGeneration: number;
-  mathImageGeneration: number;
-  result: BuildMessageLinesResult;
-}
-
-const historyRenderCache = new WeakMap<RenderState, HistoryRenderCacheEntry>();
-const DEFERRED_HISTORY_FALLBACK_MESSAGE_BATCH = 8;
-/** First paint includes the visible viewport plus one viewport of scrollback. */
-const DEFERRED_HISTORY_TARGET_VIEWPORTS = 2;
 const AUTOCOMPLETE_MAX_VISIBLE_ROWS = 10;
-const HISTORY_LOADING_FRAME_INTERVAL_MS = 80;
-
-function historyLoadingFrame(state: RenderState, result: BuildMessageLinesResult): number | null {
-  if (!state.historyLoadingOlder) return null;
-  const now = Date.now();
-  // Reuse a readable chat during silent paging. Navigation must break that
-  // cache immediately, even within the same spinner frame.
-  const onlySpinner = result.lines.length === 1 && result.lineAnchors[0]?.segment === "history_loading";
-  if (result.lines.length > 0 && !onlySpinner && !showOlderHistoryProgress(state, now)) return null;
-  return Math.max(0, Math.floor((now - (state.historyLoadingStartedAt ?? now)) / HISTORY_LOADING_FRAME_INTERVAL_MS));
-}
-
-function conversationLoadingFrame(state: RenderState): number | null {
-  if (!isActiveConversationLoading(state)) return null;
-  return Math.max(0, Math.floor((Date.now() - state.conversationLoading!.startedAt) / HISTORY_LOADING_FRAME_INTERVAL_MS));
-}
-
-function canReuseHistoryRender(
-  cached: HistoryRenderCacheEntry,
-  state: RenderState,
-  width: number,
-  currentDurableSleepMetadataFrame: number | null,
-): boolean {
-  return cached.width === width
-    && cached.convId === state.convId
-    && cached.messagesRef === state.messages
-    && cached.messageCount === state.messages.length
-    && cached.queuedMessagesRef === state.queuedMessages
-    && cached.queuedMessageCount === state.queuedMessages.length
-    && cached.failedSendsRef === state.failedSends
-    && cached.deliveringQueueCount === state.deliveringQueueIds.size
-    && cached.streamingTailRef === state.streamingTailMessages
-    && cached.streamingTailCount === state.streamingTailMessages.length
-    && cached.voiceMessageRef === state.voiceMessage
-    && cached.voiceMessageFrameIndex === (state.voiceMessage?.frameIndex ?? null)
-    && cached.voiceMessagePhase === (state.voiceMessage?.phase ?? null)
-    && cached.historyLoadingFrame === historyLoadingFrame(state, cached.result)
-    && cached.conversationLoadingFrame === conversationLoadingFrame(state)
-    && cached.durableSleepMetadataFrame === currentDurableSleepMetadataFrame
-    && cached.liveChronoFrame === liveChronoFrame(state)
-    && cached.showToolOutput === state.showToolOutput
-    && cached.showTurnWork === state.showTurnWork
-    && cached.chatView === chatViewActive(state)
-    && cached.showDiagnostics === state.showDiagnostics
-    && cached.clock === state.clock
-    && cached.metadataDay === localDayKey(Date.now())
-    && cached.olderHistoryUnloaded === olderHistoryUnloaded(state)
-    && cached.toolRegistryRef === state.toolRegistry
-    && cached.externalToolStylesRef === state.externalToolStyles
-    && cached.themeName === theme.name
-    && cached.terminalRows === state.rows
-    && cached.imageGeneration === inlineImageGeneration()
-    && cached.mathImageGeneration === mathImageGeneration();
-}
-
-function shouldForceFullHistoryRender(state: RenderState): boolean {
-  const restore = state.conversationScroll.pendingRestore;
-  // A remembered bottom is width/history independent. It can be restored from
-  // the viewport-sized suffix; wrapping all fifteen buffered turns buys nothing.
-  const restoreNeedsFullHistory = hasReadyConversationScrollRestore(state)
-    && !(restore?.mode === "percentage" && restore.percentage === 1);
-  return restoreNeedsFullHistory
-    || state.scrollOffset > 0
-    || state.showToolOutput
-    || state.search?.barOpen === true
-    || (state.panelFocus === "chat" && state.chatFocus === "history");
-}
-
-function canUseDeferredHistoryRender(state: RenderState, width: number): boolean {
-  return !shouldForceFullHistoryRender(state)
-    && state.convId !== null
-    && state.messages.length > 0
-    && width > 0;
-}
-
-/**
- * Find the start of the complete user turn immediately before `beforeIndex`.
- * Synthetic/test histories without user messages retain the old bounded message
- * batching behavior so progressive rendering still makes forward progress.
- */
-function previousHistoryTurnStart(state: RenderState, beforeIndex: number): number {
-  const safeBeforeIndex = Math.max(0, Math.min(beforeIndex, state.messages.length));
-  for (let index = safeBeforeIndex - 1; index >= 0; index--) {
-    if (state.messages[index]?.role === "user") return index;
-  }
-  return Math.max(0, safeBeforeIndex - DEFERRED_HISTORY_FALLBACK_MESSAGE_BATCH);
-}
-
-function buildDeferredHistorySuffix(
-  state: RenderState,
-  width: number,
-  targetLines: number,
-): BuildMessageLinesResult {
-  // Start with one complete newest turn, then add older turns only until the
-  // suffix fills the visible viewport and its scrollback buffer. Turn sizes vary
-  // wildly (a single tool-heavy turn can be hundreds of terminal rows), so fixed
-  // message/turn counts either leave the screen sparse or do excessive work.
-  let startMessageIndex = previousHistoryTurnStart(state, state.messages.length);
-  let result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
-
-  // A cached Chat page can also open under Ctrl+O. Until the missing
-  // replies arrive, hundreds of compact turns may contribute no rows in
-  // either view. Doubling the batch avoids rebuilding every suffix.
-  const growBatch = chatViewActive(state) || (state.showAllMessages && !state.showTurnWork);
-  let batch = 1;
-  while (startMessageIndex > 0 && result.lines.length < targetLines) {
-    let nextStartMessageIndex = startMessageIndex;
-    for (let i = 0; i < batch && nextStartMessageIndex > 0; i++) {
-      nextStartMessageIndex = previousHistoryTurnStart(state, nextStartMessageIndex);
-    }
-    if (growBatch) batch *= 2;
-    if (nextStartMessageIndex === startMessageIndex) break;
-    startMessageIndex = nextStartMessageIndex;
-    result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
-  }
-
-  state.deferredHistoryRender = {
-    convId: state.convId,
-    width,
-    startMessageIndex,
-    generation: (state.deferredHistoryRender?.generation ?? 0) + 1,
-    complete: startMessageIndex === 0,
-  };
-
-  return result;
-}
-
-/**
- * A full build has every loaded row, so there is nothing left to defer at this
- * width. Clearing the state instead restarted the progressive suffix after
- * every streamed turn or scrolled-up frame, walking the whole loaded history
- * back one turn per tick (seconds of CPU in a long conversation).
- */
-function markHistoryRenderComplete(state: RenderState, width: number): void {
-  const deferred = state.deferredHistoryRender;
-  if (deferred?.complete && deferred.convId === state.convId && deferred.width === width) return;
-  state.deferredHistoryRender = {
-    convId: state.convId,
-    width,
-    startMessageIndex: 0,
-    generation: (deferred?.generation ?? 0) + 1,
-    complete: true,
-  };
-}
-
-function getHistoryRender(
-  state: RenderState,
-  width: number,
-  targetLines: number,
-): BuildMessageLinesResult {
-  // A streaming frame is never reused whole, but a chat opened while it
-  // streams still starts with the suffix that fills the screen.
-  if (state.pendingAI) historyRenderCache.delete(state);
-
-  const currentDurableSleepMetadataFrame = durableSleepMetadataFrame(state);
-  const cached = historyRenderCache.get(state);
-  if (cached && canReuseHistoryRender(cached, state, width, currentDurableSleepMetadataFrame)) {
-    return cached.result;
-  }
-
-  const deferred = state.deferredHistoryRender;
-  let result: BuildMessageLinesResult;
-  if (deferred
-    && deferred.convId === state.convId
-    && deferred.width === width
-    && deferred.complete) {
-    result = buildMessageLines(state, width, { reuseArrays: true });
-  } else if (deferred
-    && deferred.convId === state.convId
-    && deferred.width === width
-    && !deferred.complete
-    && canUseDeferredHistoryRender(state, width)) {
-    result = buildMessageLines(state, width, { startMessageIndex: deferred.startMessageIndex, partial: deferred.startMessageIndex > 0, reuseArrays: true });
-  } else if (canUseDeferredHistoryRender(state, width)) {
-    result = buildDeferredHistorySuffix(state, width, targetLines);
-  } else {
-    markHistoryRenderComplete(state, width);
-    result = buildMessageLines(state, width, { reuseArrays: true });
-  }
-
-  if (state.pendingAI) return result;
-  historyRenderCache.set(state, {
-    width,
-    convId: state.convId,
-    messagesRef: state.messages,
-    messageCount: state.messages.length,
-    queuedMessagesRef: state.queuedMessages,
-    queuedMessageCount: state.queuedMessages.length,
-    failedSendsRef: state.failedSends,
-    deliveringQueueCount: state.deliveringQueueIds.size,
-    streamingTailRef: state.streamingTailMessages,
-    streamingTailCount: state.streamingTailMessages.length,
-    voiceMessageRef: state.voiceMessage,
-    voiceMessageFrameIndex: state.voiceMessage?.frameIndex ?? null,
-    voiceMessagePhase: state.voiceMessage?.phase ?? null,
-    historyLoadingFrame: historyLoadingFrame(state, result),
-    conversationLoadingFrame: conversationLoadingFrame(state),
-    durableSleepMetadataFrame: currentDurableSleepMetadataFrame,
-    liveChronoFrame: liveChronoFrame(state),
-    showToolOutput: state.showToolOutput,
-    showTurnWork: state.showTurnWork,
-    chatView: chatViewActive(state),
-    showDiagnostics: state.showDiagnostics,
-    clock: state.clock,
-    metadataDay: localDayKey(Date.now()),
-    olderHistoryUnloaded: olderHistoryUnloaded(state),
-    toolRegistryRef: state.toolRegistry,
-    externalToolStylesRef: state.externalToolStyles,
-    themeName: theme.name,
-    terminalRows: state.rows,
-    imageGeneration: inlineImageGeneration(),
-    mathImageGeneration: mathImageGeneration(),
-    result,
-  });
-  return result;
-}
-
-export function invalidateHistoryRenderCache(state: RenderState): void {
-  historyRenderCache.delete(state);
-}
-
-export function hasDeferredHistoryRenderWork(state: RenderState): boolean {
-  const deferred = state.deferredHistoryRender;
-  return !!deferred && !deferred.complete && deferred.convId === state.convId;
-}
-
-export function advanceDeferredHistoryRender(state: RenderState): boolean {
-  const deferred = state.deferredHistoryRender;
-  if (!deferred || deferred.complete || deferred.convId !== state.convId) return false;
-  // A scroll forces the next build to finish the suffix. Leave its current
-  // start intact until render can distinguish that prepend from new output.
-  if (state.scrollOffset > 0) {
-    historyRenderCache.delete(state);
-    return true;
-  }
-  // Each step rebuilds the rows it includes, so grow the suffix geometrically:
-  // one turn per step made extending to a long loaded history quadratic.
-  let includedTurns = 0;
-  for (let index = deferred.startMessageIndex; index < state.messages.length; index++) {
-    if (state.messages[index]?.role === "user") includedTurns++;
-  }
-  let nextStart = deferred.startMessageIndex;
-  for (let step = 0; step < Math.max(1, includedTurns); step++) {
-    const previous = previousHistoryTurnStart(state, nextStart);
-    if (previous === nextStart) break;
-    nextStart = previous;
-  }
-  if (nextStart === deferred.startMessageIndex) return false;
-  deferred.startMessageIndex = nextStart;
-  deferred.complete = nextStart === 0;
-  historyRenderCache.delete(state);
-  return true;
-}
 
 // ── Main render ─────────────────────────────────────────────────────
 
@@ -1916,23 +1621,11 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   }
   const taskLayout = layoutSidePanels(state, chatW, messageAreaHeight);
   const historyWidth = taskLayout.historyWidth;
-  const deferredTargetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
   const scrolledSuffix = state.scrollOffset > 0 && hasDeferredHistoryRenderWork(state)
     && state.deferredHistoryRender?.width === chatW;
-  const { lines: allLines, messageBounds, wrapContinuation, wrapJoiners, copyLines, lineAnchors, revision: historyRevision } = getHistoryRender(
-    state,
-    chatW,
-    deferredTargetLines,
-  );
+  const { lines: allLines, messageBounds, wrapContinuation, lineAnchors, revision: historyRevision } = layoutHistory(state, chatW, messageAreaHeight);
   const totalLines = allLines.length;
 
-  // Cache rendered lines and message bounds for history cursor navigation
-  state.historyLines = allLines;
-  state.historyWrapContinuation = wrapContinuation;
-  state.historyWrapJoiners = wrapJoiners;
-  state.historyCopyLines = copyLines;
-  state.historyMessageBounds = messageBounds;
-  state.historyLineAnchors = lineAnchors;
   state.historyCursor = offDayDivider(clampCursor(state.historyCursor, allLines), lineAnchors, allLines, lastCursorRows.get(state));
   lastCursorRows.set(state, state.historyCursor.row);
 
