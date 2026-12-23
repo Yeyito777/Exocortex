@@ -490,6 +490,7 @@ describe("the server keeps hidden conversations and app clients apart", () => {
     const realServer = new DaemonServer(path, (client, command) => {
       if (command.type === "client_capabilities" && command.app) client.app = command.app;
       if (command.type === "subscribe") realServer.subscribe(client, command.convId);
+      if (command.type === "ping") client.hasState = true;
     });
     realServer.setHiddenConversationFilter(convId => convId === "hidden-1");
     await realServer.start();
@@ -508,6 +509,7 @@ describe("the server keeps hidden conversations and app clients apart", () => {
       app.socket.write(`${JSON.stringify({ type: "client_capabilities", capabilities: [], app: { name: "demo" } })}\n`);
       app.socket.write(`${JSON.stringify({ type: "subscribe", convId: "app-conv" })}\n`);
       watcher.socket.write(`${JSON.stringify({ type: "subscribe", convId: "hidden-1" })}\n`);
+      for (const { socket } of [tui, app, watcher]) socket.write(`${JSON.stringify({ type: "ping" })}\n`);
       await Bun.sleep(50);
       const closed: string[] = [];
       realServer.onClientClosed(client => closed.push(client.id));
