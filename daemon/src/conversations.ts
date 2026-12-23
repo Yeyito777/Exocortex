@@ -17,6 +17,7 @@ import { trimConversationInPlace, type TrimConversationResult } from "./conversa
 import { buildDisplayData, countDisplayEntries, collectToolOutputs, type ConversationDisplayData, type DisplayEntry } from "./display";
 import { summarizeTool } from "./tools/registry";
 import * as persistence from "./persistence";
+import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { getConversationActivityCounts, getConversationTasks, stopBackgroundTasksForConversation } from "./conversation-activity";
 import { scratchpadSummaryFields } from "./scratchpad";
 import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, createConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
@@ -3481,6 +3482,28 @@ export function getTurnCatchup(id: string): Omit<TurnCatchupEvent, "type"> | nul
     blocks: namedToolResults([...turn.prefix, ...job]),
     streamOffset: turn.prefix.length,
     startedAt: streaming.getStreamingStartedAt(id) ?? Date.now(),
+  };
+}
+
+/** Whether the store has all of a conversation's display, so that stored-reads.ts can read it whole. */
+export function displayIsStored(id: string): boolean {
+  if (!storedInSqlite(id) || !summaries.has(id)) return false;
+  const runtime = conversations.get(id);
+  if (runtime && dirty.has(id) && archiveWindow(runtime.messages)) flush(id);
+  return !dirty.has(id);
+}
+
+/** What getRenderSnapshot gives, but for the entries that follow `head`; null when `head` is no longer current. */
+export function wholeDisplaySnapshot(id: string, head: WholeDisplayHead): ConversationRenderSnapshot | null {
+  const runtime = conversations.get(id);
+  if (!displayIsStored(id) || !persistence.conversationReadIsCurrent(id, head.readRevision)
+      || (runtime && head.storedMessageCount !== storedMessageCount(runtime.messages))) return null;
+  const pending = getPendingStreamSnapshot(id);
+  return {
+    convId: id, provider: head.provider, model: head.model, effort: head.effort, fastMode: head.fastMode,
+    entries: displayPinnedEntries(id, summaries.get(id)?.folderId ?? null, head.pinnedEntries),
+    contextTokens: head.contextTokens, toolOutputsIncluded: false,
+    ...(pending ? { pendingAI: { blocks: pending.blocks, metadata: pending.metadata, blockOffset: pending.blockOffset } } : {}),
   };
 }
 

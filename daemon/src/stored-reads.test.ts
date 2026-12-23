@@ -1,0 +1,122 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { connect, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createConversation, type Conversation } from "./messages";
+import type { Event } from "./protocol";
+import { DaemonServer, type ConnectedClient } from "./server";
+import { SqliteConversationStore } from "./sqlite-conversation-store";
+import { openAllToolOutputs, openWholeDisplay, stopStoredReads, type StoredRead } from "./stored-reads";
+
+let root: string, path: string, store: SqliteConversationStore, server: DaemonServer | undefined;
+beforeEach(() => {
+  root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "exo-reads-"));
+  path = join(root, "store.sqlite3");
+  store = new SqliteConversationStore({ path });
+});
+afterEach(() => {
+  stopStoredReads();
+  server?.stop(); server = undefined;
+  store.close();
+  if (process.platform === "win32") Bun.gc(true);
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+});
+
+function chat(rounds: number): Conversation {
+  const conv = createConversation("chat", "anthropic", "claude-opus-5-5");
+  for (let i = 0; i < rounds; i++) {
+    if (i % 20 === 0) conv.messages.push({ role: "user", metadata: null, content: i % 40 ? `prompt ${i} é🌎` : [
+      { type: "text", text: "look" }, { type: "image", source: { type: "base64", media_type: "image/png", data: Buffer.from(`image ${i}`).toString("base64") } },
+    ] });
+    conv.messages.push(
+      { role: "assistant", metadata: null, content: [{ type: "tool_use", id: `call-${i}`, name: "Bash", input: { command: `é🌎 ${i} `.repeat(900) } }] },
+      { role: "user", metadata: null, content: [{ type: "tool_result", tool_use_id: `call-${i}`, content: `output ${i} `.repeat(500) }] },
+    );
+  }
+  store.save(conv);
+  return conv;
+}
+async function all(read: StoredRead): Promise<unknown[]> {
+  const pieces: string[] = [];
+  for (let piece = await read.next(); piece; piece = await read.next()) pieces.push(new TextDecoder().decode(piece));
+  expect(pieces.length).toBeGreaterThan(1);
+  return JSON.parse(`[${pieces.join(",")}]`);
+}
+
+/** A client of a real server, and what it is sent. */
+async function connected() {
+  const joined = Promise.withResolvers<ConnectedClient>();
+  const endpoint = process.platform === "win32" ? `\\\\.\\pipe\\stored-reads-${process.pid}` : join(root, "s.sock");
+  server = new DaemonServer(endpoint, client => joined.resolve(client));
+  await server.start();
+  const socket = connect(endpoint);
+  let text = "";
+  const decoder = new TextDecoder();
+  socket.on("data", data => { text += decoder.decode(data as Buffer, { stream: true }); });
+  socket.on("error", () => {});
+  socket.write('{"type":"ping"}\n');
+  return { socket, client: await joined.promise, lines: () => text.split("\n").filter(Boolean) };
+}
+const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+
+test("a whole chat and its tool output read in pieces are what one read gives, as of the read's start", async () => {
+  const conv = chat(200);
+  const page = store.loadDisplayPage(conv.id, Number.MAX_SAFE_INTEGER)!;
+  const outputs = store.loadToolOutputs(conv.id)!;
+  const display = (await openWholeDisplay(conv.id, path))!, tools = (await openAllToolOutputs(conv.id, path))!;
+  const { entries, ...head } = page;
+  expect(display.head).toMatchObject({ ...head, startIndex: 0, startUserIndex: 0, endIndex: 0, hasOlder: false });
+  expect(display.head.readRevision).toBe(store.runtimeCacheToken(conv.id));
+  const count = conv.messages.length;
+  conv.messages.push({ role: "assistant", metadata: null, content: "later" });
+  store.appendMessages(conv, count);
+  expect(JSON.stringify(await all(display)) === JSON.stringify(entries)).toBe(true);
+  expect(JSON.stringify(await all(tools)) === JSON.stringify(outputs)).toBe(true);
+  expect(display.head.readRevision).not.toBe(store.runtimeCacheToken(conv.id));
+  expect(await openWholeDisplay("none", path)).toBeNull();
+  expect(await openAllToolOutputs("none", path)).toBeNull();
+}, 15_000);
+
+test("other events of the client wait for the read's line, a second read for the first", async () => {
+  const conv = chat(200);
+  const { client, lines, socket } = await connected();
+  const event = (convId: string) => ({ type: "tool_outputs_loaded", reqId: convId, convId, outputs: [] }) as Extract<Event, { type: "tool_outputs_loaded" }>;
+  const first = server!.sendRead(client, event("one"), "outputs", (await openAllToolOutputs(conv.id, path))!);
+  server!.sendTo(client, { type: "ack", reqId: "between" });
+  const second = server!.sendRead(client, event("two"), "outputs", (await openAllToolOutputs(conv.id, path))!);
+  await Promise.all([first, second]);
+  server!.sendTo(client, { type: "ack", reqId: "after" });
+  await until(() => lines().length === 4);
+  const got = lines().map(line => JSON.parse(line));
+  expect(got.map(item => item.reqId)).toEqual(["one", "between", "two", "after"]);
+  expect(got[0].outputs).toEqual(store.loadToolOutputs(conv.id));
+  expect(got[2].outputs).toEqual(got[0].outputs);
+  socket.destroy();
+}, 15_000);
+
+test("a read that fails answers its request; one whose client leaves is given up", async () => {
+  const { client, lines, socket } = await connected();
+  let asked = 0, closed = 0;
+  const endless = (failAt: number): StoredRead => ({
+    head: true,
+    next: async () => { if (++asked === failAt) throw new Error("damaged"); return new TextEncoder().encode(JSON.stringify("x".repeat(100_000))); },
+    close: () => { closed++; },
+  });
+  await server!.sendRead(client, { type: "tool_outputs_loaded", reqId: "broken", convId: "c", outputs: [] }, "outputs", endless(3));
+  await until(() => lines().length === 2);
+  expect(() => JSON.parse(lines()[0]!)).toThrow();
+  expect(JSON.parse(lines()[1]!)).toEqual({ type: "error", reqId: "broken", convId: "c", message: "damaged" });
+
+  // It takes no more than the socket holds from a client that stopped reading.
+  (socket as Socket).pause();
+  asked = 0;
+  const sending = server!.sendRead(client, { type: "tool_outputs_loaded", reqId: "left", convId: "c", outputs: [] }, "outputs", endless(Infinity));
+  await Bun.sleep(200);
+  const taken = asked;
+  await Bun.sleep(100);
+  expect(asked).toBe(taken);
+  socket.destroy();
+  await sending;
+  expect(closed).toBe(2);
+}, 15_000);

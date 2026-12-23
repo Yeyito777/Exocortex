@@ -130,6 +130,8 @@ import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { randomUUID } from "crypto";
+import { openAllToolOutputs, openWholeDisplay, type StoredRead } from "./stored-reads";
+import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
   buildExternalNotificationEnvelope,
@@ -1287,6 +1289,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     build?: boolean;
     /** The daemon's record of the client's copy (baseCopy): the page goes against it instead of cachedEntryHashes. */
     fromCopy?: { seq: number; page: PageBase };
+    /** The entries come from this read (stored-reads.ts), after the pinned ones. */
+    whole?: StoredRead<WholeDisplayHead>;
   }
 
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */
@@ -1405,7 +1409,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
     // Tool-result bodies are fetched separately only when the TUI expands them.
     const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
-    const data = getRenderSnapshot(convId, snapshotDiagnostics);
+    const data = emit.whole ? convStore.wholeDisplaySnapshot(convId, emit.whole.head) : getRenderSnapshot(convId, snapshotDiagnostics);
     if (!data) return null;
     const compactStartedAt = metrics ? performance.now() : 0;
     const compactData = compactHistoryImages(data);
@@ -1444,7 +1448,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       goal: summary?.goal ?? null,
       btw,
     };
-    const responseBytes = emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
+    if (emit.whole) void server.sendRead(target, full, "entries", emit.whole);
+    const responseBytes = emit.whole ? 0 : emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
     if (metrics) {
       metrics.snapshot = snapshotDiagnostics ?? {};
       metrics.compactMs = compactMs;
@@ -4294,6 +4299,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const loadStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;
         let outputs;
         try {
+          if (cmd.toolCallIds === undefined && isSqliteConversationStore()) {
+            const read = await openAllToolOutputs(cmd.convId);
+            if (!read) server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
+            else await server.sendRead(client, { type: "tool_outputs_loaded", reqId: cmd.reqId, convId: cmd.convId, outputs: [] }, "outputs", read);
+            break;
+          }
           outputs=isSqliteConversationStore()
             ? await loadToolOutputsOffThread(cmd.convId,cmd.toolCallIds)
             : convStore.getToolOutputs(cmd.convId,cmd.toolCallIds);
@@ -4372,7 +4383,22 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           : record?.previous?.seq === cmd.baseCopy ? record?.previous : undefined;
         const liveBase = fromCopy ? fromCopy.live ?? undefined
           : client.capabilities?.has("history-push") && isLiveBlocksBase(cmd.liveBase) ? cmd.liveBase : undefined;
-        const loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
+        // A whole chat can be a hundred megabytes: a worker reads it. When the
+        // chat changed since the read began, it is read once more; after that, here.
+        let loaded: ReturnType<typeof sendCompactConversationLoaded> = null;
+        const whole = cmd.turns === undefined && !client.capabilities?.has("history-pagination");
+        for (let attempt = 0; whole && !loaded && attempt < 2 && convStore.displayIsStored(cmd.convId); attempt++) {
+          const read = await openWholeDisplay(cmd.convId).catch(error => {
+            log("warn", `handler: reading ${cmd.convId} off the main thread failed: ${error instanceof Error ? error.message : String(error)}`);
+            return null;
+          });
+          if (!read) break;
+          while (client.sendingRead) await client.sendingRead;
+          if (client.socket?.destroyed) { read.close(); return; }
+          loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, undefined, metrics, undefined, undefined, undefined, { whole: read });
+          if (!loaded) read.close();
+        }
+        loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
           { liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
         if (!loaded) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });

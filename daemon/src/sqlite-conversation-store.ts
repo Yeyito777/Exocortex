@@ -230,6 +230,11 @@ interface ProjectionRow {
 /** Of the entries stored whole before schema v16, those with a larger row are split. */
 const SPLIT_ROW_BYTES = 48 * 1024;
 
+/** What a whole display says before its entries (readWholeDisplay). */
+export type WholeDisplayHead = Omit<StoredDisplayHistoryPage, "entries"> & { readRevision: string | null };
+
+type ToolOutputRow = { tool_call_id: string; message_sequence: number; ordinal: number };
+
 /** What splitStoredEntry makes of an entry stored whole. */
 export interface SplitEntry {
   /** The row it was made from. */
@@ -3654,36 +3659,49 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.transaction(() => this.loadVerifiedToolOutputs(id, toolCallIds))();
   }
 
+  /** loadToolOutputs of every call for stored-reads.ts: true, then the outputs, a few messages' at a time. */
+  *readAllToolOutputs(id: string): Generator<true | ToolOutputInfo, void> {
+    this.db.exec("BEGIN");
+    try {
+      if (!this.has(id)) return;
+      yield true;
+      const rows = this.toolOutputRows(id);
+      for (let start = 0; start < rows.length; start += 32) yield* this.verifiedToolOutputs(id, rows.slice(start, start + 32));
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
   private loadVerifiedToolOutputs(id: string, toolCallIds?: readonly string[]): ToolOutputInfo[] | null {
     if (!this.has(id)) return null;
     const requestedIds = toolCallIds ? [...new Set(toolCallIds)] : null;
     if (requestedIds?.length === 0) return [];
-
-    type ToolOutputRow = { tool_call_id: string; message_sequence:number; ordinal:number };
-    const selectRows = (ids?: readonly string[]): ToolOutputRow[] => {
-      const idFilter = ids ? ` AND t.tool_call_id IN (${sqlPlaceholders(ids.length)})` : "";
-      // Do not join the resolved_message_blobs UNION view here. SQLite
-      // materializes that compound view before applying this conversation's
-      // predicates, which turns an unwarmed Ctrl+I into a scan of every blob in
-      // the database. Point-join the local row/alias and its owner instead.
-      return this.db.query<ToolOutputRow, string[]>(`
-        SELECT t.tool_call_id,t.message_sequence,t.ordinal
-        FROM tool_outputs t
-        WHERE t.conversation_id=?${idFilter} ORDER BY t.message_sequence, t.ordinal
-      `).all(id, ...(ids ?? []));
-    };
 
     // Stay below conservative SQLite variable limits while still avoiding any
     // payload parsing for the thousands of off-screen results in a long chat.
     const rows: ToolOutputRow[] = [];
     if (requestedIds) {
       for (let offset = 0; offset < requestedIds.length; offset += 400) {
-        rows.push(...selectRows(requestedIds.slice(offset, offset + 400)));
+        rows.push(...this.toolOutputRows(id, requestedIds.slice(offset, offset + 400)));
       }
     } else {
-      rows.push(...selectRows());
+      rows.push(...this.toolOutputRows(id));
     }
+    return this.verifiedToolOutputs(id, rows);
+  }
 
+  private toolOutputRows(id: string, ids?: readonly string[]): ToolOutputRow[] {
+    const idFilter = ids ? ` AND t.tool_call_id IN (${sqlPlaceholders(ids.length)})` : "";
+    // Do not join the resolved_message_blobs UNION view here. SQLite
+    // materializes that compound view before applying this conversation's
+    // predicates, which turns an unwarmed Ctrl+I into a scan of every blob in
+    // the database. Point-join the local row/alias and its owner instead.
+    return this.db.query<ToolOutputRow, string[]>(`
+      SELECT t.tool_call_id,t.message_sequence,t.ordinal
+      FROM tool_outputs t
+      WHERE t.conversation_id=?${idFilter} ORDER BY t.message_sequence, t.ordinal
+    `).all(id, ...(ids ?? []));
+  }
+
+  private verifiedToolOutputs(id: string, rows: readonly ToolOutputRow[]): ToolOutputInfo[] {
     const verified=this.verifiedMessages(id,[...new Set(rows.map(row=>row.message_sequence))].sort((a,b)=>a-b));
     return rows.map((row) => {
       const message=verified.get(row.message_sequence)!;
@@ -3707,6 +3725,33 @@ export class SqliteConversationStore implements ConversationRepository {
     windowOptions: HistoryWindowOptions = {},
   ): StoredDisplayHistoryPage | null {
     return this.db.transaction(() => this.loadVerifiedDisplayPage(id, turns, beforeEntryIndex, windowOptions))();
+  }
+
+  /**
+   * A whole display for stored-reads.ts: what a page says about the
+   * conversation, then the entries as loadDisplayPage gives them, in one
+   * snapshot that lasts until the last one is read or the generator returned.
+   */
+  *readWholeDisplay(id: string): Generator<WholeDisplayHead | DisplayEntry, void> {
+    this.db.exec("BEGIN");
+    try {
+      const page = this.loadVerifiedDisplayPage(id, 1, 0, {});
+      if (!page) return;
+      const { entries: _none, ...head } = page;
+      yield { ...head, readRevision: this.runtimeCacheToken(id) };
+      let expected = 0;
+      for (const row of this.iterateRows<ProjectionRow, [string]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 ORDER BY d.entry_index`, id)) {
+        if (row.entry_index !== expected++) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+        yield this.withPageImages(id, this.readDisplay(id, row).entry, row, page.totalEntries);
+      }
+      if (expected !== page.totalEntries) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  /** Only images close to the newest edge are sent; clients fetch older ones by id. */
+  private withPageImages(id: string, entry: DisplayEntry, row: ProjectionRow, total: number): DisplayEntry {
+    return row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
+      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
   }
 
   private loadVerifiedDisplayPage(
@@ -3743,9 +3788,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const pinnedEntries = this.db.query<ProjectionRow, [string]>(`${DISPLAY_ROWS}
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
     `).all(id).map((entry) => this.readDisplay(id, entry).entry);
-    // Only images close to the newest edge are sent; clients fetch older ones by id.
-    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
-      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
+    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => this.withPageImages(id, entry, row, total);
     let window: HistoryWindow;
     if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
       const selected = this.db.query<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
