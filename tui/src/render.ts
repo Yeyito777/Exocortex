@@ -356,6 +356,18 @@ function getHistoryRender(
   return result;
 }
 
+/** Lay the history out (its newest rows first, where that is enough) and keep the rows for scrolling and the cursor. */
+export function layoutHistory(state: RenderState, width: number, messageAreaHeight: number): BuildMessageLinesResult {
+  const result = getHistoryRender(state, width, Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS));
+  state.historyLines = result.lines;
+  state.historyWrapContinuation = result.wrapContinuation;
+  state.historyWrapJoiners = result.wrapJoiners;
+  state.historyCopyLines = result.copyLines;
+  state.historyMessageBounds = result.messageBounds;
+  state.historyLineAnchors = result.lineAnchors;
+  return result;
+}
+
 export function invalidateHistoryRenderCache(state: RenderState): void {
   historyRenderCache.delete(state);
 }
@@ -1916,23 +1928,11 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   }
   const taskLayout = layoutSidePanels(state, chatW, messageAreaHeight);
   const historyWidth = taskLayout.historyWidth;
-  const deferredTargetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
   const scrolledSuffix = state.scrollOffset > 0 && hasDeferredHistoryRenderWork(state)
     && state.deferredHistoryRender?.width === chatW;
-  const { lines: allLines, messageBounds, wrapContinuation, wrapJoiners, copyLines, lineAnchors, revision: historyRevision } = getHistoryRender(
-    state,
-    chatW,
-    deferredTargetLines,
-  );
+  const { lines: allLines, messageBounds, wrapContinuation, lineAnchors, revision: historyRevision } = layoutHistory(state, chatW, messageAreaHeight);
   const totalLines = allLines.length;
 
-  // Cache rendered lines and message bounds for history cursor navigation
-  state.historyLines = allLines;
-  state.historyWrapContinuation = wrapContinuation;
-  state.historyWrapJoiners = wrapJoiners;
-  state.historyCopyLines = copyLines;
-  state.historyMessageBounds = messageBounds;
-  state.historyLineAnchors = lineAnchors;
   state.historyCursor = offDayDivider(clampCursor(state.historyCursor, allLines), lineAnchors, allLines, lastCursorRows.get(state));
   lastCursorRows.set(state, state.historyCursor.row);
 

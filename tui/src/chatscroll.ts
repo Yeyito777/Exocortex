@@ -5,6 +5,7 @@
 import { markRelayout } from "./smoothscroll";
 import { buildMessageLines, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
+import { invalidateHistoryRenderCache, layoutHistory } from "./render";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import type { RenderState } from "./state";
 import { isVisuallyBlankLine } from "./terminaltext";
@@ -381,6 +382,25 @@ export function toggleSidebarPreservingViewport(state: RenderState): void {
 }
 
 /**
+ * At the bottom with the cursor elsewhere, the only place to keep is the
+ * bottom, and for that the newest rows are enough. Laying the whole history
+ * out before and after instead took 50-190 ms in long chats. (A search needs
+ * every row at once.)
+ */
+function mutateAtBottom(state: RenderState, mutate: () => void): boolean {
+  if (state.layout.messageAreaHeight <= 0 || state.scrollOffset > 0 || (state.panelFocus === "chat" && state.chatFocus === "history")
+    || state.search || state.searchAfterElidedLoad) return false;
+  mutate();
+  // As after an open: whoever moves into the history places its cursor.
+  state.historyCursor = { row: Number.MAX_SAFE_INTEGER, col: 0 };
+  state.deferredHistoryRender = null;
+  invalidateHistoryRenderCache(state);
+  const chatW = Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0));
+  state.layout.totalLines = layoutHistory(state, chatW, state.layout.messageAreaHeight).lines.length;
+  return true;
+}
+
+/**
  * Apply a history mutation while preserving the user's semantic position.
  *
  * The mutation may add/remove/wrap lines (for example toggling tool output or
@@ -389,6 +409,7 @@ export function toggleSidebarPreservingViewport(state: RenderState): void {
  */
 export function preserveViewportAcrossHistoryMutation(state: RenderState, mutate: () => void): void {
   markRelayout(state);
+  if (mutateAtBottom(state, mutate)) return;
   preserveViewportAcrossHistoryMutationFromRow(state, mutate, (oldViewStart) => oldViewStart);
 }
 
@@ -399,6 +420,7 @@ export function preserveViewportAcrossHistoryMutation(state: RenderState, mutate
  */
 export function preserveViewportAcrossViewChange(state: RenderState, mutate: () => void): void {
   markRelayout(state);
+  if (mutateAtBottom(state, mutate)) return;
   preserveViewportAcrossHistoryMutationFromRow(state, mutate, (oldViewStart) => oldViewStart, false, true);
 }
 
