@@ -11,6 +11,7 @@ import { StringDecoder } from "node:string_decoder";
 import { isWindows } from "@exocortex/shared/paths";
 import { LineSplitter } from "./line-splitter";
 import { log } from "./log";
+import { job } from "./freeze-monitor";
 import { budgetHistoryUpdatedEvent } from "./history-pagination";
 import type { AppClientInfo, ClientCapability, Command, Event, ProviderId, QueueUpdatedEvent, TokenStatsSnapshot, UsageData } from "./protocol";
 import { PROVIDER_PROXY_LINK_EVENT_TYPES } from "@exocortex/shared/provider-proxy";
@@ -241,7 +242,7 @@ export class DaemonServer {
         this.sendTo(client, { type: "error", ...(reqId ? { reqId } : {}), ...(convId ? { convId } : {}), message });
       };
       try {
-        const result = this.handler(client, cmd);
+        const result = job(`command ${cmd.type}`, () => this.handler(client, cmd));
         if (result instanceof Promise) result.catch(fail);
       } catch (err) {
         fail(err);
@@ -252,6 +253,10 @@ export class DaemonServer {
   // ── Event dispatch ──────────────────────────────────────────────
 
   sendTo(client: ConnectedClient, event: Event, measureBytes = false): number {
+    return job("send to client", () => this.write(client, event, measureBytes));
+  }
+
+  private write(client: ConnectedClient, event: Event, measureBytes: boolean): number {
     if (client.socket.destroyed) return 0;
     if (client.providerProxyLink && event.type !== "error" && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type)) return 0;
     try {
