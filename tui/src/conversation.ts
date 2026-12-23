@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, exoMessageOf, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, exoMessageOf, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -22,7 +22,7 @@ import {
   type InlineImageSource,
   type VideoCaptionSlot,
 } from "./inlineimages";
-import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type QueuedMessage, type RenderState } from "./state";
+import { chatViewActive, focusedConversation, isActiveConversationLoading, isStreaming, type RenderState } from "./state";
 import { conversationById } from "./sidebar/state";
 import { formatChatTime, formatDividerDate, formatDuration, formatFinishTime, localDayKey, renderChatMetadata, renderMetadata } from "./metadata";
 import { activeDurableSleepAssistant, inlineSleepMetadataEndedAt } from "./durable-sleep-metadata";
@@ -162,6 +162,7 @@ import type { WrapCopyLine, WrapImage, WrapResult } from "./textwrap";
 import { mathImageLayout, type HistoryImageLayout } from "./historyimages";
 import { mathImageGeneration } from "./mathimages";
 import type { LinkSpan } from "./links";
+import { chatOrder, ownerSentAt, waitingEntryOf, waitingMessage } from "./chatorder";
 import { isDeliveringQueuedMessage, isNewConversationQueuedMessage, queuedMessagesInDisplayOrder, queueTimingLabel } from "./queue";
 import { FAILED_SEND_KIND, failedSendFor, isOfflineSend } from "./sendecho";
 import { quoteForChatId } from "./chatreply";
@@ -302,27 +303,29 @@ function workingRow(metadata: MessageMetadata | null, pending: PendingPlan, now 
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working${work}${theme.reset}`;
 }
 
-/** Whether the turn `metadata` began with the prompt just before it (not a replay or a resumed run). */
-function hasOwnPrompt(messages: readonly Message[], before: number, metadata: MessageMetadata): boolean {
+/** The prompt just before the turn `metadata`, when the turn began with it (not a replay or a resumed run). */
+function ownPromptOf(messages: readonly Message[], before: number, metadata: MessageMetadata): Message | null {
   for (let i = before - 1; i >= 0; i--) {
     const msg = messages[i]!;
-    if (isRealUserMessage(msg)) return msg.metadata?.startedAt === metadata.startedAt;
+    if (isRealUserMessage(msg)) return msg.metadata?.startedAt === metadata.startedAt ? msg : null;
   }
-  return false;
+  return null;
 }
 
 /**
  * Where the chat counts a turn's time from (docs/owner-chat.md): how long he
- * waited, from his oldest message it answers, or the turn's start when that is
- * later (it waited in the queue). A turn a daemon restart replayed has no start
+ * waited, from when he sent the oldest message it answers, or the prompt the
+ * turn began with when that is later. A message that waited in the queue
+ * counts from when he sent it, as Working does while it waits. A turn a daemon restart replayed has no start
  * of its own, so it counts from his message. A turn answering nothing of his
  * keeps its own start, or a replay its work timer.
  */
 function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
   if (!metadata) return metadata;
-  const ownPrompt = hasOwnPrompt(messages, before, metadata);
+  const ownPrompt = ownPromptOf(messages, before, metadata);
+  const promptAt = ownPrompt && ownPrompt.role === "user" && isOwnerPrompt(ownPrompt.text, ownPrompt.metadata) ? ownerSentAt(ownPrompt) ?? metadata.startedAt : metadata.startedAt;
   const since = ownerWaitingSince(messages, before, metadata.startedAt);
-  if (since !== null) return { ...metadata, startedAt: ownPrompt ? Math.max(since, metadata.startedAt) : since };
+  if (since !== null) return { ...metadata, startedAt: ownPrompt ? Math.max(since, promptAt) : since };
   if (ownPrompt || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
   return { ...metadata, startedAt: metadata.workTimerStartedAt };
 }
@@ -548,7 +551,11 @@ export function sentWorkStartedAt(messages: readonly Message[], index: number): 
   let start: number | null = null;
   for (let at = index - 1; at >= 0; at--) {
     const msg = messages[at]!;
-    if (msg.role === "user") return start ?? msg.metadata?.startedAt ?? null;
+    if (msg.role === "user") {
+      // His message that waited in the queue counts from when he sent it.
+      const queuedAt = isOwnerPrompt(msg.text, msg.metadata) ? msg.metadata?.queuedAt : undefined;
+      return queuedAt === undefined ? start ?? msg.metadata?.startedAt ?? null : Math.min(start ?? Infinity, queuedAt);
+    }
     if (msg.role !== "assistant" || !msg.metadata) continue;
     const from = msg.metadata.startedAt;
     if (start === null || from < start) start = from;
@@ -561,11 +568,7 @@ export function olderHistoryUnloaded(state: Pick<RenderState, "historyHasOlder" 
   return state.historyHasOlder && (state.historyStartIndex > 0 || state.historyStartBlockIndex > 0);
 }
 
-/** Keep the original send time for grouping and dates, even if delivery waited. */
-function ownerSentAt(msg: Message): number | null {
-  return msg.metadata?.queuedAt ?? msg.metadata?.startedAt ?? null;
-}
-
+/** When a stored message was sent, for the chat's order, groups and day rows: a reply when it was in. */
 function chatMessageTime(messages: readonly Message[], index: number): number | null {
   const msg = messages[index]!;
   if (msg.role === "user") return ownerSentAt(msg);
@@ -596,8 +599,6 @@ export interface ChatGroups {
   continues: boolean[];
   /** By message index from the window's start: it quotes what the group member before it quotes, so its quote row is left off. */
   repeatsQuote: boolean[];
-  /** His queued bubbles at the bottom, in display order. */
-  queued: Array<{ prev: boolean; next: boolean; repeatsQuote: boolean }>;
 }
 
 /**
@@ -616,7 +617,8 @@ export function chatGroups(
   messages: readonly Message[],
   start: number,
   plan: HistoryPlan,
-  queued: readonly QueuedMessage[],
+  /** When each message was sent, by index. */
+  sentAt: (index: number) => number | null,
   durableSleepAssistant: Message | null,
   state: Pick<RenderState, "unconfirmedSends" | "pendingAuthQueue" | "daemonLinkDown">,
 ): ChatGroups {
@@ -633,7 +635,7 @@ export function chatGroups(
       const plain = messagePlan === null || messagePlan === undefined;
       const labelled = !plain || ownerRelay(msg) !== null || !ownerWords(msg.text, msg.metadata?.automation)
         || automationProvenance(msg.metadata?.automation) !== null
-        || isOfflineSend(state, msg) || isPendingAuthEcho(state, msg);
+        || isOfflineSend(state, msg) || isPendingAuthEcho(state, msg) || heldByLink(state, msg);
       roles.push(labelled ? { kind: "break" } : {
         kind: "member", side: "owner", at: ownerSentAt(msg), opensGroup: Boolean(msg.metadata?.replyTo), quote: msg.metadata?.replyTo?.id ?? null,
       });
@@ -642,7 +644,7 @@ export function chatGroups(
       const shows = msg.blocks.some((_, blockIndex) => !hidden?.[blockIndex]);
       roles.push(msg === durableSleepAssistant ? { kind: "break" }
         : !shows ? { kind: "none" }
-        : { kind: "member", side: "agent", at: chatMessageTime(messages, index), opensGroup: false, quote: null });
+        : { kind: "member", side: "agent", at: sentAt(index), opensGroup: false, quote: null });
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
       roles.push({ kind: "member", side: "agent", at: msg.metadata?.startedAt ?? null, opensGroup: Boolean(msg.metadata?.sent?.replyTo), quote: msg.metadata?.sent?.replyTo?.id ?? null });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
@@ -650,11 +652,6 @@ export function chatGroups(
     } else {
       roles.push({ kind: "break" });
     }
-  }
-  for (const qm of queued) {
-    roles.push(state.daemonLinkDown && qm.optimistic ? { kind: "break" } : {
-      kind: "member", side: "owner", at: typeof qm.createdAt === "number" ? qm.createdAt : null, opensGroup: Boolean(qm.replyTo), quote: qm.replyTo ?? null,
-    });
   }
 
   const joins: boolean[] = new Array(roles.length).fill(false);
@@ -677,13 +674,12 @@ export function chatGroups(
     }
     last = at === null ? null : { index, side: role.side, at, quote: role.quote };
   }
-  const count = messages.length - start;
-  return {
-    joinsPrev: joins.slice(0, count),
-    continues: continues.slice(0, count),
-    repeatsQuote: repeats.slice(0, count),
-    queued: queued.map((_, i) => ({ prev: joins[count + i]!, next: continues[count + i]!, repeatsQuote: repeats[count + i]! })),
-  };
+  return { joinsPrev: joins, continues, repeatsQuote: repeats };
+}
+
+/** His waiting message the daemon doesn't have yet, the link being down: shown `sending…`. */
+function heldByLink(state: Pick<RenderState, "daemonLinkDown">, msg: Message): boolean {
+  return Boolean(state.daemonLinkDown) && waitingEntryOf(msg)?.optimistic === true;
 }
 
 /**
@@ -703,6 +699,11 @@ export function dayDivider(label: string, width: number, fullWidth = width): str
   const left = Math.min(Math.floor((fullWidth - 4 - textWidth) / 2), inner - textWidth);
   const rule = `${theme.dim}${theme.muted}`;
   return `  ${rule}${"─".repeat(left)}${theme.reset}${theme.dim}${text}${theme.reset}${rule}${"─".repeat(inner - textWidth - left)}${theme.reset}`;
+}
+
+/** What his waiting reply quotes; the message may be on a page not loaded yet. */
+function waitingQuote(state: RenderState, entry: { replyTo?: string }): MessageQuote | null {
+  return entry.replyTo ? quoteForChatId(state, entry.replyTo) ?? { id: entry.replyTo, author: "agent", excerpt: "", at: 0 } : null;
 }
 
 /** noOwnerWords over the loaded transcript, kept while it holds the same messages. */
@@ -1086,8 +1087,8 @@ export function buildMessageLines(
       if (pendingDay) {
         const day = pendingDay;
         pendingDay = null;
-        // A prompt queued before midnight may follow an update posted after
-        // midnight. Keep the current divider until the next day starts.
+        // Days only go forward: a message stamped by a clock that runs behind
+        // keeps the current divider.
         const advances = shownDay === null || day.key > shownDay;
         if (advances && !(shownDay === null && dayStartUnknown)) {
           if (lines.length > 0 && !isVisuallyBlankLine(lines[lines.length - 1]!)) pushChromeRow("", owner, "day_margin");
@@ -1287,8 +1288,8 @@ export function buildMessageLines(
   // Plan which committed messages can keep their rows from the previous build.
   // The opening spinner animates above the committed rows while a conversation
   // is still loading; those frames take the full path and leave the cache alone.
-  const messages = state.messages;
-  const messageCount = messages.length;
+  /** The transcript as stored; `messages`, below, is what this view lists (chatorder.ts). */
+  const stored = state.messages;
   const cacheable = !isActiveConversationLoading(state);
   const lastContinuesIntoPending = state.pendingAI?.role === "assistant";
   const imageCell = inlineImageCellSize();
@@ -1310,7 +1311,7 @@ export function buildMessageLines(
   const agentChat: AgentChatInput | undefined = chatView && ownConversation
     && (ownConversation.parentConversationId || !state.historyHasOlder)
     && !state.queuedMessages.some(qm => qm.convId === state.convId && ownerWords(qm.text, qm.automation))
-    && noOwnerWordsCached(messages)
+    && noOwnerWordsCached(stored)
     ? {
         isOwnChild: id => sidebarConversation(id)?.parentConversationId === ownConversation.id,
         parentId: ownConversation.parentConversationId ?? null,
@@ -1318,8 +1319,8 @@ export function buildMessageLines(
         formatTime: at => formatChatTime(at, now, undefined, state.clock),
       }
     : undefined;
-  const plan: HistoryPlan = planHistory({
-    messages,
+  const storedPlan: HistoryPlan = planHistory({
+    messages: stored,
     start: startMessageIndex,
     pendingAI: state.pendingAI,
     collapse,
@@ -1335,13 +1336,13 @@ export function buildMessageLines(
   // of the same entry. Keep transcript indices intact for paging and undo.
   const delivered = new Set<string>();
   if (chatView) {
-    for (let index = startMessageIndex; index < messageCount; index++) {
-      const msg = messages[index]!;
+    for (let index = startMessageIndex; index < stored.length; index++) {
+      const msg = stored[index]!;
       if (msg.role !== "user" || !msg.metadata?.queueEntryId) continue;
       const id = msg.metadata.queueEntryId;
       if (delivered.has(id)) {
-        plan.messages[index - startMessageIndex] = { kind: "hidden", spacer: false };
-        plan.signatures[index - startMessageIndex] = "hd";
+        storedPlan.messages[index - startMessageIndex] = { kind: "hidden", spacer: false };
+        storedPlan.signatures[index - startMessageIndex] = "hd";
       }
       delivered.add(id);
     }
@@ -1350,19 +1351,30 @@ export function buildMessageLines(
   // Folded history hides queued notifications too: only prompts (the owner's own,
   // typed or relayed, and a parent conversation's) wait at the bottom; Ctrl+I shows the rest.
   // The chat view shows only what he typed, as sent (docs/owner-chat.md): a plain bubble
-  // right after his last one, above the Working row, where it stays once delivered.
+  // where he sent it, among the stored messages (chatorder.ts).
   // His relayed Discord/WhatsApp messages stay out queued as they do delivered.
   const ownQueued = (qm: (typeof state.queuedMessages)[number]) => chatView
     ? (!qm.id || !delivered.has(qm.id)) && ownerTyped(qm.text, qm.automation)
     : !collapse
       || (qm.automation?.kind === "exo_send" && !(qm.automation.sourceId && isOwnSubagent?.(qm.automation.sourceId)))
       || ownerWords(qm.text, qm.automation);
-  const queued = queuedMessagesInDisplayOrder(
-    (state.convId
-      ? state.queuedMessages.filter(qm => qm.convId === state.convId)
-      : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
-      .filter(ownQueued),
-  );
+  const queuedHere = (state.convId
+    ? state.queuedMessages.filter(qm => qm.convId === state.convId)
+    : state.queuedMessages.filter(qm => isNewConversationQueuedMessage(qm) && qm.convId === state.pendingQueuedDraftConvId))
+    .filter(ownQueued);
+  const queued = chatView ? queuedHere : queuedMessagesInDisplayOrder(queuedHere);
+  // The chat lists every message in the order it was sent, his waiting ones included.
+  const order = chatView
+    ? chatOrder(stored, startMessageIndex, storedPlan, queued.map(entry => ({ entry, message: waitingMessage(entry, waitingQuote(state, entry), now) })), index => chatMessageTime(stored, index))
+    : null;
+  const messages = order?.messages ?? stored;
+  const messageCount = messages.length;
+  const plan: HistoryPlan = order ? { ...storedPlan, messages: order.plans, signatures: order.signatures } : storedPlan;
+  /** A slot's index in the transcript, for what reads a turn as stored; -1 for a waiting message. */
+  const storedIndex = (slot: number) => order && slot >= startMessageIndex ? order.stored[slot - startMessageIndex]! : slot;
+  const sentAt = (slot: number) => storedIndex(slot) < 0 ? ownerSentAt(messages[slot]!) : chatMessageTime(stored, storedIndex(slot));
+  /** The slot of the transcript's last message: a live turn's text can go on from it. */
+  const lastStoredSlot = order ? startMessageIndex + order.stored.lastIndexOf(stored.length - 1) : messageCount - 1;
   // A reaction re-renders the message it reacts to: its chip is part of that message's rows.
   const reactions = chatReactions(messages);
   let signatures = plan.signatures;
@@ -1376,12 +1388,13 @@ export function buildMessageLines(
   // Chat view: messages in succession stack as one group (chatGroups); a message's rows
   // depend on whether its neighbours join it, so that is part of its signature.
   const groups = chatView
-    ? chatGroups(messages, startMessageIndex, plan, queued, durableSleepAssistant, state)
+    ? chatGroups(messages, startMessageIndex, plan, sentAt, durableSleepAssistant, state)
     : null;
   if (groups) {
     if (signatures === plan.signatures) signatures = signatures.slice();
     for (let index = startMessageIndex; index < messageCount; index++) {
       const k = index - startMessageIndex;
+      if (heldByLink(state, messages[index]!)) signatures[k] = `${signatures[k]}|l`;
       if (groups.joinsPrev[k] || groups.continues[k]) signatures[k] = `${signatures[k]}|g${groups.joinsPrev[k] ? 1 : 0}${groups.continues[k] ? 1 : 0}${groups.repeatsQuote[k] ? 1 : 0}`;
     }
   }
@@ -1446,7 +1459,7 @@ export function buildMessageLines(
 
     // Other inputs that dirty one message, by index in the current messages.
     const dirty: number[] = [];
-    if (lastContinuesIntoPending !== cached.lastContinuesIntoPending) dirty.push(messageCount - 1);
+    if (lastContinuesIntoPending !== cached.lastContinuesIntoPending) dirty.push(lastStoredSlot);
     // An active durable sleep's metadata ticks with the clock.
     if (durableSleepIndex >= s) dirty.push(durableSleepIndex);
     // Its old index, both as it was and as moved by a prepend: either may be it.
@@ -1490,7 +1503,17 @@ export function buildMessageLines(
           boundary++;
         }
       }
-      while (boundary <= messageCount && !isSegmentBoundary(messages[boundary - 1])) boundary++;
+      // Below a message still in its stored place, all is stored after it too.
+      const settled: boolean[] = [];
+      if (order) {
+        let lowestBelow = Infinity;
+        for (let slot = messageCount - 1; slot >= s; slot--) {
+          const index = storedIndex(slot);
+          settled[slot] = index >= 0 && index < lowestBelow;
+          if (index >= 0) lowestBelow = Math.min(lowestBelow, index);
+        }
+      }
+      while (boundary <= messageCount && (!isSegmentBoundary(messages[boundary - 1]) || (order !== null && !settled[boundary - 1]))) boundary++;
       const lastDirty = Math.max(-1, ...dirty.filter(index => index < messageCount));
       // A user message (or notification) right after the boundary shares the boundary's bottom margin, so it
       // reads the rows before it; those can still change, so it is rebuilt.
@@ -1576,7 +1599,7 @@ export function buildMessageLines(
       pushHistoryLoadingLine();
     }
     if (chatView) {
-      const at = chatMessageTime(messages, messageIndex);
+      const at = sentAt(messageIndex);
       pendingDay = at === null ? null : { key: localDayKey(at), at };
     }
     const msg = messages[messageIndex];
@@ -1643,7 +1666,7 @@ export function buildMessageLines(
       const provenance = relay ? relayProvenance(msg.text, relay.source) : from ?? automationProvenance(msg.metadata?.automation);
       if (provenance) pushLine(edgeProvenanceLabel(provenance, availableWidth, bubbleSide), msg, "automation_label");
       // Sent while the link was down (sendecho.ts): pending until it is back.
-      else if (isOfflineSend(state, msg)) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), msg, "automation_label");
+      else if (isOfflineSend(state, msg) || heldByLink(state, msg)) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), msg, "automation_label");
       else if (isPendingAuthEcho(state, msg)) pushLine(edgeProvenanceLabel("waiting for sign-in", availableWidth, bubbleSide), msg, "automation_label");
       pushImages(pastedImages(msg, msg.images, state.convId), "user_image");
       onHisSide(sideStart);
@@ -1654,7 +1677,7 @@ export function buildMessageLines(
       // AI messages: content blocks, then metadata
       let contentStart = lines.length;
       const assistantPlan = messagePlan?.kind === "assistant" ? messagePlan : null;
-      if (messages[messageIndex - 1]?.role !== "assistant") segmentShown = false;
+      if (stored[storedIndex(messageIndex) - 1]?.role !== "assistant") segmentShown = false;
       msg.blocks.forEach((block, blockIndex) => {
         if (assistantPlan?.hidden?.[blockIndex]) return;
         // An agent chat's exo message reads as the agent's message.
@@ -1676,19 +1699,19 @@ export function buildMessageLines(
       });
       segmentImages.push(...attachedImages(msg.blocks));
       if (lines.length > contentStart) segmentShown = true;
-      const nextMessage = messages[messageIndex + 1];
+      const nextMessage = stored[storedIndex(messageIndex) + 1];
       const nextContinuesAssistantSegment = nextMessage?.role === "assistant"
-        || (messageIndex === messages.length - 1 && state.pendingAI?.role === "assistant");
+        || (messageIndex === lastStoredSlot && state.pendingAI?.role === "assistant");
       const metadata = nextContinuesAssistantSegment
         ? null
-        : assistantSegmentMetadata(messages, messageIndex) ?? assistantRunMetadata(messages, messageIndex);
+        : assistantSegmentMetadata(stored, storedIndex(messageIndex)) ?? assistantRunMetadata(stored, storedIndex(messageIndex));
       // Folded work that shows nothing (a turn a notice split, its first part all folded) leaves no lone metadata line.
       const foldedAway = assistantPlan?.hidden != null && !segmentShown && segmentImages.length === 0;
       // A group's info line is its last message's.
       const metadataLines = nextContinuesAssistantSegment || continuesGroup(messageIndex) || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
         ? []
         : chatView
-          ? renderChatMetadata(chatTurnMetadata(messages, messageIndex, metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
+          ? renderChatMetadata(chatTurnMetadata(stored, storedIndex(messageIndex), metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
           : renderMetadata(metadata, { ...metadataOptions, active: msg === durableSleepAssistant });
       if (metadataLines.length > 0) trimTrailingBlankAssistantContent(contentStart);
       // Attached images close the visible message (the run of fragments), right before its metadata.
@@ -1715,8 +1738,8 @@ export function buildMessageLines(
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
       pushSentMessage(msg, () => {
         // From its turn's start, or his message when that came later (he joined the turn).
-        const start = sentWorkStartedAt(messages, messageIndex);
-        const since = ownerWaitingSince(messages, messageIndex);
+        const start = sentWorkStartedAt(stored, storedIndex(messageIndex));
+        const since = ownerWaitingSince(stored, storedIndex(messageIndex));
         return start === null ? since : since === null ? start : Math.max(start, since);
       }, { next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
@@ -1849,43 +1872,10 @@ export function buildMessageLines(
 
   // With no turn below it, the loading row trails the committed rows, outside
   // the cache like the streaming rows, so a cached build never keeps a stale frame.
-  if (historyLoadingRow !== null && historyLoadingInsertIndex === state.messages.length) {
+  if (historyLoadingRow !== null && historyLoadingInsertIndex === messageCount) {
     pushHistoryLoadingLine();
   }
 
-  const pushSentBubble = (qm: (typeof queued)[number], queuedIndex: number) => {
-    const grouped = groups?.queued[queuedIndex];
-    if (!followsBubble() && !grouped?.prev) pushLine("", qm, "user_margin_top");
-    const at = qm.createdAt ?? now;
-    pendingDay = { key: localDayKey(at), at };
-    const relayed = ownerRelayedText(qm.text, qm.automation ? { automation: qm.automation } : null);
-    const text = relayed === null ? qm.text : relayBubbleText(relayed);
-    const bubble = renderUserMessageCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
-    const sideStart = lines.length;
-    const repliesTo = qm.replyTo ? quoteForChatId(state, qm.replyTo) : null;
-    if (repliesTo && !grouped?.repeatsQuote) pushLine(quoteRow(repliesTo, availableWidth, hisQuoteRight(bubble.lines)), qm, "reply_quote");
-    const pushedFrom = lines.length;
-    pushBlock(qm, "user_content", bubble);
-    const contentStart = firstRowSince(pushedFrom, "user_content");
-    const flow = userMessageFlowMetadataCached(qm, text, availableWidth, qm.images, theme.userBg, bubbleSide);
-    if (flow && flow.starts.length === lines.length - contentStart) {
-      for (let row = 0; row < flow.starts.length; row++) {
-        lineAnchors[contentStart + row].userFlowDocument = flow.document;
-        lineAnchors[contentStart + row].userFlowStart = flow.starts[row];
-        lineAnchors[contentStart + row].userFlowEnd = flow.starts[row + 1] ?? flow.end;
-        lineAnchors[contentStart + row].userFlowText = flow.texts[row];
-      }
-    }
-    // Queued while the link is down: the daemon doesn't have it yet.
-    if (state.daemonLinkDown && qm.optimistic) pushLine(edgeProvenanceLabel("sending…", availableWidth, bubbleSide), qm, "automation_label");
-    pushImages(pastedImages(qm, qm.images, state.convId), "user_image");
-    onHisSide(sideStart);
-    if (!grouped?.next) pushLine("", qm, "user_margin_bottom");
-    pendingDay = null;
-  };
-  // An update posted before the agent takes a prompt must precede it both
-  // while it waits here and after its echo joins the committed history.
-  if (chatView) queued.forEach(pushSentBubble);
   // Currently streaming AI message — no margins. The chat view shows a reply on
   // its way as one working row and nothing of a quiet turn; a quiet turn his
   // queued message waits on shows the Working row (its work stays hidden).

@@ -23,6 +23,9 @@ export interface ConversationLoadResult {
   readRevision?: string;
 }
 
+/** A proven point in a window's tail: `position` tail messages in, `historyCount` replay messages, their hash. */
+export interface ArchiveHashCursor { position: number; historyCount: number; hash: string }
+
 export interface ConversationInstructionsRead {
   // Empty text clears the editor. A null read means there is no conversation.
   text: string;
@@ -34,7 +37,9 @@ export type ConversationLoadRequest =
   | { type: "load"; requestId: number; id: string; full: boolean; path: string }
   | { type: "prefetch"; requestId: number; id: string; path: string }
   | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string }
-  | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string; tail: StoredMessage[] }
+  | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;
+      /** Tail messages from `from` on, or all of them. */
+      tail: StoredMessage[]; from?: ArchiveHashCursor }
   /** A piece of a load's rows was taken: send another. */
   | { type: "more"; requestId: number }
   | { type: "release"; handle: string };
@@ -46,6 +51,8 @@ export type ConversationLoadResponse =
   | { requestId: number; instructions: ConversationInstructionsRead | null; result?: never; hashes?: never; error?: never }
   | { requestId: number; result: ConversationLoadResult | null; hashes?: never; error?: never }
   | { requestId: number; hashes: Array<[number, string]>; result?: never; error?: never }
+  /** The worker no longer has the state `from` names: send the whole tail. */
+  | { requestId: number; staleCursor: true; hashes?: never; result?: never; error?: never }
   | { requestId: number; error: string; result?: never; hashes?: never; warmed?: never }
   | { requestId: number; outputs: import("./protocol").ToolOutputInfo[] | null; result?: never; hashes?: never; error?: never }
   | { requestId: number; warmed: boolean; result?: never; hashes?: never; error?: never };

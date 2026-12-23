@@ -2,7 +2,7 @@
 
 Code: `daemon/src/owner-chat.ts` (stamp, presence, push),
 `daemon/src/tools/send-user-message.ts` and `react-to-message.ts` (the tools), `tui/src/turncollapse.ts`
-`planChat` (the chat view), `tui/src/presence.ts`. Tests:
+`planChat` (the chat view), `tui/src/chatorder.ts` (its order), `tui/src/presence.ts`. Tests:
 `daemon/src/owner-chat.test.ts` (+ `owner-chat-integration.cases.ts`),
 `tui/src/owner-chat.test.ts`.
 
@@ -193,13 +193,18 @@ Record. The prompt's top separator carries it,
 `────↩ Replying: Paramount: Chapters 3 and 4.────` (`you` for his own);
 Backspace at the start of the prompt (after any pasted images) or Esc in the
 prompt's normal mode drops it. Other rows (quiet work, notices, day dividers)
-don't take `r`; his message the daemon hasn't taken yet (no chat id) answers
-`That message isn't sent yet.` The reply stays with its conversation.
+don't take `r`. His message waiting in the queue does, like any other (owner,
+Dec 23 2026: no trace of the queue in Chat): its chat id comes from its queue
+entry's id (`chatMessageId`), so the TUI knows it before the turn takes it.
+Only one the daemon doesn't have yet (a send on its way, voice still being
+written out) answers `That message isn't sent yet.` The reply stays with its
+conversation.
 
 His send carries `replyTo` (the target's chat id) on `send_message` and
 `queue_message` (and the queue entry), so it works idle, mid-turn (steer) and
 from a held offline send. The daemon resolves it against the transcript
-(`owner-chat.ts` `ownerChatPrompt`, the turn's own sends included): his
+(`owner-chat.ts` `ownerChatPrompt`, the turn's own sends included), then
+against his messages still in the queue: his
 message starts with a line the model reads,
 
 ```
@@ -295,8 +300,9 @@ Four depths, each a superset of the one before:
   8:29am | phone`, no `↗` (in Chat every agent message is a send) (`| phone` when pushed, `| phone failed` when he was away
   and the push failed), its time from its turn's start (or his message, when
   he joined the turn later) to the send. A reply's time, and its Working row's,
-  is how long he waited: from his oldest message the turn answers, or the
-  turn's start when that is later (his message waited in the queue). A turn he
+  is how long he waited: from when he sent the oldest message the turn
+  answers, or the message the turn began with when that is later. One that
+  waited in the queue counts from when he sent it (`queuedAt`). A turn he
   joins, one his message wakes and one a daemon restart replayed all count
   from his message, the replay with its downtime. A turn answering nothing of
   his counts its own time (`conversation.ts` `chatTurnMetadata`,
@@ -342,9 +348,8 @@ Four depths, each a superset of the one before:
   row; the sidebar's busy marker covers it. Once he queues a message on it,
   it shows the Working row at once (clock from his message), before the turn
   takes the message; its work stays hidden. A message the turn sends him
-  meanwhile goes above any messages still waiting in the queue and above
-  the Working row. The TUI splits the live turn there, as the daemon stores
-  it. His turn asleep in a long Chrono call (suspended, or
+  meanwhile goes above the Working row, among his own by send time (below).
+  The TUI splits the live turn there, as the daemon stores it. His turn asleep in a long Chrono call (suspended, or
   Claude Code sleeping inside the call) shows no row, not even Working: the
   sidebar's sleeping marker covers it.
 - Chat view, a reply (`reply_to`) has one dim quote row right above it,
@@ -374,17 +379,26 @@ Four depths, each a superset of the one before:
   (`turncollapse.ts` `continuesRun`). A reply he stopped and then followed with
   a new message stays: it was all he got.
 - Chat view, sending while a turn runs: no queue prompt and no queue row. His
-  message shows at once as an ordinary bubble, full colour, right after his
-  last one and above the Working row, where it stays when the turn takes it
+  message shows at once as an ordinary bubble, full colour, after everything
+  sent so far and above the Working row. It stays there when the turn takes it
   (at the next tool call on Claude Code). Chat uses the first option from
   `queueTimingOptions` in `tui/src/queue.ts`, which is `steer` on OpenAI and
   `next-turn` elsewhere. Ctrl+O keeps the queue rows and timing choices.
-- Chat keeps delivery order. An update the agent posted before it received
-  a queued prompt stays above that prompt. Otherwise the update can look
-  like a reply to something the agent had yet to see. Waiting bubbles follow
-  the committed history. As the turn takes each prompt, its echo replaces
-  the waiting bubble at the end of that history. Grouping and day rows
-  still use the original send time (`queuedAt`, falling back to `startedAt`).
+- Chat view, every message (his and the agent's) sits in the order it was
+  sent: live, after the turn, on reopen, on every client (owner, Dec 23 2026:
+  "the chat view should have no trace of the fact of queuing"). It replaces
+  the Dec 17 rule, delivery order, which put an update above a message he had
+  already sent. Nothing in Chat may tell that a message waited: not its place,
+  a jump when it is taken, dimming, a label, its group, day or times. A
+  message that waited is stored after what the agent sent meanwhile, as the
+  model saw it, with `metadata.queuedAt`, the queue entry's `createdAt`.
+  `chatorder.ts` lists his waiting messages with the stored ones and puts each
+  before the first message, reply or error later than it. It never goes above
+  one of his own sent straight to an idle agent (stamped by his machine's
+  clock). One the daemon hasn't confirmed yet is the newest. Waiting and
+  taken messages take the same path through `buildMessageLines`, so delivery
+  leaves the rows as they are. Display only: the transcript, the model's
+  context, Ctrl+O and Ctrl+I keep the stored order and the queue.
 - Ctrl+Q with his messages still waiting to steer (Claude Code waits for a
   tool boundary): the turn stops, and the next turn, started from the first
   of them, takes the others into its first request (`runAgentLoop`

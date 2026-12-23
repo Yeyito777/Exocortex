@@ -4,8 +4,8 @@
  */
 import { randomUUID } from "node:crypto";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
-import { isReplayHistoryMessage } from "./messages";
-import type { ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
+import { isReplayHistoryMessage, type StoredMessage } from "./messages";
+import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import { checkpointTailHasher, type ReplayHash } from "./checkpoint-tail-integrity";
 
 /** One connection per path for hashes and instructions, which never wait for a job. */
@@ -13,7 +13,12 @@ const urgentStores = new Map<string, SqliteConversationStore>();
 /** A job reads one snapshot across its turns, so each has a connection of its own; two are kept for the next. */
 const idleStores: SqliteConversationStore[] = [];
 const IDLE_STORES = 2;
-type Prefix = { hash: ReplayHash; historyCount: number; hashes: Array<[number, string]> };
+/** `ends`: states after a tail that was hashed before, newest last, so an append hashes only what it adds. */
+type Prefix = { hash: ReplayHash; historyCount: number; hashes: Array<[number, string]>; ends: TailEnd[] };
+type TailEnd = ArchiveHashCursor & { state: ReplayHash };
+/** A turn hashes the transcript and a copy with the queued message on it: the last few ends cover both. */
+const MAX_TAIL_ENDS = 4;
+const digest = (hash: ReplayHash) => hash.copy().digest("hex").slice(0, 24);
 const prefixes = new Map<string, Prefix>();
 type Read = NonNullable<ReturnType<SqliteConversationStore["loadRuntimeWindow"]>>;
 const cache = new Map<string, { read: Read; token: string; bytes: number }>();
@@ -180,6 +185,7 @@ function finish(request: JobRequest, key: string, store: SqliteConversationStore
   };
   if (result.window) prefixes.set(handle, {
     hash: loaded.baseHash.copy(), historyCount: result.window.prefixHistoryCount, hashes: loaded.prefixHashes,
+    ends: [tailEnd(loaded.tailHash, result.window, result.conversation.messages)],
   });
   void deliver(request.requestId, result);
 }
@@ -204,6 +210,11 @@ function fail(requestId: number, error: unknown) {
   send({ requestId, error: error instanceof Error ? error.message : String(error) });
 }
 
+function tailEnd(state: ReplayHash, window: NonNullable<ConversationLoadResult["window"]>, messages: StoredMessage[]): TailEnd {
+  const tail = window.sparse ? messages : messages.slice(window.prefixSequence);
+  return { position: tail.length, historyCount: window.prefixHistoryCount + tail.filter(isReplayHistoryMessage).length, hash: digest(state), state };
+}
+
 globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
   const request = event.data;
   if (request.type === "more") {
@@ -222,22 +233,25 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
     let prefix = prefixes.get(request.window.handle);
     if(!prefix && request.window.hashAnchor){
       prefix={hash:checkpointTailHasher(request.window.hashAnchor),historyCount:request.window.prefixHistoryCount,
-        hashes:[[request.window.hashAnchor.historyCount,request.window.hashAnchor.hash]]};
+        hashes:[[request.window.hashAnchor.historyCount,request.window.hashAnchor.hash]],ends:[]};
       prefixes.set(request.window.handle,prefix);
     }
     if (!prefix) {
       const restored = urgentStore(request.path).loadPrefixHash(request.window.conversationId, request.window.prefixSequence);
       if (restored.historyCount !== request.window.prefixHistoryCount
-          || restored.hash.copy().digest("hex").slice(0, 24) !== request.window.prefixHash) {
+          || digest(restored.hash) !== request.window.prefixHash) {
         throw new Error("Archived prefix changed while restoring its hash state");
       }
-      prefix = { ...restored, hashes: [] };
+      prefix = { ...restored, hashes: [], ends: [] };
       prefixes.set(request.window.handle, prefix);
     }
-    const hash = prefix.hash.copy();
-    const hashes = new Map(prefix.hashes);
-    let count = prefix.historyCount;
-    if(!request.window.hashAnchor || count>request.window.hashAnchor.historyCount)hashes.set(count, hash.copy().digest("hex").slice(0, 24));
+    const from = request.from;
+    const known = from && prefix.ends.findLast(end => end.position === from.position && end.historyCount === from.historyCount && end.hash === from.hash);
+    if (from && !known) { send({ requestId: request.requestId, staleCursor: true }); return; }
+    const hash = (known?.state ?? prefix.hash).copy();
+    const hashes = new Map(known ? [] : prefix.hashes);
+    let count = known?.historyCount ?? prefix.historyCount;
+    if(!request.window.hashAnchor || count>request.window.hashAnchor.historyCount)hashes.set(count, digest(hash));
     for (const message of request.tail) {
       if (isReplayHistoryMessage(message)) {
         if(!request.window.hashAnchor || count>=request.window.hashAnchor.historyCount){
@@ -246,8 +260,10 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
         }
         count++;
       }
-      if(!request.window.hashAnchor || count>request.window.hashAnchor.historyCount)hashes.set(count, hash.copy().digest("hex").slice(0, 24));
+      if(!request.window.hashAnchor || count>request.window.hashAnchor.historyCount)hashes.set(count, digest(hash));
     }
+    prefix.ends.push({ position: (from?.position ?? 0) + request.tail.length, historyCount: count, hash: digest(hash), state: hash });
+    if (prefix.ends.length > MAX_TAIL_ENDS) prefix.ends.shift();
     send({ requestId: request.requestId, hashes: [...hashes] });
   } catch (error) { fail(request.requestId, error); }
 };

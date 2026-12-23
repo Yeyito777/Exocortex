@@ -9,6 +9,7 @@
  * serialized as canonical messages or submitted to a provider.
  */
 import type { StoredMessage } from "./messages";
+import type { ArchiveHashCursor } from "./conversation-load-protocol";
 import type { CheckpointHashAnchor } from "./checkpoint-tail-integrity";
 
 export interface ArchiveProofSnapshot {
@@ -197,6 +198,33 @@ export function bindArchiveHashProof(
   }
   for (const [count, hash] of hashes) combined.set(count, hash);
   proofs.set(messages, { window, snapshot: snapshot(messages), hashes: combined });
+}
+
+/**
+ * The proven part of a transcript that only grew since: where hashing can go
+ * on. Null when nothing is proven yet or a proven message changed.
+ */
+export function archiveHashCursor(messages: StoredMessage[]): ArchiveHashCursor | null {
+  const proof = proofs.get(messages);
+  if (!proof || proof.snapshot.length > messages.length || !matches(messages, proof.snapshot, proof.snapshot.length)) return null;
+  const { window, snapshot: saved } = proof;
+  const offset = window.sparse ? 0 : window.prefixSequence;
+  if (saved.length < offset) return null;
+  const historyCount = (window.sparse ? window.prefixHistoryCount : 0) + saved.reduce((n, entry) => n + Number(entry.replay), 0);
+  const hash = proof.hashes.get(historyCount);
+  return hash ? { position: saved.length - offset, historyCount, hash } : null;
+}
+
+/** Bind hashes of the messages after the proven part; everything before keeps its proof. */
+export function extendArchiveHashProof(messages: StoredMessage[], from: ArchiveHashCursor, hashes: Array<[number, string]>): void {
+  const proof = proofs.get(messages);
+  if (!proof) throw new Error("Archived conversation was released during off-thread hashing");
+  // A copy, up to the proven part: transcript copies share the map, and one
+  // that was cut short and grew differently must not keep the other's hashes.
+  const combined = new Map<number, string>();
+  for (const [count, hash] of proof.hashes) if (count <= from.historyCount) combined.set(count, hash);
+  for (const [count, hash] of hashes) combined.set(count, hash);
+  proofs.set(messages, { window: proof.window, snapshot: [...proof.snapshot, ...snapshot(messages.slice(proof.snapshot.length))], hashes: combined });
 }
 
 export function archiveProofSnapshot(messages: StoredMessage[]): ArchiveProofSnapshot[] {

@@ -1,16 +1,19 @@
 /**
  * When the daemon prunes Claude Code session files (session-prune.ts): once a
- * day, the first time a while after it starts, in a process of its own so
- * reading the transcripts never holds up the daemon. Sessions its running
- * processes hold are named to it and stay.
+ * day however often it restarts, never right after a start, in a process of
+ * its own at the lowest priority: it reads the whole conversation store and
+ * the transcripts. Sessions its running processes hold are named to it and stay.
  */
 
 import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
+import { constants, setPriority } from "node:os";
+import { dataDir } from "@exocortex/shared/paths";
 import { join } from "path";
 import { log } from "../../log";
 import { listClaudeAccounts } from "./accounts";
 import { heldClaudeSessionIds } from "./session";
-import { ensureClaudeTranscriptRetention } from "./session-prune";
+import { CLAUDE_SESSION_ALIASES_FILE, ensureClaudeTranscriptRetention } from "./session-prune";
 
 const FIRST_PRUNE_DELAY_MS = 10 * 60_000;
 const PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
@@ -31,6 +34,7 @@ export function ensureClaudeRetentionSettings(): void {
 
 function runPrune(): void {
   const child = spawn(process.execPath, [CLI, "--apply", "--json", "--protect", heldClaudeSessionIds().join(",")], { stdio: ["ignore", "pipe", "pipe"] });
+  if (child.pid) try { setPriority(child.pid, constants.priority.PRIORITY_LOW); } catch { /* already gone */ }
   let stdout = "";
   let stderr = "";
   child.stdout.on("data", chunk => { stdout += String(chunk); });
@@ -54,6 +58,12 @@ function runPrune(): void {
   });
 }
 
+/** How long after a start the first prune is due: a day after the last one, which wrote the alias file. */
+export function firstPruneDelay(aliasesPath: string, now = Date.now()): number {
+  const last = statSync(aliasesPath, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+  return Math.min(PRUNE_INTERVAL_MS, Math.max(FIRST_PRUNE_DELAY_MS, last + PRUNE_INTERVAL_MS - now));
+}
+
 /** Start the daily prune; returns a function that stops it. */
 export function scheduleClaudeSessionPrune(): () => void {
   let interval: ReturnType<typeof setInterval> | null = null;
@@ -61,7 +71,7 @@ export function scheduleClaudeSessionPrune(): () => void {
     runPrune();
     interval = setInterval(runPrune, PRUNE_INTERVAL_MS);
     interval.unref?.();
-  }, FIRST_PRUNE_DELAY_MS);
+  }, firstPruneDelay(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE)));
   first.unref?.();
   return () => {
     clearTimeout(first);
