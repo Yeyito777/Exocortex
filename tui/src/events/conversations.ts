@@ -40,12 +40,10 @@ import {
 import { projectConversationBtw } from "../btw/state";
 import {
   applyPreservedToolResultOutputs,
-  captureAssistantDisplaySnapshot,
+  capturePendingBlocks,
   collectDisplayedToolResultOutputs,
-  logDiskSyncAppliedAssistantDiff,
-  logDiskSyncAssistantDiff,
   preserveLocalAssistantExtensionAfterDiskSync,
-} from "./disk-sync-diagnostics";
+} from "./disk-sync";
 import { pushDisplayEntries } from "./display";
 import { hydratePendingAIFromSnapshot } from "./pending-ai";
 import { fallbackProvider } from "./provider";
@@ -346,21 +344,13 @@ export function handleConversationLoaded(
     sameConversation,
     event.hasOlderHistory ?? false,
   );
-  const beforeApply = sameConversation ? captureAssistantDisplaySnapshot(state) : null;
+  const pendingBefore = sameConversation ? capturePendingBlocks(state) : null;
   // Bodies already fetched (or streamed) survive a compact same-conversation
   // reload; only results scrolled into view without one are fetched afterward.
   const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded
     ? collectDisplayedToolResultOutputs(state)
     : new Map();
 
-  // A remote open's placeholder shows nothing yet, so it has nothing to diff.
-  if (sameConversation) {
-    logDiskSyncAssistantDiff("conversation_loaded", event.convId, state, {
-      entries: event.entries,
-      pendingAI: event.pendingAI ?? null,
-      toolOutputsIncluded: event.toolOutputsIncluded,
-    });
-  }
   // A reconnect can cross a turn boundary. Do not merge an old partial
   // response into the next turn or show it again below its final answer.
   const localStart = state.pendingAI?.metadata?.startedAt;
@@ -515,18 +505,7 @@ export function handleConversationLoaded(
     })}`);
   }
 
-  const preservedAssistantExtensionResult = sameTurn
-    ? preserveLocalAssistantExtensionAfterDiskSync("conversation_loaded", event.convId, beforeApply, state)
-    : { preservedBlocks: 0, beforeBlocks: 0, afterBlocks: 0, mergedBlocks: 0 };
-
-  logDiskSyncAppliedAssistantDiff("conversation_loaded", event.convId, beforeApply, state, {
-    preservedToolOutputs: preservedToolOutputResult.patchedOutputs,
-    preservedToolNames: preservedToolOutputResult.patchedToolNames,
-    preservedAssistantExtensionBlocks: preservedAssistantExtensionResult.preservedBlocks,
-    assistantBlocksBeforeDiskSync: preservedAssistantExtensionResult.beforeBlocks,
-    assistantBlocksAfterDiskSync: preservedAssistantExtensionResult.afterBlocks,
-    assistantBlocksAfterPreserve: preservedAssistantExtensionResult.mergedBlocks,
-  });
+  if (sameTurn) preserveLocalAssistantExtensionAfterDiskSync("conversation_loaded", event.convId, pendingBefore, state);
 
   // Queue state is synchronized independently through queue_updated so every
   // client sees all conversations' entries, not only the one being loaded.
