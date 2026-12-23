@@ -16,7 +16,7 @@ export * from "@exocortex/shared/messages";
 import { CONTEXT_COMPACTION_FINISHED_KIND, DEFAULT_EFFORT, LEGACY_CALL_STATUS_KIND, createMessageMetadata, type ProviderId, type ModelId, type EffortLevel, type MessageMetadata, type ConversationSummary, type FolderSummary, type ImageAttachment, type ImageRef, type ConversationGoal, type ToolCallPresentation, type UserMessageAutomation } from "@exocortex/shared/messages";
 import type { AssistantProviderData } from "./providers/provider-data";
 import { createHash } from "crypto";
-import { archiveWindow, provenArchiveHashes, assertCanonicalMessage, replayHistoryCount, type ArchiveWindow } from "./conversation-window";
+import { archiveWindow, provenArchiveHashes, provenReplayEdge, assertCanonicalMessage, replayHistoryCount, type ArchiveWindow } from "./conversation-window";
 
 export interface ContextTokenBreakdown {
   userText: number;
@@ -365,6 +365,8 @@ export function currentReplayHistoryPrefix(messages: StoredMessage[]): {
   hash: string;
 } {
   if (archiveWindow(messages)) {
+    const edge = provenReplayEdge(messages);
+    if (edge) return edge;
     const totalHistoryCount = replayHistoryCount(messages);
     const proof = provenArchiveHashes(messages, [totalHistoryCount])!;
     return { historyCount: totalHistoryCount, hash: proof.get(totalHistoryCount)! };
@@ -964,6 +966,22 @@ export function rewindValidatedActiveContextToHistoryCount(
 /** True for user-authored prompts, excluding tool_result containers and model-visible system notices. */
 export function isRealUserMessage(msg: StoredMessage): boolean {
   return msg.role === "user" && !isToolResultMessage(msg) && !isModelVisibleSystemNotice(msg);
+}
+
+export interface MetadataSearch {
+  /** A time before which the prompt looked for cannot have been made. */
+  since?: number;
+  /** Look among this role's messages instead of the prompts. */
+  role?: "assistant";
+}
+
+export function messageHasMetadata(message: StoredMessage, fields: Record<string, string | number | boolean>, role?: MetadataSearch["role"]): boolean {
+  if (role ? message.role !== role : !isRealUserMessage(message)) return false;
+  return Object.entries(fields).every(([path, value]) => {
+    let current: unknown = message.metadata;
+    for (const key of path.split(".")) current = (current as Record<string, unknown> | null)?.[key];
+    return current === value;
+  });
 }
 
 /** Build API-ready user content — structured array when images are present, plain string otherwise. */

@@ -333,7 +333,7 @@ async function startDaemon(): Promise<void> {
     runOwnerReplyRestampOnce({
       candidates: () => convStore.listAllSummaries()
         .filter(summary => summary.updatedAt >= OWNER_CHAT_SINCE && !summary.parentConversationId && ownerChatShape(summary.id))
-        .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, "assistant"))
+        .filter(summary => hasMessageMetadata(summary.id, { ownerReply: true }, { role: "assistant" }))
         .map(summary => summary.id),
       load: id => convStore.get(id),
       save: id => { convStore.markDirty(id, "messages"); convStore.flush(id); },
@@ -369,7 +369,7 @@ async function startDaemon(): Promise<void> {
   // removing its queue copy, the transcript's durable queueEntryId wins.
   const deliveredQueueIds = new Set<string>();
   for (const queued of convStore.listQueuedMessages()) {
-    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id })) {
+    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id }, { since: queued.createdAt })) {
       deliveredQueueIds.add(queued.id);
     }
   }

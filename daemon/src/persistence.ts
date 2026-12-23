@@ -6,7 +6,7 @@
  * like-for-like performance baselines.
  */
 
-import { summarizeConversation, type Conversation, type ConversationSummary, type PersistedConversationSummary, type PersistedFolderSummary } from "./messages";
+import { messageHasMetadata, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
@@ -150,14 +150,9 @@ export function conversationReadIsCurrent(id: string, revision: string | null): 
   return store().runtimeCacheToken(id) === revision;
 }
 
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
-  if (backend === "sqlite") return store().hasMessageMetadata(id, fields, role);
-  return jsonPersistence.load(id)?.messages.some(message => (!role || message.role === role)
-    && Object.entries(fields).every(([path, value]) => {
-      let current: unknown = message.metadata;
-      for (const key of path.split(".")) current = (current as Record<string, unknown> | null)?.[key];
-      return current === value;
-    })) ?? false;
+export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
+  if (backend === "sqlite") return store().hasMessageMetadata(id, fields, search);
+  return jsonPersistence.load(id)?.messages.some(message => messageHasMetadata(message, fields, search.role)) ?? false;
 }
 
 export function policyMetadata(id: string) {
