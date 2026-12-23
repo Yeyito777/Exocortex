@@ -208,8 +208,10 @@ describe("shape per route", () => {
       expect(shapes.forRoute("ssh:whale")).toEqual(DEFAULT_RESOURCES_SHAPE);
       shapes.remember("ssh:whale", shapeOf(WHALE));
       shapes.remember("local", null);
+      shapes.flushSync();
       const written = readFileSync(path, "utf8");
       shapes.remember("ssh:whale", shapeOf(WHALE));
+      shapes.flushSync();
       expect(readFileSync(path, "utf8")).toBe(written);
 
       const next = new ResourcesShapes(path);

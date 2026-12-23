@@ -1,4 +1,5 @@
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "../configfile";
 import { focusSidebarItem } from "./selection";
 import type { SidebarState } from "./state";
 import { revealFolderInTree, type SidebarFolderView } from "./tree";
@@ -9,7 +10,7 @@ export function loadSidebarFolderViewPreference(): SidebarFolderView {
 }
 
 export function saveSidebarFolderViewPreference(view: SidebarFolderView): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.tui = { ...(config.tui ?? {}), sidebarFolders: view };
   });
 }

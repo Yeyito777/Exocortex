@@ -4,14 +4,15 @@
 
 import type { ProviderAuthAccountInfo } from "./protocol";
 import type { RenderState } from "./state";
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "./configfile";
 
 export function loadHideSensitiveInfoPreference(): boolean {
   return readExocortexConfig().tui?.hideSensitiveInfo === true;
 }
 
 export function saveHideSensitiveInfoPreference(enabled: boolean): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.tui = { ...(config.tui ?? {}), hideSensitiveInfo: enabled };
   });
 }

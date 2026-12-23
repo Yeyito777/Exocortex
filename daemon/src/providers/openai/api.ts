@@ -3,6 +3,7 @@ import { createAbortError, isAbortLikeError } from "../../abort";
 import { log } from "../../log";
 import { createHash } from "crypto";
 import { isDeepStrictEqual } from "node:util";
+import { job } from "../../freeze-monitor";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { accountScopeForKey, currentOpenAILoginKind, getCurrentAccountKey, getOpenAIAuthSessionRevision, getVerifiedSession } from "./auth";
 import { AuthError, isContextWindowProviderError, isNonRetryableProviderError, NonRetryableProviderError } from "../errors";
@@ -530,7 +531,7 @@ async function streamMessageHttpWithSession(
   }
 
   consumeCompactionRequestAttempt(options);
-  const requestText = JSON.stringify(requestBody);
+  const requestText = job("write model request", () => JSON.stringify(requestBody));
   requestCallbacks.onRequestSent?.("http", Buffer.byteLength(requestText));
   const res = await fetch(url, {
     method: "POST",
