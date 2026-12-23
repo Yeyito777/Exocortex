@@ -51,14 +51,14 @@ export async function buildBundle(path: string, root = ROOT): Promise<void> {
   const dist = join(root, "tui/dist");
   const work = join(dist, `.build-${process.pid}`);
   try {
-    const build = Bun.spawn(["nice", "-n", "19", process.execPath, "build", "--target=bun", "--format=cjs", "--bytecode", "--external=sharp", `--outdir=${work}`, join(root, "tui/src/start.ts")],
+    const build = Bun.spawn(["nice", "-n", "19", process.execPath, "build", "--target=bun", "--format=cjs", "--bytecode", "--external=sharp", `--outdir=${work}`, join(root, "tui/src/main.ts")],
       { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     build.unref();
     // Edited meanwhile: which version was compiled is unknown.
     if (await build.exited !== 0 || bundlePath(root) !== path) return;
     for (const name of await readdir(dist)) if (name.startsWith("tui-")) await rm(join(dist, name), { force: true });
     // The sources last: a start in between finds no copy rather than half of one.
-    for (const [from, to] of [["start.js.jsc", `${path}.jsc`], ["start.js", path]] as const) {
+    for (const [from, to] of [["main.js.jsc", `${path}.jsc`], ["main.js", path]] as const) {
       const file = await open(join(work, from), "r+");
       await file.sync(); // An empty copy after a power cut would keep the TUI from starting.
       await file.close();

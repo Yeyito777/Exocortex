@@ -9,8 +9,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const source = (path: string, text: string) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), text); };
 source("bun.lock", "");
 source("shared/src/word.ts", `export const word = "one";`);
-source("tui/src/start.ts", `import { word } from "../../shared/src/word"; void import("./main").then(({ say }) => say(word));`);
-source("tui/src/main.ts", `import { resolve } from "node:path"; export const say = (word: string) => console.log(word, resolve(import.meta.dir, "../.."), new URL("./x.ts", import.meta.url).pathname);`);
+source("tui/src/main.ts", `import { resolve } from "node:path"; import { word } from "../../shared/src/word"; console.log(word, resolve(import.meta.dir, "../.."), new URL("./x.ts", import.meta.url).pathname);`);
 /** As launch.ts does, printing "from source" where it would start from there. */
 const run = (path: string) => Bun.spawnSync([process.execPath, "-e", `import { loadBundle } from ${JSON.stringify(join(import.meta.dir, "bundle.ts"))};
   if (!await loadBundle(${JSON.stringify(path)})) console.log("from source");`]).stdout.toString().trim();
@@ -57,7 +56,7 @@ test("sources that do not build, or changed while building, leave no copy", asyn
   const broken = bundlePath(root);
   await buildBundle(broken, root);
   expect(existsSync(broken)).toBe(false);
-  source("tui/src/main.ts", "export const say = console.log;");
+  source("tui/src/main.ts", "console.log(1);");
   await buildBundle(broken, root);
   expect(existsSync(broken)).toBe(false);
 }, 30_000);

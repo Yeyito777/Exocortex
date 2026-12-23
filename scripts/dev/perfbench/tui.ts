@@ -333,6 +333,7 @@ await group("type", async () => {
 });
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
+  tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
   const agents = await Promise.all(Array.from({ length: 10 }, (_, i) => fresh(`agent ${i}`)));
   const turns = [say(live!, "talk 2500"), ...agents.map(id => say(id, "work 25"))];
   await Promise.all(turns.map(t => t.sent)); await Bun.sleep(1000);
