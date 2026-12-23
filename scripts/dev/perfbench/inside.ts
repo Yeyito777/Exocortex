@@ -100,7 +100,7 @@ class Client {
 let daemon: ReturnType<typeof Bun.spawn>;
 async function startDaemon(): Promise<{ socketMs: number; listMs: number }> {
   const t = performance.now();
-  daemon = Bun.spawn(["bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
+  daemon = Bun.spawn([...(process.env.SYSCALLS ? ["strace", "-D", "-y", "-T", "-ttt", "-s", "0", "-e", "trace=%file,%desc,ftruncate,fsync,fdatasync", "-o", `${config}/strace`] : []), "bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
   let client: Client | null = null;
   while (!client) {
     if (daemon.exitCode !== null) throw new Error(`daemon exited: ${readFileSync(join(config, "daemon.err"), "utf8").slice(-2000)}`);
@@ -256,6 +256,7 @@ if (want("start")) {
 const lags = existsSync(join(runtimeDir(), "exocortex.log")) ? [...readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/event_loop_lag \{"lagMs":([\d.]+)/g)].map(m => +m[1]!) : [];
 put("daemon-logged freezes ms", lags);
 await stopDaemon();
+if (process.env.SYSCALLS) writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "strace"), readFileSync(join(config, "strace")));
 if (process.env.PROF) for (const f of new Bun.Glob("*.cpuprofile").scanSync(join(config, "prof"))) writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "cpuprofile"), readFileSync(join(config, "prof", f)));
 writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "err"), readFileSync(join(config, "daemon.err")));
 writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "log"), readFileSync(join(runtimeDir(), "exocortex.log")));

@@ -9,7 +9,7 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
  */
 
 import { log } from "./log";
-import { jobs } from "./freeze-monitor";
+import { job, jobs, mark } from "./freeze-monitor";
 import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
 import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
@@ -637,7 +637,7 @@ async function orchestrateAdmittedAssistantTurn(
   try {
     // Existing conversations are migrated lazily; startup remains summary-only
     // and does not create one directory per archived conversation.
-    workingDirectory = appTurnWorkingDirectory(convId) ?? ensureConversationWorkspace(convId);
+    workingDirectory = appTurnWorkingDirectory(convId) ?? job("open workspace", () => ensureConversationWorkspace(convId));
   } catch (err) {
     const message = `Could not prepare conversation workspace: ${err instanceof Error ? err.message : String(err)}`;
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
@@ -863,6 +863,7 @@ async function orchestrateAdmittedAssistantTurn(
     return buildErrorOutcome(blockedByKey);
   }
 
+  mark("turn admitted");
   const ac = new RetryableStreamAbortController();
   // A standalone compaction has no unfinished assistant turn to replay after a
   // daemon restart. It is still an active job so abort, queueing, and shutdown
@@ -1139,7 +1140,7 @@ async function orchestrateAdmittedAssistantTurn(
   let apiMessages: ApiMessage[] = [];
   let contextPreparationError: unknown;
   try {
-    if (conv.activeContext && !isValidActiveContextCached(conv.activeContext, conv.messages)) {
+    if (conv.activeContext && !job("check compacted context", () => isValidActiveContextCached(conv.activeContext!, conv.messages))) {
       const quarantinePath = quarantineActiveContext(
         convId,
         conv.activeContext,
@@ -1149,7 +1150,7 @@ async function orchestrateAdmittedAssistantTurn(
       // Preserve the checkpoint in place as well: clearing it would make the
       // next /replay silently submit the full archive again.
     }
-    apiMessages = buildConversationApiContext(conv, accountScope).messages;
+    apiMessages = job("build model context", () => buildConversationApiContext(conv, accountScope).messages);
   } catch (error) {
     // Surface preparation failures through the normal turn error/finally path
     // below, so streaming state, subscriptions and the abort controller settle.
@@ -2136,6 +2137,7 @@ async function orchestrateAdmittedAssistantTurn(
   // ── Run provider/agent loop ───────────────────────────────────────
 
   startStreamingSnapshotHeartbeat();
+  mark("turn ready");
 
   try {
     if (contextPreparationError && liveConv.activeContext

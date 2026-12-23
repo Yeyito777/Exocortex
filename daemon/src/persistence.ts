@@ -13,6 +13,7 @@ import type { HistoryWindowOptions } from "./history-pagination";
 import type { DisplayEntry } from "./display";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
+import { jobMethods } from "./freeze-monitor";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
 import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
@@ -80,7 +81,7 @@ export async function prepareConversationStoreSchema(path = sqliteConversationSt
 function store(): SqliteConversationStore {
   if (backend !== "sqlite") throw new Error("SQLite conversation store is not selected");
   if (!sqlite) {
-    sqlite = new SqliteConversationStore();
+    sqlite = jobMethods("store", new SqliteConversationStore());
     const report = sqlite.importLegacyIfNeeded();
     if (report.status === "incomplete") {
       const detail = report.skipped.slice(0, 5).map((item) => `${item.id}: ${item.error}`).join("; ");
