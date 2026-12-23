@@ -26,12 +26,16 @@ export interface PagesRequest {
   /** Also the page before the first one. */
   older?: PageRequest;
 }
-export interface StoredPages {
+export interface PageAnswer { request: PageRequest; page: StoredDisplayHistoryPage | null }
+export interface FirstPage extends PageAnswer {
   revision: string | null;
-  pages: Array<{ request: PageRequest; page: StoredDisplayHistoryPage | null }>;
+  /** The page before it follows. */
+  olderFollows: boolean;
 }
+/** Both pages are of one snapshot. The first does not wait for the older one; that is null if it could not be read. */
+export interface StoredPages extends FirstPage { older: Promise<PageAnswer | null> | null }
 export type PageWorkerRequest = { type: "start"; path: string } | { type: "read"; read: number; request: PagesRequest };
-export type PageWorkerResponse = { ready: true } | { read: number; pages: StoredPages } | { read: number; error: string };
+export type PageWorkerResponse = { ready: true } | { read: number; first: FirstPage } | { read: number; older: PageAnswer } | { read: number; error: string };
 
 export function pageRequest(turns: number, beforeEntryIndex: number | undefined, windowOptions: HistoryWindowOptions = {}): PageRequest {
   const { isOwnSubagent, ...options } = windowOptions;
@@ -39,8 +43,8 @@ export function pageRequest(turns: number, beforeEntryIndex: number | undefined,
 }
 
 /** The page read for exactly this request, or undefined. */
-export function pageFor(stored: StoredPages, request: PageRequest): StoredDisplayHistoryPage | null | undefined {
-  return stored.pages.find(({ request: read }) => Bun.deepEquals(read, request))?.page;
+export function pageFor(answer: PageAnswer, request: PageRequest): StoredDisplayHistoryPage | null | undefined {
+  return Bun.deepEquals(answer.request, request) ? answer.page : undefined;
 }
 
 /** How long the worker may take over one read before the main thread reads for itself. */
@@ -54,7 +58,8 @@ export class PageReader {
   private startsUntil = 0;
   private last = 0;
   private limit: ReturnType<typeof setTimeout> | undefined;
-  private readonly waiting = new Map<number, (pages: StoredPages | null) => void>();
+  /** Who waits for each read's next answer; null when there will be none. */
+  private readonly waiting = new Map<number, (answer: Exclude<PageWorkerResponse, { ready: true }> | null) => void>();
 
   constructor(private readonly path: string, private readonly answerMs = ANSWER_MS, private readonly createWorker = defaultWorker) {
     this.start();
@@ -64,11 +69,18 @@ export class PageReader {
   read(request: PagesRequest): Promise<StoredPages | null> {
     const worker = this.worker ?? this.start();
     const read = ++this.last;
-    return new Promise(resolve => {
-      this.waiting.set(read, resolve);
-      if (this.waiting.size === 1) this.watch();
-      worker.postMessage({ type: "read", read, request } satisfies PageWorkerRequest);
+    const { promise, resolve } = Promise.withResolvers<StoredPages | null>();
+    this.waiting.set(read, answer => {
+      if (!answer || !("first" in answer)) return resolve(null);
+      let older: Promise<PageAnswer | null> | null = null;
+      if (answer.first.olderFollows) older = new Promise(done => {
+        this.waiting.set(read, next => done(next && "older" in next ? next.older : null));
+      });
+      resolve({ ...answer.first, older });
     });
+    if (this.waiting.size === 1) this.watch();
+    worker.postMessage({ type: "read", read, request } satisfies PageWorkerRequest);
+    return promise;
   }
 
   stop(): void { this.end(); }
@@ -83,8 +95,9 @@ export class PageReader {
       this.startsUntil = 0;
       if ("ready" in data) return this.watch();
       if ("error" in data) log("warn", `sqlite: reading a page failed: ${data.error}`);
-      this.waiting.get(data.read)?.("error" in data ? null : data.pages);
+      const answered = this.waiting.get(data.read);
       this.waiting.delete(data.read);
+      answered?.(data);
       this.watch();
     };
     worker.onerror = event => { if (this.worker === worker) this.end(event.message); };
@@ -103,8 +116,9 @@ export class PageReader {
 
   private giveUp(state: string): void {
     if (this.waiting.size) log("warn", `sqlite: ${this.waiting.size} page read(s) done on the main thread: the page reader is ${state}`);
-    for (const resolve of this.waiting.values()) resolve(null);
+    const waiting = [...this.waiting.values()];
     this.waiting.clear();
+    for (const answered of waiting) answered(null);
   }
 
   /** The next read starts another worker. */
@@ -122,11 +136,15 @@ function defaultWorker(): Worker {
   return new Worker((existsSync(source) ? source : new URL("./page-read-worker.js", import.meta.url)).href, { type: "module" });
 }
 
-let reader: PageReader | null = null;
+type Reader = Pick<PageReader, "read" | "stop">;
+let reader: Reader | null = null;
 /** At daemon start: starting a worker takes a few hundred milliseconds, which the first open would wait for. */
-export function startPageReader(create = () => new PageReader(sqliteConversationStorePath())): void { reader ??= create(); }
+export function startPageReader(): Reader { return reader ??= new PageReader(sqliteConversationStorePath()); }
 export function stopPageReader(): void { reader?.stop(); reader = null; }
-export function readPages(request: PagesRequest): Promise<StoredPages | null> {
-  startPageReader();
-  return reader!.read(request);
+export function readPages(request: PagesRequest): Promise<StoredPages | null> { return startPageReader().read(request); }
+/** Returns the one used before. */
+export function usePageReaderForTest(next: Reader): Reader | null {
+  const previous = reader;
+  reader = next;
+  return previous;
 }

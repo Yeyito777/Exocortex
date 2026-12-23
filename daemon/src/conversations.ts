@@ -3336,6 +3336,7 @@ export function getStoredDisplayPage(
     const readStartedAt = diagnostics ? performance.now() : 0;
     const readThere = read?.stored && persistence.conversationReadIsCurrent(id, read.stored.revision)
       ? pageFor(read.stored, pageRequest(turns, beforeEntryIndex, windowOptions)) : undefined;
+    if (read) read.used = readThere !== undefined;
     const from = readThere !== undefined ? "worker" : !read ? "here" : read.failed ? "here: reader failed" : "here: changed meanwhile";
     const page = readThere !== undefined ? readThere
       : job(`page read ${from}`, () => persistence.loadDisplayPage(id, turns, beforeEntryIndex, windowOptions));
@@ -3584,7 +3585,7 @@ export function displayIsStored(id: string): boolean {
 }
 
 /** What reading a chat's pages ahead gave: them, or why there are none. */
-export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: number }
+export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: number; /** getStoredDisplayPage gave this page. */ used?: boolean }
 
 /**
  * Pages read in a worker, for getStoredDisplayPage to use in the step that

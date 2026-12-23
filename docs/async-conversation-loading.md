@@ -15,7 +15,8 @@ of milliseconds to unpack, so this holds for warm chats too.
 
 The daemon then does the rest in one synchronous step, as it did when it read
 the pages itself: check that nothing is unsaved and the revision still holds,
-add the live blocks, send, subscribe. If the chat changed, the worker reads
+add the live blocks, send, subscribe. The older page of the same snapshot
+follows when it is read; the first does not wait for it. If the chat changed, the worker reads
 again, three times at most; after that, and when the worker fails or does not
 answer in 2 s, the main thread reads. The freeze log names that
 `page read here: …`, and `perf: conversation_open` says `pageRead`.

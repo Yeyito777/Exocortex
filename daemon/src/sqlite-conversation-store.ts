@@ -54,7 +54,7 @@ import type {
   SaveUnwindOptions,
   TrashStackEntry,
 } from "./json-persistence";
-import type { PageRequest, PagesRequest, StoredPages } from "./page-reads";
+import type { FirstPage, PageAnswer, PageRequest, PagesRequest } from "./page-reads";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
 import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
@@ -3583,17 +3583,16 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.transaction(() => this.loadVerifiedDisplayPage(id, turns, beforeEntryIndex, windowOptions))();
   }
 
-  /** The pages page-reads.ts asks for and the chat's revision, all of one snapshot. */
-  readPages({ id, first, older }: PagesRequest): StoredPages {
-    return this.db.transaction((): StoredPages => {
-      const read = (request: PageRequest) => ({ request, page: this.loadVerifiedDisplayPage(id, request.turns, request.beforeEntryIndex,
+  /** The pages page-reads.ts asks for, of one snapshot: the first and the chat's revision to `found`, then the older one. */
+  readPages({ id, first, older }: PagesRequest, found: (page: FirstPage) => void): PageAnswer | null {
+    return this.db.transaction((): PageAnswer | null => {
+      const read = (request: PageRequest): PageAnswer => ({ request, page: this.loadVerifiedDisplayPage(id, request.turns, request.beforeEntryIndex,
         { ...request.options, ...(request.asksForSubagents ? { isOwnSubagent: this.ownSubagentTest(id) } : {}) }) });
-      const pages = [read(first)];
-      const newest = pages[0]!.page;
-      if (older && newest?.hasOlder) {
-        pages.push(read({ ...older, beforeEntryIndex: newest.startIndex, options: { ...older.options, beforeBlockIndex: newest.startBlockIndex } }));
-      }
-      return { revision: this.runtimeCacheToken(id), pages };
+      const answer = read(first), newest = answer.page;
+      const olderFollows = older !== undefined && newest?.hasOlder === true;
+      found({ ...answer, revision: this.runtimeCacheToken(id), olderFollows });
+      return olderFollows
+        ? read({ ...older, beforeEntryIndex: newest.startIndex, options: { ...older.options, beforeBlockIndex: newest.startBlockIndex } }) : null;
     })();
   }
 

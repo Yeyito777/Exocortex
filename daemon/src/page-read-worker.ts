@@ -16,7 +16,8 @@ globalThis.onmessage = ({ data }: MessageEvent<PageWorkerRequest>) => {
   }
   try {
     store ??= new SqliteConversationStore({ path, readonly: true });
-    post({ read: data.read, pages: store.readPages(data.request) });
+    const older = store.readPages(data.request, first => post({ read: data.read, first }));
+    if (older) post({ read: data.read, older });
   } catch (error) {
     // The database may have been replaced: open it anew next time.
     try { store?.close(); } catch { /* it is given up either way */ }

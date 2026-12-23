@@ -132,7 +132,7 @@ import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-pro
 import { randomUUID } from "crypto";
 import { openAllToolOutputs, openWholeDisplay, type StoredRead } from "./stored-reads";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
-import { pageRequest } from "./page-reads";
+import { pageFor, pageRequest, type PageAnswer } from "./page-reads";
 import type { PageRead } from "./conversations";
 import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
@@ -1297,8 +1297,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     fromCopy?: { seq: number; page: PageBase };
     /** The entries come from this read (stored-reads.ts), after the pinned ones. */
     whole?: StoredRead<WholeDisplayHead>;
-    /** The page, and the one before it, as read in a worker (readPagesAhead). */
+    /** The page as read in a worker (readPagesAhead). */
     read?: PageRead | null;
+    /** The page before the one `rev` was sent with, of the same snapshot. */
+    older?: { answer: PageAnswer; rev: string | undefined };
   }
 
   /** How `target` gets the newest page of a chat. */
@@ -1541,7 +1543,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const windowOptions: HistoryWindowOptions = { ...olderWindow(target, convId, folded, emit), beforeBlockIndex };
     {
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
-      const page = convStore.getStoredDisplayPage(convId, turns, beforeEntryIndex, snapshotDiagnostics, windowOptions, emit.read ?? undefined);
+      const page = (emit.older && pageFor(emit.older.answer, pageRequest(turns, beforeEntryIndex, windowOptions)))
+        ?? convStore.getStoredDisplayPage(convId, turns, beforeEntryIndex, snapshotDiagnostics, windowOptions, emit.read ?? undefined);
       if (page) {
         const sendStartedAt = metrics ? performance.now() : 0;
         const full: ConversationHistoryLoadedEvent = {
@@ -1557,7 +1560,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(page.endBlockIndex > 0 ? { historyEndBlockIndex: page.endBlockIndex } : {}),
           historyTotalEntries: page.totalEntries,
           hasOlderHistory: page.hasOlder,
-          historyRev: convStore.getHistoryRev(convId),
+          historyRev: emit.older ? emit.older.rev : convStore.getHistoryRev(convId),
         };
         const responseBytes = emitPage(target, full, cachedEntryHashes, metrics !== undefined, emit);
         if (metrics) {
@@ -2139,6 +2142,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // warm-up let the turn be admitted first, under the old model. A command
   // waits only behind an earlier one that is still warming.
   const startingConversationCommands = new Map<string, Promise<void>>();
+  /** Per client, the opens and older pages asked for whose (first) page has not been sent. */
+  const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
     if (holdAppCommandUntilReady(client, cmd.type, () => { void handleCommand(client, cmd); })) return;
@@ -2154,6 +2159,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
     const readsPages = cmd.type === "load_conversation" || cmd.type === "load_conversation_history";
+    let pageSent: (() => void) | undefined;
+    if (readsPages) {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      let underWay = pagesUnderWay.get(client);
+      if (!underWay) pagesUnderWay.set(client, underWay = new Set());
+      underWay.add(promise);
+      pageSent = () => { underWay.delete(promise); resolve(); };
+    }
     let markStarted: (() => void) | undefined;
     if (convId !== null && (earlier || warms || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
@@ -2194,10 +2207,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         ...("convId" in cmd && typeof cmd.convId === "string" ? { convId: cmd.convId } : {}),
         message: `Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`,
       });
+      pageSent?.();
       return;
     } finally {
       // Waiters resume in a microtask, after this command's synchronous body.
-      markStarted?.();
+      if (!read?.stored?.older) markStarted?.();
     }
     try { switch (cmd.type) {
 
@@ -2267,6 +2281,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           break;
         }
         server.sendTo(client, { type: "pong", reqId: cmd.reqId });
+        // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
+        await Promise.all(pagesUnderWay.get(client) ?? []);
         // Scratchpad contents lead the list, so a summary's hash never names contents the client lacks.
         sendBootstrapScratchpads(client, client.sidebarView?.conversationIds ?? []);
         // An incremental first page is small and drawn together with the
@@ -4532,9 +4548,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
         // Last, so nothing the first paint needs waits behind it on the wire.
-        // Same synchronous snapshot as the loaded page, so it ends where that begins.
+        // Of the same snapshot as the loaded page, so it ends where that begins.
         let backfillPage: ConversationHistoryLoadedEvent | null = null;
         if (backfill && loaded.olderCursor) {
+          pageSent?.();
+          const answer = read?.used ? await read.stored?.older : null;
+          if (client.socket?.destroyed) return;
           const sent = backfillPage = sendCompactConversationHistory(
             client,
             loadedConvId,
@@ -4546,7 +4565,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             undefined,
             backfill.cachedEntryHashes,
             cmd.viewport?.folded === true,
-            { read, chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
+            { ...(answer ? { older: { answer, rev: loaded.full.historyRev } } : {}), chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
           );
           if (!sent) server.sendTo(client, { type: "error", reqId: backfill.reqId, convId: loadedConvId, message: `Conversation ${loadedConvId} not found` });
         }
@@ -4564,6 +4583,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             live: described,
             liveKey: liveKeyOf(live, described),
           });
+          // What happened while the older page was read.
+          if (backfillPage) markHistoryPushDirty(loadedConvId);
         }
         // Clear unread when a client views the conversation
         if (!peek && convStore.clearUnread(loadedConvId)) {
@@ -5148,6 +5169,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         ...("convId" in cmd?{convId:cmd.convId}:{}),
         message:`Could not load verified archive chunk: ${error.message}`,
       });
+    } finally {
+      pageSent?.();
+      markStarted?.();
     }
   };
 
