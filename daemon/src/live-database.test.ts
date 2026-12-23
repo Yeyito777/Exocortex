@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { heldLocks } from "./held-locks-test-helper";
 import { sqliteConversationStorePath } from "./live-database";
 import { edit } from "./tools/edit";
 import { patch } from "./tools/patch";
@@ -17,9 +18,7 @@ test.skipIf(process.platform !== "linux")("no tool opens the live database, so i
   try {
     db.run("PRAGMA journal_mode=WAL");
     db.run("CREATE TABLE IF NOT EXISTS live_database_test (body TEXT)");
-    const locks = () => readFileSync("/proc/locks", "utf8").split("\n")
-      .filter(line => line.includes(` ${process.pid} `) && [path, `${path}-shm`].some(file => line.includes(`:${statSync(file).ino} `)))
-      .map(line => line.slice(line.indexOf("POSIX"))).sort();
+    const locks = () => heldLocks([path, `${path}-shm`]);
     const held = locks();
     expect(held.length).toBeGreaterThan(0);
     symlinkSync(path, join(dir, "link.txt"));
