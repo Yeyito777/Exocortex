@@ -1276,6 +1276,10 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!this.closed && !this.readOnly) this.db.exec(`PRAGMA wal_autocheckpoint=${active ? 65_536 : 1000}`);
   }
 
+  sqliteVersion(): string {
+    return this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version;
+  }
+
   integrityCheck(): IntegrityReport {
     this.assertOpen();
     const quickCheck = this.db.query<Record<string, string>, []>("PRAGMA quick_check").all().flatMap((row) => Object.values(row));

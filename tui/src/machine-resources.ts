@@ -9,10 +9,10 @@
  * means the daemon predates them, and the block goes.
  */
 
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { storageDir } from "@exocortex/shared/paths";
-import { log } from "./log";
+import { BackgroundFile } from "./backgroundfile";
 import type { MachineResources } from "./protocol";
 import type { RenderState } from "./state";
 
@@ -67,7 +67,10 @@ export function machineResourcesRouteSwitched(state: RenderState, shape: Resourc
 export class ResourcesShapes {
   private byRoute: Record<string, ResourcesShape | null> = {};
 
-  constructor(private readonly path = join(storageDir(), "tui-resources.json")) {
+  private readonly file: BackgroundFile;
+
+  constructor(path = join(storageDir(), "tui-resources.json")) {
+    this.file = new BackgroundFile(path, 0o644);
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as { routes?: unknown };
       if (parsed.routes && typeof parsed.routes === "object") {
@@ -86,14 +89,11 @@ export class ResourcesShapes {
   remember(routeKey: string, shape: ResourcesShape | null): void {
     if (routeKey in this.byRoute && JSON.stringify(this.byRoute[routeKey]) === JSON.stringify(shape)) return;
     this.byRoute[routeKey] = shape;
-    try {
-      mkdirSync(dirname(this.path), { recursive: true });
-      const temp = `${this.path}.${process.pid}.tmp`;
-      writeFileSync(temp, JSON.stringify({ routes: this.byRoute }) + "\n");
-      renameSync(temp, this.path);
-    } catch (error) {
-      log("warn", `tui: could not save the resources block's shape: ${error instanceof Error ? error.message : String(error)}`);
-    }
+    this.file.save(JSON.stringify({ routes: this.byRoute }) + "\n");
+  }
+
+  flushSync(): void {
+    this.file.flushSync();
   }
 }
 

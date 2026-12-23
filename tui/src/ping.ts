@@ -2,7 +2,8 @@ import { existsSync, statSync } from "fs";
 import { execFileSync } from "child_process";
 import { homedir } from "os";
 import { resolve } from "path";
-import { readExocortexConfig, updateExocortexConfig, type ExocortexConfig, type PingMode } from "@exocortex/shared/config";
+import { readExocortexConfig, type ExocortexConfig, type PingMode } from "@exocortex/shared/config";
+import { updateConfig } from "./configfile";
 import { log } from "./log";
 import type { ConversationUpdatedEvent, StreamingStopReason } from "./protocol";
 import type { RenderState } from "./state";
@@ -96,7 +97,7 @@ export function loadStreamFinishedPing(): StreamFinishedPingConfig {
 }
 
 export function saveStreamFinishedPing(mode: StreamFinishedPingMode, sound?: string | null): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     const current = normalizeConfig(config);
     config.ping = {
       mode,
@@ -107,7 +108,7 @@ export function saveStreamFinishedPing(mode: StreamFinishedPingMode, sound?: str
 }
 
 export function clearStreamFinishedPing(): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.ping = { mode: null, sound: null };
     delete config.sound;
   });

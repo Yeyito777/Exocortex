@@ -51,14 +51,14 @@ describe("prompt drafts", () => {
     expect(new PromptDraftStore(dir, { pid: 200, isAlive: dead }).claim()?.text).toBe("he");
   });
 
-  test("sending or emptying the prompt removes the saved copy at once", () => {
+  test("sending or emptying the prompt removes the saved copy at once", async () => {
     const dir = tempDir();
     const store = new PromptDraftStore(dir, { pid: 100, isAlive: dead, writeDelayMs: 60_000 });
     store.observe("draft", 5);
     store.flushSync();
     expect(existsSync(join(dir, "100.json"))).toBe(true);
     store.observe("", 0);
-    expect(existsSync(join(dir, "100.json"))).toBe(false);
+    await until(() => !existsSync(join(dir, "100.json")));
     store.dispose();
     expect(new PromptDraftStore(dir, { pid: 200, isAlive: dead }).claim()).toBeNull();
   });

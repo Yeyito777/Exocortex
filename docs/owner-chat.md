@@ -117,8 +117,8 @@ tool results. Automation metadata keeps it out of the owner's chat bubbles.
 If there is no further tool call, outstanding input runs after the response.
 
 Only an explicit `steer` can interrupt OpenAI generation. It leaves pending
-`next-turn` entries queued. A `message-end` entry (including `exo message` with
-`delivery: "after_turn"`) waits until the response finishes. A long Chrono
+`next-turn` entries queued. A `message-end` entry (the owner's own queue
+choice) waits until the response finishes. A long Chrono
 sleep or wait wakes for input addressed to the current turn, but stays
 suspended for `message-end`.
 

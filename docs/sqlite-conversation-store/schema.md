@@ -132,7 +132,10 @@ on a connection of its own: PASSIVE once the log reaches 16 MB, and RESTART, whi
 holds writers up for the last few frames, once it reaches 64 MB without a gap
 between writes. If the worker dies the daemon's connection checkpoints by itself
 again until it is back, a minute later; a 256 MB log does the same whatever the
-worker is doing.
+worker is doing. On an SQLite before 3.51.3 (macOS
+brings its own, 3.43.2 on macOS 15) they stay on the daemon's connection: there
+a checkpoint beside a writer can, rarely, corrupt the database
+(https://www.sqlite.org/wal.html#walresetbug).
 
 Clean shutdown—including an instance-local restart—flushes conversations, closes
 the connection, and truncates the WAL. Online backup checkpoints, uses

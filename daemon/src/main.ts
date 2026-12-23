@@ -40,6 +40,7 @@ import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
+import { startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
 import { connectivity } from "./connectivity";
@@ -200,6 +201,7 @@ async function startDaemon(): Promise<void> {
       // looking like an unrelated transport failure in the TUI.
       server.broadcast({ type: "daemon_shutdown", mode: shutdownMode });
       stopWatchdog();
+      stopFreezeMonitor();
       stopDaemonUpdateStatus();
       connectivity.stop();
       stopExternalNotificationSoftWakeService();
@@ -311,6 +313,7 @@ async function startDaemon(): Promise<void> {
     try { unlinkSync(PID_PATH); } catch { /* best-effort */ }
   });
 
+  startFreezeMonitor();
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.

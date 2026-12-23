@@ -1,7 +1,9 @@
 import { spawn } from "child_process";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "fs";
+import { randomBytes } from "crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "fs";
 import { basename, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { job } from "../freeze-monitor";
 
 /** Shared launch policy for both shell tool surfaces. Detached work must not
  * remain in the main daemon's systemd control group on Linux.
@@ -29,12 +31,12 @@ export function spawnShellRunner(options: {
   const transient = process.platform === "linux" && Boolean(process.env.INVOCATION_ID)
     && process.env.EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS !== "1" && !options.runnerPathOverride;
   const unit = `exocortex-bash-${process.pid}-${options.executionId}`;
-  const child = spawn(transient ? "systemd-run" : process.execPath, transient ? [
+  const child = job("start command", () => spawn(transient ? "systemd-run" : process.execPath, transient ? [
     "--user", "--quiet", "--collect", "--pipe", `--unit=${unit}`,
     process.execPath, ...args,
   ] : args, {
     cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: windows,
-  });
+  }));
   const convId = options.env.EXOCORTEX_PARENT_CONV_ID;
   if (convId) {
     const owner = transient ? { convId, unit: `${unit}.service` } : { convId, pid: child.pid };
@@ -43,6 +45,33 @@ export function spawnShellRunner(options: {
     child.once("error", () => shellRunners.delete(owner));
   }
   return child;
+}
+
+let daemonUnit: string | null | undefined;
+
+/** This daemon's own systemd unit; null when it is not one. */
+function ownSystemdUnit(): string | null {
+  if (daemonUnit === undefined) {
+    daemonUnit = null;
+    if (process.platform === "linux" && process.env.INVOCATION_ID && process.env.EXOCORTEX_TEST !== "1"
+        && process.env.EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS !== "1") {
+      try { daemonUnit = /\/([^/]+\.service)$/m.exec(readFileSync("/proc/self/cgroup", "utf8"))?.[1] ?? null; } catch { /* no cgroup v2 */ }
+    }
+  }
+  return daemonUnit;
+}
+
+/**
+ * The command that runs `argv` outside the daemon's control group: a provider's
+ * agent server (Codex, Antigravity) runs its models' commands as its own
+ * children, and a compile must not share the daemon's CPU weight or its memory
+ * limits. systemd-run --scope execs it, so pid, pipes and signals are the same;
+ * BindsTo ends it and everything it started with the daemon, as before.
+ */
+export function outsideDaemonUnit(name: string, argv: string[], unit = ownSystemdUnit()): string[] {
+  if (!unit) return argv;
+  return ["systemd-run", "--user", "--scope", "--quiet", "--collect", `--unit=exocortex-${name}-${randomBytes(4).toString("hex")}`,
+    `--property=BindsTo=${unit}`, `--property=After=${unit}`, "--", ...argv];
 }
 
 /** A running shell command's conversation: by its systemd unit, or by the runner's pid (its commands descend from it). */

@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { WalCheckpointer, type WalCheckpointRequest } from "./wal-checkpointer";
+import { WalCheckpointer, checkpointsBesideWriters, type WalCheckpointRequest } from "./wal-checkpointer";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const undo of cleanup.splice(0).reverse()) await undo(); });
@@ -87,4 +87,9 @@ test("a worker that dies gives checkpoints back to the store until a new one is 
   expect(active).toEqual([true, false, true]);
   await checkpointer.stop();
   expect(active).toEqual([true, false, true, false]);
+});
+
+test("only an SQLite without the log-reset bug checkpoints beside a writer", () => {
+  for (const version of ["3.51.3", "3.53.4", "3.50.7", "3.44.6", "4.0.0"]) expect(checkpointsBesideWriters(version)).toBe(true);
+  for (const version of ["3.43.2", "3.51.2", "3.50.6", "3.45.9", "3.44.5", ""]) expect(checkpointsBesideWriters(version)).toBe(false);
 });
