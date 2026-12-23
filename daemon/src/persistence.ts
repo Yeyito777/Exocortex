@@ -86,8 +86,8 @@ export async function prepareConversationStoreSchema(path = sqliteConversationSt
 export interface SaveEvents {
   /** Stored. */
   saved(id: string): void;
-  /** Not stored: memory alone has what changed since the last save that was. */
-  failed(conv: Conversation, error: Error): void;
+  /** Not stored: memory alone has what changed since the last save that was. Returns whether it is still there, to be saved again. */
+  failed(conv: Conversation, error: Error): boolean;
 }
 /** `sqlite`, when a worker makes its writes. */
 let written: WriterConversationStore | null = null;

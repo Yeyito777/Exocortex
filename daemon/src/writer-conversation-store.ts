@@ -15,6 +15,7 @@ import { OUR_LAST_WRITE, savedRow } from "./chat-writes";
 import type { ConversationWriter } from "./conversation-writer";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
+import type { ConversationLoadResult } from "./conversation-load-protocol";
 import type { SaveEvents } from "./persistence";
 import { SqliteConversationStore, type ChatColumns } from "./sqlite-conversation-store";
 
@@ -80,6 +81,8 @@ export class WriterConversationStore extends SqliteConversationStore {
   private posted: Posted[] = [];
   private retry: ReturnType<typeof setTimeout> | undefined;
   private refusals = 0;
+  /** What was last set of conversations that are not loaded, by updateChatColumns, while one of those writes is refused or under way. */
+  private readonly columns = new Map<string, { fields: ChatColumns; writes: number }>();
   /** Whether a save of a conversation was refused since `finish` last looked. */
   private refusedChat = false;
 
@@ -157,21 +160,52 @@ export class WriterConversationStore extends SqliteConversationStore {
 
   /** The caller has the same in memory, or puts it there. */
   override updateChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): boolean {
-    const conv = base ? this.loaded.byId(id) : undefined;
+    const conv = base && !this.columns.has(id) ? this.loaded.byId(id) : undefined;
     if (conv) {
       // A copy: the caller goes on to change this state (LoadedChats.wroteColumns).
       this.sendChat(conv, { ...this.loaded.get(conv)! }, "applyChatColumns", [id, fields, base],
-        value => value as number | null, error => this.events.failed(conv, error));
+        value => value as number | null, error => { if (!this.events.failed(conv, error)) this.postColumns(id, fields); });
       return true;
     }
-    void this.post(null, "applyChatColumns", [id, fields, null], id, () => {
-      // It may have been loaded since, as it was before this.
-      const loaded = this.loaded.byId(id);
-      for (const key of ["title", "marked", "muted"] as const) if (loaded && key in fields) Object.assign(loaded, { [key]: fields[key] });
-      this.updateChatColumns(id, fields, this.loaded.base(loaded));
-      if (loaded) this.loaded.wroteColumns(loaded);
-    });
+    this.postColumns(id, fields);
     return true;
+  }
+
+  /** For a conversation that is not loaded. Made again, it stores what was set last, which may be newer. */
+  private postColumns(id: string, fields: ChatColumns): void {
+    const known = this.columns.get(id);
+    this.columns.set(id, { fields: { ...known?.fields, ...fields }, writes: (known?.writes ?? 0) + 1 });
+    const send = () => {
+      const columns = this.columns.get(id);
+      if (!columns) return; // loaded since: takeColumns
+      const newest = Object.fromEntries(Object.keys(fields).map(key => [key, columns.fields[key as keyof ChatColumns]]));
+      void this.post(null, "applyChatColumns", [id, newest, null], id, send, () => {
+        if (this.columns.get(id) === columns && --columns.writes === 0) this.columns.delete(id);
+      });
+    };
+    send();
+  }
+
+  /** A conversation just read from the database: what could not be stored of it goes in, and is saved with it from now on. */
+  private takeColumns(conv: Conversation): void {
+    const columns = this.columns.get(conv.id);
+    if (!columns) return;
+    this.columns.delete(conv.id);
+    const { folder_id, sort_order, ...same } = columns.fields;
+    Object.assign(conv, same, folder_id === undefined ? {} : { folderId: folder_id }, sort_order === undefined ? {} : { sortOrder: sort_order });
+    this.save(conv);
+  }
+
+  override adoptLoadedConversation(result: ConversationLoadResult, includeDeleted?: boolean): boolean {
+    const adopted = this.read("adoptLoadedConversation", result, () => super.adoptLoadedConversation(result, includeDeleted));
+    if (adopted && this.reading === 0) this.takeColumns(result.conversation);
+    return adopted;
+  }
+
+  override load(id: string, includeDeleted?: boolean): Conversation | null {
+    const conv = this.read("load", id, () => super.load(id, includeDeleted));
+    if (conv && this.reading === 0) this.takeColumns(conv);
+    return conv;
   }
 
   /**
@@ -180,7 +214,7 @@ export class WriterConversationStore extends SqliteConversationStore {
    * repeat a step of the undo history that was stored when the writer was lost.
    */
   private post(key: string | null, method: string, args: unknown[], chat: string | null = null,
-    again: () => void = () => { void this.post(key, method, args, chat); }): Promise<void> {
+    again: () => void = () => { void this.post(key, method, args, chat); }, stored: () => void = () => {}): Promise<void> {
     const write: Posted = { key, again, refused: false };
     if (key) this.posted = this.posted.filter(older => older.key !== key || !older.refused);
     this.posted.push(write);
@@ -190,6 +224,7 @@ export class WriterConversationStore extends SqliteConversationStore {
         resolve: () => {
           drop();
           if (!this.posted.some(other => other.refused)) { this.refusals = 0; clearTimeout(this.retry); this.retry = undefined; }
+          stored();
           resolve();
         },
         reject: error => {

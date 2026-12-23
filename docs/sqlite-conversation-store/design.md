@@ -54,7 +54,8 @@ The main thread's side of it is `conversation-writer.ts`, and
   the transcript again: its sender is told, a queued one stays queued.
 - **Another posted write that is refused** is sent again with growing pauses, by
   its newest value where a newer one replaces it, and in any case before the
-  next write that blocks. A message that could not be added to the queue is not:
+  next write that blocks. A conversation that is loaded meanwhile takes the
+  rename or move that could not be stored, and is saved with it. A message that could not be added to the queue is not:
   its sender is told.
 - **A lost worker** is replaced. Each save raises `storage_generation` by one,
   so the stored value tells which of the saves under way were still committed;

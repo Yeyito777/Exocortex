@@ -20,7 +20,7 @@ async function open(dies = false) {
     new Worker(new URL(workers++ ? "./conversation-writer-worker.ts" : "../test/dying-writer-worker.ts", import.meta.url).href, { type: "module" }) } : {}) });
   await writer.ready();
   const saved: string[] = [], failed: string[] = [];
-  const store = new WriterConversationStore(writer, { saved: id => { saved.push(id); }, failed: (conv, error) => { failed.push(`${conv.id}: ${error.message}`); } });
+  const store = new WriterConversationStore(writer, { saved: id => { saved.push(id); }, failed: (conv, error) => { failed.push(`${conv.id}: ${error.message}`); return true; } });
   cleanups.push(async () => { await writer.settled(); store.close(); await writer.stop(); rmSync(dir, { recursive: true, force: true }); });
   return { store, writer, path, saved, failed };
 }
@@ -174,6 +174,35 @@ test("a posted write that is refused is made again with its newest value, by its
   allow();
   for (let i = 0; i < 400 && store.loadUnreadCounts().a !== 2; i++) await Bun.sleep(5);
   expect([store.loadUnreadCounts(), failed]).toEqual([{ a: 2 }, []]);
+});
+
+test("columns of a conversation that is not loaded, refused and made again, do not undo what was set since", async () => {
+  const { store, writer, path } = await open();
+  for (const id of ["a", "b"]) chat(store, id);
+  await writer.settled();
+  const row = (id: string) => { const { title, pinned, sortOrder, marked } = store.getSummary(id)!; return { title, pinned, sortOrder, marked }; };
+  const set = (id: string, fields: Parameters<typeof store.updateChatColumns>[1]) => store.updateChatColumns(id, fields, null);
+  const before = row("a");
+  const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.title='old name' OR NEW.sort_order=77");
+  // One refused, the next stored, then the first is made again.
+  for (const id of ["a", "b"]) {
+    set(id, { title: "old name", marked: true });
+    set(id, { folder_id: null, pinned: true, sort_order: 77 });
+  }
+  await writer.settled();
+  expect(row("a")).toEqual(before);
+  for (const id of ["a", "b"]) { set(id, { title: "new name" }); set(id, { sort_order: 2 }); }
+  await writer.settled();
+  expect(row("a")).toEqual({ ...before, title: "new name", sortOrder: 2 });
+  allow();
+  // b is loaded meanwhile, renamed there, and saved.
+  const b = store.load("b")!;
+  expect([b.title, b.pinned, b.sortOrder, b.marked]).toEqual(["new name", true, 2, true]);
+  b.title = "newest name";
+  store.save(b);
+  for (let i = 0; i < 400 && !row("a").pinned; i++) await Bun.sleep(5);
+  await writer.settled();
+  expect([row("a"), row("b")]).toEqual(["new name", "newest name"].map(title => ({ title, pinned: true, sortOrder: 2, marked: true })));
 });
 
 test("steps of the undo history that are refused are made again in order, before one that blocks", async () => {
