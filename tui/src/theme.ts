@@ -9,7 +9,8 @@
  * that imported it sees changes immediately — no re-imports needed.
  */
 
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "./configfile";
 import { whale } from "./themes/whale";
 import { cerberus } from "./themes/cerberus";
 import { tonikawa } from "./themes/tonikawa";
@@ -98,7 +99,7 @@ function loadPersistedThemeName(): string | null {
 
 /** Write the theme name to config/config.json, preserving other config keys. */
 function persistThemeName(name: string): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.theme = name;
   });
 }

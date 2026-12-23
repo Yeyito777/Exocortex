@@ -1,4 +1,5 @@
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "./configfile";
 
 /**
  * Where his message bubbles sit: at the right (default), text flush right, or
@@ -15,7 +16,7 @@ export function loadBubbleSidePreference(): BubbleSide {
 }
 
 export function saveBubbleSidePreference(chatBubbles: BubbleSide): void {
-  updateExocortexConfig((config) => {
+  updateConfig((config) => {
     config.tui = { ...(config.tui ?? {}), chatBubbles };
   });
 }
