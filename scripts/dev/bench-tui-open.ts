@@ -2,6 +2,7 @@
 //
 //   BENCH_INSIDE=record-opens.ts scripts/dev/perfbench/run REPO LABEL      records the daemon's answers
 //   EXOCORTEX_CONFIG_DIR=$(mktemp -d) bun scripts/dev/bench-tui-open.ts ~/.cache/exo-perf/results/LABEL.events.jsonl [--passes 4]
+// A .sqlite3 copy instead of a recording works too.
 //
 // "first" is a chat this process never showed, "again" one reopened after all the others.
 import { readFileSync } from "node:fs";
@@ -12,7 +13,20 @@ import { prepareConversationOpen } from "../../tui/src/conversationscroll/positi
 
 const args = process.argv.slice(2);
 const flag = (name: string, fallback: number) => args.includes(name) ? Number(args[args.indexOf(name) + 1]) : fallback;
-const lines = readFileSync(args[0]!, "utf8").trim().split("\n");
+/** Without a recording: the newest page of each chat in a database copy, whole (the daemon leaves folded work out). */
+async function pagesOf(path: string): Promise<string[]> {
+  const { SqliteConversationStore } = await import("../../daemon/src/sqlite-conversation-store");
+  const { Database } = await import("bun:sqlite");
+  const ids = (new Database(path, { readonly: true }).query("SELECT DISTINCT conversation_id id FROM display_entries").all() as Array<{ id: string }>).map(row => row.id);
+  const store = new SqliteConversationStore({ path, readonly: true });
+  return ids.flatMap(convId => {
+    const page = store.loadDisplayPage(convId, 15);
+    if (!page) return [];
+    const event = { type: "conversation_loaded", convId, provider: "anthropic", model: "claude-opus-5-6", effort: "high", fastMode: false, contextTokens: null, toolOutputsIncluded: false, entries: page.entries };
+    return ["folded-chat", "folded-all", "open-all"].map(reqId => JSON.stringify({ ...event, reqId }));
+  });
+}
+const lines = args[0]!.endsWith(".sqlite3") ? await pagesOf(args[0]!) : readFileSync(args[0]!, "utf8").trim().split("\n");
 const events = lines.map(line => JSON.parse(line) as any);
 const out = process.stdout.write.bind(process.stdout);
 let bytes = 0;
@@ -23,6 +37,7 @@ const views: Record<string, { from: string; allMessages: boolean; work: boolean 
   "all messages (Ctrl+O)": { from: "folded-all", allMessages: true, work: false },
   "work shown (Ctrl+I)": { from: "open-all", allMessages: true, work: true },
 };
+const verbose = args.includes("--each");
 const only = args.includes("--view") ? args[args.indexOf("--view") + 1] : null;
 for (const [view, { from, allMessages, work }] of Object.entries(views)) {
   if (only && !view.startsWith(only)) continue;
@@ -45,6 +60,7 @@ for (const [view, { from, allMessages, work }] of Object.entries(views)) {
       t = performance.now();
       render(state);
       draw.push(performance.now() - t);
+      if (verbose) out(`  ${event.convId} blocks=${event.entries.reduce((n: number, e: any) => n + (e.blocks?.length ?? 0), 0)} rows=${state.layout.totalLines} draw ${draw.at(-1)!.toFixed(1)}\n`);
       if (state.convId !== event.convId) throw new Error("not opened");
     }
     const stat = (v: number[]) => { const s = [...v].sort((a, b) => a - b); return `${s[s.length >> 1]!.toFixed(1)} / ${s[Math.floor(s.length * .9)]!.toFixed(1)} / ${s.at(-1)!.toFixed(1)}`; };
