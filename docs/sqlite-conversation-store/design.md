@@ -41,13 +41,17 @@ The main thread's side of it is `conversation-writer.ts`, and
   "nobody waits": `add` in `message-queue.ts`, the one way in, resolves once
   the entry is stored, and only then is its sender told and do clients see it.
   A turn may take it before that; what the turn saves is stored behind it.
+- **So is deleting.** The conversation is gone from memory, and for clients, at
+  once. Its workspace moves to the trash only when that is stored, so one that
+  comes back after a crash still has its files. An app hears that its
+  conversation is deleted once it is.
+- **A clone is awaited**: nothing blocks, and clients hear of it once it is stored.
 - **Every other write blocks** until the worker has stored it, behind all that
-  was posted before: deleting, restoring, cloning, taking an undo step, undoing
-  a prompt.
+  was posted before: restoring, taking an undo step, undoing a prompt.
 - **Reads see every write made before them.** A read of something with a write
   under way blocks until that is stored; commands that open or page a
   conversation await its save first. Such waits of 50 ms or more are logged
-  (`sqlite: waited 120 ms: save: cloneConversation`).
+  (`sqlite: waited 120 ms: save: popUndoEntry`).
 - **A refused save** leaves the conversation in memory, where it cannot be
   evicted, tells its clients, and is tried again with growing pauses up to a
   minute. A prompt or queued message that could not be stored is taken out of

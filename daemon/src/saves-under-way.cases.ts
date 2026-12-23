@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ import { runDirectSendOnce } from "./direct-send";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
+import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { refuseMessages, refuseWrites, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
 
@@ -32,6 +34,10 @@ let clock = Date.now();
 const text = (message: { content: unknown }) => withoutChatId(typeof message.content === "string" ? message.content
   : (message.content as Array<{ text?: string }>).map(block => block.text ?? "").join(""));
 const stored = (id: string) => storedTexts(path, id).map(withoutChatId);
+const deleted = (id: string) => {
+  const db = new Database(path, { readonly: true });
+  try { return db.query<{ gone: number }, [string]>("SELECT deleted_at IS NOT NULL AS gone FROM conversations WHERE id=?").get(id)?.gone === 1; } finally { db.close(); }
+};
 const reply = (value: string) => Promise.resolve({
   text: value, thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: value }], toolCalls: [], inputTokens: 1, outputTokens: 1,
 });
@@ -389,3 +395,62 @@ for (const what of ["undone", "deleted"] as const) {
     expect(stored(id)).toEqual(["first", "hello"]);
   });
 }
+
+test("a deleted conversation is gone at once; its files go when that is stored, and undo brings both back", async () => {
+  const { id, client } = await opened();
+  const file = join(conversationWorkspaceDir(id), "notes.txt");
+  mkdirSync(conversationWorkspaceDir(id), { recursive: true });
+  writeFileSync(file, "kept");
+  const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NOT NULL");
+  const disk = await stopDisk(path);
+  const at = performance.now();
+  client.send({ type: "delete_conversation", reqId: "delete", convId: id });
+  await client.wait(event => event.type === "conversation_deleted", "the event");
+  expect(performance.now() - at).toBeLessThan(1_000);
+  expect([convStore.hasConversation(id), existsSync(file)]).toEqual([false, true]);
+  disk.release();
+  await convStore.allStored();
+  // Refused: a crash now would bring it back, with its files.
+  expect([deleted(id), existsSync(file)]).toEqual([false, true]);
+  allow();
+  await until(() => deleted(id), "it to be made again");
+  await until(() => !existsSync(file), "its files to go");
+  client.send({ type: "undo_delete", reqId: "undo" });
+  await until(() => convStore.hasConversation(id), "it to come back");
+  expect([deleted(id), readFileSync(file, "utf8"), stored(id)]).toEqual([false, "kept", ["first", "hello"]]);
+});
+
+test("deleting and undoing at once, on a slow disk, keeps the files", async () => {
+  const { id, client } = await opened();
+  const file = join(conversationWorkspaceDir(id), "notes.txt");
+  mkdirSync(conversationWorkspaceDir(id), { recursive: true });
+  writeFileSync(file, "kept");
+  const disk = await stopDisk(path, 200);
+  client.send({ type: "delete_conversation", reqId: "delete", convId: id });
+  client.send({ type: "undo_delete", reqId: "undo" });
+  await until(() => client.events.some(event => event.type === "conversation_restored"), "it to come back");
+  disk.release();
+  await convStore.allStored();
+  expect([convStore.hasConversation(id), deleted(id), readFileSync(file, "utf8")]).toEqual([true, false, "kept"]);
+});
+
+test("a clone holds nobody else up, and says so when it cannot be made", async () => {
+  const { id, client } = await opened();
+  const other = await connect();
+  const disk = await stopDisk(path);
+  client.send({ type: "clone_conversation", reqId: "clone", convId: id });
+  const at = performance.now();
+  other.send({ type: "list_conversations", reqId: "list" });
+  await other.wait(event => event.reqId === "list", "another client's answer");
+  expect(performance.now() - at).toBeLessThan(1_000);
+  expect(client.events.some(event => event.type === "conversation_restored")).toBe(false);
+  disk.release();
+  const { summary } = await client.wait(event => event.type === "conversation_restored" && event.reqId === "clone", "the clone");
+  ids.push(summary.id);
+  expect([summary.title, stored(summary.id)]).toEqual(["saves 📋", ["first", "hello"]]);
+
+  const allow = refuseWrites(path, "INSERT ON conversations", "1");
+  client.send({ type: "clone_conversation", reqId: "refused", convId: id });
+  expect((await client.wait(event => event.type === "error" && event.reqId === "refused", "the error")).message).toContain("the disk is full");
+  allow();
+});
