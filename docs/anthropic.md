@@ -94,7 +94,12 @@ conversations:
   compaction runs only on what a turn sends Claude Code as one prompt, history
   its session has not seen, when that would not fit; a resumed session is
   never compacted by Exocortex. If Claude Code still reports the prompt as too
-  long, Exocortex compacts its replay and starts a fresh session once. `/compact`
+  long, Exocortex compacts its replay and starts a fresh session once. When the
+  session is gone (Claude Code says so, or the chat has none for its folder) and
+  the whole transcript is over twice the window, that replay is first cut to
+  about one window (`lostSessionInput`, as for Codex) and the chat says the model
+  goes on from a shortened history. In such a chat any other failure to resume is
+  an ordinary error, so a retry still finds the session. `/compact`
   is Exocortex's compaction and starts a fresh session from its checkpoint.
 - **Background tasks.** Claude Code runs `run_in_background` shells and
   background agents inside its own process, so a turn that leaves any running

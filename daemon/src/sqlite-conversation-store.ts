@@ -1545,11 +1545,13 @@ export class SqliteConversationStore implements ConversationRepository {
     // Array-valued rows avoid allocating 20+ keyed properties per conversation,
     // and selecting only summary columns keeps startup proportional to compact
     // metadata rather than the complete canonical row shape.
+    // NOT INDEXED: nearly every row is live, and through an index they would be
+    // read in no order, beside the index itself (what startup reads ahead is the table).
     const rows = this.db.query(`
       SELECT id, provider, model, effort, CASE WHEN ultrafast_mode=1 THEN 2 ELSE fast_mode END, created_at, updated_at,
              message_count, title, goal_json, marked, pinned, muted, sort_order, folder_id,
              json_extract(subagent_policy_json, '$.parentConversationId')
-      FROM conversations
+      FROM conversations NOT INDEXED
       WHERE deleted_at IS NULL
       ORDER BY pinned DESC, sort_order, id
     `).values() as Array<[string, Conversation["provider"], string, Conversation["effort"], number, number, number, number, string, string | null, number, number, number, number, string | null, unknown]>;

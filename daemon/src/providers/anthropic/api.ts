@@ -25,7 +25,9 @@ import { claudeCodeSafetyHooks } from "./safety-hooks";
 import { claudeCodeSandboxSettings } from "../../app-sandbox";
 import { ensureAppSandboxTempDir } from "../../app-workspaces";
 import { claudeSdks, loadClaudeSdks } from "./sdk";
-import { classifyNetworkFailure } from "../errors";
+import { classifyNetworkFailure, ContextWindowProviderError } from "../errors";
+import { getMaxContext } from "../registry";
+import { estimateContextTokens, exceedsReplayCeiling } from "../../context-compaction";
 import { createAbortError } from "../../abort";
 import { job } from "../../freeze-monitor";
 import { log } from "../../log";
@@ -235,6 +237,15 @@ export async function prunedSessionAlias(resume: NonNullable<ClaudePromptPlan["r
   if (await stored(resume.sessionId)) return null;
   const alias = claudeSessionAlias(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE), resume.sessionId);
   return alias && await stored(alias) ? alias : null;
+}
+
+/** Whether Claude Code says it no longer has the session or the entry it was to resume at. */
+export function isLostSessionError(text: string): boolean {
+  return /No (?:conversation|message) found|Couldn't load transcript/i.test(text);
+}
+
+function tooLongToReplay(messages: ApiMessage[], model: ModelId): boolean {
+  return exceedsReplayCeiling(estimateContextTokens(messages, "anthropic"), getMaxContext("anthropic", model));
 }
 
 function hasOutput(state: ClaudeStreamState): boolean {
@@ -539,11 +550,14 @@ async function runStreamMessage(
   // An ephemeral app conversation's sessions live only in its process (persistSession: false):
   // a new process starts from the whole history instead of a session file that was never written.
   const startPlan: ClaudePromptPlan = app?.ephemeral && agentPlan.resume ? { resume: null, pending: messages } : agentPlan;
+  if (startPlan !== agentPlan && tooLongToReplay(messages, model)) {
+    throw new ContextWindowProviderError("The app conversation's Claude Code process is gone, and the whole conversation exceeds the model's context window.");
+  }
   log("info", `anthropic: Claude Code turn (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, account=${account}${apiCredit ? `, api-credits=${apiCredit.label}` : ""}, resume=${startPlan.resume?.sessionId ?? "none"}, pending=${startPlan.pending.length})`);
   const state = accountStreamState(callbacks, cwd, account, apiCredit, model, randomUUID(), appConvId);
   const session = start(startPlan);
   try {
-    return await session.run(state, buildClaudeUserContent(plan.pending), options.toolExecutor, signal, trailingUserMessages(plan.pending), options.queuedInput);
+    return await session.run(state, buildClaudeUserContent(startPlan.pending), options.toolExecutor, signal, trailingUserMessages(startPlan.pending), options.queuedInput);
   } catch (error) {
     if (!signal?.aborted) logStderr(error, stderr);
     // A missing/unforkable session (deleted, moved, or rejected) should not
@@ -551,6 +565,13 @@ async function runStreamMessage(
     // A network failure is not that: the same session resumes once the network is back.
     if (!startPlan.resume || signal?.aborted || hasOutput(state) || classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof ClaudeSubscriptionBlockedError) throw error;
     if (apiCredit && classifyApiCreditError(error)) throw error;
+    if (tooLongToReplay(messages, model)) {
+      // Any other failure may pass: the session keeps far more than a shortened history would.
+      if (!isLostSessionError(`${error instanceof Error ? error.message : error}\n${stderr}`)) throw error;
+      session.close("resuming its session failed");
+      // The agent loop shortens the history and asks again.
+      throw new ContextWindowProviderError(`Claude Code session ${startPlan.resume.sessionId} is gone, and the whole conversation exceeds the model's context window.`);
+    }
     log("warn", `anthropic: resuming Claude Code session ${startPlan.resume.sessionId} failed (${error instanceof Error ? error.message : error}); starting a new session`);
     session.close("resuming its session failed");
     const fresh: ClaudePromptPlan = { resume: null, pending: messages };

@@ -78,7 +78,7 @@ app-server protocol changes between them are additive).
   and completion second. If the retained point is inside a turn, the thread
   is unavailable, or its settings are incompatible, Exocortex falls back to
   a size-checked transcript replay on a new thread. A transcript over twice the
-  context window is first cut to about one window (`codexRecoveryInput`): the
+  context window is first cut to about one window (`lostSessionInput`): the
   opening request, the newest dialogue, and a verbatim recent suffix.
 - **Exocortex's tools** (Chrono, exo, goals, browsing and the rest) are Codex
   dynamic tools, run by Exocortex as usual. Host tools are capped at 4m50s per

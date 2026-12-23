@@ -21,6 +21,7 @@ import { writeStateAfter } from "./disk-queue";
 import { splitStoredDisplay } from "./display-splitting";
 import { ConversationWriter } from "./conversation-writer";
 import type { WriterConversationStore } from "./writer-conversation-store";
+import { readTableAhead } from "./commands";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
 
 export type {
@@ -80,6 +81,11 @@ export async function prepareConversationStoreSchema(path = sqliteConversationSt
       worker.postMessage({ path, importLegacy });
     });
   } finally { worker.terminate(); }
+}
+
+/** Have the chat list's table in memory by the time loadConversationIndex() reads it. */
+export async function readChatListAhead(): Promise<void> {
+  if (backend === "sqlite") await readTableAhead(sqliteConversationStorePath(), "conversations", "subagent_policy_json");
 }
 
 /** Given by conversations.ts, which owns what a refused save leaves in memory. */

@@ -17,9 +17,9 @@ afterEach(() => {
 });
 
 async function untilRead(text: string | null): Promise<void> {
-  const deadline = Date.now() + 2_000;
+  const deadline = performance.now() + 10_000;
   while (readKeptFile(path) !== text) {
-    if (Date.now() > deadline) throw new Error(`still ${JSON.stringify(readKeptFile(path))}`);
+    if (performance.now() > deadline) throw new Error(`still ${JSON.stringify(readKeptFile(path))}`);
     await Bun.sleep(2);
   }
 }
@@ -61,8 +61,7 @@ test("a change the watch cannot see is found by the look every few seconds", asy
     expect(readKeptFile(path)).toBe("one");
     Date.now = () => realNow() + 6_000;
     readKeptFile(path); // looks
-    await Bun.sleep(20);
-    expect(readKeptFile(path)).toBe("changed");
+    await untilRead("changed");
   } finally {
     Date.now = realNow;
     rmSync(elsewhere, { recursive: true, force: true });

@@ -49,7 +49,7 @@ import {
   assertBoundedContextReplay,
   buildConversationApiContext,
   compactContextMessages,
-  codexRecoveryInput,
+  lostSessionInput,
   estimateContextTokens,
   isActiveContextCompatible,
   needsPortableCheckpoint,
@@ -1278,6 +1278,12 @@ async function orchestrateAdmittedAssistantTurn(
     }
     server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", ...(route ? { route } : {}), ...(hidden ? { hidden: true } : {}) });
   };
+  /** The agent's own session is gone: the same messages when they can be sent again, else what is worth sending of them. */
+  const shortenForLostSession = (messages: ApiMessage[], projectedTokens: number): ApiMessage[] =>
+    lostSessionInput(messages, projectedTokens, contextLimit, conv.provider === "anthropic" ? "anthropic" : "openai", conv.model);
+  const noteShortenedHistory = (): void => pushProviderNotice(
+    `The model's earlier session could not be continued, and this conversation is too long to send again in full. ${formatModelDisplayName(liveConv.model)} goes on from a shortened history: a summary of the opening request, the recent messages and the latest tool results. Nothing was removed from the conversation itself.`,
+  );
   /** The transcript as it stands mid-turn: what is committed, then this turn's rounds and entries not yet. */
   const transcriptSoFar = (): StoredMessage[] => [
     ...liveConv.messages,
@@ -2144,11 +2150,11 @@ async function orchestrateAdmittedAssistantTurn(
       persistCompletedTurnPrefix();
     },
     async compactContext(messages, reason, projectedTokens) {
-      if (codexConversation && reason === "context_error") {
-        const estimate = estimateContextTokens(messages, "openai") + requestOverheadTokens;
-        messages = codexRecoveryInput(messages, estimate, contextLimit, conv.model);
-      }
-      return performContextCompaction(messages, reason, projectedTokens);
+      const input = reason === "context_error" && (codexConversation || conv.provider === "anthropic")
+        ? shortenForLostSession(messages, estimateContextTokens(messages, conv.provider) + requestOverheadTokens) : messages;
+      const compacted = await performContextCompaction(input, reason, projectedTokens);
+      if (compacted && input !== messages) noteShortenedHistory();
+      return compacted;
     },
   });
 
@@ -2189,8 +2195,9 @@ async function orchestrateAdmittedAssistantTurn(
     if (contextPreparationError) throw contextPreparationError;
     // Session providers handle their own context. Count only the prompt
     // they need to receive, including any history sent to a new session.
+    const claudePlan = conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory) : null;
     const pendingPrompt = manualCompaction ? null
-      : conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory).pending
+      : claudePlan ? claudePlan.pending
       : conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory).pending
       : codexConversation
         ? planCodexThread(apiMessages, workingDirectory, systemPrompt, hostToolDefs(toolDefs), currentCodexThreadScope()).pending
@@ -2215,13 +2222,15 @@ async function orchestrateAdmittedAssistantTurn(
       }
     }
 
-    const recovery = codexConversation
-      ? codexRecoveryInput(apiMessages, projectedTokens, contextLimit, conv.model) : apiMessages;
+    const recovery = codexConversation || (claudePlan && !claudePlan.resume)
+      ? shortenForLostSession(apiMessages, projectedTokens) : apiMessages;
     // A replacement for an oversized archive must succeed before opening a
     // thread. Never fall through to the original transcript on failure.
     if (recovery === apiMessages) assertBoundedContextReplay(projectedTokens, contextLimit);
     if (manualCompaction || recovery !== apiMessages) {
+      const shortened = recovery !== apiMessages;
       apiMessages = await compactContextNow(recovery, manualCompaction ? "manual" : "pre_turn", projectedTokens);
+      if (shortened) noteShortenedHistory();
       await syncActiveContext(apiMessages);
       convStore.markDirty(convId);
       convStore.flush(convId);

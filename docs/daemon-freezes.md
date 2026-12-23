@@ -35,6 +35,11 @@ File calls: use `fs/promises` on the turn path and in timers. Small files read
 many times a turn (config.json, the instructions, tool texts) go through
 `shared/src/kept-files.ts`, which keeps them in memory while they are unchanged.
 
+At startup the chat list needs every row of `conversations`, and those pages lie
+all over the database file. The command worker reads them into the system's file
+cache, many at once (`table-read-ahead.ts`), while the main thread loads the
+list in the table's own order; otherwise it waits for the disk once per page.
+
 To see the kernel function a live freeze sleeps in, run
 `scripts/dev/stall-watch.py PID` beside it.
 
