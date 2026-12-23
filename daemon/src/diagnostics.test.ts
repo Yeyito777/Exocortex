@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
 import { join } from "path";
 import { diagnosticsDir } from "@exocortex/shared/paths";
+import { flushDiskSync } from "./disk-queue";
 import { recordModelRequestDiagnostics, recordToolCallDiagnostics, resetDiagnosticsForTest } from "./diagnostics";
 
 function readDiagnostics(kind: "model-requests" | "tool-calls"): Array<Record<string, unknown>> {
+  flushDiskSync();
   const dir = join(diagnosticsDir(), kind);
   const files = readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
   return files.flatMap((file) => readFileSync(join(dir, file), "utf8")
@@ -96,7 +98,7 @@ describe("diagnostics", () => {
     expect((record.toolResultsIncluded as Array<{ callId: string }>).some(result => result.callId === "old")).toBe(false);
   });
 
-  test("removes expired daily diagnostics during the next append", () => {
+  test("removes expired daily diagnostics during the next append", async () => {
     const dir = join(diagnosticsDir(), "model-requests");
     mkdirSync(dir, { recursive: true });
     const expired = join(dir, "main-2000-01-01.jsonl");
@@ -109,6 +111,8 @@ describe("diagnostics", () => {
       { text: "done", thinking: "", stopReason: "stop", blocks: [], toolCalls: [] },
     );
 
+    const end = Date.now() + 5000;
+    while (existsSync(expired) && Date.now() < end) await Bun.sleep(2);
     expect(existsSync(expired)).toBe(false);
   });
 

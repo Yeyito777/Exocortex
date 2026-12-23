@@ -8,6 +8,7 @@ import {
   chronoInternalsForTest,
   cancelChronoSchedule,
   cancelDeferredChronoSleep,
+  chronoSaved,
   completeDeferredChronoSleepResume,
   configureChronoService,
   createChronoSchedule,
@@ -18,6 +19,7 @@ import {
   listDeferredChronoSleeps,
   listChronoSchedules,
   resumeDeferredChronoWaits,
+  savedSleep,
   startChronoService,
   stopChronoService,
 } from "./chrono-service";
@@ -713,6 +715,7 @@ describe("Chrono scheduler", () => {
     deferChronoSleep({ conversationId: owner, toolCallId: "cancel-recovery", startedAt: Date.now(), durationMs: 600_000 });
     const { stopChronoService } = await import("./chrono-service");
     stopChronoService();
+    await chronoSaved();
     const path = chronoInternalsForTest.statePath();
     const persisted = JSON.parse(readFileSync(path, "utf8"));
     persisted.sleeps[0].state = "resuming";
@@ -720,8 +723,7 @@ describe("Chrono scheduler", () => {
     persisted.sleeps[0].resumedAt = Date.now();
     writeFileSync(path, JSON.stringify(persisted));
     await startChronoService();
-    await chronoInternalsForTest.processPendingAndDue();
-    expect(listDeferredChronoSleeps(owner)).toEqual([]);
+    await waitUntil(() => listDeferredChronoSleeps(owner).length === 0);
     expect(replays).toBe(0);
     const result = get(owner)!.messages.at(-1)!;
     expect(JSON.stringify(result.content)).toContain("user stopped the goal");
@@ -918,18 +920,18 @@ describe("a long sleep that could not be saved", () => {
   test("leaves nothing behind: no later wake, and the next sleep works", async () => {
     const owner = makeConversation("unsaved-sleep");
     await startChronoService();
-    const sleep = (toolCallId: string) => deferChronoSleep({ conversationId: owner, toolCallId, startedAt: Date.now(), durationMs: 600_000 });
+    const sleep = (toolCallId: string) => savedSleep(deferChronoSleep({ conversationId: owner, toolCallId, startedAt: Date.now(), durationMs: 600_000 }));
     // E.g. ENOSPC: the state file cannot be replaced.
     const statePath = chronoInternalsForTest.statePath();
     rmSync(statePath, { force: true });
     mkdirSync(join(statePath, "blocker"), { recursive: true });
     try {
-      expect(() => sleep("unsaved")).toThrow();
+      expect((await sleep("unsaved")).error).toContain("Could not save");
     } finally {
       rmSync(statePath, { recursive: true, force: true });
     }
     expect(listDeferredChronoSleeps(owner)).toEqual([]);
-    expect(sleep("saved").error).toBeUndefined();
+    expect((await sleep("saved")).error).toBeUndefined();
   });
 });
 

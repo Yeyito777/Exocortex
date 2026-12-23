@@ -46,17 +46,14 @@ function conversationEntry(sidebar: SidebarRowsState, index: number): DisplayEnt
 
 /** Lay out every folder level with expanded folders' contents directly below them. */
 function buildTreeDisplayRows(sidebar: SidebarRowsState): DisplayRow[] {
-  const childrenByParent = new Map<string | null, DisplayEntry[]>();
-  const addChild = (parentId: string | null, entry: DisplayEntry) => {
-    const children = childrenByParent.get(parentId);
-    if (children) children.push(entry);
-    else childrenByParent.set(parentId, [entry]);
-  };
-  sidebar.folders.forEach((folder, index) => addChild(folder.parentId ?? null, folderEntry(sidebar, index)));
-  sidebar.conversations.forEach((conv, index) => addChild(conv.folderId ?? null, conversationEntry(sidebar, index)));
+  // Only for levels that can be on screen: most chats are in collapsed folders.
+  const childrenByParent = new Map<string | null, DisplayEntry[]>([[null, []]]);
+  const expanded = sidebar.expandedFolderIds;
+  for (const id of expanded ?? []) childrenByParent.set(id, []);
+  sidebar.folders.forEach((folder, index) => childrenByParent.get(folder.parentId ?? null)?.push(folderEntry(sidebar, index)));
+  sidebar.conversations.forEach((conv, index) => childrenByParent.get(conv.folderId ?? null)?.push(conversationEntry(sidebar, index)));
 
   const rows: DisplayRow[] = [];
-  const expanded = sidebar.expandedFolderIds;
   const listed = new Set<string>();
   const appendLevel = (parentId: string | null, depth: number) => {
     const entries = (childrenByParent.get(parentId) ?? []).sort(compareSidebarOrder);

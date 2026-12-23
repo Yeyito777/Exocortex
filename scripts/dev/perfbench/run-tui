@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Benchmark one checkout's TUI in a pty, against that checkout's daemon on the sandboxed fixture.
+#   run-tui REPO LABEL [group,group…]     groups: start switch sidebar scroll views type agents
+BENCH_INSIDE=tui.ts exec "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run" "$@"

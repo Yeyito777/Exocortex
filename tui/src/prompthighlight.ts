@@ -15,7 +15,7 @@ import { isMacroCommandText, parseMacroCommand } from "./usermacros/parse";
 import { isMacroName, getMacroArgs, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
 import { matchQueueTargetAfterCommand } from "./queuetargets";
-import { findSlashShorthands } from "./slashsearch";
+import { findSlashShorthands, slashWordFrom, wordFrom } from "./slashsearch";
 import { theme } from "./theme";
 
 // ── Valid names & args ────────────────────────────────────────────
@@ -62,8 +62,6 @@ function customModelProviders(state: RenderState): Set<string> {
 /** A highlighted range; `color` defaults to the command colour (a /macro error is red). */
 interface Span { start: number; end: number; color?: string }
 
-interface WordPosition { word: string; start: number; end: number }
-
 /**
  * Find buffer ranges that contain valid command/macro tokens.
  * Each span covers the command name and as many recognized nested
@@ -76,21 +74,13 @@ function findCommandSpans(
   getQueueTargetEnd: (commandEnd: number) => number | null,
 ): Span[] {
   const spans: Span[] = [];
-  const words: WordPosition[] = [];
-  const wordRe = /\S+/g;
-  let match;
-  while ((match = wordRe.exec(buffer)) !== null) {
-    words.push({ word: match[0], start: match.index, end: match.index + match[0].length });
-  }
+  const promptStart = buffer.search(/\S/);
 
-  for (let wordIndex = 0; wordIndex < words.length; wordIndex++) {
-    const firstWord = words[wordIndex];
-    if (!firstWord.word.startsWith("/")) continue;
-
+  for (let firstWord = slashWordFrom(buffer, 0); firstWord; firstWord = slashWordFrom(buffer, firstWord.end)) {
     // Commands are only commands at the start of a prompt.  Macros and
     // explicitly registered inline commands can appear anywhere.
     const baseCmd = firstWord.word;
-    const isPromptCommand = wordIndex === 0 && isValidCommandName(baseCmd);
+    const isPromptCommand = firstWord.start === promptStart && isValidCommandName(baseCmd);
     const isInlineSlash = isMacroName(baseCmd) || VALID_INLINE_COMMAND_NAMES.has(baseCmd);
     if (!isPromptCommand && !isInlineSlash) continue;
     let spanEnd = firstWord.end;
@@ -104,14 +94,14 @@ function findCommandSpans(
     // Walk through subsequent words, extending highlight while args are valid
     let key = baseCmd;
     let validArgs: Record<string, Set<string>> | null = null;
-    for (let i = wordIndex + 1; i < words.length; i++) {
+    for (let word = wordFrom(buffer, firstWord.end); word; word = wordFrom(buffer, word.end)) {
       validArgs ??= getValidArgs(baseCmd);
-      const arg = baseCmd === "/fast" || baseCmd === "/ultrafast" ? words[i].word.toLowerCase() : words[i].word;
+      const arg = baseCmd === "/fast" || baseCmd === "/ultrafast" ? word.word.toLowerCase() : word.word;
       if (validArgs[key]?.has(arg)) {
-        spanEnd = words[i].end;
+        spanEnd = word.end;
         key = key + " " + arg;
       } else if (key.startsWith("/model ") && getProvidersWithCustomModels().has(key.slice("/model ".length))) {
-        spanEnd = words[i].end;
+        spanEnd = word.end;
         break;
       } else {
         break;

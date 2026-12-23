@@ -1,3 +1,4 @@
+import { flushDiskSync } from "../../disk-queue";
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync, readFileSync } from "fs";
 import { join } from "path";
@@ -138,6 +139,7 @@ describe("an account losing the 5-hour limit", () => {
       expect(getAccountUsage(ACCOUNT)?.fiveHour).toEqual({ utilization: 0, resetsAt: null });
       applyPlanRateLimits(ACCOUNT, { five_hour: null, ...FULL }, 2_000);
       expect(getAccountUsage(ACCOUNT)).toEqual({ fiveHour: null, sevenDay: { utilization: 11, resetsAt: 1_900_000_000_000 }, noFiveHourLimit: true });
+      flushDiskSync();
       const onDisk = JSON.parse(readFileSync(join(runtimeDir(), "usage-anthropic.json"), "utf-8"));
       expect(onDisk.accounts[ACCOUNT].usage).toEqual(getAccountUsage(ACCOUNT));
       // A restart reads it back: the row does not flash while the first report is out.
@@ -419,6 +421,7 @@ describe("the Fable allowance in Claude Code's /usage report", () => {
       const now = Date.parse("2026-11-09T20:00:00Z");
       applyPlanRateLimits(account, FABLE_REPORT, now);
       expect(getAccountUsage(account)?.fable).toEqual({ utilization: 11, resetsAt: RESET, allowanceOfWeekly: 50 });
+      flushDiskSync();
       const saved = JSON.parse(readFileSync(join(runtimeDir(), "usage-anthropic.json"), "utf-8"));
       expect(saved.accounts[account].usage.fable).toEqual({ utilization: 11, resetsAt: RESET, allowanceOfWeekly: 50 });
       // A turn's rate_limit_event carries the allowance as the seven_day_overage_included window.
@@ -563,6 +566,7 @@ describe("Claude's free limit resets (cedar_ember) and the combined Fable allowa
       const reset = Date.parse("2026-11-14T08:00:00Z") / 1000;
       applyUsageHeaders(new Headers({ [CLAUDE_RATE_LIMIT_HEADER]: JSON.stringify({ status: "allowed", unifiedWindows: { seven_day: { utilization: 0.45, resetsAt: reset } } }), [CLAUDE_ACCOUNT_HEADER]: account }), NOW);
       expect(getAccountUsage(account)?.resetCredits?.availableCount).toBe(3);
+      flushDiskSync();
       expect(JSON.parse(readFileSync(join(runtimeDir(), "usage-anthropic.json"), "utf-8")).accounts[account].usage.resetCredits.availableCount).toBe(3);
       applyPlanRateLimits(account, FABLE_REPORT, NOW);
       expect(getAccountUsage(account)).not.toHaveProperty("resetCredits");

@@ -2,7 +2,7 @@
 
 `scripts/dev/perfbench/run REPO LABEL [groups]` starts REPO's daemon on a
 throwaway copy of a fixture database and times what a client sees, to the last
-byte of each answer. Groups: `sidebar open scroll full tools edit turn start`
+byte of each answer. Groups: `sidebar open scroll full tools edit turn long start`
 (default all, about a minute). Results: `~/.cache/exo-perf/results/LABEL.json`,
 with the daemon's log beside it. `scripts/dev/perfbench/compare A B` prints two
 runs side by side.
@@ -19,6 +19,22 @@ runs side by side.
   condition that froze the live one (Dec 23 2026). It slows every process that
   saves to the same disk, so keep it to short groups.
 - whale is usually busy: compare runs made back to back, twice each.
+
+## The TUI
+
+`scripts/dev/perfbench/run-tui REPO LABEL [groups]` starts REPO's daemon and its
+real TUI in a pty (211x45), presses keys and reads the screen. Groups: `start
+switch sidebar scroll views type agents` (default all, about three minutes).
+Times run from the key press to the last byte of the frame that shows its
+effect; "CPU ms each" is the TUI's own CPU per press.
+
+- `DUMP=1` writes the screens (LABEL.screens.txt), `STALLS=1` the main thread's
+  blocked stretches and spans ([tui-stall-profiling.md](tui-stall-profiling.md)),
+  `PROF=1` a CPU profile of the TUI.
+- `scripts/dev/bench-tui-open.ts` times only the TUI's work for opening chats
+  (parse, apply, draw), in seconds and without a daemon. It reads the answers
+  `BENCH_INSIDE=record-opens.ts scripts/dev/perfbench/run REPO LABEL` recorded
+  (LABEL.events.jsonl). Its CPU column holds still on a busy machine.
 
 The fixture holds real chats: `~/.cache/exo-perf/fixture.sqlite3` (0700
 directory), built by `make-fixture.py` from a copy of the live database. Never

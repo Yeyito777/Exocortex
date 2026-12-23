@@ -263,6 +263,8 @@ function renderToolCallPayload(
   cont: boolean[],
   join: string[],
   copy: NonNullable<WrapResult["copy"]>,
+  /** Only the number of rows matters (a folded call): leave their text empty. */
+  countOnly = false,
 ): void {
   const { block } = entries[0].payload!;
   const fg = entries[0].display.fg;
@@ -276,26 +278,29 @@ function renderToolCallPayload(
     copy.push(null);
   };
 
-  const body: Array<{ text: string; cont: boolean; join: string }> = [];
-  for (const entry of entries) {
-    if (entry.payload!.role !== "body") continue;
-    const w = wordWrap(entry.text, width);
-    const styled = isTool && block.markdown
+  const body = entries.filter(entry => entry.payload!.role === "body").map(entry => wordWrap(entry.text, width));
+  const bodyRows = body.reduce((rows, w) => rows + w.lines.length, 0);
+  const collapse = !showToolOutput && bodyRows > COLLAPSE_TOOL_CALL_AFTER_ROWS;
+  const style = (w: WrapResult): string[] => countOnly ? w.lines.map(() => "")
+    : isTool && block.markdown
       ? formatMarkdownChunks(w.lines, w.join, `${theme.reset}${fg}`).map(line => `${fg}${line}`)
       : w.lines.map(line => isTool
         ? `${fg}${line}`
         : block.language ? highlightLine(line, block.language) : `${theme.muted}${line}`);
-    for (let j = 0; j < styled.length; j++) body.push({ text: styled[j], cont: w.cont[j], join: w.join[j] });
-  }
 
   const title = entries.find(entry => entry.payload!.role === "title");
   if (title) {
     const label = title.display.label;
     push(`${fg}${theme.bold}${label}${theme.boldOff}${theme.dim}${title.text.slice(label.length)}`, false, "");
   }
-  const collapse = !showToolOutput && body.length > COLLAPSE_TOOL_CALL_AFTER_ROWS;
-  for (const row of collapse ? body.slice(0, COLLAPSED_TOOL_CALL_ROWS) : body) push(row.text, row.cont, row.join);
-  if (collapse) push(`${theme.dim}… +${body.length - COLLAPSED_TOOL_CALL_ROWS} more lines (ctrl+i to expand)`, false, "");
+  // Rows a collapsed payload leaves out are never styled: highlighting them was most of a long call's cost.
+  let left = collapse ? COLLAPSED_TOOL_CALL_ROWS : bodyRows;
+  for (const w of body) {
+    if (left <= 0) break;
+    const styled = style(w);
+    for (let j = 0; j < styled.length && left > 0; j++, left--) push(styled[j]!, w.cont[j]!, w.join[j]!);
+  }
+  if (collapse) push(`${theme.dim}… +${bodyRows - COLLAPSED_TOOL_CALL_ROWS} more lines (ctrl+i to expand)`, false, "");
   const end = entries.find(entry => entry.payload!.role === "end");
   if (end) push(`${theme.dim}${end.text}`, false, "");
 }
@@ -429,7 +434,7 @@ export function renderBlockCached(
 
   const sourceRefs = blockSourceRefs(block);
   const contentKey = blockContentKey(block);
-  const rehydratedKey = `${block.type}:${contentKey}`;
+  const rehydratedKey = Bun.hash(contentKey, block.type.length);
   const cached = own ?? rehydratedBlockRenderCache.get(rehydratedKey);
   if (cached && cached.contentKey === contentKey && sameLayout(cached)) {
     blockRenderCache.set(block, { ...cached, sourceRefs });
@@ -582,7 +587,8 @@ function renderBlock(
         if (entry.payload) {
           let end = k + 1;
           while (end < logical.length && logical[end].payload?.block === entry.payload.block) end++;
-          renderToolCallPayload(logical.slice(k, end), contentWidth, showToolOutput, lines, cont, join, copy);
+          // A folded call with a payload always has more than one row, and shows none of these.
+          renderToolCallPayload(logical.slice(k, end), contentWidth, showToolOutput, lines, cont, join, copy, foldedRow && logical.length > 1);
           k = end - 1;
           continue;
         }

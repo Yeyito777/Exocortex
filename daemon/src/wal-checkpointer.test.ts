@@ -20,7 +20,7 @@ function database(): { dir: string; path: string; db: Database } {
   const dir = mkdtempSync(join(tmpdir(), "exo-wal-"));
   const path = join(dir, "test.sqlite3");
   const db = new Database(path);
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE rows(n INTEGER, body BLOB)");
+  db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE rows(n INTEGER, body BLOB)");
   cleanup.push(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, path, db };
 }
@@ -34,7 +34,8 @@ test("the worker checkpoints a long log and the next write starts it over", asyn
   const checkpointer = new WalCheckpointer({ path, startFrames: 40, intervalMs: 5, onActive: on => active.push(on) });
   cleanup.push(() => checkpointer.stop());
   await until(() => active.length > 0);
-  for (let n = 0; n < 40; n++) write(db, n);
+  // At once: a checkpoint halfway would leave a rest too short for another.
+  db.transaction(() => { for (let n = 0; n < 40; n++) write(db, n); })();
   await until(() => { const { log, checkpointed } = progress(db); return log === checkpointed; });
   write(db, 40);
   expect(progress(db).log).toBeLessThan(10);
