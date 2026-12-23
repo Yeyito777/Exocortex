@@ -27,8 +27,7 @@ export const exo: Tool = {
         type: "object",
         properties: {
           conversation: { type: "string", description: "Exact conversation ID, or \"parent\" for your own parent; never the current conversation. A subagent may message its parent, its children, its siblings and agents in its project folder." },
-          text: { type: "string", description: "Message, delivered as a prompt from you." },
-          delivery: { type: "string", enum: ["now", "after_turn"], description: "now (default): join an active turn at its next tool boundary. after_turn: start a new turn once the active one ends. Either starts a turn on an idle conversation." },
+          text: { type: "string", description: "Message, delivered as a prompt from you: joins an active turn at its next tool boundary, or starts a turn on an idle conversation." },
         },
         required: ["conversation", "text"],
         additionalProperties: false,

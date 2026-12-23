@@ -1,4 +1,5 @@
-import { readExocortexConfig, updateExocortexConfig } from "@exocortex/shared/config";
+import { readExocortexConfig } from "@exocortex/shared/config";
+import { updateConfig } from "../configfile";
 
 /**
  * Where a sidebar row draws its activity and task indicators: before its
@@ -61,7 +62,7 @@ export function stepSidebarIndicatorPlacement(delta: 1 | -1): boolean {
   const next: SidebarIndicatorPlacement = { folders: side, conversations: side };
   placementSetting = next;
   try {
-    updateExocortexConfig(config => {
+    updateConfig(config => {
       config.tui = { ...(config.tui ?? {}), sidebarIndicators: { ...next } };
     });
   } catch {

@@ -475,7 +475,6 @@ export class SqliteConversationStore implements ConversationRepository {
   private closed = false;
   private readonly readOnly: boolean;
   private readonly faultInjection?: (point: string) => void;
-  private deferredCheckpointTimer: ReturnType<typeof setTimeout> | null = null;
   private verifiedRuntimeSchema: number | null = null;
   private readonly openFileIdentity: string;
 
@@ -530,7 +529,7 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!this.readOnly) {
       this.db.exec("PRAGMA journal_mode=WAL");
       this.db.exec("PRAGMA synchronous=NORMAL");
-      this.db.exec("PRAGMA wal_autocheckpoint=1000");
+      this.setBackgroundCheckpoints(false);
     }
     const foreignKeys = this.db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys;
     if (foreignKeys !== 1) throw new Error("SQLite foreign key enforcement could not be enabled");
@@ -1255,10 +1254,6 @@ export class SqliteConversationStore implements ConversationRepository {
 
   close(): void {
     if (this.closed) return;
-    if (this.deferredCheckpointTimer) {
-      clearTimeout(this.deferredCheckpointTimer);
-      this.deferredCheckpointTimer = null;
-    }
     try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
     this.db.close();
     this.closed = true;
@@ -1269,44 +1264,20 @@ export class SqliteConversationStore implements ConversationRepository {
 
   checkpoint(mode: "PASSIVE" | "FULL" | "RESTART" | "TRUNCATE" = "PASSIVE"): void {
     this.assertOpen();
-    if (this.deferredCheckpointTimer) {
-      clearTimeout(this.deferredCheckpointTimer);
-      this.deferredCheckpointTimer = null;
-    }
     this.db.exec(`PRAGMA wal_checkpoint(${mode})`);
-    if (!this.readOnly) this.db.exec("PRAGMA wal_autocheckpoint=1000");
   }
 
   /**
-   * Keep a bulk clone's logically committed WAL transaction off the request
-   * latency path. PASSIVE checkpointing is rebuildable maintenance; the WAL is
-   * already process-crash-safe and close/backup still checkpoint synchronously.
+   * How much log (4 KB frames) a commit here may leave before it checkpoints
+   * itself, waiting for the disk. While the worker does it (wal-checkpointer.ts)
+   * only a 256 MB log, one the worker cannot keep down, comes back to this thread.
    */
-  private suspendAutoCheckpoint(): boolean {
-    const alreadyDeferred = this.deferredCheckpointTimer !== null;
-    if (this.deferredCheckpointTimer) {
-      clearTimeout(this.deferredCheckpointTimer);
-      this.deferredCheckpointTimer = null;
-    }
-    this.db.exec("PRAGMA wal_autocheckpoint=0");
-    return alreadyDeferred;
+  setBackgroundCheckpoints(active: boolean): void {
+    if (!this.closed && !this.readOnly) this.db.exec(`PRAGMA wal_autocheckpoint=${active ? 65_536 : 1000}`);
   }
 
-  private scheduleDeferredCheckpoint(): void {
-    if (this.closed || this.readOnly) return;
-    if (this.deferredCheckpointTimer) clearTimeout(this.deferredCheckpointTimer);
-    this.deferredCheckpointTimer = setTimeout(() => {
-      this.deferredCheckpointTimer = null;
-      if (this.closed) return;
-      try {
-        this.db.exec("PRAGMA wal_checkpoint(PASSIVE)");
-      } catch (error) {
-        log("warn", `sqlite: deferred clone checkpoint failed: ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-        try { this.db.exec("PRAGMA wal_autocheckpoint=1000"); } catch { /* close raced the callback */ }
-      }
-    }, 1000);
-    this.deferredCheckpointTimer.unref?.();
+  sqliteVersion(): string {
+    return this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version;
   }
 
   integrityCheck(): IntegrityReport {
@@ -2221,149 +2192,137 @@ export class SqliteConversationStore implements ConversationRepository {
       }
     }
 
-    const checkpointWasAlreadyDeferred = this.suspendAutoCheckpoint();
-    let committed = false;
-    try {
-      this.db.transaction(() => {
-        if ((compacted?.readRevision ?? sourceRevision) !== this.runtimeCacheToken(sourceId)) {
-          throw new Error("Clone source changed; retry copying");
-        }
-        if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
-        if (boundedClone && compacted) {
-          this.upsertConversationRow(boundedClone, 1);
-          this.faultInjection?.("clone.after-conversation");
-          let bytes = 0;
-          for (let sequence = 0; sequence < boundedClone.messages.length; sequence++) {
-            bytes += this.insertMessage(target.id, sequence, boundedClone.messages[sequence]);
-          }
-          this.faultInjection?.("clone.after-messages");
-          this.rebuildDisplay(boundedClone, 0);
-          this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, target.id);
-          this.saveActiveContext(boundedClone);
-          this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
-          this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
-          this.faultInjection?.("clone.after-display");
-          this.faultInjection?.("clone.before-commit");
-          return;
-        }
-        for (const entry of this.iterateRows<{
-          pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null;
-        }, [string]>(`
-          SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-          ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-          WHERE d.conversation_id=? AND d.type='user'
-        `, sourceId)) this.verifiedDisplay(entry);
-        this.db.query(`
-          INSERT INTO conversations(
-            id, provider, model, effort, fast_mode, created_at, updated_at,
-            last_context_tokens, marked, pinned, muted, sort_order, folder_id, title,
-            goal_json, subagent_max_depth, subagent_policy_json, tool_policy_json,
-            storage_generation, message_count, stored_message_count,
-            display_entry_count, content_bytes, deleted_at, ultrafast_mode
-          )
-          SELECT ?, provider, model, effort, fast_mode, ?, ?,
-                 last_context_tokens, marked, pinned, muted, ?, folder_id, ?,
-                 NULL, NULL, NULL, tool_policy_json,
-                 1, message_count, stored_message_count,
-                 display_entry_count, content_bytes, NULL, ultrafast_mode
-          FROM conversations WHERE id=? AND deleted_at IS NULL
-        `).run(
-          target.id,
-          target.createdAt,
-          target.updatedAt,
-          target.sortOrder,
-          target.title,
-          sourceId,
-        );
+    this.db.transaction(() => {
+      if ((compacted?.readRevision ?? sourceRevision) !== this.runtimeCacheToken(sourceId)) {
+        throw new Error("Clone source changed; retry copying");
+      }
+      if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
+      if (boundedClone && compacted) {
+        this.upsertConversationRow(boundedClone, 1);
         this.faultInjection?.("clone.after-conversation");
-
-        this.db.query(`
-          INSERT INTO messages(
-            conversation_id, sequence, role, content_json, metadata_json,
-            provider_data_json, context_tokens_json, context_checkpoint_json,
-            is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
-            has_provider_data, has_context_tokens, has_context_checkpoint
-          )
-          SELECT ?, sequence, role, content_json, metadata_json,
-                 provider_data_json, context_tokens_json, context_checkpoint_json,
-                 is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
-                 has_provider_data, has_context_tokens, has_context_checkpoint
-          FROM messages WHERE conversation_id=? ORDER BY sequence
-        `).run(target.id, sourceId);
-
-        this.db.query(`
-          INSERT INTO tool_outputs(
-            conversation_id, message_sequence, ordinal, tool_call_id, output, is_error
-          )
-          SELECT ?, message_sequence, ordinal, tool_call_id, output, is_error
-          FROM tool_outputs WHERE conversation_id=?
-        `).run(target.id, sourceId);
-        this.db.query(`
-          INSERT INTO message_blob_aliases(
-            conversation_id, message_sequence, kind, ordinal,
-            owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
-            payload_bytes, content_hash
-          )
-          SELECT ?, message_sequence, kind, ordinal,
-                 conversation_id, message_sequence, kind, ordinal,
-                 payload_bytes, content_hash
-          FROM message_blobs WHERE conversation_id=?
-          UNION ALL
-          SELECT ?, message_sequence, kind, ordinal,
-                 owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
-                 payload_bytes, content_hash
-          FROM message_blob_aliases WHERE conversation_id=?
-        `).run(target.id, sourceId, target.id, sourceId);
+        let bytes = 0;
+        for (let sequence = 0; sequence < boundedClone.messages.length; sequence++) {
+          bytes += this.insertMessage(target.id, sequence, boundedClone.messages[sequence]);
+        }
         this.faultInjection?.("clone.after-messages");
-
-        this.db.query(`
-          INSERT INTO display_entries(
-            conversation_id, pinned, entry_index, user_index, type, payload_json
-          )
-          SELECT ?, pinned, entry_index, user_index, type, payload_json
-          FROM display_entries WHERE conversation_id=?
-        `).run(target.id, sourceId);
-
-        // New page-v2 identities derive directly from already-stored content hashes,
-        // so cloning never has to parse user text or image payloads.
-        this.db.query(`
-          WITH users(user_index, content_hash) AS MATERIALIZED (
-            SELECT ROW_NUMBER() OVER (ORDER BY sequence) - 1 AS user_index, content_hash
-            FROM messages WHERE conversation_id=? AND is_real_user=1
-          )
-          UPDATE display_entries AS entry
-          SET payload_json=json_set(
-            entry.payload_json,
-            '$.unwindFingerprint',
-            'page-v2:' || substr(users.content_hash, 1, 24)
-          )
-          FROM users
-          WHERE entry.conversation_id=? AND entry.pinned=0 AND entry.type='user'
-            AND users.user_index=entry.user_index
-        `).run(target.id, target.id);
-        this.db.query(`INSERT OR IGNORE INTO message_integrity SELECT ?,sequence,envelope_hash FROM message_integrity WHERE conversation_id=?`).run(target.id,sourceId);
-        this.db.query(`INSERT INTO display_integrity SELECT ?,pinned,entry_index,payload_hash FROM display_integrity WHERE conversation_id=?`).run(target.id,sourceId);
-        // Only user projections changed during clone rebinding.
-        for(const item of this.iterateRows<{pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string},[string]>(
-          "SELECT * FROM display_entries WHERE conversation_id=? AND type='user'",
-          target.id,
-        ))this.db.query("UPDATE display_integrity SET payload_hash=? WHERE conversation_id=? AND pinned=? AND entry_index=?")
-          .run(this.displayHash(item),target.id,item.pinned,item.entry_index);
-        // Clone creation and its undo record commit together. Besides closing a
-        // crash gap, this avoids a second large-WAL auto-checkpoint on the caller.
+        this.rebuildDisplay(boundedClone, 0);
+        this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, target.id);
+        this.saveActiveContext(boundedClone);
         this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
         this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
         this.faultInjection?.("clone.after-display");
         this.faultInjection?.("clone.before-commit");
-      })();
-      committed = true;
-    } finally {
-      if (committed || checkpointWasAlreadyDeferred) {
-        this.scheduleDeferredCheckpoint();
-      } else {
-        this.db.exec("PRAGMA wal_autocheckpoint=1000");
+        return;
       }
-    }
+      for (const entry of this.iterateRows<{
+        pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null;
+      }, [string]>(`
+        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
+        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+        WHERE d.conversation_id=? AND d.type='user'
+      `, sourceId)) this.verifiedDisplay(entry);
+      this.db.query(`
+        INSERT INTO conversations(
+          id, provider, model, effort, fast_mode, created_at, updated_at,
+          last_context_tokens, marked, pinned, muted, sort_order, folder_id, title,
+          goal_json, subagent_max_depth, subagent_policy_json, tool_policy_json,
+          storage_generation, message_count, stored_message_count,
+          display_entry_count, content_bytes, deleted_at, ultrafast_mode
+        )
+        SELECT ?, provider, model, effort, fast_mode, ?, ?,
+               last_context_tokens, marked, pinned, muted, ?, folder_id, ?,
+               NULL, NULL, NULL, tool_policy_json,
+               1, message_count, stored_message_count,
+               display_entry_count, content_bytes, NULL, ultrafast_mode
+        FROM conversations WHERE id=? AND deleted_at IS NULL
+      `).run(
+        target.id,
+        target.createdAt,
+        target.updatedAt,
+        target.sortOrder,
+        target.title,
+        sourceId,
+      );
+      this.faultInjection?.("clone.after-conversation");
+
+      this.db.query(`
+        INSERT INTO messages(
+          conversation_id, sequence, role, content_json, metadata_json,
+          provider_data_json, context_tokens_json, context_checkpoint_json,
+          is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
+          has_provider_data, has_context_tokens, has_context_checkpoint
+        )
+        SELECT ?, sequence, role, content_json, metadata_json,
+               provider_data_json, context_tokens_json, context_checkpoint_json,
+               is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
+               has_provider_data, has_context_tokens, has_context_checkpoint
+        FROM messages WHERE conversation_id=? ORDER BY sequence
+      `).run(target.id, sourceId);
+
+      this.db.query(`
+        INSERT INTO tool_outputs(
+          conversation_id, message_sequence, ordinal, tool_call_id, output, is_error
+        )
+        SELECT ?, message_sequence, ordinal, tool_call_id, output, is_error
+        FROM tool_outputs WHERE conversation_id=?
+      `).run(target.id, sourceId);
+      this.db.query(`
+        INSERT INTO message_blob_aliases(
+          conversation_id, message_sequence, kind, ordinal,
+          owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
+          payload_bytes, content_hash
+        )
+        SELECT ?, message_sequence, kind, ordinal,
+               conversation_id, message_sequence, kind, ordinal,
+               payload_bytes, content_hash
+        FROM message_blobs WHERE conversation_id=?
+        UNION ALL
+        SELECT ?, message_sequence, kind, ordinal,
+               owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
+               payload_bytes, content_hash
+        FROM message_blob_aliases WHERE conversation_id=?
+      `).run(target.id, sourceId, target.id, sourceId);
+      this.faultInjection?.("clone.after-messages");
+
+      this.db.query(`
+        INSERT INTO display_entries(
+          conversation_id, pinned, entry_index, user_index, type, payload_json
+        )
+        SELECT ?, pinned, entry_index, user_index, type, payload_json
+        FROM display_entries WHERE conversation_id=?
+      `).run(target.id, sourceId);
+
+      // New page-v2 identities derive directly from already-stored content hashes,
+      // so cloning never has to parse user text or image payloads.
+      this.db.query(`
+        WITH users(user_index, content_hash) AS MATERIALIZED (
+          SELECT ROW_NUMBER() OVER (ORDER BY sequence) - 1 AS user_index, content_hash
+          FROM messages WHERE conversation_id=? AND is_real_user=1
+        )
+        UPDATE display_entries AS entry
+        SET payload_json=json_set(
+          entry.payload_json,
+          '$.unwindFingerprint',
+          'page-v2:' || substr(users.content_hash, 1, 24)
+        )
+        FROM users
+        WHERE entry.conversation_id=? AND entry.pinned=0 AND entry.type='user'
+          AND users.user_index=entry.user_index
+      `).run(target.id, target.id);
+      this.db.query(`INSERT OR IGNORE INTO message_integrity SELECT ?,sequence,envelope_hash FROM message_integrity WHERE conversation_id=?`).run(target.id,sourceId);
+      this.db.query(`INSERT INTO display_integrity SELECT ?,pinned,entry_index,payload_hash FROM display_integrity WHERE conversation_id=?`).run(target.id,sourceId);
+      // Only user projections changed during clone rebinding.
+      for(const item of this.iterateRows<{pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string},[string]>(
+        "SELECT * FROM display_entries WHERE conversation_id=? AND type='user'",
+        target.id,
+      ))this.db.query("UPDATE display_integrity SET payload_hash=? WHERE conversation_id=? AND pinned=? AND entry_index=?")
+        .run(this.displayHash(item),target.id,item.pinned,item.entry_index);
+      // Clone creation and its undo record commit together.
+      this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
+      this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
+      this.faultInjection?.("clone.after-display");
+      this.faultInjection?.("clone.before-commit");
+    })();
 
     return this.getSummary(target.id);
   }
