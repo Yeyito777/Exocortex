@@ -4279,7 +4279,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         let entries;
         try {
-          entries = convStore.getDisplayEntries(cmd.convId, ranges.map((range) => range.entry));
+          entries = convStore.getDisplayEntries(cmd.convId, ranges, cmd.folded === true);
         } catch (error) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Could not load display blocks: ${error instanceof Error ? error.message : String(error)}` });
           break;

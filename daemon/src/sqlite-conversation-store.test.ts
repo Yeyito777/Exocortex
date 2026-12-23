@@ -865,7 +865,7 @@ describe("SQLite maintenance", () => {
       { type: "conversation_removed", id: "maintenance" },
     ]);
     expect(store.diagnostics()).toMatchObject({
-      schemaVersion: 15,
+      schemaVersion: 16,
       liveConversations: 1,
       deletedConversations: 1,
       messages: 4,
@@ -1078,7 +1078,7 @@ describe("SQLite maintenance", () => {
     store.close();
   });
 
-  test("migrates every schema checkpoint through v15 transactionally", () => {
+  test("migrates every schema checkpoint through v16 transactionally", () => {
     for (let version = 1; version <= 14; version++) {
       const { path } = pathFor(`schema-v${version}`);
       let store = new SqliteConversationStore({ path, targetSchemaVersion: version });
@@ -1087,7 +1087,7 @@ describe("SQLite maintenance", () => {
       store.close();
 
       store = new SqliteConversationStore({ path });
-      expect(store.diagnostics().schemaVersion).toBe(15);
+      expect(store.diagnostics().schemaVersion).toBe(16);
       expect(store.integrityCheck().ok).toBe(true);
       store.close();
     }

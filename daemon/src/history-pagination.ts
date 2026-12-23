@@ -21,6 +21,9 @@ export const HISTORY_PAGE_BYTE_BUDGET = 128 * 1024;
  */
 export const CHAT_OPENING_BYTE_BUDGET_PAGES = 4;
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
+/** Blocks `start` to `end` of the display entry at an absolute history index. */
+export interface DisplayBlockRange { entry: number; start: number; end: number }
+
 /** Most ranges one load_display_blocks may name. */
 export const MAX_DISPLAY_BLOCK_RANGES = 1_000;
 /** Approximate serialized size at which a display_blocks_loaded response stops. */
@@ -144,7 +147,11 @@ export function foldedWorkBlock(source: Block, entry: number, block: number): Bl
  */
 export function elideFoldedWork(
   entry: DisplayEntry, index: number, keepLastToolCall: boolean,
-  { newer, inProgress }: { newer?: readonly DisplayEntry[]; inProgress?: boolean } = {},
+  { newer, inProgress, wholeBlock }: {
+    newer?: readonly DisplayEntry[]; inProgress?: boolean;
+    /** Given when `entry` was read folded (HistoryWindowCandidate.folded): a block that stays in view, whole. */
+    wholeBlock?: (block: number) => Block;
+  } = {},
 ): DisplayEntry {
   if (entry.type !== "ai") return entry;
   let lastToolCall = -1;
@@ -170,9 +177,15 @@ export function elideFoldedWork(
   }
   const shown = new Set(reveal);
   let blocks: Block[] | null = null;
-  for (let block = 0; block < end; block++) {
-    if (shown.has(block)) continue;
+  for (let block = 0; block < entry.blocks.length; block++) {
     const source = entry.blocks[block]!;
+    if (block >= end || shown.has(block)) {
+      if (wholeBlock && "elided" in source && source.elided) {
+        blocks ??= entry.blocks.slice();
+        blocks[block] = wholeBlock(block);
+      }
+      continue;
+    }
     const elided = foldedWorkBlock(source, index, block);
     if (elided === source) continue;
     blocks ??= entry.blocks.slice();
@@ -235,6 +248,13 @@ export interface HistoryWindowCandidate {
   entry: DisplayEntry;
   /** Serialized size of the whole entry when the caller already knows it. */
   bytes?: number;
+  /**
+   * Set when the entry was read folded, every hidden block already elided:
+   * reads one of its blocks whole, for the few a folded client shows.
+   */
+  wholeBlock?: (block: number) => Block;
+  /** Set when a user entry came without its images' bytes: reads them. */
+  withImages?: () => DisplayEntry;
 }
 
 export interface HistoryWindow {
@@ -495,7 +515,7 @@ export function selectHistoryWindow(
   const safeTurns = Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
   const selected: DisplayEntry[] = [];
   /** Entries whose image payloads were set aside, by position in `selected`. */
-  const withImages = new Map<number, { entry: DisplayEntry; extraBytes: number }>();
+  const withImages = new Map<number, { entry: () => DisplayEntry; extraBytes: number }>();
   let startIndex = endIndex;
   let startBlockIndex = endBlockIndex;
   let usedBytes = 0;
@@ -533,7 +553,7 @@ export function selectHistoryWindow(
       if (!midRun) runStart = undefined;
     }
     const source = elide && !limits.chatRanges
-      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress })
+      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress, wholeBlock: candidate.wholeBlock })
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"
@@ -541,12 +561,17 @@ export function selectHistoryWindow(
       : source;
     if (limits.chatRanges && entry.type === "ai") entry = chatEntry(entry, candidate.index, inProgress);
     let bytes = entry !== candidate.entry || candidate.bytes === undefined ? serializedBytes(entry) : candidate.bytes;
-    if (optionalImagePayloads && entry.type === "user" && hasImagePayload(entry)) {
+    if (candidate.withImages && entry.type === "user") {
+      withImages.set(selected.length, {
+        entry: candidate.withImages,
+        extraBytes: entry.images!.reduce((sum, image) => sum + 4 * Math.ceil(image.sizeBytes / 3), 0),
+      });
+    } else if (optionalImagePayloads && entry.type === "user" && hasImagePayload(entry)) {
       const full = entry;
       const fullBytes = bytes;
       entry = withoutImagePayloads(entry);
       bytes = serializedBytes(entry);
-      withImages.set(selected.length, { entry: full, extraBytes: fullBytes - bytes });
+      withImages.set(selected.length, { entry: () => full, extraBytes: fullBytes - bytes });
     }
     const rowsNeeded = rowTarget ? rowTarget.rows - usedRows : undefined;
     const overBytes = byteBudget !== undefined && usedBytes + bytes > byteBudget;
@@ -614,7 +639,7 @@ export function selectHistoryWindow(
   for (const [position, { entry, extraBytes }] of withImages) {
     if (position >= selected.length || selected[position]!.type !== "user") continue;
     if (byteBudget !== undefined && usedBytes + extraBytes > byteBudget) continue;
-    selected[position] = entry;
+    selected[position] = entry();
     usedBytes += extraBytes;
   }
   selected.reverse();

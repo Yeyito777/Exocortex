@@ -30,7 +30,7 @@ import { isDeepStrictEqual } from "node:util";
 import { contextMessageChars } from "./context-token-attribution";
 import { getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
-import type { HistoryWindowOptions } from "./history-pagination";
+import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
@@ -3585,15 +3585,17 @@ export function getDisplayData(id: string, includeToolOutputs = true): Conversat
 }
 
 /**
- * Display entries at absolute history indices (as history cursors count), for
- * load_display_blocks. Indices past the history are left out.
+ * The display entries these block ranges name by absolute history index (as
+ * history cursors count), for load_display_blocks. Indices past the history
+ * are left out; blocks outside the ranges may be holes, and with `folded`
+ * hidden ones may come elided.
  */
-export function getDisplayEntries(id: string, indices: readonly number[]): Map<number, DisplayEntry> | null {
+export function getDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): Map<number, DisplayEntry> | null {
   const runtime = conversations.get(id);
   if (runtime && archiveWindow(runtime.messages) && dirty.has(id)) flush(id);
   if (!summaries.has(id) && !conversations.has(id)) return null;
   if (storedInSqlite(id) && !dirty.has(id)) {
-    const read = persistence.loadDisplayEntries(id, indices);
+    const read = persistence.loadDisplayEntries(id, ranges, folded);
     const loaded = conversations.get(id);
     if (read && !(loaded && read.storedMessageCount !== storedMessageCount(loaded.messages))) return read.entries;
   }
@@ -3601,7 +3603,7 @@ export function getDisplayEntries(id: string, indices: readonly number[]): Map<n
   if (!snapshot) return null;
   const history = snapshot.entries.filter((entry) => entry.type !== "system_instructions");
   const entries = new Map<number, DisplayEntry>();
-  for (const index of indices) if (index >= 0 && index < history.length) entries.set(index, history[index]!);
+  for (const { entry: index } of ranges) if (index >= 0 && index < history.length) entries.set(index, history[index]!);
   return entries;
 }
 

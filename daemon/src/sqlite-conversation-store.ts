@@ -14,8 +14,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { dataDir, conversationsDir, trashDir, isWindows } from "@exocortex/shared/paths";
 import type {
+  Block,
   Conversation,
   ConversationBtw,
   PersistedConversationSummary,
@@ -24,7 +26,10 @@ import type {
 } from "./messages";
 import {
   activeContextCompactionHistoryCount,
+  CONTEXT_COMPACTION_FINISHED_KIND,
   countConversationMessages,
+  isLegacyAgentMessage,
+  isModelVisibleSystemNotice,
   isRealUserMessage,
   isReplayHistoryMessage,
   isToolResultMessage,
@@ -49,7 +54,7 @@ import type {
   TrashStackEntry,
 } from "./json-persistence";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
-import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
+import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
 import { log } from "./log";
 import type { ConversationRepository } from "./conversation-repository";
@@ -59,11 +64,12 @@ import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiv
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
 import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
+import { buildParts, foldPartsOfWholeEntry, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
@@ -219,6 +225,31 @@ interface ProjectionRow {
   type: string;
   payload_json: string;
   payload_hash: string | null;
+}
+
+/** As DISPLAY_ROWS reads it: the payload of a large entry is left out. */
+type DisplayRow = Omit<ProjectionRow, "payload_json"> & { payload_json: string | null };
+
+/** Entries larger than this are read by their parts, or by themselves when they have none. */
+const DISPLAY_ROW_BYTES = 48 * 1024;
+/** display_parts.part of the row holding the head of an entry stored whole (display-parts.ts foldPartsOfWholeEntry). */
+const WHOLE_ENTRY_HEAD = -1;
+const DISPLAY_ROWS = `
+  SELECT d.pinned, d.entry_index, d.user_index, d.type, i.payload_hash,
+    CASE WHEN octet_length(d.payload_json)<=${DISPLAY_ROW_BYTES} THEN d.payload_json END AS payload_json
+  FROM display_entries d LEFT JOIN display_integrity i
+  ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index`;
+
+interface DisplayReadOptions {
+  /** Read hidden blocks elided (HistoryWindowCandidate.wholeBlock reads one whole). */
+  folded?: boolean;
+  /**
+   * Read only blocks a window of this many bytes ending at `endBlock` can
+   * hold. The blocks before them are holes in the entry's array.
+   */
+  tail?: { bytes: number; endBlock: number };
+  /** Read only the parts holding these blocks; the others are holes. */
+  ranges?: ReadonlyArray<{ start: number; end: number }>;
 }
 
 interface CheckpointReceipt {
@@ -1059,6 +1090,30 @@ export class SqliteConversationStore implements ConversationRepository {
           .run(15, "replay history index; skip unchanged title reindex", Date.now());
       })();
     }
+    if (current < 16 && targetVersion >= 16) {
+      this.db.transaction(() => {
+        // Long entries in parts, each also folded (display-parts.ts). Entries
+        // already stored get theirs in the background: display_folds_pending
+        // lists the conversations still to do.
+        this.db.exec(`
+          CREATE TABLE display_parts (
+            conversation_id TEXT NOT NULL, pinned INTEGER NOT NULL, entry_index INTEGER NOT NULL, part INTEGER NOT NULL,
+            first_block INTEGER NOT NULL,
+            fold_hash TEXT NOT NULL, full_hash TEXT,
+            fold_json TEXT NOT NULL, full_json TEXT,
+            PRIMARY KEY(conversation_id, pinned, entry_index, part),
+            FOREIGN KEY(conversation_id, pinned, entry_index)
+              REFERENCES display_entries(conversation_id, pinned, entry_index) ON DELETE CASCADE
+          ) WITHOUT ROWID, STRICT;
+          CREATE TABLE display_folds_pending (
+            conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
+          ) WITHOUT ROWID, STRICT;
+          INSERT INTO display_folds_pending SELECT id FROM conversations WHERE display_entry_count>0;
+        `);
+        this.db.query("INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)")
+          .run(16, "long display entries in parts, with folded copies", Date.now());
+      })();
+    }
   }
 
   private envelopeHash(row: MessageRow): string {
@@ -1115,10 +1170,125 @@ export class SqliteConversationStore implements ConversationRepository {
       if (!row.payload_hash || this.displayHash(row) !== row.payload_hash) throw new Error("projection checksum");
       const value = JSON.parse(row.payload_json);
       if (!value || value.type !== row.type) throw new Error("projection type");
+      if (value.type === "ai") unpackBlocks(value.blocks);
       return value;
     } catch (error) {
       throw new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  private partHash(entryIndex: number, part: number, firstBlock: number, json: string): string {
+    return integritySha(`${entryIndex}:${part}:${firstBlock}:${json}`);
+  }
+
+  private verifiedPart<T>(entryIndex: number, row: { part: number; first_block: number; json: string; hash: string | null }): T {
+    if (row.hash !== this.partHash(entryIndex, row.part, row.first_block, row.json)) {
+      throw new ConversationIntegrityError(`Archive display chunk failed at entry ${entryIndex}: part checksum`);
+    }
+    return JSON.parse(row.json) as T;
+  }
+
+  /** The parts of a long entry that hold any of these blocks. */
+  private partsHolding(id: string, row: DisplayRow, ranges: ReadonlyArray<{ start: number; end: number }>): number[] {
+    const parts = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
+      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 ORDER BY part
+    `).all(id, row.pinned, row.entry_index);
+    return parts.filter((part, index) => {
+      const end = parts[index + 1]?.first_block ?? Number.POSITIVE_INFINITY;
+      return ranges.some(range => range.start < end && range.end > part.first_block);
+    }).map(part => part.part);
+  }
+
+  /** A user entry with its images' bytes, which only message_blobs holds. An image that cannot be read stays empty. */
+  private withStoredImages(id: string, entry: DisplayEntry, userIndex: number | null): DisplayEntry {
+    if (entry.type !== "user" || userIndex === null || !entry.images?.some(image => !image.base64)) return entry;
+    const sequence = this.db.query<{ sequence: number }, [string, number]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence LIMIT 1 OFFSET ?
+    `).get(id, userIndex)?.sequence;
+    if (sequence === undefined) return entry;
+    const blobs = this.db.query<MessageBlobRow, [string, number]>(`
+      SELECT message_sequence, ordinal, kind, payload_json, content_hash FROM resolved_message_blobs
+      WHERE conversation_id=? AND message_sequence=? AND kind='image' ORDER BY ordinal
+    `).all(id, sequence);
+    if (blobs.length !== entry.images.length) return entry;
+    return { ...entry, images: entry.images.map((image, index) => {
+      const blob = blobs[index]!;
+      if (image.base64 || integritySha(blob.payload_json) !== blob.content_hash) return image;
+      return { ...image, base64: String((JSON.parse(blob.payload_json) as { value: unknown }).value) };
+    }) };
+  }
+
+  /** Read one display entry, only as much of a long one as `options` ask for. */
+  private readDisplay(id: string, row: DisplayRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
+    const readWhole = () => this.verifiedDisplay({
+      ...row,
+      payload_json: row.payload_json ?? this.db.query<{ payload_json: string }, [string, number, number]>(
+        "SELECT payload_json FROM display_entries WHERE conversation_id=? AND pinned=? AND entry_index=?",
+      ).get(id, row.pinned, row.entry_index)!.payload_json,
+    });
+    let head: DisplayEntry & { parts?: number };
+    let whole = false;
+    if (row.payload_json !== null) {
+      head = readWhole();
+      if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: row.payload_json.length }) };
+    } else {
+      const stored = options.folded || row.type === "user" ? this.db.query<{ part: number; first_block: number; json: string; hash: string }, [string, number, number]>(`
+        SELECT part, first_block, fold_json AS json, fold_hash AS hash FROM display_parts
+        WHERE conversation_id=? AND pinned=? AND entry_index=? AND part=${WHOLE_ENTRY_HEAD}
+      `).get(id, row.pinned, row.entry_index) : null;
+      if (!stored) return { entry: readWhole() };
+      head = this.verifiedPart(row.entry_index, stored);
+      if (head.type !== "ai") return { entry: head };
+      whole = true;
+    }
+    const { parts: blockCount, ...entry } = head;
+    if (entry.type !== "ai" || blockCount === undefined) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: head`);
+    const column = options.folded ? "fold" : "full";
+    const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${what}`);
+    const blocks: Block[] = new Array(blockCount);
+    const { tail, ranges } = options;
+    const endBlock = Math.min(tail?.endBlock ?? blockCount, blockCount);
+    const wanted = ranges ? this.partsHolding(id, row, ranges) : null;
+    type PartRow = { part: number; first_block: number; json: string; hash: string };
+    let next: number | null = null;
+    let bytes = 0;
+    let full = false;
+    // Newest first, so a window's tail is read without what is before it.
+    if (blockCount > 0) for (const part of this.iterateRows<PartRow, [string, number, number, number]>(`
+      SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
+      WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 AND first_block<?
+      ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
+    `, id, row.pinned, row.entry_index, Math.max(endBlock, 1))) {
+      const read = this.verifiedPart<Block[]>(row.entry_index, part);
+      if (!options.folded) unpackBlocks(read);
+      const end = part.first_block + read.length;
+      if (wanted ? end > blockCount : next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
+        throw broken("parts are not contiguous");
+      }
+      for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
+      next = part.first_block;
+      bytes += end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)).length : part.json.length;
+      // One part past the budget: a window is cut at a round start, told by the block before it.
+      if (full) break;
+      full = tail !== undefined && bytes > tail.bytes;
+    }
+    if (blockCount > 0 && !wanted && !full && next !== 0) throw broken("parts are missing");
+    let wholeEntry: Extract<DisplayEntry, { type: "ai" }> | undefined;
+    const wholeParts = new Map<number, Block[]>();
+    return {
+      entry: { ...entry, blocks },
+      ...(options.folded ? { wholeBlock: (block: number) => {
+        const part = this.db.query<PartRow & { json: string | null }, [string, number, number, number]>(`
+          SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
+          WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=0 AND first_block<=? ORDER BY part DESC LIMIT 1
+        `).get(id, row.pinned, row.entry_index, block);
+        if (!part) throw broken("parts are missing");
+        if (part.json === null && whole) return (wholeEntry ??= readWhole()).blocks[block]!;
+        let read = wholeParts.get(part.part);
+        if (!read) wholeParts.set(part.part, read = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part)));
+        return read[block - part.first_block]!;
+      } } : {}),
+    };
   }
 
   private verifiedCheckpoint(id: string, legacyV12Upgrade = false): CheckpointReceipt | null {
@@ -2210,13 +2380,11 @@ export class SqliteConversationStore implements ConversationRepository {
         this.faultInjection?.("clone.before-commit");
         return;
       }
-      for (const entry of this.iterateRows<{
-        pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null;
-      }, [string]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-        WHERE d.conversation_id=? AND d.type='user'
-      `, sourceId)) this.verifiedDisplay(entry);
+      // Prompts get new identities below, so check them before they are signed again.
+      // One stored with its pasted images is copied without them (its head).
+      for (const entry of this.iterateRows<DisplayRow, [string]>(
+        `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
+      )) this.readDisplay(sourceId, entry, { folded: true });
       this.db.query(`
         INSERT INTO conversations(
           id, provider, model, effort, fast_mode, created_at, updated_at,
@@ -2284,9 +2452,20 @@ export class SqliteConversationStore implements ConversationRepository {
         INSERT INTO display_entries(
           conversation_id, pinned, entry_index, user_index, type, payload_json
         )
-        SELECT ?, pinned, entry_index, user_index, type, payload_json
-        FROM display_entries WHERE conversation_id=?
+        SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, COALESCE(head.fold_json, d.payload_json)
+        FROM display_entries d LEFT JOIN display_parts head
+          ON d.type='user' AND head.conversation_id=d.conversation_id AND head.pinned=d.pinned
+          AND head.entry_index=d.entry_index AND head.part=${WHOLE_ENTRY_HEAD}
+        WHERE d.conversation_id=?
       `).run(target.id, sourceId);
+      this.db.query(`
+        INSERT INTO display_parts
+        SELECT ?, p.pinned, p.entry_index, p.part, p.first_block, p.fold_hash, p.full_hash, p.fold_json, p.full_json
+        FROM display_parts p JOIN display_entries d
+          ON d.conversation_id=p.conversation_id AND d.pinned=p.pinned AND d.entry_index=p.entry_index AND d.type='ai'
+        WHERE p.conversation_id=?
+      `).run(target.id, sourceId);
+      this.db.query("INSERT INTO display_folds_pending SELECT ? FROM display_folds_pending WHERE conversation_id=?").run(target.id, sourceId);
 
       // New page-v2 identities derive directly from already-stored content hashes,
       // so cloning never has to parse user text or image payloads.
@@ -2605,21 +2784,173 @@ export class SqliteConversationStore implements ConversationRepository {
         entry = { ...entry, unwindFingerprint: pagedUserFingerprint(conv.id, userIndex, source) };
       }
       const pinned = entry.type === "system_instructions" ? 1 : 0;
-      const index = pinned ? pinnedIndex++ : historyIndex++;
-      const payload = JSON.stringify(entry);
-      this.db.query(`
-        INSERT INTO display_entries(conversation_id, pinned, entry_index, user_index, type, payload_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(conv.id, pinned, index, userIndex, entry.type, payload);
-      this.db.query("INSERT INTO display_integrity VALUES (?,?,?,?)").run(
-        conv.id,pinned,index,this.displayHash({pinned,entry_index:index,user_index:userIndex,type:entry.type,payload_json:payload}),
-      );
+      this.insertDisplayEntry(conv.id, pinned, pinned ? pinnedIndex++ : historyIndex++, userIndex, entry);
     }
     if (localUser !== realUsers.length) throw new Error(`Display/user mismatch while indexing ${conv.id}: ${localUser}/${realUsers.length}`);
     const displayCount = this.db.query<{ count: number }, [string]>(
       "SELECT COUNT(*) AS count FROM display_entries WHERE conversation_id=? AND pinned=0",
     ).get(conv.id)!.count;
     this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(displayCount, conv.id);
+  }
+
+  private insertDisplayEntry(id: string, pinned: number, index: number, userIndex: number | null, entry: DisplayEntry): void {
+    const { payload, parts } = entry.type === "ai" ? storedAIEntry(entry, index)
+      : { payload: JSON.stringify(withoutImageBytes(entry)), parts: [] };
+    this.writeDisplayRow(id, pinned, index, userIndex, entry.type, payload);
+    this.insertDisplayParts(id, index, 0, parts);
+  }
+
+  private writeDisplayRow(id: string, pinned: number, index: number, userIndex: number | null, type: string, payload: string): void {
+    this.db.query(`
+      INSERT INTO display_entries(conversation_id, pinned, entry_index, user_index, type, payload_json)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id, pinned, entry_index) DO UPDATE SET payload_json=excluded.payload_json
+    `).run(id, pinned, index, userIndex, type, payload);
+    this.db.query("INSERT OR REPLACE INTO display_integrity VALUES (?,?,?,?)").run(
+      id, pinned, index, this.displayHash({ pinned, entry_index: index, user_index: userIndex, type, payload_json: payload }),
+    );
+  }
+
+  private insertDisplayParts(id: string, entryIndex: number, firstPart: number, parts: ReadonlyArray<Omit<DisplayPart, "full"> & { full: string | null }>): void {
+    parts.forEach((part, offset) => {
+      const number = firstPart + offset;
+      this.db.query("INSERT INTO display_parts VALUES (?,0,?,?,?,?,?,?,?)").run(
+        id, entryIndex, number, part.firstBlock,
+        this.partHash(entryIndex, number, part.firstBlock, part.fold),
+        part.full === null ? null : this.partHash(entryIndex, number, part.firstBlock, part.full),
+        part.fold, part.full,
+      );
+    });
+  }
+
+  /**
+   * Add the messages from `sequence` on to the display without rebuilding the
+   * turn they continue: a round of a long turn costs that round. False when
+   * the turn has to be rebuilt (rebuildDisplay): what they add may change an
+   * entry before the open one.
+   */
+  private appendDisplay(conv: Conversation, sequence: number): boolean {
+    const offset = messageSequenceOffset(conv.messages);
+    const previous = conv.messages[sequence - offset - 1];
+    const appended = conv.messages.slice(sequence - offset);
+    if (!previous || isArchivedMessage(previous) || appended.some(message => message.role === "system_instructions"
+        || message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND)) return false;
+    // A compaction changes which earlier prompts can be edited.
+    if (this.loadedState.get(conv)?.activeContextRef !== conv.activeContext) return false;
+    const results = previous.role === "user" && isToolResultMessage(previous) && !isModelVisibleSystemNotice(previous);
+    const continues = previous.role === "assistant" || results;
+    // Nothing in the display tells what this one left open.
+    if (previous.role === "system" && isLegacyAgentMessage(previous.metadata)) return false;
+    const total = this.db.query<{ display_entry_count: number }, [string]>("SELECT display_entry_count FROM conversations WHERE id=?").get(conv.id)!.display_entry_count;
+    const openRow = continues ? this.db.query<DisplayRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(conv.id, total - 1) : null;
+    if (continues && openRow?.type !== "ai") return false;
+    const open = openRow ? this.openDisplayEntry(conv.id, openRow) : null;
+    const counts = this.db.query<{ users: number; replay: number }, [string, number, string, number]>(`
+      SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence<?) AS users,
+             (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?) AS replay
+    `).get(conv.id, sequence, conv.id, sequence)!;
+    const { entries } = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, appended, conv.lastContextTokens, summarizeTool, {
+      includeToolOutputs: false,
+      includeUnwindFingerprints: false,
+      replayHistoryPrefixCount: counts.replay,
+      editableUserHistoryStart: projectedEditableHistoryStart(conv),
+      ...(open ? { openTurn: { metadata: open.metadata, canMergeNextAssistant: results } } : {}),
+    });
+    let index = total;
+    if (open) {
+      const continued = entries.shift();
+      if (continued?.type !== "ai") throw new Error(`Display continuation mismatch while indexing ${conv.id}`);
+      if (continued.blocks.length || !isDeepStrictEqual(continued.metadata, open.metadata)) open.append(continued);
+    }
+    let userIndex = counts.users;
+    const users = appended.filter(isRealUserMessage);
+    for (const entry of entries) {
+      if (entry.type !== "user") { this.insertDisplayEntry(conv.id, 0, index++, null, entry); continue; }
+      const source = users.shift();
+      if (!source) throw new Error(`Display/user mismatch while indexing ${conv.id}`);
+      this.insertDisplayEntry(conv.id, 0, index++, userIndex, { ...entry, unwindFingerprint: pagedUserFingerprint(conv.id, userIndex, source) });
+      userIndex++;
+    }
+    if (users.length) throw new Error(`Display/user mismatch while indexing ${conv.id}: ${users.length} left`);
+    this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(index, conv.id);
+    return true;
+  }
+
+  /** The next conversation whose entries from before schema v16 have no folded copies yet, newest first (display-fold-worker.ts). */
+  nextUnfolded(): string | null {
+    return this.db.query<{ id: string }, []>(`
+      SELECT p.conversation_id AS id FROM display_folds_pending p JOIN conversations c ON c.id=p.conversation_id
+      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC LIMIT 1
+    `).get()?.id ?? null;
+  }
+
+  /** Its large entries without parts. */
+  unfoldedEntries(id: string): number[] {
+    return this.db.query<{ entry_index: number }, [string]>(`
+      SELECT entry_index FROM display_entries d
+      WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user') AND octet_length(payload_json)>${DISPLAY_ROW_BYTES}
+        AND NOT EXISTS (SELECT 1 FROM display_parts p WHERE p.conversation_id=d.conversation_id AND p.pinned=0 AND p.entry_index=d.entry_index)
+      ORDER BY entry_index DESC
+    `).all(id).map(row => row.entry_index);
+  }
+
+  /** Add the folded copy of one entry stored whole. The write lock is held only to insert it. */
+  foldStoredEntry(id: string, index: number): void {
+    const read = this.db.query<ProjectionRow, [string, number]>(`
+      SELECT d.*, i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
+      ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+      WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?
+    `);
+    const row = read.get(id, index);
+    if (!row) return;
+    const entry = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
+    if (entry.parts !== undefined) return;
+    const parts = foldPartsOfWholeEntry(entry, index);
+    const head = entry.type === "ai" ? storedAIHead(entry) : JSON.stringify(withoutImageBytes(entry));
+    this.db.transaction(() => {
+      const current = this.db.query<{ payload_hash: string }, [string, number, string, number]>(`
+        SELECT payload_hash FROM display_integrity WHERE conversation_id=? AND pinned=0 AND entry_index=?
+          AND NOT EXISTS (SELECT 1 FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?)
+      `).get(id, index, id, index);
+      if (current?.payload_hash !== row.payload_hash) return;
+      this.insertDisplayParts(id, index, WHOLE_ENTRY_HEAD, [{ firstBlock: 0, fold: head, full: null }]);
+      this.insertDisplayParts(id, index, 0, parts);
+    }).immediate();
+  }
+
+  finishFolding(id: string): void {
+    this.db.query("DELETE FROM display_folds_pending WHERE conversation_id=?").run(id);
+  }
+
+  /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */
+  private openDisplayEntry(id: string, row: DisplayRow) {
+    type AIEntry = Extract<DisplayEntry, { type: "ai" }>;
+    const head = row.payload_json === null ? null : this.verifiedDisplay({ ...row, payload_json: row.payload_json }) as AIEntry & { parts?: number };
+    const inline = head?.parts === undefined ? head ?? this.readDisplay(id, row).entry as AIEntry : null;
+    return {
+      metadata: (inline ?? head!).metadata,
+      append: (continued: AIEntry) => {
+        const index = row.entry_index;
+        if (inline) {
+          const { payload, parts } = storedAIEntry({ ...continued, blocks: [...inline.blocks, ...continued.blocks] }, index);
+          this.writeDisplayRow(id, 0, index, null, "ai", payload);
+          this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
+          this.insertDisplayParts(id, index, 0, parts);
+          return;
+        }
+        if (continued.blocks.length) {
+          const last = this.db.query<{ part: number; first_block: number; json: string; hash: string }, [string, number]>(`
+            SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
+            WHERE conversation_id=? AND pinned=0 AND entry_index=? ORDER BY part DESC LIMIT 1
+          `).get(id, index)!;
+          const blocks = [...unpackBlocks(this.verifiedPart<Block[]>(index, last)), ...continued.blocks];
+          if (last.first_block + blocks.length !== head!.parts! + continued.blocks.length) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${index}: parts are missing`);
+          this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part=?").run(id, index, last.part);
+          this.insertDisplayParts(id, index, last.part, buildParts(blocks, index, last.first_block));
+        }
+        this.writeDisplayRow(id, 0, index, null, "ai", storedAIHead(continued, head!.parts! + continued.blocks.length));
+      },
+    };
   }
 
   /**
@@ -2758,7 +3089,7 @@ export class SqliteConversationStore implements ConversationRepository {
         insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]!);
       }
       this.faultInjection?.("append.after-messages");
-      if (appended.length > 0) this.rebuildDisplay(conv, expectedStoredMessageCount);
+      if (appended.length > 0 && !this.appendDisplay(conv, expectedStoredMessageCount)) this.rebuildDisplay(conv, expectedStoredMessageCount);
       this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
         .run(existing.content_bytes + insertedBytes, conv.id);
       if (!loaded || loaded.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
@@ -3369,36 +3700,44 @@ export class SqliteConversationStore implements ConversationRepository {
           SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND user_index=? LIMIT 1
         `).get(id, startUserIndex)?.entry_index ?? 0
       : 0;
-    const pinnedEntries = this.db.query<ProjectionRow, [string]>(`
-      SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-      ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+    const pinnedEntries = this.db.query<DisplayRow, [string]>(`${DISPLAY_ROWS}
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
-    `).all(id).map((entry) => this.verifiedDisplay(entry));
+    `).all(id).map((entry) => this.readDisplay(id, entry).entry);
+    // Only images close to the newest edge are sent; clients fetch older ones by id.
+    const withImages = (entry: DisplayEntry, row: DisplayRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
+      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
     let window: HistoryWindow;
     if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
-      const selected = this.db.query<ProjectionRow, [string, number, number]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+      const selected = this.db.query<DisplayRow, [string, number, number]>(`${DISPLAY_ROWS}
         WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<? ORDER BY d.entry_index
       `).all(id, startIndex, endIndex);
       if(selected.length!==endIndex-startIndex || selected.some((entry,index)=>entry.entry_index!==startIndex+index))throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
-      const entries=selected.map(entry=>compactOldImages(this.verifiedDisplay(entry),entry.entry_index,total));
+      const entries=selected.map(entry=>withImages(this.readDisplay(id, entry).entry, entry));
       window = { entries, startIndex, startBlockIndex: 0, userEntries: usersBeforeEnd - startUserIndex };
     } else {
       // Read newest-first and stop at the budget: one long agent turn can hold
       // megabytes of rounds that the client never scrolls to.
       const lastIndex = endBlockIndex > 0 ? endIndex : endIndex - 1;
+      const folded = limits.elideFoldedWork === true || limits.chatRanges === true;
       const store = this;
       const candidates = function* (): Generator<HistoryWindowCandidate> {
         let expected = lastIndex;
-        for (const entry of store.iterateRows<ProjectionRow, [string, number, number]>(`
-          SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-          ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+        for (const row of store.iterateRows<DisplayRow, [string, number, number]>(`${DISPLAY_ROWS}
           WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<=? ORDER BY d.entry_index DESC
         `, id, startIndex, lastIndex)) {
-          if (entry.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
-          const value = compactOldImages(store.verifiedDisplay(entry), entry.entry_index, total);
-          yield { index: entry.entry_index, entry: value, bytes: value.images?.length ? undefined : entry.payload_json.length };
+          if (row.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+          const read = store.readDisplay(id, row, {
+            folded,
+            // A folded viewport looks through a whole entry for its reply.
+            ...(!folded && limits.byteBudget !== undefined && !limits.rowTarget?.folded ? { tail: {
+              bytes: limits.byteBudget, endBlock: endBlockIndex > 0 && row.entry_index === endIndex ? endBlockIndex : Number.POSITIVE_INFINITY,
+            } } : {}),
+          });
+          const index = row.entry_index;
+          if (read.entry.type !== "user" || !read.entry.images?.length) yield { index, ...read };
+          else if (limits.optionalImagePayloads && index >= total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES && read.entry.images.some(image => !image.base64)) {
+            yield { index, entry: withoutImageBytes(read.entry), withImages: () => store.withStoredImages(id, read.entry, row.user_index) };
+          } else yield { index, entry: withImages(read.entry, row) };
         }
         if (expected >= startIndex) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
       };
@@ -3434,20 +3773,25 @@ export class SqliteConversationStore implements ConversationRepository {
     };
   }
 
-  /** Stored display entries at these absolute history indices (load_display_blocks); missing ones are left out. */
-  loadDisplayEntries(id: string, indices: readonly number[]): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
+  /**
+   * Stored display entries at the absolute history indices these block ranges
+   * name (load_display_blocks); missing ones are left out. Blocks of a long
+   * entry outside its ranges may be holes.
+   */
+  loadDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
     return this.db.transaction(() => {
       const row = this.row(id);
       if (!row) return null;
-      const query = this.db.query<{ pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null }, [string, number]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-        WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?
-      `);
+      const query = this.db.query<DisplayRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
+      const byEntry = new Map<number, DisplayBlockRange[]>();
+      for (const range of ranges) {
+        const wanted = byEntry.get(range.entry);
+        if (wanted) wanted.push(range); else byEntry.set(range.entry, [range]);
+      }
       const entries = new Map<number, DisplayEntry>();
-      for (const index of new Set(indices)) {
+      for (const [index, wanted] of byEntry) {
         const entry = query.get(id, index);
-        if (entry) entries.set(index, this.verifiedDisplay(entry));
+        if (entry) entries.set(index, this.readDisplay(id, entry, { folded, ranges: wanted }).entry);
       }
       return { entries, storedMessageCount: row.stored_message_count };
     })();
