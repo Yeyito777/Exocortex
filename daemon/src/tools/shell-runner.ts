@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import { randomBytes } from "crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "fs";
+import { existsSync, mkdirSync, readFileSync } from "fs";
+import { readdir, rm, stat } from "fs/promises";
 import { basename, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { job } from "../freeze-monitor";
@@ -92,6 +93,14 @@ export function shellRunnerOwners(): readonly ShellRunnerOwner[] {
 const TOOL_OUTPUT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 let toolOutputSwept = false;
 
+async function sweepToolOutput(dir: string): Promise<void> {
+  const cutoff = Date.now() - TOOL_OUTPUT_MAX_AGE_MS;
+  for (const name of await readdir(dir).catch(() => [])) {
+    const path = join(dir, name);
+    try { if ((await stat(path)).mtimeMs < cutoff) await rm(path, { force: true }); } catch { /* raced */ }
+  }
+}
+
 /**
  * Where shell tools capture command output: on disk under the runtime
  * directory, not /tmp, which is RAM-backed (tmpfs) on Linux. Files untouched
@@ -103,13 +112,7 @@ export function toolOutputPath(prefix: string, id: string): string {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!toolOutputSwept) {
     toolOutputSwept = true;
-    const cutoff = Date.now() - TOOL_OUTPUT_MAX_AGE_MS;
-    try {
-      for (const name of readdirSync(dir)) {
-        const path = join(dir, name);
-        try { if (statSync(path).mtimeMs < cutoff) rmSync(path, { force: true }); } catch { /* raced */ }
-      }
-    } catch { /* best effort */ }
+    void sweepToolOutput(dir);
   }
   return join(dir, `${prefix}-${process.pid}-${id}.tmp`);
 }

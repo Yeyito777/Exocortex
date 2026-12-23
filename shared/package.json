@@ -6,6 +6,7 @@
     "test": "bun test"
   },
   "exports": {
+    "./kept-files": "./src/kept-files.ts",
     "./macro-environment": "./src/macro-environment.ts",
     "./user-macros": "./src/user-macros.ts",
     "./updatecheck": "./src/updatecheck.ts",
