@@ -16,6 +16,7 @@ import {
 } from "./conversation-activity";
 import * as convStore from "./conversations";
 import { log } from "./log";
+import { job } from "./freeze-monitor";
 import { killProcessGroup, trackRecoveredBackgroundProcess, untrackRecoveredBackgroundProcess } from "./tools/bash";
 import type { BackgroundTaskCompletion } from "./tools/types";
 
@@ -98,7 +99,7 @@ export class BackgroundTaskRecovery {
   start(): number {
     this.scan();
     if (!this.timer) {
-      this.timer = setInterval(() => this.scan(), this.pollMs);
+      this.timer = setInterval(() => job("background task scan", () => this.scan()), this.pollMs);
       this.timer.unref?.();
     }
     return this.adopted.size;

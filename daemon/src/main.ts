@@ -30,7 +30,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema } from "./persistence";
+import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, stopBackgroundCheckpoints } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
@@ -39,6 +39,7 @@ import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
+import { startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
 import { connectivity } from "./connectivity";
@@ -199,6 +200,7 @@ async function startDaemon(): Promise<void> {
       // looking like an unrelated transport failure in the TUI.
       server.broadcast({ type: "daemon_shutdown", mode: shutdownMode });
       stopWatchdog();
+      stopFreezeMonitor();
       stopDaemonUpdateStatus();
       connectivity.stop();
       stopExternalNotificationSoftWakeService();
@@ -261,6 +263,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_external_tools_stopped");
       convStore.flushAll();
       stopConversationLoader();
+      await stopBackgroundCheckpoints();
       closeConversationPersistence();
       profileMark("shutdown_persistence_closed");
       await server.stop();
@@ -308,6 +311,7 @@ async function startDaemon(): Promise<void> {
     try { unlinkSync(PID_PATH); } catch { /* best-effort */ }
   });
 
+  startFreezeMonitor();
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.
@@ -334,6 +338,7 @@ async function startDaemon(): Promise<void> {
     log("error", `exocortexd: owner-reply restamp failed: ${formatFatal(err)}`);
   }
   convStore.requireAsyncConversationLoading();
+  startBackgroundCheckpoints();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);

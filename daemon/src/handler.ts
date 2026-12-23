@@ -11,6 +11,7 @@ import { daybreakSelectionError } from "./providers/registry";
  */
 
 import { log } from "./log";
+import { job } from "./freeze-monitor";
 import { isSqliteConversationStore } from "./persistence";
 import { scheduleConversationPrewarm,loadToolOutputsOffThread } from "./conversation-loader";
 import { ConversationIntegrityError } from "./checkpoint-tail-integrity";
@@ -1750,7 +1751,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     queuePumpTimer = setTimeout(() => {
       queuePumpTimer = null;
       if (schedulerGeneration !== queueSchedulerGeneration) return;
-      pumpQueuedMessages();
+      job("deliver queued messages", pumpQueuedMessages);
     }, delayMs);
   };
 
