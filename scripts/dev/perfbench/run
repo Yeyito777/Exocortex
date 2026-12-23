@@ -9,6 +9,8 @@ HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 CACHE="$HOME/.cache/exo-perf"; FIXTURE="${FIXTURE:-$CACHE/fixture.sqlite3}"
 MAIN="$(dirname "$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)")"
 mkdir -p "$CACHE/runs" "$CACHE/results"
+# One run at a time: two would measure each other.
+exec 9>"$CACHE/lock"; flock 9
 ROOT="$(mktemp -d "$CACHE/runs/XXXXXX")"
 trap '[[ -n "${KEEP:-}" ]] && echo "kept $ROOT" || rm -rf -- "$ROOT"' EXIT
 DATA="$(cd "$REPO" && EXOCORTEX_CONFIG_DIR="$ROOT/config" bun -e 'import { dataDir } from "./shared/src/paths"; process.stdout.write(dataDir())')"
