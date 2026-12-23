@@ -130,7 +130,7 @@ import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { randomUUID } from "crypto";
-import { isDeepStrictEqual } from "node:util";
+import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
   buildExternalNotificationEnvelope,
   hasExternalNotificationReceipt,
@@ -322,33 +322,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     .filter(entry => entry.convId === convId && entry.source === "daemon");
   // ── Local helper functions ────────────────────────────────────────
 
-  type SidebarStateSnapshot = ReturnType<typeof convStore.listSidebarState>;
-
-  const broadcastSidebarStatePatch = (before: SidebarStateSnapshot): void => {
+  const broadcastSidebarStatePatch = (before: SidebarState): void => {
     const after = convStore.listSidebarState();
-    const previousConversations = new Map(before.conversations.map(summary => [summary.id, summary]));
-    const previousFolders = new Map(before.folders.map(folder => [folder.id, folder]));
-    const nextConversationIds = new Set(after.conversations.map(summary => summary.id));
-    const nextFolderIds = new Set(after.folders.map(folder => folder.id));
-    const conversations = after.conversations.filter(summary => (
-      !isDeepStrictEqual(previousConversations.get(summary.id), summary)
-    ));
-    const folders = after.folders.filter(folder => (
-      !isDeepStrictEqual(previousFolders.get(folder.id), folder)
-    ));
-    const removedConversationIds = before.conversations
-      .filter(summary => !nextConversationIds.has(summary.id))
-      .map(summary => summary.id);
-    const removedFolderIds = before.folders
-      .filter(folder => !nextFolderIds.has(folder.id))
-      .map(folder => folder.id);
-    const event: Extract<Event, { type: "sidebar_state_patched" }> = {
-      type: "sidebar_state_patched",
-      ...(conversations.length > 0 ? { conversations } : {}),
-      ...(folders.length > 0 ? { folders } : {}),
-      ...(removedConversationIds.length > 0 ? { removedConversationIds } : {}),
-      ...(removedFolderIds.length > 0 ? { removedFolderIds } : {}),
-    };
+    const event = sidebarStateChanges(before, after);
     const capabilitySender = (server as DaemonServer & {
       broadcastSidebarStatePatched?: DaemonServer["broadcastSidebarStatePatched"];
     }).broadcastSidebarStatePatched;
@@ -804,7 +780,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     ].join("\n");
   };
   const hasStreamingOpenAIConversation = (): boolean => (
-    convStore.listSummaries().some((conversation) => conversation.provider === "openai" && conversation.streaming)
+    convStore.listRunningConversationIds().some(convId => !isHiddenConversation(convId) && convStore.getSummary(convId)?.provider === "openai")
     || btwManager?.hasRunningProvider("openai") === true
   );
   const rejectOpenAIAccountMutationWhileStreaming = (client: ConnectedClient, reqId?: string): boolean => {
@@ -1685,7 +1661,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     reqId: string | undefined,
     result: convStore.UndoDeleteResult | convStore.AsyncUndoDeleteResult | null,
     emptyMessage: string,
-    previousSidebarState: SidebarStateSnapshot,
+    previousSidebarState: SidebarState,
   ): void => {
     if (result?.type === "conversation") {
       const summary = convStore.getSummary(result.conversation.id);
@@ -1767,39 +1743,30 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const queueWaitStatus = (entry: import("./message-queue").QueuedMessage): "ready" | "waiting" | "missing-target" => {
     const waitTarget = entry.waitTarget ?? { type: "global" as const };
     if (waitTarget.type === "delay") return Date.now() >= entry.createdAt + waitTarget.delayMs ? "ready" : "waiting";
-    const sidebar = convStore.listSidebarState();
     const hasStreamQueue = (convId: string) => convStore.isQueuedMessageDeliverySuspended(convId)
       || convStore.getQueuedMessages(convId).length > 0;
     // A Claude Code turn sleeping inside a long chrono call is as idle as a
     // suspended one, which no longer streams.
-    const isWorking = (conversation: (typeof sidebar.conversations)[number]) => conversation.streaming
-      && inlineLongSleepStartedAt(conversation) === null;
+    const isWorking = (convId: string): boolean => {
+      if (!convStore.isStreaming(convId)) return false;
+      const summary = convStore.getSummary(convId);
+      return !!summary && inlineLongSleepStartedAt(summary) === null;
+    };
+    // Hidden app conversations are nothing the owner waits for.
+    const isListed = (convId: string) => convStore.hasConversation(convId) && !isHiddenConversation(convId);
 
     if (waitTarget.type === "global") {
-      if (sidebar.conversations.some(isWorking)) return "waiting";
+      if (convStore.listRunningConversationIds().some(convId => isListed(convId) && isWorking(convId))) return "waiting";
       if (convStore.listInternalQueuedMessages().some(message => message.source === "daemon")) return "waiting";
       return "ready";
     }
     if (waitTarget.type === "conversation") {
-      const conversation = sidebar.conversations.find(candidate => candidate.id === waitTarget.convId);
-      if (!conversation) return "missing-target";
-      return isWorking(conversation) || hasStreamQueue(conversation.id) ? "waiting" : "ready";
+      if (!isListed(waitTarget.convId)) return "missing-target";
+      return isWorking(waitTarget.convId) || hasStreamQueue(waitTarget.convId) ? "waiting" : "ready";
     }
-
-    const folderIds = new Set<string>([waitTarget.folderId]);
-    if (!sidebar.folders.some(folder => folder.id === waitTarget.folderId)) return "missing-target";
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const folder of sidebar.folders) {
-        if (folder.parentId && folderIds.has(folder.parentId) && !folderIds.has(folder.id)) {
-          folderIds.add(folder.id);
-          changed = true;
-        }
-      }
-    }
-    return sidebar.conversations.some(conversation => conversation.folderId && folderIds.has(conversation.folderId)
-      && (isWorking(conversation) || hasStreamQueue(conversation.id))) ? "waiting" : "ready";
+    if (!convStore.hasFolder(waitTarget.folderId)) return "missing-target";
+    return convStore.listFolderConversationIds(waitTarget.folderId)
+      .some(convId => isListed(convId) && (isWorking(convId) || hasStreamQueue(convId))) ? "waiting" : "ready";
   };
 
   type DurableQueueEntry = import("./message-queue").QueuedMessage;
@@ -1965,7 +1932,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const requestedFastMode = entry.fastMode ?? false;
     const fastMode = supportsFastMode(provider, model, requestedFastMode) ? requestedFastMode : false;
     const folderId = entry.folderId
-      && convStore.listSidebarState().folders.some(folder => folder.id === entry.folderId)
+      && convStore.hasFolder(entry.folderId)
       ? entry.folderId
       : null;
     convStore.create(entry.convId, provider, model, PENDING_TITLE, effort, fastMode, folderId);
@@ -4282,7 +4249,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         let entries;
         try {
-          entries = convStore.getDisplayEntries(cmd.convId, ranges.map((range) => range.entry));
+          entries = convStore.getDisplayEntries(cmd.convId, ranges, cmd.folded === true);
         } catch (error) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Could not load display blocks: ${error instanceof Error ? error.message : String(error)}` });
           break;
