@@ -283,6 +283,20 @@ describe("view cache session", () => {
     expect(loads()[3]!.convId).toBe("running");
   });
 
+  test("a first start, with no copies at all, fetches ahead too", async () => {
+    const cache = new ViewCache(new ViewCacheStore(tempDir()), 1, 5);
+    const sent: Command[] = [];
+    cache.setContext(() => ({
+      openConvId: null, request: () => ({ turns: 5, viewport: { rows: 40, cols: 100, folded: true }, backfillTurns: 0 }),
+      summary: () => ({ streaming: false }), onScreen: () => ["a"],
+    }));
+    cache.connected(command => { sent.push(command); cache.sent(command); });
+    expect(sent[0]).toMatchObject({ type: "get_history_revisions", convIds: [] });
+    cache.receive({ type: "history_revisions", reqId: (sent[0] as { reqId: string }).reqId, revs: {} });
+    await until(() => sent.length === 2);
+    expect(sent[1]).toMatchObject({ type: "load_conversation", convId: "a", peek: true });
+  });
+
   test("an older daemon gets no peeks and its copies are never current", async () => {
     const { cache, store, sent, send } = session();
     store.put(view("a", null));

@@ -491,13 +491,16 @@ export class ViewCache {
     this.context = context;
   }
 
-  /** A new connection: revisions from the last one may be stale. Asks for the cached ones'. */
+  /**
+   * A new connection: revisions from the last one may be stale. Asks for the
+   * cached ones', with none too: the answer says copies can be fetched ahead.
+   */
   connected(send: (command: Command) => void): void {
     this.reset();
     this.send = send;
     if (this.store.dir !== null) void this.store.warm(READ_AHEAD);
     const ids = this.store.ids();
-    if (ids.length === 0) return;
+    if (ids.length === 0 && !this.ahead) return;
     this.revisionsReqId = `view_revs_${++this.nextReqId}_${Date.now()}`;
     this.revisionsAsked = new Set(ids.slice(0, 512));
     send({ type: "get_history_revisions", reqId: this.revisionsReqId, convIds: [...this.revisionsAsked] });
