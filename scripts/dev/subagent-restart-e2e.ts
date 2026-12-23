@@ -82,7 +82,7 @@ function respond(input: Item[], session: Session = { child: false, followUp: fal
   }
   if (output) return { item: message(`tool said: ${String(output.output).trim()}`) };
   if (last.includes("SPAWN")) return { item: call("exo", { subagent: CHILD_PROMPT, args: { model: "astra" } }) };
-  if (last.includes("MESSAGE")) return { item: call("exo", { message: { conversation: childId, text: FOLLOW_UP, delivery: "after_turn" } }) };
+  if (last.includes("MESSAGE")) return { item: call("exo", { message: { conversation: childId, text: FOLLOW_UP } }) };
   if (last.includes("WAIT")) {
     chronoWaitIssued = true;
     return { item: call("chrono", { action: "wait", task_id: childId, max_wait: "10m" }) };
