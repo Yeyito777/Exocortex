@@ -310,6 +310,8 @@ describe("a prompt sent across a daemon restart or a dropped link runs once", ()
       await h.reconnect(convId);
       await waitFor(() => next.sends.length === 1, "the resend");
       await waitFor(() => h.state.unconfirmedSends.length === 0 && h.state.pendingAI === null, "the resend's ack");
+      // The chat itself is read in a worker.
+      await waitFor(() => transcript(h.state).includes("ai:on it"), "the answer");
       expect(transcript(h.state)).toEqual(["user:look into #1", "ai:on it"]);
       expect(storedPrompts(convId, startedAt)).toBe(1);
       expect(h.requests()).toBe(1);
