@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "fs";
 import { join } from "path";
 import { tokenStatsDir, worktreeName } from "@exocortex/shared/paths";
 import { resolveModelTokenPricing, type ModelTokenPricing, type TokenPricingServiceTier } from "@exocortex/shared/token-pricing";
@@ -15,6 +15,7 @@ import {
   type TokenUsageSource,
   type TokenUsageTotals,
 } from "./messages";
+import { flushDiskSync, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 import { canonicalizeModel } from "./providers/registry";
 
@@ -174,19 +175,13 @@ function normalizeFile(raw: unknown): TokenStatsFile {
 
 function readFileIfPresent(path: string): TokenStatsFile | null {
   try {
+    flushDiskSync(path);
     if (!existsSync(path)) return null;
     return normalizeFile(JSON.parse(readFileSync(path, "utf-8")));
   } catch (err) {
     log("warn", `token stats: failed to read ${path}: ${err instanceof Error ? err.message : err}`);
     return null;
   }
-}
-
-function writeFile(path: string, file: TokenStatsFile): void {
-  mkdirSync(statsDirPath(), { recursive: true });
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
 }
 
 let currentFileCache: TokenStatsFile | null = null;
@@ -203,7 +198,11 @@ function getCurrentFile(): TokenStatsFile {
 }
 
 function saveCurrentFile(): void {
-  writeFile(currentFilePath(), getCurrentFile());
+  const file = getCurrentFile();
+  writeFileSoon(currentFilePath(), () => JSON.stringify(file) + "\n", {
+    mode: 0o600,
+    onError: err => log("warn", `token stats: failed to save: ${err instanceof Error ? err.message : err}`),
+  });
 }
 
 function localDay(timestamp: number): string {
@@ -498,5 +497,6 @@ export function resetTokenStatsForTest(): void {
   currentRevision++;
   otherFiles.clear();
   snapshotCache = null;
+  flushDiskSync();
   rmSync(statsDirPath(), { recursive: true, force: true });
 }

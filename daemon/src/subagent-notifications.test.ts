@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, rmSync } from "fs";
 import { create, get, remove } from "./conversations";
+import { diskSettled, flushDiskSync } from "./disk-queue";
 import { DEFAULT_EFFORT } from "./messages";
 import {
   acknowledgeSubagentNotification,
@@ -100,6 +101,7 @@ describe("durable subagent notifications", () => {
       2,
     );
 
+    flushDiskSync();
     expect(existsSync(pendingSubagentNotificationsPath())).toBe(true);
     expect(reloadPendingSubagentNotifications()).toEqual([
       expect.objectContaining({
@@ -198,6 +200,7 @@ describe("durable subagent notifications", () => {
     settlePendingSubagentNotifications(childConvId, { ok: false, blocks: [], aborted: true });
 
     expect(listPendingSubagentNotifications()).toEqual([]);
+    flushDiskSync();
     expect(existsSync(pendingSubagentNotificationsPath())).toBe(false);
   });
 
@@ -283,21 +286,22 @@ describe("durable subagent notifications", () => {
       expect(listPendingSubagentNotifications({ childConvId }).filter(record => record.parentConvId === parentConvId)).toEqual([]);
     });
 
-    test("a next turn that could not be saved leaves the held notice, also after a restart", () => {
+    test("a next turn that could not be saved leaves the held notice on disk for a restart", async () => {
       const parentConvId = conversation("unsaved-parent");
       const childConvId = conversation("unsaved-child");
       beginLegacy({ convId: parentConvId }, childConvId, "task", 1, 0);
       settlePendingSubagentNotifications(childConvId, working);
       const [held] = listPendingSubagentNotifications({ childConvId });
+      await diskSettled();
       // E.g. ENOSPC: the file's replacement cannot be written.
       const tmp = `${pendingSubagentNotificationsPath()}.${process.pid}.tmp`;
       mkdirSync(tmp);
       try {
-        expect(() => beginLegacy({ convId: parentConvId }, childConvId, "status?", 2, 0)).toThrow();
+        beginLegacy({ convId: parentConvId }, childConvId, "status?", 2, 0);
+        await expect(diskSettled(pendingSubagentNotificationsPath())).rejects.toThrow();
       } finally {
         rmSync(tmp, { recursive: true });
       }
-      expect(listPendingSubagentNotifications({ childConvId })).toEqual([held!]);
       expect(reloadPendingSubagentNotifications()).toEqual([held!]);
     });
 

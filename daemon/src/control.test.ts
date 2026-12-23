@@ -3,6 +3,7 @@ import { mkdirSync } from "fs";
 import { dirname } from "path";
 import { socketPath } from "@exocortex/shared/paths";
 import { prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
+import { flushDiskSync } from "./disk-queue";
 import { clearActiveGoalRestartMarker, clearInterruptedStreamIds, clearLiveTurns, clearStopRequest, hasActiveGoalRestartMarker, hasFreshStopRequest, liveTurnsPath, STOP_REQUEST_TTL_MS, takeLiveTurnsLeftByUncleanExit, writeLiveTurns, writeStopRequest } from "./restart-markers";
 import { existsSync } from "fs";
 import { beginDaemonShutdown, getDaemonShutdownMode, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
@@ -68,10 +69,12 @@ describe("daemon service control", () => {
   test("turns journaled by a daemon that died without shutting down are taken once", () => {
     writeLiveTurns(["conv-a", "conv-b", "conv-a"]);
     expect(takeLiveTurnsLeftByUncleanExit()).toEqual(["conv-a", "conv-b"]);
+    flushDiskSync();
     expect(existsSync(liveTurnsPath())).toBe(false);
     expect(takeLiveTurnsLeftByUncleanExit()).toEqual([]);
     writeLiveTurns(["conv-a"]);
     writeLiveTurns([]);
+    flushDiskSync();
     expect(existsSync(liveTurnsPath())).toBe(false);
   });
 
