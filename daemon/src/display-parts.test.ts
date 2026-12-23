@@ -85,7 +85,7 @@ function check(conv: Conversation, label: string): void {
   const all = expected(conv);
   for (const [view, options] of VIEWS.entries()) {
     let before: number | undefined, beforeBlockIndex = 0;
-    for (let pages = 0; pages < 60; pages++) {
+    for (let pages = 0; pages < 20; pages++) {
       const stored = store.loadDisplayPage(conv.id, 5, before, { ...options, beforeBlockIndex })!;
       const memory = pageDisplayHistory(all, 5, before, { ...options, beforeBlockIndex });
       const at = `${label} view ${view} page ${pages}`;

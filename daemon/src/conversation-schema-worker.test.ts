@@ -35,6 +35,8 @@ test("startup worker migrates multiple checkpoints with bounded archival title c
     }
     store = new SqliteConversationStore({ path });
     store.db.exec(`
+      DROP TABLE display_parts;
+      DROP TABLE display_splits_pending;
       DROP TABLE checkpoint_integrity;
       DROP TABLE message_integrity;
       DROP TABLE display_integrity;
@@ -98,6 +100,8 @@ test("startup worker enrolls legacy envelopes once, without reading old blob bod
     // Simulate the exact pre-v12 schema. Enrollment must not accidentally
     // parse the malformed *superseded* blob, or mint a new content checksum.
     store.db.exec(`
+      DROP TABLE display_parts;
+      DROP TABLE display_splits_pending;
       DROP TABLE checkpoint_integrity;
       DROP TABLE message_integrity;
       DROP TABLE display_integrity;
