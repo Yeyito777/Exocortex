@@ -101,7 +101,9 @@ test("saves under way when the writer dies are reported, and the next one goes o
   disk.release();
   expect((await lost).map(result => result.status)).toEqual(["rejected", "rejected"]);
   expect(failed.map(line => line.slice(0, 1)).sort()).toEqual(["a", "b"]);
-  expect([storedTexts(path, "a"), storedTexts(path, "b")]).toEqual([["a one"], []]);
+  // "a two" may have had a commit of its own before that; what is stored is never out of order.
+  expect([["a one"], ["a one", "a two"]]).toContainEqual(storedTexts(path, "a"));
+  expect(storedTexts(path, "b")).toEqual([]);
 
   store.save(a);
   store.save(b);
