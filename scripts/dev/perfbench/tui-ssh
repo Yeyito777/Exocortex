@@ -13,7 +13,10 @@ ROOT="$(mktemp -d "$CACHE/runs/XXXXXX")"
 trap '[[ -n "${KEEP:-}" ]] && echo "kept $ROOT" || rm -rf -- "$ROOT"' EXIT
 DATA="$(cd "$REPO" && EXOCORTEX_CONFIG_DIR="$ROOT/config" bun -e 'import { dataDir } from "./shared/src/paths"; process.stdout.write(dataDir())')"
 mkdir -p "$DATA" "$ROOT/config/runtime" "$ROOT/config/secrets" "$ROOT/config/storage" "$ROOT/home" "$ROOT/out"
-ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"; sync -d "$DATA/exocortex.sqlite3"
+# One copy, put back as it was before each run; a run that is kept, or unlocked, gets its own.
+WORK="$CACHE/work-$(basename "$FIXTURE")"
+if [[ -n "${KEEP:-}${NOLOCK:-}" ]]; then ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"
+else ionice -c3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/restore-db.py" "$FIXTURE" "$WORK"; ln "$WORK" "$DATA/exocortex.sqlite3"; fi
 cp "$MAIN/config/system.base.md" "$ROOT/config/"
 [[ -n "${TUI_CONFIG:-}" ]] || TUI_CONFIG="{}"
 echo "{\"diagnostics\":{\"performanceProfiling\":true},\"tui\":$TUI_CONFIG}" >"$ROOT/config/config.json"
