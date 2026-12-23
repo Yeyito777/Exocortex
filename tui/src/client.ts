@@ -1309,7 +1309,7 @@ export class DaemonClient {
   }
 
   cachedOpeningFill(open: Extract<Event, { type: "conversation_loaded" | "conversation_history_loaded" }>, anchor?: AnchorFill) {
-    return this.sshAlias ? this.historyCache.openingFill(open, anchor).map(shownPage) : [];
+    return this.historyCache.openingFill(open, anchor).map(shownPage);
   }
 
   loadConversationHistory(
@@ -1320,7 +1320,7 @@ export class DaemonClient {
     beforeBlockIndex = 0,
     folded = false,
     viewport?: HistoryViewport,
-    restoreAnchor = false,
+    throughUserIndex?: number,
   ): string {
     const reqId = `history_${++this.nextReqId}_${Date.now()}`;
     if (this.performanceProfilingEnabled) {
@@ -1335,7 +1335,7 @@ export class DaemonClient {
       ...(beforeBlockIndex > 0 ? { beforeBlockIndex } : {}),
       turns,
       requestSource,
-      ...(restoreAnchor ? { restoreAnchor } : {}),
+      ...(throughUserIndex !== undefined ? { throughUserIndex } : {}),
       ...(folded ? { folded } : {}),
       ...(viewport ? { viewport } : {}),
     });
@@ -1585,6 +1585,8 @@ export class DaemonClient {
       if (view && command.baseCopy === undefined) this.historyCache.seed(command, view.loaded, view.backfill);
       cache.sent(command);
     }
+    // Pages scrolled to are kept, so a chat left scrolled up comes back without asking for them again.
+    if (!this.sshAlias && command.type === "load_conversation_history") this.historyCache.plain(command);
     // A load naming a watched copy needs no entry hashes: the daemon has a record of that copy.
     const outgoing = this.sshAlias && (command.type === "load_conversation" || command.type === "load_conversation_history")
       && !(command.type === "load_conversation" && command.baseCopy !== undefined)

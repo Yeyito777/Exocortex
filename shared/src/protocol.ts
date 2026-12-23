@@ -587,8 +587,12 @@ export interface LoadConversationHistoryCommand extends CachedHistoryRequest {
   convId: string;
   /** UI action that caused this page request; diagnostic only. */
   requestSource?: "initial-backfill" | "viewport";
-  /** The first frame waits for a saved prompt. Allow a larger bounded history page. */
-  restoreAnchor?: boolean;
+  /**
+   * The first frame waits for the prompt with this absolute index: the page
+   * reaches back to it, past `turns`, within a larger byte limit. A page that
+   * stops short of it is followed by another request.
+   */
+  throughUserIndex?: number;
   /** Folded chat pages count rows visible in chat, skipping automated prompts. */
   viewport?: HistoryViewport;
   /** Absolute entry cursor returned by the preceding history payload. */

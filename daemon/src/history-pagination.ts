@@ -20,6 +20,8 @@ export const HISTORY_PAGE_BYTE_BUDGET = 128 * 1024;
  * Older clients also need individual tool references for Ctrl+O.
  */
 export const CHAT_OPENING_BYTE_BUDGET_PAGES = 4;
+/** The same for one page back to a prompt (throughUserIndex): nothing shows until it is in, so it comes whole where it can. */
+export const THROUGH_PROMPT_BYTE_BUDGET = 2 * 1024 * 1024;
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
 /** Blocks `start` to `end` of the display entry at an absolute history index. */
 export interface DisplayBlockRange { entry: number; start: number; end: number }
@@ -63,6 +65,8 @@ export interface HistoryWindowOptions {
    * screens of this viewport, rather than after a fixed number of turns.
    */
   viewport?: HistoryViewport;
+  /** Reach back to the prompt with this absolute index, however many turns or rows that takes, within THROUGH_PROMPT_BYTE_BUDGET. */
+  throughUserIndex?: number;
   /** Leave out the content of the work a folded client hides (elideFoldedWork). */
   elideFoldedWork?: boolean;
   /** Replace hidden Chat work with fetchable ranges before budgeting. */
@@ -81,6 +85,8 @@ export interface HistoryWindowOptions {
 
 export interface HistoryWindowLimits {
   byteBudget?: number;
+  /** Prompts to include, automated ones too, in place of a number of turns. */
+  prompts?: number;
   /** Estimated rendered rows after which the window is full. */
   rowTarget?: HistoryViewport & { isOwnSubagent?: (id: string) => boolean };
   /**
@@ -101,14 +107,19 @@ export interface HistoryWindowLimits {
   keepLastToolCall?: boolean;
 }
 
-/** Limits for a paged history window (opening or backfill) with these options. */
-export function pageWindowLimits(options: HistoryWindowOptions): HistoryWindowLimits {
+/** Limits for a paged history window (opening or backfill) with these options, ending after `usersBeforeEnd` prompts. */
+export function pageWindowLimits(options: HistoryWindowOptions, usersBeforeEnd: number): HistoryWindowLimits {
   const viewport = options.viewport;
   const chat = viewport?.folded === true && viewport.chat === true;
+  const prompts = options.throughUserIndex === undefined ? 0 : usersBeforeEnd - options.throughUserIndex;
+  const through = prompts > 0;
   return {
-    byteBudget: chat && options.byteBudget !== undefined ? options.byteBudget * CHAT_OPENING_BYTE_BUDGET_PAGES : options.byteBudget,
+    byteBudget: options.byteBudget === undefined ? undefined
+      : through ? THROUGH_PROMPT_BYTE_BUDGET
+      : chat ? options.byteBudget * CHAT_OPENING_BYTE_BUDGET_PAGES : options.byteBudget,
+    ...(through ? { prompts } : {}),
     ...(viewport ? { rowTarget: {
-      rows: viewport.rows * OPENING_WINDOW_VIEWPORTS,
+      rows: through ? Number.POSITIVE_INFINITY : viewport.rows * OPENING_WINDOW_VIEWPORTS,
       cols: viewport.cols,
       ...(chat && viewport.imageCell ? { imageCell: viewport.imageCell } : {}),
       ...(viewport.folded ? { folded: true, ...(viewport.chat ? { chat: true } : {}), ...(options.isOwnSubagent ? { isOwnSubagent: options.isOwnSubagent } : {}) } : {}),
@@ -496,7 +507,8 @@ function aiTailStart(
 /**
  * Select a history window walking backward from an end cursor. Entries are
  * taken whole until `turns` user turns are included, the estimated rendered
- * rows reach the row target, or, with a byte budget, the next entry would
+ * rows reach the row target (or, instead of both, until `prompts` prompts
+ * are included), or, with a byte budget, the next entry would
  * overflow it. An AI entry that overflows either limit is cut at a round
  * boundary so long agent turns page the same way as many short turns. The
  * window always includes something when a candidate exists.
@@ -511,8 +523,8 @@ export function selectHistoryWindow(
   endBlockIndex = 0,
   limits: HistoryWindowLimits = {},
 ): HistoryWindow {
-  const { byteBudget, rowTarget, optionalImagePayloads, elideFoldedWork: elide, keepLastToolCall = false } = limits;
-  const safeTurns = Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
+  const { byteBudget, prompts, rowTarget, optionalImagePayloads, elideFoldedWork: elide, keepLastToolCall = false } = limits;
+  const safeTurns = prompts !== undefined ? Number.POSITIVE_INFINITY : Math.max(1, Math.floor(Number.isFinite(turns) ? turns : 1));
   const selected: DisplayEntry[] = [];
   /** Entries whose image payloads were set aside, by position in `selected`. */
   const withImages = new Map<number, { entry: () => DisplayEntry; extraBytes: number }>();
@@ -631,6 +643,7 @@ export function selectHistoryWindow(
       // SQLite derives the absolute user cursor from every prompt in the window,
       // including wakes and reports that do not consume the chat's turn limit.
       userEntries++;
+      if (userEntries === prompts) break;
       if ((!rowTarget?.chat || entryRows > 0) && ++countedTurns >= safeTurns) break;
     }
     if (rowTarget && usedRows >= rowTarget.rows) break;
@@ -672,14 +685,15 @@ export function pageDisplayHistory(
       yield { index, entry: historyEntries[index]! };
     }
   };
-  const window = selectHistoryWindow(candidates(), turns, endIndex, endBlockIndex, pageWindowLimits(options));
+  const usersBeforeEnd = historyEntries.slice(0, endIndex).filter((entry) => entry.type === "user").length;
+  const window = selectHistoryWindow(candidates(), turns, endIndex, endBlockIndex, pageWindowLimits(options, usersBeforeEnd));
 
   return {
     pinnedEntries,
     entries: window.entries,
     startIndex: window.startIndex,
     startBlockIndex: window.startBlockIndex,
-    startUserIndex: historyEntries.slice(0, window.startIndex).filter((entry) => entry.type === "user").length,
+    startUserIndex: usersBeforeEnd - window.userEntries,
     endIndex,
     endBlockIndex,
     totalEntries: historyEntries.length,
