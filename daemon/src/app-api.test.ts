@@ -1,3 +1,4 @@
+import { flushDiskSync } from "./disk-queue";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -233,6 +234,7 @@ describe("creating app conversations", () => {
     expect(existsSync(registry.appRegistryPath()) ? readFileSync(registry.appRegistryPath(), "utf8") : "").not.toContain(convId);
     accountPool.touchConversationAccount(convId, "main");
     accountPool.flushAssignments();
+    flushDiskSync();
     expect(readFileSync(join(scratch, "accounts.json"), "utf8")).not.toContain(convId);
     // It survives cache pressure: memory is its only copy.
     convStore.conversationCacheInternalsForTest.setLimits({ maxEntries: 0, maxFileBytes: 0 });

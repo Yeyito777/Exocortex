@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import { agentWorkingDirectory } from "@exocortex/shared/config";
@@ -22,6 +22,7 @@ import * as convStore from "./conversations";
 import { onBackgroundTaskEnded, setChronoTaskActive, type CompletedConversationTask } from "./conversation-activity";
 import { checkChronoWaitTarget, waitForChronoWaitTarget } from "./chrono-wait-targets";
 import { onConversationRemoved, onConversationRemoving } from "./conversation-lifecycle";
+import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 import { evaluateToolCallSafety, formatSafetyBlock } from "./safety";
 import { executeBashBackgroundable } from "./tools/bash";
@@ -190,10 +191,6 @@ function statePath(): string {
   return join(dataDir(), "chrono.json");
 }
 
-function ensureDataDir(): void {
-  mkdirSync(dataDir(), { recursive: true, mode: 0o700 });
-}
-
 function snapshotState(): ChronoStateFile {
   return {
     version: STATE_VERSION,
@@ -204,17 +201,17 @@ function snapshotState(): ChronoStateFile {
   };
 }
 
+/** Save the state as it is once the write starts, without waiting for it: see chronoSaved. */
 function persist(): void {
-  ensureDataDir();
-  const path = statePath();
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(temp, JSON.stringify(snapshotState(), null, 2) + "\n", { mode: 0o600 });
-    renameSync(temp, path);
-  } catch (err) {
-    rmSync(temp, { force: true });
-    throw err;
-  }
+  writeFileSoon(statePath(), () => JSON.stringify(snapshotState(), null, 2) + "\n", {
+    mode: 0o600,
+    onError: err => log("error", `chrono: could not save state: ${err instanceof Error ? err.message : String(err)}`),
+  });
+}
+
+/** Resolves once every change so far is saved, rejects when it could not be. Await it before telling anyone a wake is scheduled. */
+export function chronoSaved(): Promise<void> {
+  return diskSettled(statePath());
 }
 
 /** Earliest time the timer may fire again after a failed processing pass. */
@@ -288,10 +285,11 @@ function validDeferredSleep(value: unknown): value is DeferredChronoSleep {
 }
 
 function load(): void {
+  const path = statePath();
+  flushDiskSync(path);
   schedules.clear();
   pending.clear();
   deferredSleeps.clear();
-  const path = statePath();
   if (!existsSync(path)) return;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<ChronoStateFile>;
@@ -816,12 +814,7 @@ export function deferChronoSleep(input: DeferChronoSleepInput): { sleep?: Deferr
     ...(input.wait ? { wait: { ...input.wait } } : {}),
   };
   deferredSleeps.set(sleep.id, sleep);
-  try {
-    persist();
-  } catch (err) {
-    deferredSleeps.delete(sleep.id);
-    throw err;
-  }
+  persist();
   publishDeferredSleep(sleep, true);
   watchDeferredWait(sleep);
   armTimer();
@@ -1004,12 +997,7 @@ function buildChronoSchedule(input: CreateScheduleInput, now: number): { schedul
 
 function installSchedule(schedule: ChronoSchedule): void {
   schedules.set(schedule.id, schedule);
-  try {
-    persist();
-  } catch (err) {
-    schedules.delete(schedule.id);
-    throw err;
-  }
+  persist();
   publishSchedule(schedule.ownerConversationId, schedule.id);
 }
 
@@ -1021,11 +1009,34 @@ export function createChronoSchedule(input: CreateScheduleInput, now = Date.now(
   return { schedule: { ...built.schedule } };
 }
 
+/** A new long sleep once it is saved; one that could not be is dropped, so it never wakes the turn that was told of the failure. */
+export async function savedSleep(created: { sleep?: DeferredChronoSleep; error?: string }): Promise<{ sleep?: DeferredChronoSleep; error?: string }> {
+  if (!created.sleep) return created;
+  try {
+    await chronoSaved();
+    return created;
+  } catch (err) {
+    completeDeferredChronoSleepResume(created.sleep.id);
+    return { error: `Could not save the Chrono sleep: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+/** A new schedule once it is saved. One that could not be is withdrawn, so nobody counts on it. */
+export async function savedSchedule<T extends { schedule?: ChronoSchedule; error?: string }>(created: T): Promise<T | { schedule?: undefined; error: string }> {
+  if (!created.schedule) return created;
+  try {
+    await chronoSaved();
+    return created;
+  } catch (err) {
+    cancelChronoSchedule(created.schedule.id);
+    return { error: `Could not save Chrono schedule: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
 /**
  * Validate every wake before creating any, so one invalid item leaves nothing
  * scheduled. Items share one `now`, so their after_seconds offsets line up.
- * A failure while installing an already-validated item is reported in its
- * slot and does not stop the rest.
+ * Pass each result to savedSchedule before reporting it.
  */
 export function createChronoSchedules(
   inputs: CreateScheduleInput[],
@@ -1035,12 +1046,8 @@ export function createChronoSchedules(
   const invalid = built.flatMap((result, index) => result.schedule ? [] : [{ index, error: result.error ?? "Could not create Chrono schedule." }]);
   if (invalid.length) return { invalid };
   const results = built.map(({ schedule }) => {
-    try {
-      installSchedule(schedule!);
-      return { schedule: { ...schedule! } };
-    } catch (err) {
-      return { error: `Could not save Chrono schedule: ${err instanceof Error ? err.message : String(err)}` };
-    }
+    installSchedule(schedule!);
+    return { schedule: { ...schedule! } };
   });
   armTimer();
   return { results };
@@ -1448,6 +1455,9 @@ async function processPendingAndDue(now = Date.now()): Promise<void> {
       publishSchedule(schedule.ownerConversationId, schedule.id);
     }
     persist();
+    // What is about to run must be on disk first: a crash runs it again, never loses it.
+    await chronoSaved();
+    if (!started) return;
     for (const occurrence of pending.values()) {
       if ((occurrence.retryAt ?? 0) <= now) runDetached(`occurrence ${occurrence.id}`, executeOccurrence(occurrence));
     }
@@ -1560,7 +1570,8 @@ export const chronoInternalsForTest = {
     failureBackoffUntil = 0;
     changedListener = null;
     deferredSleepReadyListener = null;
-    rmSync(statePath(), { force: true });
+    removeFileSoon(statePath());
+    flushDiskSync();
   },
   statePath,
 };

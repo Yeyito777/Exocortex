@@ -1,0 +1,158 @@
+/**
+ * Small files the daemon writes about itself (state, logs, diagnostics),
+ * without the main thread waiting for the disk: under another program's heavy
+ * writes a single rename or append can stop for seconds.
+ *
+ * Work on one path runs in the order it was asked for. A state file is replaced
+ * whole (written beside, then renamed), and only its newest content is written.
+ * What was asked for last can be lost if the process is killed before the disk
+ * takes it: a caller that promises something durable awaits diskSettled first.
+ */
+import { appendFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+
+interface State { content: (() => string) | null; mode?: number }
+
+interface Queue {
+  /** The newest state to put in the file; null removes it. */
+  state?: State;
+  /** The state now on its way to the file. */
+  writing?: State;
+  append: string;
+  appendMode?: number;
+  /** Runs before the next append with its size, e.g. to rotate the file. */
+  beforeAppend?: (bytes: number) => Promise<void>;
+  running: Promise<void> | null;
+  error: unknown;
+  onError?: (error: unknown) => void;
+}
+
+const queues = new Map<string, Queue>();
+
+function queueFor(path: string, onError?: (error: unknown) => void): Queue {
+  let queue = queues.get(path);
+  if (!queue) queues.set(path, queue = { append: "", running: null, error: null });
+  if (onError) queue.onError = onError;
+  return queue;
+}
+
+const temporary = (path: string) => `${path}.${process.pid}.tmp`;
+
+/** The directory is nearly always there: make it only when a write says it is not. */
+async function inDirectory(path: string, write: () => Promise<void>): Promise<void> {
+  try { await write(); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await write();
+  }
+}
+
+async function drain(path: string, queue: Queue): Promise<void> {
+  // Let the rest of this tick add to the same write.
+  await Promise.resolve();
+  while (queue.state || queue.append) {
+    const { state, append } = queue;
+    queue.state = undefined;
+    queue.writing = state;
+    if (!state) queue.append = "";
+    try {
+      if (state?.content) {
+        const text = state.content(), tmp = temporary(path);
+        await inDirectory(path, () => writeFile(tmp, text, { mode: state.mode }));
+        // Unless flushDiskSync has put it, or something newer, there meanwhile.
+        if (queue.writing) await rename(tmp, path).catch(error => { if (queue.writing) throw error; });
+        else await rm(tmp, { force: true });
+      } else if (state) {
+        await rm(path, { force: true });
+      } else {
+        await queue.beforeAppend?.(Buffer.byteLength(append));
+        await inDirectory(path, () => appendFile(path, append, { mode: queue.appendMode }));
+      }
+      queue.error = null;
+    } catch (error) {
+      queue.error = error;
+      queue.onError?.(error);
+    }
+  }
+  queue.writing = undefined;
+  queue.running = null;
+  if (!queue.error) queues.delete(path);
+}
+
+function run(path: string, queue: Queue): void {
+  queue.running ??= drain(path, queue);
+}
+
+/** Replace a state file. `content` is called when the write starts, so a burst of changes is written once. */
+export function writeFileSoon(path: string, content: () => string, options: { mode?: number; onError?: (error: unknown) => void } = {}): void {
+  const queue = queueFor(path, options.onError);
+  queue.state = { content, mode: options.mode };
+  run(path, queue);
+}
+
+export function removeFileSoon(path: string, onError?: (error: unknown) => void): void {
+  const queue = queueFor(path, onError);
+  queue.state = { content: null };
+  run(path, queue);
+}
+
+export function appendFileSoon(
+  path: string,
+  text: string,
+  options: { mode?: number; beforeAppend?: (bytes: number) => Promise<void>; onError?: (error: unknown) => void } = {},
+): void {
+  const queue = queueFor(path, options.onError);
+  queue.append += text;
+  queue.appendMode = options.mode;
+  queue.beforeAppend = options.beforeAppend;
+  run(path, queue);
+}
+
+/** Everything asked for so far, on this path or all, is in its file. Throws the path's last error. */
+export async function diskSettled(path?: string): Promise<void> {
+  if (path === undefined) {
+    while ([...queues.values()].some(queue => queue.running)) await Promise.all([...queues.values()].map(queue => queue.running));
+    return;
+  }
+  const queue = queues.get(path);
+  if (!queue) return;
+  while (queue.running) await queue.running;
+  if (queue.error) throw queue.error;
+}
+
+function flushQueue(path: string, queue: Queue): void {
+  const state = queue.state ?? queue.writing, { append } = queue;
+  queue.state = queue.writing = undefined;
+  queue.append = "";
+  try {
+    // First, so that a write on its way can no longer put its older version in place.
+    if (state) rmSync(temporary(path), { force: true });
+    if (state?.content) {
+      const tmp = `${temporary(path)}.now`;
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      writeFileSync(tmp, state.content(), { mode: state.mode });
+      renameSync(tmp, path);
+    } else if (state) rmSync(path, { force: true });
+    if (append) {
+      mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+      appendFileSync(path, append, { mode: queue.appendMode });
+    }
+  } catch (error) {
+    queue.error = error;
+    queue.onError?.(error);
+  }
+}
+
+/**
+ * Write what is still waiting, now, blocking on the disk: before reading a file
+ * back in the process that writes it (and before clearing the state it is made from), and for an exit that cannot await
+ * diskSettled (an append already on its way finishes or is lost with the process).
+ */
+export function flushDiskSync(path?: string): void {
+  if (path === undefined) for (const [each, queue] of queues) flushQueue(each, queue);
+  else if (queues.has(path)) flushQueue(path, queues.get(path)!);
+}
+
+process.on("exit", () => flushDiskSync());

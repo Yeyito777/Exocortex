@@ -68,7 +68,9 @@ process.exit(await child.exited);
   writeFileSync(join(work, "bin", "ssh"), `#!/bin/sh\nexec bun ${JSON.stringify(join(repo, "scripts/dev/ssh-wan-sim.ts"))} "$@"\n`);
 }
 chmodSync(join(work, "bin", "ssh"), 0o755);
-mkdirSync(join(repo, "config", "storage"), { recursive: true });
+// A sandbox (scripts/dev/perfbench/tui-ssh) has its own config root.
+const storage = join(process.env.EXOCORTEX_CONFIG_DIR ?? join(repo, "config"), "storage");
+mkdirSync(storage, { recursive: true });
 writeFileSync(join(work, "pty-relay.py"), `import os, pty, select, signal, sys
 pid, fd = pty.fork()
 if pid == 0:
@@ -103,7 +105,7 @@ interface Report { stalls: Array<{ at: number; ms: number; labels: string[] }>; 
 
 try {
   for (let run = 1; run <= runs; run++) {
-    writeFileSync(join(repo, "config", "storage", "tui-state.json"), JSON.stringify({
+    writeFileSync(join(storage, "tui-state.json"), JSON.stringify({
       version: 2,
       focusedConversationId: focus,
       sidebar: { open: true, currentFolderId: null, selectedItem: null, scrollOffset: 0 },

@@ -2967,7 +2967,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           break;
         }
-        const outcome = runChronoCommand(cmd);
+        const outcome = await runChronoCommand(cmd);
         server.sendTo(client, outcome.event ?? { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: outcome.error ?? "Chrono command failed." });
         if (cmd.action !== "list" && outcome.event) log("info", `handler: /chrono ${cmd.action} for ${cmd.convId}`);
         break;

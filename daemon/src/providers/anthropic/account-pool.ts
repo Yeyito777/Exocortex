@@ -8,11 +8,12 @@
  */
 
 import { conversationAllowsApiCredits, isEphemeralConversation, isHiddenConversation } from "../../app-registry";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import type { UsageData } from "../../messages";
 import type { AccountConversationInfo, ClaudeAccountInfo, ClaudeAccountsInfo, ClaudeAccountState } from "@exocortex/shared/protocol";
+import { flushDiskSync, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import { isProviderProxied, providerProxyConnect, providerProxyOutage, providerProxyRoute, proxiedClaudeAccounts } from "../../provider-proxy/route";
 import { isFableModel } from "./models";
@@ -118,7 +119,9 @@ interface FableFallbackState {
 let conversationFable: Map<string, FableFallbackState> | null = null;
 
 export function setAssignmentsFileForTests(path: string | null): void {
+  flushDiskSync();
   assignmentsFileOverride = path;
+  saved.clear();
   assignments = null;
   activeTurns.clear();
   runningConversations.clear();
@@ -146,6 +149,7 @@ function loadFable(): Map<string, FableFallbackState> {
   conversationFable = new Map();
   try {
     const path = fableFile();
+    flushDiskSync(path);
     if (existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, "utf-8")) as Record<string, FableFallbackState>;
       for (const [convId, entry] of Object.entries(parsed)) {
@@ -163,6 +167,7 @@ function loadCredits(): Map<string, CreditState> {
   conversationCredits = new Map();
   try {
     const path = creditsFile();
+    flushDiskSync(path);
     if (existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, "utf-8")) as Record<string, CreditState>;
       for (const [convId, entry] of Object.entries(parsed)) {
@@ -175,14 +180,20 @@ function loadCredits(): Map<string, CreditState> {
   return conversationCredits;
 }
 
+/** What each file holds. */
+const saved = new Map<string, string>();
+
 function writeJsonFile(path: string, data: unknown, what: string): void {
-  try {
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(data));
-    renameSync(tmp, path);
-  } catch (error) {
-    log("debug", `anthropic: saving ${what} failed: ${error instanceof Error ? error.message : error}`);
-  }
+  const text = JSON.stringify(data);
+  // The three are saved together, but usually only one of them changed.
+  if (saved.get(path) === text) return;
+  saved.set(path, text);
+  writeFileSoon(path, () => text, {
+    onError: error => {
+      saved.delete(path);
+      log("debug", `anthropic: saving ${what} failed: ${error instanceof Error ? error.message : error}`);
+    },
+  });
 }
 
 /** The records unused since `cutoff` dropped from `map`; the rest, minus ephemeral app conversations' (kept in memory only), to save. */
@@ -200,6 +211,7 @@ function loadAssignments(): Map<string, Assignment> {
   assignments = new Map();
   try {
     const path = assignmentsFile();
+    flushDiskSync(path);
     if (existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, "utf-8")) as Record<string, Assignment>;
       for (const [convId, entry] of Object.entries(parsed)) {

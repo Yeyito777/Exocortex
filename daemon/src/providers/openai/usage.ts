@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { readExocortexConfig, type OpenAICreditConfig } from "@exocortex/shared/config";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { flushDiskSync, removeFileSoon, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import type { UsageData, UsageResetCredits, UsageWindow } from "../../messages";
 import type { UsageResetOutcome } from "../../protocol";
@@ -74,6 +75,7 @@ function isUsageData(value: unknown): value is UsageData {
 
 function loadFromDisk(): UsageStore {
   try {
+    flushDiskSync(USAGE_FILE);
     if (!existsSync(USAGE_FILE)) return { version: 2, byAccount: {} };
     const parsed = JSON.parse(readFileSync(USAGE_FILE, "utf-8")) as unknown;
     if (typeof parsed === "object" && parsed !== null && "byAccount" in parsed) {
@@ -89,11 +91,7 @@ function loadFromDisk(): UsageStore {
 }
 
 function saveToDisk(store: UsageStore): void {
-  try {
-    writeFileSync(USAGE_FILE, JSON.stringify(store));
-  } catch {
-    // best-effort
-  }
+  writeFileSoon(USAGE_FILE, () => JSON.stringify(store));
 }
 
 let usageStore: UsageStore = loadFromDisk();
@@ -139,11 +137,7 @@ export function clearUsage(): void {
   usageStore = { version: 2, byAccount: {} };
   remoteRefreshes.clear();
   lastRemoteRefreshAt.clear();
-  try {
-    if (existsSync(USAGE_FILE)) unlinkSync(USAGE_FILE);
-  } catch {
-    // best-effort
-  }
+  removeFileSoon(USAGE_FILE);
 }
 
 function currentAccountKey(): string {

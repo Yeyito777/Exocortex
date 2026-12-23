@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,10 +17,14 @@ import {
   validatePreviewRequest,
 } from "./attachments";
 
+// Encoding screenshot-sized images takes seconds of CPU on a busy machine.
+setDefaultTimeout(30_000);
+
 let dir: string;
 
 function magick(args: string[]): void {
-  const proc = Bun.spawnSync(["magick", ...args], { stderr: "pipe", timeout: 10_000 });
+  // One thread: on a busy machine its dozen wait for each other, and timed out the hook.
+  const proc = Bun.spawnSync(["magick", ...args], { stderr: "pipe", timeout: 10_000, env: { ...process.env, MAGICK_THREAD_LIMIT: "1" } });
   if (proc.exitCode !== 0) throw new Error(proc.stderr.toString());
 }
 

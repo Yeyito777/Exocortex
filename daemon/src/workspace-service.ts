@@ -23,9 +23,14 @@ import {
 } from "@exocortex/shared/paths";
 
 function ensureDirectory(path: string): void {
-  mkdirSync(path, { recursive: true, mode: 0o700 });
-  const stat = statSync(path);
+  // Nearly always there already: looking does not wait for the disk, mkdir and chmod do.
+  let stat = statSync(path, { throwIfNoEntry: false });
+  if (!stat) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    stat = statSync(path);
+  }
   if (!stat.isDirectory()) throw new Error(`Conversation workspace path is not a directory: ${path}`);
+  if ((stat.mode & 0o777) === 0o700) return;
   try { chmodSync(path, 0o700); } catch { /* best effort on platforms without POSIX modes */ }
 }
 

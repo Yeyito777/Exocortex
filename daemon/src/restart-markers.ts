@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
 /** Longest a restart waits for interrupted turns to settle before replaying from saved history. */
@@ -180,20 +181,14 @@ export function liveTurnsPath(): string {
  */
 export function writeLiveTurns(convIds: Iterable<string>): void {
   const ids = normalizeConvIds(convIds);
-  const path = liveTurnsPath();
-  if (ids.length === 0) {
-    clearLiveTurns();
-    return;
-  }
-  mkdirSync(dirname(path), { recursive: true });
-  const tmpPath = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify({ version: 1, pid: process.pid, convIds: ids }) + "\n");
-  renameSync(tmpPath, path);
+  if (ids.length === 0) clearLiveTurns();
+  else writeFileSoon(liveTurnsPath(), () => JSON.stringify({ version: 1, pid: process.pid, convIds: ids }) + "\n");
 }
 
 /** Turns a previous daemon left running when it died uncleanly; removes the file. */
 export function takeLiveTurnsLeftByUncleanExit(): string[] {
   const path = liveTurnsPath();
+  flushDiskSync(path);
   if (!existsSync(path)) return [];
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as { convIds?: unknown };
@@ -207,5 +202,5 @@ export function takeLiveTurnsLeftByUncleanExit(): string[] {
 }
 
 export function clearLiveTurns(): void {
-  try { unlinkSync(liveTurnsPath()); } catch { /* absent */ }
+  removeFileSoon(liveTurnsPath());
 }
