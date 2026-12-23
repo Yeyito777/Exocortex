@@ -3,7 +3,7 @@ import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { buildMessageLines, dayDivider, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
 import { chatViewActive, createInitialState, focusHistory, resetDraftConversationState, type RenderState } from "./state";
-import { createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
+import { chatMessageId, createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
 import { handleFocusedKey } from "./focus";
 import { beginOptimisticConversation } from "./events/conversations";
 import { parseInput } from "./input";
@@ -1745,6 +1745,45 @@ describe("his replies", () => {
     press(state, "r");
     expect(state.replyTarget).toBeNull();
     expect(rows(state).some(row => row.includes("That message isn't sent yet."))).toBe(true);
+  });
+
+  test("r on his message waiting in the queue is a reply like any other, with the same rows before and after both are taken", () => {
+    const now = Date.now();
+    const state = day();
+    state.messages.push(at(user("start"), now - 9_000));
+    state.pendingAI = createPendingAI(now - 9_000, MODEL);
+    state.queuedMessages.push({ id: "0b9c-q1", convId: "conv-chat", text: "book the Copa one", timing: "next-turn", source: "daemon", createdAt: now - 3_000 });
+    onRow(state, "book the Copa one");
+    press(state, "r");
+    expect(rows(state).some(row => row.includes("isn't sent yet"))).toBe(false);
+    const id = chatMessageId("0b9c-q1");
+    expect(state.replyTarget?.quote).toMatchObject({ id, author: "owner", excerpt: "book the Copa one" });
+    expect(bar(state)).toMatch(/^────↩ Replying: you: book the Copa one─+$/);
+
+    openQueuePrompt(state, "the 2pm, not the 6am");
+    state.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(state);
+    if (result.action !== "queue") throw new Error("not queued");
+    expect(result.replyTo).toBe(id);
+    const frame = () => rows(state).filter(row => !row.includes("Working"));
+    const waiting = frame();
+    expect(waiting[waiting.findIndex(row => row.includes("the 2pm")) - 1]).toMatch(/▎ book the Copa one$/);
+    // Taken one after the other, as the daemon echoes them.
+    handleUserMessage({ type: "user_message", convId: "conv-chat", text: "book the Copa one", queueId: "0b9c-q1", startedAt: now, queuedAt: now - 3_000, messageId: id }, state);
+    expect(frame()).toEqual(waiting);
+    handleUserMessage({ type: "user_message", convId: "conv-chat", text: "the 2pm, not the 6am", queueId: result.queueId, startedAt: now + 1, queuedAt: now - 1, messageId: "zz111", replyTo: { id, author: "owner", excerpt: "book the Copa one", at: now } }, state);
+    expect(frame()).toEqual(waiting);
+  });
+
+  test("a queued notification doesn't take r, as once delivered", () => {
+    const state = day();
+    state.showAllMessages = true;
+    state.showTurnWork = true;
+    state.queuedMessages.push({ id: "n1", convId: "conv-chat", text: "[notification] Gmail · new mail", timing: "next-turn", source: "daemon", createdAt: 1, automation: { kind: "external_notification" } });
+    onRow(state, "new mail");
+    press(state, "r");
+    expect(state.replyTarget).toBeNull();
+    expect(rows(state).some(row => row.includes("isn't sent yet"))).toBe(false);
   });
 
   test("Backspace at the start of the prompt, or Esc in normal mode, drops the reply; the draft stays", () => {

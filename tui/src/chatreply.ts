@@ -8,7 +8,7 @@
 
 import { waitingEntryOf } from "./chatorder";
 import { activeHistorySurface } from "./historysurface";
-import { isSentMessageEntry, type Message, type MessageQuote } from "./messages";
+import { chatMessageId, isSentMessageEntry, type Message, type MessageQuote } from "./messages";
 import { focusPrompt, pushSystemMessage, type RenderState } from "./state";
 import { theme } from "./theme";
 import { termWidth, truncateToWidth } from "./textwidth";
@@ -32,11 +32,19 @@ function excerptOf(text: string): string {
 
 /**
  * The chat message a rendered row belongs to: a quote of it, "pending" for his
- * message the daemon hasn't taken yet (no chat id), or null for anything else.
+ * message the daemon doesn't have yet (no chat id), or null for anything else.
+ * One waiting in the queue is a message like any other.
  */
 export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages">, owner: object | undefined): MessageQuote | "pending" | null {
   if (!owner) return null;
-  if (waitingEntryOf(owner) || state.queuedMessages.includes(owner as never)) return "pending";
+  const waiting = waitingEntryOf(owner) ?? state.queuedMessages.find(entry => entry === owner);
+  if (waiting) {
+    if (waiting.automation || waiting.command) return null;
+    // Voice still being written out is not sent yet.
+    if (!waiting.id) return "pending";
+    // The daemon gives a queued message its chat id from its queue entry (ownerChatPrompt).
+    return { id: chatMessageId(waiting.id), author: "owner", excerpt: excerptOf(waiting.text) || (waiting.images?.length ? "(image)" : ""), at: waiting.createdAt ?? 0 };
+  }
   const msg = owner as Message;
   if (msg.role === "system" && isSentMessageEntry(msg)) {
     const id = msg.metadata?.sent?.id;
@@ -49,8 +57,12 @@ export function chatMessageQuote(state: Pick<RenderState, "unconfirmedSends" | "
   return { id, author: "owner", excerpt: excerptOf(msg.text) || (msg.images?.length ? "(image)" : ""), at: msg.metadata?.startedAt ?? 0 };
 }
 
-/** The quote of the chat message with id `id` in the loaded history (a queued reply's), newest first. */
+/** The quote of the chat message with id `id`, waiting in the queue or in the loaded history (a queued reply's), newest first. */
 export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "queuedMessages" | "messages">, id: string): MessageQuote | null {
+  for (const entry of state.queuedMessages) {
+    const quote = chatMessageQuote(state, entry);
+    if (quote && quote !== "pending" && quote.id === id) return quote;
+  }
   for (let index = state.messages.length - 1; index >= 0; index--) {
     const quote = chatMessageQuote(state, state.messages[index]);
     if (quote && quote !== "pending" && quote.id === id) return quote;

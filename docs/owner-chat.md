@@ -193,13 +193,18 @@ Record. The prompt's top separator carries it,
 `────↩ Replying: Paramount: Chapters 3 and 4.────` (`you` for his own);
 Backspace at the start of the prompt (after any pasted images) or Esc in the
 prompt's normal mode drops it. Other rows (quiet work, notices, day dividers)
-don't take `r`; his message the daemon hasn't taken yet (no chat id) answers
-`That message isn't sent yet.` The reply stays with its conversation.
+don't take `r`. His message waiting in the queue does, like any other (owner,
+Dec 23 2026: no trace of the queue in Chat): its chat id comes from its queue
+entry's id (`chatMessageId`), so the TUI knows it before the turn takes it.
+Only one the daemon doesn't have yet (a send on its way, voice still being
+written out) answers `That message isn't sent yet.` The reply stays with its
+conversation.
 
 His send carries `replyTo` (the target's chat id) on `send_message` and
 `queue_message` (and the queue entry), so it works idle, mid-turn (steer) and
 from a held offline send. The daemon resolves it against the transcript
-(`owner-chat.ts` `ownerChatPrompt`, the turn's own sends included): his
+(`owner-chat.ts` `ownerChatPrompt`, the turn's own sends included), then
+against his messages still in the queue: his
 message starts with a line the model reads,
 
 ```
