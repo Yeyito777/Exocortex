@@ -319,14 +319,15 @@ let startupProfileUsageProviders = new Set<string>();
 function startupProfileComponents(): Record<string, boolean> {
   const onTargetRoute = (daemon?.remoteAlias ?? null) === launchOptions.sshAlias
     && (!launchOptions.sshAlias || state.sshRemote?.connected === true);
+  // The SSH progress view covers whatever has already arrived.
+  const drawn = onTargetRoute && !state.sshConnecting;
   const update = state.sidebar.updateStatus;
   return {
-    // The real UI replaced the SSH progress view.
-    ui: onTargetRoute && !state.sshConnecting,
-    sidebarComplete: onTargetRoute && startupProfileRouteData.sidebar && state.sidebar.partial === null,
-    tools: onTargetRoute && startupProfileRouteData.tools,
-    sidebar: onTargetRoute && startupProfileRouteData.sidebar,
-    conversation: !startupProfileConvId || (onTargetRoute && startupProfileRouteData.conversation
+    ui: drawn,
+    sidebarComplete: drawn && startupProfileRouteData.sidebar && state.sidebar.partial === null,
+    tools: drawn && startupProfileRouteData.tools,
+    sidebar: drawn && startupProfileRouteData.sidebar,
+    conversation: !startupProfileConvId || (drawn && startupProfileRouteData.conversation
       && state.convId === startupProfileConvId && !isActiveConversationLoading(state) && state.messages.length > 0),
     usage: onTargetRoute && startupProfileUsageProviders.size > 0,
     accounts: onTargetRoute && state.accountsSnapshotCache !== null,
