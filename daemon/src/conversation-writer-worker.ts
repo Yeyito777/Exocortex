@@ -1,4 +1,5 @@
 /** Owns the connection that writes the conversation database, and commits what conversation-writer.ts sends, in order. */
+import { spawn } from "node:child_process";
 import type { MessagePort } from "node:worker_threads";
 import { BROKEN, DONE, type WriterOp, type WriterRequest, type WriterResult } from "./conversation-writer";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
@@ -32,6 +33,20 @@ function attempt<T>(body: () => T): T {
     try { return body(); }
     catch (error) { if (!busy(error) || tries >= BUSY_TRIES) throw error; }
   }
+}
+
+/**
+ * No access times on the store's files. With relatime the first read after a
+ * commit marks the file read, and so waits for the ext4 journal: main's reads
+ * did, for up to 0.4 s. SQLite deletes the log and its index when the last
+ * connection closes, so every start marks the new ones. Where chattr or the
+ * file system cannot do it, reads are only slower.
+ */
+function withoutAccessTimes(path: string): void {
+  if (process.platform !== "linux") return;
+  const child = spawn("chattr", ["+A", path, `${path}-wal`, `${path}-shm`], { stdio: "ignore" });
+  child.on("error", () => {});
+  child.unref();
 }
 
 const run = ({ method, args }: WriterOp): unknown =>
@@ -81,6 +96,7 @@ globalThis.onmessage = ({ data }: MessageEvent<WriterRequest>) => {
   progress = new Int32Array(data.progress);
   try {
     store = new SqliteConversationStore({ path: data.path });
+    withoutAccessTimes(data.path);
     // On an older SQLite nobody else may checkpoint: between writes, then, or they wait for it.
     checkpointsItself = !checkpointsBesideWriters(store.sqliteVersion());
     if (checkpointsItself) store.setBackgroundCheckpoints(true);
