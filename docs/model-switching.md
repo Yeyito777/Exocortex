@@ -97,7 +97,9 @@ with real image blocks and tool calls kept in the transcript instead of
 dropped. Instead of a fixed budget it relies on the context bounds it
 already has: Claude Code and Gemini have 1M windows and compact their own
 sessions; for API providers the normal pre-turn compaction applies, and
-replay over twice the window refuses rather than truncating silently. The
+replay over twice the window refuses rather than truncating silently. Only a
+chat whose Codex thread or Claude Code session is lost goes on from a cut
+history then, and says so (`lostSessionInput`). The
 one thing nothing else can read, an OpenAI-native checkpoint, is translated
 by the model that can.
 

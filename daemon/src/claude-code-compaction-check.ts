@@ -2,15 +2,21 @@
 import type { streamMessage } from "./api";
 import { appendMessages, create, get, remove } from "./conversations";
 import { createStoredUserMessage, type StoredMessage } from "./messages";
+import { estimateContextTokens } from "./context-compaction";
+import { ContextWindowProviderError } from "./providers/errors";
 import { orchestrateSendMessage } from "./orchestrator";
 import { ensureConversationWorkspace } from "./workspace-service";
 
-const scenario = process.argv[2] as "resumed" | "fresh";
+const scenario = process.argv[2] as "resumed" | "fresh" | "elsewhere" | "lost";
+/** The canonical history is several windows long; only the session held it compacted. */
+const long = scenario === "elsewhere" || scenario === "lost";
 const SWITCH_NOTICE = 'Claude account switched from "main" to "max2": "main" is at a usage limit.';
 const convId = `claude-code-compaction-check-${scenario}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 let compactionCalls = 0;
 let conversationCalls = 0;
 let sentMessages = 0;
+let largestRequest = 0;
+let summarized = "";
 const subscriberEvents: Array<Record<string, unknown>> = [];
 
 create(convId, "anthropic", "claude-opus-5-5", "claude code compaction test");
@@ -20,11 +26,15 @@ const cwd = ensureConversationWorkspace(convId);
 const bulk = "x".repeat(4_000_000);
 const history: StoredMessage[] = [
   createStoredUserMessage(`earlier request ${bulk}`, conversation.model, 100),
+  ...(long ? [
+    { role: "assistant" as const, content: [{ type: "text" as const, text: "early finding" }, { type: "tool_use" as const, id: "old", name: "Bash", input: { command: bulk } }], metadata: null },
+    { role: "user" as const, content: [{ type: "tool_result" as const, tool_use_id: "old", content: `old output ${bulk}` }], metadata: null },
+  ] : []),
   {
     role: "assistant",
     content: "earlier answer",
     metadata: null,
-    ...(scenario === "resumed" ? { providerData: { anthropic: { sessionId: "session-1", resumeAt: "entry-1", cwd } } } : {}),
+    ...(scenario === "fresh" ? {} : { providerData: { anthropic: { sessionId: "session-1", resumeAt: "entry-1", cwd: scenario === "elsewhere" ? "/another/folder" : cwd } } }),
   },
 ];
 appendMessages(convId, history);
@@ -34,9 +44,13 @@ conversation.lastContextTokens = 950_000;
 const providerStream = (async (_provider, messages, _model, callbacks, options) => {
   if (options?.tracking?.source === "context_compaction") {
     compactionCalls += 1;
+    largestRequest = Math.max(largestRequest, estimateContextTokens(messages, "anthropic"));
+    summarized += JSON.stringify(messages.map(message => message.content));
     return { text: "checkpoint summary", thinking: "", stopReason: "stop" as const, blocks: [], toolCalls: [] };
   }
   conversationCalls += 1;
+  if (scenario === "lost" && conversationCalls === 1) throw new ContextWindowProviderError("Claude Code session session-1 is gone, and the whole conversation exceeds the model's context window.");
+  largestRequest = Math.max(largestRequest, estimateContextTokens(messages, "anthropic"));
   sentMessages = messages.length;
   if (scenario === "resumed") callbacks.onProviderNotice?.(SWITCH_NOTICE);
   callbacks.onProviderCompaction?.({ trigger: "auto", preTokens: 968_000, postTokens: 41_000 });
@@ -77,6 +91,9 @@ try {
     compactionCalls,
     conversationCalls,
     sentMessages,
+    largestRequest,
+    summarized: ["earlier request", "early finding", "old output", "earlier answer", "new request", "Claude Code session could not supply"].filter(text => summarized.includes(text)),
+    stored: conversation.messages.length,
     activeContextKind: conversation.activeContext?.kind ?? null,
     notices: subscriberEvents.filter((event) => event.type === "system_message").map((event) => event.text),
     transcriptNotices: conversation.messages.filter((message) => message.role === "system").map((message) => message.content),
