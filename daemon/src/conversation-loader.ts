@@ -4,9 +4,10 @@ import { performanceProfilingEnabled } from "@exocortex/shared/config";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
+import { ArrivedMessages } from "./chat-writes";
 import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import {
-  archiveWindow, archiveHashesAreCurrent, freezeReplayContent, archiveProofSnapshot, archiveProofSnapshotMatches, bindArchiveHashProof,
+  archiveWindow, archiveHashesAreCurrent, archiveProofSnapshot, archiveProofSnapshotMatches, bindArchiveHashProof,
   archiveHashCursor, extendArchiveHashProof,
 } from "./conversation-window";
 
@@ -23,7 +24,7 @@ let backgroundKey: string | null = null;
 const pending = new Map<number, {
   lane: number; resolve: (response: ConversationLoadResponse) => void;
   reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>;
-  rows: ConversationLoadPiece["piece"];
+  arrived: ArrivedMessages; hashes: Array<[number, string]>;
 }>();
 
 function stopLane(lane: number, reason: string) {
@@ -55,17 +56,16 @@ function getWorker(lane: number): Worker {
     if ("piece" in data) {
       current.postMessage({ type: "more", requestId: data.requestId } satisfies ConversationLoadRequest);
       request.timer.refresh();
-      // Adoption freezes them all; here it is a little at a time.
-      freezeReplayContent(data.piece.messages);
-      for (const message of data.piece.messages) request.rows.messages.push(message);
-      for (const hash of data.piece.hashes) request.rows.hashes.push(hash);
+      request.arrived.add(data.piece.messages);
+      for (const hash of data.piece.hashes) request.hashes.push(hash);
       return;
     }
     pending.delete(data.requestId); clearTimeout(request.timer);
     if (data.error) { request.reject(new Error(data.error)); return; }
     if ("result" in data && data.result) {
-      data.result.conversation.messages = request.rows.messages;
-      data.result.hashes = request.rows.hashes;
+      data.result.conversation.messages = request.arrived.messages;
+      data.result.arrived = request.arrived;
+      data.result.hashes = request.hashes;
     }
     request.resolve(data);
   });
@@ -85,7 +85,7 @@ function rpc(request: Rpc, lane: number): Promise<ConversationLoadResponse> {
   const current = getWorker(lane), requestId = ++nextId;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => stopLane(lane, "Conversation loader timed out"), 120_000);
-    pending.set(requestId, { lane, resolve, reject, timer, rows: { messages: [], hashes: [] } });
+    pending.set(requestId, { lane, resolve, reject, timer, arrived: new ArrivedMessages(), hashes: [] });
     try { current.postMessage({ ...request, requestId }); }
     catch (error) {
       pending.delete(requestId); clearTimeout(timer);
