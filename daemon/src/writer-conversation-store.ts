@@ -34,7 +34,7 @@ const CALLS = [
   "acknowledgeRecoveredUnwindQueueCleanup", "acknowledgeUnwindQueueCleanup", "removeConversationUnwindReceipt",
   "saveFolders", "saveFolderInstructions", "savePendingConversationInstructions", "savePendingModelSelectionsJson",
   "saveUnreadCounts", "saveUnreadConversationIds", "saveQueuedMessages", "saveConversationBtwState",
-  "setBackgroundCheckpoints", "importLegacyIfNeeded", "backup",
+  "importLegacyIfNeeded", "backup",
 ] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
 
 /** Reads of the one conversation their first argument names; every other method reads anything. */
@@ -157,6 +157,10 @@ export class WriterConversationStore extends SqliteConversationStore {
   /** Run a write there and go on; nothing else is told of it. */
   readonly later = <T>(method: string, args: unknown[]): Promise<T> =>
     new Promise<T>((resolve, reject) => { this.writer.send(method, args, null, { resolve: value => resolve(value as T), reject }); });
+
+  override setBackgroundCheckpoints(active: boolean): void {
+    void this.later("setBackgroundCheckpoints", [active]).catch(() => {});
+  }
 
   /** Run a write there and wait for it. */
   call(method: string, args: unknown[]): unknown {

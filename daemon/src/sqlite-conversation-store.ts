@@ -1347,7 +1347,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   close(): void {
     if (this.closed) return;
-    try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
+    if (!this.readOnly) try { this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
     this.db.close();
     this.closed = true;
     // sqlite3_close_v2 defers the underlying close while prepared transaction
