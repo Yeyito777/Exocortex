@@ -11,7 +11,7 @@
 
 import { Database } from "bun:sqlite";
 import { dlopen } from "bun:ffi";
-import { closeSync, openSync, readSync } from "node:fs";
+import { openSync, readSync } from "node:fs";
 
 const POSIX_FADV_WILLNEED = 3;
 /** SQLite's page types (file format, "B-tree Pages"). */
@@ -41,6 +41,8 @@ export function readTableAhead(path: string, table: string, column: string): num
 
 function askForPages(path: string, root: number, size: number): number {
   const { symbols, close } = dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } });
+  // Never closed: closing any descriptor of the database drops the locks this
+  // process holds on it (POSIX), and another program could then delete the log in use.
   const file = openSync(path, "r"), page = Buffer.allocUnsafe(size);
   try {
     let asked = 0;
@@ -55,7 +57,6 @@ function askForPages(path: string, root: number, size: number): number {
     }
     return asked;
   } finally {
-    closeSync(file);
     close();
   }
 }
