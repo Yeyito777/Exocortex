@@ -307,7 +307,7 @@ function capOutput(output: string): string {
 function hardWakeAlreadyDelivered(occurrence: PendingExternalNotificationSoftWake, queueId: string): boolean {
   return Boolean(
     convStore.getQueuedMessageById(queueId)
-    || convStore.hasMessageMetadata(occurrence.convId, { queueEntryId: queueId }),
+    || convStore.hasMessageMetadata(occurrence.convId, { queueEntryId: queueId }, undefined, occurrence.createdAt),
   );
 }
 

@@ -107,8 +107,8 @@ export function conversationReadIsCurrent(id: string, revision: string | null): 
   return store().runtimeCacheToken(id) === revision;
 }
 
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
-  if (backend === "sqlite") return store().hasMessageMetadata(id, fields, role);
+export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string, since?: number): boolean {
+  if (backend === "sqlite") return store().hasMessageMetadata(id, fields, role, since);
   return jsonPersistence.load(id)?.messages.some(message => (!role || message.role === role)
     && Object.entries(fields).every(([path, value]) => {
       let current: unknown = message.metadata;

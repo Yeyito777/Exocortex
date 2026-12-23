@@ -97,6 +97,9 @@ RUNTIME_REVISION_TRIGGERS.runtime_revision_blob_dependents = `CREATE TRIGGER run
   END`;
 const DEFAULT_FILE = "exocortex.sqlite3";
 const RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES = 8;
+/** hasMessageMetadata: this many dated messages in a row, all this much older, end a search back in time. */
+const SINCE_OLDER_RUN = 200;
+const SINCE_SLACK_MS = 3_600_000;
 type RuntimeWindowRead = {
   result: ConversationLoadResult;
   baseHash: ReplayHash;
@@ -2059,7 +2062,12 @@ export class SqliteConversationStore implements ConversationRepository {
     })();
   }
 
-  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
+  /**
+   * `since`: when what the message carries came to exist. Only messages from
+   * then on are read, newest first: the whole of a chat of 50,000 messages
+   * takes seconds from disk.
+   */
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string, since?: number): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([field]) => !/^[a-zA-Z_][\w]*(\.[a-zA-Z_][\w]*)*$/.test(field))) {
       throw new Error("Invalid message metadata predicate");
@@ -2068,7 +2076,27 @@ export class SqliteConversationStore implements ConversationRepository {
     const params: (string | number)[] = [id];
     for (const [field, value] of entries) params.push(`$.${field}`, typeof value === "boolean" ? Number(value) : value);
     if (role) { clauses.push("role=?"); params.push(role); }
-    return this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND ${clauses.join(" AND ")} LIMIT 1`).get(...params) != null;
+    const floor = since === undefined ? 0 : this.firstSequenceSince(id, since);
+    return this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND ${clauses.join(" AND ")} AND sequence>=? LIMIT 1`).get(...params, floor) != null;
+  }
+
+  /**
+   * A sequence before which no message was added after `since`. One message's
+   * time can be a sender's clock or a late delivery, so only a long run of
+   * clearly older ones ends the search.
+   */
+  private firstSequenceSince(id: string, since: number): number {
+    const rows = this.iterateRows<{ sequence: number; at: number }, [string]>(`
+      SELECT sequence, max(coalesce(json_extract(metadata_json, '$.startedAt'), 0), coalesce(json_extract(metadata_json, '$.endedAt'), 0)) AS at
+      FROM messages WHERE conversation_id=? ORDER BY sequence DESC
+    `, id);
+    let older = 0;
+    for (const { sequence, at } of rows) {
+      if (at === 0) continue;
+      if (at >= since - SINCE_SLACK_MS) older = 0;
+      else if (++older === SINCE_OLDER_RUN) return sequence;
+    }
+    return 0;
   }
 
   policyMetadata(id: string): Pick<Conversation, "provider" | "model" | "subagentPolicy" | "subagentMaxDepth"> | null {
