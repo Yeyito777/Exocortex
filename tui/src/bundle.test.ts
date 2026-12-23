@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBundle, bundlePath } from "./bundle";
@@ -11,7 +11,9 @@ source("bun.lock", "");
 source("shared/src/word.ts", `export const word = "one";`);
 source("tui/src/start.ts", `import { word } from "../../shared/src/word"; void import("./main").then(({ say }) => say(word));`);
 source("tui/src/main.ts", `import { resolve } from "node:path"; export const say = (word: string) => console.log(word, resolve(import.meta.dir, "../.."), new URL("./x.ts", import.meta.url).pathname);`);
-const run = (path: string) => Bun.spawnSync([process.execPath, "-e", `await import(${JSON.stringify(path)})`]).stdout.toString().trim();
+/** As launch.ts does, printing "from source" where it would start from there. */
+const run = (path: string) => Bun.spawnSync([process.execPath, "-e", `import { loadBundle } from ${JSON.stringify(join(import.meta.dir, "bundle.ts"))};
+  if (!await loadBundle(${JSON.stringify(path)})) console.log("from source");`]).stdout.toString().trim();
 
 test("the copy runs, finds the checkout and its files, and stops being used when a source changes", async () => {
   const first = bundlePath(root);
@@ -27,6 +29,27 @@ test("the copy runs, finds the checkout and its files, and stops being used when
   await buildBundle(second, root);
   expect(run(second)).toBe(`three ${root} ${root}/tui/src/x.ts`);
   expect(readdirSync(join(root, "tui/dist")).sort()).toEqual([second, `${second}.jsc`].map(path => path.slice(join(root, "tui/dist").length + 1)).sort());
+}, 30_000);
+
+test("a damaged copy never keeps the TUI from starting", async () => {
+  const path = bundlePath(root), jsc = `${path}.jsc`;
+  await buildBundle(path, root);
+  const [code, compiled] = [readFileSync(path), readFileSync(jsc)];
+  const good = `three ${root} ${root}/tui/src/x.ts`;
+  // Bun notices a damaged compiled part and uses the code.
+  const flipped = Buffer.from(compiled);
+  flipped[flipped.length >> 1]! ^= 0xff;
+  for (const bad of [flipped, compiled.subarray(0, compiled.length >> 1), Buffer.alloc(0)]) {
+    writeFileSync(jsc, bad);
+    expect(run(path)).toBe(good);
+  }
+  for (const bad of [code.subarray(0, code.length >> 1), Buffer.alloc(0)]) {
+    writeFileSync(path, bad);
+    writeFileSync(jsc, compiled);
+    expect(run(path)).toBe("from source");
+    expect([existsSync(path), existsSync(jsc)]).toEqual([false, false]);
+  }
+  expect(run(path)).toBe("from source");
 }, 30_000);
 
 test("sources that do not build, or changed while building, leave no copy", async () => {

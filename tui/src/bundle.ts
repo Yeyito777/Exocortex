@@ -6,7 +6,7 @@
  * are compiled in) and of Bun's version, so an edited, updated or moved
  * checkout never runs an old one: it starts from source again.
  */
-import { readdirSync, statSync } from "node:fs";
+import { readdirSync, rmSync, statSync } from "node:fs";
 import { open, readdir, rename, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
@@ -26,6 +26,24 @@ export function bundlePath(root = ROOT): string {
   }
   add("bun.lock");
   return join(root, "tui/dist", `tui-${hash.digest("hex").slice(0, 16)}.js`);
+}
+
+/**
+ * Run the copy. False when there is none or it cannot be loaded: that one is
+ * dropped, and the caller starts from source. An empty file would load as
+ * nothing. A damaged .jsc needs no care: Bun checks it and compiles the .js.
+ */
+export async function loadBundle(path: string): Promise<boolean> {
+  const size = statSync(path, { throwIfNoEntry: false })?.size;
+  if (size === undefined) return false;
+  try {
+    if (size === 0) throw new Error("empty");
+    await import(path);
+    return true;
+  } catch {
+    for (const file of [path, `${path}.jsc`]) rmSync(file, { force: true });
+    return false;
+  }
 }
 
 /** Compile the sources to `path` at the lowest priority, in place of older copies. */
