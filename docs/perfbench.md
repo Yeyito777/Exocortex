@@ -15,6 +15,8 @@ runs side by side.
   was made of (running, waiting for a CPU, blocked on disk); it works on any
   daemon or TUI PID. `PROF=1` writes a CPU profile (LABEL.prof.md). `KEEP=1`
   keeps the run's files. `BUN_JSC_logGC=1` logs collections (LABEL.err).
+- `INLINE=1` writes the database on the daemon's main thread
+  (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
   duration (LABEL.strace; times are longer than normal under strace).
 - `IOSTORM=1` writes and syncs files beside the daemon for the whole run, the

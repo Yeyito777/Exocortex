@@ -22,7 +22,7 @@ else ionice -c3 "$HERE/restore-db.py" "$FIXTURE" "$WORK"; ln "$WORK" "$DATA/exoc
 cp "$MAIN/config/system.base.md" "$ROOT/config/"
 # Done long ago on the live daemon; undone, it reads every chat at startup.
 echo '{"version":1,"dryRun":false,"restamps":[]}' >"$DATA/owner-reply-restamp-v1.json"
-echo '{"diagnostics":{"performanceProfiling":true},"providers":{"openrouter":{"baseUrl":"http://127.0.0.1:47611"}}}' >"$ROOT/config/config.json"
+echo '{"diagnostics":{"performanceProfiling":true,"inlineSaves":'"$([[ -n "${INLINE:-}" ]] && echo true || echo false)"'},"providers":{"openrouter":{"baseUrl":"http://127.0.0.1:47611"}}}' >"$ROOT/config/config.json"
 SCOPE=(); command -v systemd-run >/dev/null && SCOPE=(systemd-run --user --scope -q -p CPUWeight=1000)
 "${SCOPE[@]}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
   --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
