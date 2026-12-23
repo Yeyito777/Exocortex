@@ -1,6 +1,7 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { createPendingAI } from "./messages";
-import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, render, invalidateHistoryRenderCache } from "./render";
+import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
+import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
 import { invalidateFrame } from "./frame";
 import { hexToAnsi, theme } from "./theme";

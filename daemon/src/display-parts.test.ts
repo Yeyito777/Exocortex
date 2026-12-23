@@ -1,0 +1,268 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildDisplayData, type DisplayEntry } from "./display";
+import { splitStoredDisplay } from "./display-splitting";
+import { PART_BYTES } from "./display-parts";
+import { pageDisplayHistory, type HistoryWindowOptions } from "./history-pagination";
+import { pagedUserFingerprint } from "./message-fingerprint";
+import { createConversation, isRealUserMessage, type Conversation, type StoredMessage } from "./messages";
+import { SqliteConversationStore } from "./sqlite-conversation-store";
+import { summarizeTool } from "./tools/registry";
+
+let root: string;
+let store: SqliteConversationStore;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "exocortex-display-parts-"));
+  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+});
+afterEach(() => {
+  store.close();
+  if (process.platform === "win32") Bun.gc(true);
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+});
+
+/** Repeatable, so a failure names its seed. */
+function random(seed: number) {
+  const next = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; };
+  return { next, below: (n: number) => Math.floor(next() * n), chance: (p: number) => next() < p };
+}
+
+let calls = 0;
+function toolRound(r: ReturnType<typeof random>, big: boolean): StoredMessage[] {
+  const metadata = { startedAt: 1_000 + calls, endedAt: 2_000 + calls, model: "m", tokens: 1 };
+  const uses = Array.from({ length: 1 + r.below(2) }, () => ({ id: `call-${++calls}`, name: r.chance(.15) ? "exo" : "Bash" }));
+  return [
+    { role: "assistant", metadata, content: [
+      ...(r.chance(.5) ? [{ type: "thinking" as const, thinking: "why ".repeat(r.below(200)), signature: "s" }] : []),
+      ...(r.chance(.3) ? [{ type: "text" as const, text: "progress ".repeat(1 + r.below(big ? 300 : 20)) }] : []),
+      ...uses.map(use => ({ type: "tool_use" as const, ...use, input: use.name === "exo"
+        ? { message: { conversation: "parent", text: `report ${use.id}` } }
+        : { command: `echo ${use.id} "é🌎" `.repeat(1 + r.below(big ? 900 : 5)), ...(r.chance(.2) ? { timeout: 5 } : {}) } })),
+    ] },
+    { role: "user", metadata: null, content: uses.map(use => ({ type: "tool_result" as const, tool_use_id: use.id, content: "out", is_error: r.chance(.1) })) },
+  ];
+}
+function turn(r: ReturnType<typeof random>): StoredMessage[][] {
+  const image = r.chance(.3) ? Buffer.from(`image ${++calls} `.repeat(1 + r.below(6_000))).toString("base64") : null;
+  const steps: StoredMessage[][] = [[{ role: "user", metadata: { startedAt: 500 + calls, endedAt: null, model: "m", tokens: 0 }, content: image
+    ? [{ type: "text", text: "look" }, { type: "image", source: { type: "base64", media_type: "image/png", data: image } }] : `prompt ${++calls}` }]];
+  const big = r.chance(.5);
+  for (let round = r.below(big ? 25 : 4); round > 0; round--) {
+    const [ask, answer] = toolRound(r, big) as [StoredMessage, StoredMessage];
+    // Saved in one step or in two, as an interrupted round is.
+    if (r.chance(.5)) steps.push([ask, answer]); else steps.push([ask], [answer]);
+    if (r.chance(.05)) steps.push([{ role: "system", content: "⟳ retrying", metadata: null }]);
+    if (r.chance(.03)) steps.push([{ role: "system", content: "folded", metadata: { startedAt: ++calls, endedAt: null, model: "m", tokens: 0, kind: "context_compaction_finished" } }]);
+  }
+  if (r.chance(.9)) steps.push([{ role: "assistant", content: "answer ".repeat(1 + r.below(400)), metadata: { startedAt: ++calls, endedAt: calls, model: "m", tokens: 2, ...(r.chance(.2) ? { ownerReply: false } : {}) } }]);
+  return steps;
+}
+
+/** The whole display as it was built before entries were stored in parts. */
+function expected(conv: Conversation): DisplayEntry[] {
+  const users = conv.messages.filter(isRealUserMessage);
+  let user = 0;
+  const { entries } = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, conv.messages, null, summarizeTool, {
+    includeToolOutputs: false, editableUserHistoryStart: conv.messages.some(m => m.metadata?.kind === "context_compaction_finished") ? null : undefined,
+  });
+  return entries.map(entry => entry.type === "user" ? { ...entry, unwindFingerprint: pagedUserFingerprint(conv.id, user, users[user++]!) } : entry)
+    .map((entry, index) => entry.type === "user" && entry.images && index < entries.length - 8 ? { ...entry, images: entry.images.map(image => ({ ...image, base64: "" })) } : entry);
+}
+// Prompts saved before a compaction keep their old `editable`: nothing rebuilds them, then or now.
+const comparable = (entries: readonly DisplayEntry[]) => entries.map(entry => entry.type === "user" ? { ...entry, contextCheckpoint: undefined } : entry);
+
+const byteBudget = 40 * 1024;
+const viewport = { rows: 30, cols: 100 };
+const VIEWS: HistoryWindowOptions[] = [
+  {}, { byteBudget }, { byteBudget, viewport }, { byteBudget, viewport: { ...viewport, folded: true } },
+  { byteBudget, elideFoldedWork: true }, { byteBudget, elideFoldedWork: true, turnRunning: true, viewport: { ...viewport, folded: true } },
+  { byteBudget, elideFoldedWork: true, viewport: { ...viewport, folded: true, chat: true } },
+  { byteBudget, elideFoldedWork: true, chatRanges: true, viewport: { ...viewport, folded: true, chat: true } },
+];
+function check(conv: Conversation, label: string): void {
+  const all = expected(conv);
+  for (const [view, options] of VIEWS.entries()) {
+    let before: number | undefined, beforeBlockIndex = 0;
+    for (let pages = 0; pages < 20; pages++) {
+      const stored = store.loadDisplayPage(conv.id, 5, before, { ...options, beforeBlockIndex })!;
+      const memory = pageDisplayHistory(all, 5, before, { ...options, beforeBlockIndex });
+      const at = `${label} view ${view} page ${pages}`;
+      expect([at, stored.startIndex, stored.startBlockIndex, stored.startUserIndex, stored.totalEntries, stored.hasOlder])
+        .toEqual([at, memory.startIndex, memory.startBlockIndex, memory.startUserIndex, memory.totalEntries, memory.hasOlder]);
+      // Booleans, not a diff of megabytes, when they differ.
+      const a = comparable(stored.entries).map(entry => JSON.stringify(entry)), b = comparable(memory.entries).map(entry => JSON.stringify(entry));
+      const differs = b.findIndex((json, index) => json !== a[index]);
+      if (differs >= 0 || a.length !== b.length) throw new Error(`${at}: entry ${stored.startIndex + differs} differs\n${a[differs]?.slice(0, 400)}\n${b[differs]?.slice(0, 400)}`);
+      if (!stored.hasOlder) break;
+      before = stored.startIndex; beforeBlockIndex = stored.startBlockIndex;
+    }
+  }
+}
+
+for (const seed of [1, 2, 4, 6]) test(`every view of appended and cut history matches the display built whole (seed ${seed})`, () => {
+  const r = random(seed);
+  const conv = createConversation(`parts-${seed}`, "anthropic", "claude-opus-5-5");
+  store.save(conv);
+  for (let turns = 0; turns < 5; turns++) for (const step of turn(r)) {
+    const count = conv.messages.length;
+    conv.messages.push(...step);
+    store.appendMessages(conv, count);
+  }
+  expect(store.db.query("SELECT COUNT(*) AS n FROM display_parts").get()).not.toEqual({ n: 0 });
+  check(conv, "appended");
+  conv.messages.splice(1 + r.below(conv.messages.length - 1));
+  store.save(conv);
+  check(conv, "cut");
+}, 15_000);
+
+/** A conversation as schema v15 stored it: every entry whole, pasted images included, none in parts yet. */
+function storedWhole(id: string): Conversation {
+  const r = random(9);
+  const conv = createConversation(id, "anthropic", "claude-opus-5-5");
+  for (let turns = 0; turns < 6; turns++) conv.messages.push(...turn(r).flat());
+  conv.messages.push(...turn(random(3)).flat(), ...Array.from({ length: 30 }, () => toolRound(r, true)).flat());
+  store.save(conv);
+  // As v15 wrote them: whole, pasted images included.
+  store.db.query("DELETE FROM display_parts").run();
+  const whole = expected(conv);
+  const built = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, conv.messages, null, summarizeTool, { includeToolOutputs: false }).entries;
+  built.forEach((entry, index) => {
+    const row = store.db.query<{ user_index: number | null; type: string }, [string, number]>(
+      "SELECT user_index, type FROM display_entries WHERE conversation_id=? AND pinned=0 AND entry_index=?",
+    ).get(conv.id, index)!;
+    const stored = entry.type === "user" ? { ...(whole[index] as typeof entry), ...(entry.images ? { images: entry.images } : {}) } : entry;
+    (store as unknown as { writeDisplayRow(...args: unknown[]): void }).writeDisplayRow(conv.id, 0, index, row.user_index, row.type, JSON.stringify(stored));
+  });
+  store.db.query("INSERT INTO display_splits_pending VALUES (?)").run(conv.id);
+  return conv;
+}
+
+const parts = () => store.db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM display_parts").get()!.n;
+const split = () => new Promise<boolean>(resolve => { splitStoredDisplay(store, resolve); });
+
+test("entries stored whole before v16 read the same before and after they are split, cloned too", async () => {
+  const r = random(9);
+  const conv = storedWhole("whole");
+  check(conv, "whole");
+  expect(store.unsplitEntries(conv.id).length).toBeGreaterThan(1);
+  expect(await split()).toBe(true);
+  expect(parts()).toBeGreaterThan(10);
+  expect(store.unsplitEntries(conv.id)).toEqual([]);
+  expect(store.unsplitConversations()).toEqual([]);
+  check(conv, "split");
+
+  store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 1, updatedAt: 1 });
+  const copy = store.load("copy")!;
+  check(copy, "clone");
+
+  // The next round of its open turn is added to it, in parts from then on.
+  for (const target of [conv, copy]) {
+    const count = target.messages.length;
+    target.messages.push(...toolRound(r, true));
+    store.appendMessages(target, count);
+    check(target, "continued");
+  }
+}, 15_000);
+
+test("going back to v15 leaves every entry whole, and forward again splits them", async () => {
+  const conv = storedWhole("back");
+  const rows = () => store.db.query("SELECT * FROM display_entries JOIN display_integrity USING (conversation_id, pinned, entry_index) ORDER BY pinned, entry_index").all();
+  const before = JSON.stringify(rows());
+  expect(await split()).toBe(true);
+  expect(JSON.stringify(rows()) === before).toBe(false);
+  expect(store.downgradeDisplayToV15()).toBeGreaterThan(1);
+  expect(JSON.stringify(rows()) === before).toBe(true);
+  expect(store.db.query("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: 15 });
+  store.close();
+  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  expect(store.unsplitConversations()).toEqual([conv.id]);
+  expect(await split()).toBe(true);
+  check(conv, "again");
+}, 15_000);
+
+test("splitting stopped at any point goes on from there, and what it left is never read", async () => {
+  const conv = storedWhole("stopped");
+  for (let stops = 0; ; stops++) {
+    const insert = store.storeSplitEntry.bind(store);
+    const ended = await new Promise<boolean | "stopped">(resolve => {
+      const stop = splitStoredDisplay(store, resolve);
+      store.storeSplitEntry = (id, index, copy) => {
+        // In two halves, so that it stops within an entry too.
+        const half = Math.ceil(copy.parts.length / 2);
+        insert(id, index, { ...copy, parts: copy.parts.slice(0, half), payload: undefined });
+        const end = () => { stop(); resolve("stopped"); return false; };
+        if (stops === 0) return end();
+        const stored = insert(id, index, { ...copy, firstPart: copy.firstPart + half, parts: copy.parts.slice(half) });
+        return stops === 1 ? end() : stored;
+      };
+    });
+    store.close();
+    store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+    check(conv, `stop ${stops}`);
+    expect(ended).toBe(stops < 2 ? "stopped" : true);
+    if (stops === 2) break;
+    expect(store.unsplitConversations()).toEqual([conv.id]);
+  }
+  expect(store.unsplitConversations()).toEqual([]);
+  expect(store.unsplitEntries(conv.id)).toEqual([]);
+  check(conv, "done");
+}, 15_000);
+
+for (const stored of ["nothing", "its first part"]) test(`a turn that goes on while it is split keeps what it added (${stored} stored)`, () => {
+  const conv = storedWhole("raced");
+  const index = store.unsplitEntries(conv.id)[0]!;
+  const copy = store.splitStoredEntry(conv.id, index)!;
+  expect(copy.parts.length).toBeGreaterThan(2);
+  if (stored !== "nothing") expect(store.storeSplitEntry(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 0, parts: copy.parts.slice(0, 1) })).toBe(true);
+  const count = conv.messages.length;
+  conv.messages.push(...toolRound(random(5), true));
+  store.appendMessages(conv, count);
+  const before = parts();
+  expect(store.storeSplitEntry(conv.id, index, { payloadHash: copy.payloadHash, firstPart: 1, parts: copy.parts.slice(1), payload: copy.payload })).toBe(false);
+  expect(store.storeSplitEntry(conv.id, index, { ...copy, firstPart: 0 })).toBe(false);
+  expect(parts()).toBe(before);
+  expect(store.splitStoredEntry(conv.id, index)).toBeNull();
+  check(conv, "raced");
+});
+
+test("a round of a long turn rewrites its last part, not the turn", () => {
+  const conv = createConversation("long", "anthropic", "claude-opus-5-5");
+  conv.messages.push({ role: "user", content: "go", metadata: null });
+  for (let i = 0; i < 400; i++) conv.messages.push(
+    { role: "assistant", content: [{ type: "tool_use", id: `t${i}`, name: "Bash", input: { command: `step ${i} `.repeat(200) } }], metadata: null },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: `t${i}`, content: "ok" }], metadata: null },
+  );
+  store.save(conv);
+  const hashes = () => store.db.query<{ hash: string }, []>("SELECT full_hash AS hash FROM display_parts ORDER BY part").all().map(row => row.hash);
+  const before = hashes();
+  expect(before.length).toBeGreaterThan(10);
+  const count = conv.messages.length;
+  conv.messages.push({ role: "assistant", content: [{ type: "tool_use", id: "next", name: "Bash", input: { command: "ls" } }], metadata: null });
+  store.db.run("CREATE TEMP TABLE touched(part INTEGER)");
+  store.db.run("CREATE TEMP TRIGGER touch AFTER INSERT ON display_parts BEGIN INSERT INTO touched VALUES (new.part); END");
+  store.appendMessages(conv, count);
+  expect(hashes().slice(0, before.length - 1)).toEqual(before.slice(0, -1));
+  expect(store.db.query<{ part: number }, []>("SELECT part FROM touched").all().every(row => row.part >= before.length - 1)).toBe(true);
+  const written = store.db.query<{ n: number }, []>("SELECT octet_length(full_json) AS n FROM display_parts ORDER BY part DESC LIMIT 1").get()!.n;
+  expect(written).toBeLessThan(2 * PART_BYTES);
+});
+
+test("a damaged or missing part is reported, never shown as shorter history", () => {
+  const conv = createConversation("damaged", "anthropic", "claude-opus-5-5");
+  conv.messages.push({ role: "user", content: "go", metadata: null });
+  const r = random(4);
+  for (let i = 0; i < 100; i++) conv.messages.push(...toolRound(r, true));
+  store.save(conv);
+  const open = (options: HistoryWindowOptions) => () => { store.loadDisplayPage(conv.id, 5, undefined, options); };
+  store.db.query("UPDATE display_parts SET fold_json=replace(fold_json, 'call', 'cal1') WHERE part=1").run();
+  expect(open({ byteBudget, elideFoldedWork: true })).toThrow("part checksum");
+  expect(open({})).not.toThrow();
+  store.db.query("DELETE FROM display_parts WHERE part=2").run();
+  expect(open({})).toThrow("not contiguous");
+  store.db.query("DELETE FROM display_parts WHERE part<=3").run();
+  expect(open({})).toThrow("parts are missing");
+  store.db.query("DELETE FROM display_parts").run();
+  expect(open({})).toThrow("parts are missing");
+});

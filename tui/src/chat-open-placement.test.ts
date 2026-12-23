@@ -1,6 +1,7 @@
 import { formatDividerDate } from "./metadata";
 import { describe, expect, test } from "bun:test";
-import { advanceDeferredHistoryRender, render } from "./render";
+import { advanceDeferredHistoryRender } from "./historylayout";
+import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";
@@ -94,10 +95,10 @@ describe("scrolling through chat pages", () => {
     expect(visibleRows(state)).toEqual(before);
   });
 
-  test("requests history with two screens left, then chains through quiet work", () => {
+  test("requests history with four screens left, then chains through quiet work", () => {
     const state = bufferedChat();
     const height = state.layout.messageAreaHeight;
-    scrollBy(state, state.layout.totalLines - 3 * height - 1);
+    scrollBy(state, state.layout.totalLines - 5 * height - 1);
     expect(olderHistoryDue(state)).toBe(false);
     scrollBy(state, 1);
     expect(olderHistoryDue(state)).toBe(true);

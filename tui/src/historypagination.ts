@@ -168,8 +168,9 @@ export function shouldLoadOlderHistory(state: RenderState): boolean {
   if (!hasHistoryLayout(state)) return false;
   // Keep bottom-pinned opens cheap. Once scrolling, allow time for several
   // round trips: a chat page can consist entirely of hidden work. Count
-  // visible rows so those pages keep the next request due.
-  const screens = chatViewActive(state) ? (state.scrollOffset > 0 ? 2 : 0.25) : 0.5;
+  // visible rows so those pages keep the next request due. A fast wheel goes
+  // up two screens in the ~100 ms a page of a big chat takes.
+  const screens = state.scrollOffset > 0 ? 4 : chatViewActive(state) ? 0.25 : 0.5;
   const thresholdRows = Math.max(3, Math.ceil(state.layout.messageAreaHeight * screens));
   return getViewStart(state) - openingWindowLeadRows(state) <= thresholdRows;
 }
