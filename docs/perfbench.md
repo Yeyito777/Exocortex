@@ -2,7 +2,7 @@
 
 `scripts/dev/perfbench/run REPO LABEL [groups]` starts REPO's daemon on a
 throwaway copy of a fixture database and times what a client sees, to the last
-byte of each answer. Groups: `sidebar open scroll full tools edit turn long start`
+byte of each answer. Groups: `sidebar open cold scroll full tools edit turn watch long start`
 (default all, about a minute). Results: `~/.cache/exo-perf/results/LABEL.json`,
 with the daemon's log beside it. `scripts/dev/perfbench/compare A B` prints two
 runs side by side.

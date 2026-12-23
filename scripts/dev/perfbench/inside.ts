@@ -1,6 +1,7 @@
 // Runs inside the sandbox made by ./run. See docs/perfbench.md.
 import net from "node:net";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { loadavg } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -163,6 +164,26 @@ if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]
     put(`open ${kind} · ${pass}, with older page ms`, back);
   }
 }
+if (want("cold")) {
+  // The chat's pages are not in memory: the usual case on a database many times larger.
+  const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
+  const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
+  const t: number[] = [], back: number[] = [];
+  await stall("open cold", async () => {
+    for (let pass = 0; pass < 3; pass++) for (const convId of [...big, ...typical.slice(0, 15)]) {
+      symbols.posix_fadvise(file, 0, 0, DONTNEED);
+      const { ms, event } = await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded");
+      t.push(ms);
+      if (event.hasOlderHistory) {
+        symbols.posix_fadvise(file, 0, 0, DONTNEED);
+        back.push((await client.ask({ type: "load_conversation_history", convId, requestSource: "viewport", turns: 15, folded: true, viewport, beforeEntryIndex: event.historyStartIndex, beforeBlockIndex: event.historyStartBlockIndex ?? 0 }, "conversation_history_loaded")).ms);
+      }
+      client.send({ type: "unsubscribe", convId });
+      await Bun.sleep(15);
+    }
+  });
+  put("open cold · ms", t); put("open cold · older page ms", back);
+}
 if (want("scroll")) {
   const t: number[] = [];
   for (const convId of [...big, ...typical.slice(0, 10)]) {
@@ -237,6 +258,21 @@ if (want("turn")) {
   put("12 agents busy · daemon CPU per turn ms", [(cpu() - c1) / 12]);
   put("12 agents busy · open ms", opens); put("12 agents busy · token to client ms", busyDelta);
 }
+if (want("watch")) {
+  // Going to and from a chat whose agent is working: it changes while its page is read.
+  rounds = 40; tokensPerS = 1000;
+  const convId = await fresh(client), other = await Client.open(), t: number[] = [];
+  let running = true;
+  const done = turn(client, convId).finally(() => { running = false; });
+  while (running) {
+    t.push((await other.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded")).ms);
+    other.send({ type: "unsubscribe", convId });
+    await Bun.sleep(7);
+  }
+  await done;
+  put("working chat · open ms", t);
+  rounds = 8; tokensPerS = 200;
+}
 if (want("long")) {
   // One agent working through many tool rounds: what a round costs must not grow with the chat.
   rounds = 160; tokensPerS = 4000;
@@ -253,6 +289,9 @@ if (want("start")) {
   for (let i = 0; i < 3; i++) { stops.push(await stopDaemon()); starts.push(await startDaemon()); }
   put("start · socket ms", starts.slice(1).map(s => s.socketMs)); put("start · sidebar ready ms", starts.slice(1).map(s => s.listMs)); put("stop ms", stops);
 }
+const reads: Record<string, number> = {};
+for (const [, from] of readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/"pageRead":"([^"]+)"/g)) reads[from!] = (reads[from!] ?? 0) + 1;
+console.log("pages read", JSON.stringify(reads));
 const lags = existsSync(join(runtimeDir(), "exocortex.log")) ? [...readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/event_loop_lag \{"lagMs":([\d.]+)/g)].map(m => +m[1]!) : [];
 put("daemon-logged freezes ms", lags);
 await stopDaemon();
