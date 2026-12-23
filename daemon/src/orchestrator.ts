@@ -1363,7 +1363,9 @@ async function orchestrateAdmittedAssistantTurn(
   let abortPersistedBlocks: import("./messages").Block[] | undefined;
   let outcome: AssistantTurnOutcome | undefined;
   const turnIsCurrent = () => convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac);
-  /** Everything the turn left is stored before anyone is told that it ended: they may send the next prompt at once. */
+  /** message_complete is out: the next prompt may come at once, so the conversation is freed without waiting for the disk. */
+  let announced = false;
+  /** Everything the turn left is stored before anyone is told that it ended. */
   const saveTurn = async () => {
     if (!turnIsCurrent()) return;
     convStore.markDirty(convId);
@@ -2336,6 +2338,7 @@ async function orchestrateAdmittedAssistantTurn(
       await saveTurn();
       if (!turnIsCurrent()) return outcome;
 
+      announced = true;
       server.sendToSubscribers(convId, {
         type: "message_complete",
         convId,
@@ -2549,7 +2552,8 @@ async function orchestrateAdmittedAssistantTurn(
     }
     stopStreamingSnapshotHeartbeat();
     unsubscribeConnectivity();
-    await saveTurn();
+    // What changed since (a goal, unread) is saved below, and not waited for.
+    if (!announced) await saveTurn();
     if (convStore.getActiveJob(convId) !== ac) {
       // Deleted mid-turn (see supersededAtAbort): the conversation's streaming
       // state, queue, job and notifications now belong to nobody or to a newer
