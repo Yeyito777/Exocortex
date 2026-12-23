@@ -357,23 +357,85 @@ await group("stream", async () => {
   await done; await tui.quiet();
   tui.write("\x1b[105;5u"); await tui.quiet(300);
 });
+/** Switches to split into stages once the logs are complete (epoch ms). */
+const busySwitches: Array<{ pass: string; id: string; pressed: number; painted: number }> = [];
 await group("agents", async () => {
   click(tui, "BENCHLIVE"); await tui.until(shows("BENCHLIVE")); await tui.quiet();
   tui.write("i"); await Bun.sleep(100); tui.write("\x7f"); await Bun.sleep(100);
   const agents = await Promise.all(Array.from({ length: 10 }, (_, i) => fresh(`agent ${i}`)));
-  const turns = [say(live!, "talk 2500"), ...agents.map(id => say(id, "work 25"))];
+  const turns = [say(live!, "talk 9000"), ...agents.map(id => say(id, "work 200"))];
+  for (const turn of turns) turn.done.catch(() => {}); // Still running when the group ends.
   await Promise.all(turns.map(t => t.sent)); await Bun.sleep(1000);
   await typing("type while 10 agents work", 80, 60);
   await watching("10 agents work", 3_000);
-  const paint: number[] = [];
-  for (const id of [...typical.slice(1, 13), ...huge]) { const pressed = click(tui, titleOf(id)); paint.push(await tui.until(shows(titleOf(id))) - pressed); await Bun.sleep(150); }
-  put("switch while 10 agents work · press to paint ms", paint);
-  await Promise.all(turns.map(t => t.done)); await tui.quiet();
+  for (const pass of ["first", "again"]) {
+    const paint: number[] = [];
+    for (const id of [...typical.slice(1), ...huge]) {
+      const pressed = click(tui, titleOf(id)), painted = await tui.until(shows(titleOf(id)));
+      paint.push(painted - pressed); busySwitches.push({ pass, id, pressed: performance.timeOrigin + pressed, painted: performance.timeOrigin + painted });
+      await Bun.sleep(150);
+    }
+    put(`switch while 10 agents work, ${pass} · press to paint ms`, paint);
+  }
+});
+/** The same chats opened for the first time in a TUI just started and in one that has opened 20 others. */
+if (only.includes("warm")) await group("warm", async () => {
+  const measured = typical.slice(16), others = [...typical.slice(1, 16), ...huge], times: Record<string, number[]> = {};
+  const round = async (kind: string | null, before: string[]) => {
+    saveState(typical[0]!);
+    const tui = new Tui(), opened = new Map<string, number>();
+    await tui.until(shows(titleOf(typical[0]!)), 20_000, "startup"); await tui.quiet(500);
+    for (const id of [...before, ...measured]) {
+      const note = (what: string, ms: number) => { if (kind && measured.includes(id)) (times[`${what}, ${kind}`] ??= []).push(ms); };
+      const pressed = click(tui, titleOf(id));
+      note("open · press to paint ms", await tui.until(shows(titleOf(id))) - pressed); opened.set(id, performance.timeOrigin + pressed);
+      await tui.quiet();
+      for (const way of ["on", "off"]) {
+        const was = chat(tui.screen), at = tui.write("\x1b[105;5u");
+        const shown = await tui.until(screen => chat(screen) !== was, 600).catch(() => null);
+        if (shown !== null) note(`Ctrl+I ${way} · press to frame ms`, shown - at);
+        await tui.quiet();
+      }
+    }
+    await tui.stop();
+    for (const line of kind ? readFileSync(join(runtimeDir(), "exocortex-tui.log"), "utf8").split("\n") : []) {
+      const [, at, json] = /^\[([^\]]+)\].*perf: conversation_open tui_applied (\{.*\})/.exec(line) ?? [];
+      const open = at ? JSON.parse(json!) : null, pressed = measured.includes(open?.convId) ? opened.get(open.convId) : undefined;
+      if (pressed && Date.parse(at!) >= pressed - 2) (times[`open · apply and draw ms, ${kind}`] ??= []).push(open.totalMs);
+    }
+  };
+  await round(null, []); // The daemon reads the measured chats for the first time.
+  for (let i = 0; i < 2; i++) { await round("just started", []); await round("after 20 others", others); }
+  for (const [name, list] of Object.entries(times).sort(([a], [b]) => a.localeCompare(b))) put(name, list);
 });
 put("memory · TUI MB", [tui.rss()]);
 await tui.stop();
 const log = join(runtimeDir(), "exocortex-tui.log");
 if (existsSync(log)) writeFileSync(OUT.replace(/json$/, "tui.log"), readFileSync(log));
+const daemonLog = readFileSync(join(runtimeDir(), "exocortex.log"), "utf8");
+writeFileSync(OUT.replace(/json$/, "log"), daemonLog);
+if (busySwitches.length) {
+  // Where a switch's time went, from both processes' logs (one clock): the request that belongs to it is the first after its press.
+  const events = `${existsSync(log) ? readFileSync(log, "utf8") : ""}\n${daemonLog}`.split("\n").flatMap(line => {
+    const [, at, name, json] = /^\[([^\]]+)\].*perf: (?:conversation_open )?(tui_request|daemon_complete|tui_received|tui_applied|event_loop_lag) (\{.*\})/.exec(line) ?? [];
+    return at ? [{ at: Date.parse(at), name: name!, data: JSON.parse(json!) }] : [];
+  });
+  const stages = ["key to request", "waits for the daemon", "daemon answers", "answer to TUI", "apply and draw"];
+  const split = busySwitches.flatMap(({ pass, id, pressed, painted }) => {
+    const request = events.find(e => e.name === "tui_request" && e.data.convId === id && e.at >= pressed - 2);
+    const of = (name: string) => events.find(e => e.name === name && e.data.reqId === request?.data.reqId);
+    const answered = of("daemon_complete"), received = of("tui_received"), applied = of("tui_applied");
+    if (!request || !answered || !received) return [];
+    const got = request.at + received.data.elapsedMs, sent = request.at + answered.data.queueDelayMs + answered.data.durationMs;
+    // Painted before the answer came: from the copy in memory.
+    const ms = [request.at - pressed, answered.data.queueDelayMs, answered.data.durationMs, got - sent, applied?.data.totalMs ?? 0];
+    const freezes = events.filter(e => e.name === "event_loop_lag" && e.at > pressed && e.at - e.data.lagMs - 1_000 < painted).flatMap(e => e.data.freezes);
+    return [{ pass, id, total: painted - pressed, fromCopy: painted < got, ms, answered: answered.data, freezes }];
+  });
+  for (const pass of ["first", "again"]) stages.forEach((stage, i) => put(`  ${pass}, ${stage} ms`, split.filter(s => s.pass === pass).map(s => Math.max(0, s.ms[i]!))));
+  console.log(`  painted from the copy in memory: ${split.filter(s => s.fromCopy).length} of ${split.length}. The slowest, stage by stage (${stages.join(" / ")}):`);
+  for (const s of split.toSorted((a, b) => b.total - a.total).slice(0, 8)) console.log(`  ${titleOf(s.id)} ${s.pass}${s.fromCopy ? " (copy)" : ""}: ${s.total.toFixed(0)} = ${s.ms.map(ms => ms.toFixed(0)).join(" / ")}; page read ${s.answered.snapshot.displayPageReadMs.toFixed(0)}, page hit ${s.answered.snapshot.displayPageHit}; freezes near it: ${s.freezes.map((f: { job: string; ms: number; running: number; waitingForCpu: number; blocked: number; parts?: object }) => `${f.job} ${f.ms} (running ${f.running}, waiting for a CPU ${f.waitingForCpu}, blocked ${f.blocked}) ${JSON.stringify(f.parts ?? {})}`).join("; ") || "none"}`);
+}
 if (process.env.STALLS) {
   const { stalls, spans } = JSON.parse(readFileSync(OUT.replace(/json$/, "stalls.json"), "utf8")) as { stalls: Array<{ ms: number; at: number; labels: string[] }>; spans: Array<{ ms: number; label: string }> };
   put("TUI blocked 16 ms or more", stalls.filter(s => s.at > 0).map(s => s.ms));

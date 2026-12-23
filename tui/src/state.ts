@@ -424,6 +424,10 @@ export interface RenderState {
   elidedBlocksUnavailable: Set<string>;
   /** Ctrl+I or Ctrl+Shift+I pressed while folded work was still elided: applied once it arrives. */
   unfoldAfterElidedLoad: "turn_work" | "tool_output" | null;
+  /** Work about to show off-screen is being laid out in slices (prepareLayout): go on at the next tick. */
+  preparingLayout: boolean;
+  /** Blocks that arrived and go into the history once their layout is prepared; their request still counts as in flight. */
+  preparingBlocks: Extract<import("./protocol").Event, { type: "display_blocks_loaded" }> | null;
   /** A search that may land in folded work, run once its elided blocks arrive. */
   searchAfterElidedLoad: SearchDirection | null;
   /** Cursor position in chat history (active when chatFocus === "history"). */
@@ -734,6 +738,8 @@ export function clearToolOutputRequests(state: RenderState): void {
   state.elidedBlocksRequestId = null;
   state.elidedBlocksRequestRanges = [];
   state.elidedBlocksUnavailable.clear();
+  state.preparingLayout = false;
+  state.preparingBlocks = null;
 }
 
 /** Semantic system-notice colors accepted by TUI call sites and daemon events. */
@@ -1008,6 +1014,8 @@ export function createInitialState(): RenderState {
     elidedBlocksRequestRanges: [],
     elidedBlocksUnavailable: new Set(),
     unfoldAfterElidedLoad: null,
+    preparingLayout: false,
+    preparingBlocks: null,
     searchAfterElidedLoad: null,
     historyCursor: createHistoryCursor(),
     historyCurswant: null,

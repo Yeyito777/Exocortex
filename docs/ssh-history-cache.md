@@ -28,6 +28,10 @@ the objects differ.
 A local TUI keeps copies too, in memory only: nothing is fetched ahead or kept
 current by the daemon for it, and only a copy known to be current is painted
 (the local answer is a few ms away).
+Older pages scrolled to are kept as well (the transport cache below, 8 MiB,
+without its deltas), so an unchanged chat left scrolled far up comes back
+whole on the first frame. Its open asks for the pages the copy has: with one
+more or less the answer would replace what is on screen.
 
 TUIs on one machine share the directory; a copy another wrote over this one's
 is still painted, but never named to the daemon by number (`baseCopy`, below):

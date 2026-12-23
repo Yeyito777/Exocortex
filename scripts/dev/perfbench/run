@@ -6,7 +6,9 @@
 set -euo pipefail
 REPO="$(readlink -f "$1")"; LABEL="$2"; ONLY="${3:-}"
 HERE="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-CACHE="$HOME/.cache/exo-perf"; FIXTURE="${FIXTURE:-$CACHE/fixture.sqlite3}"
+CACHE="$HOME/.cache/exo-perf"
+# The old format only for a checkout from before split display entries: a newer daemon would convert it during the run.
+[[ -n "${FIXTURE:-}" ]] || { grep -q display_parts "$REPO/daemon/src/sqlite-conversation-store.ts" && FIXTURE="$CACHE/fixture-v16.sqlite3" || FIXTURE="$CACHE/fixture.sqlite3"; }
 MAIN="$(dirname "$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)")"
 mkdir -p "$CACHE/runs" "$CACHE/results"
 # One run at a time: two would measure each other.

@@ -18,6 +18,33 @@ afterEach(async () => {
 });
 
 describe("DaemonClient request-scoped events", () => {
+  test("pages a local chat was scrolled through are there again without a request, until its history changes", () => {
+    const events: any[] = [], writes: any[] = [];
+    const client = new DaemonClient(event => events.push(event));
+    const internal = client as any;
+    internal.socket = { write: (value: string) => writes.push(JSON.parse(value)) };
+    internal._connected = true;
+    const page = (type: string, reqId: string, start: number, end: number, historyRev: string) => ({
+      type, reqId, convId: "c", historyRev, historyStartIndex: start, historyStartUserIndex: start / 2, historyEndIndex: end,
+      historyTotalEntries: 60, hasOlderHistory: start > 0,
+      entries: Array.from({ length: (end - start) / 2 }, (_, turn) => [{ type: "user", text: `question ${start + turn * 2}` },
+        { type: "ai", blocks: [{ type: "text", text: `answer ${start + turn * 2}` }], metadata: null }]).flat(),
+    });
+    const reqId = client.loadConversationHistory("c", 40, 15, "viewport", 0, true, { rows: 40, cols: 80, folded: true, chat: true });
+    expect(writes.at(-1)).not.toHaveProperty("cachedEntryHashes");
+    internal.onData(`${JSON.stringify(page("conversation_history_loaded", reqId, 10, 40, "e.1"))}\n`);
+    const open = (rev: string) => page("conversation_loaded", "open", 40, 60, rev) as any;
+    const sent = writes.length;
+    const anchor = { userIndex: 6, folded: true, chat: true };
+    const again = client.cachedOpeningFill(open("e.1"), anchor);
+    expect(again).toHaveLength(1);
+    expect(again[0]).toMatchObject({ historyStartIndex: 10, historyEndIndex: 40, entries: events[0].entries });
+    // The same blocks, so their rendered rows are found again.
+    expect((again[0]!.entries[1] as any).blocks[0]).toBe(events[0].entries[1].blocks[0]);
+    expect(client.cachedOpeningFill(open("e.2"), anchor)).toEqual([]);
+    expect(writes).toHaveLength(sent);
+  });
+
   test("queue image reuse restores all bytes before editing and resyncs on a missing base", () => {
     const events: any[] = [];
     const client = new DaemonClient(event => events.push(event));

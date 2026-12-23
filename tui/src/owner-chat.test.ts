@@ -24,6 +24,7 @@ import { chatNewBelowRow, noteChatMessageBelow } from "./chatnewbelow";
 import { applyChatConversationScroll } from "./conversationscroll/chat";
 import { render } from "./render";
 import { invalidateFrame } from "./frame";
+import { layOutFoldedWork } from "./testhelpers/foldedwork";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { chatMessageQuote, renderPromptSeparator, takeReplyTarget } from "./chatreply";
 
@@ -905,6 +906,7 @@ describe("switching views keeps the place", () => {
 
     // Ctrl+O from the work view folds back the same way.
     handleFocusedKey({ type: "ctrl-i" }, state);
+    layOutFoldedWork(state);
     topAt(state, "quiet result for quiet b3 q5");
     handleFocusedKey({ type: "ctrl-o" }, state);
     expect(chatViewActive(state)).toBe(true);
