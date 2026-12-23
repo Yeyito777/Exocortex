@@ -4,7 +4,7 @@
  * sign-in; Exocortex never reads its credentials.
  */
 
-import { job } from "../../freeze-monitor";
+import { runCommand } from "../../commands";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -92,24 +92,10 @@ export interface AgyCommandResult {
 
 export async function runAgy(args: string[], options: { timeoutMs?: number; signal?: AbortSignal; cwd?: string } = {}): Promise<AgyCommandResult> {
   if (!hasAgyBinary()) throw new AuthError(agyMissingMessage());
-  const proc = job("start agy", () => Bun.spawn([agyBinary(), ...args], {
-    cwd: options.cwd ?? homedir(),
-    env: agyEnv(),
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  }));
-  let timedOut = false;
-  const kill = () => { try { proc.kill(); } catch { /* gone */ } };
-  const timer = setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs ?? 30_000);
-  options.signal?.addEventListener("abort", kill, { once: true });
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    return { exitCode, stdout, stderr, ...(timedOut ? { timedOut } : {}) };
-  } finally {
-    clearTimeout(timer);
-    options.signal?.removeEventListener("abort", kill);
-  }
+  const { stdout, stderr, exitCode, timedOut } = await runCommand([agyBinary(), ...args], {
+    cwd: options.cwd ?? homedir(), env: agyEnv(), timeoutMs: options.timeoutMs ?? 30_000, signal: options.signal,
+  });
+  return { exitCode, stdout: stdout.toString(), stderr: stderr.toString(), ...(timedOut ? { timedOut } : {}) };
 }
 
 export async function getAgyVersion(): Promise<string | null> {

@@ -41,6 +41,7 @@ import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRe
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
 import { startWatchdog, stopWatchdog } from "./watchdog";
 import { keepFilesInMemory } from "@exocortex/shared/kept-files";
+import { startCommandWorker, stopCommandWorker } from "./commands";
 import { job, mark, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 import { startApiCreditSync } from "./providers/anthropic/api-credits";
 import { onDaemonUpdateStatusChange, startDaemonUpdateStatus, stopDaemonUpdateStatus } from "./update-status";
@@ -265,6 +266,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_external_tools_stopped");
       convStore.flushAll();
       stopConversationLoader();
+      stopCommandWorker();
       await stopBackgroundCheckpoints();
       closeConversationPersistence();
       profileMark("shutdown_persistence_closed");
@@ -316,7 +318,7 @@ async function startDaemon(): Promise<void> {
 
   startFreezeMonitor();
   keepFilesInMemory();
-  await commandHandler.ready;
+  startCommandWorker();
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.
@@ -345,6 +347,7 @@ async function startDaemon(): Promise<void> {
   convStore.requireAsyncConversationLoading();
   startBackgroundCheckpoints();
   setTimeout(startDisplaySplitting, 10_000).unref?.();
+  void commandHandler.startScratchpads();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);

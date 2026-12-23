@@ -21,7 +21,10 @@ costs 0.15 µs. Only its synchronous part counts, up to the first `await`;
 the SQLite store is already a job (`store appendMessages`).
 
 Starting a process stops the thread that starts it until the program is loaded
-from disk (Bun uses `vfork`), so every start is a job too: `start git`.
+from disk (Bun uses `vfork`). Commands whose output is only collected go through
+`runCommand` (`daemon/src/commands.ts`), which starts them in a worker. Others
+(shell commands, agent servers, anything with live pipes) start on the main
+thread, each named: `start command`.
 
 File calls: use `fs/promises` on the turn path and in timers. Small files read
 many times a turn (config.json, the instructions, tool texts) go through
