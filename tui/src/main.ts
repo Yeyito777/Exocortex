@@ -477,8 +477,17 @@ function renderFrames(): boolean {
   }
 }
 
+const cpuMs = () => { const { user, system } = process.cpuUsage(); return (user + system) / 1000; };
+/**
+ * A stretch this long with next to no CPU is a stopped process (SIGSTOP, a
+ * suspended machine, a terminal that reads nothing), not slow code: Dec 14 2026
+ * logged a render of 45 hours.
+ */
+const wasStopped = (wallMs: number, usedMs: number) => wallMs >= 10_000 && usedMs < wallMs / 100;
+
 function performRender(): number {
   scheduleInstructionsPrefetch();
+  const cpuBefore = PERFORMANCE_PROFILING_ENABLED ? cpuMs() : 0;
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
   promptDrafts.observe(state.inputBuffer, state.cursorPos);
@@ -498,10 +507,12 @@ function performRender(): number {
   if (state.convId && startedAt != null && state.scrollOffset === 0) {
     firstTextUX.onFrame(state.convId, startedAt);
   }
-  if (PERFORMANCE_PROFILING_ENABLED && renderMs >= 100) {
+  const renderCpuMs = PERFORMANCE_PROFILING_ENABLED && renderMs >= 100 ? cpuMs() - cpuBefore : 0;
+  if (PERFORMANCE_PROFILING_ENABLED && renderMs >= 100 && !wasStopped(renderMs, renderCpuMs)) {
     log("warn", `perf: tui_slow_render ${JSON.stringify({
       convId: state.convId,
       renderMs,
+      cpuMs: renderCpuMs,
       messages: state.messages.length,
       pendingAI: state.pendingAI !== null,
       scrollOffset: state.scrollOffset,
@@ -2623,14 +2634,22 @@ function setupTerminal(): void {
 function startEventLoopLagMonitor(): void {
   if (!PERFORMANCE_PROFILING_ENABLED || eventLoopLagTimer) return;
   let expectedAt = performance.now() + EVENT_LOOP_CHECK_INTERVAL_MS;
+  let cpuAt = cpuMs();
   eventLoopLagTimer = setInterval(() => {
     const now = performance.now();
     const lagMs = Math.max(0, now - expectedAt);
     expectedAt = now + EVENT_LOOP_CHECK_INTERVAL_MS;
+    const usedMs = cpuMs() - cpuAt;
+    cpuAt += usedMs;
     if (lagMs < EVENT_LOOP_LAG_WARN_MS) return;
+    if (wasStopped(lagMs, usedMs)) {
+      log("info", `tui: was stopped for ${Math.round(lagMs / 1000)} s`);
+      return;
+    }
     const memory = process.memoryUsage();
     log("warn", `perf: tui_event_loop_lag ${JSON.stringify({
       lagMs,
+      cpuMs: usedMs,
       convId: state.convId,
       messages: state.messages.length,
       rssMb: Math.round(memory.rss / 1024 / 1024),
