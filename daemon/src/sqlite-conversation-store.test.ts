@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
@@ -377,6 +377,18 @@ describe("SQLite transaction fault boundaries", () => {
     store = new SqliteConversationStore({ path });
     expect(store.load("abrupt-wal")?.messages).toHaveLength(2);
     expect(store.integrityCheck().ok).toBe(true);
+    store.close();
+  });
+
+  test("the WAL file shrinks when it starts over", () => {
+    const { path } = pathFor("wal-limit");
+    const store = new SqliteConversationStore({ path });
+    const size = () => statSync(`${path}-wal`).size;
+    store.db.exec("CREATE TABLE filler(body BLOB); INSERT INTO filler VALUES (randomblob(1000000))");
+    expect(size()).toBeGreaterThan(1_000_000);
+    store.checkpoint("PASSIVE");
+    store.db.exec("CREATE TABLE later(n INTEGER)");
+    expect(size()).toBeLessThan(200_000);
     store.close();
   });
 
