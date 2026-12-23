@@ -23,11 +23,16 @@ cp "$MAIN/config/system.base.md" "$ROOT/config/"
 # Done long ago on the live daemon; undone, it reads every chat at startup.
 echo '{"version":1,"dryRun":false,"restamps":[]}' >"$DATA/owner-reply-restamp-v1.json"
 echo '{"diagnostics":{"performanceProfiling":true,"inlineSaves":'"$([[ -n "${INLINE:-}" ]] && echo true || echo false)"'},"providers":{"openrouter":{"baseUrl":"http://127.0.0.1:47611"}}}' >"$ROOT/config/config.json"
+CLAUDE=/nonexistent
+if [[ "${PROVIDER:-}" == claude ]]; then
+  CLAUDE="$HERE/fake-claude"
+  echo '{"version":2,"providers":{"anthropic":{"tokens":{"accessToken":"","refreshToken":null,"expiresAt":9007199254740991,"scopes":["claude-code"],"subscriptionType":"max","rateLimitTier":null},"profile":{"accountUuid":"org-bench","email":"bench@example.com","displayName":null,"organizationUuid":"org-bench","organizationName":null,"organizationType":"max","organizationRole":null,"workspaceRole":null},"updatedAt":"2026-01-01T00:00:00.000Z","source":"claude-code","cliVersion":"2.1.295"}}}' >"$ROOT/config/secrets/credentials.json"
+fi
 SCOPE=(); command -v systemd-run >/dev/null && SCOPE=(systemd-run --user --scope -q -p CPUWeight=1000)
 "${SCOPE[@]}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
   --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
   --bind "$ROOT" "$ROOT" --bind "$CACHE/results" "$CACHE/results" \
   --setenv EXOCORTEX_CONFIG_DIR "$ROOT/config" --setenv EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS 0 \
-  --setenv EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS 1 --setenv CLAUDE_CODE_BIN /nonexistent --setenv OPENROUTER_API_KEY sk-or-fake \
+  --setenv EXOCORTEX_DISABLE_TRANSIENT_BASH_UNITS 1 --unsetenv INVOCATION_ID --setenv CLAUDE_CODE_BIN "$CLAUDE" --setenv OPENROUTER_API_KEY sk-or-fake \
   --setenv BENCH_REPO "$REPO" --setenv BENCH_LABEL "$LABEL" --setenv BENCH_ONLY "$ONLY" --setenv BENCH_OUT "$CACHE/results/$LABEL.json" \
   --setenv BENCH_DB "$DATA/exocortex.sqlite3" --chdir "$ROOT" bun "$HERE/${BENCH_INSIDE:-inside.ts}"

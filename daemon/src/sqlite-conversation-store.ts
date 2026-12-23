@@ -60,7 +60,7 @@ import * as legacy from "./json-persistence";
 import { log } from "./log";
 import type { ConversationRepository } from "./conversation-repository";
 import {
-  LoadedChats, OUR_LAST_WRITE, contextIsValidated, messageSnapshot, optionalJson, projectedEditableHistoryStart,
+  ArrivedMessages, LoadedChats, OUR_LAST_WRITE, contextIsValidated, messageSnapshot, optionalJson, projectedEditableHistoryStart,
   type ChatBase, type ChatContextWrite, type ChatFields, type ChatWrite, type ChatWriteResult, type PreparedChatWrite,
 } from "./chat-writes";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
@@ -2104,18 +2104,15 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!row || row.storage_generation !== result.generation
         || row.stored_message_count !== (result.window?.sparse ? result.window.prefixSequence : 0) + conv.messages.length
         || (result.readRevision && result.readRevision !== this.runtimeCacheToken(conv.id))) return false;
-    if (result.window) adoptArchiveWindow(conv.messages, result.window, result.hashes);
+    const arrived = result.arrived ?? new ArrivedMessages().add(conv.messages);
+    const hashes = result.window ? adoptArchiveWindow(conv.messages, result.window, result.hashes) : new Map(result.hashes);
     if (result.validatedActiveContext && conv.activeContext) {
       freezeArchiveCheckpoint(conv.activeContext);
-      const hashes = new Map(result.hashes);
       const userHashes = new WeakMap<StoredMessage, string>();
-      let count = result.window?.sparse ? result.window.prefixHistoryCount : 0;
-      for (const message of conv.messages) {
-        if (isRealUserMessage(message)) {
-          const hash = hashes.get(count);
-          if (hash) userHashes.set(message, hash);
-        }
-        if (isReplayHistoryMessage(message)) count++;
+      const before = result.window?.sparse ? result.window.prefixHistoryCount : 0;
+      for (const [prompt, replayedBefore] of arrived.prompts) {
+        const hash = hashes.get(before + replayedBefore);
+        if (hash) userHashes.set(prompt, hash);
       }
       // Transfer the worker's successful structural/integrity result, bound to
       // the exact adopted references. Do not repeat archive validation in IPC.
@@ -2124,7 +2121,7 @@ export class SqliteConversationStore implements ConversationRepository {
     if (result.archivedTitleContext) setArchivedTitleContext(conv, result.archivedTitleContext);
     this.loaded.set(conv, {
       messageOffset: messageSequenceOffset(conv.messages),
-      generation: result.generation, messages: conv.messages.map(messageSnapshot),
+      generation: result.generation, messages: arrived.snapshots,
       activeContextRef: conv.activeContext, lastUnwindReceipt: result.receipt, readRevision: result.readRevision,
     });
     return true;

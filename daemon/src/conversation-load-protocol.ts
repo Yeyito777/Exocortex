@@ -1,5 +1,6 @@
 import type { Conversation, StoredMessage } from "./messages";
 import type { PersistedUnwindReceipt } from "./json-persistence";
+import type { ArrivedMessages } from "./chat-writes";
 
 export interface ConversationLoadResult {
   conversation: Conversation;
@@ -19,6 +20,8 @@ export interface ConversationLoadResult {
     sparse?: import("./conversation-window").ArchiveWindow["sparse"];
   };
   hashes: Array<[number, string]>;
+  /** Of the conversation's messages, when they came from a worker. */
+  arrived?: ArrivedMessages;
   loadDiagnostics?: { cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number };
   readRevision?: string;
 }

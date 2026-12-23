@@ -107,14 +107,15 @@ test("durations and descriptions read the same for the model and the TUI", () =>
 
 describe.skipIf(!haveFfmpeg)("storing videos", () => {
   test("audio is identified by content, kept byte-for-byte, exported and given a waveform", async () => {
-    for (const [ext, mediaType] of [
+    // Some 40 program starts: one after another they take 20 s on a busy machine.
+    await Promise.all(([
       ["wav", "audio/wav"], ["mp3", "audio/mpeg"], ["m4a", "audio/mp4"], ["aac", "audio/aac"],
       ["flac", "audio/flac"], ["opus", "audio/ogg"], ["webm", "audio/webm"], ["aiff", "audio/aiff"],
-    ] as const) {
+    ] as const).map(async ([ext, mediaType]) => {
       const path = join(dir, "tone." + ext);
       ffmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", path]);
       const bytes = readFileSync(path);
-      const unnamed = join(dir, "no-extension");
+      const unnamed = join(dir, `no-extension-${mediaType.replace("/", "-")}`);
       writeFileSync(unnamed, bytes);
       const ref = await storeAttachmentFile(unnamed);
       expect(ref.video).toMatchObject({ id: imageIdForBytes(bytes), mediaType, hasAudio: true, sizeBytes: bytes.length });
@@ -124,8 +125,8 @@ describe.skipIf(!haveFfmpeg)("storing videos", () => {
       expect(findStoredVideo(ref.video!.id)?.mediaType).toBe(mediaType);
       expect(readFileSync(ref.video!.path).equals(bytes)).toBe(true);
       expect(copyStoredImages([ref.id, ref.video!.id], join(dir, "export"))).toHaveLength(2);
-    }
-  }, 20_000);
+    }));
+  }, 60_000);
 
   test("album art stays audio and the attach receipt distinguishes mixed media", async () => {
     ffmpeg(["-f", "lavfi", "-i", "sine=duration=1", "-i", join(dir, "still.gif"), "-map", "0:a", "-map", "1:v",

@@ -7,6 +7,8 @@
 import {
   activeContextCompactionHistoryCount,
   countConversationMessages,
+  isRealUserMessage,
+  isReplayHistoryMessage,
   isValidActiveContextCached,
   summarizeConversation,
   validatedActiveContextCompactionHistoryCount,
@@ -14,7 +16,7 @@ import {
   type StoredMessage,
 } from "./messages";
 import type { PersistedUnwindReceipt, SaveUnwindOptions } from "./json-persistence";
-import { archiveWindow, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
+import { archiveWindow, freezeReplayContent, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 
 /** Everything of a conversation but its messages and compact replay. */
 export type ChatFields = Omit<Conversation, "messages" | "activeContext">;
@@ -74,7 +76,7 @@ export interface PreparedChatWrite {
   after(): Omit<LoadedConversationState, "generation" | "readRevision" | "row">;
 }
 
-interface LoadedMessageSnapshot {
+export interface LoadedMessageSnapshot {
   ref: StoredMessage;
   role: StoredMessage["role"];
   contentRef: unknown;
@@ -120,6 +122,29 @@ export function messageSnapshot(message: StoredMessage): LoadedMessageSnapshot {
     checkpointJson: optionalJson(message.contextCheckpoint),
     hasCheckpoint: Object.hasOwn(message, "contextCheckpoint"),
   };
+}
+
+/**
+ * What adopting a loaded conversation needs of each message. A chat can have
+ * 50,000: they are added as they arrive, not all at once at the end.
+ */
+export class ArrivedMessages {
+  readonly messages: StoredMessage[] = [];
+  readonly snapshots: LoadedMessageSnapshot[] = [];
+  /** Each prompt, with how many of these messages before it are replayed to a model. */
+  readonly prompts: Array<[prompt: StoredMessage, replayedBefore: number]> = [];
+  private replayed = 0;
+
+  add(messages: StoredMessage[]): this {
+    freezeReplayContent(messages);
+    for (const message of messages) {
+      this.messages.push(message);
+      this.snapshots.push(messageSnapshot(message));
+      if (isRealUserMessage(message)) this.prompts.push([message, this.replayed]);
+      if (isReplayHistoryMessage(message)) this.replayed++;
+    }
+    return this;
+  }
 }
 
 function messageChangedExceptContextAttribution(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {

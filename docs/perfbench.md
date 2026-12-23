@@ -18,6 +18,13 @@ runs side by side.
   was made of (running, waiting for a CPU, blocked on disk); it works on any
   daemon or TUI PID. `PROF=1` writes a CPU profile (LABEL.prof.md). `KEEP=1`
   keeps the run's files. `BUN_JSC_logGC=1` logs collections (LABEL.err).
+- `PROVIDER=claude` runs the turn groups through a stand-in for Claude Code
+  (`fake-claude`) in place of the OpenRouter-shaped model: what nearly every
+  live chat does. Compare a turn's cost there; OpenRouter's rounds get dearer
+  because each request carries the whole chat. `ROUNDS=480` lengthens the long turn.
+- `FIXTURE=~/.cache/exo-perf/fixture-v16.sqlite3` is the fixture with its display
+  entries already split. On the other one, a newer daemon splits them during the
+  run, from 10 s after its start.
 - `INLINE=1` writes the database on the daemon's main thread
   (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
