@@ -195,6 +195,19 @@ test("an incremental bootstrap leads with the view's first page and ends with th
     expect(page.conversations.some((c: { id: string }) => c.id === focused)).toBe(true);
     expect([...page.conversations, ...rest.conversations].map((c: { id: string }) => c.id).sort()).toEqual([...all].sort());
 
+    // With a digest of a list held from before, the page still leads and only what changed follows.
+    const rows = [...page.conversations, ...rest.conversations].map((c: { id: string }) => [c.id, JSON.stringify(c)] as [string, string]);
+    const digest = computeSidebarDigest(rows, JSON.stringify(page.folders));
+    const holding = { capabilities: new Set() };
+    await handle(holding as never, { type: "client_capabilities", capabilities: ["sidebar-incremental", "sidebar-digest-sync"], sidebarView: view as never, sidebarDigest: digest });
+    sent.length = 0;
+    await handle(holding as never, { type: "ping" });
+    const [ledBy, changes] = sent.filter(event => event.type === "conversations_list");
+    expect(ledBy).toEqual(page);
+    expect(sent.at(-1)).toBe(changes!);
+    expect(changes).toMatchObject({ conversations: [], sidebarBuckets: [] });
+    expect(changes!.sidebarRest).toBeUndefined();
+
     // The view is used once; a client without the capability gets one whole list.
     sent.length = 0;
     await handle(capable as never, { type: "ping" });

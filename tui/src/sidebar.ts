@@ -62,7 +62,7 @@ export type {
   SidebarActionMenuKeyResult,
   SidebarActionMenuState,
 } from "./sidebar/actionmenu";
-export { sidebarHitTest } from "./sidebar/hit";
+export { sidebarConversationsOnScreen, sidebarHitTest } from "./sidebar/hit";
 export { SIDEBAR_WIDTH } from "./sidebar/layout";
 export { handleSidebarMark } from "./sidebar/marks";
 export { moveSelection } from "./sidebar/navigation";

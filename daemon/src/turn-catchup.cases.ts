@@ -38,7 +38,7 @@ beforeAll(async () => {
   setAppRegistryPathForTests(join(dir, "app-conversations.json"));
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
     // The handler's own path for an awaited send, with the scripted model; a send again goes to the handler.
-    if (cmd.type === "send_message" && !convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt! }, "user")) {
+    if (cmd.type === "send_message" && !convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt! })) {
       if (cmd.awaitResult) registerTurnAwait(client, cmd.reqId, cmd.convId, String(cmd.startedAt));
       return void orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null });
     }

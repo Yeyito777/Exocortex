@@ -34,9 +34,11 @@ handshake (~0.37 s to the first frame).
   healthy one. Measured with a silently dropped connection: 5.2 s to the first
   frame instead of the 15 s probe timeout.
 - **After a sleep**: the TUI sees its clock jump and asks the daemon for a sign
-  of life. With none in 2.5 s it drops the connection and the shared master
-  (`DaemonClient.checkLink`), and reconnects afresh, instead of showing a dead
-  screen until the keepalive gives up (up to 45 s).
+  of life. With none in 2.5 s it asks once more and waits another 5 s, since a
+  daemon on a busy disk can freeze for a few seconds on a healthy link. Then it
+  drops the connection and the shared master (`DaemonClient.checkLink`) and
+  reconnects afresh, instead of showing a dead screen until the keepalive gives
+  up (up to 45 s).
 - **A host that stays away** is retried every second for two minutes, then every
   15 s (`tui/src/reconnect-delay.ts`); a key press or the machine waking tries
   at once. The same failure is logged once.
