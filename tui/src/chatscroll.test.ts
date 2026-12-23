@@ -4,6 +4,7 @@ import { computeBottomLayout } from "./chatlayout";
 import {
   preserveViewportAcrossHistoryMutation,
   preserveViewportAcrossHistoryPrepend,
+  preserveViewportAcrossViewChange,
   preserveViewportAcrossResize,
   getScrollOffsetForViewStart,
   getViewStartFor,
@@ -129,6 +130,43 @@ describe("history replacement scroll preservation", () => {
     const newRender = buildMessageLines(state, state.cols);
     const newViewStart = getViewStartFor(newRender.lines.length, 10, state.scrollOffset);
     expect(stripAnsi(newRender.lines[newViewStart])).toContain("user-10");
+  });
+});
+
+describe("a view change at the bottom", () => {
+  const longChat = () => {
+    const state = createInitialState();
+    state.cols = 60;
+    state.rows = 20;
+    state.convId = "conv-1";
+    state.layout.messageAreaHeight = 10;
+    state.messages = Array.from({ length: 200 }, (_, i) => ([
+      { role: "user" as const, text: `user-${i}`, metadata: null },
+      { role: "assistant" as const, blocks: [{ type: "text" as const, text: `answer-${i}` }], metadata: null },
+    ])).flat();
+    return state;
+  };
+
+  test("lays out only the newest rows, and enough of them to scroll", () => {
+    const state = longChat();
+    preserveViewportAcrossViewChange(state, () => { state.showTurnWork = true; });
+    expect(state.scrollOffset).toBe(0);
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    expect(state.layout.totalLines).toBe(state.historyLines.length);
+    expect(state.layout.totalLines).toBeGreaterThanOrEqual(20);
+    expect(state.layout.totalLines).toBeLessThan(200);
+    expect(state.historyLines.map(stripAnsi).join("\n")).toContain("answer-199");
+  });
+
+  test("keeps the history cursor's row when the cursor is in the history", () => {
+    const state = longChat();
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    const before = buildMessageLines(state, state.cols);
+    state.layout.totalLines = before.lines.length;
+    state.historyCursor = { row: before.lines.findIndex(line => stripAnsi(line).includes("answer-150")), col: 0 };
+    preserveViewportAcrossViewChange(state, () => { state.showTurnWork = true; });
+    expect(stripAnsi(state.historyLines[state.historyCursor.row]!)).toContain("answer-150");
   });
 });
 
