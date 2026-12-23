@@ -1061,7 +1061,16 @@ function stopConversationWorkspaceUsers(id: string): void {
   stopBackgroundTasksForConversation(id);
 }
 
-/** Only once the deletion is stored: a conversation that comes back after a crash still has its files. */
+/**
+ * Moves deleted conversations' files to the trash at its second call: made once
+ * the deletion is stored (one that comes back after a crash still has its
+ * files) and once nothing of theirs is running, in either order.
+ */
+function trashWorkspacesAfter(ids: readonly string[]): () => void {
+  let calls = 0;
+  return () => { if (++calls === 2) ids.forEach(trashWorkspaceAfterConversation); };
+}
+
 function trashWorkspaceAfterConversation(id: string): void {
   try {
     trashConversationWorkspace(id);
@@ -1106,10 +1115,12 @@ export function removeMany(ids: string[], recordUndo = true): string[] {
   if (existing.length === 0) return [];
 
   for (const id of existing) materializeConversationOverlaysForTrash(id);
-  const moved = persistence.trashConversations(existing, recordUndo, () => existing.forEach(trashWorkspaceAfterConversation));
+  const trashFiles = trashWorkspacesAfter(existing);
+  const moved = persistence.trashConversations(existing, recordUndo, trashFiles);
   if (moved.length === 0) return [];
 
   for (const id of moved) stopConversationWorkspaceUsers(id);
+  trashFiles();
   let unreadChanged = false;
   for (const id of moved) {
     displayPageStore.removeDisplayProjection(id);
@@ -1130,9 +1141,10 @@ function deleteConversationWithoutUndo(id: string): boolean {
     return false;
   }
   materializeConversationOverlaysForTrash(id);
-  const moved = persistence.trashConversations([id], false, () => trashWorkspaceAfterConversation(id)).length > 0;
-  if (!moved) return false;
+  const trashFiles = trashWorkspacesAfter([id]);
+  if (persistence.trashConversations([id], false, trashFiles).length === 0) return false;
   stopConversationWorkspaceUsers(id);
+  trashFiles();
   displayPageStore.removeDisplayProjection(id);
   const unreadChanged = removeConversationState(id);
   if (unreadChanged) saveUnreadState();
@@ -3135,11 +3147,12 @@ export function deleteFolder(folderId: string, mode: "recursive" | "unwrap" = "r
   }
 
   for (const convId of conversationIds) materializeConversationOverlaysForTrash(convId);
-  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds, ...folderInstructionSnapshots(folderIds) }, recordUndo,
-    () => conversationIds.forEach(trashWorkspaceAfterConversation))) {
+  const trashFiles = trashWorkspacesAfter(conversationIds);
+  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds, ...folderInstructionSnapshots(folderIds) }, recordUndo, trashFiles)) {
     return false;
   }
   for (const convId of conversationIds) stopConversationWorkspaceUsers(convId);
+  trashFiles();
   for (const convId of conversationIds) displayPageStore.removeDisplayProjection(convId);
 
   let unreadChanged = false;
