@@ -1,10 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { handleFocusedKey } from "../focus";
 import { handleEvent } from "../events";
 import { jumpToSearchMatch } from "../search";
 import { render } from "../render";
+import { getViewStart } from "../chatscroll";
 import { buildMessageLines } from "../conversation";
-import { createInitialState, type RenderState } from "../state";
+import { createInitialState, resetToolOutputState, type RenderState } from "../state";
 import type { Block } from "../messages";
 import type { DaemonActions } from "./types";
 import { bottomScreenFilledIn, elidedBlockRanges, hasElidedBlocks, prefetchBottomScreen, PREFETCH_SCREEN_BYTES, requestElidedBlocksIfNeeded, requestVisibleFoldedCalls } from "./elided-blocks";
@@ -371,5 +372,107 @@ describe("elided history blocks", () => {
     plain.messages.push({ role: "assistant", blocks: fullBlocks(3), metadata: null });
     prefetchBottomScreen(plain, daemon);
     expect(requests).toEqual([]);
+  });
+});
+
+describe("laying out work below a scrolled-up reader", () => {
+  const slow = { restore: () => {} };
+  afterEach(() => slow.restore());
+
+  /** A turn of 60 rounds, read from its first rows, on a clock where laying out one block takes 5 ms. */
+  function readingFromTheTop(messages: "elided" | "loaded"): RenderState {
+    const state = foldedState(60);
+    if (messages === "loaded") (state.messages[1] as { blocks: Block[] }).blocks = fullBlocks(60);
+    // Rows to read below the turn, folded or not.
+    state.messages.push({ role: "user", text: Array.from({ length: 100 }, (_, line) => `line ${line}`).join("\n"), metadata: null });
+    render(state);
+    state.scrollOffset = state.layout.totalLines - state.layout.messageAreaHeight - 1;
+    render(state);
+    let clock = 0;
+    const now = spyOn(performance, "now").mockImplementation(() => (clock += 5));
+    slow.restore = () => now.mockRestore();
+    return state;
+  }
+  /** main.ts goes on a tick later; returns how many ticks it took. */
+  function layOut(state: RenderState, daemon: DaemonActions): number {
+    let ticks = 0;
+    for (; state.preparingLayout; ticks++) requestElidedBlocksIfNeeded(state, daemon);
+    return ticks;
+  }
+  const topRow = (state: RenderState) => state.historyLines[getViewStart(state)];
+
+  for (const key of ["ctrl-i", "ctrl-shift-i"] as const) {
+    test(`${key} takes a slice per tick, the folded rows staying until all is laid out`, () => {
+      const state = readingFromTheTop("loaded");
+      const { daemon, requests } = fakeDaemon();
+      const rows = state.historyLines;
+      const before = [...rows];
+      const top = topRow(state);
+      handleFocusedKey({ type: key }, state);
+      for (let tick = 0; tick < 5; tick++) {
+        requestElidedBlocksIfNeeded(state, daemon);
+        expect(state.showTurnWork || state.showToolOutput).toBe(false);
+        expect(state.historyLines).toBe(rows);
+        expect(state.historyLines).toEqual(before);
+      }
+      expect(layOut(state, daemon)).toBeGreaterThan(10);
+      expect(state.showTurnWork || state.showToolOutput).toBe(true);
+      expect(requests).toHaveLength(0);
+      render(state);
+      expect(state.historyLines.length).toBeGreaterThan(before.length + 50);
+      expect(topRow(state)).toBe(top!);
+
+      // Folding, and showing again what is laid out, take effect at once.
+      handleFocusedKey({ type: key }, state);
+      expect(state.showTurnWork || state.showToolOutput).toBe(false);
+      handleFocusedKey({ type: key }, state);
+      expect(state.showTurnWork || state.showToolOutput).toBe(true);
+    });
+  }
+
+  test("a second press, or another chat, gives it up", () => {
+    const state = readingFromTheTop("loaded");
+    const { daemon } = fakeDaemon();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(state.preparingLayout).toBe(true);
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(state.preparingLayout).toBe(false);
+    expect(state.showTurnWork).toBe(false);
+  });
+
+  test("fetched work goes in once laid out; until then its request is still under way", () => {
+    const state = readingFromTheTop("elided");
+    const { daemon, requests } = fakeDaemon();
+    state.showTurnWork = true;
+    render(state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(1);
+    const top = topRow(state);
+    const rows = state.historyLines;
+    answer(state, daemon, "blocks-1", requests[0]!, { rounds: 60 });
+    expect(state.preparingBlocks).not.toBeNull();
+    expect(hasElidedBlocks(state)).toBe(true);
+    expect(state.historyLines).toBe(rows);
+    expect(layOut(state, daemon)).toBeGreaterThan(10);
+    expect(hasElidedBlocks(state)).toBe(false);
+    expect(state.preparingBlocks).toBeNull();
+    expect(requests).toHaveLength(1);
+    render(state);
+    expect(topRow(state)).toBe(top!);
+    expect(state.messages[1]).toMatchObject({ blocks: fullBlocks(60) });
+  });
+
+  test("an answer still being laid out goes with its chat", () => {
+    const state = readingFromTheTop("elided");
+    const { daemon, requests } = fakeDaemon();
+    state.showTurnWork = true;
+    requestElidedBlocksIfNeeded(state, daemon);
+    answer(state, daemon, "blocks-1", requests[0]!, { rounds: 60 });
+    expect(state.preparingBlocks).not.toBeNull();
+    resetToolOutputState(state);
+    expect(state.preparingBlocks).toBeNull();
+    expect(state.preparingLayout).toBe(false);
   });
 });

@@ -121,16 +121,23 @@ function ownerConversation(prefetched = true): Owner {
   return { state, full, daemon, requests };
 }
 
+/** The ticks main.ts takes to lay work out below a scrolled-up reader. */
+function layOut(owner: Owner): void {
+  while (owner.state.preparingLayout) requestElidedBlocksIfNeeded(owner.state, owner.daemon);
+}
+
 /** The daemon answers a load_display_blocks request. */
 function answer(owner: Owner, request: Owner["requests"][number]): void {
   const ranges = request.ranges.map(range => ({ entry: range.entry, start: range.start, blocks: owner.full.get(range.entry)!.slice(range.start, range.end) }));
   handleEvent({ type: "display_blocks_loaded", reqId: request.reqId, convId: "c0", ranges }, owner.state, owner.daemon);
+  layOut(owner);
 }
 
 /** A key, then what main.ts does after it: the fetches it needs, older history if due. */
 function press(owner: Owner, key: "ctrl-i" | "ctrl-shift-i"): void {
   handleFocusedKey({ type: key }, owner.state);
   requestElidedBlocksIfNeeded(owner.state, owner.daemon);
+  layOut(owner);
   if (olderHistoryDue(owner.state)) beginOlderHistoryLoad(owner.state, 15);
 }
 

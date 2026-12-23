@@ -11,9 +11,10 @@
  * fetch it first (load_display_blocks) and act once it is in. A page that
  * arrives folded while the work is shown is filled in the same way.
  */
-import { getViewStart, preserveViewportAcrossHistoryMutation } from "../chatscroll";
+import { getViewStart, preserveViewportAcrossHistoryMutation, preserveViewportAcrossViewChange } from "../chatscroll";
 import { saveTurnWorkPreference } from "../diagnostics";
-import type { Block, ElidedBlockRef } from "../messages";
+import { prepareLayout } from "../historylayout";
+import type { Block, ElidedBlockRef, Message } from "../messages";
 import type { Event } from "../protocol";
 import { chatViewActive, isProvisionalStale, type RenderState } from "../state";
 import { jumpToSearchMatch } from "../search";
@@ -141,15 +142,46 @@ export function requestVisibleFoldedCalls(state: RenderState, daemon: Pick<Daemo
   state.elidedBlocksRequestId = daemon.loadDisplayBlocks(state.convId, ranges) ?? null;
 }
 
+/** What showing folded work (Ctrl+I, Ctrl+Shift+I) switches on. */
+type Unfold = NonNullable<RenderState["unfoldAfterElidedLoad"]>;
+
+/**
+ * Scrolled up, showing work means laying out everything below the reader too:
+ * up to a second in a long chat. Whether that is ready. If not, some more of it
+ * was laid out, and the caller waits (state.preparingLayout) as it does for blocks.
+ */
+function laidOut(state: RenderState, view: Partial<RenderState>, about: object, messages: () => Message[]): boolean {
+  if (state.scrollOffset === 0 || state.layout.messageAreaHeight <= 0 || prepareLayout(state, view, about, messages)) return true;
+  state.preparingLayout = true;
+  return false;
+}
+
+const unfoldLaidOut = (state: RenderState, unfold: Unfold): boolean => laidOut(state,
+  unfold === "turn_work" ? { showTurnWork: true, showToolOutput: false } : { showToolOutput: true },
+  state.messages, () => state.messages.slice(planHistoryTrimAboveView(state)?.at));
+
+/** Whether folded work can show in this very frame: all fetched, and laid out. */
+export function canUnfoldNow(state: RenderState, unfold: Unfold): boolean {
+  return !hasElidedBlocks(state) && unfoldLaidOut(state, unfold);
+}
+
 /**
  * After each frame and history change: fetch elided blocks while they are
- * needed, or, with none left, do what was waiting for them.
+ * needed, or, with none left, do what was waiting for them. Call it again on a
+ * later tick while it leaves state.preparingLayout set.
  * Returns whether it changed the view (something waiting was applied).
  */
 export function requestElidedBlocksIfNeeded(
   state: RenderState,
   daemon: Pick<DaemonActions, "loadDisplayBlocks" | "loadToolOutputs">,
 ): boolean {
+  state.preparingLayout = false;
+  if (state.preparingBlocks) {
+    const held = state.preparingBlocks;
+    state.preparingBlocks = null;
+    handleDisplayBlocksLoaded(state, held, daemon);
+    return state.preparingBlocks === null;
+  }
   // A cached copy's entry indexes may be stale: wait for the open's answer.
   if (!state.convId || state.elidedBlocksRequestId !== null || isProvisionalStale(state) || !needsElidedBlocks(state)) return false;
   // About to show the work: the history above the view goes rather than all its
@@ -312,6 +344,10 @@ export function handleDisplayBlocksLoaded(
     if (event.convId === state.convId) patchPreservingView(state, event.ranges);
     return;
   }
+  if (showsWork(state) && !laidOut(state, {}, event, () => withDisplayBlocks(state, event.ranges))) {
+    state.preparingBlocks = event;
+    return;
+  }
   const requested = state.elidedBlocksRequestRanges;
   state.elidedBlocksRequestId = null;
   state.elidedBlocksRequestRanges = [];
@@ -329,8 +365,17 @@ export function handleDisplayBlocksLoaded(
   requestElidedBlocksIfNeeded(state, daemon);
 }
 
+const showsWork = (state: RenderState): boolean => state.showAllMessages || state.showTurnWork || state.showToolOutput;
+
+/** The messages these blocks change, as they will be with them in; the history on screen stays as it is. */
+function withDisplayBlocks(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): Message[] {
+  const next = { ...state, messages: state.messages.map(message => ({ ...message })) };
+  applyDisplayBlocks(next, ranges);
+  return next.messages.filter((message, index) => message.role === "assistant" && message.blocks !== (state.messages[index] as typeof message).blocks);
+}
+
 function patchPreservingView(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): void {
-  if (state.showAllMessages || state.showTurnWork || state.showToolOutput) preserveViewportAcrossHistoryMutation(state, () => applyDisplayBlocks(state, ranges));
+  if (showsWork(state)) preserveViewportAcrossHistoryMutation(state, () => applyDisplayBlocks(state, ranges));
   else applyDisplayBlocks(state, ranges);
 }
 
@@ -351,11 +396,11 @@ function settleElidedBlocks(state: RenderState, daemon: Pick<DaemonActions, "loa
   const unfold = state.unfoldAfterElidedLoad;
   const search = state.searchAfterElidedLoad;
   if (unfold === null && search === null) return false;
+  if (unfold !== null && search === null && !unfoldLaidOut(state, unfold)) return false;
   state.unfoldAfterElidedLoad = null;
   state.searchAfterElidedLoad = null;
   if (unfold === "turn_work") {
-    preserveViewportAcrossHistoryMutation(state, () => {
-      trimHistoryAboveView(state);
+    preserveViewportAcrossUnfold(state, () => {
       state.showTurnWork = true;
       state.showToolOutput = false;
     });
@@ -367,6 +412,15 @@ function settleElidedBlocks(state: RenderState, daemon: Pick<DaemonActions, "loa
   return true;
 }
 
+/** With nothing to trim, the same switch as when all the work was loaded already (focus.ts). */
+function preserveViewportAcrossUnfold(state: RenderState, unfold: () => void): void {
+  if (!planHistoryTrimAboveView(state)) return preserveViewportAcrossViewChange(state, unfold);
+  preserveViewportAcrossHistoryMutation(state, () => {
+    trimHistoryAboveView(state);
+    unfold();
+  });
+}
+
 /**
  * Ctrl+I's expansion: once the bodies around the viewport arrive, so rows do
  * not flash empty; the rest load as they scroll into view.
@@ -374,10 +428,7 @@ function settleElidedBlocks(state: RenderState, daemon: Pick<DaemonActions, "loa
 export function expandToolOutput(state: RenderState, daemon: Pick<DaemonActions, "loadToolOutputs">): void {
   const toolCallIds = state.convId ? omittedToolOutputIdsNearViewport(state, { retry: true }) : [];
   if (toolCallIds.length === 0) {
-    preserveViewportAcrossHistoryMutation(state, () => {
-      trimHistoryAboveView(state);
-      state.showToolOutput = true;
-    });
+    preserveViewportAcrossUnfold(state, () => { state.showToolOutput = true; });
     return;
   }
   state.showToolOutputAfterLoad = true;

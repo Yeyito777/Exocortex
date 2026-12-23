@@ -228,6 +228,7 @@ let renderTimer: ReturnType<typeof setTimeout> | null = null;
 let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
+let prepareLayoutTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let wakeTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
@@ -411,6 +412,16 @@ function scheduleDeferredHistoryRenderWork(): void {
   }, 0);
 }
 
+/** Fetch folded work a view needs, or go on preparing its layout, a slice per tick. */
+function advanceFoldedWork(): void {
+  if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
+  if (!state.preparingLayout || prepareLayoutTimer) return;
+  prepareLayoutTimer = setTimeout(() => {
+    prepareLayoutTimer = null;
+    advanceFoldedWork();
+  }, 0);
+}
+
 function unsubscribeConversation(convId: string): void {
   daemon.unsubscribe(convId);
 }
@@ -525,7 +536,7 @@ function performRender(): number {
   }
   requestVisibleToolOutputs(state, daemon);
   requestVisibleFoldedCalls(state, daemon);
-  if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
+  advanceFoldedWork();
   scheduleSmoothScrollFrame();
   resetStreamTick();
   if (STARTUP_PROFILE && !startupProfileReported) startupProfileMark("frame", { renderMs: Math.round(renderMs * 10) / 10 });
@@ -890,7 +901,7 @@ function onDaemonEvent(event: Event): void {
       }
       if (outcome.wasStale) prefetchBottomScreen(state, daemon);
       if (outcome.done) {
-        requestElidedBlocksIfNeeded(state, daemon);
+        advanceFoldedWork();
         maybeRequestOlderHistory();
       }
       scheduleRender();
