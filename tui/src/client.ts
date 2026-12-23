@@ -98,8 +98,10 @@ interface ActiveSshConnection {
   finished: boolean;
 }
 
-/** A link that answers does so well within this, a loaded daemon included. */
+/** A link that answers mostly does so well within this. */
 const LINK_CHECK_MS = 2_500;
+/** Silent that long, it is asked again and given this many times as long: a busy daemon can freeze for 1-3 s on a healthy link. */
+const LINK_RECHECK_FACTOR = 2;
 
 export interface DaemonClientTransportOptions {
   spawnSshProcess?: SpawnSshProcess;
@@ -775,23 +777,27 @@ export class DaemonClient {
 
   /**
    * This machine slept, so the SSH connection may be dead without anyone
-   * knowing until its keepalive gives up (up to 45 s). Ask for a sign of life;
-   * without one the connection is dropped, its shared master too, and the
-   * ordinary reconnect makes a fresh one.
+   * knowing until its keepalive gives up (up to 45 s). Ask for a sign of life,
+   * twice; without one the connection is dropped, its shared master too, and
+   * the ordinary reconnect makes a fresh one.
    */
   checkLink(timeoutMs = LINK_CHECK_MS): void {
     const { socket, sshAlias } = this;
     if (!sshAlias || !socket || !this._connected || this.linkCheckTimer) return;
     this.heardSinceCheck = false;
-    this.linkCheckTimer = setTimeout(() => {
-      this.linkCheckTimer = null;
-      if (this.heardSinceCheck || this.socket !== socket) return;
+    const ask = (waitMs: number, silent: () => void) => {
+      this.linkCheckTimer = setTimeout(() => {
+        this.linkCheckTimer = null;
+        if (!this.heardSinceCheck && this.socket === socket) silent();
+      }, waitMs);
+      this.linkCheckTimer.unref?.();
+      void this.requestUpdateStatus(waitMs);
+    };
+    ask(timeoutMs, () => ask(timeoutMs * LINK_RECHECK_FACTOR, () => {
       log("info", `ssh transport: no answer from ${sshAlias} after waking; reconnecting`);
       this.dropSshMaster?.(sshAlias);
       socket.destroy();
-    }, timeoutMs);
-    this.linkCheckTimer.unref?.();
-    void this.requestUpdateStatus(timeoutMs);
+    }));
   }
 
   private clearUpdateRequests(): void {
