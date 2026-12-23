@@ -5,11 +5,8 @@ import { join } from "path";
 import {
   appBundleName,
   buildBreakdown,
-  createLinuxReader,
   createMacReader,
   createResourcesBreakdownWatch,
-  interpreterLabel,
-  parseProcStat,
   parsePsRows,
   parsePsTime,
   readRelayRecords,
@@ -17,9 +14,9 @@ import {
   setResourcesBreakdownTimingForTest,
   unitOwner,
   type OwnerContext,
-  type ProcessReading,
-  type RawProcess,
 } from "./resources-breakdown";
+import { createLinuxReader, interpreterLabel, parseProcStat, type ProcessReading, type RawProcess } from "./linux-processes";
+import { startCommandWorker, stopCommandWorker } from "./commands";
 import type { Event, ResourcesBreakdownEvent } from "./protocol";
 
 const USER = "/user.slice/user-1000.slice/user@1000.service";
@@ -353,5 +350,33 @@ describe("watch", () => {
     expect(watch.sampling()).toBe(false);
     expect(watch.watcherCount()).toBe(0);
     watch.dispose();
+  });
+
+  test.skipIf(process.platform !== "linux")("/proc is read in the command worker, and read again after the worker was lost", async () => {
+    setResourcesBreakdownTimingForTest({ intervalMs: 5, firstCpuMs: 5 });
+    const sent: ResourcesBreakdownEvent[] = [];
+    const watch = createResourcesBreakdownWatch({
+      send: (_client, event) => { sent.push(event as ResourcesBreakdownEvent); },
+      conversationTitle: () => "",
+      relays: () => [],
+      shellRunners: () => [],
+    });
+    startCommandWorker();
+    try {
+      watch.handle(fakeClient("tui"), { watch: true });
+      const first = watch.settled();
+      // Read on this thread, it would be sent nevertheless.
+      stopCommandWorker();
+      await first;
+      expect(sent).toHaveLength(0);
+      startCommandWorker();
+      await until(() => sent.length >= 2, "a reading with CPU");
+      const mine = sent.at(-1)!.breakdown.groups.flatMap(group => group.processes);
+      expect(mine.length).toBeGreaterThan(0);
+      expect(mine.every(entry => entry.cpuPercent !== null)).toBe(true);
+    } finally {
+      watch.dispose();
+      stopCommandWorker();
+    }
   });
 });
