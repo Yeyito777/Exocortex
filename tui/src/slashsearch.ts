@@ -366,14 +366,26 @@ function rewritesQueueTarget(replacement: string): boolean {
   return /^\/queue\s/i.test(replacement);
 }
 
-interface WordPosition {
+export interface WordPosition {
   word: string;
   start: number;
   end: number;
 }
 
-function wordsIn(text: string): WordPosition[] {
-  return [...text.matchAll(/\S+/g)].map(match => ({ word: match[0], start: match.index, end: match.index + match[0].length }));
+/** The first word at or after an offset. */
+export function wordFrom(text: string, from: number): WordPosition | null {
+  const words = /\S+/g;
+  words.lastIndex = from;
+  const match = words.exec(text);
+  return match && { word: match[0], start: match.index, end: match.index + match[0].length };
+}
+
+/** The first word starting with "/" at or after an offset. Every key asks, so a long prompt is not split into words. */
+export function slashWordFrom(text: string, from: number): WordPosition | null {
+  for (let at = text.indexOf("/", from); at !== -1; at = text.indexOf("/", at + 1)) {
+    if (at === 0 || /\s/.test(text[at - 1])) return wordFrom(text, at);
+  }
+  return null;
 }
 
 function normalizedCommandKey(text: string): string {
@@ -396,18 +408,18 @@ function promptCommandShorthand(state: RenderState, text: string, first: WordPos
  * complete argument. Prose follows, so "please /model op fix" names a model
  * rather than stopping at the "openai" provider and reading "fix" as a model id.
  */
-function inlineCommandShorthand(text: string, words: readonly WordPosition[], rootIndex: number, registry: ArgRegistry): SlashShorthand | null {
-  const root = words[rootIndex];
+function inlineCommandShorthand(text: string, root: WordPosition, registry: ArgRegistry): SlashShorthand | null {
   const parentKeys = new Set(Object.keys(registry).filter(key => registry[key].length > 0).map(normalizedCommandKey));
   let shorthand: SlashShorthand | null = null;
-  for (let j = rootIndex + 1; j < words.length; j++) {
-    if (words[j].word.startsWith("/") || text.slice(words[j - 1].end, words[j].start).includes("\n")) break;
-    const ranked = searchAnchoredArgs(text.slice(root.start, words[j].end), registry);
+  let previous = root;
+  for (let word = wordFrom(text, root.end); word; previous = word, word = wordFrom(text, word.end)) {
+    if (word.word.startsWith("/") || text.slice(previous.end, word.start).includes("\n")) break;
+    const ranked = searchAnchoredArgs(text.slice(root.start, word.end), registry);
     // Matches only shrink as words are added, so the first miss ends the run.
     if (!ranked?.length) break;
-    const typed = text.slice(root.start, words[j].end);
+    const typed = text.slice(root.start, word.end);
     const best = ranked.find(({ completion }) => !parentKeys.has(normalizedCommandKey(completionInsertText(completion))) && typedOut(completion, typed));
-    if (best) shorthand = { start: root.start, end: words[j].end, replacement: completionInsertText(best.completion) };
+    if (best) shorthand = { start: root.start, end: word.end, replacement: completionInsertText(best.completion) };
   }
   return shorthand;
 }
@@ -421,19 +433,15 @@ function inlineCommandShorthand(text: string, words: readonly WordPosition[], ro
  */
 export function findSlashShorthands(state: RenderState, text: string): SlashShorthand[] {
   if (!text.includes("/")) return [];
-  const words = wordsIn(text);
-  if (words.length === 0) return [];
-  const promptCommand = promptCommandShorthand(state, text, words[0]);
+  const promptCommand = promptCommandShorthand(state, text, wordFrom(text, 0)!);
   if (promptCommand) return [promptCommand];
 
   const inlineArgs = slashArgRegistry(state, getInlineCommandArgs);
   const shorthands: SlashShorthand[] = [];
-  for (let i = 0; i < words.length; i++) {
-    if (!INLINE_ROOT_NAMES.has(words[i].word)) continue;
-    const shorthand = inlineCommandShorthand(text, words, i, inlineArgs(words[i].word));
-    if (!shorthand) continue;
-    shorthands.push(shorthand);
-    while (i + 1 < words.length && words[i + 1].start < shorthand.end) i++;
+  for (let root = slashWordFrom(text, 0), next = 0; root; root = slashWordFrom(text, next)) {
+    const shorthand = INLINE_ROOT_NAMES.has(root.word) ? inlineCommandShorthand(text, root, inlineArgs(root.word)) : null;
+    if (shorthand) shorthands.push(shorthand);
+    next = shorthand?.end ?? root.end;
   }
   return shorthands;
 }
