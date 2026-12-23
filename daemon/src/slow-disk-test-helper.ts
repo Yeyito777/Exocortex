@@ -2,17 +2,25 @@
 import { Database } from "bun:sqlite";
 
 /** Another connection has the database's write lock, as a disk that has stopped would: nothing commits until `release`, or for `maxMs`. */
-export async function stopDisk(path: string, maxMs = 4_000): Promise<{ release(): void }> {
+export const stopDisk = (path: string, maxMs = 4_000) => holdDisk(path, maxMs, false);
+
+/** As stopDisk, but on and off until `release`, `ms` each: half the commits wait. */
+export const slowDisk = (path: string, ms: number) => holdDisk(path, ms, true);
+
+async function holdDisk(path: string, maxMs: number, repeat: boolean): Promise<{ release(): void }> {
   const flag = new Int32Array(new SharedArrayBuffer(4));
   // In a thread of its own, so that the main thread may block on a write meanwhile.
   const source = `
     import { Database } from "bun:sqlite";
-    onmessage = ({ data: { path, flag, maxMs } }) => {
+    onmessage = ({ data: { path, flag, maxMs, repeat } }) => {
       const db = new Database(path);
-      db.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
-      postMessage("held");
-      Atomics.wait(flag, 0, 0, maxMs);
-      db.exec("COMMIT");
+      db.exec("PRAGMA busy_timeout=5000");
+      do {
+        db.exec("BEGIN IMMEDIATE");
+        postMessage("held");
+        Atomics.wait(flag, 0, 0, maxMs);
+        db.exec("COMMIT");
+      } while (repeat && Atomics.wait(flag, 0, 0, maxMs) === "timed-out");
       db.close();
     };`;
   const url = URL.createObjectURL(new Blob([source], { type: "application/javascript" }));
@@ -20,7 +28,7 @@ export async function stopDisk(path: string, maxMs = 4_000): Promise<{ release()
   await new Promise((resolve, reject) => {
     worker.onmessage = resolve;
     worker.onerror = reject;
-    worker.postMessage({ path, flag, maxMs });
+    worker.postMessage({ path, flag, maxMs, repeat });
   });
   URL.revokeObjectURL(url);
   (worker as Worker & { unref(): void }).unref();

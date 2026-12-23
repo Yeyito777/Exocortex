@@ -32,7 +32,9 @@ The main thread's side of it is `conversation-writer.ts`, and
   the worker checks and applies. The caller goes on at once, so a save says
   nothing about being stored: whoever promises that awaits
   `convStore.saved(id)`. A turn does so before it acknowledges a prompt, before
-  every model request and before it is reported as ended.
+  every model request and before it is reported as ended (`message_complete`).
+  After that it waits for no save: a client may send the next prompt at once,
+  so what changes later (a goal's count, unread) is only posted.
 - **Every other write blocks** until the worker has stored it.
 - **Reads see every write made before them.** A read of something with a write
   under way blocks until that is stored; commands that open or page a

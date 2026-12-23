@@ -13,7 +13,7 @@ import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
 import { withoutChatId } from "./chat-id-test-helpers";
-import { refuseMessages, stopDisk, storedTexts } from "./slow-disk-test-helper";
+import { refuseMessages, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
 
 // Prompts whose save is slow, refused or overtaken, through the real server,
 // handler and orchestrator with a scripted model.
@@ -65,8 +65,8 @@ afterEach(() => {
   requests = [];
 });
 
-async function until(done: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 600 && !done(); i++) await Bun.sleep(5);
+async function until(done: () => boolean, label: string, ms = 3_000): Promise<void> {
+  for (let i = 0; i < ms / 5 && !done(); i++) await Bun.sleep(5);
   if (!done()) throw new Error(`Timed out waiting for ${label}`);
 }
 
@@ -151,6 +151,47 @@ test("a turn's end is announced once its answer is stored, and the next prompt i
   await idle(id);
   expect(prompts(id)).toEqual(["first", "second", "third"]);
 });
+
+test("200 prompts on a slow disk, each sent the moment the last turn's end arrives: none is refused", async () => {
+  const { id, client } = await opened();
+  // The turn's end leaves something to save after it is announced, as a goal's count does.
+  const send = server.sendToSubscribers.bind(server);
+  let ends = 0;
+  server.sendToSubscribers = (convId, event) => {
+    send(convId, event);
+    if (event.type !== "message_complete") return;
+    convStore.get(id)!.title = `end ${++ends}`;
+    convStore.markDirty(id);
+  };
+  const disk = await slowDisk(path, 5);
+  try {
+    const socket = sockets.at(-1)!;
+    const answers: string[] = [];
+    let sent = 0, buffer = "";
+    const next = () => { client.send({ type: "send_message", reqId: `row-${++sent}`, convId: id, text: `prompt ${sent}`, startedAt: ++clock }); };
+    // Straight from the socket: a poll would give the daemon time.
+    socket.on("data", (data: string) => {
+      const lines = (buffer + data).split("\n");
+      buffer = lines.pop()!;
+      for (const line of lines) {
+        const event = JSON.parse(line) as Json;
+        if (String(event.reqId).startsWith("row-")) answers.push(event.type === "ack" ? "ack" : event.message);
+        if (event.type === "message_complete" && sent < 200) next();
+      }
+    });
+    next();
+    await until(() => ends === 200 || answers.some(answer => answer !== "ack"), "200 turns", 20_000);
+    expect(answers.filter(answer => answer !== "ack")).toEqual([]);
+    await idle(id);
+    expect(answers).toHaveLength(200);
+  } finally {
+    disk.release();
+    server.sendToSubscribers = send;
+  }
+  const expected = ["first", ...Array.from({ length: 200 }, (_, i) => `prompt ${i + 1}`)];
+  expect(prompts(id)).toEqual(expected);
+  expect(stored(id).filter(text => text !== "hello")).toEqual(expected);
+}, 25_000);
 
 test("Stop while a prompt is being saved keeps the prompt and asks the model nothing", async () => {
   const { id, client, say } = await opened();
