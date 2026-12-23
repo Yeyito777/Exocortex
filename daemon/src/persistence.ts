@@ -181,7 +181,7 @@ let stopDisplaySplitting: (() => void) | null = null;
 
 /** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
 export function startDisplaySplitting(): void {
-  if (backend !== "sqlite" || stopDisplaySplitting || store().nextUnsplit() === null) return;
+  if (backend !== "sqlite" || stopDisplaySplitting || !store().unsplitConversations().length) return;
   stopDisplaySplitting = splitStoredDisplay(store());
 }
 

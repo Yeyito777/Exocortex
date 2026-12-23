@@ -2860,12 +2860,12 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
-  /** The next conversation that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
-  nextUnsplit(): string | null {
+  /** Conversations that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
+  unsplitConversations(): string[] {
     return this.db.query<{ id: string }, []>(`
       SELECT p.conversation_id AS id FROM display_splits_pending p JOIN conversations c ON c.id=p.conversation_id
-      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC LIMIT 1
-    `).get()?.id ?? null;
+      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC
+    `).all().map(row => row.id);
   }
 
   unsplitEntries(id: string): number[] {
@@ -2920,8 +2920,8 @@ export class SqliteConversationStore implements ConversationRepository {
     }).immediate();
   }
 
-  finishSplitting(id: string): void {
-    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id=?").run(id);
+  finishSplitting(ids: readonly string[]): void {
+    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids));
   }
 
   /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */

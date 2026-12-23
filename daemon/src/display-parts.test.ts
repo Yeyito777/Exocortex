@@ -150,7 +150,7 @@ test("entries stored whole before v16 read the same before and after they are sp
   expect(await split()).toBe(true);
   expect(parts()).toBeGreaterThan(10);
   expect(store.unsplitEntries(conv.id)).toEqual([]);
-  expect(store.nextUnsplit()).toBeNull();
+  expect(store.unsplitConversations()).toEqual([]);
   check(conv, "split");
 
   store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 1, updatedAt: 1 });
@@ -187,9 +187,9 @@ test("splitting stopped at any point goes on from there, and what it left is nev
     check(conv, `stop ${stops}`);
     expect(ended).toBe(stops < 2 ? "stopped" : true);
     if (stops === 2) break;
-    expect(store.nextUnsplit()).toBe(conv.id);
+    expect(store.unsplitConversations()).toEqual([conv.id]);
   }
-  expect(store.nextUnsplit()).toBeNull();
+  expect(store.unsplitConversations()).toEqual([]);
   expect(store.unsplitEntries(conv.id)).toEqual([]);
   check(conv, "done");
 }, 15_000);

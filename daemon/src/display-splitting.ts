@@ -12,7 +12,7 @@ import type { SplitEntry, SqliteConversationStore } from "./sqlite-conversation-
 export type DisplaySplitRequest = { type: "start"; path: string } | { type: "answer"; stored: boolean };
 export type DisplaySplitEvent =
   | { type: "store"; id: string; index: number; split: { payloadHash: string; firstPart: number; parts: SplitEntry["parts"]; payload?: string } }
-  | { type: "finished"; id: string }
+  | { type: "finished"; ids: string[] }
   | { type: "done"; entries: number; failed: number; ms: number }
   | { type: "failed"; error: string };
 
@@ -44,7 +44,7 @@ export function splitStoredDisplay(store: SqliteConversationStore, onEnd: (done:
     let stored = true;
     try {
       if (data.type === "store") stored = store.storeSplitEntry(data.id, data.index, data.split);
-      else store.finishSplitting(data.id);
+      else store.finishSplitting(data.ids);
     } catch (error) { failed(error instanceof Error ? error.message : String(error)); return; }
     slowestMs = Math.max(slowestMs, performance.now() - at);
     if (running) post({ type: "answer", stored });
