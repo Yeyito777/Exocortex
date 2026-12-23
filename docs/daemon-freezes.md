@@ -45,8 +45,10 @@ To see the kernel function a live freeze sleeps in, run
 
 ## Priority and memory
 
-`scripts/setup/install-daemon.sh` gives the systemd unit `CPUWeight=1000` and
-`MemorySwapMax=0`. What agents run must not get either: shell commands and
+`scripts/setup/install-daemon.sh` gives the systemd unit `CPUWeight=10000` and
+`MemorySwapMax=0`. The daemon uses less than one CPU, but at a load of 100 on 12
+CPUs its main thread waited for one 4-5 times as long with a weight of 1000,
+which `scripts/dev/check` gives itself too. What agents run must not get either: shell commands and
 Claude Code run in transient units (`tools/shell-runner.ts`,
 `providers/anthropic/relay-client.ts`), and the Codex and Antigravity servers,
 whose models' commands are their own children, in scopes that end with the

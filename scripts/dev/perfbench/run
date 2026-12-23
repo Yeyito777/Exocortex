@@ -28,7 +28,7 @@ if [[ "${PROVIDER:-}" == claude ]]; then
   CLAUDE="$HERE/fake-claude"
   echo '{"version":2,"providers":{"anthropic":{"tokens":{"accessToken":"","refreshToken":null,"expiresAt":9007199254740991,"scopes":["claude-code"],"subscriptionType":"max","rateLimitTier":null},"profile":{"accountUuid":"org-bench","email":"bench@example.com","displayName":null,"organizationUuid":"org-bench","organizationName":null,"organizationType":"max","organizationRole":null,"workspaceRole":null},"updatedAt":"2026-01-01T00:00:00.000Z","source":"claude-code","cliVersion":"2.1.295"}}}' >"$ROOT/config/secrets/credentials.json"
 fi
-SCOPE=(); command -v systemd-run >/dev/null && SCOPE=(systemd-run --user --scope -q -p CPUWeight=1000)
+SCOPE=(); command -v systemd-run >/dev/null && SCOPE=(systemd-run --user --scope -q -p CPUWeight=10000)
 "${SCOPE[@]}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
   --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
   --bind "$ROOT" "$ROOT" --bind "$CACHE/results" "$CACHE/results" \
