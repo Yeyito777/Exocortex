@@ -1362,6 +1362,15 @@ async function orchestrateAdmittedAssistantTurn(
   /** Blocks that survived persistence on abort/error — sent to TUI so it can trim display. */
   let abortPersistedBlocks: import("./messages").Block[] | undefined;
   let outcome: AssistantTurnOutcome | undefined;
+  const turnIsCurrent = () => convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac);
+  /** Everything the turn left is stored before anyone is told that it ended: they may send the next prompt at once. */
+  const saveTurn = async () => {
+    if (!turnIsCurrent()) return;
+    convStore.markDirty(convId);
+    convStore.flush(convId);
+    // A refused save is kept in memory and tried again (conversations.ts).
+    await convStore.saved(convId).catch(() => {});
+  };
   let streamingSnapshotTimer: ReturnType<typeof setInterval> | null = null;
 
   // One provider turn session spans pre-turn compaction and every subsequent
@@ -2324,6 +2333,8 @@ async function orchestrateAdmittedAssistantTurn(
       conv.updatedAt = Date.now();
       // Only human input reorders the sidebar. Completion must leave automated
       // turns in place and preserve any manual reordering during the stream.
+      await saveTurn();
+      if (!turnIsCurrent()) return outcome;
 
       server.sendToSubscribers(convId, {
         type: "message_complete",
@@ -2538,13 +2549,7 @@ async function orchestrateAdmittedAssistantTurn(
     }
     stopStreamingSnapshotHeartbeat();
     unsubscribeConnectivity();
-    // Everything the turn left is stored before anyone is told that it ended.
-    if (convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac)) {
-      convStore.markDirty(convId);
-      convStore.flush(convId);
-      // A refused save is kept in memory and tried again (conversations.ts).
-      await convStore.saved(convId).catch(() => {});
-    }
+    await saveTurn();
     if (convStore.getActiveJob(convId) !== ac) {
       // Deleted mid-turn (see supersededAtAbort): the conversation's streaming
       // state, queue, job and notifications now belong to nobody or to a newer
