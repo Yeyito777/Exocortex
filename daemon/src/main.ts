@@ -34,6 +34,7 @@ import * as convStore from "./conversations";
 import { hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
+import { stopStoredReads } from "./stored-reads";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
 import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
 import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
@@ -264,6 +265,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_external_tools_stopped");
       convStore.flushAll();
       stopConversationLoader();
+      stopStoredReads();
       await stopConversationPersistence();
       profileMark("shutdown_persistence_closed");
       await server.stop();
