@@ -9,6 +9,7 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
  */
 
 import { log } from "./log";
+import { jobs } from "./freeze-monitor";
 import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
 import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
@@ -1794,7 +1795,7 @@ async function orchestrateAdmittedAssistantTurn(
 
   // ── Agent callbacks: stream events and live display state ─────────
 
-  const callbacks: AgentCallbacks = {
+  const callbacks: AgentCallbacks = jobs("turn", {
     onProviderActivity() {
       convStore.touchActivity(convId);
     },
@@ -2107,7 +2108,7 @@ async function orchestrateAdmittedAssistantTurn(
       }
       return performContextCompaction(messages, reason, projectedTokens);
     },
-  };
+  });
 
   // ── Tool executor wrapper ─────────────────────────────────────────
 

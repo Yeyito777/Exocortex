@@ -1,0 +1,31 @@
+# When the daemon freezes
+
+One thread answers every client, so whatever blocks it freezes everyone.
+`daemon/src/freeze-monitor.ts` is always on and logs each freeze of 250 ms or
+more to the daemon log:
+
+    perf: event_loop_lag {"lagMs":360,"freezes":[{"job":"command new_conversation","ms":360,
+      "running":11,"waitingForCpu":20,"blocked":329,"diskFaults":0,"parts":{"save chat":352}}],"jobs":{…}}
+
+- `running`: on a CPU. `waitingForCpu`: ready, but other programs had the CPUs.
+  `blocked`: asleep in the kernel, almost always a disk write or read; with
+  `diskFaults`, reading its own memory back from swap or the program from disk.
+  macOS reports only the whole process's CPU time and calls the rest blocked.
+- `job` is the named work the freeze was in and `parts` the named work inside
+  it. `after X` means none was named: the freeze came some time after X.
+- `jobs` is the time per job since the previous one-second tick.
+
+Name main-thread work that may be slow with `job("what it does", () => …)`; it
+costs 0.15 µs. Only its synchronous part counts, up to the first `await`.
+
+To see the kernel function a live freeze sleeps in, run
+`scripts/dev/stall-watch.py PID` beside it.
+
+## Priority and memory
+
+`scripts/setup/install-daemon.sh` gives the systemd unit `CPUWeight=1000` and
+`MemorySwapMax=0`. What agents run must not get either: shell commands and
+Claude Code run in transient units (`tools/shell-runner.ts`,
+`providers/anthropic/relay-client.ts`), and the Codex and Antigravity servers,
+whose models' commands are their own children, in scopes that end with the
+daemon (`outsideDaemonUnit`).
