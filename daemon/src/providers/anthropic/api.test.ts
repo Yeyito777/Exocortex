@@ -35,7 +35,7 @@ describe("resuming a pruned session", () => {
     rmSync(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE), { force: true });
   });
 
-  test("resumes the kept session its alias names, only once its own file is gone", () => {
+  test("resumes the kept session its alias names, only once its own file is gone", async () => {
     scratch = mkdtempSync(join(tmpdir(), "claude-alias-"));
     process.env.CLAUDE_CONFIG_DIR = scratch;
     const cwd = "/work/conversation";
@@ -45,12 +45,12 @@ describe("resuming a pruned session", () => {
     writeClaudeSessionAliases(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE), { old: "kept", gone: "missing" });
     writeFileSync(join(dir, "kept.jsonl"), "");
     const resume = (sessionId: string) => ({ sessionId, resumeAt: "u1", cwd });
-    expect(prunedSessionAlias(resume("old"), "main")).toBe("kept");
+    expect(await prunedSessionAlias(resume("old"), "main")).toBe("kept");
     // Its alias's file is gone too: nothing to resume from, as before.
-    expect(prunedSessionAlias(resume("gone"), "main")).toBeNull();
+    expect(await prunedSessionAlias(resume("gone"), "main")).toBeNull();
     // Still on disk: resumed as recorded.
     writeFileSync(join(dir, "old.jsonl"), "");
-    expect(prunedSessionAlias(resume("old"), "main")).toBeNull();
+    expect(await prunedSessionAlias(resume("old"), "main")).toBeNull();
   });
 });
 

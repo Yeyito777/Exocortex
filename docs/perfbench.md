@@ -19,6 +19,7 @@ runs side by side.
   (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
   duration (LABEL.strace; times are longer than normal under strace).
+- `PRELOAD=file.ts` loads a script into the daemon first, e.g. to count calls.
 - `IOSTORM=1` writes and syncs files beside the daemon for the whole run, the
   condition that froze the live one (Dec 23 2026). It slows every process that
   saves to the same disk, so keep it to short groups.

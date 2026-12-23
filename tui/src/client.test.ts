@@ -846,7 +846,7 @@ describe("DaemonClient reconnect behavior", () => {
     const reqId = client.unwindConversation("conv-1", 2, 1234);
 
     const result = await connecting;
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    for (let waited = 0; !received.join("").includes("unwind_conversation") && waited < 5_000; waited += 5) await Bun.sleep(5);
     client.disconnect();
 
     expect(result.replayedCommands).toHaveLength(1);

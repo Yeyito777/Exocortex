@@ -12,6 +12,7 @@
  * push keeps the written files (and any local commit) and is reported.
  */
 
+import { job } from "./freeze-monitor";
 import { existsSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "fs";
 import { basename, dirname, join, relative } from "path";
 import type { ToolInstructionsCommit, ToolInstructionsEdit } from "@exocortex/shared/protocol";
@@ -168,7 +169,7 @@ async function git(cwd: string, args: string[], timeoutMs = GIT_LOCAL_TIMEOUT_MS
     GIT_TERMINAL_PROMPT: "0",
     GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? "ssh -o BatchMode=yes",
   };
-  const child = Bun.spawn(["git", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  const child = job("start git", () => Bun.spawn(["git", ...args], { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
   const timer = setTimeout(() => child.kill("SIGKILL"), timeoutMs);
   try {
     const [stdout, stderr, code] = await Promise.all([

@@ -2,11 +2,12 @@
  * System prompt builders for exocortexd.
  */
 
-import { copyFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "fs";
+import { copyFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { buildToolSystemHints } from "./tools/registry";
 import type { ProviderId } from "./messages";
 import { getExternalToolHints } from "./external-tools";
+import { forgetKeptFile, readKeptFile } from "@exocortex/shared/kept-files";
 import { configDir } from "@exocortex/shared/paths";
 
 /**
@@ -19,60 +20,35 @@ import { configDir } from "@exocortex/shared/paths";
  */
 interface InstructionsFile {
   name: string;
+  /** As last read. */
   text: string;
-  /** The file's mtime and size when it was last read; a different one means it was edited. */
-  stamp: string | null;
 }
 
-const baseFile: InstructionsFile = { name: "system.base.md", text: "", stamp: null };
-const personalFile: InstructionsFile = { name: "system.md", text: "", stamp: null };
+const baseFile: InstructionsFile = { name: "system.base.md", text: "" };
+const personalFile: InstructionsFile = { name: "system.md", text: "" };
 
 function instructionsPath(file: InstructionsFile): string {
   return join(configDir(), file.name);
 }
 
-function fileStamp(file: InstructionsFile): string | null {
-  try {
-    const stat = statSync(instructionsPath(file));
-    return `${stat.mtimeMs}:${stat.size}`;
-  } catch {
-    return null;
-  }
-}
-
+/** The file as it is on disk now. */
 function readInstructionsFile(file: InstructionsFile): string {
-  try {
-    return readFileSync(instructionsPath(file), "utf8").trim();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
-    throw error;
-  }
+  forgetKeptFile(instructionsPath(file));
+  return (readKeptFile(instructionsPath(file)) ?? "").trim();
 }
-
-function loadInstructionsFile(file: InstructionsFile): void {
-  file.stamp = fileStamp(file);
-  try {
-    file.text = readInstructionsFile(file);
-  } catch {
-    file.text = "";
-  }
-}
-loadInstructionsFile(baseFile);
-loadInstructionsFile(personalFile);
 
 /** A file's text, re-read when it has been edited. A read error keeps the last one. */
 function currentText(file: InstructionsFile): string {
-  const stamp = fileStamp(file);
-  if (stamp !== file.stamp) {
-    try {
-      file.text = readInstructionsFile(file);
-      file.stamp = stamp;
-    } catch {
-      // Keep the last good instructions.
-    }
+  try {
+    file.text = (readKeptFile(instructionsPath(file)) ?? "").trim();
+  } catch {
+    // Keep the last good instructions.
   }
   return file.text;
 }
+// Read at start too: a file that becomes unreadable later leaves these.
+currentText(baseFile);
+currentText(personalFile);
 
 /** The tracked upstream base (config/system.base.md). */
 export function getBaseInstructions(): string {
@@ -91,11 +67,7 @@ export function getGlobalInstructions(): string {
 
 /** Reload this install's instructions before a compare-and-set operation. */
 export function reloadUserAddendum(): string {
-  const stamp = fileStamp(personalFile);
-  const text = readInstructionsFile(personalFile);
-  personalFile.text = text;
-  personalFile.stamp = stamp;
-  return personalFile.text;
+  return personalFile.text = readInstructionsFile(personalFile);
 }
 
 function writeInstructionsFile(file: InstructionsFile, normalized: string): void {
@@ -104,8 +76,8 @@ function writeInstructionsFile(file: InstructionsFile, normalized: string): void
   try {
     writeFileSync(tmp, normalized ? `${normalized}\n` : "", { mode: 0o644 });
     renameSync(tmp, path);
+    forgetKeptFile(path);
     file.text = normalized;
-    file.stamp = fileStamp(file);
   } finally {
     rmSync(tmp, { force: true });
   }

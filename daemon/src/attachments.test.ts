@@ -213,18 +213,18 @@ describe("previews", () => {
     const request = { format: "png" as const, width: 120, height: 120, purpose: "thumbnail" as const };
     expect(cachedImagePreview(ref.id, request)).toBeNull();
     const rendered = await renderImagePreview(ref.id, { bytes: readFileSync(stored.path), mediaType: stored.mediaType }, request);
-    attachmentsInternalsForTest.forgetPreviewMemory();
+    await attachmentsInternalsForTest.forgetPreviewMemory();
     const cached = cachedImagePreview(ref.id, request);
     expect(cached).toMatchObject({ format: "png", width: rendered.width, height: rendered.height });
     expect(cached!.data.equals(rendered.data)).toBe(true);
     // Another size is another preview.
     expect(cachedImagePreview(ref.id, { ...request, width: 121 })).toBeNull();
     // Nothing is decoded again: unreadable source bytes still get the cached preview.
-    attachmentsInternalsForTest.forgetPreviewMemory();
+    await attachmentsInternalsForTest.forgetPreviewMemory();
     const again = await renderImagePreview(ref.id, { bytes: Buffer.alloc(0), mediaType: "image/png" }, request);
     expect(again.data.equals(rendered.data)).toBe(true);
     const rgba = await renderImagePreview(ref.id, { bytes: readFileSync(stored.path), mediaType: stored.mediaType }, { format: "rgba", width: 8, height: 4 });
-    attachmentsInternalsForTest.forgetPreviewMemory();
+    await attachmentsInternalsForTest.forgetPreviewMemory();
     expect(cachedImagePreview(ref.id, { format: "rgba", width: 8, height: 4 })!.data.equals(rgba.data)).toBe(true);
   });
 
@@ -254,7 +254,7 @@ describe("previews", () => {
     expect(sniffImage(resized.data)).toEqual({ mediaType: "image/jpeg", width: 20, height: 10 });
     // Kept apart from the PNG of the same box, also on disk after a restart.
     expect((await renderImagePreview(ref.id, source, { format: "png", width: 20, height: 20 })).format).toBe("png");
-    attachmentsInternalsForTest.forgetPreviewMemory();
+    await attachmentsInternalsForTest.forgetPreviewMemory();
     expect(cachedImagePreview(ref.id, { format: "png", width: 20, height: 20, jpeg: true })?.format).toBe("jpeg");
     expect(cachedImagePreview(ref.id, { format: "png", width: 20, height: 20 })?.format).toBe("png");
     // Thumbnails and PNG sources ignore it.

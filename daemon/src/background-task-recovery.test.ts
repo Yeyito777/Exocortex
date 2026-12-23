@@ -251,4 +251,45 @@ describe("background task restart recovery", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   });
+
+  test("the timer delivers a task that finished elsewhere once, and lets go of a record someone else removed", async () => {
+    if (process.platform !== "linux") return;
+    const directory = mkdtempSync(join(tmpdir(), `exocortex-background-poll-${process.pid}-`));
+    const task = (name: string): PersistedBackgroundTask => ({
+      version: 1, state: "running", taskId: `bash:1:${name}`, ownerConversationId: "poll-owner", toolName: "bash", title: name,
+      startedAt: 100, backgroundedAt: 110, originDaemonPid: process.pid + 1,
+      runnerPid: process.pid, runnerStartTime: readProcessStartTime(process.pid), pid: process.pid, processStartTime: readProcessStartTime(process.pid),
+      outputPath: join(directory, "output"), cwd: directory,
+    });
+    const path = (name: string) => backgroundTaskRecordPath(task(name).taskId, directory);
+    for (const name of ["done", "gone"]) writeBackgroundTaskRecord(path(name), task(name));
+    const completions: BackgroundTaskCompletion[] = [];
+    const recovery = new BackgroundTaskRecovery({ onConversationChanged: () => {}, onComplete: (_convId, completion) => completions.push(completion) },
+      { directory, daemonPid: process.pid, pollMs: 5, hasConversation: () => true, hasDeliveredCompletion: () => false });
+    const scan = recovery.scan.bind(recovery);
+    let scans = 0;
+    recovery.scan = () => { scans++; scan(); };
+    const running = () => listActiveConversationTasks("poll-owner").map(active => active.title).sort();
+    const until = async (done: () => boolean) => { for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+    try {
+      expect(recovery.start()).toBe(2);
+      recovery.enableCompletionDelivery();
+      const before = scans;
+      await Bun.sleep(60);
+      expect(scans).toBe(before); // both still run: the timer only looked
+
+      rmSync(path("gone"));
+      await until(() => running().length === 1);
+      expect(running()).toEqual(["done"]);
+
+      writeBackgroundTaskRecord(path("done"), { ...task("done"), state: "completed", completion: { endedAt: Date.now(), exitCode: 0, signal: null, byteTruncated: false } });
+      await until(() => running().length === 0);
+      await Bun.sleep(30);
+      expect(completions).toMatchObject([{ taskId: "bash:1:done", exitCode: 0 }]);
+      expect(existsSync(path("done"))).toBe(false);
+    } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });

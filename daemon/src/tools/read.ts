@@ -6,6 +6,7 @@
  * Supports offset/limit for partial reads.
  */
 
+import { job } from "../freeze-monitor";
 import { isAbsolute, resolve } from "node:path";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
 import { cap, getString, getNumber, safeSlice, summarizeParams } from "./util";
@@ -68,10 +69,10 @@ async function compressImage(
     for (const quality of COMPRESSION_QUALITIES) {
       let proc: ReturnType<typeof Bun.spawn>;
       try {
-        proc = Bun.spawn(
+        proc = job("start magick", () => Bun.spawn(
           ["magick", `${filePath}[0]`, "-auto-orient", "-resize", `${MAX_DIMENSION_PX}x${MAX_DIMENSION_PX}>`, "-quality", quality.toString(), tmpOut],
           { stdout: "pipe", stderr: "pipe" },
-        );
+        ));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { error: `Error: ImageMagick is required to validate/convert this image before sending it to the provider: ${msg}` };
@@ -126,7 +127,7 @@ async function compressImage(
 async function validateImageReadable(filePath: string): Promise<{ ok: true } | { ok: false; error: string }> {
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(["magick", filePath, "null:"], { stdout: "pipe", stderr: "pipe" });
+    proc = job("start magick", () => Bun.spawn(["magick", filePath, "null:"], { stdout: "pipe", stderr: "pipe" }));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: `ImageMagick is required to validate this image before sending it to the provider: ${msg}` };
@@ -140,10 +141,10 @@ async function validateImageReadable(filePath: string): Promise<{ ok: true } | {
 /** Use ImageMagick `identify` to get image dimensions. Returns null on failure. */
 async function getImageDimensions(filePath: string): Promise<{ width: number; height: number } | null> {
   try {
-    const proc = Bun.spawn(
+    const proc = job("start magick", () => Bun.spawn(
       ["magick", "identify", "-format", "%w %h", filePath],
       { stdout: "pipe", stderr: "pipe" },
-    );
+    ));
     const stdout = await new Response(proc.stdout).text();
     const exitCode = await proc.exited;
     if (exitCode !== 0) return null;

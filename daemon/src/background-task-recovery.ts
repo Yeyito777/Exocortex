@@ -3,8 +3,10 @@ import {
   backgroundTasksDir,
   isBackgroundTaskNotificationSuppressed,
   listBackgroundTaskRecordPaths,
+  listBackgroundTaskRecordPathsAsync,
   processIdentityMatches,
   readBackgroundTaskRecord,
+  readBackgroundTaskRecordAsync,
   removeBackgroundTaskRecord,
   suppressBackgroundTaskNotification,
   writeBackgroundTaskRecord,
@@ -46,7 +48,7 @@ function runnerVerified(record: PersistedBackgroundTask): boolean {
   if (process.platform === "linux") return true;
   // Only Linux records a start time to match.
   try {
-    return Bun.spawnSync(["ps", "-p", String(record.runnerPid), "-o", "command="]).stdout.toString().includes("bash-runner");
+    return job("start and wait for ps", () => Bun.spawnSync(["ps", "-p", String(record.runnerPid), "-o", "command="])).stdout.toString().includes("bash-runner");
   } catch {
     return false;
   }
@@ -76,6 +78,7 @@ export class BackgroundTaskRecovery {
   private timer: ReturnType<typeof setInterval> | null = null;
   private deliveryEnabled = false;
   private scanning = false;
+  private looking = false;
 
   constructor(
     private readonly callbacks: BackgroundTaskRecoveryCallbacks,
@@ -99,7 +102,7 @@ export class BackgroundTaskRecovery {
   start(): number {
     this.scan();
     if (!this.timer) {
-      this.timer = setInterval(() => job("background task scan", () => this.scan()), this.pollMs);
+      this.timer = setInterval(() => void this.poll(), this.pollMs);
       this.timer.unref?.();
     }
     return this.adopted.size;
@@ -113,6 +116,37 @@ export class BackgroundTaskRecovery {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+  }
+
+  /** Look at the records without the main thread waiting for the disk, and scan only when one needs something done. */
+  private async poll(): Promise<void> {
+    if (this.looking) return;
+    this.looking = true;
+    try {
+      const paths = await listBackgroundTaskRecordPathsAsync(this.directory);
+      const records = await Promise.all(paths.map(readBackgroundTaskRecordAsync));
+      const settled = paths.every((path, i) => records[i] && this.nothingToDo(path, records[i]))
+        && [...this.adopted.keys()].every(path => paths.includes(path));
+      if (this.timer && !settled) job("background task scan", () => this.scan());
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  private nothingToDo(recordPath: string, record: PersistedBackgroundTask): boolean {
+    if (this.leftToRunner(record)) return true;
+    if (record.state === "completed") return !this.deliveryEnabled && !this.adopted.has(recordPath);
+    return this.adopted.has(recordPath) && this.hasConversation(record.ownerConversationId)
+      && processIdentityMatches(record.runnerPid, record.runnerStartTime);
+  }
+
+  /**
+   * The originating daemon still has the runner's live IPC channel and owns its
+   * normal completion callback. Adoption starts only after PID generation changes.
+   */
+  private leftToRunner(record: PersistedBackgroundTask): boolean {
+    return record.originDaemonPid === this.daemonPid
+      && (record.state === "running" || Date.now() - (record.completion?.endedAt ?? Date.now()) < CURRENT_DAEMON_COMPLETION_GRACE_MS);
   }
 
   scan(): void {
@@ -129,14 +163,7 @@ export class BackgroundTaskRecovery {
           continue;
         }
 
-        // The originating daemon still has the runner's live IPC channel and
-        // owns its normal completion callback. Adoption starts only after PID
-        // generation changes.
-        if (record.originDaemonPid === this.daemonPid) {
-          if (record.state === "running") continue;
-          const endedAt = record.completion?.endedAt ?? Date.now();
-          if (Date.now() - endedAt < CURRENT_DAEMON_COMPLETION_GRACE_MS) continue;
-        }
+        if (this.leftToRunner(record)) continue;
 
         if (!this.hasConversation(record.ownerConversationId)) {
           this.stopOrphan(recordPath, record);

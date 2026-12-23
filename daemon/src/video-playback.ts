@@ -11,6 +11,7 @@
  * daemon socket, an SSH proxy, the client's PTY.
  */
 
+import { job } from "./freeze-monitor";
 import type { Subprocess } from "bun";
 import type { ConnectedClient } from "./server";
 import type { Event, VideoControlCommand, VideoPlayCommand } from "./protocol";
@@ -42,7 +43,7 @@ export function stPlayPath(): { path: string | null; reason: string; linkRate?: 
   let key = path;
   try { key = `${path}:${statSync(path).mtimeMs}`; } catch { /* checked below */ }
   if (stPlayChecked?.key === key) return { path, reason: "", linkRate: stPlayChecked.linkRate };
-  const help = Bun.spawnSync([path, "--help"], { stdout: "pipe", stderr: "pipe", timeout: 5_000 });
+  const help = job("start and wait for st-play", () => Bun.spawnSync([path, "--help"], { stdout: "pipe", stderr: "pipe", timeout: 5_000 }));
   const text = help.stdout.toString();
   if (!text.includes("--pipe")) return { path: null, reason: `${path} is too old to play in Exocortex (no --pipe): update st` };
   stPlayChecked = { key, linkRate: text.includes("--link-rate") };
@@ -141,7 +142,7 @@ export class VideoPlayback {
     ];
     let proc: Subprocess<"pipe", "pipe", "pipe">;
     try {
-      proc = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      proc = job("start st-play", () => Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
     } catch (error) {
       return fail(`could not start st-play: ${error instanceof Error ? error.message : String(error)}`);
     }

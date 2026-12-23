@@ -25,6 +25,13 @@ The database is written in a worker
 Where the main thread still waits for it, the job is `save: X` (a write that
 blocks) or `wait for save: X` (a read behind one).
 
+Starting a process stops the thread that starts it until the program is loaded
+from disk (Bun uses `vfork`), so every start is a job too: `start git`.
+
+File calls: use `fs/promises` on the turn path and in timers. Small files read
+many times a turn (config.json, the instructions, tool texts) go through
+`shared/src/kept-files.ts`, which keeps them in memory while they are unchanged.
+
 To see the kernel function a live freeze sleeps in, run
 `scripts/dev/stall-watch.py PID` beside it.
 

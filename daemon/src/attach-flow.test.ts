@@ -135,7 +135,7 @@ describe("get_image", () => {
     expect(sent[0]).toMatchObject({ type: "image_data", reqId: "t1", width: 120, height: 60 });
     // Gone from the store (and from memory, as after a restart): the rendered thumbnail still answers.
     rmSync(findStoredImage(imageId)!.path);
-    attachmentsInternalsForTest.forgetPreviewMemory();
+    await attachmentsInternalsForTest.forgetPreviewMemory();
     await handle({} as never, { ...request, reqId: "t2" });
     expect(sent[1]).toMatchObject({ type: "image_data", reqId: "t2", width: 120, height: 60, base64: sent[0].base64 });
     await handle({} as never, { ...request, reqId: "t3", width: 100 });

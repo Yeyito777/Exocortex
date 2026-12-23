@@ -10,6 +10,7 @@
  * Commands run with argv only, never a shell, and the name is validated first.
  */
 
+import { job } from "./freeze-monitor";
 import { execFile } from "node:child_process";
 import { constants } from "node:os";
 
@@ -43,14 +44,14 @@ export type SystemdCommandRunner = (command: "systemctl" | "journalctl", args: s
 
 function execRunner(command: "systemctl" | "journalctl", args: string[]): Promise<CommandOutput> {
   return new Promise((resolve, reject) => {
-    execFile(command, args, { timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" }, (error, stdout, stderr) => {
+    job(`start ${command}`, () => execFile(command, args, { timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" }, (error, stdout, stderr) => {
       const err = error as (NodeJS.ErrnoException & { code?: unknown }) | null;
       if (err && typeof err.code === "string") {
         reject(new Error(err.code === "ENOENT" ? `${command} is not installed; unit waits need systemd.` : `${command} failed: ${err.message}`));
         return;
       }
       resolve({ stdout, stderr, code: err ? (typeof err.code === "number" ? err.code : 1) : 0 });
-    });
+    }));
   });
 }
 

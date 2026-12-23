@@ -13,8 +13,8 @@
  * the wording must; every tool also gets {{repoRoot}}.
  */
 
-import { readFileSync, statSync } from "fs";
 import { join } from "path";
+import { forgetKeptFile, readKeptFile } from "@exocortex/shared/kept-files";
 import { repoRoot } from "@exocortex/shared/paths";
 import type { ProviderId } from "../messages";
 
@@ -49,9 +49,7 @@ export function toolTextPath(tool: string, kind: ToolTextKind): string {
 }
 
 interface CachedText {
-  mtimeMs: number;
-  ctimeMs: number;
-  size: number;
+  stored: string;
   text: string;
 }
 
@@ -59,29 +57,25 @@ const cache = new Map<string, CachedText>();
 
 /** A file as stored: its text without trailing newlines, "" when missing. Re-read when it changes. */
 export function readToolTextFile(path: string): string {
-  let stat;
-  try {
-    stat = statSync(path);
-  } catch {
+  const cached = cache.get(path);
+  let stored: string | null;
+  try { stored = readKeptFile(path); } catch { return cached?.text ?? ""; }
+  if (stored === null) {
     cache.delete(path);
     return "";
   }
-  const cached = cache.get(path);
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs && cached.size === stat.size) return cached.text;
-  let text: string;
-  try {
-    text = readFileSync(path, "utf-8").replace(/\n+$/, "");
-  } catch {
-    return cached?.text ?? "";
-  }
-  cache.set(path, { mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, size: stat.size, text });
+  if (cached?.stored === stored) return cached.text;
+  const text = stored.replace(/\n+$/, "");
+  cache.set(path, { stored, text });
   return text;
 }
 
 /** Forget a file's cached text (after writing it). */
 export function invalidateToolText(path?: string): void {
-  if (path) cache.delete(path);
-  else cache.clear();
+  for (const each of path ? [path] : [...cache.keys()]) {
+    cache.delete(each);
+    forgetKeptFile(each);
+  }
 }
 
 /** The placeholder token for a value name. */

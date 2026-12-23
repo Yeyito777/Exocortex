@@ -8,7 +8,7 @@ import { migrateLegacyDaybreak } from "./daybreak";
  * fallback only when config.json is absent.
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { mkdirSync, writeFileSync } from "fs";
 import { homedir } from "os";
 import { isAbsolute, join, resolve } from "path";
 import {
@@ -20,6 +20,7 @@ import {
   type ModelId,
   type ProviderId,
 } from "./messages";
+import { forgetKeptFile, readKeptFile } from "./kept-files";
 import { agentCwdDir, configDir, repoRoot } from "./paths";
 
 export type SafetyDenylistEntry = string | {
@@ -514,12 +515,15 @@ function normalizeModelId(value: unknown): ModelId | null {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : null;
 }
 
-function parseJsonObject(path: string): Record<string, unknown> | null {
+/** null when there is no such file; an empty object when it cannot be read or is not one. */
+function readJsonObject(path: string): Record<string, unknown> | null {
   try {
-    const data = JSON.parse(readFileSync(path, "utf8"));
-    return isObject(data) ? data : null;
+    const text = readKeptFile(path);
+    if (text === null) return null;
+    const data = JSON.parse(text);
+    return isObject(data) ? data : {};
   } catch {
-    return null;
+    return {};
   }
 }
 
@@ -528,17 +532,14 @@ function parseJsonObject(path: string): Record<string, unknown> | null {
  * config/theme.json for the theme only.
  */
 export function readExocortexConfig(): ExocortexConfig {
-  const main = exocortexConfigPath();
-  if (existsSync(main)) {
-    const data = parseJsonObject(main);
-    return data ? { ...data } as ExocortexConfig : {};
-  }
+  const main = readJsonObject(exocortexConfigPath());
+  if (main) return main as ExocortexConfig;
 
   const defaultConfig = defaultExocortexConfig();
 
   // Legacy migration: old installs used config/theme.json. If present, carry
   // that theme into the generated config; otherwise default to whale.
-  const legacyTheme = parseJsonObject(legacyThemeConfigPath());
+  const legacyTheme = readJsonObject(legacyThemeConfigPath());
   if (legacyTheme && typeof legacyTheme.theme === "string") {
     defaultConfig.theme = legacyTheme.theme;
   }
@@ -556,10 +557,12 @@ export function readExocortexConfig(): ExocortexConfig {
 export function writeExocortexConfig(config: ExocortexConfig): void {
   mkdirSync(configDir(), { recursive: true });
   writeFileSync(exocortexConfigPath(), JSON.stringify(config, null, 2) + "\n");
+  forgetKeptFile(exocortexConfigPath());
 }
 
 /** Read-modify-write helper that preserves unknown config keys. */
 export function updateExocortexConfig(mutator: (config: ExocortexConfig) => ExocortexConfig | void): ExocortexConfig {
+  forgetKeptFile(exocortexConfigPath());
   const config = readExocortexConfig();
   const replacement = mutator(config);
   const next = replacement ?? config;
