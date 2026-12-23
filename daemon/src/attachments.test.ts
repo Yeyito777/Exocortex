@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,9 @@ import {
   storeImageFile,
   validatePreviewRequest,
 } from "./attachments";
+
+// Encoding screenshot-sized images takes seconds of CPU on a busy machine.
+setDefaultTimeout(30_000);
 
 let dir: string;
 
@@ -35,7 +38,7 @@ beforeAll(() => {
   // Many colours, like a downscaled screenshot. (plasma:fractal took 0.6 s of
   // CPU, most of this hook, and timed it out under load.)
   magick(["-size", "600x300", "gradient:red-blue", "-swirl", "90", join(dir, "busy.png")]);
-}, 20_000);
+});
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
