@@ -27,6 +27,7 @@ import { ensureAppSandboxTempDir } from "../../app-workspaces";
 import { claudeSdks, loadClaudeSdks } from "./sdk";
 import { classifyNetworkFailure } from "../errors";
 import { createAbortError } from "../../abort";
+import { job } from "../../freeze-monitor";
 import { log } from "../../log";
 import type { ApiMessage, EffortLevel, ModelId } from "../../messages";
 import type { StreamCallbacks, StreamOptions, StreamResult } from "../types";
@@ -362,7 +363,7 @@ export async function streamMessage(
   const { signal } = options;
   const cwd = options.workingDirectory ?? process.cwd();
   const agentTurn = isAgentTurn(options);
-  const plan = agentTurn ? planClaudePrompt(messages, cwd) : null;
+  const plan = agentTurn ? job("plan Claude prompt", () => planClaudePrompt(messages, cwd)) : null;
   const convId = agentTurn ? options.tracking?.conversationId : undefined;
   const live = convId ? getClaudeCodeSession(convId) : undefined;
 

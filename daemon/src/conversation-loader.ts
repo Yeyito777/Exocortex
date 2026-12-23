@@ -1,6 +1,7 @@
 import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 import { existsSync } from "node:fs";
 import { performanceProfilingEnabled } from "@exocortex/shared/config";
+import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
 import type { ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
@@ -46,13 +47,13 @@ function getWorker(lane: number): Worker {
   const entry = existsSync(source) ? source : new URL("./conversation-load-worker.js", import.meta.url);
   const current = new Worker(entry.href, { type: "module" });
   (current as Worker & { unref?: () => void }).unref?.();
-  current.onmessage = (event: MessageEvent<ConversationLoadResponse>) => {
+  current.onmessage = (event: MessageEvent<ConversationLoadResponse>) => job("receive loaded chat", () => {
     const request = pending.get(event.data.requestId);
     if (!request || request.lane !== lane || workers[lane] !== current) return;
     pending.delete(event.data.requestId); clearTimeout(request.timer);
     if (event.data.error) request.reject(new Error(event.data.error));
     else request.resolve(event.data);
-  };
+  });
   current.onerror = event => {
     if (workers[lane] === current) stopLane(lane, `Conversation loader failed: ${event.message}`);
   };
