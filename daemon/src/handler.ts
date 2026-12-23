@@ -135,6 +135,7 @@ import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sidebarStateChanges, type SidebarState } from "./sidebar-changes";
 import {
   buildExternalNotificationEnvelope,
+  externalNotificationsSaved,
   hasExternalNotificationReceipt,
   listExternalNotificationSources,
   listExternalNotificationSubscriptions,
@@ -3110,7 +3111,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           });
           try {
             if (subscription.delivery === "soft") {
-              const queued = enqueueExternalNotificationSoftWake(subscription, {
+              const queued = await enqueueExternalNotificationSoftWake(subscription, {
                 eventId,
                 text,
                 ...(cmd.data !== undefined ? { data: cmd.data } : {}),
@@ -3160,6 +3161,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        // The publisher does not send these again. What was delivered stays so if the note of it cannot be saved.
+        await externalNotificationsSaved().catch(() => {});
         server.sendTo(client, {
           type: "external_notification_publish_result",
           reqId: cmd.reqId,
