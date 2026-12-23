@@ -12,6 +12,7 @@
  * the token instead of its stored login, until Anthropic refuses it.
  */
 
+import { job } from "../freeze-monitor";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -118,7 +119,7 @@ export function readClaudeCodeOAuth(account = MAIN_ACCOUNT_ID): ClaudeOAuth | nu
   }
   if (process.platform === "darwin") {
     try {
-      const result = Bun.spawnSync(["security", "find-generic-password", "-s", keychainService(account, configDir), "-w"], { stdout: "pipe", stderr: "ignore" });
+      const result = job("start and wait for security", () => Bun.spawnSync(["security", "find-generic-password", "-s", keychainService(account, configDir), "-w"], { stdout: "pipe", stderr: "ignore" }));
       if (result.exitCode === 0) return parseClaudeCredentials(result.stdout.toString());
     } catch {
       // No keychain item.

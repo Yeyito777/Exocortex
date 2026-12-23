@@ -13,9 +13,12 @@
  * cache (`attachments/previews/`), so a daemon restart does not redo them.
  */
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, copyFileSync } from "node:fs";
+import { runCommand } from "./commands";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
+import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
+import { job } from "./freeze-monitor";
 import type { ImageMediaType, ImageRef, VideoRef } from "./messages";
 import { imageIdForBytes, sniffImage } from "@exocortex/shared/image-sniff";
 
@@ -73,28 +76,13 @@ async function withMagickSlot<T>(fn: () => Promise<T>): Promise<T> {
 /** Run `magick <args>` with `input` on stdin; resolves with stdout. */
 export function runMagick(args: string[], input: Uint8Array): Promise<Buffer> {
   return withMagickSlot(async () => {
-    let proc: ReturnType<typeof Bun.spawn>;
-    try {
-      // One thread: more save no time on images this size, and wait for each other on a busy machine.
-      proc = Bun.spawn(["magick", ...args], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env: { ...process.env, MAGICK_THREAD_LIMIT: "1" } });
-    } catch (error) {
+    // One thread: more save no time on images this size, and wait for each other on a busy machine.
+    const env = { ...process.env, MAGICK_THREAD_LIMIT: "1" };
+    const result = await runCommand(["magick", ...args], { env, stdin: input, timeoutMs: MAGICK_TIMEOUT_MS, killSignal: "SIGKILL" }).catch(error => {
       throw new Error(`ImageMagick is required to process images: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const timer = setTimeout(() => proc.kill("SIGKILL"), MAGICK_TIMEOUT_MS);
-    try {
-      const stdin = proc.stdin as import("bun").FileSink;
-      stdin.write(input);
-      await stdin.end();
-      const [stdout, stderr, exitCode] = await Promise.all([
-        new Response(proc.stdout as ReadableStream<Uint8Array>).arrayBuffer(),
-        new Response(proc.stderr as ReadableStream<Uint8Array>).text(),
-        proc.exited,
-      ]);
-      if (exitCode !== 0) throw new Error(stderr.trim().split("\n")[0] || `ImageMagick exited with code ${exitCode}`);
-      return Buffer.from(stdout);
-    } finally {
-      clearTimeout(timer);
-    }
+    });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim().split("\n")[0] || `ImageMagick exited with code ${result.exitCode}`);
+    return result.stdout;
   });
 }
 
@@ -163,8 +151,10 @@ export function putImageBytes(bytes: Buffer, mediaType: ImageMediaType): string 
   if (!existsSync(path)) {
     mkdirSync(attachmentsDir(), { recursive: true, mode: 0o700 });
     const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(temp, bytes, { mode: 0o600 });
-    renameSync(temp, path);
+    job("store image", () => {
+      writeFileSync(temp, bytes, { mode: 0o600 });
+      renameSync(temp, path);
+    });
   }
   return id;
 }
@@ -174,13 +164,13 @@ export function putImageBytes(bytes: Buffer, mediaType: ImageMediaType): string 
  * stored size bounds are downscaled (PNG stays PNG, others become JPEG).
  */
 export async function storeImageFile(path: string, name = basename(path)): Promise<ImageRef> {
-  const stat = statSync(path);
-  if (!stat.isFile()) throw new Error("not a regular file");
-  if (stat.size === 0) throw new Error("file is empty");
-  if (stat.size > MAX_ATTACH_INPUT_BYTES) {
-    throw new Error(`file is ${(stat.size / 1024 / 1024).toFixed(1)} MB; the limit is ${MAX_ATTACH_INPUT_BYTES / 1024 / 1024} MB`);
+  const file = await stat(path);
+  if (!file.isFile()) throw new Error("not a regular file");
+  if (file.size === 0) throw new Error("file is empty");
+  if (file.size > MAX_ATTACH_INPUT_BYTES) {
+    throw new Error(`file is ${(file.size / 1024 / 1024).toFixed(1)} MB; the limit is ${MAX_ATTACH_INPUT_BYTES / 1024 / 1024} MB`);
   }
-  let bytes: Buffer = readFileSync(path);
+  let bytes: Buffer = await readFile(path);
   let sniffed = sniffImage(bytes);
   if (!sniffed) throw new Error("not a PNG, JPEG, GIF, or WebP image");
 
@@ -266,6 +256,8 @@ export interface ImagePreview {
 const previewCache = new Map<string, ImagePreview>();
 let previewCacheBytes = 0;
 let previewDiskWrites = 0;
+/** One at a time. */
+let previewWrites: Promise<void> = Promise.resolve();
 
 function previewKey(id: string, request: ImagePreviewRequest): string {
   // "-thumb2": thumbnails cached before were transparent for grey images (PaletteAlpha).
@@ -316,9 +308,9 @@ function readPreviewFromDisk(key: string, request: ImagePreviewRequest): ImagePr
   const path = previewDiskPath(key);
   let data: Buffer;
   try {
-    data = readFileSync(path);
+    data = job("read image preview", () => readFileSync(path));
     const now = new Date();
-    utimesSync(path, now, now);
+    void utimes(path, now, now).catch(() => {});
   } catch {
     return null;
   }
@@ -332,37 +324,35 @@ function readPreviewFromDisk(key: string, request: ImagePreviewRequest): ImagePr
   return sniffed?.mediaType === "image/png" ? { format: "png", width: sniffed.width, height: sniffed.height, data } : null;
 }
 
-function writePreviewToDisk(key: string, preview: ImagePreview): void {
+async function writePreviewToDisk(key: string, preview: ImagePreview): Promise<void> {
   try {
-    mkdirSync(previewDiskDir(), { recursive: true, mode: 0o700 });
+    await mkdir(previewDiskDir(), { recursive: true, mode: 0o700 });
     const path = previewDiskPath(key);
-    const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(temp, preview.data, { mode: 0o600 });
-    renameSync(temp, path);
-    if (++previewDiskWrites % PREVIEW_DISK_PRUNE_EVERY === 1) prunePreviewDisk();
+    const nth = ++previewDiskWrites;
+    const temp = `${path}.${process.pid}.${nth}.tmp`;
+    await writeFile(temp, preview.data, { mode: 0o600 });
+    await rename(temp, path);
+    if (nth % PREVIEW_DISK_PRUNE_EVERY === 1) await prunePreviewDisk();
   } catch {
     // The disk copy only saves work after a restart.
   }
 }
 
 /** Drop the least recently used disk previews beyond the budget. */
-function prunePreviewDisk(): void {
+async function prunePreviewDisk(): Promise<void> {
   const dir = previewDiskDir();
-  const files = readdirSync(dir).flatMap(name => {
-    try {
-      const stat = statSync(join(dir, name));
-      return stat.isFile() ? [{ path: join(dir, name), size: stat.size, mtime: stat.mtimeMs }] : [];
-    } catch {
-      return [];
-    }
-  });
+  const files: Array<{ path: string; size: number; mtime: number }> = [];
+  for (const name of await readdir(dir)) {
+    const file = await stat(join(dir, name)).catch(() => null);
+    if (file?.isFile()) files.push({ path: join(dir, name), size: file.size, mtime: file.mtimeMs });
+  }
   let total = files.reduce((sum, file) => sum + file.size, 0);
   if (total <= PREVIEW_DISK_CACHE_BYTES) return;
   files.sort((a, b) => a.mtime - b.mtime);
   for (const file of files) {
     if (total <= PREVIEW_DISK_CACHE_BYTES * 0.75) break;
     try {
-      unlinkSync(file.path);
+      await unlink(file.path);
       total -= file.size;
     } catch {
       // Gone already.
@@ -459,7 +449,7 @@ export async function renderImagePreview(
     preview = { format: "rgba", width: request.width, height: request.height, data };
   }
   rememberPreview(key, preview);
-  writePreviewToDisk(key, preview);
+  previewWrites = previewWrites.then(() => writePreviewToDisk(key, preview));
   return preview;
 }
 
@@ -470,7 +460,8 @@ export const attachmentsInternalsForTest = {
     rmSync(previewDiskDir(), { recursive: true, force: true });
   },
   /** As after a daemon restart: the disk copies remain. */
-  forgetPreviewMemory(): void {
+  async forgetPreviewMemory(): Promise<void> {
+    await previewWrites;
     previewCache.clear();
     previewCacheBytes = 0;
   },

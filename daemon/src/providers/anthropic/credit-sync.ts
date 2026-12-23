@@ -22,6 +22,7 @@
  * again is reported (`signInNeeded`), never signed in here.
  */
 
+import { runCommand } from "../../commands";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { externalToolsDir, runtimeDir } from "@exocortex/shared/paths";
@@ -307,13 +308,8 @@ function vimbrowserBinary(): string | null {
 async function vimbrowser(args: string[], stdin?: string, timeoutMs = 15_000): Promise<unknown> {
   const bin = vimbrowserBinary();
   if (!bin) throw new Error("no vimbrowser-cli");
-  const proc = Bun.spawn([bin, ...args], {
-    stdin: stdin === undefined ? "ignore" : Buffer.from(stdin),
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: timeoutMs,
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  const result = await runCommand([bin, ...args], { ...(stdin === undefined ? {} : { stdin: Buffer.from(stdin) }), timeoutMs });
+  const stdout = result.stdout.toString(), stderr = result.stderr.toString(), { exitCode } = result;
   if (exitCode !== 0) throw new Error(`vimbrowser-cli ${args[0]}: ${(stderr || stdout).trim().split("\n").pop()?.slice(0, 160) || `exit ${exitCode}`}`);
   try {
     return JSON.parse(stdout);

@@ -8,10 +8,12 @@
  * elsewhere it is started detached from the daemon's session.
  */
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { runCommand } from "../../commands";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,16 +70,22 @@ function socketPathFor(id: string): string {
   return join(tmpdir(), `exocortex-claude-${uid}-${id}.sock`);
 }
 
-function startRelayProcess(id: string, startPath: string): ChildProcess {
+/** Start a relay; `failed` hears why when it does not come up. */
+function startRelayProcess(id: string, startPath: string, failed: (error: Error) => void): void {
   const script = join(import.meta.dir, "relay.ts");
+  const ended = (code: number | null, detail = "") => {
+    if (code !== 0) failed(new Error(`The Claude Code relay failed to start (exit code ${code}).${detail && ` ${detail}`}`));
+  };
   if (process.platform === "linux" && process.env.INVOCATION_ID && process.env.EXOCORTEX_TEST !== "1") {
-    return job("start command", () => spawn("systemd-run", ["--user", "--quiet", "--collect", `--unit=exocortex-claude-${id}`, process.execPath, script, startPath], {
-      stdio: "ignore",
-    }));
+    // systemd-run ends once the unit runs.
+    runCommand(["systemd-run", "--user", "--quiet", "--collect", `--unit=exocortex-claude-${id}`, process.execPath, script, startPath])
+      .then(({ exitCode, stderr }) => ended(exitCode, stderr.toString().trim()), failed);
+    return;
   }
-  const child = spawn(process.execPath, [script, startPath], { detached: true, stdio: "ignore" });
+  const child = job("start Claude Code", () => spawn(process.execPath, [script, startPath], { detached: true, stdio: "ignore" }));
   child.unref();
-  return child;
+  child.once("error", failed);
+  child.once("exit", code => ended(code));
 }
 
 function connectSocket(path: string, timeoutMs: number, gaveUp: () => Error | null = () => null): Promise<Socket> {
@@ -160,23 +168,17 @@ export class ClaudeRelay extends EventEmitter implements SpawnedProcess {
     };
 
     let failure: Error | null = null;
-    try {
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const begin = async () => {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
       // Claude Code's environment can hold credentials: keep it out of argv.
-      writeFileSync(startPath, JSON.stringify(start), { mode: 0o600 });
-      const child = startRelayProcess(id, startPath);
-      child.once("error", (error) => { failure = error; });
-      child.once("exit", (code) => {
-        // systemd-run exits once the unit runs; a detached relay only when done.
-        if (code !== 0 && !this.socket) failure = new Error(`The Claude Code relay failed to start (exit code ${code}).`);
-      });
-    } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error));
-    }
-    connectSocket(socketPath, LAUNCH_TIMEOUT_MS, () => failure).then(
+      await writeFile(startPath, JSON.stringify(start), { mode: 0o600 });
+      if (this.ended) throw new Error("it was closed before it started");
+      startRelayProcess(id, startPath, error => { if (!this.socket) failure = error; });
+    };
+    begin().then(() => connectSocket(socketPath, LAUNCH_TIMEOUT_MS, () => failure)).then(
       socket => this.attach(socket),
       (error: Error) => {
-        rmSync(startPath, { force: true });
+        void rm(startPath, { force: true }).catch(() => {});
         this.fail(`Could not start Claude Code through its relay: ${error.message}`);
       },
     );

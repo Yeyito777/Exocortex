@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationWorkspacesDir, trashedConversationWorkspaceDir, trashedConversationWorkspacesDir } from "@exocortex/shared/paths";
-import { createConversationWorkspace, ensureConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
+import { createConversationWorkspace, ensureConversationWorkspace, readyConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 
 const ids: string[] = [];
 
@@ -33,6 +33,18 @@ describe("conversation workspace service", () => {
     expect(first).toBe(conversationWorkspaceDir(conversationId));
     expect(second).toBe(first);
     expect(existsSync(first)).toBe(true);
+  });
+
+  test("is ready only when there is nothing to make or recover", async () => {
+    const conversationId = id("ready");
+    expect(await readyConversationWorkspace(conversationId)).toBeNull();
+    const live = ensureConversationWorkspace(conversationId);
+    expect(await readyConversationWorkspace(conversationId)).toBe(live);
+    chmodSync(live, 0o755);
+    expect(await readyConversationWorkspace(conversationId)).toBeNull();
+    chmodSync(live, 0o700);
+    mkdirSync(trashedConversationWorkspaceDir(conversationId), { recursive: true });
+    expect(await readyConversationWorkspace(conversationId)).toBeNull();
   });
 
   test("trashes and restores workspace contents", () => {

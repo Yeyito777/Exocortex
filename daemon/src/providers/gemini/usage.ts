@@ -14,6 +14,7 @@
  * once and wins where it says the window stays spent for longer.
  */
 
+import { job } from "../../freeze-monitor";
 import type { UsageData, UsageWindow } from "@exocortex/shared/messages";
 import type { GeminiQuotaWindows } from "@exocortex/shared/protocol";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -253,7 +254,7 @@ async function readUsageScreen(): Promise<string> {
   // An empty directory of its own: the CLI asks once whether to trust a folder.
   const cwd = join(tmpdir(), "exocortex-gemini-usage");
   mkdirSync(cwd, { recursive: true });
-  const proc = Bun.spawn([agyBinary()], {
+  const proc = job("start agy", () => Bun.spawn([agyBinary()], {
     cwd,
     env: agyEnv({ TERM: "xterm-256color" }),
     terminal: {
@@ -263,7 +264,7 @@ async function readUsageScreen(): Promise<string> {
         screen += decoder.decode(data, { stream: true });
       },
     },
-  });
+  }));
   const terminal = proc.terminal!;
   const deadline = Date.now() + SCREEN_TIMEOUT_MS;
   const waitFor = async (test: () => boolean) => {

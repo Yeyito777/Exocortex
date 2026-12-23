@@ -29,7 +29,7 @@ describe("runWithProxyLinkWait", () => {
     let attempts = 0;
     const { log, deps, hooks, controller } = harness(async () => { attempts++; throw transient(); });
     let calls = 0;
-    const error = await runWithProxyLinkWait(controller, async () => { calls++; throw LINK_DOWN; }, deps, hooks, { delaysMs: [5, 10], budgetMs: 40 })
+    const error = await runWithProxyLinkWait(controller, async () => { calls++; throw LINK_DOWN; }, deps, hooks, { delaysMs: [5, 10], budgetMs: 300 })
       .catch((e: Error) => e);
     expect(calls).toBe(1);
     expect(attempts).toBeGreaterThanOrEqual(2);

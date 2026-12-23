@@ -16,6 +16,8 @@
  * queries, configurable sorting, and optional metadata output.
  */
 
+import { runCommand } from "../commands";
+import { job } from "../freeze-monitor";
 import type { Tool, ToolResult, ToolSummary, ToolExecutionContext } from "./types";
 import { cap, getString, getBoolean, summarizeParams } from "./util";
 import { log } from "../log";
@@ -82,27 +84,10 @@ class GlobScanBudgetError extends Error {
  */
 async function getGitFiles(cwd: string, signal?: AbortSignal): Promise<string[] | null> {
   try {
-    const proc = Bun.spawn(
-      ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
-      { cwd, stdout: "pipe", stderr: "pipe" },
-    );
-    // Kill git on abort
-    const onAbort = () => proc.kill();
-    if (signal) {
-      if (signal.aborted) { onAbort(); }
-      else { signal.addEventListener("abort", onAbort, { once: true }); }
-    }
-    let stdout: string;
-    let code: number;
-    try {
-      stdout = await new Response(proc.stdout).text();
-      code = await proc.exited;
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-    }
+    const { stdout, exitCode } = await runCommand(["git", "ls-files", "--cached", "--others", "--exclude-standard"], { cwd, signal });
     if (signal?.aborted) throw createAbortError();
-    if (code !== 0) return null;
-    return stdout.trimEnd().split("\n").filter(Boolean);
+    if (exitCode !== 0) return null;
+    return stdout.toString().trimEnd().split("\n").filter(Boolean);
   } catch (err) {
     if (signal?.aborted || isAbortLikeError(err)) throw createAbortError();
     return null;
@@ -463,38 +448,21 @@ async function sudoFilesystemScan(
 ): Promise<ScanResult> {
   const root = resolve(cwd);
   const args = ["-n", "find", ...(followSymlinks ? ["-L"] : []), root, "-mindepth", "1", ...findPruneArgs(root, excludePatterns), "-type", "f", "-printf", "%P\\0"];
-  const proc = Bun.spawn(["sudo", ...args], { stdout: "pipe", stderr: "pipe" });
-  const onAbort = () => proc.kill();
-  if (signal) {
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  let stdout: string;
-  let stderr: string;
-  let code: number;
-  try {
-    [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-  }
+  const result = await runCommand(["sudo", ...args], { signal });
   if (signal?.aborted) throw createAbortError();
 
-  if (code !== 0) {
-    const msg = stderr.trim() || `sudo find exited with code ${code}`;
+  if (result.exitCode !== 0) {
+    const msg = result.stderr.toString().trim() || `sudo find exited with code ${result.exitCode}`;
     throw new Error(`sudo glob scan failed: ${msg}`);
   }
 
-  const files = stdout.split("\0").filter(Boolean);
+  const files = result.stdout.toString().split("\0").filter(Boolean);
   if (files.length > MAX_SCAN_ENTRIES) {
     throw new GlobScanBudgetError(files.length, 0);
   }
-  const skipped = stderr.trim()
-    ? stderr.trim().split("\n").slice(0, 20).map(line => ({ path: "sudo find", reason: line }))
+  const stderr = result.stderr.toString().trim();
+  const skipped = stderr
+    ? stderr.split("\n").slice(0, 20).map(line => ({ path: "sudo find", reason: line }))
     : [];
   return { files, skipped };
 }
@@ -649,14 +617,14 @@ async function executeGlob(input: Record<string, unknown>, context?: ToolExecuti
     : [process.execPath, runner];
   let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
   try {
-    proc = Bun.spawn(runnerCommand, {
+    proc = job("start glob", () => Bun.spawn(runnerCommand, {
       cwd,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       detached: process.platform !== "win32",
       env: { ...process.env },
-    });
+    }));
   } catch (err) {
     return { output: `Error starting isolated glob runner: ${errorReason(err)}`, isError: true };
   }

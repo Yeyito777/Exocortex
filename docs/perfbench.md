@@ -22,6 +22,7 @@ runs side by side.
   (`diagnostics.inlineSaves`), to compare with the writer.
 - `SYSCALLS=1` records every file call of the daemon's main thread with its
   duration (LABEL.strace; times are longer than normal under strace).
+- `PRELOAD=file.ts` loads a script into the daemon first, e.g. to count calls.
 - `IOSTORM=1` writes and syncs files beside the daemon for the whole run, the
   condition that froze the live one (Dec 23 2026). It slows every process that
   saves to the same disk, so keep it to short groups.
@@ -31,7 +32,7 @@ runs side by side.
 
 `scripts/dev/perfbench/run-tui REPO LABEL [groups]` starts REPO's daemon and its
 real TUI in a pty (211x45), presses keys and reads the screen. Groups: `start
-switch sidebar scroll views type agents` (default all, about three minutes).
+switch sidebar scroll views type stream agents` (default all, about three minutes).
 Times run from the key press to the last byte of the frame that shows its
 effect; "CPU ms each" is the TUI's own CPU per press.
 

@@ -9,6 +9,7 @@
  * message to his phone when he is not.
  */
 
+import { runCommand } from "./commands";
 import { readExocortexConfig, type OwnerMessagesConfig } from "@exocortex/shared/config";
 import { SENT_MESSAGE_KIND, chatMessageId, ensureOwnerMessageId, withOwnerReply, ownerAwaitsReply, ownerReplyMarkOf, splitOwnerMessageId, type MessageQuote, type OwnerReplyMark } from "@exocortex/shared/messages";
 import { isAppConversation } from "./app-registry";
@@ -240,10 +241,9 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
   if (pushRunnerForTest) return pushRunnerForTest(command, request);
   const timeoutMs = typeof push?.timeoutMs === "number" && push.timeoutMs > 0 ? push.timeoutMs : DEFAULT_PUSH_TIMEOUT_MS;
   try {
-    const child = Bun.spawn(command, {
-      stdin: new Blob([request.message]),
-      stdout: "ignore",
-      stderr: "pipe",
+    const { exitCode, stderr } = await runCommand(command, {
+      stdin: Buffer.from(request.message),
+      timeoutMs,
       env: {
         ...process.env,
         EXOCORTEX_CONVERSATION_ID: request.convId,
@@ -251,11 +251,8 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
         EXOCORTEX_ATTACHMENTS: request.attachmentPaths.join("\n"),
       },
     });
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-    clearTimeout(timer);
-    if (code === 0) return { ok: true };
-    const reason = stderr.trim().split("\n").at(-1)?.slice(0, 200) || `exit ${code}`;
+    if (exitCode === 0) return { ok: true };
+    const reason = stderr.toString().trim().split("\n").at(-1)?.slice(0, 200) || `exit ${exitCode}`;
     log("warn", `owner-chat: push command failed for ${request.convId}: ${reason}`);
     return { ok: false, reason };
   } catch (error) {

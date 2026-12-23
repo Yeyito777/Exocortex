@@ -6,6 +6,8 @@
  * an API key that happens to be present in the daemon environment.
  */
 
+import { runCommand } from "../../commands";
+import { job } from "../../freeze-monitor";
 import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
 import { existsSync } from "fs";
 import { homedir } from "os";
@@ -158,41 +160,18 @@ export async function runClaudeCommand(
   args: readonly string[],
   options: { signal?: AbortSignal; cwd?: string; account?: string } = {},
 ): Promise<ClaudeCommandResult> {
-  let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
+  if (options.signal?.aborted) throw createAbortError();
   try {
-    proc = Bun.spawn([CLAUDE_BINARY, ...args], {
+    const { stdout, stderr, exitCode } = await runCommand([CLAUDE_BINARY, ...args], {
       cwd: options.cwd ?? process.cwd(),
       env: { ...claudeSubscriptionEnv(), ...claudeAccountEnv(options.account) },
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
+      signal: options.signal,
     });
+    if (options.signal?.aborted) throw createAbortError();
+    return { stdout: stdout.toString(), stderr: stderr.toString(), exitCode };
   } catch (error) {
     if (isLikelyCommandMissing(error)) throw new AuthError(commandMissingMessage());
     throw error;
-  }
-
-  const onAbort = () => {
-    try { proc.kill(); } catch { /* best-effort */ }
-  };
-  if (options.signal) {
-    if (options.signal.aborted) {
-      onAbort();
-      throw createAbortError();
-    }
-    options.signal.addEventListener("abort", onAbort, { once: true });
-  }
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (options.signal?.aborted) throw createAbortError();
-    return { stdout, stderr, exitCode };
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -258,12 +237,12 @@ export async function getClaudeAuthStatus(signal?: AbortSignal, account?: string
 
 export function getClaudeAuthStatusSync(): ClaudeAuthStatus | null {
   try {
-    const result = Bun.spawnSync([CLAUDE_BINARY, "auth", "status", "--json"], {
+    const result = job("start and wait for claude auth", () => Bun.spawnSync([CLAUDE_BINARY, "auth", "status", "--json"], {
       cwd: process.cwd(),
       env: claudeSubscriptionEnv(),
       stdout: "pipe",
       stderr: "pipe",
-    });
+    }));
     const stdout = result.stdout.toString();
     if (result.exitCode === 0 || stdout.trim().startsWith("{")) return parseClaudeAuthStatus(stdout);
     return null;
@@ -295,7 +274,7 @@ export async function loginWithClaudeCli(callbacks?: LoginCallbacks): Promise<vo
 
   let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
   try {
-    proc = Bun.spawn(args, { env: claudeSubscriptionEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    proc = job("start claude", () => Bun.spawn(args, { env: claudeSubscriptionEnv(), stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
   } catch (error) {
     if (isLikelyCommandMissing(error)) throw new AuthError(commandMissingMessage());
     throw error;

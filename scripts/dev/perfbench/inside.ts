@@ -106,10 +106,10 @@ class Client {
 let daemon: ReturnType<typeof Bun.spawn>;
 async function startDaemon(): Promise<{ socketMs: number; listMs: number }> {
   const t = performance.now();
-  daemon = Bun.spawn([...(process.env.SYSCALLS ? ["strace", "-D", "-y", "-T", "-ttt", "-s", "0", "-e", "trace=%file,%desc,ftruncate,fsync,fdatasync", "-o", `${config}/strace`] : []), "bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
+  daemon = Bun.spawn([...(process.env.SYSCALLS ? ["strace", "-D", "-y", "-T", "-ttt", "-s", "0", "-e", "trace=%file,%desc,ftruncate,fsync,fdatasync", "-o", `${config}/strace`] : []), "bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", ...(process.env.PRELOAD ? ["--preload", process.env.PRELOAD] : []), join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
   let client: Client | null = null;
   while (!client) {
-    if (daemon.exitCode !== null) throw new Error(`daemon exited: ${readFileSync(join(config, "daemon.err"), "utf8").slice(-2000)}`);
+    if (daemon.exitCode !== null) throw new Error(`daemon exited (${daemon.exitCode}): ${["err", "out"].map(f => readFileSync(join(config, `daemon.${f}`), "utf8").slice(-2000)).join("\n")}`);
     if (existsSync(socketPath())) client = await Client.open().catch(() => null);
     if (!client) await Bun.sleep(2);
   }

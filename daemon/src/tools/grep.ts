@@ -5,6 +5,8 @@
  * file type filters, context lines, and three output modes.
  */
 
+import { runCommand } from "../commands";
+import { job } from "../freeze-monitor";
 import { constants as fsConstants } from "node:fs";
 import { access, lstat } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -59,27 +61,8 @@ function globPathHint(path: string): string {
 }
 
 async function runSudoTest(path: string, signal?: AbortSignal): Promise<{ ok: boolean; stderr: string; code: number }> {
-  const proc = Bun.spawn(["sudo", "-n", "test", "-e", path], {
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env, TERM: "dumb" },
-  });
-  const onAbort = () => proc.kill();
-  if (signal) {
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  }
-  let stderr: string;
-  let code: number;
-  try {
-    [stderr, code] = await Promise.all([
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-  }
-  return { ok: code === 0, stderr: stderr.trim(), code };
+  const { stderr, exitCode } = await runCommand(["sudo", "-n", "test", "-e", path], { env: { ...process.env, TERM: "dumb" }, signal });
+  return { ok: exitCode === 0, stderr: stderr.toString().trim(), code: exitCode };
 }
 
 async function validateSearchPath(searchPath: string, sudo: boolean, signal?: AbortSignal): Promise<ToolResult | null> {
@@ -345,13 +328,13 @@ async function executeGrep(input: Record<string, unknown>, context?: ToolExecuti
 
   try {
     const command = sudo ? ["sudo", "-n", "rg", ...args] : ["rg", ...args];
-    const proc = Bun.spawn(command, {
+    const proc = job("start rg", () => Bun.spawn(command, {
       cwd,
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, TERM: "dumb" },
       detached: process.platform !== "win32",
-    });
+    }));
 
     let terminating = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;

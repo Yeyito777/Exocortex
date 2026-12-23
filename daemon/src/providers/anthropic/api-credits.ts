@@ -32,6 +32,7 @@
  * what the ledger counted, marked as an estimate.
  */
 
+import { runCommand } from "../../commands";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { readExocortexConfig } from "@exocortex/shared/config";
@@ -188,9 +189,8 @@ async function runSecrets(args: string[]): Promise<{ stdout: string; exitCode: n
   const bin = secretsBinary();
   if (!bin) return null;
   try {
-    const proc = Bun.spawn([bin, ...args], { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: SECRETS_TIMEOUT_MS });
-    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    return { stdout, exitCode };
+    const { stdout, exitCode } = await runCommand([bin, ...args], { timeoutMs: SECRETS_TIMEOUT_MS });
+    return { stdout: stdout.toString(), exitCode };
   } catch {
     return null;
   }

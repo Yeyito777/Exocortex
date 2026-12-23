@@ -30,6 +30,7 @@
  * quietly on the Accounts screen.
  */
 
+import { runCommand } from "../../commands";
 import { existsSync } from "fs";
 import { readExocortexConfig } from "@exocortex/shared/config";
 import type { UsageData, UsageResetCredits } from "../../messages";
@@ -130,11 +131,8 @@ export function curlArgs(variable: string, org: string): string[] {
 /** Run curl (`argv` starts with it, or with `secrets run … --`) and read its answer. */
 export async function runCurl(argv: string[], env?: Record<string, string>): Promise<WebUsageResponse> {
   try {
-    const proc = Bun.spawn(argv, {
-      stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: WEB_RESETS_TIMEOUT_MS + SECRETS_TIMEOUT_MS,
-      ...(env ? { env } : {}),
-    });
-    const [body, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const result = await runCommand(argv, { timeoutMs: WEB_RESETS_TIMEOUT_MS + SECRETS_TIMEOUT_MS, ...(env ? { env } : {}) });
+    const body = result.stdout.toString(), stderr = result.stderr.toString(), { exitCode } = result;
     if (/secret not found/i.test(stderr)) return { error: "missing", detail: "not in the secrets store" };
     const trailer = stderr.trimEnd().split("\n").pop()?.match(/^(\d{3}) ?(.*)$/);
     if (exitCode !== 0 || !trailer || trailer[1] === "000") {

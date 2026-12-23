@@ -10,7 +10,7 @@
  * Commands run with argv only, never a shell, and the name is validated first.
  */
 
-import { execFile } from "node:child_process";
+import { runCommand } from "./commands";
 import { constants } from "node:os";
 
 export const SYSTEMD_UNIT_TARGET_PREFIX = "unit:";
@@ -41,17 +41,13 @@ export interface SystemdUnitCompletion {
 export interface CommandOutput { stdout: string; stderr: string; code: number }
 export type SystemdCommandRunner = (command: "systemctl" | "journalctl", args: string[]) => Promise<CommandOutput>;
 
-function execRunner(command: "systemctl" | "journalctl", args: string[]): Promise<CommandOutput> {
-  return new Promise((resolve, reject) => {
-    execFile(command, args, { timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, encoding: "utf8" }, (error, stdout, stderr) => {
-      const err = error as (NodeJS.ErrnoException & { code?: unknown }) | null;
-      if (err && typeof err.code === "string") {
-        reject(new Error(err.code === "ENOENT" ? `${command} is not installed; unit waits need systemd.` : `${command} failed: ${err.message}`));
-        return;
-      }
-      resolve({ stdout, stderr, code: err ? (typeof err.code === "number" ? err.code : 1) : 0 });
-    });
-  });
+async function execRunner(command: "systemctl" | "journalctl", args: string[]): Promise<CommandOutput> {
+  try {
+    const { stdout, stderr, exitCode } = await runCommand([command, ...args], { timeoutMs: COMMAND_TIMEOUT_MS });
+    return { stdout: stdout.toString(), stderr: stderr.toString(), code: exitCode };
+  } catch (error) {
+    throw new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? `${command} is not installed; unit waits need systemd.` : `${command} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** Bad input or a unit that does not exist: not worth another poll. */

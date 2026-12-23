@@ -6,6 +6,7 @@
  * Supports offset/limit for partial reads.
  */
 
+import { runCommand, type CommandResult } from "../commands";
 import { isAbsolute, resolve } from "node:path";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
 import { cap, getString, getNumber, safeSlice, summarizeParams } from "./util";
@@ -66,18 +67,14 @@ async function compressImage(
 
   try {
     for (const quality of COMPRESSION_QUALITIES) {
-      let proc: ReturnType<typeof Bun.spawn>;
+      let result: CommandResult;
       try {
-        proc = Bun.spawn(
-          ["magick", `${filePath}[0]`, "-auto-orient", "-resize", `${MAX_DIMENSION_PX}x${MAX_DIMENSION_PX}>`, "-quality", quality.toString(), tmpOut],
-          { stdout: "pipe", stderr: "pipe" },
-        );
+        result = await runCommand(["magick", `${filePath}[0]`, "-auto-orient", "-resize", `${MAX_DIMENSION_PX}x${MAX_DIMENSION_PX}>`, "-quality", quality.toString(), tmpOut]);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return { error: `Error: ImageMagick is required to validate/convert this image before sending it to the provider: ${msg}` };
       }
-      const stderr = await new Response(proc.stderr as ReadableStream<Uint8Array>).text();
-      const exitCode = await proc.exited;
+      const stderr = result.stderr.toString(), { exitCode } = result;
 
       if (exitCode !== 0) {
         lastFailure = stderr.trim() || `ImageMagick exited with code ${exitCode}`;
@@ -124,15 +121,14 @@ async function compressImage(
 // ── Image file reading ─────────────────────────────────────────────
 
 async function validateImageReadable(filePath: string): Promise<{ ok: true } | { ok: false; error: string }> {
-  let proc: ReturnType<typeof Bun.spawn>;
+  let result: CommandResult;
   try {
-    proc = Bun.spawn(["magick", filePath, "null:"], { stdout: "pipe", stderr: "pipe" });
+    result = await runCommand(["magick", filePath, "null:"]);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, error: `ImageMagick is required to validate this image before sending it to the provider: ${msg}` };
   }
-  const stderr = await new Response(proc.stderr as ReadableStream<Uint8Array>).text();
-  const exitCode = await proc.exited;
+  const stderr = result.stderr.toString(), { exitCode } = result;
   if (exitCode === 0) return { ok: true };
   return { ok: false, error: stderr.trim() || `ImageMagick exited with code ${exitCode}` };
 }
@@ -140,15 +136,10 @@ async function validateImageReadable(filePath: string): Promise<{ ok: true } | {
 /** Use ImageMagick `identify` to get image dimensions. Returns null on failure. */
 async function getImageDimensions(filePath: string): Promise<{ width: number; height: number } | null> {
   try {
-    const proc = Bun.spawn(
-      ["magick", "identify", "-format", "%w %h", filePath],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const stdout = await new Response(proc.stdout).text();
-    const exitCode = await proc.exited;
+    const { stdout, exitCode } = await runCommand(["magick", "identify", "-format", "%w %h", filePath]);
     if (exitCode !== 0) return null;
     // For animated images, identify may output multiple frames — take the first line
-    const firstLine = stdout.trim().split("\n")[0];
+    const firstLine = stdout.toString().trim().split("\n")[0];
     const [w, h] = firstLine.split(" ").map(Number);
     if (Number.isFinite(w) && Number.isFinite(h)) return { width: w, height: h };
     return null;

@@ -1,3 +1,4 @@
+import { job } from "../freeze-monitor";
 import { createHash, randomBytes } from "crypto";
 
 function base64url(buffer: Buffer): string {
@@ -24,7 +25,7 @@ export function browserOpenCommand(url: string, platform: NodeJS.Platform = proc
 
 export async function openUrlInBrowser(url: string): Promise<boolean> {
   try {
-    const proc = Bun.spawn(browserOpenCommand(url), { stdout: "ignore", stderr: "ignore" });
+    const proc = job("start browser", () => Bun.spawn(browserOpenCommand(url), { stdout: "ignore", stderr: "ignore" }));
     const code = await proc.exited;
     return code === 0;
   } catch {
