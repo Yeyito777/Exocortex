@@ -68,6 +68,9 @@ Connection policy:
   explicit truncate checkpoint on clean close/backup. SQLite up to 3.51.2, which
   macOS has, can corrupt the database when one connection checkpoints while
   another writes: there the writer checkpoints itself, when it is idle
+- no access times on the database, its log and the log's index (`chattr +A`, on
+  Linux, by the writer when it opens): with relatime the first read after each
+  commit would wait for the file system's journal
 - all schema migrations and multi-row mutations use transactions
 
 SQLite serializes writes. Repository reads return newly deserialized immutable

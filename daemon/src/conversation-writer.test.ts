@@ -152,6 +152,21 @@ test("stopping stores what is still queued", async () => {
   expect(storedTexts(path, "a")).toEqual(["0", "1", "2", "3", "4"]);
 });
 
+const flags = (path: string) => Bun.spawnSync(["lsattr", path], { stderr: "ignore" }).stdout.toString().split(" ")[0]!;
+const hasAccessTimeFlag = process.platform === "linux" && Bun.which("lsattr") !== null && Bun.which("chattr") !== null && (() => {
+  const dir = mkdtempSync(join(tmpdir(), "exo-flags-"));
+  try { return Bun.spawnSync(["chattr", "+A", dir], { stderr: "ignore" }).exitCode === 0; }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+})();
+
+test.skipIf(!hasAccessTimeFlag)("the store's files, and nothing beside them, keep no access times", async () => {
+  const { path } = await open();
+  const files = [path, `${path}-wal`, `${path}-shm`];
+  while (!files.every(file => flags(file).includes("A"))) await Bun.sleep(10);
+  await Bun.write(`${path}.other`, "");
+  expect(flags(`${path}.other`)).not.toContain("A");
+});
+
 test("a process with nothing else to do stays until the writer has opened, stored and closed", async () => {
   const dir = mkdtempSync(join(tmpdir(), "exo-writer-"));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));

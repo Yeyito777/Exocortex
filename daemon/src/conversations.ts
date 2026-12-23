@@ -28,6 +28,7 @@ import { job } from "./freeze-monitor";
 import { notifyConversationRemoved, notifyConversationRemoving } from "./conversation-lifecycle";
 import { hasProvider, normalizeEffort, supportsFastMode } from "./providers/registry";
 import type { PendingModelSelection } from "@exocortex/shared/messages";
+import { totalmem } from "node:os";
 import { isDeepStrictEqual } from "node:util";
 import { contextMessageChars } from "./context-token-attribution";
 import { externalIntegrationsByConversation, getConversationExternalIntegrations } from "./external-notifications";
@@ -158,7 +159,10 @@ streaming.setRunStateListener(bumpHistoryRev);
 // therefore materialize the entire conversation corpus and retain several GiB.
 // Keep summaries unbounded and cheap, while bounding only canonical transcripts.
 const DEFAULT_CONVERSATION_CACHE_MAX_ENTRIES = 64;
-const DEFAULT_CONVERSATION_CACHE_MAX_FILE_BYTES = 256 * 1024 * 1024;
+// A chat of 50,000 messages is 160 MB and takes seconds to load again: with
+// room for less than the few in use, each pushes out the others. A 16 GB
+// machine reports a little under 16 GiB.
+const DEFAULT_CONVERSATION_CACHE_MAX_FILE_BYTES = (totalmem() >= 16e9 ? 512 : 256) * 1024 * 1024;
 let conversationCacheMaxEntries = DEFAULT_CONVERSATION_CACHE_MAX_ENTRIES;
 let conversationCacheMaxFileBytes = DEFAULT_CONVERSATION_CACHE_MAX_FILE_BYTES;
 const conversationCacheLru = new Map<string, true>();

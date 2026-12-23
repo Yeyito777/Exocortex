@@ -168,11 +168,11 @@ export function systemInstructionMessages(messages: StoredMessage[]): StoredMess
     ...messages.filter(message => message.role === "system_instructions")];
 }
 
-/** Called only for a validated worker result, never for persisted JSON. */
+/** Called only for a validated worker result (its content frozen), never for persisted JSON. Returns the proven hashes. */
 export function adoptArchiveWindow(
   messages: StoredMessage[], window: Omit<ArchiveWindow, "headers">,
   hashes: Array<[number, string]>,
-): void {
+): ReadonlyMap<number, string> {
   const bound: ArchiveWindow = { ...window, headers: window.sparse ? [] : messages.slice(0, window.prefixSequence) };
   if (bound.sparse) {
     for (const message of bound.sparse.instructions) {
@@ -184,7 +184,6 @@ export function adoptArchiveWindow(
   Object.freeze(bound.headers);
   freezeJson(bound.hashAnchor);
   Object.freeze(bound);
-  freezeReplayContent(messages);
   for (let i = 0; i < bound.headers.length; i++) {
     const message = bound.headers[i];
     if (Array.isArray(message.content)) {
@@ -196,12 +195,12 @@ export function adoptArchiveWindow(
     headers.set(message, { window: bound, sequence: i });
     Object.freeze(message);
   }
-  bindArchiveHashProof(messages, bound, hashes);
+  return bindArchiveHashProof(messages, bound, hashes);
 }
 
 export function bindArchiveHashProof(
   messages: StoredMessage[], window: ArchiveWindow, hashes: Array<[number, string]>,
-): void {
+): ReadonlyMap<number, string> {
   if (messages.length < (window.sparse ? 0 : window.prefixSequence)
       || window.headers.some((header, i) => messages[i] !== header)) {
     throw new Error("Cannot bind a hash proof to changed archive references");
@@ -216,6 +215,7 @@ export function bindArchiveHashProof(
   for (const [count, hash] of hashes) combined.set(count, hash);
   const saved = snapshot(messages);
   proofs.set(messages, { window, snapshot: saved, length: saved.length, historyCount: replayCount(window, saved), hashes: combined });
+  return combined;
 }
 
 /** What a transcript gained since its proof: `from` is where hashing goes on, `added` what it has to cover. */

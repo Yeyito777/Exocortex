@@ -4410,6 +4410,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const whole = cmd.turns === undefined && !client.capabilities?.has("history-pagination");
         for (let attempt = 0; whole && !loaded && attempt < 2 && convStore.displayIsStored(cmd.convId); attempt++) {
           await convStore.saved(cmd.convId).catch(() => {});
+          // Looking may have started a save.
+          if (convStore.saving(cmd.convId)) await convStore.saved(cmd.convId).catch(() => {});
           const read = await openWholeDisplay(cmd.convId).catch(error => {
             log("warn", `handler: reading ${cmd.convId} off the main thread failed: ${error instanceof Error ? error.message : String(error)}`);
             return null;
