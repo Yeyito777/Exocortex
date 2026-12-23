@@ -3819,7 +3819,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (queueId && convStore.hasMessageMetadata(cmd.convId, { queueEntryId: queueId }, undefined, Number.isFinite(cmd.createdAt) ? cmd.createdAt : undefined)) {
+        if (queueId && convStore.hasMessageMetadata(cmd.convId, { queueEntryId: queueId }, Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {})) {
           // The daemon may have accepted and removed this entry before the
           // caller observed its acknowledgement. Durable history deduplicates
           // that replay as well as queue-file crash recovery.
