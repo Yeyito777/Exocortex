@@ -94,10 +94,10 @@ describe("scrolling through chat pages", () => {
     expect(visibleRows(state)).toEqual(before);
   });
 
-  test("requests history with two screens left, then chains through quiet work", () => {
+  test("requests history with four screens left, then chains through quiet work", () => {
     const state = bufferedChat();
     const height = state.layout.messageAreaHeight;
-    scrollBy(state, state.layout.totalLines - 3 * height - 1);
+    scrollBy(state, state.layout.totalLines - 5 * height - 1);
     expect(olderHistoryDue(state)).toBe(false);
     scrollBy(state, 1);
     expect(olderHistoryDue(state)).toBe(true);
