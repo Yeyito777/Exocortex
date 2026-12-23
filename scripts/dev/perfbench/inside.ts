@@ -256,17 +256,23 @@ if (want("turn")) {
 if (want("quiet")) {
   // One agent alone, many turns: small differences in a turn's cost show here.
   rounds = 8;
-  const own = await fresh(client), main = `/task/${daemon!.pid}`;
+  const own = await fresh(client);
   await turn(client, own);
   await Bun.sleep(3000);
-  const threads = () => new Map(readdirSync(`/proc/${daemon.pid}/task`).map(id => [`${readFileSync(`/proc/${daemon.pid}/task/${id}/comm`, "utf8").trim()} ${id}`, cpu(`/task/${id}`)]));
-  const before = threads(), i0 = cpu(), im = cpu(main);
-  await Bun.sleep(5000);
-  console.log("idle CPU ms by thread:", [...threads()].map(([name, ms]) => [name, ms - (before.get(name) ?? 0)] as const).filter(([, ms]) => ms > 0).map(([name, ms]) => `${name}: ${ms}`).join(", "));
-  put("idle · CPU ms per s", [(cpu() - i0) / 5]); put("idle · main-thread CPU ms per s", [(cpu(main) - im) / 5]);
-  const c0 = cpu(), m0 = cpu(main), n = 14;
-  for (let i = 0; i < n; i++) await turn(client, own);
-  put("quiet agent · CPU per turn ms", [(cpu() - c0) / n]); put("quiet agent · main-thread CPU per turn ms", [(cpu(main) - m0) / n]);
+  // Run time in ns by thread; the process's own clock only ticks every 10 ms.
+  const threads = () => new Map(readdirSync(`/proc/${daemon.pid}/task`).flatMap(id => {
+    const read = (file: string) => readFileSync(`/proc/${daemon.pid}/task/${id}/${file}`, "utf8");
+    try { return [[id === String(daemon.pid) ? "main" : `${read("comm").trim()} ${id}`, Number(read("schedstat").split(" ")[0]) / 1e6] as const]; } catch { return []; }
+  }));
+  const measure = async (label: string, per: number, run: () => Promise<unknown>) => {
+    const before = threads();
+    await run();
+    const spent = [...threads()].map(([name, ms]) => [name, (ms - (before.get(name) ?? 0)) / per] as const).sort((a, b) => b[1] - a[1]);
+    console.log(`${label} by thread:`, spent.filter(([, ms]) => ms >= 0.05).map(([name, ms]) => `${name}: ${ms.toFixed(2)}`).join(", "));
+    put(label, [spent.reduce((sum, [, ms]) => sum + ms, 0)]); put(`${label}, main thread`, [spent.find(([name]) => name === "main")![1]]);
+  };
+  await measure("idle · CPU ms per s", 15, () => Bun.sleep(15_000));
+  await measure("quiet agent · CPU per turn ms", 14, async () => { for (let i = 0; i < 14; i++) await turn(client, own); });
 }
 if (want("long")) {
   // One agent working through many tool rounds: what a round costs must not grow with the chat.
