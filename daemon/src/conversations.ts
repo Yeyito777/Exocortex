@@ -887,7 +887,8 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   return result.conversation;
 }
 
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
+/** `since`: when what the message carries came to exist; no older message is read from disk. */
+export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string, since?: number): boolean {
   const cached = conversations.get(id);
   if (cached && cached.messages.some(message => (!role || message.role === role)
     && Object.entries(fields).every(([path, value]) => {
@@ -896,7 +897,7 @@ export function hasMessageMetadata(id: string, fields: Record<string, string | n
       return current === value;
     }))) return true;
   if (cached && !archiveWindow(cached.messages)?.sparse) return false;
-  return persistence.hasMessageMetadata(id, fields, role);
+  return persistence.hasMessageMetadata(id, fields, role, since === undefined ? undefined : Math.min(since, Date.now()));
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);
@@ -2433,6 +2434,8 @@ export function loadFromDisk(): LoadFromDiskStats {
 export function markDirty(id: string, mode: "auto" | "messages" = "auto"): void {
   invalidateRender(id);
   contextAttributionDirty.delete(id);
+  const conv = conversations.get(id);
+  if (conv) countedMessages.delete(conv.messages);
   if (mode === "messages") messageContentDirty.add(id);
   dirty.add(id);
 }
@@ -3137,10 +3140,23 @@ function liveSummary(
   return row;
 }
 
+/** Message counts as last taken: a summary is made several times per tool round, of chats with 50,000 messages too. */
+const countedMessages = new WeakMap<StoredMessage[], { length: number; last: StoredMessage | undefined; count: number }>();
+
+/** countConversationMessages, counting only what a transcript that grew has gained. */
+function loadedMessageCount(messages: StoredMessage[]): number {
+  const known = countedMessages.get(messages);
+  const grew = known && known.length > 0 && known.length <= messages.length && messages[known.length - 1] === known.last;
+  if (grew && known.length === messages.length) return known.count;
+  const count = grew ? known.count + countConversationMessages(messages.slice(known.length)) : countConversationMessages(messages);
+  countedMessages.set(messages, { length: messages.length, last: messages.at(-1), count });
+  return count;
+}
+
 /** Get a single conversation's summary. */
 export function getSummary(id: string): ConversationSummary | null {
   const loaded = conversations.get(id);
-  const summary = loaded ? summarizeConversation(loaded) : summaries.get(id);
+  const summary = loaded ? summarizeConversation(loaded, loadedMessageCount(loaded.messages)) : summaries.get(id);
   if (!summary) return null;
   return liveSummary(summary, ownerChatEnabled(), areConversationNotificationsMuted(id), getConversationExternalIntegrations(id));
 }
