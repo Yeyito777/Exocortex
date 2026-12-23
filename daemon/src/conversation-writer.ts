@@ -77,6 +77,7 @@ export class ConversationWriter {
     this.worker = worker;
     this.port = port1;
     port1.on("message", (results: WriterResult[]) => { if (this.port === port1) this.answered(results); });
+    // The process stays for writes under way (send), not for an idle writer.
     port1.unref();
     (worker as Worker & { unref?: () => void }).unref?.();
     worker.onerror = event => { if (this.worker === worker) this.lost(event.message); };
@@ -117,6 +118,7 @@ export class ConversationWriter {
     }
     clearTimeout(this.slow);
     if (this.pending.size) this.watch();
+    else this.port?.unref();
   }
 
   private watch(): void {
@@ -135,7 +137,7 @@ export class ConversationWriter {
     const op: WriterOp = { n: this.last + 1, method, args, alone };
     this.worker.postMessage({ type: "op", op } satisfies WriterRequest);
     this.last = op.n;
-    if (this.pending.size === 0) this.watch();
+    if (this.pending.size === 0) { this.watch(); this.port!.ref(); }
     this.pending.set(op.n, { n: op.n, chat, ...settled });
     if (chat !== null) this.lastOf.set(chat, op.n);
     return op.n;
