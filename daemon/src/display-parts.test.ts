@@ -166,6 +166,22 @@ test("entries stored whole before v16 read the same before and after they are sp
   }
 }, 15_000);
 
+test("going back to v15 leaves every entry whole, and forward again splits them", async () => {
+  const conv = storedWhole("back");
+  const rows = () => store.db.query("SELECT * FROM display_entries JOIN display_integrity USING (conversation_id, pinned, entry_index) ORDER BY pinned, entry_index").all();
+  const before = JSON.stringify(rows());
+  expect(await split()).toBe(true);
+  expect(JSON.stringify(rows()) === before).toBe(false);
+  expect(store.downgradeDisplayToV15()).toBeGreaterThan(1);
+  expect(JSON.stringify(rows()) === before).toBe(true);
+  expect(store.db.query("SELECT MAX(version) AS v FROM schema_migrations").get()).toEqual({ v: 15 });
+  store.close();
+  store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  expect(store.unsplitConversations()).toEqual([conv.id]);
+  expect(await split()).toBe(true);
+  check(conv, "again");
+}, 15_000);
+
 test("splitting stopped at any point goes on from there, and what it left is never read", async () => {
   const conv = storedWhole("stopped");
   for (let stops = 0; ; stops++) {

@@ -1238,11 +1238,14 @@ export class SqliteConversationStore implements ConversationRepository {
     let bytes = 0;
     let full = false;
     // Newest first, so a window's tail is read without what is before it.
-    if (blockCount > 0) for (const part of this.iterateRows<PartRow, [string, number, number, number]>(`
+    const sql = `
       SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
       WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
       ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
-    `, id, row.pinned, row.entry_index, Math.max(endBlock, 1))) {
+    `;
+    const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
+    if (blockCount > 0) for (const part of tail || wanted ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
+      : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
       if (!options.folded) unpackBlocks(read);
       const end = part.first_block + read.length;
@@ -2922,6 +2925,32 @@ export class SqliteConversationStore implements ConversationRepository {
 
   finishSplitting(ids: readonly string[]): void {
     this.db.query("DELETE FROM display_splits_pending WHERE conversation_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids));
+  }
+
+  /**
+   * Back to schema v15, for an older daemon (docs/sqlite-conversation-store/schema.md):
+   * every display entry whole in its row again, pasted images included.
+   * Stopped halfway, the store is still a v16 one. Returns the rows rewritten.
+   */
+  downgradeDisplayToV15(): number {
+    let rewritten = 0;
+    for (const { id } of this.db.query<{ id: string }, []>("SELECT id FROM conversations WHERE display_entry_count>0").all()) {
+      this.db.transaction(() => {
+        const indexes = this.db.query<{ entry_index: number }, [string]>("SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user')").all(id);
+        for (const { entry_index: index } of indexes) {
+          const row = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(id, index)!;
+          const payload = JSON.stringify(this.withStoredImages(id, this.readDisplay(id, row).entry, row.user_index));
+          if (payload === row.payload_json) continue;
+          this.writeDisplayRow(id, 0, index, row.user_index, row.type, payload);
+          rewritten++;
+        }
+        this.db.query("DELETE FROM display_parts WHERE conversation_id=?").run(id);
+      })();
+    }
+    this.db.transaction(() => {
+      this.db.exec("DROP TABLE display_parts; DROP TABLE display_splits_pending; DELETE FROM schema_migrations WHERE version=16");
+    })();
+    return rewritten;
   }
 
   /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */
