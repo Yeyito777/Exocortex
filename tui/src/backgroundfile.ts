@@ -47,7 +47,7 @@ export class BackgroundFile {
       } catch {
         await rm(this.temp, { force: true }).catch(() => {});
         // After a real failure the next save, or the exit, tries again.
-        if (!flushed()) break;
+        if (!flushed() && this.unsaved === contents) break;
       }
     }
     this.writing = false;
