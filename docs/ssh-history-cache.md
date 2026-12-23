@@ -14,7 +14,21 @@ conversation, least recently opened out first) in
 `config/runtime/ssh-view-cache/<alias>/`, as the daemon last sent them, with
 the history revision they were built at. The directory is the index: a file's
 name carries its conversation, revision and fold, its mtime the last open.
-Copies that pushes update are written at most every 5 s, and on exit.
+Recent copies are also held parsed in memory (24 MiB; the 32 most recent are
+read ahead when the connection is up), so an open neither reads nor parses.
+Changed copies are written in the background at most every 5 s, one per turn of
+the event loop, and on exit.
+
+Copies are immutable, and pages rebuilt from one share its entries. The UI gets
+its own block objects (`tui/src/shownentries.ts`), the same ones each time the
+same entry is shown, so the renderer's per-block caches still hit on a reopen;
+an answer is compared with the copy by identity first, by content only where
+the objects differ.
+
+A local TUI keeps copies too, in memory only: nothing is fetched ahead or kept
+current by the daemon for it, and only a copy known to be current is painted
+(the local answer is a few ms away).
+
 TUIs on one machine share the directory; a copy another wrote over this one's
 is still painted, but never named to the daemon by number (`baseCopy`, below):
 the daemon's record is of this connection's copy.
@@ -148,11 +162,10 @@ SSH compression, 0.36–0.38 KiB/s on the wire (the simulator compresses like
 
 The SSH client keeps remote history pages in an in-memory LRU cache.
 
-- Up to 64 pages / 8 MiB of estimated serialized-entry and hash storage, plus
+- Up to 64 pages / 8 MiB of entries (by about their JSON size), plus
   at most 8 MiB of request-pinned bases and 64 outstanding tracked requests.
-- The cache stores immutable serialized entries. Only entries over 256
-  characters get hashes. Older pages also retain the small entries
-  needed to reconstruct complete pages.
+- The cache stores immutable entries, hashed only when a request first names
+  them (most never are), and only those over 256 characters.
 - On reopening a bottom-aligned Chat, the TUI paints contiguous
   automatic fills with the opening copy, up to 2 MiB of estimated storage.
   The conversation, revision, total entry count and both parts of the cursor
