@@ -314,6 +314,7 @@ async function startDaemon(): Promise<void> {
   });
 
   startFreezeMonitor();
+  await commandHandler.ready;
   await server.start();
   profileMark("clients_can_connect", { socket: SOCKET_PATH });
   // /proxy: restore saved provider proxies and start connecting their links.

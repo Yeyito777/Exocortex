@@ -12,10 +12,12 @@
  *   ran in the last half minute (agents write it during turns),
  * - a stat of every workspace's file every half minute (a background command,
  *   an edit by hand).
- * A stat that shows no change reads nothing.
+ * A stat that shows no change reads nothing. The main thread never waits for
+ * the disk here: with thousands of workspaces, looking them up can take seconds.
  */
 
-import { closeSync, openSync, readdirSync, readSync, statSync, watch, type FSWatcher } from "fs";
+import { watch, type FSWatcher } from "fs";
+import { open, readdir, stat } from "fs/promises";
 import { join } from "path";
 import { SCRATCHPAD_MAX_BYTES, scratchpadHash } from "@exocortex/shared/scratchpad";
 import { log } from "./log";
@@ -23,6 +25,8 @@ import { log } from "./log";
 export { SCRATCHPAD_MAX_BYTES } from "@exocortex/shared/scratchpad";
 export const SCRATCHPAD_FILE = "scratchpad.md";
 
+/** Files a sweep looks up at a time: few, so other work gets the disk and the I/O threads too. */
+const SWEEP_PARALLEL = 4;
 const DEFAULT_TIMING = { debounceMs: 100, pollMs: 1_000, sweepMs: 30_000, lingerMs: 30_000 };
 let timing = DEFAULT_TIMING;
 
@@ -32,15 +36,14 @@ export function setScratchpadTimingForTest(next?: typeof DEFAULT_TIMING): void {
 }
 
 /** The file's contents as clients see them: null when missing, unreadable or blank. */
-export function readScratchpad(path: string): string | null {
-  let fd: number;
-  try { fd = openSync(path, "r"); } catch { return null; }
+export async function readScratchpad(path: string): Promise<string | null> {
   try {
-    if (!statSync(path).isFile()) return null;
+    await using file = await open(path, "r");
+    if (!(await file.stat()).isFile()) return null;
     const buffer = Buffer.alloc(SCRATCHPAD_MAX_BYTES + 1);
-    const read = readSync(fd, buffer, 0, buffer.length, 0);
-    let bytes = buffer.subarray(0, read);
-    if (read > SCRATCHPAD_MAX_BYTES) {
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    let bytes = buffer.subarray(0, bytesRead);
+    if (bytesRead > SCRATCHPAD_MAX_BYTES) {
       // Cut at the last whole line, so neither a line nor a character is split.
       const newline = bytes.lastIndexOf(0x0a, SCRATCHPAD_MAX_BYTES - 1);
       bytes = bytes.subarray(0, newline >= 0 ? newline : 0);
@@ -49,16 +52,14 @@ export function readScratchpad(path: string): string | null {
     return text.trim() ? text : null;
   } catch {
     return null;
-  } finally {
-    closeSync(fd);
   }
 }
 
 /** What a stat says about the file: changes whenever a write can have changed it. */
-function fileSignature(path: string): string {
+async function fileSignature(path: string): Promise<string> {
   try {
-    const stat = statSync(path);
-    return `${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const { ino, size, mtimeMs, ctimeMs } = await stat(path);
+    return `${ino}:${size}:${mtimeMs}:${ctimeMs}`;
   } catch {
     return "missing";
   }
@@ -94,63 +95,79 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
   const lastActive = new Map<string, number>();
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
+  let sweeping = false;
+  let stopped = false;
 
   const pathOf = (convId: string) => join(deps.workspacesDir(), convId, SCRATCHPAD_FILE);
 
-  /** Stat the file; read it only when that changed. True when what clients see changed. */
-  const check = (convId: string): boolean => {
+  /** Stat the file; read it only when that changed. `notify` false fills the index without telling anyone. */
+  const update = async (convId: string, notify: boolean): Promise<void> => {
     const path = pathOf(convId);
-    const signature = fileSignature(path);
+    const signature = await fileSignature(path);
+    const known = entries.get(convId);
+    if (known ? known.signature === signature : empty.get(convId) === signature) return;
+    const content = signature === "missing" ? null : await readScratchpad(path);
+    if (stopped) return;
     const entry = entries.get(convId);
-    if (entry ? entry.signature === signature : empty.get(convId) === signature) return false;
-    const content = signature === "missing" ? null : readScratchpad(path);
     if (content === null) {
       entries.delete(convId);
       if (signature === "missing") empty.delete(convId);
       else empty.set(convId, signature);
-      if (!entry) return false;
-      deps.onChange(convId, null);
-      return true;
+      if (entry && notify) deps.onChange(convId, null);
+      return;
     }
     empty.delete(convId);
     if (entry?.content === content) {
       entry.signature = signature;
-      return false;
+      return;
     }
     const next = { signature, content, hash: scratchpadHash(content) };
     entries.set(convId, next);
-    deps.onChange(convId, { content, hash: next.hash });
-    return true;
+    if (notify) deps.onChange(convId, { content, hash: next.hash });
   };
 
-  const safeCheck = (convId: string) => {
-    try { check(convId); } catch (error) {
-      log("debug", `scratchpad: check failed for ${convId}: ${error instanceof Error ? error.message : error}`);
+  /** Checks under way. One at a time per conversation, so an older answer never replaces a newer one. */
+  const checks = new Map<string, { again: boolean; done: Promise<void> }>();
+  const check = (convId: string, notify = true): Promise<void> => {
+    const running = checks.get(convId);
+    if (running) {
+      running.again = true;
+      return running.done;
     }
+    const state = { again: false, done: Promise.resolve() };
+    checks.set(convId, state);
+    state.done = (async () => {
+      try {
+        do {
+          state.again = false;
+          await update(convId, notify);
+        } while (state.again && !stopped);
+      } catch (error) {
+        log("debug", `scratchpad: check failed for ${convId}: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        checks.delete(convId);
+      }
+    })();
+    return state.done;
   };
 
   /** Every workspace's file; conversations whose workspace is gone lose theirs. */
-  const sweep = (notify = true) => {
-    let ids: string[];
-    try { ids = readdirSync(deps.workspacesDir()); } catch { ids = []; }
-    const present = new Set(ids);
-    for (const convId of [...entries.keys()]) {
-      if (present.has(convId)) continue;
-      entries.delete(convId);
-      if (notify) deps.onChange(convId, null);
-    }
-    for (const convId of [...empty.keys()]) if (!present.has(convId)) empty.delete(convId);
-    for (const convId of ids) {
-      if (convId.startsWith(".")) continue;
-      if (notify) safeCheck(convId);
-      else {
-        // The first sweep fills the index without telling anyone: summaries read it.
-        const signature = fileSignature(pathOf(convId));
-        if (signature === "missing") continue;
-        const content = readScratchpad(pathOf(convId));
-        if (content === null) empty.set(convId, signature);
-        else entries.set(convId, { signature, content, hash: scratchpadHash(content) });
-      }
+  const sweep = async (notify: boolean): Promise<void> => {
+    if (sweeping) return;
+    sweeping = true;
+    try {
+      const ids = await readdir(deps.workspacesDir()).catch((): string[] => []);
+      if (stopped) return;
+      const present = new Set(ids);
+      // A conversation missing from the list loses its scratchpad: its check finds no file.
+      const waiting = [...entries.keys(), ...empty.keys()].filter(convId => !present.has(convId));
+      for (const convId of ids) if (!convId.startsWith(".")) waiting.push(convId);
+      const next = async () => {
+        for (let convId = waiting.pop(); convId !== undefined && !stopped; convId = waiting.pop()) await check(convId, notify);
+      };
+      await Promise.all(Array.from({ length: SWEEP_PARALLEL }, next));
+    } finally {
+      sweeping = false;
     }
   };
 
@@ -159,10 +176,10 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
     for (const convId of deps.activeConversationIds()) lastActive.set(convId, now);
     for (const [convId, at] of lastActive) {
       if (now - at > timing.lingerMs) lastActive.delete(convId);
-      else safeCheck(convId);
+      else void check(convId);
     }
     for (const [convId, watch] of watched) {
-      if (!lastActive.has(convId)) safeCheck(convId);
+      if (!lastActive.has(convId)) void check(convId);
       attachWatcher(convId, watch);
     }
   };
@@ -176,7 +193,7 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
         if (entry.debounce) clearTimeout(entry.debounce);
         entry.debounce = setTimeout(() => {
           entry.debounce = null;
-          if (watched.get(convId) === entry) safeCheck(convId);
+          if (watched.get(convId) === entry) void check(convId);
         }, timing.debounceMs);
       });
       watcher.on("error", () => {
@@ -191,15 +208,17 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
   };
 
   return {
-    /** Fill the index from every workspace and keep it current. */
-    start(): void {
-      sweep(false);
+    /** Fill the index from every workspace without telling anyone, then keep it current. Resolves once it is filled. */
+    async start(): Promise<void> {
+      await sweep(false);
+      if (stopped) return;
       pollTimer = setInterval(poll, timing.pollMs);
-      sweepTimer = setInterval(() => sweep(), timing.sweepMs);
+      sweepTimer = setInterval(() => void sweep(true), timing.sweepMs);
       (pollTimer as { unref?: () => void }).unref?.();
       (sweepTimer as { unref?: () => void }).unref?.();
     },
     stop(): void {
+      stopped = true;
       if (pollTimer) clearInterval(pollTimer);
       if (sweepTimer) clearInterval(sweepTimer);
       pollTimer = sweepTimer = null;
@@ -221,8 +240,8 @@ export function createScratchpadIndex(deps: ScratchpadIndexDeps) {
     conversationIds(): string[] {
       return [...entries.keys()];
     },
-    /** Check one conversation's file now; true when it changed. */
-    check,
+    /** Check one conversation's file now; resolves once a change was told. */
+    check: (convId: string): Promise<void> => check(convId),
     /** A client follows the conversation: watch its file closely until the last one leaves. */
     watch(convId: string): void {
       let entry = watched.get(convId);

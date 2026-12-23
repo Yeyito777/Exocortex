@@ -34,24 +34,24 @@ function fakeClient(id = "c1"): ConnectedClient {
 }
 
 describe("readScratchpad", () => {
-  test("is null for a missing, empty or blank file, and the text otherwise", () => {
+  test("is null for a missing, empty or blank file, and the text otherwise", async () => {
     const dir = tempDir();
     const path = join(dir, SCRATCHPAD_FILE);
-    expect(readScratchpad(path)).toBeNull();
+    expect(await readScratchpad(path)).toBeNull();
     writeFileSync(path, "");
-    expect(readScratchpad(path)).toBeNull();
+    expect(await readScratchpad(path)).toBeNull();
     writeFileSync(path, "  \n\n\t\n");
-    expect(readScratchpad(path)).toBeNull();
+    expect(await readScratchpad(path)).toBeNull();
     writeFileSync(path, "# Today\n- [ ] one\n");
-    expect(readScratchpad(path)).toBe("# Today\n- [ ] one\n");
-    expect(readScratchpad(dir)).toBeNull();
+    expect(await readScratchpad(path)).toBe("# Today\n- [ ] one\n");
+    expect(await readScratchpad(dir)).toBeNull();
   });
 
-  test("cuts a long file at its last whole line within the cap", () => {
+  test("cuts a long file at its last whole line within the cap", async () => {
     const path = join(tempDir(), SCRATCHPAD_FILE);
     const line = `- [ ] ${"é".repeat(40)}\n`;
     writeFileSync(path, line.repeat(Math.ceil((SCRATCHPAD_MAX_BYTES * 2) / Buffer.byteLength(line))));
-    const content = readScratchpad(path)!;
+    const content = (await readScratchpad(path))!;
     expect(Buffer.byteLength(content)).toBeLessThanOrEqual(SCRATCHPAD_MAX_BYTES);
     expect(Buffer.byteLength(content)).toBeGreaterThan(SCRATCHPAD_MAX_BYTES - Buffer.byteLength(line));
     expect(content.split("\n").every(row => row === "" || row === line.trimEnd())).toBe(true);
@@ -74,12 +74,12 @@ describe("scratchpad index", () => {
     return { root, changes, index, write };
   }
 
-  test("fills from every workspace on start without telling anyone, and hashes what summaries carry", () => {
+  test("fills from every workspace on start without telling anyone, and hashes what summaries carry", async () => {
     const { index, write, changes } = setup();
     write("a", "- [ ] one\n");
     write("b", "  \n");
     try {
-      index.start();
+      await index.start();
       expect(index.conversationIds()).toEqual(["a"]);
       expect(index.hash("a")).toBe(scratchpadHash("- [ ] one\n"));
       expect(index.hash("b")).toBeUndefined();
@@ -94,7 +94,7 @@ describe("scratchpad index", () => {
     const { index, write, changes, root } = setup(active);
     write("run", "- [ ] first\n");
     write("idle", "- [ ] idle\n");
-    index.start();
+    await index.start();
     try {
       write("run", "- [x] first\n");
       await until(() => changes.length === 1);
@@ -126,7 +126,7 @@ describe("scratchpad index", () => {
   test("a followed conversation is watched: edits, editors that rename over it, emptied files", async () => {
     const { index, write, changes, root } = setup();
     write("conv", "- [ ] one\n");
-    index.start();
+    await index.start();
     try {
       index.watch("conv");
       index.watch("conv");
@@ -181,6 +181,7 @@ describe("scratchpad through a real daemon", () => {
     let commandHandler: ReturnType<typeof createHandler> | null = null;
     const server = new DaemonServer(socketPath, (client, cmd) => commandHandler?.(client, cmd));
     commandHandler = createHandler(server);
+    await commandHandler.ready;
     await server.start();
 
     const events: Event[] = [];

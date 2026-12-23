@@ -161,6 +161,8 @@ export interface HandlerLifecycle {
 
 export interface DaemonCommandHandler {
   (client: ConnectedClient, cmd: Command): Promise<void>;
+  /** Resolves once the scratchpads are read: until then summaries do not name them. Await it before clients connect. */
+  ready: Promise<void>;
   stop(): Promise<void>;
   backgroundTaskComplete(convId: string, completion: BackgroundTaskCompletion): void;
   /** /proxy links of this daemon; main.ts starts and stops them. */
@@ -511,7 +513,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       broadcastConversationUpdated(server, convId);
     },
   });
-  scratchpads.start();
+  const scratchpadsRead = scratchpads.start();
   setActiveScratchpadIndex(scratchpads);
   /** The bootstrap's scratchpad contents the client lacks: the conversations it shows first, then the most recent, up to this many bytes. */
   const SCRATCHPAD_BOOTSTRAP_BYTES = 256 * 1024;
@@ -544,7 +546,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           return;
         }
         scratchpads.watch(convId);
-        scratchpads.check(convId);
+        // What is known now; onChange tells of anything newer.
+        void scratchpads.check(convId);
         const entry = scratchpads.get(convId);
         if (entry) sendScratchpad(client, convId, entry);
       })
@@ -5058,6 +5061,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
 
   return Object.assign(handleCommand, {
+    ready: scratchpadsRead,
     stop: async () => {
       await shutdownAppConversations();
       stopAppApi();
