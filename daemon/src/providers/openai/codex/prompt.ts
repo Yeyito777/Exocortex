@@ -14,10 +14,11 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ApiContentBlock, ApiMessage } from "../../../messages";
+import { flushDiskSync, writeFileSoon } from "../../../disk-queue";
 import { log } from "../../../log";
 import { isValidImagePayload } from "../../../image-validation";
 import { trailingUserMessages } from "../../anthropic/prompt";
@@ -55,6 +56,7 @@ function loadHeads(): Map<string, string> {
   if (heads) return heads;
   heads = new Map();
   try {
+    flushDiskSync(headsPath());
     if (existsSync(headsPath())) {
       const parsed = JSON.parse(readFileSync(headsPath(), "utf8")) as Record<string, string>;
       for (const [thread, mark] of Object.entries(parsed)) if (typeof mark === "string") heads.set(thread, mark);
@@ -71,14 +73,9 @@ export function setThreadHead(threadId: string, mark: string): void {
   map.delete(threadId);
   map.set(threadId, mark);
   while (map.size > MAX_HEADS) map.delete(map.keys().next().value!);
-  try {
-    mkdirSync(dirname(headsPath()), { recursive: true });
-    const tmp = `${headsPath()}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Object.fromEntries(map)));
-    renameSync(tmp, headsPath());
-  } catch (error) {
-    log("warn", `codex: could not save thread heads: ${error instanceof Error ? error.message : error}`);
-  }
+  writeFileSoon(headsPath(), () => JSON.stringify(Object.fromEntries(map)), {
+    onError: error => log("warn", `codex: could not save thread heads: ${error instanceof Error ? error.message : error}`),
+  });
 }
 
 export function threadHead(threadId: string): string | undefined {

@@ -19,12 +19,13 @@
  * text as they always did.
  */
 
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { copyFileSync, existsSync, readFileSync } from "fs";
+import { join } from "path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
 import { MAX_EXO_SUBAGENT_DEPTH, type Block, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
+import { flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
 const FILE_VERSION = 1;
@@ -174,9 +175,10 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
 }
 
 export function reloadPendingSubagentNotifications(): PendingSubagentNotification[] {
+  const path = pendingSubagentNotificationsPath();
+  flushDiskSync(path);
   notifications.clear();
   loaded = true;
-  const path = pendingSubagentNotificationsPath();
   if (!existsSync(path)) return [];
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<PendingSubagentNotificationsFile>;
@@ -202,18 +204,17 @@ function ensureLoaded(): void {
 function save(): void {
   const path = pendingSubagentNotificationsPath();
   if (notifications.size === 0) {
-    try { unlinkSync(path); } catch { /* absent */ }
+    removeFileSoon(path);
     return;
   }
-  mkdirSync(dirname(path), { recursive: true });
-  const file: PendingSubagentNotificationsFile = {
+  writeFileSoon(path, () => JSON.stringify({
     version: FILE_VERSION,
     updatedAt: Date.now(),
     notifications: [...notifications.values()],
-  };
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file, null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
+  } satisfies PendingSubagentNotificationsFile, null, 2) + "\n", {
+    mode: 0o600,
+    onError: err => log("error", `subagent notifications: could not save: ${err instanceof Error ? err.message : String(err)}`),
+  });
 }
 
 export function listPendingSubagentNotifications(
@@ -277,16 +278,10 @@ export function beginPendingSubagentNotification(
     createdAt: now,
     updatedAt: now,
   };
-  // One write replaces the held notice: if it fails, the report stays owed.
+  // One write replaces the held notice.
   for (const held of superseded) notifications.delete(held.id);
   notifications.set(record.id, record);
-  try {
-    save();
-  } catch (err) {
-    notifications.delete(record.id);
-    for (const held of superseded) notifications.set(held.id, held);
-    throw err;
-  }
+  save();
   return { ...record };
 }
 
@@ -651,5 +646,6 @@ export function getSubagentNotificationRuntime(server: object): SubagentNotifica
 export function resetPendingSubagentNotificationsForTest(): void {
   notifications.clear();
   loaded = true;
-  try { unlinkSync(pendingSubagentNotificationsPath()); } catch { /* absent */ }
+  removeFileSoon(pendingSubagentNotificationsPath());
+  flushDiskSync();
 }

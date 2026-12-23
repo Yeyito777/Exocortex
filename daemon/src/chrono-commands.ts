@@ -11,6 +11,8 @@ import {
   listChronoSchedules,
   queuedChronoWakeScheduleIds,
   type ChronoSchedule,
+  chronoSaved,
+  savedSchedule,
 } from "./chrono-service";
 
 function summarize(schedule: ChronoSchedule): ChronoScheduleSummary {
@@ -57,7 +59,7 @@ function matchScheduleIds(query: string, ids: string[]): { ids?: string[]; error
   return { error: `${typed} matches ${matches.length} schedules (${matches.map(id => chronoShortId(id)).join(", ")}); type more of the id.` };
 }
 
-export function runChronoCommand(cmd: ChronoCommand): { event?: ChronoResultEvent; error?: string } {
+export async function runChronoCommand(cmd: ChronoCommand): Promise<{ event?: ChronoResultEvent; error?: string }> {
   const result = (extra: Partial<ChronoResultEvent> = {}): { event: ChronoResultEvent } => ({
     event: {
       type: "chrono_result",
@@ -74,14 +76,14 @@ export function runChronoCommand(cmd: ChronoCommand): { event?: ChronoResultEven
   if (cmd.action === "create") {
     const { repeat, error } = wireRepeat(cmd.repeat);
     if (error) return { error };
-    const created = createChronoSchedule({
+    const created = await savedSchedule(createChronoSchedule({
       ownerConversationId: cmd.convId,
       at: optionalString(cmd.at),
       repeat,
       timezone: optionalString(cmd.timezone),
       message: optionalString(cmd.message),
       command: optionalString(cmd.command),
-    });
+    }));
     if (!created.schedule) return { error: created.error ?? "Could not create Chrono schedule." };
     return result({ created: summarize(created.schedule) });
   }
@@ -98,6 +100,7 @@ export function runChronoCommand(cmd: ChronoCommand): { event?: ChronoResultEven
       const outcome = cancelChronoSchedule(id, cmd.convId);
       if (outcome.cancelled) cancelled.push(outcome.cancelled);
     }
+    await chronoSaved();
     return result({ cancelled });
   }
 

@@ -1,4 +1,5 @@
-import { appendFileSync, mkdirSync, readdirSync, rmSync, statSync, unlinkSync } from "fs";
+import { rmSync } from "node:fs";
+import { readdir, stat, unlink } from "node:fs/promises";
 import { createHash } from "crypto";
 import { join } from "path";
 import { diagnosticsDir, worktreeName } from "@exocortex/shared/paths";
@@ -7,6 +8,7 @@ import type { ApiContentBlock, ApiMessage, ModelId, ProviderId, TokenTrackingCon
 import type { ApiToolCall, ModelRequestDiagnostics, StreamResult } from "./providers/types";
 import { canonicalizeModel } from "./providers/registry";
 import { classifyInputTokenUsage } from "./token-stats";
+import { appendFileSoon, flushDiskSync } from "./disk-queue";
 import { log } from "./log";
 
 const DIAGNOSTICS_VERSION = 2;
@@ -43,7 +45,7 @@ function diagnosticsFile(kind: DiagnosticKind, timestamp: number): string {
   return join(diagnosticsDir(), kind, `${INSTANCE_ID}-${localDay(timestamp)}.jsonl`);
 }
 
-function removeExpiredDiagnostics(timestamp: number): void {
+async function removeExpiredDiagnostics(timestamp: number): Promise<void> {
   if (timestamp - lastRetentionCheckAt < RETENTION_CHECK_INTERVAL_MS) return;
   lastRetentionCheckAt = timestamp;
   const cutoffDay = localDay(timestamp - DIAGNOSTICS_RETENTION_DAYS * 24 * 60 * 60 * 1000);
@@ -51,7 +53,7 @@ function removeExpiredDiagnostics(timestamp: number): void {
     const dir = join(diagnosticsDir(), kind);
     let files: string[];
     try {
-      files = readdirSync(dir);
+      files = await readdir(dir);
     } catch {
       continue;
     }
@@ -60,7 +62,7 @@ function removeExpiredDiagnostics(timestamp: number): void {
       if (!day || day >= cutoffDay) continue;
       const file = join(dir, name);
       try {
-        unlinkSync(file);
+        await unlink(file);
         fullDiagnosticsFiles.delete(file);
         diagnosticsFileBytes.delete(file);
       } catch (err) {
@@ -71,33 +73,24 @@ function removeExpiredDiagnostics(timestamp: number): void {
 }
 
 function appendDiagnostic(kind: DiagnosticKind, timestamp: number, record: Record<string, unknown>): void {
+  void removeExpiredDiagnostics(timestamp);
+  const file = diagnosticsFile(kind, timestamp);
+  if (fullDiagnosticsFiles.has(file)) return;
+  const failed = (err: unknown) => log("warn", `diagnostics: failed to append ${kind}: ${err instanceof Error ? err.message : err}`);
   try {
-    removeExpiredDiagnostics(timestamp);
-    const file = diagnosticsFile(kind, timestamp);
-    if (fullDiagnosticsFiles.has(file)) return;
-    const line = JSON.stringify(record) + "\n";
-    const lineBytes = Buffer.byteLength(line, "utf8");
-    let existingBytes = diagnosticsFileBytes.get(file);
-    if (existingBytes === undefined) {
-      try {
-        existingBytes = statSync(file).size;
-      } catch {
-        // A missing daily file starts at zero bytes.
-        existingBytes = 0;
-      }
-      diagnosticsFileBytes.set(file, existingBytes);
-    }
-    if (existingBytes + lineBytes > DIAGNOSTICS_FILE_MAX_BYTES) {
-      fullDiagnosticsFiles.add(file);
-      log("warn", `diagnostics: capped ${file} at ${DIAGNOSTICS_FILE_MAX_BYTES} bytes; skipping further records today`);
-      return;
-    }
-    mkdirSync(join(diagnosticsDir(), kind), { recursive: true });
-    appendFileSync(file, line, { mode: 0o600 });
-    diagnosticsFileBytes.set(file, existingBytes + lineBytes);
-  } catch (err) {
-    log("warn", `diagnostics: failed to append ${kind}: ${err instanceof Error ? err.message : err}`);
-  }
+    appendFileSoon(file, `${JSON.stringify(record)}\n`, {
+      mode: 0o600,
+      onError: failed,
+      // The daily cap counts what the file holds already, from the first append on.
+      beforeAppend: async bytes => {
+        const total = (diagnosticsFileBytes.get(file) ?? await stat(file).then(found => found.size, () => 0)) + bytes;
+        diagnosticsFileBytes.set(file, total);
+        if (total <= DIAGNOSTICS_FILE_MAX_BYTES || fullDiagnosticsFiles.has(file)) return;
+        fullDiagnosticsFiles.add(file);
+        log("warn", `diagnostics: capped ${file} at ${DIAGNOSTICS_FILE_MAX_BYTES} bytes; skipping further records today`);
+      },
+    });
+  } catch (err) { failed(err); }
 }
 
 function byteLength(value: string): number {
@@ -272,6 +265,7 @@ export function recordToolCallDiagnostics(input: ToolCallDiagnosticsInput): void
 }
 
 export function resetDiagnosticsForTest(): void {
+  flushDiskSync();
   rmSync(diagnosticsDir(), { recursive: true, force: true });
   lastRetentionCheckAt = 0;
   fullDiagnosticsFiles.clear();

@@ -42,11 +42,13 @@ writeFileSync(join(work, "bin", "ssh"), `#!/bin/sh\nexec bun ${JSON.stringify(jo
 chmodSync(join(work, "bin", "ssh"), 0o755);
 /** A directory whose `ssh` reaches `fakehost` for real (e.g. a private sshd behind a delaying forwarder). */
 const sshBin = option("--ssh-bin") ?? join(work, "bin");
-mkdirSync(join(repo, "config", "storage"), { recursive: true });
+// A sandbox (scripts/dev/perfbench/tui-ssh) has its own config root.
+const storage = join(process.env.EXOCORTEX_CONFIG_DIR ?? join(repo, "config"), "storage");
+mkdirSync(storage, { recursive: true });
 
 try {
   for (let run = 1; run <= runs; run++) {
-    writeFileSync(join(repo, "config", "storage", "tui-state.json"), JSON.stringify({
+    writeFileSync(join(storage, "tui-state.json"), JSON.stringify({
       version: 2,
       focusedConversationId: focus,
       sidebar: { open: true, currentFolderId: null, selectedItem: null, scrollOffset: 0 },

@@ -529,6 +529,9 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!this.readOnly) {
       this.db.exec("PRAGMA journal_mode=WAL");
       this.db.exec("PRAGMA synchronous=NORMAL");
+      // Cut the log when it starts over. Its old pages have mostly left the page
+      // cache, and writing part of one reads it back from a busy disk first.
+      this.db.exec("PRAGMA journal_size_limit=0");
       this.setBackgroundCheckpoints(false);
     }
     const foreignKeys = this.db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys;

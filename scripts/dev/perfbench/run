@@ -15,8 +15,10 @@ ROOT="$(mktemp -d "$CACHE/runs/XXXXXX")"
 trap '[[ -n "${KEEP:-}" ]] && echo "kept $ROOT" || rm -rf -- "$ROOT"' EXIT
 DATA="$(cd "$REPO" && EXOCORTEX_CONFIG_DIR="$ROOT/config" bun -e 'import { dataDir } from "./shared/src/paths"; process.stdout.write(dataDir())')"
 mkdir -p "$DATA" "$ROOT/config/runtime" "$ROOT/config/secrets" "$ROOT/home"
-# Gently: a full-speed multi-GB write stalls every other process that saves to this disk.
-ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"; sync -d "$DATA/exocortex.sqlite3"
+# One copy, put back as it was before each run; a run that is kept gets its own.
+WORK="$CACHE/work-$(basename "$FIXTURE")"
+if [[ -n "${KEEP:-}" ]]; then ionice -c3 rsync --bwlimit=400M "$FIXTURE" "$DATA/exocortex.sqlite3"
+else ionice -c3 "$HERE/restore-db.py" "$FIXTURE" "$WORK"; ln "$WORK" "$DATA/exocortex.sqlite3"; fi
 cp "$MAIN/config/system.base.md" "$ROOT/config/"
 # Done long ago on the live daemon; undone, it reads every chat at startup.
 echo '{"version":1,"dryRun":false,"restamps":[]}' >"$DATA/owner-reply-restamp-v1.json"

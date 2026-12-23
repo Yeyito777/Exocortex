@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HistoryCache } from "./history-cache";
@@ -48,9 +48,8 @@ describe("on-disk view store", () => {
     const reopened = new ViewCacheStore(dir);
     expect(reopened.rev("c1")).toBe("e.5");
     expect(reopened.get("c1")!.loaded.entries).toEqual([entry("new")]);
-    // Each get is its own copy: handlers mutate what they are given.
-    (reopened.get("c1")!.loaded.entries[0] as { text: string }).text = "mutated";
-    expect(reopened.get("c1")!.loaded.entries).toEqual([entry("new")]);
+    // Held in memory from then on: reopening neither reads nor parses.
+    expect(reopened.get("c1")).toBe(reopened.get("c1"));
   });
 
   test("evicts the least recently used by count and bytes, and never keeps an oversized view", async () => {
@@ -384,12 +383,13 @@ describe("copies kept current by pushes", () => {
   /**
    * Two TUIs on one machine share the directory. Each watches its own copy of
    * c (their windows differ, so the daemon split the pages differently), a
-   * turn ends and both keep the push; B quits last, writing its copy over A's.
+   * turn ends and both keep the push; B quits last, writing its copy over A's,
+   * which A no longer holds in memory.
    */
   async function sharedDirectory() {
     const dir = tempDir();
     const tui = (copySeq: number, pageEntries: DisplayEntry[], backfillEntries: DisplayEntry[]) => {
-      const cache = new ViewCache(new ViewCacheStore(dir, undefined, 60_000), 1);
+      const cache = new ViewCache(new ViewCacheStore(dir, undefined, 60_000, 0), 1);
       cache.setContext(() => ({ openConvId: null, request: () => ({ turns: 5, backfillTurns: 10 }), summary: () => ({ streaming: false }) }));
       cache.connected(() => {});
       cache.sent(cache.prepare(open("c", `${copySeq}`)));
@@ -429,12 +429,26 @@ describe("copies kept current by pushes", () => {
     expect(cache.prepare(open("c", "r3"))).not.toHaveProperty("baseCopy");
   });
 
+  test("the most recent copies are read ahead without blocking, within the memory budget", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    for (const [index, id] of ["a", "b", "c"].entries()) first.put(view(id), 1_000 * (index + 1));
+    await first.flush();
+    const size = statSync(join(dir, "c@e.1@f.json")).size;
+    const store = new ViewCacheStore(dir, undefined, undefined, 2.5 * size);
+    await store.warm(3);
+    rmSync(dir, { recursive: true });
+    expect(store.get("c")!.loaded.entries).toEqual([entry("a")]);
+    expect(store.get("b")!.loaded.entries).toEqual([entry("a")]);
+    expect(store.get("a")).toBeNull();
+  });
+
   test("write pushed copies lazily, and all of them on exit; a restarted TUI reads them as not known current", async () => {
     const dir = tempDir();
     const store = new ViewCacheStore(dir, undefined, 60_000);
     store.put(view("c"));
     await store.flush();
-    store.put({ ...view("c", "e.2"), live: live([thinking("streaming")]) }, 0, true);
+    store.put({ ...view("c", "e.2"), live: live([thinking("streaming")]) }, 0);
     expect(store.get("c")!.live!.blocks).toEqual([thinking("streaming")]);
     expect(readdirSync(dir)).toEqual(["c@e.1@f.json"]);
     store.flushSync();

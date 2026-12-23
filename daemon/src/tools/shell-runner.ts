@@ -1,6 +1,6 @@
 import { spawn } from "child_process";
 import { randomBytes } from "crypto";
-import { mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "fs";
 import { basename, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { job } from "../freeze-monitor";
@@ -99,7 +99,8 @@ let toolOutputSwept = false;
  */
 export function toolOutputPath(prefix: string, id: string): string {
   const dir = join(runtimeDir(), "tool-output");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // mkdir waits for the disk even when the directory is there; looking does not.
+  if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
   if (!toolOutputSwept) {
     toolOutputSwept = true;
     const cutoff = Date.now() - TOOL_OUTPUT_MAX_AGE_MS;

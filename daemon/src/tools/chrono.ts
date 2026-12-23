@@ -10,6 +10,9 @@ import {
   listChronoSchedules,
   type CreateScheduleInput,
   type RepeatInput,
+  chronoSaved,
+  savedSchedule,
+  savedSleep,
 } from "../chrono-service";
 import { onBackgroundTaskEnded, type CompletedConversationTask } from "../conversation-activity";
 import { checkChronoWaitTarget, chronoWaitTargetLabel, waitForChronoWaitTarget } from "../chrono-wait-targets";
@@ -218,13 +221,13 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
       }
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       if (context.toolCallId && context.canDeferToolResult) {
-        const deferred = deferChronoSleep({
+        const deferred = await savedSleep(deferChronoSleep({
           conversationId: convId,
           toolCallId: context.toolCallId,
           startedAt,
           durationMs: maxWaitMs,
           wait: { taskId, maxWait, ownerConversationId },
-        });
+        }));
         if (!deferred.sleep) return { output: deferred.error ?? "Could not defer Chrono wait.", isError: true };
         return {
           output: "",
@@ -318,12 +321,12 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     const dueAt = startedAt + durationMs;
     const taskId = `chrono:sleep:${context.toolCallId ?? startedAt}`;
     if (durationMs > LONG_CHRONO_SLEEP_THRESHOLD_MS && context.toolCallId && context.canDeferToolResult) {
-      const deferred = deferChronoSleep({
+      const deferred = await savedSleep(deferChronoSleep({
         conversationId: convId,
         toolCallId: context.toolCallId,
         startedAt,
         durationMs,
-      });
+      }));
       if (!deferred.sleep) return { output: deferred.error ?? "Could not defer Chrono sleep.", isError: true };
       return {
         output: "",
@@ -388,7 +391,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
 
   if (selected === "wake") {
     if (input.wakes === undefined) {
-      const result = createChronoSchedule(wakeScheduleInput(input, convId));
+      const result = await savedSchedule(createChronoSchedule(wakeScheduleInput(input, convId)));
       if (!result.schedule) return { output: result.error ?? "Could not create Chrono schedule.", isError: true };
       return { output: scheduledWakeOutput(result.schedule), isError: false };
     }
@@ -400,7 +403,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
       const lines = created.invalid.map(({ index, error }) => `wakes[${index}]: ${error}`);
       return { output: `Invalid wakes; nothing was scheduled:\n${lines.join("\n")}`, isError: true };
     }
-    const { results } = created;
+    const results = await Promise.all(created.results.map(savedSchedule));
     if (wakes.length === 1) {
       const [result] = results;
       return result.schedule
@@ -441,6 +444,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
         includeOutput: hardWake.include_output,
       } : undefined,
     });
+    if (result.schedule) await chronoSaved();
     return result.schedule
       ? { output: `Adopted Chrono schedule:\n${formatSchedule(result.schedule)}`, isError: false }
       : { output: result.error ?? "Could not adopt Chrono schedule.", isError: true };
@@ -454,6 +458,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
       return { output: `cancel accepts at most ${MAX_CANCEL_SCHEDULE_IDS} schedule ids per call; got ${ids.length}. Nothing was cancelled.`, isError: true };
     }
     const results = ids.map(id => cancelChronoSchedule(id, convId));
+    await chronoSaved();
     if (ids.length === 1) {
       const [result] = results;
       return result.cancelled

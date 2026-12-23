@@ -36,9 +36,10 @@
 
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeSdks } from "./sdk";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
+import { flushDiskSync, removeFileSoon, writeFileSoon } from "../../disk-queue";
 import type { FableUsage, UsageData, UsageResetCredits, UsageWindow } from "../../messages";
 import { emitClaudeAccountsChanged } from "./account-events";
 import { claudeDailyReset } from "../../usage-limit-wait";
@@ -105,6 +106,7 @@ function isUsageData(value: unknown): value is UsageData {
 
 function loadFromDisk(): Array<[string, AccountUsageEntry]> {
   try {
+    flushDiskSync(USAGE_FILE);
     if (!existsSync(USAGE_FILE)) return [];
     const parsed = JSON.parse(readFileSync(USAGE_FILE, "utf-8")) as unknown;
     // Before multiple accounts the file held the one account's usage.
@@ -122,11 +124,7 @@ function loadFromDisk(): Array<[string, AccountUsageEntry]> {
 function saveToDisk(): void {
   const file: UsageFile = { version: 2, accounts: {} };
   for (const [id, entry] of entries) file.accounts[id] = { usage: entry.usage, limitedUntil: entry.limitedUntil };
-  try {
-    writeFileSync(USAGE_FILE, JSON.stringify(file));
-  } catch {
-    // best-effort
-  }
+  writeFileSoon(USAGE_FILE, () => JSON.stringify(file));
 }
 
 function entryFor(account: string): AccountUsageEntry {
@@ -420,15 +418,8 @@ export function clearUsage(account?: string): void {
   remoteRefreshes.clear();
   if (account) tokenUsage.delete(account);
   else tokenUsage.clear();
-  try {
-    if (entries.size === 0) {
-      if (existsSync(USAGE_FILE)) unlinkSync(USAGE_FILE);
-    } else {
-      saveToDisk();
-    }
-  } catch {
-    // best-effort
-  }
+  if (entries.size === 0) removeFileSoon(USAGE_FILE);
+  else saveToDisk();
 }
 
 /** Sum one window across accounts; each account adds 100 points of capacity. */

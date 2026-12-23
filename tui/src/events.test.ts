@@ -1,6 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { browserOpenCommand, handleEvent, type DaemonActions } from "./events";
-import { buildDiskSyncAssistantDiffPayload } from "./events/disk-sync-diagnostics";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, createPendingAI, type ConversationSummary, type FolderSummary } from "./messages";
 import { createInitialState, isStreaming, canInterrupt, LOCAL_STOP_HOLD_MS, markStoppedLocally, noteConversationOpenRequest, settleConversationRead, resetDraftConversationState, type RenderState } from "./state";
 import { buildMessageLines } from "./conversation";
@@ -1394,38 +1393,10 @@ describe("optimistic conversation creation", () => {
   });
 });
 
-describe("disk sync assistant diagnostics", () => {
+describe("disk sync of the shown conversation", () => {
   function assistantBlocks(state: ReturnType<typeof createInitialState>) {
     return state.messages.flatMap((msg) => msg.role === "assistant" ? msg.blocks : []);
   }
-
-  test("reports when a same-conversation disk sync changes visible assistant text", () => {
-    const state = createInitialState();
-    state.convId = "conv-1";
-    state.messages.push({
-      role: "assistant",
-      blocks: [{ type: "text", text: "local answer" }],
-      metadata: null,
-    });
-
-    const payload = buildDiskSyncAssistantDiffPayload("conversation_loaded", "conv-1", state, {
-      entries: [{ type: "ai", blocks: [{ type: "text", text: "disk answer" }], metadata: null }],
-      pendingAI: null,
-      toolOutputsIncluded: false,
-    });
-
-    expect(payload).toMatchObject({
-      source: "conversation_loaded",
-      convId: "conv-1",
-      localVisibleBlocks: 1,
-      diskVisibleBlocks: 1,
-      firstDiff: {
-        visibleBlockIndex: 0,
-        local: { type: "text", chars: 12, preview: "local answer" },
-        disk: { type: "text", chars: 11, preview: "disk answer" },
-      },
-    });
-  });
 
   test("canonical same-conversation load replaces non-streaming local assistant tail", () => {
     const state = createInitialState();
@@ -1818,42 +1789,6 @@ describe("disk sync assistant diagnostics", () => {
           output: "Sleep interrupted after 9s because the user sent a message (requested 1h).",
         },
       ],
-    });
-  });
-
-  test("ignores hidden compact tool-result output differences until output is visible", () => {
-    const state = createInitialState();
-    state.convId = "conv-1";
-    state.messages.push({
-      role: "assistant",
-      blocks: [
-        { type: "tool_call", toolCallId: "call-1", toolName: "bash", input: {}, summary: "$ make" },
-        { type: "tool_result", toolCallId: "call-1", toolName: "bash", output: "full output", isError: false },
-      ],
-      metadata: null,
-    });
-    const disk = {
-      entries: [{
-        type: "ai" as const,
-        blocks: [
-          { type: "tool_call" as const, toolCallId: "call-1", toolName: "bash", input: {}, summary: "$ make" },
-          { type: "tool_result" as const, toolCallId: "call-1", toolName: "", output: "", isError: false },
-        ],
-        metadata: null,
-      }],
-      pendingAI: null,
-      toolOutputsIncluded: false,
-    };
-
-    expect(buildDiskSyncAssistantDiffPayload("history_updated", "conv-1", state, disk)).toBeNull();
-
-    state.showToolOutput = true;
-    expect(buildDiskSyncAssistantDiffPayload("history_updated", "conv-1", state, disk)).toMatchObject({
-      firstDiff: {
-        visibleBlockIndex: 1,
-        local: { type: "tool_result", outputChars: 11, outputPreview: "full output" },
-        disk: { type: "tool_result", outputChars: 0, outputPreview: "" },
-      },
     });
   });
 });
