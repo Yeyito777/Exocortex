@@ -18,6 +18,11 @@ more to the daemon log:
 Name main-thread work that may be slow with `job("what it does", () => …)`; it
 costs 0.15 µs. Only its synchronous part counts, up to the first `await`.
 
+The database is written in a worker
+([design](./sqlite-conversation-store/design.md#connection-and-transaction-model)).
+Where the main thread still waits for it, the job is `save: X` (a write that
+blocks) or `wait for save: X` (a read behind one).
+
 To see the kernel function a live freeze sleeps in, run
 `scripts/dev/stall-watch.py PID` beside it.
 

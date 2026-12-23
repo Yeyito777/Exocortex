@@ -322,6 +322,8 @@ export interface DiagnosticsConfig {
    * are retained for seven days and capped at 32 MiB per kind/day.
    */
   performanceProfiling?: boolean;
+  /** Write the conversation database on the daemon's main thread instead of in a worker. Read at start. */
+  inlineSaves?: boolean;
   /** Preserve unknown future diagnostic settings. */
   [diagnostic: string]: unknown;
 }
@@ -467,6 +469,10 @@ export function defaultExocortexConfig(): ExocortexConfig {
 /** Whether the temporary correlated daemon/TUI performance profiler is enabled. */
 export function performanceProfilingEnabled(config: ExocortexConfig = readExocortexConfig()): boolean {
   return config.diagnostics?.performanceProfiling === true;
+}
+
+export function inlineSaves(config: ExocortexConfig = readExocortexConfig()): boolean {
+  return config.diagnostics?.inlineSaves === true;
 }
 
 function expandHome(path: string): string {

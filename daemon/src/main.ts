@@ -19,7 +19,7 @@ process.env.EXOCORTEX_SOCKET = socketPath();
 
 import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync } from "fs";
 import { connect as netConnect } from "net";
-import { agentWorkingDirectory } from "@exocortex/shared/config";
+import { agentWorkingDirectory, inlineSaves } from "@exocortex/shared/config";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import { diskSettled } from "./disk-queue";
 import { log } from "./log";
@@ -31,7 +31,7 @@ import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import * as convStore from "./conversations";
-import { closeConversationPersistence, hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startDisplaySplitting, stopBackgroundCheckpoints } from "./persistence";
+import { hasMessageMetadata, isSqliteConversationStore, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
@@ -264,8 +264,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_external_tools_stopped");
       convStore.flushAll();
       stopConversationLoader();
-      await stopBackgroundCheckpoints();
-      closeConversationPersistence();
+      await stopConversationPersistence();
       profileMark("shutdown_persistence_closed");
       await server.stop();
       clearStopRequest();
@@ -283,6 +282,7 @@ async function startDaemon(): Promise<void> {
   };
 
   await prepareConversationStoreSchema();
+  if (!inlineSaves()) await startConversationWriter(convStore.saveEvents);
   profileMark("conversation_schema_ready");
   commandHandler = createHandler(server, {
     requestRestart: () => { void shutdown(DAEMON_RESTART_EXIT_CODE, "client restart request"); },

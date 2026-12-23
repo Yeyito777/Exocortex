@@ -1,0 +1,151 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConversationWriter } from "./conversation-writer";
+import { createConversation, type Conversation } from "./messages";
+import { refuseMessages, stopDisk, storedTexts } from "./slow-disk-test-helper";
+import { WriterConversationStore } from "./writer-conversation-store";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+
+/** `dies`: the first worker does, at a save of a conversation titled so (test/dying-writer-worker.ts). */
+async function open(dies = false) {
+  const dir = mkdtempSync(join(tmpdir(), "exo-writer-"));
+  const path = join(dir, "store.sqlite3");
+  let workers = 0;
+  const writer = new ConversationWriter({ path, restartMs: 10, ...(dies ? { createWorker: () =>
+    new Worker(new URL(workers++ ? "./conversation-writer-worker.ts" : "../test/dying-writer-worker.ts", import.meta.url).href, { type: "module" }) } : {}) });
+  await writer.ready();
+  const saved: string[] = [], failed: string[] = [];
+  const store = new WriterConversationStore(writer, { saved: id => { saved.push(id); }, failed: (conv, error) => { failed.push(`${conv.id}: ${error.message}`); } });
+  cleanups.push(async () => { await writer.settled(); store.close(); await writer.stop(); rmSync(dir, { recursive: true, force: true }); });
+  return { store, writer, path, saved, failed };
+}
+
+function chat(store: WriterConversationStore, id: string): Conversation {
+  const conv = createConversation(id, "openai", "gpt-6.1-sol", 1, id);
+  store.save(conv);
+  return conv;
+}
+
+function say(store: WriterConversationStore, conv: Conversation, content: string): void {
+  conv.messages.push({ role: "user", content, metadata: null });
+  store.appendMessages(conv, conv.messages.length - 1);
+}
+
+test("saves are posted, stored in order, and seen by the next read", async () => {
+  const { store, writer, path, failed } = await open();
+  const a = chat(store, "a"), b = chat(store, "b");
+  await writer.settled();
+  const disk = await stopDisk(path);
+  for (let i = 0; i < 20; i++) { say(store, a, `a${i}`); if (i % 2) say(store, b, `b${i}`); }
+  // Edited and then saved whole, behind the appends.
+  a.messages[3]!.content = "edited";
+  store.save(a, { forceMessages: true });
+  a.messages[3]!.content = "edited after its save";
+  // Another conversation, or one with nothing under way, does not wait.
+  expect([store.saving("a"), store.saving("c"), store.has("c"), storedTexts(path, "a")]).toEqual([true, false, false, []]);
+
+  disk.release();
+  const expected = Array.from({ length: 20 }, (_, i) => i === 3 ? "edited" : `a${i}`);
+  expect(store.load("a")!.messages.map(message => message.content)).toEqual(expected);
+  expect(store.saving("a")).toBe(false);
+  await Promise.all([store.saved("a"), store.saved("b")]);
+  expect(storedTexts(path, "a")).toEqual(expected);
+  expect(storedTexts(path, "b")).toEqual(b.messages.map(message => message.content as string));
+  expect(failed).toEqual([]);
+});
+
+for (const how of ["ABORT", "ROLLBACK"] as const) {
+  test(`a refused save is reported once, takes nothing else with it (${how}), and can be made again`, async () => {
+    const { store, writer, path, failed } = await open();
+    const [a, b, c] = ["a", "b", "c"].map(id => chat(store, id)) as [Conversation, Conversation, Conversation];
+    say(store, b, "b first");
+    await writer.settled();
+    const allow = refuseMessages(path, "bad", how);
+    // All of these share a commit.
+    const disk = await stopDisk(path);
+    say(store, a, "a one");
+    say(store, b, "b bad");
+    say(store, c, "c one");
+    say(store, b, "b on top of it");
+    const refused = store.saved("b");
+    disk.release();
+    await expect(refused).rejects.toThrow();
+    await Promise.all([store.saved("a"), store.saved("c")]);
+    expect(failed).toEqual(["b: the disk is full"]);
+    expect([storedTexts(path, "a"), storedTexts(path, "b"), storedTexts(path, "c")]).toEqual([["a one"], ["b first"], ["c one"]]);
+
+    allow();
+    store.save(b);
+    say(store, b, "b last");
+    await store.saved("b");
+    expect(storedTexts(path, "b")).toEqual(["b first", "b bad", "b on top of it", "b last"]);
+    expect(failed).toHaveLength(1);
+  });
+}
+
+test("saves under way when the writer dies are reported, and the next one goes on from what is stored", async () => {
+  const { store, writer, path, failed } = await open(true);
+  const a = chat(store, "a"), b = chat(store, "b");
+  say(store, a, "a one");
+  await writer.settled();
+  const disk = await stopDisk(path);
+  say(store, a, "a two");
+  b.title = "die before";
+  say(store, b, "b one");
+  say(store, a, "a three");
+  const lost = Promise.allSettled([store.saved("a"), store.saved("b")]);
+  disk.release();
+  expect((await lost).map(result => result.status)).toEqual(["rejected", "rejected"]);
+  expect(failed.map(line => line.slice(0, 1)).sort()).toEqual(["a", "b"]);
+  expect([storedTexts(path, "a"), storedTexts(path, "b")]).toEqual([["a one"], []]);
+
+  store.save(a);
+  store.save(b);
+  say(store, a, "a four");
+  await Promise.all([store.saved("a"), store.saved("b")]);
+  expect([storedTexts(path, "a"), storedTexts(path, "b")]).toEqual([["a one", "a two", "a three", "a four"], ["b one"]]);
+  expect(failed).toHaveLength(2);
+});
+
+test("a save that was stored when the writer died is not made again", async () => {
+  const { store, writer, path, failed } = await open(true);
+  const a = chat(store, "a");
+  await writer.settled();
+  a.title = "die after";
+  say(store, a, "one");
+  await store.saved("a");
+  expect([failed, storedTexts(path, "a")]).toEqual([[], ["one"]]);
+  a.title = "goes on";
+  say(store, a, "two");
+  await store.saved("a");
+  expect([failed, storedTexts(path, "a")]).toEqual([[], ["one", "two"]]);
+});
+
+test("a write that blocks outlives the writer: it throws, and the next one is made", async () => {
+  const { store, writer, path } = await open(true);
+  const a = chat(store, "a");
+  await writer.settled();
+  const disk = await stopDisk(path, 300);
+  a.title = "die before";
+  say(store, a, "one");
+  expect(() => store.saveUnreadCounts({ a: 1 })).toThrow(/writer stopped/);
+  disk.release();
+  store.saveUnreadCounts({ a: 2 });
+  expect(store.loadUnreadCounts()).toEqual({ a: 2 });
+});
+
+test("stopping stores what is still queued", async () => {
+  const { store, writer, path } = await open();
+  const a = chat(store, "a");
+  await writer.settled();
+  const disk = await stopDisk(path);
+  for (let i = 0; i < 5; i++) say(store, a, `${i}`);
+  const stopped = writer.stop();
+  setTimeout(disk.release, 50);
+  await stopped;
+  expect(storedTexts(path, "a")).toEqual(["0", "1", "2", "3", "4"]);
+});

@@ -1774,15 +1774,15 @@ describe("unread persistence", () => {
     expect(getSummary(id)).toMatchObject({ unread: false });
   });
 
-  test("inbox notices keep the general unread dot without adding to the Chat badge", () => {
+  test("inbox notices keep the general unread dot without adding to the Chat badge", async () => {
     const id = mkId("inbox-count");
     create(id, "openai", "gpt-5.4", "inbox");
-    expect(appendExternalInboxNotification(id, "one")).toBe(true);
+    expect(await appendExternalInboxNotification(id, "one")).toBe(true);
     expect(getSummary(id)).toMatchObject({ unread: true, unreadCount: 0 });
     loadFromDisk();
     expect(getSummary(id)).toMatchObject({ unread: true, unreadCount: 0 });
     markUnread(id);
-    expect(appendExternalInboxNotification(id, "two")).toBe(true);
+    expect(await appendExternalInboxNotification(id, "two")).toBe(true);
     expect(unreadCount(id)).toBe(1);
     expect(getSummary(id)!.unreadCount).toBeUndefined();
     clearUnread(id);

@@ -2049,6 +2049,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     server.broadcast({ type: "connectivity_status", ...snapshot });
   });
 
+  convStore.setSaveRefusedListener((convId, reason) => {
+    server.sendToSubscribers(convId, { type: "error", convId, message: `This conversation could not be saved and is being tried again: ${reason}` });
+  });
+
   convStore.setQueuedMessagesChangedListener((messages) => {
     server.broadcast({ type: "queue_updated", messages: messages.filter(message => !isHiddenConversation(message.convId)) });
     // Automated input waits for a boundary, but would end a suspended chrono
@@ -2069,6 +2073,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     "set_fast_mode", "get_system_prompt", "load_tool_instructions",
     "save_tool_instructions",
   ]);
+  const READS_STORED = new Set([
+    "load_conversation", "load_conversation_history", "load_display_blocks", "load_tool_outputs", "get_conversation_info",
+  ]);
+  /** A turn that is storing this entry has taken it, and removes it from the queue once it has. */
+  const queueEntryTaken = async (queueId: string | undefined) => {
+    const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
+    if (convId && convStore.saving(convId)) await convStore.saved(convId).catch(() => {});
+  };
   // Commands for one conversation take effect in arrival order. An inline
   // `/model` arrives as set_model … send_message in one burst; without this the
   // warm-up let the turn be admitted first, under the old model. A command
@@ -2085,8 +2097,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
+    // The database's writer has what these are about to read: let it finish without holding everyone up.
+    const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms)) {
+    if (convId !== null && (earlier || warms || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       void started.then(() => {
@@ -2095,6 +2109,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     try {
       if (earlier) await earlier;
+      for (let tries = 0; tries < 5 && waitsForSave(); tries++) await convStore.saved(convId!).catch(() => {});
       if (cmd.type === "load_instructions" && convId) {
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
@@ -3103,8 +3118,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 status: queued.duplicate ? "duplicate" : "queued",
               });
             } else if (subscription.delivery === "inbox") {
-              await convStore.getAsync(subscription.convId);
-              if (!convStore.appendExternalInboxNotification(subscription.convId, envelope, Date.now(), subscription.id)) {
+              if (!await convStore.appendExternalInboxNotification(subscription.convId, envelope, Date.now(), subscription.id)) {
                 throw new Error("Conversation not found");
               }
               recordExternalNotificationReceipt(subscription.id, eventId);
@@ -3973,6 +3987,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "unqueue_message": {
+        await queueEntryTaken(cmd.queueId);
         const ok = cmd.queueId
           ? convStore.removeQueuedMessageById(cmd.queueId)
           : (cmd.convId && cmd.text ? convStore.removeQueuedMessage(cmd.convId, cmd.text) : false);
@@ -3985,6 +4000,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "update_queued_message": {
+        await queueEntryTaken(cmd.queueId);
         const existing = convStore.getQueuedMessageById(cmd.queueId);
         rememberSentImages(existing?.convId, cmd.images);
         if (existing?.command) {

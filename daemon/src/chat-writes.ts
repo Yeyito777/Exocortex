@@ -71,7 +71,7 @@ export interface ChatWriteResult { generation: number; contentBytes: number }
 /** A write, and what the conversation's stored state is once it has happened. */
 export interface PreparedChatWrite {
   write: ChatWrite;
-  after(): Omit<LoadedConversationState, "generation" | "readRevision">;
+  after(): Omit<LoadedConversationState, "generation" | "readRevision" | "row">;
 }
 
 interface LoadedMessageSnapshot {
@@ -95,7 +95,12 @@ export interface LoadedConversationState {
   activeContextRef: Conversation["activeContext"];
   lastUnwindReceipt: PersistedUnwindReceipt | null;
   readRevision?: string;
+  /** savedRow of the last write; absent when something else set its columns since. */
+  row?: string;
 }
+
+/** What a write leaves in the conversation's own row. */
+export const savedRow = (write: ChatWrite): string => JSON.stringify([write.fields, write.messageCount, write.storedCount]);
 
 export function optionalJson(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);
@@ -193,6 +198,13 @@ export class LoadedChats {
     this.ids.set(conv.id, new WeakRef(conv));
   }
 
+  /** Back to a state from `get`, when what was sent since is not stored. */
+  restore(conv: Conversation, state: LoadedConversationState | undefined, messageCount: number): void {
+    if (!state) { this.states.delete(conv); return; }
+    state.messages.length = messageCount; // later appends went onto the same array
+    this.set(conv, state);
+  }
+
   base(conv: Conversation | undefined): ChatBase | null {
     const state = conv && this.states.get(conv);
     return state ? { generation: state.generation, revision: state.readRevision } : null;
@@ -201,7 +213,7 @@ export class LoadedChats {
   /** `prepared` is stored, as `generation`. */
   wrote(conv: Conversation, prepared: PreparedChatWrite, generation: number | null): void {
     this.set(conv, {
-      ...prepared.after(), generation,
+      ...prepared.after(), generation, ...(prepared.write.kind === "append" ? {} : { row: savedRow(prepared.write) }),
       ...(this.states.get(conv)?.readRevision ? { readRevision: OUR_LAST_WRITE } : {}),
     });
   }
@@ -210,6 +222,7 @@ export class LoadedChats {
   wroteColumns(conv: Conversation): void {
     const state = this.states.get(conv);
     if (!state) return;
+    delete state.row;
     if (state.generation !== null) state.generation++;
     if (state.readRevision) state.readRevision = OUR_LAST_WRITE;
   }

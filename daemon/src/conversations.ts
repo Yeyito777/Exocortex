@@ -198,7 +198,8 @@ function canEvictCachedConversation(id: string): boolean {
   // An ephemeral app conversation exists only here.
   if (isEphemeralConversation(id)) return false;
   if (cachePins.has(id)) return false;
-  if (dirty.has(id)) return false;
+  // A save under way may yet be refused, and then only memory has it.
+  if (dirty.has(id) || persistence.saving(id)) return false;
   if (streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id)) return false;
   const activity = getConversationActivityCounts(id);
   return activity.subagentCount === 0 && activity.backgroundTaskCount === 0;
@@ -839,6 +840,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
   const loading = (async () => {
     for (let attempt = 0; attempt < 8; attempt++) {
       const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
+      await persistence.saved(id).catch(() => {});
       const result = await loadConversationOffThread(id);
       const newer = conversations.get(id);
       if (newer) {
@@ -876,6 +878,7 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   }
   if (!archiveWindow(current.messages)?.prefixSequence) return current;
   flush(id);
+  await persistence.saved(id);
   const result = await loadConversationOffThread(id, true);
   if (!result || conversations.get(id) !== current || streaming.isStreaming(id)
       || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id) || !persistence.adoptLoadedConversation(result)) {
@@ -1768,6 +1771,7 @@ export async function loadSystemInstructions(id: string): Promise<string | null>
     return getSystemInstructions(id) ?? (get(id) ? "" : null);
   }
   for (let attempt = 0; attempt < 8; attempt++) {
+    await persistence.saved(id).catch(() => {});
     const read = await loadInstructionsOffThread(id);
     // A turn or pending save may have arrived while the worker was reading.
     const live = conversations.get(id);
@@ -2527,6 +2531,67 @@ export function appendMessages(
   return true;
 }
 
+/** Resolves once everything saved of this conversation so far is stored, and rejects when it was refused. */
+export function saved(id: string): Promise<void> { return persistence.saved(id); }
+
+/** Whether a save of this conversation is under way: reading its history would wait for it. */
+export function saving(id: string): boolean { return persistence.saving(id); }
+
+/** Take messages that could not be stored out again, for a sender who is told so. Returns how many there were. */
+export function withdrawUnsaved(id: string, messages: readonly StoredMessage[]): number {
+  const conv = conversations.get(id);
+  if (!conv) return 0;
+  const before = conv.messages.length;
+  for (const message of messages) {
+    const index = conv.messages.lastIndexOf(message);
+    if (index >= 0) conv.messages.splice(index, 1);
+  }
+  markDirty(id, "messages");
+  streaming.setStreamingCommittedMessageCount(id, storedMessageCount(conv.messages));
+  updateSummaryFromConversation(conv);
+  return before - conv.messages.length;
+}
+
+/** Conversations whose last save was refused: only memory has them whole, and it is tried again. */
+const refusedSaves = new Map<string, { tries: number; timer: ReturnType<typeof setTimeout> }>();
+let saveRefusedListener: ((id: string, reason: string) => void) | null = null;
+/** Told once when a conversation starts to fail to save. */
+export function setSaveRefusedListener(listener: ((id: string, reason: string) => void) | null): void { saveRefusedListener = listener; }
+
+let pruneSoon: ReturnType<typeof setImmediate> | undefined;
+
+/** What the store says of each save it was handed. */
+export const saveEvents: persistence.SaveEvents = {
+  saved(id) {
+    if (conversations.has(id)) setCachedFileSize(id, cachedFileSize(id));
+    // It could not be evicted until now. Not here: this may run inside a read, with its caller holding a conversation.
+    if (cacheIsOverLimit()) pruneSoon ??= setImmediate(() => { pruneSoon = undefined; pruneConversationCache(); });
+    if (dirty.has(id) || !refusedSaves.has(id)) return;
+    clearTimeout(refusedSaves.get(id)!.timer);
+    refusedSaves.delete(id);
+    log("info", `conversations: ${id} is saved again`);
+  },
+  failed(conv, error) {
+    const { id } = conv;
+    if (conversations.get(id) !== conv) return;
+    // What was sent is compared with its rows again: it may have been edited in place.
+    contextAttributionDirty.delete(id);
+    messageContentDirty.add(id);
+    dirty.add(id);
+    const tries = (refusedSaves.get(id)?.tries ?? 0) + 1;
+    clearTimeout(refusedSaves.get(id)?.timer);
+    const timer = setTimeout(() => {
+      if (!dirty.has(id)) return;
+      try { flush(id); } catch (retry) { log("error", `conversations: failed to save ${id}: ${retry instanceof Error ? retry.message : String(retry)}`); }
+    }, Math.min(60_000, 500 * 2 ** tries));
+    timer.unref?.();
+    refusedSaves.set(id, { tries, timer });
+    if (tries > 1) return;
+    log("error", `conversations: failed to save ${id}, trying again: ${error.message}`);
+    saveRefusedListener?.(id, error.message);
+  },
+};
+
 /** Flush all dirty conversations. */
 export function flushAll(): void {
   clearSummaryIndexSaveTimer();
@@ -2580,6 +2645,7 @@ export const conversationCacheInternalsForTest = {
     pruneConversationCache();
   },
   evictClean(): void {
+    persistence.settleSaves();
     for (const id of [...conversationCacheLru.keys()]) {
       if (canEvictCachedConversation(id)) evictCachedConversation(id);
     }
@@ -3652,22 +3718,25 @@ export function unreadCount(convId: string): number {
  * model turn. It remains model-visible on the next user turn and is rendered as
  * a provenance-tagged system notice rather than user-authored text.
  */
-export function appendExternalInboxNotification(
+/** Resolves once it is stored; a notification that could not be is taken out again, for its sender to send another time. */
+export async function appendExternalInboxNotification(
   convId: string,
   text: string,
   startedAt = Date.now(),
   sourceId?: string,
-): boolean {
-  const conv = get(convId);
+): Promise<boolean> {
+  const conv = await getAsync(convId);
   if (!conv) return false;
-  if (!appendMessages(
-    convId,
-    [createModelVisibleSystemNotice(text, conv.model, "external_notification", startedAt, {
-      kind: "external_notification",
-      ...(sourceId ? { sourceId } : {}),
-    })],
-    { updatedAt: Math.max(conv.updatedAt, startedAt) },
-  )) return false;
+  const notice = createModelVisibleSystemNotice(text, conv.model, "external_notification", startedAt, {
+    kind: "external_notification",
+    ...(sourceId ? { sourceId } : {}),
+  });
+  if (!appendMessages(convId, [notice], { updatedAt: Math.max(conv.updatedAt, startedAt) })) return false;
+  try { await saved(convId); }
+  catch (error) {
+    withdrawUnsaved(convId, [notice]);
+    throw error;
+  }
   setUnreadCount(convId, unreadCount(convId));
   return true;
 }

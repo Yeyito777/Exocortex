@@ -428,9 +428,11 @@ export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boo
 export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
-  private readonly loaded = new LoadedChats();
+  protected readonly loaded = new LoadedChats();
   /** Per conversation, what this connection's last write left (staleReason). */
   private readonly written = new Map<string, WrittenChat>();
+  /** While writes share a transaction: what `written` said before it. */
+  private writtenBefore: Map<string, WrittenChat | undefined> | null = null;
   private closed = false;
   private readonly readOnly: boolean;
   private readonly faultInjection?: (point: string) => void;
@@ -1360,6 +1362,12 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!this.closed && !this.readOnly) this.db.exec(`PRAGMA wal_autocheckpoint=${active ? 65_536 : 1000}`);
   }
 
+  /** Between writes, for a connection that must do its own (checkpointsBesideWriters). */
+  checkpointLongLog(bytes = 4_000_000): void {
+    // Its first write after a whole checkpoint cuts the log.
+    if ((statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0) >= bytes) this.checkpoint("PASSIVE");
+  }
+
   sqliteVersion(): string {
     return this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version;
   }
@@ -2178,6 +2186,9 @@ export class SqliteConversationStore implements ConversationRepository {
     return true;
   }
 
+  /** The generation of a conversation's stored row. */
+  storedGeneration(id: string): number | null { return this.row(id, true)?.storage_generation ?? null; }
+
   /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
   updateChatColumns(id: string, fields: Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>, base: ChatBase | null): boolean {
     const entries = Object.entries(fields);
@@ -2191,7 +2202,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (base) written = { generation: row.storage_generation + 1, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
       return true;
     }).immediate();
-    if (written) this.written.set(id, written); else if (found) this.written.delete(id);
+    if (written) this.remember(id, written); else if (found) this.remember(id, undefined);
     return found;
   }
 
@@ -2898,8 +2909,35 @@ export class SqliteConversationStore implements ConversationRepository {
     for (const { id, before, after } of kept) {
       const written = this.written.get(id);
       const known = written?.revision === before ? written : { generation: this.row(id, true)!.storage_generation, ours: false };
-      this.written.set(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
+      this.remember(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
     }
+  }
+
+  private remember(id: string, written: WrittenChat | undefined): void {
+    if (this.writtenBefore && !this.writtenBefore.has(id)) this.writtenBefore.set(id, this.written.get(id));
+    if (written) this.written.set(id, written); else this.written.delete(id);
+  }
+
+  /** Run several writes in one commit. One that throws undoes only itself. */
+  together(writes: ReadonlyArray<() => unknown>): Array<{ value?: unknown; error?: unknown }> {
+    const each = (write: () => unknown) => {
+      try { return { value: this.db.transaction(write).immediate() }; } catch (error) { return { error }; }
+    };
+    const before = this.writtenBefore = new Map();
+    try {
+      return this.db.transaction(() => writes.map(write => {
+        const outcome = each(write);
+        // A full disk undoes the shared transaction, not just this write.
+        if (!this.db.inTransaction) throw outcome.error;
+        return outcome;
+      })).immediate();
+    } catch (error) {
+      this.writtenBefore = null;
+      for (const [id, written] of before) this.remember(id, written);
+      // Not even begun: the caller may try again. Else none is stored, and each says for itself why.
+      if ((error as { code?: string }).code?.startsWith("SQLITE_BUSY")) throw error;
+      return writes.map(each);
+    } finally { this.writtenBefore = null; }
   }
 
   /** Why a write made on `base` must not be stored over `row`, or null. */
@@ -2945,7 +2983,7 @@ export class SqliteConversationStore implements ConversationRepository {
     };
     if (write.kind === "save" || write.kind === "unwind") this.transactKeepingClonesCurrent([id], body);
     else this.db.transaction(body).immediate();
-    this.written.set(id, { generation: result.generation, revision, ours: true });
+    this.remember(id, { generation: result.generation, revision, ours: true });
     return result;
   }
 
@@ -3065,7 +3103,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return removed;
   }
 
-  private storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
+  protected storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     this.loaded.wrote(conv, prepared, this.applyChatWrite(prepared.write).generation);
   }
 
@@ -3385,7 +3423,7 @@ export class SqliteConversationStore implements ConversationRepository {
           this.db.query(`DELETE FROM ${table} WHERE conversation_id=?`).run(id);
         }
         this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
-        this.written.delete(id);
+        this.remember(id, undefined);
         if (deleted) purged.push(id);
       }
     });
