@@ -492,17 +492,17 @@ export function buildRequestedRestartNotice(record: RequestedRestartRecord, star
 export interface RequestedRestartNoticeSink {
   hasConversation(convId: string): boolean;
   /** Durably queue the notice; must be idempotent per token. */
-  queue(convId: string, text: string, token: string): void;
+  queue(convId: string, text: string, token: string, requestedAt: number): void;
 }
 
 /** Durable daemon-owned queue, deduplicated by token so a crash before settling cannot double-notify. */
 const conversationNoticeSink: RequestedRestartNoticeSink = {
   hasConversation: (convId) => convStore.hasConversation(convId),
-  queue: (convId, text, token) => {
+  queue: (convId, text, token, since) => {
     const automation = { kind: "daemon_restart" as const, sourceId: token };
     const alreadyDurable = convStore.hasMessageMetadata(convId, {
       "automation.kind": automation.kind, "automation.sourceId": automation.sourceId,
-    }) || convStore.getQueuedMessages(convId).some(message => (
+    }, { since }) || convStore.getQueuedMessages(convId).some(message => (
       message.automation?.kind === automation.kind && message.automation.sourceId === automation.sourceId
     ));
     if (alreadyDurable) return;
@@ -519,7 +519,7 @@ export function finishRequestedRestartBoot(
   pid = process.pid,
 ): void {
   if (sink.hasConversation(record.requestedBy)) {
-    sink.queue(record.requestedBy, buildRequestedRestartNotice(record, startedAt, pid), record.token);
+    sink.queue(record.requestedBy, buildRequestedRestartNotice(record, startedAt, pid), record.token, record.requestedAt);
   } else {
     log("warn", `requested-restart: requesting conversation ${record.requestedBy} no longer exists; dropping notice`);
   }

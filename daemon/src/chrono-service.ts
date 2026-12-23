@@ -1199,7 +1199,7 @@ export function quiesceChronoCommandsForConversation(conversationId: string): nu
 
 function occurrenceAlreadyDelivered(occurrence: PendingOccurrence): boolean {
   if (occurrence.target.kind !== "conversation") return false;
-  return convStore.hasMessageMetadata(occurrence.target.conversationId, { queueEntryId: occurrence.id });
+  return convStore.hasMessageMetadata(occurrence.target.conversationId, { queueEntryId: occurrence.id }, { since: occurrence.dueAt });
 }
 
 function capOutput(output: string): string {
@@ -1214,7 +1214,7 @@ function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandHardWak
     return;
   }
   const queueId = `${occurrence.id}:hard-wake`;
-  const alreadyDelivered = convStore.hasMessageMetadata(hardWake.conversationId, { queueEntryId: queueId });
+  const alreadyDelivered = convStore.hasMessageMetadata(hardWake.conversationId, { queueEntryId: queueId }, { since: occurrence.dueAt });
   if (alreadyDelivered || convStore.getQueuedMessageById(queueId)) return;
   const status = failed ? "failed or reported an escalation condition" : "completed";
   const text = [

@@ -966,6 +966,22 @@ export function isRealUserMessage(msg: StoredMessage): boolean {
   return msg.role === "user" && !isToolResultMessage(msg) && !isModelVisibleSystemNotice(msg);
 }
 
+export interface MetadataSearch {
+  /** A time before which the prompt looked for cannot have been made. */
+  since?: number;
+  /** Look among this role's messages instead of the prompts. */
+  role?: "assistant";
+}
+
+export function messageHasMetadata(message: StoredMessage, fields: Record<string, string | number | boolean>, role?: MetadataSearch["role"]): boolean {
+  if (role ? message.role !== role : !isRealUserMessage(message)) return false;
+  return Object.entries(fields).every(([path, value]) => {
+    let current: unknown = message.metadata;
+    for (const key of path.split(".")) current = (current as Record<string, unknown> | null)?.[key];
+    return current === value;
+  });
+}
+
 /** Build API-ready user content — structured array when images are present, plain string otherwise. */
 export function buildUserContent(text: string, images?: ImageAttachment[]): string | ApiContentBlock[] {
   if (!images?.length) return text;

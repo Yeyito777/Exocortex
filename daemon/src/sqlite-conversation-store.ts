@@ -23,6 +23,7 @@ import type {
   PersistedConversationSummary,
   PersistedFolderSummary,
   StoredMessage,
+  MetadataSearch,
 } from "./messages";
 import {
   activeContextCompactionHistoryCount,
@@ -74,6 +75,9 @@ import { copyStoredImages } from "./attachments";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 const SCHEMA_VERSION = 16;
+/** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
+const PROMPT_CLOCK_MARGIN_MS = 10 * 60_000;
+const OLDER_PROMPTS_READ = 16;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
@@ -2138,16 +2142,38 @@ export class SqliteConversationStore implements ConversationRepository {
     })();
   }
 
-  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
+  /**
+   * The newest prompt (isRealUserMessage) for which `match` holds, or null. A delivery is
+   * recognized by what is on its prompt, and prompts have an index, so a "no" reads none of a
+   * chat's replies and tool output. With `since`, a time before which the prompt cannot have been
+   * made, it reads only the prompts from then on: they are stored in the order of their startedAt.
+   */
+  private findPrompt(id: string, match: string, params: SQLQueryBindings[], since?: number): number | null {
+    let older = 0;
+    for (const row of this.iterateRows<{ sequence: number; startedAt: unknown; found: number | null }, SQLQueryBindings[]>(`
+      SELECT sequence, json_extract(metadata_json, '$.startedAt') AS startedAt, ${match} AS found
+      FROM messages m INDEXED BY messages_page_idx
+      WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence ${since === undefined ? "ASC" : "DESC"}
+    `, ...params, id)) {
+      if (row.found) return row.sequence;
+      // Not at the first: a client may send a prompt late, with the time it was written.
+      if (since !== undefined && typeof row.startedAt === "number" && row.startedAt < since - PROMPT_CLOCK_MARGIN_MS
+          && ++older === OLDER_PROMPTS_READ) return null;
+    }
+    return null;
+  }
+
+  /** Whether a prompt has this metadata; `since` as for findPrompt. With `role`, whether any message of that role has. */
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, { since, role }: MetadataSearch = {}): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([field]) => !/^[a-zA-Z_][\w]*(\.[a-zA-Z_][\w]*)*$/.test(field))) {
       throw new Error("Invalid message metadata predicate");
     }
-    const clauses = entries.map(() => "json_extract(metadata_json, ?) = ?");
-    const params: (string | number)[] = [id];
-    for (const [field, value] of entries) params.push(`$.${field}`, typeof value === "boolean" ? Number(value) : value);
-    if (role) { clauses.push("role=?"); params.push(role); }
-    return this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND ${clauses.join(" AND ")} LIMIT 1`).get(...params) != null;
+    const match = entries.map(() => "json_extract(metadata_json, ?) = ?").join(" AND ");
+    const params = entries.flatMap(([field, value]) => [`$.${field}`, typeof value === "boolean" ? Number(value) : value]);
+    return role
+      ? this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND role=? AND ${match} LIMIT 1`).get(id, role, ...params) != null
+      : this.findPrompt(id, match, params, since) !== null;
   }
 
   policyMetadata(id: string): Pick<Conversation, "provider" | "model" | "subagentPolicy" | "subagentMaxDepth"> | null {
@@ -2202,32 +2228,33 @@ export class SqliteConversationStore implements ConversationRepository {
     if (type === "tool_result") return this.db.query(
       "SELECT 1 FROM tool_outputs WHERE conversation_id=? AND tool_call_id=? LIMIT 1",
     ).get(id, toolId) != null;
-    return this.db.query(`
+    // Usually among the newest messages. Older ones are read forwards, which a cold disk does ten times faster.
+    const recent = Math.max(0, (this.row(id)?.stored_message_count ?? 0) - 512);
+    return [">=? ORDER BY m.sequence DESC", "<? ORDER BY m.sequence"].some(range => this.db.query(`
       SELECT 1 FROM messages m, json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) b
-      WHERE m.conversation_id=? AND m.role='assistant' AND json_type(m.content_json)='array'
+      WHERE m.conversation_id=? AND m.role='assistant' AND instr(m.content_json, ?)>0
       AND json_extract(b.value, '$.type')='tool_use' AND json_extract(b.value, '$.id')=?
-      AND (? IS NULL OR json_extract(b.value, '$.name')=?) LIMIT 1
-    `).get(id, toolId, name ?? null, name ?? null) != null;
+      AND (? IS NULL OR json_extract(b.value, '$.name')=?) AND m.sequence${range} LIMIT 1
+    `).get(id, JSON.stringify(toolId), toolId, name ?? null, name ?? null, recent) != null);
   }
 
   hasUserTask(id: string, startedAt: number, task: string): boolean {
-    return this.db.query(`
-      SELECT 1 FROM messages m WHERE conversation_id=? AND role='user'
-      AND COALESCE(json_extract(metadata_json, '$.system'), 0)!=1
-      AND json_extract(metadata_json, '$.startedAt')=?
+    return this.findPrompt(id, `json_extract(metadata_json, '$.startedAt')=?
       AND (json_extract(content_json, '$')=? OR EXISTS (
         SELECT 1 FROM json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) b
         WHERE json_extract(b.value, '$.type')='text' AND json_extract(b.value, '$.text')=?
-      )) LIMIT 1
-    `).get(id, startedAt, task, task) != null;
+      ))`, [startedAt, task, task], startedAt) !== null;
   }
 
   completedTaskText(id: string, startedAt: number): string[] | null {
-    const row = this.db.query<{ sequence: number; content_json: string }, [string, number]>(`
-      SELECT sequence, content_json FROM messages WHERE conversation_id=? AND role='assistant'
+    // A task's replies follow the prompt that started it.
+    const prompt = this.findPrompt(id, "json_extract(metadata_json, '$.startedAt')=?", [startedAt], startedAt);
+    if (prompt === null) return null;
+    const row = this.db.query<{ sequence: number; content_json: string }, [string, number, number]>(`
+      SELECT sequence, content_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
       AND json_extract(metadata_json, '$.startedAt')=? AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
       ORDER BY sequence DESC LIMIT 1
-    `).get(id, startedAt);
+    `).get(id, prompt, startedAt);
     if (!row || this.db.query(`
       SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND role='system'
       AND json_type(content_json)='text' AND substr(json_extract(content_json, '$'), 1, 1)='✗' LIMIT 1
