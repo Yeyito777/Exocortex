@@ -124,8 +124,15 @@ journal_mode = WAL
 synchronous = NORMAL
 foreign_keys = ON
 busy_timeout = 5000 ms
-wal_autocheckpoint = 1000 pages
+wal_autocheckpoint = 1000 pages (65536 while the checkpoint worker runs)
 ```
+
+Checkpoints wait for the disk, so the daemon runs them in `wal-checkpoint-worker.ts`
+on a connection of its own: PASSIVE once the log reaches 16 MB, and RESTART, which
+holds writers up for the last few frames, once it reaches 64 MB without a gap
+between writes. If the worker dies the daemon's connection checkpoints by itself
+again until it is back, a minute later; a 256 MB log does the same whatever the
+worker is doing.
 
 Clean shutdown—including an instance-local restart—flushes conversations, closes
 the connection, and truncates the WAL. Online backup checkpoints, uses

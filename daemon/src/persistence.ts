@@ -15,6 +15,7 @@ import { clonedConversationValue, type ConversationCloneTarget } from "./convers
 import type { ConversationLoadResult } from "./conversation-load-protocol";
 import * as jsonPersistence from "./json-persistence";
 import { existsSync } from "node:fs";
+import { WalCheckpointer } from "./wal-checkpointer";
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
 
 export type {
@@ -158,6 +159,20 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
 /** Whether an ID is still reserved by a recoverable soft-deleted conversation. */
 export function hasDeletedConversation(id: string): boolean {
   return backend === "sqlite" ? store().hasDeleted(id) : jsonPersistence.hasDeletedConversation(id);
+}
+
+let checkpointer: WalCheckpointer | null = null;
+
+/** The daemon only: move checkpoints, which wait for the disk, off this thread. */
+export function startBackgroundCheckpoints(): void {
+  if (backend !== "sqlite" || checkpointer) return;
+  const target = store();
+  checkpointer = new WalCheckpointer({ path: target.path, onActive: active => target.setBackgroundCheckpoints(active) });
+}
+
+export async function stopBackgroundCheckpoints(): Promise<void> {
+  await checkpointer?.stop();
+  checkpointer = null;
 }
 
 export function closeConversationPersistence(): void {
