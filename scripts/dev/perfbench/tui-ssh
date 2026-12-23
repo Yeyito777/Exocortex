@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Run a script against one checkout's daemon and its real TUI over the simulated
 # SSH link, in the same sandbox as ./run (no network, no real config or logins).
-#   tui-ssh REPO SCRIPT.ts [args…]
-# SCRIPT runs with BENCH_REPO and a daemon already listening. FIXTURE names the DB.
+#   tui-ssh REPO [SCRIPT.ts args…]
+# SCRIPT (default ssh.ts) starts the daemon itself. FIXTURE names the DB, TUI_CONFIG
+# the TUI's settings (JSON), LIMIT the seconds it may take once it has the lock.
 set -euo pipefail
-REPO="$(readlink -f "$1")"; SCRIPT="$(readlink -f "$2")"; shift 2
+REPO="$(readlink -f "$1")"; shift
+SCRIPT="$(readlink -f "${1:-$(dirname "${BASH_SOURCE[0]}")/ssh.ts}")"; shift || true
 CACHE="$HOME/.cache/exo-perf"; FIXTURE="${FIXTURE:-$CACHE/fixture.sqlite3}"
 MAIN="$(dirname "$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir)")"
 mkdir -p "$CACHE/runs" "$CACHE/results"
@@ -20,7 +22,8 @@ else ionice -c3 "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/restore-db.py" 
 cp "$MAIN/config/system.base.md" "$ROOT/config/"
 [[ -n "${TUI_CONFIG:-}" ]] || TUI_CONFIG="{}"
 echo "{\"diagnostics\":{\"performanceProfiling\":true},\"tui\":$TUI_CONFIG}" >"$ROOT/config/config.json"
-bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
+# LIMIT counts from here, not from the wait for the lock.
+EXOCORTEX_PROFILE_STARTUP_TIMEOUT_MS="${EXOCORTEX_PROFILE_STARTUP_TIMEOUT_MS:-9000}" timeout "${LIMIT:-600}" bwrap --die-with-parent --unshare-net --unshare-pid --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
   --tmpfs "$MAIN/config" --tmpfs "$HOME/.claude" --tmpfs "$HOME/.codex" --tmpfs /run/user \
   --bind "$ROOT" "$ROOT" --bind "$CACHE/results" "$CACHE/results" \
   --setenv EXOCORTEX_CONFIG_DIR "$ROOT/config" --setenv EXOCORTEX_SUPERVISE_EXTERNAL_DAEMONS 0 \

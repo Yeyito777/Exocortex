@@ -92,6 +92,13 @@ conversation_switch {convId, input, copy, paintMs, messages}`, `copy` being
 what painted it: `current` or `stale` copy, one `prefetched` after the click,
 `none` (the answer) or `local`.
 
+**Rows on screen.** With the recent copies fresh and nothing being fetched,
+the other conversations on the sidebar's screen get copies too: missing ones,
+and stale ones whose turn has ended. One at a time, 500 ms apart, unwatched,
+each once per revision. They count as last used a day ago, so chats opened
+since outlive them. On the owner's Mac 23 of 29 logged slow switches had no
+copy when they were clicked (Dec 23).
+
 **Pushes** (`history-push`, protocol `HistoryPushEvent`). Every open and peek
 asks with `watch`: the daemon then keeps a record of the copy it sent that
 connection (its page, backfill and live blocks, by hash; the 16 most recently
@@ -139,6 +146,22 @@ content (`~/Workspace/research/ssh-open-cache-20261029/measure.ts`):
 No frame showed the placeholder or a smooth-scroll move on a cached open; at
 600 ms RTT the stale copy painted in 10 ms and showed `↻ updating` from 250 ms
 until its answer at ~617 ms.
+
+Dec 23, copies in memory, rows on screen fetched ahead, saved sidebar rows:
+`perfbench/tui-ssh` with real chats at 230x60 and the owner's Mac settings, p50
+of two runs, the second with the order reversed. After includes that day's
+other TUI changes on main. Whichever version ran second was faster, so only a
+difference in both runs counts:
+
+| | Before (4f922269) | After |
+| --- | ---: | ---: |
+| Start: whole sidebar | 1316, 1355 ms (4.2 MB) | 847, 944 ms (68 bytes) |
+| Start: first sidebar page | 995, 967 ms | 832, 908 ms |
+| Start: chat shown | 859, 847 ms | 778, 831 ms |
+| Open again, current copy | 31, 13 ms | 9, 12 ms |
+
+Opening again was already quick here; what the copies in memory save is the
+parsing and hashing of the whole chat on every open.
 
 Streaming conversations, with pushes (Oct 30): the same harness against a
 worktree daemon whose three chats run scripted turns from a local fake model

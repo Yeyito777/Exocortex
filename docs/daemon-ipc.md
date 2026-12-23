@@ -163,8 +163,12 @@ messages) and the view's named conversations; plus `folderConversationCounts`.
 So the rows on screen, folder counts and badges are exactly what the full list
 gives. The bootstrap ends with the rest (`sidebarRest`, folders omitted), from
 the same snapshot with nothing that changes the sidebar in between; the
-client rebuilds the whole list before anything else uses it. A client
-reconnecting with a sidebar digest gets the digest's delta instead. Search and
+client rebuilds the whole list before anything else uses it. A client that
+also sends a sidebar digest gets the digest's delta as the second part (alone,
+when it sends no view: a reconnecting TUI already shows its sidebar). The TUI
+saves an SSH host's rows for that (`<alias>.sidebar` beside its view cache), so
+starting it fetches only what changed; saved rows are never shown before the
+daemon's answer confirms them. Search and
 scrolling far down use the whole list, which lands ~0.1 s after the first frame
 over a 20 Mbit link.
 

@@ -848,6 +848,14 @@ describe("DaemonClient SSH routing", () => {
       first!.stdout.write(`${JSON.stringify({ type: "pong", reqId: "any" })}\n`);
       await Bun.sleep(40);
       expect([lost, dropped]).toEqual([0, []]);
+      // A daemon frozen past the first wait is asked again, and its late answer keeps the link.
+      const asked = () => first!.input.split('"updateStatusOnly":true').length - 1;
+      const before = asked();
+      client.checkLink(40);
+      await waitFor(() => asked() === before + 2);
+      first!.stdout.write(`${JSON.stringify({ type: "pong", reqId: "late" })}\n`);
+      await Bun.sleep(120);
+      expect([lost, dropped]).toEqual([0, []]);
       client.checkLink(20);
       await waitFor(() => lost === 1);
       expect(dropped).toEqual(["whale"]);

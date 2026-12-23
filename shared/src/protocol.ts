@@ -392,8 +392,8 @@ export interface ClientCapabilitiesCommand {
   sidebarDigest?: SidebarDigest;
   /**
    * With sidebar-incremental: what the sidebar will draw first. The next
-   * ping bootstrap (without a digest) sends the conversation list in two
-   * parts, a first page for this view, then the rest. Used once.
+   * ping bootstrap sends the conversation list in two parts, a first page for
+   * this view, then the rest, or with a digest what changed. Used once.
    */
   sidebarView?: SidebarViewHint;
   /** With scratchpad: hashes of the scratchpad contents the client already holds, so the bootstrap leaves them out. */
@@ -1163,6 +1163,8 @@ export interface QueueMessageCommand {
   reqId?: string;
   /** Stable optimistic id. The daemon generates one when omitted by non-UI callers. */
   queueId?: string;
+  /** When the entry was first made, also when it is sent again: only messages from then on are searched for it. */
+  createdAt?: number;
   convId: string;
   text: string;
   /** Execute a supported command when this queue entry becomes ready. */

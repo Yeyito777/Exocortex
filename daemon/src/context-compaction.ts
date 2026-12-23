@@ -155,19 +155,31 @@ function isMessageProviderDataCompatible(
     && (openAIWireModel(scope.model) === openAIWireModel(model) || (compactionOnly && accountScope != null));
 }
 
+/**
+ * A value of the transcript for the replay, which must never alias a part of it
+ * that can still change. What the hash proofs cover is frozen all the way down
+ * (freezeReplayContent), so it is shared: copying it doubled a long chat's
+ * memory for every turn. The rest is JSON.
+ */
+function forReplay<T>(value: T): T {
+  if (value === null || typeof value !== "object" || Object.isFrozen(value)) return value;
+  if (Array.isArray(value)) return value.map(forReplay) as T;
+  if (Object.getPrototypeOf(value) !== Object.prototype) return structuredClone(value);
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) copy[key] = forReplay((value as Record<string, unknown>)[key]);
+  return copy as T;
+}
+
 function asApiMessage(
   message: Conversation["messages"][number],
   stripProviderScopedData = false,
 ): ApiMessage {
   assertCanonicalMessage(message);
-  // Replay projection must never alias mutable nested transcript arrays. In
-  // particular, adding a safe reasoning summary during scope sanitization must
-  // not mutate the canonical visible/audit transcript.
-  let content = structuredClone(message.content);
+  let content = forReplay(message.content);
   if (stripProviderScopedData && message.role === "assistant" && Array.isArray(content)) {
     let preservedThinking = false;
     content = content.map((block): ApiContentBlock => {
-      if (block.type !== "thinking") return structuredClone(block);
+      if (block.type !== "thinking") return block;
       preservedThinking = true;
       return {
         type: "text",
@@ -189,16 +201,16 @@ function asApiMessage(
   return {
     role: message.role as "user" | "assistant",
     content,
-    metadata: structuredClone(message.metadata),
+    metadata: forReplay(message.metadata),
     // The legacy JSON format allowed explicit nulls for optional fields and the
     // SQLite importer intentionally preserves that canonical distinction.
     // Provider replay does not: null means "no provider data" and must not be
     // retained inside a derived checkpoint that validates the optional field.
     providerData: stripProviderScopedData || message.providerData == null
       ? undefined
-      : structuredClone(message.providerData),
-    contextTokens: structuredClone(message.contextTokens),
-    contextCheckpoint: structuredClone(message.contextCheckpoint),
+      : forReplay(message.providerData),
+    contextTokens: message.contextTokens,
+    contextCheckpoint: forReplay(message.contextCheckpoint),
   };
 }
 

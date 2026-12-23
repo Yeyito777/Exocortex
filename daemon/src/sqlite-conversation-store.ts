@@ -14,17 +14,23 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { dataDir, conversationsDir, trashDir, isWindows } from "@exocortex/shared/paths";
 import type {
+  Block,
   Conversation,
   ConversationBtw,
   PersistedConversationSummary,
   PersistedFolderSummary,
   StoredMessage,
+  MetadataSearch,
 } from "./messages";
 import {
   activeContextCompactionHistoryCount,
+  CONTEXT_COMPACTION_FINISHED_KIND,
   countConversationMessages,
+  isLegacyAgentMessage,
+  isModelVisibleSystemNotice,
   isRealUserMessage,
   isReplayHistoryMessage,
   isToolResultMessage,
@@ -49,21 +55,29 @@ import type {
   TrashStackEntry,
 } from "./json-persistence";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
-import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
+import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
 import { log } from "./log";
 import type { ConversationRepository } from "./conversation-repository";
+import {
+  LoadedChats, OUR_LAST_WRITE, contextIsValidated, messageSnapshot, optionalJson, projectedEditableHistoryStart,
+  type ChatBase, type ChatContextWrite, type ChatFields, type ChatWrite, type ChatWriteResult, type PreparedChatWrite,
+} from "./chat-writes";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import { pagedUserFingerprint, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
 import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiveCheckpoint, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
 import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
 import { canonicalArchiveContent } from "./canonical-archive-content";
+import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, withoutImageBytes, type DisplayPart } from "./display-parts";
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
+/** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
+const PROMPT_CLOCK_MARGIN_MS = 10 * 60_000;
+const OLDER_PROMPTS_READ = 16;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
@@ -223,6 +237,34 @@ interface ProjectionRow {
   payload_hash: string | null;
 }
 
+/** Of the entries stored whole before schema v16, those with a larger row are split. */
+const SPLIT_ROW_BYTES = 48 * 1024;
+
+/** What splitStoredEntry makes of an entry stored whole. */
+export interface SplitEntry {
+  /** The row it was made from. */
+  payloadHash: string;
+  payload: string;
+  parts: DisplayPart[];
+}
+
+const DISPLAY_ROWS = `
+  SELECT d.*, i.payload_hash
+  FROM display_entries d LEFT JOIN display_integrity i
+  ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index`;
+
+interface DisplayReadOptions {
+  /** Read hidden blocks elided (HistoryWindowCandidate.wholeBlock reads one whole). */
+  folded?: boolean;
+  /**
+   * Read only blocks a window of this many bytes ending at `endBlock` can
+   * hold. The blocks before them are holes in the entry's array.
+   */
+  tail?: { bytes: number; endBlock: number };
+  /** Read only the parts holding these blocks; the others are holes. */
+  ranges?: ReadonlyArray<{ start: number; end: number }>;
+}
+
 interface CheckpointReceipt {
   payload_json: string;
   sequence_floor: number;
@@ -234,31 +276,15 @@ interface CheckpointReceipt {
   prefix_summary_json?: string | null;
 }
 
-interface LoadedMessageSnapshot {
-  ref: StoredMessage;
-  role: StoredMessage["role"];
-  contentRef: unknown;
-  contentString: string | null;
-  metadataJson: string | null;
-  providerDataRef: unknown;
-  hasProviderData: boolean;
-  contextTokensJson: string | null;
-  hasContextTokens: boolean;
-  checkpointJson: string | null;
-  hasCheckpoint: boolean;
-}
-
-interface LoadedConversationState {
-  messageOffset?: number;
+/** What a connection's last write to a conversation left behind. */
+interface WrittenChat {
   generation: number;
-  messages: LoadedMessageSnapshot[];
-  activeContextRef: Conversation["activeContext"];
-  lastUnwindReceipt: PersistedUnwindReceipt | null;
-  readRevision?: string;
-}
-
-function optionalJson(value: unknown): string | null {
-  return value === undefined || value === null ? null : JSON.stringify(value);
+  /** Its runtimeCacheToken; absent when the writer did not track one. */
+  revision?: string;
+  /** False: someone else had changed the conversation since our write before. */
+  ours: boolean;
+  /** Earlier revisions of the same content (transactKeepingClonesCurrent). */
+  same?: Set<string>;
 }
 
 /** A subagent's summary names its parent; a top-level conversation's leaves the field out. */
@@ -278,42 +304,6 @@ function assertSafeId(id: string): void {
   if (!id || id === "." || id.length > 240 || /[\/\\]|\.\.|\0/.test(id)) {
     throw new Error(`Invalid conversation ID: ${id}`);
   }
-}
-
-function messageSnapshot(message: StoredMessage): LoadedMessageSnapshot {
-  return {
-    ref: message,
-    role: message.role,
-    contentRef: message.content,
-    contentString: typeof message.content === "string" ? message.content : null,
-    metadataJson: optionalJson(message.metadata),
-    providerDataRef: message.providerData,
-    hasProviderData: Object.hasOwn(message, "providerData"),
-    contextTokensJson: optionalJson(message.contextTokens),
-    hasContextTokens: Object.hasOwn(message, "contextTokens"),
-    checkpointJson: optionalJson(message.contextCheckpoint),
-    hasCheckpoint: Object.hasOwn(message, "contextCheckpoint"),
-  };
-}
-
-function messageChangedExceptContextAttribution(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  if (snapshot.ref !== message || snapshot.role !== message.role) return true;
-  if (snapshot.contentRef !== message.content) return true;
-  if (typeof message.content === "string" && snapshot.contentString !== message.content) return true;
-  if (snapshot.providerDataRef !== message.providerData || snapshot.hasProviderData !== Object.hasOwn(message, "providerData")) return true;
-  if (snapshot.metadataJson !== optionalJson(message.metadata)) return true;
-  return snapshot.hasCheckpoint !== Object.hasOwn(message, "contextCheckpoint")
-    || snapshot.checkpointJson !== optionalJson(message.contextCheckpoint);
-}
-
-function messageContextAttributionChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  return snapshot.hasContextTokens !== Object.hasOwn(message, "contextTokens")
-    || snapshot.contextTokensJson !== optionalJson(message.contextTokens);
-}
-
-function messageShallowChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  return messageChangedExceptContextAttribution(snapshot, message)
-    || messageContextAttributionChanged(snapshot, message);
 }
 
 function storedMessageFromRow(row: MessageRow, blobs: MessageBlobRow[] = []): StoredMessage {
@@ -401,34 +391,6 @@ function normalizeFolder(folder: PersistedFolderSummary): PersistedFolderSummary
   };
 }
 
-function projectedEditableHistoryStart(conv: Conversation): number | null | undefined {
-  const active = conv.activeContext;
-  if (active) {
-    // The store validates an active context when it materializes the canonical
-    // conversation. Reuse that cached proof here instead of re-stringifying and
-    // hashing the complete compacted prefix inside every user-message append.
-    // A cache miss still takes the defensive validation path.
-    const count = validatedActiveContextCompactionHistoryCount(active, conv.messages);
-    return count == null ? null : count;
-  }
-  return conv.messages.some((message) => message.metadata?.kind === "context_compaction_finished")
-    ? null
-    : undefined;
-}
-
-/** The domain has already validated this active context before committing an unwind. */
-function validatedUnwindEditableHistoryStart(conv: Conversation): number | null | undefined {
-  const active = conv.activeContext;
-  if (active) {
-    // Modern contexts persist this immutable boundary. Legacy contexts still
-    // require the cheap divider scan in activeContextCompactionHistoryCount().
-    return active.compactionHistoryCount ?? activeContextCompactionHistoryCount(active, conv.messages);
-  }
-  return conv.messages.some((message) => message.metadata?.kind === "context_compaction_finished")
-    ? null
-    : undefined;
-}
-
 function compactOldImages(entry: any, index: number, total: number): any {
   if (entry?.type !== "user" || !entry.images?.length || index >= total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES) {
     return entry;
@@ -472,8 +434,9 @@ export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boo
 export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
-  private loadedState = new WeakMap<Conversation, LoadedConversationState>();
-  private loadedById = new Map<string, WeakRef<Conversation>>();
+  private readonly loaded = new LoadedChats();
+  /** Per conversation, what this connection's last write left (staleReason). */
+  private readonly written = new Map<string, WrittenChat>();
   private closed = false;
   private readonly readOnly: boolean;
   private readonly faultInjection?: (point: string) => void;
@@ -1064,6 +1027,32 @@ export class SqliteConversationStore implements ConversationRepository {
           .run(15, "replay history index; skip unchanged title reindex", Date.now());
       })();
     }
+    if (current < 16 && targetVersion >= 16) {
+      this.db.transaction(() => {
+        // Long entries in parts, each also folded (display-parts.ts). With row
+        // ids: finding a row of a table without them reads whole every row the
+        // search passes, which is also why they belong to the entry's small
+        // display_integrity row and not to the entry's own. Entries already stored are split in the background:
+        // display_splits_pending lists the conversations still to do.
+        this.db.exec(`
+          CREATE TABLE display_parts (
+            conversation_id TEXT NOT NULL, pinned INTEGER NOT NULL, entry_index INTEGER NOT NULL, part INTEGER NOT NULL,
+            first_block INTEGER NOT NULL,
+            fold_hash TEXT NOT NULL, full_hash TEXT NOT NULL,
+            fold_json TEXT NOT NULL, full_json TEXT NOT NULL,
+            PRIMARY KEY(conversation_id, pinned, entry_index, part),
+            FOREIGN KEY(conversation_id, pinned, entry_index)
+              REFERENCES display_integrity(conversation_id, pinned, entry_index) ON DELETE CASCADE
+          ) STRICT;
+          CREATE TABLE display_splits_pending (
+            conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE
+          ) WITHOUT ROWID, STRICT;
+          INSERT INTO display_splits_pending SELECT id FROM conversations WHERE display_entry_count>0;
+        `);
+        this.db.query("INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)")
+          .run(16, "long display entries in parts, with folded copies", Date.now());
+      })();
+    }
   }
 
   private envelopeHash(row: MessageRow): string {
@@ -1120,10 +1109,106 @@ export class SqliteConversationStore implements ConversationRepository {
       if (!row.payload_hash || this.displayHash(row) !== row.payload_hash) throw new Error("projection checksum");
       const value = JSON.parse(row.payload_json);
       if (!value || value.type !== row.type) throw new Error("projection type");
+      if (value.type === "ai") unpackBlocks(value.blocks);
       return value;
     } catch (error) {
       throw new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${error instanceof Error ? error.message : String(error)}`);
     }
+  }
+
+  private partHash(entryIndex: number, part: number, firstBlock: number, json: string): string {
+    return integritySha(`${entryIndex}:${part}:${firstBlock}:${json}`);
+  }
+
+  private verifiedPart<T>(entryIndex: number, row: { part: number; first_block: number; json: string; hash: string | null }): T {
+    if (row.hash !== this.partHash(entryIndex, row.part, row.first_block, row.json)) {
+      throw new ConversationIntegrityError(`Archive display chunk failed at entry ${entryIndex}: part checksum`);
+    }
+    return JSON.parse(row.json) as T;
+  }
+
+  /** The parts of a long entry that hold any of these blocks. */
+  private partsHolding(id: string, row: ProjectionRow, ranges: ReadonlyArray<{ start: number; end: number }>): number[] {
+    const parts = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
+      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? ORDER BY part
+    `).all(id, row.pinned, row.entry_index);
+    return parts.filter((part, index) => {
+      const end = parts[index + 1]?.first_block ?? Number.POSITIVE_INFINITY;
+      return ranges.some(range => range.start < end && range.end > part.first_block);
+    }).map(part => part.part);
+  }
+
+  /** A user entry with its images' bytes, which only message_blobs holds. An image that cannot be read stays empty. */
+  private withStoredImages(id: string, entry: DisplayEntry, userIndex: number | null): DisplayEntry {
+    if (entry.type !== "user" || userIndex === null || !entry.images?.some(image => !image.base64)) return entry;
+    const sequence = this.db.query<{ sequence: number }, [string, number]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence LIMIT 1 OFFSET ?
+    `).get(id, userIndex)?.sequence;
+    if (sequence === undefined) return entry;
+    const blobs = this.db.query<MessageBlobRow, [string, number]>(`
+      SELECT message_sequence, ordinal, kind, payload_json, content_hash FROM resolved_message_blobs
+      WHERE conversation_id=? AND message_sequence=? AND kind='image' ORDER BY ordinal
+    `).all(id, sequence);
+    if (blobs.length !== entry.images.length) return entry;
+    return { ...entry, images: entry.images.map((image, index) => {
+      const blob = blobs[index]!;
+      if (image.base64 || integritySha(blob.payload_json) !== blob.content_hash) return image;
+      return { ...image, base64: String((JSON.parse(blob.payload_json) as { value: unknown }).value) };
+    }) };
+  }
+
+  /** Read one display entry, only as much of a long one as `options` ask for. */
+  private readDisplay(id: string, row: ProjectionRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
+    const head = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
+    if (head.type !== "ai" || head.parts === undefined) return { entry: head, ...(head.type === "ai" ? {} : { bytes: row.payload_json.length }) };
+    const { parts: blockCount, ...entry } = head;
+    const column = options.folded ? "fold" : "full";
+    const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${what}`);
+    const blocks: Block[] = new Array(blockCount);
+    const { tail, ranges } = options;
+    const endBlock = Math.min(tail?.endBlock ?? blockCount, blockCount);
+    const wanted = ranges ? this.partsHolding(id, row, ranges) : null;
+    type PartRow = { part: number; first_block: number; json: string; hash: string };
+    let next: number | null = null;
+    let bytes = 0;
+    let full = false;
+    // Newest first, so a window's tail is read without what is before it.
+    const sql = `
+      SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
+      WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
+      ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
+    `;
+    const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
+    if (blockCount > 0) for (const part of tail || wanted ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
+      : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
+      const read = this.verifiedPart<Block[]>(row.entry_index, part);
+      if (!options.folded) unpackBlocks(read);
+      const end = part.first_block + read.length;
+      if (wanted ? end > blockCount : next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
+        throw broken("parts are not contiguous");
+      }
+      for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
+      next = part.first_block;
+      bytes += end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)).length : part.json.length;
+      // One part past the budget: a window is cut at a round start, told by the block before it.
+      if (full) break;
+      full = tail !== undefined && bytes > tail.bytes;
+    }
+    if (blockCount > 0 && !wanted && !full && next !== 0) throw broken("parts are missing");
+    const wholeParts = new Map<number, Block[]>();
+    return {
+      entry: { ...entry, blocks },
+      ...(options.folded ? { wholeBlock: (block: number) => {
+        const part = this.db.query<PartRow, [string, number, number, number]>(`
+          SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
+          WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<=? ORDER BY part DESC LIMIT 1
+        `).get(id, row.pinned, row.entry_index, block);
+        if (!part) throw broken("parts are missing");
+        let read = wholeParts.get(part.part);
+        if (!read) wholeParts.set(part.part, read = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part)));
+        return read[block - part.first_block]!;
+      } } : {}),
+    };
   }
 
   private verifiedCheckpoint(id: string, legacyV12Upgrade = false): CheckpointReceipt | null {
@@ -1490,7 +1575,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   indexEntryFromConversation(conv: Conversation): ConversationIndexEntry {
     const stat = this.getConversationFileStat(conv.id);
-    const generation = this.loadedState.get(conv)?.generation ?? this.row(conv.id, true)?.storage_generation ?? 1;
+    const generation = this.loaded.get(conv)?.generation ?? this.row(conv.id, true)?.storage_generation ?? 1;
     return { ...summarizeConversation(conv), ...stat, storageGeneration: generation };
   }
 
@@ -1561,8 +1646,7 @@ export class SqliteConversationStore implements ConversationRepository {
         userMessageIndex: receiptRow.user_message_index,
         historyTotalEntries: receiptRow.history_total_entries,
       } : null;
-      this.loadedState.set(conv, { generation: row.storage_generation, messages: messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: receipt });
-      this.loadedById.set(conv.id, new WeakRef(conv));
+      this.loaded.set(conv, { messageOffset: 0, generation: row.storage_generation, messages: messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: receipt });
       return conv;
     } catch (error) {
       log("error", `sqlite: failed to load ${id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2017,12 +2101,11 @@ export class SqliteConversationStore implements ConversationRepository {
       rememberValidatedActiveContext(conv.activeContext, conv.messages, userHashes);
     }
     if (result.archivedTitleContext) setArchivedTitleContext(conv, result.archivedTitleContext);
-    this.loadedState.set(conv, {
+    this.loaded.set(conv, {
       messageOffset: messageSequenceOffset(conv.messages),
       generation: result.generation, messages: conv.messages.map(messageSnapshot),
       activeContextRef: conv.activeContext, lastUnwindReceipt: result.receipt, readRevision: result.readRevision,
     });
-    this.loadedById.set(conv.id, new WeakRef(conv));
     return true;
   }
 
@@ -2059,16 +2142,38 @@ export class SqliteConversationStore implements ConversationRepository {
     })();
   }
 
-  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
+  /**
+   * The newest prompt (isRealUserMessage) for which `match` holds, or null. A delivery is
+   * recognized by what is on its prompt, and prompts have an index, so a "no" reads none of a
+   * chat's replies and tool output. With `since`, a time before which the prompt cannot have been
+   * made, it reads only the prompts from then on: they are stored in the order of their startedAt.
+   */
+  private findPrompt(id: string, match: string, params: SQLQueryBindings[], since?: number): number | null {
+    let older = 0;
+    for (const row of this.iterateRows<{ sequence: number; startedAt: unknown; found: number | null }, SQLQueryBindings[]>(`
+      SELECT sequence, json_extract(metadata_json, '$.startedAt') AS startedAt, ${match} AS found
+      FROM messages m INDEXED BY messages_page_idx
+      WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence ${since === undefined ? "ASC" : "DESC"}
+    `, ...params, id)) {
+      if (row.found) return row.sequence;
+      // Not at the first: a client may send a prompt late, with the time it was written.
+      if (since !== undefined && typeof row.startedAt === "number" && row.startedAt < since - PROMPT_CLOCK_MARGIN_MS
+          && ++older === OLDER_PROMPTS_READ) return null;
+    }
+    return null;
+  }
+
+  /** Whether a prompt has this metadata; `since` as for findPrompt. With `role`, whether any message of that role has. */
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, { since, role }: MetadataSearch = {}): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([field]) => !/^[a-zA-Z_][\w]*(\.[a-zA-Z_][\w]*)*$/.test(field))) {
       throw new Error("Invalid message metadata predicate");
     }
-    const clauses = entries.map(() => "json_extract(metadata_json, ?) = ?");
-    const params: (string | number)[] = [id];
-    for (const [field, value] of entries) params.push(`$.${field}`, typeof value === "boolean" ? Number(value) : value);
-    if (role) { clauses.push("role=?"); params.push(role); }
-    return this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND ${clauses.join(" AND ")} LIMIT 1`).get(...params) != null;
+    const match = entries.map(() => "json_extract(metadata_json, ?) = ?").join(" AND ");
+    const params = entries.flatMap(([field, value]) => [`$.${field}`, typeof value === "boolean" ? Number(value) : value]);
+    return role
+      ? this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND role=? AND ${match} LIMIT 1`).get(id, role, ...params) != null
+      : this.findPrompt(id, match, params, since) !== null;
   }
 
   policyMetadata(id: string): Pick<Conversation, "provider" | "model" | "subagentPolicy" | "subagentMaxDepth"> | null {
@@ -2093,59 +2198,63 @@ export class SqliteConversationStore implements ConversationRepository {
   updateConversationPresentation(id: string, fields: { title?: string; marked?: boolean; muted?: boolean }): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([key]) => !["title", "marked", "muted"].includes(key))) throw new Error("Invalid presentation patch");
-    const loaded = this.loadedById.get(id)?.deref();
-    const state = loaded ? this.loadedState.get(loaded) : undefined;
-    const saved = this.db.transaction(() => {
-      const row = this.row(id);
-      if (!row) return null;
-      const current = state?.generation === row.storage_generation
-        && (!state.readRevision || state.readRevision === this.runtimeCacheToken(id));
-      this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
-        .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
-      return { current, generation: row.storage_generation + 1,
-        readRevision: current && state?.readRevision ? this.runtimeCacheToken(id)! : undefined };
-    })();
-    if (!saved) return false;
+    const loaded = this.loaded.byId(id);
+    if (!this.updateChatColumns(id, fields, this.loaded.base(loaded))) return false;
     if (loaded) {
       Object.assign(loaded, fields);
-      if (state && saved.current) {
-        state.generation = saved.generation;
-        state.readRevision = saved.readRevision;
-      }
+      this.loaded.wroteColumns(loaded);
     }
     return true;
+  }
+
+  /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
+  updateChatColumns(id: string, fields: Partial<Record<"title" | "marked" | "muted" | "folder_id" | "pinned" | "sort_order", string | number | boolean | null>>, base: ChatBase | null): boolean {
+    const entries = Object.entries(fields);
+    let written: WrittenChat | null = null;
+    const found = this.db.transaction(() => {
+      const row = this.row(id);
+      if (!row) return false;
+      const current = base !== null && this.staleReason(row, base) === null;
+      this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
+        .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
+      if (base) written = { generation: row.storage_generation + 1, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
+      return true;
+    }).immediate();
+    if (written) this.written.set(id, written); else if (found) this.written.delete(id);
+    return found;
   }
 
   hasToolBlock(id: string, type: "tool_use" | "tool_result", toolId: string, name?: string): boolean {
     if (type === "tool_result") return this.db.query(
       "SELECT 1 FROM tool_outputs WHERE conversation_id=? AND tool_call_id=? LIMIT 1",
     ).get(id, toolId) != null;
-    return this.db.query(`
+    // Usually among the newest messages. Older ones are read forwards, which a cold disk does ten times faster.
+    const recent = Math.max(0, (this.row(id)?.stored_message_count ?? 0) - 512);
+    return [">=? ORDER BY m.sequence DESC", "<? ORDER BY m.sequence"].some(range => this.db.query(`
       SELECT 1 FROM messages m, json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) b
-      WHERE m.conversation_id=? AND m.role='assistant' AND json_type(m.content_json)='array'
+      WHERE m.conversation_id=? AND m.role='assistant' AND instr(m.content_json, ?)>0
       AND json_extract(b.value, '$.type')='tool_use' AND json_extract(b.value, '$.id')=?
-      AND (? IS NULL OR json_extract(b.value, '$.name')=?) LIMIT 1
-    `).get(id, toolId, name ?? null, name ?? null) != null;
+      AND (? IS NULL OR json_extract(b.value, '$.name')=?) AND m.sequence${range} LIMIT 1
+    `).get(id, JSON.stringify(toolId), toolId, name ?? null, name ?? null, recent) != null);
   }
 
   hasUserTask(id: string, startedAt: number, task: string): boolean {
-    return this.db.query(`
-      SELECT 1 FROM messages m WHERE conversation_id=? AND role='user'
-      AND COALESCE(json_extract(metadata_json, '$.system'), 0)!=1
-      AND json_extract(metadata_json, '$.startedAt')=?
+    return this.findPrompt(id, `json_extract(metadata_json, '$.startedAt')=?
       AND (json_extract(content_json, '$')=? OR EXISTS (
         SELECT 1 FROM json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) b
         WHERE json_extract(b.value, '$.type')='text' AND json_extract(b.value, '$.text')=?
-      )) LIMIT 1
-    `).get(id, startedAt, task, task) != null;
+      ))`, [startedAt, task, task], startedAt) !== null;
   }
 
   completedTaskText(id: string, startedAt: number): string[] | null {
-    const row = this.db.query<{ sequence: number; content_json: string }, [string, number]>(`
-      SELECT sequence, content_json FROM messages WHERE conversation_id=? AND role='assistant'
+    // A task's replies follow the prompt that started it.
+    const prompt = this.findPrompt(id, "json_extract(metadata_json, '$.startedAt')=?", [startedAt], startedAt);
+    if (prompt === null) return null;
+    const row = this.db.query<{ sequence: number; content_json: string }, [string, number, number]>(`
+      SELECT sequence, content_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
       AND json_extract(metadata_json, '$.startedAt')=? AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
       ORDER BY sequence DESC LIMIT 1
-    `).get(id, startedAt);
+    `).get(id, prompt, startedAt);
     if (!row || this.db.query(`
       SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND role='system'
       AND json_type(content_json)='text' AND substr(json_extract(content_json, '$'), 1, 1)='✗' LIMIT 1
@@ -2204,29 +2313,27 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
       if (boundedClone && compacted) {
-        this.upsertConversationRow(boundedClone, 1);
+        this.upsertConversationRow(boundedClone, 1, summarizeConversation(boundedClone).messageCount, boundedClone.messages.length);
         this.faultInjection?.("clone.after-conversation");
         let bytes = 0;
         for (let sequence = 0; sequence < boundedClone.messages.length; sequence++) {
           bytes += this.insertMessage(target.id, sequence, boundedClone.messages[sequence]);
         }
         this.faultInjection?.("clone.after-messages");
-        this.rebuildDisplay(boundedClone, 0);
+        this.rebuildDisplay(boundedClone, 0, { editableStart: projectedEditableHistoryStart(boundedClone), storedCount: boundedClone.messages.length });
         this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, target.id);
-        this.saveActiveContext(boundedClone);
+        this.saveActiveContext(boundedClone.id, { value: boundedClone.activeContext, validated: contextIsValidated(boundedClone) });
         this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
         this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
         this.faultInjection?.("clone.after-display");
         this.faultInjection?.("clone.before-commit");
         return;
       }
-      for (const entry of this.iterateRows<{
-        pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null;
-      }, [string]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-        WHERE d.conversation_id=? AND d.type='user'
-      `, sourceId)) this.verifiedDisplay(entry);
+      // Prompts get new identities below, so check them before they are signed again.
+      // One stored with its pasted images is copied without them (its head).
+      for (const entry of this.iterateRows<ProjectionRow, [string]>(
+        `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
+      )) this.readDisplay(sourceId, entry, { folded: true });
       this.db.query(`
         INSERT INTO conversations(
           id, provider, model, effort, fast_mode, created_at, updated_at,
@@ -2294,9 +2401,10 @@ export class SqliteConversationStore implements ConversationRepository {
         INSERT INTO display_entries(
           conversation_id, pinned, entry_index, user_index, type, payload_json
         )
-        SELECT ?, pinned, entry_index, user_index, type, payload_json
-        FROM display_entries WHERE conversation_id=?
+        SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, d.payload_json
+        FROM display_entries d WHERE d.conversation_id=?
       `).run(target.id, sourceId);
+      this.db.query("INSERT INTO display_splits_pending SELECT ? FROM display_splits_pending WHERE conversation_id=?").run(target.id, sourceId);
 
       // New page-v2 identities derive directly from already-stored content hashes,
       // so cloning never has to parse user text or image payloads.
@@ -2317,6 +2425,11 @@ export class SqliteConversationStore implements ConversationRepository {
       `).run(target.id, target.id);
       this.db.query(`INSERT OR IGNORE INTO message_integrity SELECT ?,sequence,envelope_hash FROM message_integrity WHERE conversation_id=?`).run(target.id,sourceId);
       this.db.query(`INSERT INTO display_integrity SELECT ?,pinned,entry_index,payload_hash FROM display_integrity WHERE conversation_id=?`).run(target.id,sourceId);
+      this.db.query(`
+        INSERT INTO display_parts
+        SELECT ?, pinned, entry_index, part, first_block, fold_hash, full_hash, fold_json, full_json
+        FROM display_parts WHERE conversation_id=?
+      `).run(target.id, sourceId);
       // Only user projections changed during clone rebinding.
       for(const item of this.iterateRows<{pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string},[string]>(
         "SELECT * FROM display_entries WHERE conversation_id=? AND type='user'",
@@ -2405,13 +2518,7 @@ export class SqliteConversationStore implements ConversationRepository {
     return contentBytes;
   }
 
-  private upsertConversationRow(
-    conv: Conversation,
-    generation: number,
-    counts?: { messageCount: number; storedMessageCount: number },
-  ): void {
-    const messageCount = counts?.messageCount ?? summarizeConversation(conv).messageCount;
-    const storedCount = counts?.storedMessageCount ?? storedMessageCount(conv.messages);
+  private upsertConversationRow(conv: ChatFields, generation: number, messageCount: number, storedCount: number): void {
     this.db.query(`
       INSERT INTO conversations(
         id, provider, model, effort, fast_mode, created_at, updated_at,
@@ -2456,9 +2563,8 @@ export class SqliteConversationStore implements ConversationRepository {
     );
   }
 
-  private saveActiveContext(conv: Conversation): void {
-    this.db.query("DELETE FROM active_contexts WHERE conversation_id=?").run(conv.id);
-    const active = conv.activeContext;
+  private saveActiveContext(id: string, { value: active, validated }: ChatContextWrite): void {
+    this.db.query("DELETE FROM active_contexts WHERE conversation_id=?").run(id);
     if (!active) return;
     this.db.query(`
       INSERT INTO active_contexts(
@@ -2467,7 +2573,7 @@ export class SqliteConversationStore implements ConversationRepository {
         window_id, window_number, compacted_at, payload_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
-      conv.id,
+      id,
       active.kind,
       active.provider,
       active.model,
@@ -2482,37 +2588,7 @@ export class SqliteConversationStore implements ConversationRepository {
     );
     // Enrollment trusts the legacy baseline, but ordinary writes must only
     // mint a usable receipt for a checkpoint validated by its derivation/proof.
-    if (this.checkpointIsValidated(conv)) this.sealCheckpoint(conv.id);
-  }
-
-  private checkpointIsValidated(conv: Conversation): boolean {
-    try { return !!conv.activeContext && isValidActiveContextCached(conv.activeContext, conv.messages); }
-    catch { return false; } // retain invalid payload, never bless stale proofs
-  }
-
-  private firstChangedMessage(conv: Conversation, forceMessages: boolean): number | null {
-    const state = this.loadedState.get(conv);
-    if (!state) return 0;
-    const offset = messageSequenceOffset(conv.messages);
-    if (offset !== (state.messageOffset ?? 0)) throw new Error("Sparse archive descriptor was changed");
-    const common = Math.min(state.messages.length, conv.messages.length);
-    if (forceMessages) {
-      const rows = this.db.query<{ sequence: number; message_hash: string }, [string, number]>(
-        "SELECT sequence, message_hash FROM messages WHERE conversation_id=? AND sequence>=? ORDER BY sequence",
-      ).all(conv.id, offset);
-      for (let i = 0; i < common; i++) {
-        if (isArchivedMessage(conv.messages[i])) {
-          if (state.messages[i].ref !== conv.messages[i]) throw new Error("Archived row header changed");
-          continue;
-        }
-        if (rows[i]?.sequence !== i + offset || rows[i].message_hash !== messageFingerprint(conv.messages[i])) return i + offset;
-      }
-    } else {
-      for (let i = 0; i < common; i++) {
-        if (messageShallowChanged(state.messages[i], conv.messages[i])) return i + offset;
-      }
-    }
-    return state.messages.length === conv.messages.length ? null : common + offset;
+    if (validated) this.sealCheckpoint(id);
   }
 
   /** The display boundary (rebuildDisplay) a stored message is, if any; null when there is no such message. */
@@ -2527,9 +2603,9 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   private rebuildDisplay(
-    conv: Conversation,
+    conv: ChatFields,
     changedAt: number,
-    options: { validatedUnwind?: boolean; movedBoundary?: boolean } = {},
+    options: { editableStart: number | null | undefined; storedCount: number; movedBoundary?: boolean },
   ): void {
     // Rebuild only from the last affected real user turn. Resolve that boundary
     // and its absolute counters from indexed normalized rows rather than scanning
@@ -2541,7 +2617,7 @@ export class SqliteConversationStore implements ConversationRepository {
       SELECT sequence FROM messages
       WHERE conversation_id=? AND is_real_user=1 AND sequence<=?
       ORDER BY sequence DESC LIMIT 1
-    `).get(conv.id, Math.min(lastStart, Math.max(0, storedMessageCount(conv.messages) - 1)))?.sequence ?? 0;
+    `).get(conv.id, Math.min(lastStart, Math.max(0, options.storedCount - 1)))?.sequence ?? 0;
     // Compaction dividers are independently rendered boundaries. Rebuilding an
     // entire user group can otherwise rematerialize hundreds of MB after each
     // append in a long-running single user turn.
@@ -2577,10 +2653,7 @@ export class SqliteConversationStore implements ConversationRepository {
       this.db.query("DELETE FROM display_entries WHERE conversation_id=?").run(conv.id);
     }
 
-    const offset = messageSequenceOffset(conv.messages);
-    if (startSequence < offset) throw new Error("Display rebuild crossed the sparse archive boundary");
-    const suffix = conv.messages.slice(startSequence - offset);
-    if (suffix.some(isArchivedMessage)) throw new Error("Display rebuild crossed the materialized archive boundary");
+    const suffix = [...this.verifiedMessages(conv.id, Array.from({ length: options.storedCount - startSequence }, (_, index) => startSequence + index)).values()];
     const data = buildDisplayData(
       conv.id,
       conv.provider,
@@ -2594,9 +2667,7 @@ export class SqliteConversationStore implements ConversationRepository {
         includeToolOutputs: false,
         includeUnwindFingerprints: false,
         replayHistoryPrefixCount: replayOffset,
-        editableUserHistoryStart: options.validatedUnwind
-          ? validatedUnwindEditableHistoryStart(conv)
-          : projectedEditableHistoryStart(conv),
+        editableUserHistoryStart: options.editableStart,
       },
     );
     const realUsers = suffix.filter(isRealUserMessage);
@@ -2615,15 +2686,7 @@ export class SqliteConversationStore implements ConversationRepository {
         entry = { ...entry, unwindFingerprint: pagedUserFingerprint(conv.id, userIndex, source) };
       }
       const pinned = entry.type === "system_instructions" ? 1 : 0;
-      const index = pinned ? pinnedIndex++ : historyIndex++;
-      const payload = JSON.stringify(entry);
-      this.db.query(`
-        INSERT INTO display_entries(conversation_id, pinned, entry_index, user_index, type, payload_json)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(conv.id, pinned, index, userIndex, entry.type, payload);
-      this.db.query("INSERT INTO display_integrity VALUES (?,?,?,?)").run(
-        conv.id,pinned,index,this.displayHash({pinned,entry_index:index,user_index:userIndex,type:entry.type,payload_json:payload}),
-      );
+      this.insertDisplayEntry(conv.id, pinned, pinned ? pinnedIndex++ : historyIndex++, userIndex, entry);
     }
     if (localUser !== realUsers.length) throw new Error(`Display/user mismatch while indexing ${conv.id}: ${localUser}/${realUsers.length}`);
     const displayCount = this.db.query<{ count: number }, [string]>(
@@ -2632,306 +2695,433 @@ export class SqliteConversationStore implements ConversationRepository {
     this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(displayCount, conv.id);
   }
 
+  private insertDisplayEntry(id: string, pinned: number, index: number, userIndex: number | null, entry: DisplayEntry): void {
+    const { payload, parts } = this.storedEntry(entry, index);
+    this.writeDisplayRow(id, pinned, index, userIndex, entry.type, payload);
+    this.insertDisplayParts(id, index, 0, parts);
+  }
+
+  private storedEntry(entry: DisplayEntry, index: number): { payload: string; parts: DisplayPart[] } {
+    return entry.type === "ai" ? storedAIEntry(entry, index) : { payload: JSON.stringify(withoutImageBytes(entry)), parts: [] };
+  }
+
+  private writeDisplayRow(id: string, pinned: number, index: number, userIndex: number | null, type: string, payload: string): void {
+    this.db.query(`
+      INSERT INTO display_entries(conversation_id, pinned, entry_index, user_index, type, payload_json)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id, pinned, entry_index) DO UPDATE SET payload_json=excluded.payload_json
+    `).run(id, pinned, index, userIndex, type, payload);
+    // Not REPLACE, which deletes the old row and with it the entry's parts.
+    this.db.query(`
+      INSERT INTO display_integrity VALUES (?,?,?,?)
+      ON CONFLICT(conversation_id, pinned, entry_index) DO UPDATE SET payload_hash=excluded.payload_hash
+    `).run(
+      id, pinned, index, this.displayHash({ pinned, entry_index: index, user_index: userIndex, type, payload_json: payload }),
+    );
+  }
+
+  private insertDisplayParts(id: string, entryIndex: number, firstPart: number, parts: readonly DisplayPart[]): void {
+    parts.forEach((part, offset) => {
+      const number = firstPart + offset;
+      this.db.query("INSERT INTO display_parts VALUES (?,0,?,?,?,?,?,?,?)").run(
+        id, entryIndex, number, part.firstBlock,
+        this.partHash(entryIndex, number, part.firstBlock, part.fold),
+        this.partHash(entryIndex, number, part.firstBlock, part.full),
+        part.fold, part.full,
+      );
+    });
+  }
+
+  /**
+   * Add the messages from `sequence` on to the display without rebuilding the
+   * turn they continue: a round of a long turn costs that round. False when
+   * the turn has to be rebuilt (rebuildDisplay): what they add may change an
+   * entry before the open one.
+   */
+  private appendDisplay(conv: ChatFields, sequence: number, appended: StoredMessage[], editableStart: number | null | undefined): boolean {
+    const previousRow = this.db.query<MessageRow, [string, number]>("SELECT * FROM messages WHERE conversation_id=? AND sequence=?").get(conv.id, sequence - 1);
+    if (!previousRow || appended.some(message => message.role === "system_instructions"
+        || message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND)) return false;
+    const previous = storedMessageFromRow(previousRow);
+    const results = previous.role === "user" && isToolResultMessage(previous) && !isModelVisibleSystemNotice(previous);
+    const continues = previous.role === "assistant" || results;
+    // Nothing in the display tells what this one left open.
+    if (previous.role === "system" && isLegacyAgentMessage(previous.metadata)) return false;
+    const total = this.db.query<{ display_entry_count: number }, [string]>("SELECT display_entry_count FROM conversations WHERE id=?").get(conv.id)!.display_entry_count;
+    const openRow = continues ? this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(conv.id, total - 1) : null;
+    if (continues && openRow?.type !== "ai") return false;
+    const open = openRow ? this.openDisplayEntry(conv.id, openRow) : null;
+    const counts = this.db.query<{ users: number; replay: number }, [string, number, string, number]>(`
+      SELECT (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence<?) AS users,
+             (SELECT COUNT(*) FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?) AS replay
+    `).get(conv.id, sequence, conv.id, sequence)!;
+    const { entries } = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, appended, conv.lastContextTokens, summarizeTool, {
+      includeToolOutputs: false,
+      includeUnwindFingerprints: false,
+      replayHistoryPrefixCount: counts.replay,
+      editableUserHistoryStart: editableStart,
+      ...(open ? { openTurn: { metadata: open.metadata, canMergeNextAssistant: results } } : {}),
+    });
+    let index = total;
+    if (open) {
+      const continued = entries.shift();
+      if (continued?.type !== "ai") throw new Error(`Display continuation mismatch while indexing ${conv.id}`);
+      if (continued.blocks.length || !isDeepStrictEqual(continued.metadata, open.metadata)) open.append(continued);
+    }
+    let userIndex = counts.users;
+    const users = appended.filter(isRealUserMessage);
+    for (const entry of entries) {
+      if (entry.type !== "user") { this.insertDisplayEntry(conv.id, 0, index++, null, entry); continue; }
+      const source = users.shift();
+      if (!source) throw new Error(`Display/user mismatch while indexing ${conv.id}`);
+      this.insertDisplayEntry(conv.id, 0, index++, userIndex, { ...entry, unwindFingerprint: pagedUserFingerprint(conv.id, userIndex, source) });
+      userIndex++;
+    }
+    if (users.length) throw new Error(`Display/user mismatch while indexing ${conv.id}: ${users.length} left`);
+    this.db.query("UPDATE conversations SET display_entry_count=? WHERE id=?").run(index, conv.id);
+    return true;
+  }
+
+  /** Conversations that may hold long entries stored whole before schema v16, newest first (display-splitting.ts). */
+  unsplitConversations(): string[] {
+    return this.db.query<{ id: string }, []>(`
+      SELECT p.conversation_id AS id FROM display_splits_pending p JOIN conversations c ON c.id=p.conversation_id
+      ORDER BY c.deleted_at IS NOT NULL, c.updated_at DESC
+    `).all().map(row => row.id);
+  }
+
+  unsplitEntries(id: string): number[] {
+    return this.db.query<{ entry_index: number }, [string]>(`
+      SELECT entry_index FROM display_entries
+      WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user') AND octet_length(payload_json)>${SPLIT_ROW_BYTES}
+      ORDER BY entry_index DESC
+    `).all(id).map(row => row.entry_index);
+  }
+
+  /** An entry as it would be stored now, or null when that is how it is. Reads only: storeSplitEntry stores it. */
+  splitStoredEntry(id: string, index: number): SplitEntry | null {
+    const row = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(id, index);
+    if (!row) return null;
+    const entry = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
+    if (entry.parts !== undefined) return null;
+    const { payload, parts } = this.storedEntry(entry, index);
+    if (payload === row.payload_json) return null;
+    // The whole row goes, so what replaces it has to read back the same.
+    const stored = this.withStoredImages(id, JSON.parse(payload), row.user_index);
+    const reread = stored.type === "ai" && parts.length
+      ? { ...entry, blocks: parts.flatMap(part => unpackBlocks(JSON.parse(part.full) as Block[])) }
+      : stored.type === "ai" ? { ...stored, blocks: unpackBlocks(stored.blocks) } : stored;
+    if (!isDeepStrictEqual(reread, entry)) throw new ConversationIntegrityError(`Display entry ${index} of ${id} would not read back the same`);
+    return { payloadHash: row.payload_hash!, payload, parts };
+  }
+
+  /**
+   * Store some of a split entry: `parts` from `firstPart` on, in as many calls
+   * as it takes, and with the last ones the row that names them. Until then
+   * the entry is read from the whole row. False when the entry changed since
+   * it was split.
+   */
+  storeSplitEntry(id: string, index: number, split: { payloadHash: string; firstPart: number; parts: DisplayPart[]; payload?: string }): boolean {
+    return this.db.transaction(() => {
+      const current = this.db.query<{ payload_hash: string }, [string, number]>(
+        "SELECT payload_hash FROM display_integrity WHERE conversation_id=? AND pinned=0 AND entry_index=?",
+      ).get(id, index);
+      if (current?.payload_hash !== split.payloadHash) return false;
+      // Left by a pass that was stopped halfway.
+      if (split.firstPart === 0) this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
+      this.insertDisplayParts(id, index, split.firstPart, split.parts);
+      if (split.payload !== undefined) {
+        // What the entry says stays the same, so the conversation's readers stay current.
+        const revision = this.db.query<{ revision: number }, [string]>("SELECT revision FROM conversation_runtime_revisions WHERE id=?").get(id)?.revision;
+        const row = this.db.query<{ user_index: number | null; type: string }, [string, number]>(
+          "SELECT user_index, type FROM display_entries WHERE conversation_id=? AND pinned=0 AND entry_index=?",
+        ).get(id, index)!;
+        this.writeDisplayRow(id, 0, index, row.user_index, row.type, split.payload);
+        if (revision !== undefined) this.db.query("UPDATE conversation_runtime_revisions SET revision=? WHERE id=?").run(revision, id);
+      }
+      return true;
+    }).immediate();
+  }
+
+  finishSplitting(ids: readonly string[]): void {
+    this.db.query("DELETE FROM display_splits_pending WHERE conversation_id IN (SELECT value FROM json_each(?))").run(JSON.stringify(ids));
+  }
+
+  /**
+   * Back to schema v15, for an older daemon (docs/sqlite-conversation-store/schema.md):
+   * every display entry whole in its row again, pasted images included.
+   * Stopped halfway, the store is still a v16 one. Returns the rows rewritten.
+   */
+  downgradeDisplayToV15(): number {
+    let rewritten = 0;
+    for (const { id } of this.db.query<{ id: string }, []>("SELECT id FROM conversations WHERE display_entry_count>0").all()) {
+      this.db.transaction(() => {
+        const indexes = this.db.query<{ entry_index: number }, [string]>("SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND type IN ('ai','user')").all(id);
+        for (const { entry_index: index } of indexes) {
+          const row = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`).get(id, index)!;
+          const payload = JSON.stringify(this.withStoredImages(id, this.readDisplay(id, row).entry, row.user_index));
+          if (payload === row.payload_json) continue;
+          this.writeDisplayRow(id, 0, index, row.user_index, row.type, payload);
+          rewritten++;
+        }
+        this.db.query("DELETE FROM display_parts WHERE conversation_id=?").run(id);
+      })();
+    }
+    this.db.transaction(() => {
+      this.db.exec("DROP TABLE display_parts; DROP TABLE display_splits_pending; DELETE FROM schema_migrations WHERE version=16");
+    })();
+    return rewritten;
+  }
+
+  /** The assistant entry a turn is still adding to: `append` writes blocks and metadata onto its end. */
+  private openDisplayEntry(id: string, row: ProjectionRow) {
+    type AIEntry = Extract<DisplayEntry, { type: "ai" }>;
+    const head = this.verifiedDisplay(row) as AIEntry & { parts?: number };
+    const inline = head.parts === undefined ? head : null;
+    return {
+      metadata: head.metadata,
+      append: (continued: AIEntry) => {
+        const index = row.entry_index;
+        if (inline) {
+          const { payload, parts } = storedAIEntry({ ...continued, blocks: [...inline.blocks, ...continued.blocks] }, index);
+          this.writeDisplayRow(id, 0, index, null, "ai", payload);
+          this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?").run(id, index);
+          this.insertDisplayParts(id, index, 0, parts);
+          return;
+        }
+        if (continued.blocks.length) {
+          const last = this.db.query<{ part: number; first_block: number; json: string; hash: string }, [string, number]>(`
+            SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
+            WHERE conversation_id=? AND pinned=0 AND entry_index=? ORDER BY part DESC LIMIT 1
+          `).get(id, index)!;
+          const blocks = [...unpackBlocks(this.verifiedPart<Block[]>(index, last)), ...continued.blocks];
+          if (last.first_block + blocks.length !== head.parts! + continued.blocks.length) throw new ConversationIntegrityError(`Archive display chunk failed at entry ${index}: parts are missing`);
+          this.db.query("DELETE FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part=?").run(id, index, last.part);
+          this.insertDisplayParts(id, index, last.part, buildParts(blocks, index, last.first_block));
+        }
+        this.writeDisplayRow(id, 0, index, null, "ai", storedAIHead(continued, head.parts! + continued.blocks.length));
+      },
+    };
+  }
+
   /**
    * Run a transaction that deletes messages of `ownerIds`. Tool outputs and
    * images their clones share then move to the clones (the rehome trigger),
    * which raises those clones' revisions though their content is the same. A
-   * loaded clone that was current stays current, or its next write is refused.
+   * clone read before that is still current, or its next write is refused.
    */
   private transactKeepingClonesCurrent(ownerIds: readonly string[], body: () => void): void {
-    let kept: Array<{ state: LoadedConversationState; readRevision: string | null }> = [];
+    let kept: Array<{ id: string; before: string; after: string }> = [];
     this.db.transaction(() => {
-      const clones = new Map<string, LoadedConversationState>();
+      const clones = new Map<string, string>();
       for (const ownerId of ownerIds) {
         for (const { id } of this.db.query<{ id: string }, [string]>(
           "SELECT DISTINCT conversation_id AS id FROM message_blob_aliases WHERE owner_conversation_id=?",
         ).all(ownerId)) {
-          const loaded = ownerIds.includes(id) ? undefined : this.loadedById.get(id)?.deref();
-          const state = loaded && this.loadedState.get(loaded);
-          if (state?.readRevision && state.readRevision === this.runtimeCacheToken(id)) clones.set(id, state);
+          const before = ownerIds.includes(id) ? null : this.runtimeCacheToken(id);
+          if (before) clones.set(id, before);
         }
       }
       body();
-      kept = [...clones].map(([id, state]) => ({ state, readRevision: this.runtimeCacheToken(id) }));
-    })();
-    for (const { state, readRevision } of kept) state.readRevision = readRevision ?? undefined;
+      kept = [...clones].map(([id, before]) => ({ id, before, after: this.runtimeCacheToken(id)! }));
+    }).immediate();
+    for (const { id, before, after } of kept) {
+      const written = this.written.get(id);
+      const known = written?.revision === before ? written : { generation: this.row(id, true)!.storage_generation, ours: false };
+      this.written.set(id, { ...known, revision: after, same: new Set([...known.same ?? [], before]) });
+    }
+  }
+
+  /** Why a write made on `base` must not be stored over `row`, or null. */
+  private staleReason(row: ConversationRow, base: ChatBase): string | null {
+    const written = this.written.get(row.id);
+    if (base.revision) {
+      const current = this.runtimeCacheToken(row.id);
+      const same = base.revision === OUR_LAST_WRITE ? written?.ours === true && written.revision === current
+        : base.revision === current || (written?.revision === current && written.same?.has(base.revision) === true);
+      if (!same) return `Stale conversation revision for ${row.id}`;
+    }
+    const generation = base.generation ?? (written?.ours ? written.generation : null);
+    return row.storage_generation === generation ? null
+      : `Stale conversation generation for ${row.id}: loaded=${generation}, current=${row.storage_generation}`;
+  }
+
+  /** Store what chat-writes.ts prepared, in one transaction, or refuse it when the conversation is not as its base says. */
+  applyChatWrite(write: ChatWrite): ChatWriteResult {
+    const { fields, base, storedCount } = write;
+    const id = fields.id;
+    assertSafeId(id);
+    let result!: ChatWriteResult;
+    let revision: string | undefined;
+    const body = () => {
+      const existing = this.row(id, write.kind === "save");
+      if (!existing && write.kind !== "save") throw new Error(`Conversation not found: ${id}`);
+      const stale = existing && base ? this.staleReason(existing, base) : null;
+      if (stale) throw new Error(stale);
+      const generation = (write.kind === "save" ? write.generation : undefined) ?? (existing?.storage_generation ?? 0) + 1;
+      let contentBytes = existing?.content_bytes ?? 0;
+      if (write.kind === "save") contentBytes += this.applySave(write, existing, generation);
+      else if (write.kind === "append") contentBytes += this.applyAppend(write, existing!, generation);
+      else if (write.kind === "unwind") contentBytes -= this.applyUnwind(write, existing!, generation);
+      else {
+        this.writeTokens(id, write.tokens);
+        this.upsertConversationRow(fields, generation, write.messageCount, storedCount);
+        if (write.context) this.saveActiveContext(id, write.context);
+      }
+      if (contentBytes !== existing?.content_bytes) this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(contentBytes, id);
+      this.faultInjection?.(`${write.kind}.before-commit`);
+      if (base?.revision) revision = this.runtimeCacheToken(id)!;
+      result = { generation, contentBytes };
+    };
+    if (write.kind === "save" || write.kind === "unwind") this.transactKeepingClonesCurrent([id], body);
+    else this.db.transaction(body).immediate();
+    this.written.set(id, { generation: result.generation, revision, ours: true });
+    return result;
+  }
+
+  private writeTokens(id: string, tokens: Extract<ChatWrite, { kind: "tokens" }>["tokens"]): void {
+    for (const { sequence, json, has } of tokens) {
+      this.db.query("UPDATE messages SET context_tokens_json=?, has_context_tokens=? WHERE conversation_id=? AND sequence=?")
+        .run(json, has ? 1 : 0, id, sequence);
+    }
+  }
+
+  private storedBytesFrom(id: string, sequence: number): number {
+    return this.db.query<{ bytes: number }, [string, number]>(
+      "SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages WHERE conversation_id=? AND sequence>=?",
+    ).get(id, sequence)!.bytes;
+  }
+
+  /** The first of these messages, edited in place, that is not what its row says. */
+  private firstChangedMessage(id: string, from: number, messages: readonly StoredMessage[]): number | null {
+    const rows = this.db.query<{ sequence: number; message_hash: string }, [string, number]>(
+      "SELECT sequence, message_hash FROM messages WHERE conversation_id=? AND sequence>=? ORDER BY sequence",
+    ).all(id, from);
+    const common = Math.min(rows.length, messages.length);
+    for (let i = 0; i < common; i++) {
+      if (rows[i]!.sequence !== i + from || rows[i]!.message_hash !== messageFingerprint(messages[i]!)) return i + from;
+    }
+    return rows.length === messages.length ? null : common + from;
+  }
+
+  /** Returns by how much the stored content grew. */
+  private applySave(write: Extract<ChatWrite, { kind: "save" }>, existing: ConversationRow | null, generation: number): number {
+    const { fields: { id }, from, messages, storedCount } = write;
+    const changedAt = from !== null && write.compare ? this.firstChangedMessage(id, from, messages) : from;
+    this.upsertConversationRow(write.fields, generation, write.messageCount, storedCount);
+    this.faultInjection?.("save.after-conversation");
+    let grown = 0;
+    if (changedAt !== null) {
+      if (existing && changedAt < existing.stored_message_count) grown -= this.storedBytesFrom(id, changedAt);
+      const replaced = this.displayBoundary(id, changedAt);
+      this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(id, changedAt);
+      for (let sequence = changedAt; sequence < storedCount; sequence++) {
+        grown += this.insertMessage(id, sequence, messages[sequence - from!]!);
+      }
+      this.faultInjection?.("save.after-messages");
+      this.rebuildDisplay(write.fields, changedAt, {
+        editableStart: write.editableStart, storedCount,
+        movedBoundary: replaced !== null && replaced !== this.displayBoundary(id, changedAt),
+      });
+      this.faultInjection?.("save.after-display");
+    }
+    if (write.context) this.saveActiveContext(id, write.context);
+    else if (changedAt !== null) {
+      const checkpoint = this.db.query<{ sequence_floor: number }, [string]>(
+        "SELECT sequence_floor FROM checkpoint_integrity WHERE conversation_id=?",
+      ).get(id);
+      // Explicit full rewrites (e.g. inserting system instructions) can move
+      // the absolute sequence boundary without changing replay cursors.
+      if (checkpoint && changedAt < checkpoint.sequence_floor) {
+        if (write.contextValidated) this.sealCheckpoint(id);
+        else this.db.query("DELETE FROM checkpoint_integrity WHERE conversation_id=?").run(id);
+      }
+    }
+    return grown;
+  }
+
+  /** Returns by how much the stored content grew. */
+  private applyAppend(write: Extract<ChatWrite, { kind: "append" }>, existing: ConversationRow, generation: number): number {
+    const { fields, at, messages } = write;
+    if (existing.stored_message_count !== at) {
+      throw new Error(`Stale conversation append boundary for ${fields.id}: expected=${at}, durable=${existing.stored_message_count}`);
+    }
+    this.upsertConversationRow(fields, generation, existing.message_count + write.messageCount, write.storedCount);
+    this.faultInjection?.("append.after-conversation");
+    let grown = 0;
+    messages.forEach((message, index) => { grown += this.insertMessage(fields.id, at + index, message); });
+    this.faultInjection?.("append.after-messages");
+    // A compaction changes which earlier prompts can be edited.
+    if (messages.length > 0 && (write.contextChanged || !this.appendDisplay(fields, at, messages, write.editableStart))) {
+      this.rebuildDisplay(fields, at, { editableStart: write.editableStart, storedCount: write.storedCount });
+    }
+    if (write.context) this.saveActiveContext(fields.id, write.context);
+    return grown;
+  }
+
+  /** Returns how much stored content is gone. */
+  private applyUnwind(write: Extract<ChatWrite, { kind: "unwind" }>, existing: ConversationRow, generation: number): number {
+    const { fields, storedCount, receipt, supersededQueueIds } = write;
+    if (storedCount > existing.stored_message_count) {
+      throw new Error(`Invalid unwind boundary for ${fields.id}: ${storedCount}/${existing.stored_message_count}`);
+    }
+    const removed = this.storedBytesFrom(fields.id, storedCount);
+    if (!Number.isSafeInteger(removed) || removed < 0 || removed > existing.content_bytes) {
+      throw new Error(`Invalid removed content byte count for ${fields.id}: ${removed}/${existing.content_bytes}`);
+    }
+    // The domain-calculated count excludes non-visible/system/tool-receipt
+    // messages. Preserve exactly the same unwind summary semantics as JSON.
+    this.upsertConversationRow(fields, generation, write.messageCount, storedCount);
+    this.faultInjection?.("unwind.after-conversation");
+    // Messages are gap-free and every dependent payload table cascades from
+    // this key. Preserve the immutable prefix and delete only the doomed tail.
+    this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(fields.id, storedCount);
+    this.writeTokens(fields.id, write.tokens);
+    this.faultInjection?.("unwind.after-messages");
+    this.rebuildDisplay(fields, storedCount, { editableStart: write.editableStart, storedCount });
+    if (write.context) this.saveActiveContext(fields.id, write.context);
+    this.db.query(`
+      INSERT INTO unwind_receipts(conversation_id, operation_id, user_message_index, history_total_entries, superseded_queue_ids_json)
+      VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET
+        operation_id=excluded.operation_id,
+        user_message_index=excluded.user_message_index,
+        history_total_entries=excluded.history_total_entries,
+        superseded_queue_ids_json=excluded.superseded_queue_ids_json
+    `).run(fields.id, receipt.operationId, receipt.userMessageIndex, receipt.historyTotalEntries, JSON.stringify(supersededQueueIds));
+    if (supersededQueueIds.length > 0) {
+      this.db.query(`DELETE FROM queued_messages WHERE id IN (${sqlPlaceholders(supersededQueueIds.length)})`).run(...supersededQueueIds);
+    }
+    return removed;
+  }
+
+  private storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
+    this.loaded.wrote(conv, prepared, this.applyChatWrite(prepared.write).generation);
   }
 
   save(conv: Conversation, options: { forceMessages?: boolean; generation?: number } = {}): void {
-    assertSafeId(conv.id);
-    archiveWindow(conv.messages); // validate immutable prefix before ANY delete/upsert
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) {
-      throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-    }
-    const existing = this.row(conv.id, true);
-    const loaded = this.loadedState.get(conv);
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (existing && loaded && existing.storage_generation !== loaded.generation) {
-      throw new Error(`Stale conversation generation for ${conv.id}: loaded=${loaded.generation}, current=${existing.storage_generation}`);
-    }
-    const generation = options.generation ?? ((existing?.storage_generation ?? 0) + 1);
-    const changedAt = this.firstChangedMessage(conv, options.forceMessages === true);
-    let readRevision: string | undefined;
-    this.transactKeepingClonesCurrent([conv.id], () => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      this.upsertConversationRow(conv, generation);
-      this.faultInjection?.("save.after-conversation");
-      if (changedAt !== null) {
-        const removedBytes = existing && changedAt < existing.stored_message_count
-          ? this.db.query<{ bytes: number }, [string, number]>(`
-              SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
-              WHERE conversation_id=? AND sequence>=?
-            `).get(conv.id, changedAt)!.bytes
-          : 0;
-        const replaced = this.displayBoundary(conv.id, changedAt);
-        this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(conv.id, changedAt);
-        let insertedBytes = 0;
-        const offset = messageSequenceOffset(conv.messages);
-        const endSequence = offset + conv.messages.length;
-        if (changedAt < offset) throw new Error("Cannot rewrite an unmaterialized archive");
-        for (let sequence = changedAt; sequence < endSequence; sequence++) {
-          insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]);
-        }
-        this.faultInjection?.("save.after-messages");
-        this.rebuildDisplay(conv, changedAt, {
-          movedBoundary: replaced !== null && replaced !== this.displayBoundary(conv.id, changedAt),
-        });
-        this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
-          .run((existing?.content_bytes ?? 0) - removedBytes + insertedBytes, conv.id);
-        this.faultInjection?.("save.after-display");
-      }
-      if (!existing || loaded?.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      else if (changedAt !== null && conv.activeContext) {
-        const checkpoint = this.db.query<{ sequence_floor: number }, [string]>(
-          "SELECT sequence_floor FROM checkpoint_integrity WHERE conversation_id=?",
-        ).get(conv.id);
-        // Explicit full rewrites (e.g. inserting system instructions) can move
-        // the absolute sequence boundary without changing replay cursors.
-        if (checkpoint && changedAt < checkpoint.sequence_floor) {
-          if (this.checkpointIsValidated(conv)) this.sealCheckpoint(conv.id);
-          else this.db.query("DELETE FROM checkpoint_integrity WHERE conversation_id=?").run(conv.id);
-        }
-      }
-      this.faultInjection?.("save.before-commit");
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    });
-    const previousReceipt = loaded?.lastUnwindReceipt ?? null;
-    this.loadedState.set(conv, {
-      messageOffset: messageSequenceOffset(conv.messages),
-      generation,
-      messages: conv.messages.map(messageSnapshot),
-      activeContextRef: conv.activeContext,
-      lastUnwindReceipt: previousReceipt,
-      readRevision,
-    });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.save(conv, options));
   }
 
   appendMessages(conv: Conversation, expectedStoredMessageCount: number): void {
-    assertSafeId(conv.id);
-    archiveWindow(conv.messages);
-    if (!Number.isSafeInteger(expectedStoredMessageCount) || expectedStoredMessageCount < 0
-        || storedMessageCount(conv.messages) < expectedStoredMessageCount
-        || expectedStoredMessageCount < messageSequenceOffset(conv.messages)) {
-      throw new Error(`Invalid conversation append boundary for ${conv.id}: ${expectedStoredMessageCount}/${conv.messages.length}`);
-    }
-    const existing = this.row(conv.id);
-    if (!existing) throw new Error(`Conversation not found: ${conv.id}`);
-    const loaded = this.loadedState.get(conv);
-    if (loaded && (loaded.messageOffset ?? 0) !== messageSequenceOffset(conv.messages)) throw new Error("Sparse archive descriptor was changed");
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (loaded && existing.storage_generation !== loaded.generation) {
-      throw new Error(`Stale conversation generation for ${conv.id}: loaded=${loaded.generation}, current=${existing.storage_generation}`);
-    }
-    if (existing.stored_message_count !== expectedStoredMessageCount
-        || (loaded && loaded.messages.length + messageSequenceOffset(conv.messages) !== expectedStoredMessageCount)) {
-      throw new Error(
-        `Stale conversation append boundary for ${conv.id}: expected=${expectedStoredMessageCount}, durable=${existing.stored_message_count}, loaded=${loaded?.messages.length ?? "unknown"}`,
-      );
-    }
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-
-    const offset = messageSequenceOffset(conv.messages);
-    const appended = conv.messages.slice(expectedStoredMessageCount - offset);
-    const generation = existing.storage_generation + 1;
-    const counts = {
-      messageCount: existing.message_count + countConversationMessages(appended),
-      storedMessageCount: storedMessageCount(conv.messages),
-    };
-    let insertedBytes = 0;
-    let readRevision: string | undefined;
-    this.db.transaction(() => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      this.upsertConversationRow(conv, generation, counts);
-      this.faultInjection?.("append.after-conversation");
-      for (let sequence = expectedStoredMessageCount; sequence < offset + conv.messages.length; sequence++) {
-        insertedBytes += this.insertMessage(conv.id, sequence, conv.messages[sequence - offset]!);
-      }
-      this.faultInjection?.("append.after-messages");
-      if (appended.length > 0) this.rebuildDisplay(conv, expectedStoredMessageCount);
-      this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?")
-        .run(existing.content_bytes + insertedBytes, conv.id);
-      if (!loaded || loaded.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      this.faultInjection?.("append.before-commit");
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
-
-    const messageSnapshots = loaded
-      ? loaded.messages
-      : conv.messages.slice(0, expectedStoredMessageCount - offset).map(messageSnapshot);
-    messageSnapshots.push(...appended.map(messageSnapshot));
-    this.loadedState.set(conv, {
-      messageOffset: offset,
-      generation,
-      messages: messageSnapshots,
-      activeContextRef: conv.activeContext,
-      lastUnwindReceipt: loaded?.lastUnwindReceipt ?? null,
-      readRevision,
-    });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.append(conv, expectedStoredMessageCount));
   }
 
   saveContextAttribution(conv: Conversation): void {
-    archiveWindow(conv.messages);
-    const existing = this.row(conv.id);
-    const loaded = this.loadedState.get(conv);
-    const offset = messageSequenceOffset(conv.messages);
-    if (loaded && (loaded.messageOffset ?? 0) !== offset) throw new Error("Sparse archive descriptor was changed");
-    if (archiveWindow(conv.messages)?.sparse && !this.checkpointIsValidated(conv)) throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
-    if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-    if (!existing) return this.save(conv);
-    if (loaded && loaded.generation !== existing.storage_generation) throw new Error(`Stale conversation generation for ${conv.id}`);
-    const generation = existing.storage_generation + 1;
-    let readRevision: string | undefined;
-    this.db.transaction(() => {
-      if (loaded?.readRevision && loaded.readRevision !== this.runtimeCacheToken(conv.id)) throw new Error(`Stale conversation revision for ${conv.id}`);
-      for (let sequence = 0; sequence < conv.messages.length; sequence++) {
-        const message = conv.messages[sequence];
-        if (isArchivedMessage(message)) continue;
-        this.db.query("UPDATE messages SET context_tokens_json=?, has_context_tokens=? WHERE conversation_id=? AND sequence=?")
-          .run(optionalJson(message.contextTokens), Object.hasOwn(message, "contextTokens") ? 1 : 0, conv.id, sequence + offset);
-      }
-      this.upsertConversationRow(conv, generation);
-      if (loaded?.activeContextRef !== conv.activeContext) this.saveActiveContext(conv);
-      if (loaded?.readRevision) readRevision = this.runtimeCacheToken(conv.id)!;
-    })();
-    this.loadedState.set(conv, { messageOffset: messageSequenceOffset(conv.messages), generation, messages: conv.messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: loaded?.lastUnwindReceipt ?? null,
-      readRevision });
-    this.loadedById.set(conv.id, new WeakRef(conv));
+    this.storeChat(conv, this.loaded.tokens(conv));
+  }
+
+  saveUnwind(base: Conversation, result: Conversation, _targetHistoryCount: number, options: SaveUnwindOptions): void {
+    this.storeChat(base, this.loaded.unwind(base, result, options));
   }
 
   getLastUnwindReceipt(conv: Conversation): PersistedUnwindReceipt | null {
-    const receipt = this.loadedState.get(conv)?.lastUnwindReceipt;
+    const receipt = this.loaded.get(conv)?.lastUnwindReceipt;
     if (receipt) return { ...receipt };
     const row = this.db.query<{ operation_id: string; user_message_index: number; history_total_entries: number }, [string]>(`
       SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?
     `).get(conv.id);
     return row ? { operationId: row.operation_id, userMessageIndex: row.user_message_index, historyTotalEntries: row.history_total_entries } : null;
-  }
-
-  saveUnwind(base: Conversation, result: Conversation, _targetHistoryCount: number, options: SaveUnwindOptions): void {
-    if (base.id !== result.id) throw new Error("Unwind result conversation ID mismatch");
-    const existing = this.row(base.id);
-    const loaded = this.loadedState.get(base);
-    if (!existing) throw new Error(`Cannot persist unwind for missing conversation ${base.id}`);
-    if (!loaded) throw new Error(`Cannot persist unwind for unloaded conversation ${base.id}`);
-    if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
-    if (loaded.generation !== existing.storage_generation) throw new Error(`Stale conversation generation for ${base.id}`);
-    const offset = messageSequenceOffset(base.messages);
-    const cutSequence = storedMessageCount(result.messages);
-    if (offset !== (loaded.messageOffset ?? 0) || messageSequenceOffset(result.messages) !== offset
-        || cutSequence > existing.stored_message_count || cutSequence > storedMessageCount(base.messages)) {
-      throw new Error(`Invalid unwind boundary for ${base.id}: ${cutSequence}/${existing.stored_message_count}`);
-    }
-    // A targeted unwind may only remove a suffix. Prefix replacement belongs to
-    // the ordinary generation-checked save path and must not be smuggled into this
-    // optimized delete-only transaction.
-    const contextAttributionUpdates: number[] = [];
-    for (let sequence = 0; sequence < result.messages.length; sequence++) {
-      const snapshot = loaded.messages[sequence];
-      if (result.messages[sequence] !== base.messages[sequence]
-          || !snapshot
-          || messageChangedExceptContextAttribution(snapshot, result.messages[sequence])) {
-        throw new Error(`Unwind changed retained message ${sequence} for ${base.id}`);
-      }
-      if (messageContextAttributionChanged(snapshot, result.messages[sequence])) {
-        contextAttributionUpdates.push(sequence);
-      }
-    }
-    const generation = existing.storage_generation + 1;
-    const receipt: PersistedUnwindReceipt = {
-      operationId: options.operationId,
-      userMessageIndex: options.userMessageIndex,
-      historyTotalEntries: options.historyTotalEntries,
-    };
-    let readRevision: string | undefined;
-    this.transactKeepingClonesCurrent([base.id], () => {
-      if (loaded.readRevision && loaded.readRevision !== this.runtimeCacheToken(base.id)) throw new Error(`Stale conversation revision for ${base.id}`);
-      const removedBytes = this.db.query<{ bytes: number }, [string, number]>(`
-        SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages
-        WHERE conversation_id=? AND sequence>=?
-      `).get(base.id, cutSequence)!.bytes;
-      if (!Number.isSafeInteger(removedBytes) || removedBytes < 0 || removedBytes > existing.content_bytes) {
-        throw new Error(`Invalid removed content byte count for ${base.id}: ${removedBytes}/${existing.content_bytes}`);
-      }
-      this.upsertConversationRow(result, generation);
-      this.faultInjection?.("unwind.after-conversation");
-      // Messages are gap-free and every dependent payload table cascades from
-      // this key. Preserve the immutable prefix and delete only the doomed tail.
-      this.db.query("DELETE FROM messages WHERE conversation_id=? AND sequence>=?").run(base.id, cutSequence);
-      for (const sequence of contextAttributionUpdates) {
-        const message = result.messages[sequence];
-        // Match saveContextAttribution(): this field-level update deliberately
-        // avoids reserializing large tool/image content merely to refresh the
-        // force-save fingerprint.
-        this.db.query(`
-          UPDATE messages SET context_tokens_json=?, has_context_tokens=?
-          WHERE conversation_id=? AND sequence=?
-        `).run(
-          optionalJson(message.contextTokens),
-          Object.hasOwn(message, "contextTokens") ? 1 : 0,
-          base.id,
-          sequence + offset,
-        );
-      }
-      this.faultInjection?.("unwind.after-messages");
-      this.rebuildDisplay(result, cutSequence, { validatedUnwind: true });
-      // The domain-calculated count excludes non-visible/system/tool-receipt
-      // messages. Preserve exactly the same unwind summary semantics as JSON.
-      this.db.query("UPDATE conversations SET content_bytes=?, message_count=? WHERE id=?")
-        .run(existing.content_bytes - removedBytes, options.messageCount, base.id);
-      // An unwind beyond a lagging compact replay cursor leaves that immutable
-      // checkpoint byte-for-byte unchanged; avoid rewriting its potentially large
-      // payload. A rewind inside represented tail history installs a new object.
-      if (result.activeContext !== base.activeContext) this.saveActiveContext(result);
-      this.db.query(`
-        INSERT INTO unwind_receipts(conversation_id, operation_id, user_message_index, history_total_entries, superseded_queue_ids_json)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(conversation_id) DO UPDATE SET
-          operation_id=excluded.operation_id,
-          user_message_index=excluded.user_message_index,
-          history_total_entries=excluded.history_total_entries,
-          superseded_queue_ids_json=excluded.superseded_queue_ids_json
-      `).run(base.id, options.operationId, options.userMessageIndex, options.historyTotalEntries, JSON.stringify(options.supersededQueueIds));
-      if (options.supersededQueueIds.length > 0) {
-        this.db.query(`DELETE FROM queued_messages WHERE id IN (${sqlPlaceholders(options.supersededQueueIds.length)})`).run(...options.supersededQueueIds);
-      }
-      this.faultInjection?.("unwind.before-commit");
-      if (loaded.readRevision) readRevision = this.runtimeCacheToken(base.id)!;
-    });
-    this.loadedState.set(base, {
-      messageOffset: offset,
-      generation,
-      messages: loaded.messages.slice(0, result.messages.length),
-      activeContextRef: result.activeContext,
-      lastUnwindReceipt: receipt,
-      readRevision,
-    });
-    const savedSnapshots = this.loadedState.get(base)!.messages;
-    for (const sequence of contextAttributionUpdates) {
-      savedSnapshots[sequence] = messageSnapshot(result.messages[sequence]);
-    }
-    this.loadedById.set(base.id, new WeakRef(base));
   }
 
   /** Avoid selecting the potentially large active context or any display payload. */
@@ -2974,24 +3164,11 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   saveConversationSidebarState(state: ConversationSidebarState): void {
-    const loaded = this.loadedById.get(state.id)?.deref();
-    const loadedState = loaded ? this.loadedState.get(loaded) : undefined;
-    const saved = this.db.transaction(() => {
-      const row = this.row(state.id);
-      if (!row) throw new Error(`Conversation not found: ${state.id}`);
-      const current = loadedState?.generation === row.storage_generation
-        && (!loadedState.readRevision || loadedState.readRevision === this.runtimeCacheToken(state.id));
-      this.db.query(`
-        UPDATE conversations SET folder_id=?, pinned=?, sort_order=?, storage_generation=storage_generation+1
-        WHERE id=? AND deleted_at IS NULL
-      `).run(state.folderId, state.pinned ? 1 : 0, state.sortOrder, state.id);
-      return { current, generation: row.storage_generation + 1,
-        readRevision: current && loadedState?.readRevision ? this.runtimeCacheToken(state.id)! : undefined };
-    })();
-    if (loadedState && saved.current) {
-      loadedState.generation = saved.generation;
-      loadedState.readRevision = saved.readRevision;
+    const loaded = this.loaded.byId(state.id);
+    if (!this.updateChatColumns(state.id, { folder_id: state.folderId, pinned: state.pinned, sort_order: state.sortOrder }, this.loaded.base(loaded))) {
+      throw new Error(`Conversation not found: ${state.id}`);
     }
+    if (loaded) this.loaded.wroteColumns(loaded);
   }
 
   hasConversationSidebarState(_id: string): boolean {
@@ -3238,7 +3415,7 @@ export class SqliteConversationStore implements ConversationRepository {
           this.db.query(`DELETE FROM ${table} WHERE conversation_id=?`).run(id);
         }
         this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
-        this.loadedById.delete(id);
+        this.written.delete(id);
         if (deleted) purged.push(id);
       }
     });
@@ -3379,36 +3556,44 @@ export class SqliteConversationStore implements ConversationRepository {
           SELECT entry_index FROM display_entries WHERE conversation_id=? AND pinned=0 AND user_index=? LIMIT 1
         `).get(id, startUserIndex)?.entry_index ?? 0
       : 0;
-    const pinnedEntries = this.db.query<ProjectionRow, [string]>(`
-      SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-      ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+    const pinnedEntries = this.db.query<ProjectionRow, [string]>(`${DISPLAY_ROWS}
       WHERE d.conversation_id=? AND d.pinned=1 ORDER BY d.entry_index
-    `).all(id).map((entry) => this.verifiedDisplay(entry));
+    `).all(id).map((entry) => this.readDisplay(id, entry).entry);
+    // Only images close to the newest edge are sent; clients fetch older ones by id.
+    const withImages = (entry: DisplayEntry, row: ProjectionRow): DisplayEntry => row.entry_index < total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES
+      ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
     let window: HistoryWindow;
     if (!limits.rowTarget && limits.byteBudget === undefined && endBlockIndex === 0) {
-      const selected = this.db.query<ProjectionRow, [string, number, number]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+      const selected = this.db.query<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
         WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<? ORDER BY d.entry_index
       `).all(id, startIndex, endIndex);
       if(selected.length!==endIndex-startIndex || selected.some((entry,index)=>entry.entry_index!==startIndex+index))throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
-      const entries=selected.map(entry=>compactOldImages(this.verifiedDisplay(entry),entry.entry_index,total));
+      const entries=selected.map(entry=>withImages(this.readDisplay(id, entry).entry, entry));
       window = { entries, startIndex, startBlockIndex: 0, userEntries: usersBeforeEnd - startUserIndex };
     } else {
       // Read newest-first and stop at the budget: one long agent turn can hold
       // megabytes of rounds that the client never scrolls to.
       const lastIndex = endBlockIndex > 0 ? endIndex : endIndex - 1;
+      const folded = limits.elideFoldedWork === true || limits.chatRanges === true;
       const store = this;
       const candidates = function* (): Generator<HistoryWindowCandidate> {
         let expected = lastIndex;
-        for (const entry of store.iterateRows<ProjectionRow, [string, number, number]>(`
-          SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-          ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
+        for (const row of store.iterateRows<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
           WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<=? ORDER BY d.entry_index DESC
         `, id, startIndex, lastIndex)) {
-          if (entry.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
-          const value = compactOldImages(store.verifiedDisplay(entry), entry.entry_index, total);
-          yield { index: entry.entry_index, entry: value, bytes: value.images?.length ? undefined : entry.payload_json.length };
+          if (row.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+          const read = store.readDisplay(id, row, {
+            folded,
+            // A folded viewport looks through a whole entry for its reply.
+            ...(!folded && limits.byteBudget !== undefined && !limits.rowTarget?.folded ? { tail: {
+              bytes: limits.byteBudget, endBlock: endBlockIndex > 0 && row.entry_index === endIndex ? endBlockIndex : Number.POSITIVE_INFINITY,
+            } } : {}),
+          });
+          const index = row.entry_index;
+          if (read.entry.type !== "user" || !read.entry.images?.length) yield { index, ...read };
+          else if (limits.optionalImagePayloads && index >= total - RECENT_HISTORY_IMAGE_PAYLOAD_ENTRIES && read.entry.images.some(image => !image.base64)) {
+            yield { index, entry: withoutImageBytes(read.entry), withImages: () => store.withStoredImages(id, read.entry, row.user_index) };
+          } else yield { index, entry: withImages(read.entry, row) };
         }
         if (expected >= startIndex) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
       };
@@ -3444,20 +3629,25 @@ export class SqliteConversationStore implements ConversationRepository {
     };
   }
 
-  /** Stored display entries at these absolute history indices (load_display_blocks); missing ones are left out. */
-  loadDisplayEntries(id: string, indices: readonly number[]): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
+  /**
+   * Stored display entries at the absolute history indices these block ranges
+   * name (load_display_blocks); missing ones are left out. Blocks of a long
+   * entry outside its ranges may be holes.
+   */
+  loadDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
     return this.db.transaction(() => {
       const row = this.row(id);
       if (!row) return null;
-      const query = this.db.query<{ pinned: number; entry_index: number; user_index: number | null; type: string; payload_json: string; payload_hash: string | null }, [string, number]>(`
-        SELECT d.*,i.payload_hash FROM display_entries d LEFT JOIN display_integrity i
-        ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index
-        WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?
-      `);
+      const query = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
+      const byEntry = new Map<number, DisplayBlockRange[]>();
+      for (const range of ranges) {
+        const wanted = byEntry.get(range.entry);
+        if (wanted) wanted.push(range); else byEntry.set(range.entry, [range]);
+      }
       const entries = new Map<number, DisplayEntry>();
-      for (const index of new Set(indices)) {
+      for (const [index, wanted] of byEntry) {
         const entry = query.get(id, index);
-        if (entry) entries.set(index, this.verifiedDisplay(entry));
+        if (entry) entries.set(index, this.readDisplay(id, entry, { folded, ranges: wanted }).entry);
       }
       return { entries, storedMessageCount: row.stored_message_count };
     })();

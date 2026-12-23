@@ -8,8 +8,8 @@ import { performanceProfilingEnabled } from "@exocortex/shared/config";
  * In-flight stream tracking lives in streaming.ts.
  */
 
-import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
-import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
+import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, ExternalIntegrationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, MetadataSearch, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, messageHasMetadata, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent } from "./protocol";
@@ -29,9 +29,9 @@ import { hasProvider, normalizeEffort, supportsFastMode } from "./providers/regi
 import type { PendingModelSelection } from "@exocortex/shared/messages";
 import { isDeepStrictEqual } from "node:util";
 import { contextMessageChars } from "./context-token-attribution";
-import { getConversationExternalIntegrations } from "./external-notifications";
+import { externalIntegrationsByConversation, getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
-import type { HistoryWindowOptions } from "./history-pagination";
+import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
@@ -243,12 +243,6 @@ function saveUnreadState(): void {
     if (count !== 1) counts[id] = count;
   }
   persistence.saveUnreadCounts(counts);
-}
-
-/** Omit the default count of one. An unread inbox notice alone has no Chat badge. */
-function unreadCountSummaryField(id: string, isUnread: boolean): { unreadCount?: number } {
-  const count = isUnread ? unreadCounts.get(id) : undefined;
-  return count !== undefined && count !== 1 ? { unreadCount: count } : {};
 }
 
 // ── Summary/index persistence helpers ──────────────────────────────
@@ -493,13 +487,15 @@ function areFolderNotificationsMuted(folderId: string | null | undefined): boole
 }
 
 function areConversationNotificationsMuted(id: string): boolean {
-  // App conversations are never unread and never notify.
-  if (isAppConversation(id)) return true;
+  if (isDirectlyMuted(id)) return true;
   const loaded = conversations.get(id);
-  const summary = summaries.get(id);
-  const directlyMuted = loaded ? loaded.muted === true : summary?.muted === true;
-  const folderId = loaded ? loaded.folderId : summary?.folderId;
-  return directlyMuted || areFolderNotificationsMuted(folderId);
+  return areFolderNotificationsMuted(loaded ? loaded.folderId : summaries.get(id)?.folderId);
+}
+
+/** Muted whatever its folder says. App conversations are never unread and never notify. */
+function isDirectlyMuted(id: string): boolean {
+  if (isAppConversation(id)) return true;
+  return (conversations.get(id) ?? summaries.get(id))?.muted === true;
 }
 
 /** Keep the durable unread set aligned when folder topology changes. */
@@ -891,16 +887,12 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   return result.conversation;
 }
 
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
+/** Whether a prompt with this metadata is stored. Give `since` where it is known: without it every prompt is read. */
+export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
   const cached = conversations.get(id);
-  if (cached && cached.messages.some(message => (!role || message.role === role)
-    && Object.entries(fields).every(([path, value]) => {
-      let current: unknown = message.metadata;
-      for (const key of path.split(".")) current = (current as Record<string, unknown> | null)?.[key];
-      return current === value;
-    }))) return true;
+  if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
   if (cached && !archiveWindow(cached.messages)?.sparse) return false;
-  return persistence.hasMessageMetadata(id, fields, role);
+  return persistence.hasMessageMetadata(id, fields, search);
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);
@@ -942,6 +934,10 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
 /** Check indexed existence without parsing and retaining the canonical transcript. */
 export function hasConversation(id: string): boolean {
   return summaries.has(id) || conversations.has(id);
+}
+
+export function hasFolder(id: string): boolean {
+  return folders.has(id);
 }
 
 /** Check whether a soft-deleted conversation still reserves this ID for undo. */
@@ -2433,6 +2429,8 @@ export function loadFromDisk(): LoadFromDiskStats {
 export function markDirty(id: string, mode: "auto" | "messages" = "auto"): void {
   invalidateRender(id);
   contextAttributionDirty.delete(id);
+  const conv = conversations.get(id);
+  if (conv) countedMessages.delete(conv.messages);
   if (mode === "messages") messageContentDirty.add(id);
   dirty.add(id);
 }
@@ -2595,27 +2593,19 @@ export function onChunk(id: string): boolean {
 
 /** Get conversation summaries for the sidebar (from in-memory state). */
 export function listSummaries(): ConversationSummary[] {
-  const result: ConversationSummary[] = [];
   const ownerChat = ownerChatEnabled();
+  // Looked up once per listing: walking the folders and subscriptions for each
+  // of 10k conversations took most of the time.
+  const integrations = externalIntegrationsByConversation();
+  const mutedFolders = new Map<string | null, boolean>();
+  const result: ConversationSummary[] = [];
   for (const summary of summaries.values()) {
     // Temporary and ephemeral app conversations are never listed.
     if (isHiddenConversation(summary.id)) continue;
-    const notificationsMuted = areConversationNotificationsMuted(summary.id);
-    result.push({
-      ...summary,
-      ...ownerChatSummaryField(summary.id, ownerChat),
-      streaming: streaming.isStreaming(summary.id),
-      providerWaiting: streaming.getConnectionWaitStartedAt(summary.id) != null,
-      ...(streaming.isStreaming(summary.id) && !streaming.isRestartRecoverableJob(summary.id) ? { restartRecoverable: false } : {}),
-      unread: !notificationsMuted && unread.has(summary.id),
-      ...unreadCountSummaryField(summary.id, !notificationsMuted && unread.has(summary.id)),
-      ...(notificationsMuted ? { notificationsMuted: true } : {}),
-      ...getConversationActivityCounts(summary.id),
-      tasks: getConversationTasks(summary.id),
-      integrations: getConversationExternalIntegrations(summary.id),
-      ...scratchpadSummaryFields(summary.id),
-      ...pendingModelSummaryField(summary.id),
-    });
+    const folderId = (conversations.get(summary.id) ?? summary).folderId ?? null;
+    let folderMuted = mutedFolders.get(folderId);
+    if (folderMuted === undefined) mutedFolders.set(folderId, folderMuted = areFolderNotificationsMuted(folderId));
+    result.push(liveSummary(summary, ownerChat, folderMuted || isDirectlyMuted(summary.id), integrations.get(summary.id) ?? []));
   }
   sortSidebarEntries(result);
   return result;
@@ -3114,36 +3104,56 @@ export function hasOwnerChatShape(id: string): boolean {
   return hasConversation(id) && ownerChatShape(id);
 }
 
-function ownerChatSummaryField(id: string, enabled: boolean): { ownerChat?: true } {
-  return enabled && ownerChatShape(id) ? { ownerChat: true } : {};
+/** A stored summary with the live state clients show beside it. */
+function liveSummary(
+  summary: PersistedConversationSummary,
+  ownerChat: boolean,
+  notificationsMuted: boolean,
+  integrations: ExternalIntegrationSummary[],
+): ConversationSummary {
+  const { id } = summary;
+  const isStreaming = streaming.isStreaming(id);
+  const isUnread = !notificationsMuted && unread.has(id);
+  const unreadCount = isUnread ? unreadCounts.get(id) : undefined;
+  const pendingModel = pendingModelSelections.get(id);
+  // One copy, then assignments: this runs for each of 10k rows of a listing.
+  // Clients compare rows by their JSON (sidebar-digest.ts), so the order counts.
+  const row = { ...summary } as ConversationSummary;
+  if (ownerChat && ownerChatShape(id)) row.ownerChat = true;
+  row.streaming = isStreaming;
+  row.providerWaiting = streaming.getConnectionWaitStartedAt(id) != null;
+  if (isStreaming && !streaming.isRestartRecoverableJob(id)) row.restartRecoverable = false;
+  row.unread = isUnread;
+  // An omitted count is one; an unread inbox notice alone has no Chat badge.
+  if (unreadCount !== undefined && unreadCount !== 1) row.unreadCount = unreadCount;
+  if (notificationsMuted) row.notificationsMuted = true;
+  Object.assign(row, getConversationActivityCounts(id));
+  row.tasks = getConversationTasks(id);
+  row.integrations = integrations;
+  Object.assign(row, scratchpadSummaryFields(id));
+  if (pendingModel) row.pendingModel = { ...pendingModel };
+  return row;
 }
 
-function pendingModelSummaryField(id: string): { pendingModel?: PendingModelSelection } {
-  const pending = pendingModelSelections.get(id);
-  return pending ? { pendingModel: { ...pending } } : {};
+/** Message counts as last taken: a summary is made several times per tool round, of chats with 50,000 messages too. */
+const countedMessages = new WeakMap<StoredMessage[], { length: number; last: StoredMessage | undefined; count: number }>();
+
+/** countConversationMessages, counting only what a transcript that grew has gained. */
+function loadedMessageCount(messages: StoredMessage[]): number {
+  const known = countedMessages.get(messages);
+  const grew = known && known.length > 0 && known.length <= messages.length && messages[known.length - 1] === known.last;
+  if (grew && known.length === messages.length) return known.count;
+  const count = grew ? known.count + countConversationMessages(messages.slice(known.length)) : countConversationMessages(messages);
+  countedMessages.set(messages, { length: messages.length, last: messages.at(-1), count });
+  return count;
 }
 
 /** Get a single conversation's summary. */
 export function getSummary(id: string): ConversationSummary | null {
   const loaded = conversations.get(id);
-  const summary = loaded ? summarizeConversation(loaded) : summaries.get(id);
+  const summary = loaded ? summarizeConversation(loaded, loadedMessageCount(loaded.messages)) : summaries.get(id);
   if (!summary) return null;
-  const notificationsMuted = areConversationNotificationsMuted(id);
-  return {
-    ...summary,
-    ...ownerChatSummaryField(id, ownerChatEnabled()),
-    streaming: streaming.isStreaming(id),
-    providerWaiting: streaming.getConnectionWaitStartedAt(id) != null,
-    ...(streaming.isStreaming(id) && !streaming.isRestartRecoverableJob(id) ? { restartRecoverable: false } : {}),
-    unread: !notificationsMuted && unread.has(id),
-    ...unreadCountSummaryField(id, !notificationsMuted && unread.has(id)),
-    ...(notificationsMuted ? { notificationsMuted: true } : {}),
-    ...getConversationActivityCounts(id),
-    tasks: getConversationTasks(id),
-    integrations: getConversationExternalIntegrations(id),
-    ...scratchpadSummaryFields(id),
-    ...pendingModelSummaryField(id),
-  };
+  return liveSummary(summary, ownerChatEnabled(), areConversationNotificationsMuted(id), getConversationExternalIntegrations(id));
 }
 
 /** Read durable/indexed metadata without loading or rescanning a full transcript. */
@@ -3586,15 +3596,17 @@ export function getDisplayData(id: string, includeToolOutputs = true): Conversat
 }
 
 /**
- * Display entries at absolute history indices (as history cursors count), for
- * load_display_blocks. Indices past the history are left out.
+ * The display entries these block ranges name by absolute history index (as
+ * history cursors count), for load_display_blocks. Indices past the history
+ * are left out; blocks outside the ranges may be holes, and with `folded`
+ * hidden ones may come elided.
  */
-export function getDisplayEntries(id: string, indices: readonly number[]): Map<number, DisplayEntry> | null {
+export function getDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): Map<number, DisplayEntry> | null {
   const runtime = conversations.get(id);
   if (runtime && archiveWindow(runtime.messages) && dirty.has(id)) flush(id);
   if (!summaries.has(id) && !conversations.has(id)) return null;
   if (storedInSqlite(id) && !dirty.has(id)) {
-    const read = persistence.loadDisplayEntries(id, indices);
+    const read = persistence.loadDisplayEntries(id, ranges, folded);
     const loaded = conversations.get(id);
     if (read && !(loaded && read.storedMessageCount !== storedMessageCount(loaded.messages))) return read.entries;
   }
@@ -3602,7 +3614,7 @@ export function getDisplayEntries(id: string, indices: readonly number[]): Map<n
   if (!snapshot) return null;
   const history = snapshot.entries.filter((entry) => entry.type !== "system_instructions");
   const entries = new Map<number, DisplayEntry>();
-  for (const index of indices) if (index >= 0 && index < history.length) entries.set(index, history[index]!);
+  for (const { entry: index } of ranges) if (index >= 0 && index < history.length) entries.set(index, history[index]!);
   return entries;
 }
 

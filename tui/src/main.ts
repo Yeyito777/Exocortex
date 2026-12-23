@@ -138,7 +138,7 @@ import { applyTuiStartingState, availableStartingConversationId, applyRouteViewS
 import { closeBtwSession, startBtwSession } from "./btw/controller";
 import { createSidebarState } from "./sidebar/state";
 import { DONE_FOLDER_NAME } from "./sidebar/doneaction";
-import { addOptimisticConversation, focusConversationById, rememberEnteredConversation } from "./sidebar";
+import { addOptimisticConversation, focusConversationById, rememberEnteredConversation, sidebarConversationsOnScreen } from "./sidebar";
 import { newConversationFolderId } from "./sidebar/tree";
 import { formatConnectionLostNotice } from "./events/notices";
 import { RemotePathCompletionController } from "./remote-path-completion";
@@ -1961,7 +1961,7 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
         submission.queuedMessage.source = "daemon";
         submission.queuedMessage.createdAt ??= Date.now();
         noteImmediateQueuedDeliveries(state);
-        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId });
+        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId, createdAt: submission.queuedMessage.createdAt });
       }
     }
     scheduleRender();
@@ -2773,6 +2773,7 @@ async function main(): Promise<void> {
       const summary = state.sidebar.conversations.find(conversation => conversation.id === convId);
       return summary ? { streaming: summary.streaming } : null;
     },
+    onScreen: () => state.sidebar.open ? sidebarConversationsOnScreen(state.rows, state.sidebar) : [],
     // After the answer being parsed: the open's own answer may be right behind it.
     prefetched: convId => queueMicrotask(() => paintPrefetchedCopy(convId)),
   }));

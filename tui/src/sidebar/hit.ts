@@ -26,3 +26,10 @@ export function sidebarHitTest(screenRow: number, totalRows: number, sidebar: Si
   if (dr.type !== "entry") return null;
   return dr.item ?? null;
 }
+
+/** The conversations of the rows on screen, top first. */
+export function sidebarConversationsOnScreen(totalRows: number, sidebar: SidebarState): string[] {
+  const { scrollOffset } = sidebar;
+  return buildDisplayRows(sidebar).slice(scrollOffset, scrollOffset + sidebarListRows(totalRows, sidebar))
+    .flatMap(row => row.type === "entry" && row.item?.type === "conversation" ? [row.item.id] : []);
+}
