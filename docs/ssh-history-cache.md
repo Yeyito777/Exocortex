@@ -148,16 +148,20 @@ No frame showed the placeholder or a smooth-scroll move on a cached open; at
 until its answer at ~617 ms.
 
 Dec 23, copies in memory, rows on screen fetched ahead, saved sidebar rows:
-`perfbench/tui-ssh` with real chats at 230x60 and the owner's Mac settings,
-three runs per version on a busy whale, so compare the columns, not the ms
-(After includes that day's other TUI changes on main):
+`perfbench/tui-ssh` with real chats at 230x60 and the owner's Mac settings, p50
+of two runs, the second with the order reversed. After includes that day's
+other TUI changes on main. Whichever version ran second was faster, so only a
+difference in both runs counts:
 
 | | Before (4f922269) | After |
 | --- | ---: | ---: |
-| Open again, current copy | p50 37, p90 159 ms (n=79) | p50 22, p90 126 ms (n=82) |
-| Start: chat shown | p50 1222 ms | p50 1004 ms |
-| Start: first sidebar page | p50 1843 ms | p50 1306 ms |
-| Start: whole sidebar | p50 2930 ms (4.2 MB) | p50 1408 ms (68 bytes) |
+| Start: whole sidebar | 1316, 1355 ms (4.2 MB) | 847, 944 ms (68 bytes) |
+| Start: first sidebar page | 995, 967 ms | 832, 908 ms |
+| Start: chat shown | 859, 847 ms | 778, 831 ms |
+| Open again, current copy | 31, 13 ms | 9, 12 ms |
+
+Opening again was already quick here; what the copies in memory save is the
+parsing and hashing of the whole chat on every open.
 
 Streaming conversations, with pushes (Oct 30): the same harness against a
 worktree daemon whose three chats run scripted turns from a local fake model
