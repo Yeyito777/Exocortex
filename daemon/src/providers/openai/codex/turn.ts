@@ -497,7 +497,7 @@ async function runTurn(
         hostCalls.delete(id);
       }
     },
-  });
+  }, state.conversationId);
 
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | null = null;

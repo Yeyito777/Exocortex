@@ -92,6 +92,18 @@ describe("owners", () => {
     expect(unitOwner("init.scope", ctx)).toBeNull();
   });
 
+  test("Codex's scope: each command is its thread's conversation's, the server is Codex", () => {
+    const cgroup = `${USER}/app.slice/exocortex-codex-8ad51cd0.scope`;
+    const owners = resolveOwners([
+      proc(700, { ppid: 100, cgroup, name: "codex" }),
+      proc(701, { ppid: 700, cgroup, name: "cc1", codexThreadId: "thread-b" }),
+      proc(702, { ppid: 700, cgroup, name: "cc1", codexThreadId: "thread-unknown" }),
+    ], context({ codexConversation: id => id === "thread-b" ? "conv-b" : undefined }));
+    expect([...owners.values()].map(entry => entry.owner.name)).toEqual(["Codex", "PMV5 manager", "Codex"]);
+    // The scope's counter covers several owners, so nobody's CPU comes from it.
+    expect([...owners.values()].every(entry => entry.viaCgroup === null)).toBe(true);
+  });
+
   test("a conversation without a title shows its id", () => {
     expect(unitOwner("exocortex-claude-706dbef557af468d.service", context({ conversationTitle: () => "" }))?.name).toBe("conv-a");
   });
