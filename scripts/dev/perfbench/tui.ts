@@ -125,7 +125,7 @@ class Tui {
   readonly startedAt = performance.now();
   readonly proc: ReturnType<typeof Bun.spawn>;
   constructor(profile = false) {
-    this.proc = Bun.spawn(["bun", ...(profile ? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "tui/src/main.ts")], {
+    this.proc = Bun.spawn(["bun", ...(profile ? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "tui/src/launch.ts")], {
       cwd: repo, env: { ...env, TERM: "xterm-256color" }, stderr: Bun.file(join(config, "tui.err")),
       terminal: { cols: COLS, rows: ROWS, data: (_t: unknown, data: Uint8Array) => {
         const at = performance.now();
