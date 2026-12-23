@@ -128,6 +128,7 @@ async function add(entry: QueuedMessage): Promise<QueuedMessage> {
     if (saving) {
       const arrival = saving.catch(error => withdraw(id, convId, error)).finally(() => { arriving.delete(id); });
       arriving.set(id, arrival);
+      notifyObservers(); // turns, which see it already
       await arrival;
     }
   }
