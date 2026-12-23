@@ -1,3 +1,4 @@
+import { flushDiskSync } from "./disk-queue";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
@@ -210,6 +211,7 @@ describe("token stats", () => {
     expect(second).not.toBe(first);
     expect(second.today.requests).toBe(2);
 
+    flushDiskSync();
     writeFileSync(join(tokenStatsDir(), "other-instance.json"), JSON.stringify({
       version: 2, instance: "other-instance", updatedAt: Date.now(), days: { [todayKey()]: { inputTokens: 7, outputTokens: 3, requests: 1 } },
     }));

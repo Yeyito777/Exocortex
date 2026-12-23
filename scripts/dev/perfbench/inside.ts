@@ -22,7 +22,7 @@ const put = (name: string, values: number[]) => {
 
 // ── Fake model (OpenRouter-shaped, loopback of the sandbox's own network) ──
 let rounds = 8, tokensPerS = 200;
-const requestAt: number[] = [];
+const requestAt: number[] = [], requestCpu: number[] = [];
 let offered = false;
 Bun.serve({
   port: 47611, hostname: "127.0.0.1", idleTimeout: 0,
@@ -30,7 +30,7 @@ Bun.serve({
     const url = new URL(req.url);
     if (url.pathname.endsWith("/models")) return Response.json({ data: [{ id: "nousresearch/hermes-4-70b", context_length: 131072, supported_parameters: ["tools", "reasoning"], top_provider: { max_completion_tokens: 8192 }, architecture: { input_modalities: ["text"] } }] });
     if (!url.pathname.endsWith("/chat/completions")) return Response.json({ data: { label: "fake" } });
-    requestAt.push(performance.now());
+    requestAt.push(performance.now()); requestCpu.push(cpu());
     const body = await req.json() as { messages: Array<{ role: string }>; tools?: Array<{ function: { name: string } }> };
     const lastUser = [...body.messages].reverse().findIndex(m => m.role === "user");
     const round = body.messages.slice(body.messages.length - lastUser).filter(m => m.role === "tool").length;
@@ -100,7 +100,7 @@ class Client {
 let daemon: ReturnType<typeof Bun.spawn>;
 async function startDaemon(): Promise<{ socketMs: number; listMs: number }> {
   const t = performance.now();
-  daemon = Bun.spawn(["bun", ...(process.env.PROF ? ["--cpu-prof", "--cpu-prof-md", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
+  daemon = Bun.spawn(["bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
   let client: Client | null = null;
   while (!client) {
     if (daemon.exitCode !== null) throw new Error(`daemon exited: ${readFileSync(join(config, "daemon.err"), "utf8").slice(-2000)}`);
@@ -195,24 +195,26 @@ if (want("edit")) {
   }
   for (const [key, values] of Object.entries(t)) put(`edit · ${key} ms`, values);
 }
-if (want("turn")) {
-  const turn = async (c: Client, convId: string) => {
-    const delta: number[] = [];
-    c.listener = (event, at) => {
-      const text = event.type === "text_chunk" ? String(event.text ?? event.chunk ?? "") : "";
-      for (const m of text.matchAll(/@([\d.]+) /g)) delta.push(at - Number(m[1]));
-    };
-    const done = c.wait(e => e.type === "message_complete" && e.convId === convId, 120_000);
-    const before = requestAt.length, t = performance.now();
-    const ack = await c.ask({ type: "send_message", convId, text: "benchmark prompt", startedAt: Date.now(), acceptAck: true }, "ack");
-    const end = await done;
-    return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
+const turn = async (c: Client, convId: string) => {
+  const delta: number[] = [];
+  c.listener = (event, at) => {
+    const text = event.type === "text_chunk" ? String(event.text ?? event.chunk ?? "") : "";
+    for (const m of text.matchAll(/@([\d.]+) /g)) delta.push(at - Number(m[1]));
   };
-  const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, provider: "openrouter", model: "nousresearch/hermes-4-70b", title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
-  const ack: number[] = [], first: number[] = [], delta: number[] = [], over: number[] = [];
+  const done = c.wait(e => e.type === "message_complete" && e.convId === convId, 120_000);
+  const before = requestAt.length, t = performance.now();
+  const ack = await c.ask({ type: "send_message", convId, text: "benchmark prompt", startedAt: Date.now(), acceptAck: true }, "ack");
+  const end = await done;
+  return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
+};
+const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, provider: "openrouter", model: "nousresearch/hermes-4-70b", title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
+if (want("turn") || want("long")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
   if (!offered) throw new Error("the fake model was never offered a shell tool");
+}
+if (want("turn")) {
+  const ack: number[] = [], first: number[] = [], delta: number[] = [], over: number[] = [];
   rounds = 8;
   const own = await fresh(client), c0 = cpu();
   for (let i = 0; i < 3; i++) {
@@ -225,14 +227,25 @@ if (want("turn")) {
   rounds = 12;
   const clients = await Promise.all(Array.from({ length: 12 }, () => Client.open()));
   const convs = await Promise.all(clients.map(fresh));
-  const opens: number[] = [], busyDelta: number[] = [];
+  const opens: number[] = [], busyDelta: number[] = [], c1 = cpu();
   await stall("12 agents busy", async () => {
     let running = true;
     const all = Promise.all(clients.map(async (c, i) => { const r = await turn(c, convs[i]!); busyDelta.push(...r.delta); })).finally(() => { running = false; });
     while (running) { for (const convId of [...typical.slice(0, 20), ...big]) { if (!running) break; opens.push((await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded")).ms); await Bun.sleep(60); } }
     await all;
   });
+  put("12 agents busy · daemon CPU per turn ms", [(cpu() - c1) / 12]);
   put("12 agents busy · open ms", opens); put("12 agents busy · token to client ms", busyDelta);
+}
+if (want("long")) {
+  // One agent working through many tool rounds: what a round costs must not grow with the chat.
+  rounds = 160; tokensPerS = 4000;
+  const from = requestCpu.length, convId = await fresh(client);
+  await stall("long turn", () => turn(client, convId));
+  const at = (round: number) => requestCpu[from + round]!;
+  put("long turn · CPU per round, first 40 ms", [(at(40) - at(0)) / 40]);
+  put("long turn · CPU per round, last 40 ms", [(at(160) - at(120)) / 40]);
+  rounds = 8; tokensPerS = 200;
 }
 put("memory · daemon MB", [rss()]);
 if (want("start")) {
@@ -243,7 +256,7 @@ if (want("start")) {
 const lags = existsSync(join(runtimeDir(), "exocortex.log")) ? [...readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/event_loop_lag \{"lagMs":([\d.]+)/g)].map(m => +m[1]!) : [];
 put("daemon-logged freezes ms", lags);
 await stopDaemon();
-if (process.env.PROF) for (const f of new Bun.Glob("*.md").scanSync(join(config, "prof"))) writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "prof.md"), readFileSync(join(config, "prof", f)));
+if (process.env.PROF) for (const f of new Bun.Glob("*.cpuprofile").scanSync(join(config, "prof"))) writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "cpuprofile"), readFileSync(join(config, "prof", f)));
 writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "err"), readFileSync(join(config, "daemon.err")));
 writeFileSync(process.env.BENCH_OUT!.replace(/json$/, "log"), readFileSync(join(runtimeDir(), "exocortex.log")));
 writeFileSync(process.env.BENCH_OUT!, JSON.stringify({ label: process.env.BENCH_LABEL, repo, at: new Date().toISOString(), load: loadavg(), results }, null, 1));

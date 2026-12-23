@@ -68,14 +68,14 @@ export function encodeLiveBlocks(blocks: Block[], base: LiveBlocksBase | undefin
   };
 }
 
-/** Rebuild blocks from the base they were encoded against. Throws when the base cannot hold them. */
+/** Rebuild blocks from the base they were encoded against. Throws when the base cannot hold them. Kept blocks are the base's own objects. */
 export function decodeLiveBlocks(base: Block[], delta: LiveBlocksDelta, blocks: Block[]): Block[] {
   if (!Number.isSafeInteger(delta.keep) || delta.keep < 0 || delta.keep > base.length) throw new Error("Invalid live delta");
-  const out = base.slice(0, delta.keep).map(block => structuredClone(block));
+  const out = base.slice(0, delta.keep);
   if (delta.extend !== undefined) {
     const extended = base[delta.keep];
     if (!extended || (extended.type !== "text" && extended.type !== "thinking")) throw new Error("Invalid live extension");
-    out.push({ ...structuredClone(extended), text: extended.text + delta.extend });
+    out.push({ ...extended, text: extended.text + delta.extend });
   }
   return [...out, ...blocks];
 }

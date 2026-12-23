@@ -12,7 +12,7 @@
  */
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimeDir } from "@exocortex/shared/paths";
@@ -74,12 +74,17 @@ export function spawnReusingSshProxy(alias: string): SshProcess {
   return process;
 }
 
-/** Ask this alias's master to exit; its sessions close. Fire and forget. */
+/**
+ * Ask this alias's master to exit; its sessions close. Fire and forget: its
+ * socket is moved aside first, so a connection made right after never joins it.
+ */
 export function closeSshMaster(alias: string): void {
   const controlPath = sshControlPath(alias);
   if (!controlPath || !existsSync(controlPath)) return;
   try {
-    const child = spawn("ssh", ["-o", `ControlPath=${controlPath.replaceAll("%", "%%")}`, "-O", "exit", alias], {
+    const leaving = `${controlPath}.old`;
+    renameSync(controlPath, leaving);
+    const child = spawn("ssh", ["-o", `ControlPath=${leaving.replaceAll("%", "%%")}`, "-O", "exit", alias], {
       stdio: "ignore", detached: true, windowsHide: true,
     });
     child.on("error", () => {});

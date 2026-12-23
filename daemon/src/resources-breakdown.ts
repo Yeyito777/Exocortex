@@ -8,7 +8,9 @@
  *    /proc/<pid>/cgroup). A Claude Code relay's unit
  *    (exocortex-claude-<id>.service, whose record names the conversation) and
  *    a shell tool's (exocortex-bash-…, registered by shell-runner.ts) are that
- *    conversation's; the daemon's own unit is the daemon; a dwm-cli nested X
+ *    conversation's; in Codex's scope (exocortex-codex-…, one server for all its
+ *    conversations) a command goes by the thread in its environment and the
+ *    rest is "Codex"; the daemon's own unit is the daemon; a dwm-cli nested X
  *    environment's three units are one group; other units by a readable name.
  *    Login sessions, init.scope, anonymous systemd-run units (run-…) and the
  *    root fall through.
@@ -66,6 +68,8 @@ export interface RawProcess {
   cgroup: string | null;
   /** macOS: the executable's path, for its .app bundle. */
   executable?: string;
+  /** Linux, in Codex's scope: the CODEX_THREAD_ID of a command it runs. */
+  codexThreadId?: string;
   /** Linux, in an Exocortex shell unit: EXOCORTEX_PARENT_CONV_ID from its environment. */
   envConvId?: string;
   kernel?: boolean;
@@ -161,12 +165,12 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
   const pageSize = options.pageSize ?? 4096;
   const now = options.now ?? (() => performance.now() / 1000);
   /** Cgroup and name never change for a process: read once. */
-  let known = new Map<string, { cgroup: string | null; name: string; envConvId?: string }>();
+  let known = new Map<string, Pick<RawProcess, "cgroup" | "name" | "envConvId" | "codexThreadId">>();
   return {
     async read(cgroups) {
       const at = now();
       const processes: RawProcess[] = [];
-      const seen = new Map<string, { cgroup: string | null; name: string; envConvId?: string }>();
+      const seen: typeof known = new Map();
       let names: string[];
       try {
         names = readdirSync(procDir);
@@ -197,7 +201,11 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
             const environ = read(join(procDir, name, "environ")) ?? "";
             envConvId = /(?:^|\0)EXOCORTEX_PARENT_CONV_ID=([^\0]+)/.exec(environ)?.[1];
           }
-          info = { cgroup, name: label, ...(envConvId ? { envConvId } : {}) };
+          let codexThreadId: string | undefined;
+          if (cgroup && CODEX_SCOPE.test(cgroup)) {
+            codexThreadId = /(?:^|\0)CODEX_THREAD_ID=([^\0]+)/.exec(read(join(procDir, name, "environ")) ?? "")?.[1];
+          }
+          info = { cgroup, name: label, ...(envConvId ? { envConvId } : {}), ...(codexThreadId ? { codexThreadId } : {}) };
         }
         seen.set(key, info);
         processes.push({
@@ -209,6 +217,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
           memoryBytes: kernel ? 0 : stat.rssPages * pageSize,
           cgroup: info.cgroup,
           ...(info.envConvId ? { envConvId: info.envConvId } : {}),
+          ...(info.codexThreadId ? { codexThreadId: info.codexThreadId } : {}),
           ...(kernel ? { kernel: true } : {}),
         });
       }
@@ -312,6 +321,8 @@ export interface OwnerContext {
   relays: ReadonlyArray<{ id: string; convId: string; pid: number }>;
   /** Shell tool runners: by unit name, or by pid. */
   shellRunners: ReadonlyArray<{ convId: string; unit?: string; pid?: number }>;
+  /** The conversation a Codex thread belongs to, when known. */
+  codexConversation?: (threadId: string) => string | undefined;
   /** A conversation's title; empty when unknown. */
   conversationTitle: (convId: string) => string;
 }
@@ -321,6 +332,9 @@ function conversationOwner(convId: string, context: OwnerContext): Owner {
   return { key: `conv:${convId}`, kind: "conversation", name: title || convId, convId };
 }
 
+/** outsideDaemonUnit() names it (tools/shell-runner.ts). */
+const CODEX_SCOPE = /\/exocortex-codex-[0-9a-f]+\.scope$/;
+const CODEX_OWNER: Owner = { key: "unit:codex", kind: "unit", name: "Codex" };
 const DAEMON_OWNER: Owner = { key: "daemon", kind: "daemon", name: "Exocortex daemon" };
 
 /** The deepest .service or .scope of a cgroup path. */
@@ -403,6 +417,12 @@ export function resolveOwners(processes: readonly RawProcess[], context: OwnerCo
   for (const process of processes) {
     if (process.kernel) {
       owners.set(process.key, { owner: { key: "kernel", kind: "kernel", name: "kernel" }, viaCgroup: null });
+      continue;
+    }
+    if (process.cgroup && CODEX_SCOPE.test(process.cgroup)) {
+      // Counted process by process: the scope's CPU counter covers several owners.
+      const convId = process.codexThreadId && context.codexConversation?.(process.codexThreadId);
+      owners.set(process.key, { owner: convId ? conversationOwner(convId, context) : CODEX_OWNER, viaCgroup: null });
       continue;
     }
     if (process.cgroup) {
@@ -559,6 +579,7 @@ export interface ResourcesBreakdownWatchDeps {
   conversationTitle: (convId: string) => string;
   relays: () => ReadonlyArray<{ id: string; convId: string; pid: number }>;
   shellRunners: () => ReadonlyArray<{ convId: string; unit?: string; pid?: number }>;
+  codexConversation?: (threadId: string) => string | undefined;
   createReader?: () => ProcessReader;
   cores?: () => number;
   totalMemoryBytes?: () => number;
@@ -610,6 +631,7 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
     daemonCgroup: daemonCgroup ??= (deps.daemonCgroup ?? ownCgroup)(),
     relays: deps.relays(),
     shellRunners: deps.shellRunners(),
+    codexConversation: deps.codexConversation,
     conversationTitle: deps.conversationTitle,
   });
 

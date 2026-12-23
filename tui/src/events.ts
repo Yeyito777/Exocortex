@@ -30,12 +30,10 @@ import {
 import { removeOptimisticConversation } from "./sidebar";
 import {
   applyPreservedToolResultOutputs,
-  captureAssistantDisplaySnapshot,
+  capturePendingBlocks,
   collectDisplayedToolResultOutputs,
-  logDiskSyncAppliedAssistantDiff,
-  logDiskSyncAssistantDiff,
   preserveLocalAssistantExtensionAfterDiskSync,
-} from "./events/disk-sync-diagnostics";
+} from "./events/disk-sync";
 import { applyConversationUnwound } from "./editmessage";
 import { pushDisplayEntries } from "./events/display";
 import { preserveViewportAcrossHistoryMutation, preserveViewportAcrossTurnEnd } from "./chatscroll";
@@ -438,7 +436,7 @@ export function handleEvent(
       // Context tool modified historical messages — replace committed messages
       // but preserve pendingAI (the active streaming response). Flush buffered
       // system messages — they reference pre-modification state.
-      const beforeApply = captureAssistantDisplaySnapshot(state);
+      const pendingBefore = capturePendingBlocks(state);
       // A window reset follows a destructive rewrite (/trim replaces tool
       // results): outputs held here may no longer be what the daemon has, so
       // nothing is carried over and the viewport loader fetches them afresh.
@@ -449,12 +447,6 @@ export function handleEvent(
         state.requestedToolOutputIds.clear();
         state.historyTrimmedAboveView = null;
       }
-      let preservedToolOutputResult = { patchedOutputs: 0, patchedToolNames: 0 };
-      logDiskSyncAssistantDiff("history_updated", event.convId, state, {
-        entries: event.entries,
-        pendingAI: state.pendingAI,
-        toolOutputsIncluded: event.toolOutputsIncluded,
-      });
       const previousHistoryStartIndex = state.historyStartIndex;
       const previousHistoryStartBlockIndex = state.historyStartBlockIndex;
       const previousHistoryStartUserIndex = state.historyStartUserIndex;
@@ -579,7 +571,7 @@ export function handleEvent(
         // a deferred Chrono sleep interrupted by a user message) is fetched by
         // the viewport loader instead.
         if (preservedToolOutputs.size > 0) {
-          preservedToolOutputResult = applyPreservedToolResultOutputs(state, preservedToolOutputs);
+          applyPreservedToolResultOutputs(state, preservedToolOutputs);
         }
       });
       // A bounded refresh can start deep inside the last turn. Its folded
@@ -589,20 +581,7 @@ export function handleEvent(
       // A canonical replacement supersedes any initial page that was in flight.
       // It is now the best available document for the pending saved position.
       completeInitialConversationBackfill(state, event.convId);
-      const preservedAssistantExtensionResult = preserveLocalAssistantExtensionAfterDiskSync(
-        "history_updated",
-        event.convId,
-        beforeApply,
-        state,
-      );
-      logDiskSyncAppliedAssistantDiff("history_updated", event.convId, beforeApply, state, {
-        preservedToolOutputs: preservedToolOutputResult.patchedOutputs,
-        preservedToolNames: preservedToolOutputResult.patchedToolNames,
-        preservedAssistantExtensionBlocks: preservedAssistantExtensionResult.preservedBlocks,
-        assistantBlocksBeforeDiskSync: preservedAssistantExtensionResult.beforeBlocks,
-        assistantBlocksAfterDiskSync: preservedAssistantExtensionResult.afterBlocks,
-        assistantBlocksAfterPreserve: preservedAssistantExtensionResult.mergedBlocks,
-      });
+      preserveLocalAssistantExtensionAfterDiskSync("history_updated", event.convId, pendingBefore, state);
       break;
     }
 

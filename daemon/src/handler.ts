@@ -124,6 +124,7 @@ import { createMachineResourcesWatch } from "./machine-resources";
 import { createResourcesBreakdownWatch, readRelayRecords } from "./resources-breakdown";
 import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
+import { currentCodexServer } from "./providers/openai/codex/server";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -480,6 +481,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     conversationTitle: (convId) => convStore.getIndexedSummary(convId)?.title ?? "",
     relays: () => readRelayRecords(relaysDir()),
     shellRunners: shellRunnerOwners,
+    codexConversation: threadId => currentCodexServer()?.threadConversations.get(threadId),
   });
   /**
    * The Scratchpad panel (scratchpad.ts): every conversation's scratchpad.md,
@@ -2932,7 +2934,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           break;
         }
-        const outcome = runChronoCommand(cmd);
+        const outcome = await runChronoCommand(cmd);
         server.sendTo(client, outcome.event ?? { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: outcome.error ?? "Chrono command failed." });
         if (cmd.action !== "list" && outcome.event) log("info", `handler: /chrono ${cmd.action} for ${cmd.convId}`);
         break;

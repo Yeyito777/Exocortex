@@ -200,8 +200,7 @@ function shouldForceFullHistoryRender(state: RenderState): boolean {
   // the viewport-sized suffix; wrapping all fifteen buffered turns buys nothing.
   const restoreNeedsFullHistory = hasReadyConversationScrollRestore(state)
     && !(restore?.mode === "percentage" && restore.percentage === 1);
-  return state.pendingAI !== null
-    || restoreNeedsFullHistory
+  return restoreNeedsFullHistory
     || state.scrollOffset > 0
     || state.showToolOutput
     || state.search?.barOpen === true
@@ -290,11 +289,9 @@ function getHistoryRender(
   width: number,
   targetLines: number,
 ): BuildMessageLinesResult {
-  if (state.pendingAI) {
-    markHistoryRenderComplete(state, width);
-    historyRenderCache.delete(state);
-    return buildMessageLines(state, width, { reuseArrays: true });
-  }
+  // A streaming frame is never reused whole, but a chat opened while it
+  // streams still starts with the suffix that fills the screen.
+  if (state.pendingAI) historyRenderCache.delete(state);
 
   const currentDurableSleepMetadataFrame = durableSleepMetadataFrame(state);
   const cached = historyRenderCache.get(state);
@@ -322,6 +319,7 @@ function getHistoryRender(
     result = buildMessageLines(state, width, { reuseArrays: true });
   }
 
+  if (state.pendingAI) return result;
   historyRenderCache.set(state, {
     width,
     convId: state.convId,

@@ -40,6 +40,11 @@ const clockFormatters = new Map<string, Intl.DateTimeFormat>();
 
 /** Wall-clock fields of an instant in `timeZone` (default: this machine's zone). */
 function clockParts(ms: number, timeZone?: string): ClockParts {
+  if (timeZone === undefined) {
+    // Asked for several times per message and frame: about a tenth of what Intl takes.
+    const at = new Date(ms);
+    return { year: at.getFullYear(), month: at.getMonth() + 1, day: at.getDate(), hour: at.getHours(), minute: at.getMinutes() };
+  }
   const key = timeZone ?? "";
   let formatter = clockFormatters.get(key);
   if (!formatter) {

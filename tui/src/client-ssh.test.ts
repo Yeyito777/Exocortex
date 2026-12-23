@@ -829,6 +829,36 @@ describe("DaemonClient SSH routing", () => {
     client.disconnect();
   });
 
+  test("after a sleep, a link that gives no sign of life is dropped with its shared connection; one that answers stays", async () => {
+    const processes = [respondingProbe(), respondingProbe()];
+    const [first] = processes;
+    const dropped: string[] = [];
+    let lost = 0;
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, {
+      spawnSshProcess: () => processes.shift()!, dropSshMaster: alias => dropped.push(alias),
+    });
+    client.onConnectionLost(() => { lost++; });
+    try {
+      client.checkLink(1);
+      client.ssh("connect", "whale");
+      await waitFor(() => client.remoteAlias === "whale");
+      (await client.connect()).releaseBootstrapEvents?.();
+      client.checkLink(20);
+      expect(first!.input).toContain('"updateStatusOnly":true');
+      first!.stdout.write(`${JSON.stringify({ type: "pong", reqId: "any" })}\n`);
+      await Bun.sleep(40);
+      expect([lost, dropped]).toEqual([0, []]);
+      client.checkLink(20);
+      await waitFor(() => lost === 1);
+      expect(dropped).toEqual(["whale"]);
+      expect(first!.killed).toBe(true);
+      await client.connect();
+      expect(client.connected).toBe(true);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("keeps the current route when an SSH probe fails", async () => {
     const probe = new FakeProcess();
     const events: unknown[] = [];

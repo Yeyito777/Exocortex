@@ -1,15 +1,18 @@
-import type { Command, Event } from "./protocol";
+import type { Command, DisplayEntry, Event } from "./protocol";
 import { log } from "./log";
+import { entriesSize, keptSize } from "./shownentries";
 import { historyEntryHash, MAX_CACHED_HISTORY_ENTRIES, type HistoryResponse } from "@exocortex/shared/history-delta";
 
 type HistoryRequest = Extract<Command, { type: "load_conversation" | "load_conversation_history" }>;
 type OlderPage = Extract<HistoryResponse, { type: "conversation_history_loaded" }>;
 export interface AnchorFill { userIndex: number; folded: boolean; chat: boolean }
 interface Page {
-  /** The full older page for local replay. Strings are shared with the delta base. */
-  fill?: { header: Omit<OlderPage, "entries">; entries: string[]; folded: boolean; chat: boolean };
-  entries: string[];
-  hashes: string[];
+  /** How the older page was asked for, when it can be replayed locally. */
+  fill?: { header: Omit<OlderPage, "entries">; folded: boolean; chat: boolean };
+  /** The page's entries, immutable: the UI shows shownEntries() of them. */
+  all: DisplayEntry[];
+  /** Those worth naming by hash, once a request has asked for them. */
+  base?: { entries: DisplayEntry[]; hashes: string[] };
   bytes: number;
 }
 interface Pending {
@@ -26,6 +29,26 @@ function requestKey(command: HistoryRequest): string {
   return JSON.stringify([command.type, command.convId, command.turns,
     command.type === "load_conversation_history" ? command.beforeEntryIndex : null,
     command.type === "load_conversation_history" ? command.beforeBlockIndex ?? 0 : null]);
+}
+
+/** An entry's hash, null for one too small to be worth 64 characters in a request. */
+const hashes = new WeakMap<DisplayEntry, string | null>();
+function entryHash(entry: DisplayEntry): string | null {
+  let hash = hashes.get(entry);
+  if (hash === undefined) {
+    const serialized = JSON.stringify(entry);
+    hashes.set(entry, hash = serialized.length > 256 ? historyEntryHash(serialized) : null);
+  }
+  return hash;
+}
+
+/** What a request can name of `page`: hashed only now, as most pages are never asked against. */
+function baseOf(page: Page): { entries: DisplayEntry[]; hashes: string[] } {
+  if (!page.base) {
+    const entries = page.all.filter(entry => entryHash(entry) !== null);
+    page.base = entries.length > MAX_CACHED_HISTORY_ENTRIES ? { entries: [], hashes: [] } : { entries, hashes: entries.map(entry => entryHash(entry)!) };
+  }
+  return page.base;
 }
 
 function initialBackfillKey(convId: string, turns: number): string {
@@ -70,7 +93,7 @@ export class HistoryCache {
     const key = requestKey(command);
     const base = this.pin(key);
     const backfill = command.type === "load_conversation" ? command.initialBackfill : undefined;
-    let prepared: T = base ? { ...command, cachedEntryHashes: base.hashes } : command;
+    let prepared: T = base ? { ...command, cachedEntryHashes: baseOf(base).hashes } : command;
     if (backfill && !this.pending.has(backfill.reqId) && this.pending.size < 63) {
       // Its cursor is unknown until the load answers, so the cached base is
       // this conversation's last opening backfill; hashes match by content.
@@ -85,7 +108,7 @@ export class HistoryCache {
         base: backfillBase,
         pushed: true,
       });
-      prepared = { ...prepared, initialBackfill: backfillBase ? { ...backfill, cachedEntryHashes: backfillBase.hashes } : backfill };
+      prepared = { ...prepared, initialBackfill: backfillBase ? { ...backfill, cachedEntryHashes: baseOf(backfillBase).hashes } : backfill };
     }
     this.pending.set(command.reqId, { command, key, base, ...(backfill ? { backfillReqId: backfill.reqId } : {}) });
     return prepared;
@@ -101,7 +124,7 @@ export class HistoryCache {
   /** The cached page under `key`, pinned for an outstanding request, if the pin budget allows. */
   private pin(key: string): Page | undefined {
     const base = this.pages.get(key);
-    if (!base?.hashes.length || this.pinnedBytes + base.bytes > this.budget) return undefined;
+    if (!base || this.pinnedBytes + base.bytes > this.budget || !baseOf(base).hashes.length) return undefined;
     this.pages.delete(key);
     this.pages.set(key, base);
     this.pinnedBytes += base.bytes;
@@ -145,9 +168,9 @@ export class HistoryCache {
             if (!event.entries[index]) throw new Error("Missing fresh entry");
             return event.entries[index];
           }
-          const serialized = pending.base!.entries[-index - 1];
-          if (serialized === undefined) throw new Error("Missing cached entry");
-          return JSON.parse(serialized);
+          const entry = baseOf(pending.base!).entries[-index - 1];
+          if (entry === undefined) throw new Error("Missing cached entry");
+          return entry;
         });
         const { entryOrder: _, ...rest } = event;
         full = { ...rest, entries };
@@ -191,11 +214,11 @@ export class HistoryCache {
         && fill.header.historyRev === open.historyRev && fill.header.historyTotalEntries === open.historyTotalEntries
         && fill.header.historyEndIndex === index && (fill.header.historyEndBlockIndex ?? 0) === block);
       if (!page?.fill || page.bytes > remaining) break;
-      const { header, entries } = page.fill;
+      const { header } = page.fill;
       const next = header.historyStartBlockIndex ?? 0;
       if (header.historyStartIndex > index || (header.historyStartIndex === index && next >= block)) break;
       remaining -= page.bytes;
-      pages.push({ ...header, requestSource: "initial-backfill", reqId: `fill_${open.reqId}_${pages.length}`, entries: entries.map(text => JSON.parse(text)) });
+      pages.push({ ...header, requestSource: "initial-backfill", reqId: `fill_${open.reqId}_${pages.length}`, entries: page.all });
       if (!header.hasOlderHistory || (anchor && header.historyStartUserIndex <= anchor.userIndex)) break;
       index = header.historyStartIndex;
       block = next;
@@ -204,20 +227,16 @@ export class HistoryCache {
   }
 
   private remember(key: string, event: HistoryResponse, request?: Extract<HistoryRequest, { type: "load_conversation_history" }>): void {
-    // Serialize before UI handlers can mutate blocks (e.g. expanded tool output).
     const old = this.pages.get(key);
     if (old) { this.pages.delete(key); this.bytes -= old.bytes; }
-    // A 64-character hash in the request is not worthwhile for tiny entries.
-    const serialized = event.entries.map(entry => JSON.stringify(entry));
-    const entries = serialized.filter(entry => entry.length > 256);
-    const replay = request && event.type === "conversation_history_loaded" && event.historyRev && serialized.length;
-    if ((!entries.length && !replay) || entries.length > MAX_CACHED_HISTORY_ENTRIES) return;
-    const bytes = (replay ? serialized : entries).reduce((total, entry) => total + entry.length * 2 + 128, 0);
+    const replay = request && event.type === "conversation_history_loaded" && event.historyRev && event.entries.length > 0;
+    if (!replay && !event.entries.some(entry => keptSize(entry) > 256)) return;
+    const bytes = entriesSize(event.entries) + event.entries.length * 128;
     if (bytes > this.budget) return;
-    const page: Page = { entries, bytes, hashes: entries.map(historyEntryHash) };
+    const page: Page = { all: event.entries, bytes };
     if (replay && event.type === "conversation_history_loaded") {
       const { entries: _entries, ...header } = event;
-      page.fill = { header, entries: serialized, folded: request.folded === true, chat: request.viewport?.chat === true };
+      page.fill = { header, folded: request.folded === true, chat: request.viewport?.chat === true };
     }
     while (this.pages.size && (this.bytes + bytes > this.budget || this.pages.size >= this.maxPages)) {
       const oldest = this.pages.keys().next().value!;

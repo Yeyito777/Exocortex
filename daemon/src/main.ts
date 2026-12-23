@@ -21,6 +21,7 @@ import { mkdirSync, writeFileSync, readFileSync, unlinkSync, existsSync } from "
 import { connect as netConnect } from "net";
 import { agentWorkingDirectory } from "@exocortex/shared/config";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
+import { diskSettled } from "./disk-queue";
 import { log } from "./log";
 import { stopConversationLoader } from "./conversation-loader";
 import { getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials } from "./auth";
@@ -268,6 +269,7 @@ async function startDaemon(): Promise<void> {
       profileMark("shutdown_persistence_closed");
       await server.stop();
       clearStopRequest();
+      await diskSettled();
       try { unlinkSync(PID_PATH); } catch { /* best-effort cleanup */ }
       profileMark("shutdown_exit", { exitCode: finalExitCode });
       process.exit(finalExitCode);

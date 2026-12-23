@@ -4,7 +4,7 @@
  * Everything a client sees waits for this one thread. A timer that fires late
  * says how long it was away; this says why: running code, waiting for a CPU,
  * reading memory back from disk (major faults), or blocked in the kernel, and
- * which job() it was in. A job costs well under a microsecond, plus 2 µs for a
+ * which job() it was in. A job costs well under a microsecond, plus 1 µs for a
  * reading of the kernel's counters at most once per READING_INTERVAL_MS.
  */
 
@@ -17,7 +17,7 @@ export const FREEZE_WARN_MS = 250;
 const STRETCH_MIN_MS = 100;
 const READING_INTERVAL_MS = 10;
 
-interface Reading { at: number; runMs: number; waitMs: number; faults: number }
+interface Reading { at: number; runMs: number; waitMs: number }
 /** One uninterrupted stretch on the main thread, with the job it was in. */
 interface Stretch { job: string; ms: number; running: number; waitingForCpu: number; blocked: number; diskFaults: number; parts?: Record<string, number> }
 
@@ -27,16 +27,17 @@ try { schedstat = openSync("/proc/thread-self/schedstat", "r"); } catch { /* not
 const buffer = Buffer.allocUnsafe(128);
 
 function read(at: number): Reading {
-  const faults = process.resourceUsage().majorPageFault;
   if (schedstat !== null) {
     const [run, wait] = buffer.toString("latin1", 0, readSync(schedstat, buffer, 0, buffer.length, 0)).split(" ");
-    return { at, runMs: Number(run) / 1e6, waitMs: Number(wait) / 1e6, faults };
+    return { at, runMs: Number(run) / 1e6, waitMs: Number(wait) / 1e6 };
   }
   const cpu = process.cpuUsage();
-  return { at, runMs: (cpu.user + cpu.system) / 1e3, waitMs: 0, faults };
+  return { at, runMs: (cpu.user + cpu.system) / 1e3, waitMs: 0 };
 }
 
 let last = read(performance.now());
+/** Asking for these takes longer (it sums every thread), so only after a long stretch and at each tick. */
+let faults = process.resourceUsage().majorPageFault;
 let current: string | null = null;
 let parts: Map<string, number> | null = null;
 /** Since the last tick: time per job, and the stretches long enough to explain a freeze. */
@@ -50,9 +51,10 @@ function since(from: Reading, to: Reading, job: string): Stretch {
   const ms = to.at - from.at;
   const running = to.runMs - from.runMs;
   const waitingForCpu = to.waitMs - from.waitMs;
+  const diskFaults = -faults + (faults = process.resourceUsage().majorPageFault);
   return {
     job, ms: Math.round(ms), running: Math.round(running), waitingForCpu: Math.round(waitingForCpu),
-    blocked: Math.max(0, Math.round(ms - running - waitingForCpu)), diskFaults: to.faults - from.faults,
+    blocked: Math.max(0, Math.round(ms - running - waitingForCpu)), diskFaults,
   };
 }
 

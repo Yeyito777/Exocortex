@@ -138,6 +138,8 @@ synchronous = NORMAL
 foreign_keys = ON
 busy_timeout = 5000 ms
 wal_autocheckpoint = 1000 pages (65536 while the checkpoint worker runs)
+journal_size_limit = 0 (the log is cut when it starts over: rewriting old pages
+                        that left the page cache reads them back from disk first)
 ```
 
 Checkpoints wait for the disk, so the daemon runs them in `wal-checkpoint-worker.ts`
