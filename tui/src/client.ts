@@ -20,6 +20,7 @@ import type { ChronoRequest } from "./chronoschedule";
 import { log } from "./log";
 import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 import { BtwMutationReplay, isBtwMutation } from "./btw/replay";
+import { shownPage } from "./cachedopen";
 import { HistoryCache, type AnchorFill } from "./history-cache";
 import { btwRequestId, queueRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
 import { SidebarCache } from "./sidebar-cache";
@@ -1257,7 +1258,7 @@ export class DaemonClient {
   }
 
   cachedOpeningFill(open: Extract<Event, { type: "conversation_loaded" | "conversation_history_loaded" }>, anchor?: AnchorFill) {
-    return this.sshAlias ? this.historyCache.openingFill(open, anchor) : [];
+    return this.sshAlias ? this.historyCache.openingFill(open, anchor).map(shownPage) : [];
   }
 
   loadConversationHistory(
@@ -1728,7 +1729,7 @@ export class DaemonClient {
         const received = this.historyCache.receive(fromCopy, command => this.writeCommand(command));
         const assembled = received?.type === "conversations_list" ? this.assembleConversationsList(received) : received;
         // A first page never replaces the SSH sidebar cache; the rebuilt whole list does.
-        const event = assembled && this.sshAlias && !(assembled.type === "conversations_list" && assembled.sidebarPartial)
+        let event = assembled && this.sshAlias && !(assembled.type === "conversations_list" && assembled.sidebarPartial)
           ? this.sidebarCache.receive(assembled, this.sshAlias)
           : assembled;
         if (!event) {
@@ -1738,6 +1739,8 @@ export class DaemonClient {
         }
         // A peek's pages and revision answers are the view cache's own.
         if (this.sshAlias && this.viewCacheFor(this.sshAlias).receive(event, command => this.writeCommand(command))) continue;
+        // The caches keep that event's entries: the UI gets its own.
+        if (this.sshAlias && (event.type === "conversation_loaded" || event.type === "conversation_history_loaded")) event = shownPage(event);
         if (event.type === "daemon_shutdown") {
           // This is transport metadata rather than a user-facing event. Retain it
           // until close so the reconnecting TUI can distinguish a planned daemon

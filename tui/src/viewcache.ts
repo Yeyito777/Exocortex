@@ -16,13 +16,14 @@
  */
 
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { decodePagePush } from "@exocortex/shared/history-push";
 import { compactLiveBlock, decodeLiveBlocks, describeLiveBlocks } from "@exocortex/shared/live-delta";
 import type { AIMessagePayload, Command, Event } from "./protocol";
 import { log } from "./log";
+import { entriesSize, jsonSize, keptSize } from "./shownentries";
 
 export type LoadedEvent = Extract<Event, { type: "conversation_loaded" }>;
 export type HistoryPageEvent = Extract<Event, { type: "conversation_history_loaded" }>;
@@ -57,8 +58,10 @@ export const DEFAULT_VIEW_CACHE_LIMITS: ViewCacheLimits = {
 };
 
 const FORMAT = 1;
-/** A copy kept current by pushes is written to disk at most this often (and on exit). */
-const LAZY_WRITE_MS = 5_000;
+/** Copies are written to disk at most this often (and on exit): an open or a push never waits for the disk. */
+const WRITE_DELAY_MS = 5_000;
+/** Parsed copies held in memory, by about their JSON size. */
+const MEMORY_BYTES = 24 * 1024 * 1024;
 
 interface StoredEntry {
   file: string;
@@ -88,30 +91,33 @@ function parseFileName(name: string): { convId: string; rev: string | null; fold
 }
 
 /**
- * The files of one alias's cache. The directory is the index: each name
- * carries its conversation, revision and fold, and its mtime the last use, so
- * nothing else needs keeping in step (two TUIs may share it). Bounded by count
- * and bytes, least recently used first out.
+ * One alias's cache: files on disk, the recent ones parsed in memory. The
+ * directory is the index: each name carries its conversation, revision and
+ * fold, and its mtime the last use, so nothing else needs keeping in step (two
+ * TUIs may share it). Bounded by count and bytes, least recently used first
+ * out. Views are immutable: the UI shows shownEntries() of them.
  */
 export class ViewCacheStore {
   private entries: Map<string, StoredEntry> | null = null;
-  /** File texts, newest last; a few, for reopening without a read. Parsed per use: handlers mutate views. */
-  private texts = new Map<string, string>();
-  /** Texts not on disk yet (lazy puts), by conversation; read before the files. */
-  private unwritten = new Map<string, { json: string; entry: StoredEntry }>();
+  /** Parsed views, least recently read first. One not on disk yet stays until it is. */
+  private views = new Map<string, CachedView>();
+  private viewBytes = 0;
+  /** Views not on disk yet. */
+  private unwritten = new Map<string, StoredEntry>();
   /** The file each conversation has on disk (or queued to be), which the next write replaces. */
   private onDisk = new Map<string, string>();
-  /** Texts whose write is queued but not done: read before the files, which may not hold them yet. */
-  private writing = new Map<string, string>();
-  private lazyTimer: ReturnType<typeof setTimeout> | null = null;
+  private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private writes = new Map<string, Promise<void>>();
-  /** Hashes of the texts this store put: a file not matching is another TUI's copy, written over this one's. */
+  /** Hashes of the texts this store wrote: a file not matching is another TUI's copy, written over this one's. */
   private written = new Map<string, number | bigint>();
-  /** Conversations whose copy held came from another TUI. */
-  private foreign = new Set<string>();
   private bytes = 0;
 
-  constructor(readonly dir: string, private readonly limits: ViewCacheLimits = DEFAULT_VIEW_CACHE_LIMITS, private readonly lazyWriteMs = LAZY_WRITE_MS) {}
+  constructor(
+    readonly dir: string,
+    private readonly limits: ViewCacheLimits = DEFAULT_VIEW_CACHE_LIMITS,
+    private readonly writeDelayMs = WRITE_DELAY_MS,
+    private readonly memoryBytes = MEMORY_BYTES,
+  ) {}
 
   private scan(): Map<string, StoredEntry> {
     if (this.entries) return this.entries;
@@ -156,35 +162,54 @@ export class ViewCacheStore {
     return this.scan().get(convId)?.rev;
   }
 
-  /** The stored view, read from disk if needed; a damaged file is dropped. */
+  /** The stored view, read from disk if needed; a damaged file is dropped. Never change what it returns. */
   get(convId: string): CachedView | null {
     const entry = this.scan().get(convId);
     if (!entry) return null;
+    const held = this.views.get(convId);
+    if (held) {
+      this.views.delete(convId);
+      this.views.set(convId, held);
+      return held;
+    }
     try {
-      const held = this.unwritten.get(convId)?.json ?? this.writing.get(convId) ?? this.texts.get(convId);
-      const text = held ?? readFileSync(join(this.dir, entry.file), "utf8");
-      const data = JSON.parse(text) as { format?: number } & Partial<CachedView>;
-      if (data.format !== FORMAT || data.convId !== convId || data.loaded?.type !== "conversation_loaded"
-          || data.loaded.convId !== convId || !Array.isArray(data.loaded.entries)
-          || (data.backfill && (data.backfill.type !== "conversation_history_loaded" || !Array.isArray(data.backfill.entries)))
-          || (data.live && !Array.isArray(data.live.blocks))) {
-        throw new Error("invalid");
-      }
-      if (held === undefined) {
-        if (this.written.get(convId) === Bun.hash(text)) this.foreign.delete(convId);
-        else this.foreign.add(convId);
-      }
-      if (!this.unwritten.has(convId)) this.remember(convId, text);
-      return { convId, rev: entry.rev, folded: entry.folded, loaded: data.loaded, backfill: data.backfill ?? null, live: data.live ?? null };
+      return this.parse(convId, entry, readFileSync(join(this.dir, entry.file), "utf8"));
     } catch {
       this.remove(convId);
       return null;
     }
   }
 
+  /** Read the `count` most recently used views into memory, without blocking, so opening one needs no disk. */
+  async warm(count: number): Promise<void> {
+    for (const convId of this.ids().slice(0, count)) {
+      const entry = this.scan().get(convId);
+      if (!entry || this.views.has(convId)) continue;
+      if (this.viewBytes + entry.bytes > this.memoryBytes) return;
+      try {
+        const text = await readFile(join(this.dir, entry.file), "utf8");
+        if (this.entries!.get(convId) === entry && !this.views.has(convId)) this.parse(convId, entry, text);
+      } catch { /* gone or damaged: its open finds out */ }
+    }
+  }
+
+  private parse(convId: string, entry: StoredEntry, text: string): CachedView {
+    const data = JSON.parse(text) as { format?: number } & Partial<CachedView>;
+    if (data.format !== FORMAT || data.convId !== convId || data.loaded?.type !== "conversation_loaded"
+        || data.loaded.convId !== convId || !Array.isArray(data.loaded.entries)
+        || (data.backfill && (data.backfill.type !== "conversation_history_loaded" || !Array.isArray(data.backfill.entries)))
+        || (data.live && !Array.isArray(data.live.blocks))) {
+      throw new Error("invalid");
+    }
+    if (this.written.get(convId) !== Bun.hash(text)) this.written.delete(convId);
+    const view: CachedView = { convId, rev: entry.rev, folded: entry.folded, loaded: data.loaded, backfill: data.backfill ?? null, live: data.live ?? null };
+    this.hold(view);
+    return view;
+  }
+
   /** Whether the copy of `convId` held is the one this store last put, not another TUI's that replaced it. */
   own(convId: string): boolean {
-    return this.written.has(convId) && !this.foreign.has(convId);
+    return this.unwritten.has(convId) || this.written.has(convId);
   }
 
   /** Mark a view used now (opened), so it is the last to go. */
@@ -193,42 +218,32 @@ export class ViewCacheStore {
     if (!entry) return;
     entry.usedAt = Date.now();
     if (this.unwritten.has(convId)) return;
-    try { utimesSync(join(this.dir, entry.file), new Date(), new Date(entry.usedAt)); } catch { /* gone */ }
+    const time = new Date(entry.usedAt);
+    this.queueWrite(convId, () => utimes(join(this.dir, entry.file), time, time));
   }
 
   /**
-   * Keep `view`; false when it is too big to keep. Serialized now, before UI
-   * handlers can mutate the events it holds; written in the background, with
-   * `lazy` at most every few seconds (a copy pushes update all the time).
-   * `usedAt` keeps a refresh from making the view look recently opened.
+   * Keep `view`, which nothing may change from now on; false when it is too
+   * big to keep. Written to disk a little later. `usedAt` keeps a refresh from
+   * making the view look recently opened.
    */
-  put(view: CachedView, usedAt = Date.now(), lazy = false): boolean {
+  put(view: CachedView, usedAt = Date.now()): boolean {
     const entries = this.scan();
-    const json = JSON.stringify({ format: FORMAT, convId: view.convId, loaded: view.loaded, backfill: view.backfill, live: view.live });
-    const bytes = Buffer.byteLength(json);
+    const bytes = viewSize(view);
     const previous = entries.get(view.convId);
     if (bytes > this.limits.maxEntryBytes) {
       if (previous) this.remove(view.convId);
       return false;
     }
-    const file = fileName(view.convId, view.rev, view.folded);
     if (previous) this.bytes -= previous.bytes;
-    const entry = { file, rev: view.rev, folded: view.folded, bytes, usedAt: Math.max(usedAt, previous?.usedAt ?? 0) };
+    const entry = { file: fileName(view.convId, view.rev, view.folded), rev: view.rev, folded: view.folded, bytes, usedAt: Math.max(usedAt, previous?.usedAt ?? 0) };
     entries.set(view.convId, entry);
     this.bytes += bytes;
-    this.written.set(view.convId, Bun.hash(json));
-    this.foreign.delete(view.convId);
-    this.unwritten.delete(view.convId);
-    if (lazy) {
-      this.texts.delete(view.convId);
-      this.unwritten.set(view.convId, { json, entry });
-      if (!this.lazyTimer) {
-        this.lazyTimer = setTimeout(() => this.writeUnwritten(), this.lazyWriteMs);
-        this.lazyTimer.unref?.();
-      }
-    } else {
-      this.remember(view.convId, json);
-      this.queueFileWrite(view.convId, json, entry);
+    this.unwritten.set(view.convId, entry);
+    this.hold(view);
+    if (!this.writeTimer) {
+      this.writeTimer = setTimeout(() => this.writeUnwritten(), this.writeDelayMs);
+      this.writeTimer.unref?.();
     }
     this.evict();
     return entries.get(view.convId) === entry;
@@ -236,11 +251,9 @@ export class ViewCacheStore {
 
   remove(convId: string): void {
     const entry = this.scan().get(convId);
-    this.texts.delete(convId);
+    this.drop(convId);
     this.unwritten.delete(convId);
-    this.writing.delete(convId);
     this.written.delete(convId);
-    this.foreign.delete(convId);
     if (!entry) return;
     this.entries!.delete(convId);
     this.bytes -= entry.bytes;
@@ -249,22 +262,22 @@ export class ViewCacheStore {
     if (file) this.queueWrite(convId, () => rm(join(this.dir, file), { force: true }));
   }
 
-  /** Writes still in flight (tests, and a clean exit). */
+  /** Everything on disk (tests, and a clean exit). */
   async flush(): Promise<void> {
-    this.writeUnwritten();
+    await this.writeUnwritten();
     await Promise.all([...this.writes.values()]);
   }
 
   /** On exit: write what is not on disk yet, now. */
   flushSync(): void {
-    if (this.lazyTimer) clearTimeout(this.lazyTimer);
-    this.lazyTimer = null;
-    for (const [convId, { json, entry }] of this.unwritten) {
+    if (this.writeTimer) clearTimeout(this.writeTimer);
+    this.writeTimer = null;
+    for (const [convId, entry] of this.unwritten) {
       const replaced = this.onDisk.get(convId);
       try {
         mkdirSync(this.dir, { recursive: true });
         const tmp = join(this.dir, `${entry.file}.tmp-${process.pid}`);
-        writeFileSync(tmp, json);
+        writeFileSync(tmp, serialize(this.views.get(convId)!));
         renameSync(tmp, join(this.dir, entry.file));
         const time = new Date(entry.usedAt);
         utimesSync(join(this.dir, entry.file), time, time);
@@ -275,30 +288,36 @@ export class ViewCacheStore {
     }
   }
 
-  private writeUnwritten(): void {
-    if (this.lazyTimer) clearTimeout(this.lazyTimer);
-    this.lazyTimer = null;
-    for (const [convId, { json, entry }] of this.unwritten) this.queueFileWrite(convId, json, entry);
-    this.unwritten.clear();
+  /** One view per turn of the event loop: serializing a dozen at once would hold up a frame. */
+  private async writeUnwritten(): Promise<void> {
+    if (this.writeTimer) clearTimeout(this.writeTimer);
+    this.writeTimer = null;
+    for (const convId of [...this.unwritten.keys()]) {
+      const entry = this.unwritten.get(convId);
+      const view = this.views.get(convId);
+      if (!entry || !view) continue;
+      this.queueFileWrite(convId, serialize(view), entry);
+      await new Promise(resolve => setImmediate(resolve));
+    }
   }
 
   private queueFileWrite(convId: string, json: string, entry: StoredEntry): void {
     const replaced = this.onDisk.get(convId);
     const stale = replaced && replaced !== entry.file ? replaced : null;
     this.onDisk.set(convId, entry.file);
-    this.writing.set(convId, json);
     this.queueWrite(convId, async () => {
-      try {
-        await mkdir(this.dir, { recursive: true });
-        const tmp = join(this.dir, `${entry.file}.tmp-${process.pid}`);
-        await writeFile(tmp, json);
-        const time = new Date(entry.usedAt);
-        await rename(tmp, join(this.dir, entry.file));
-        try { utimesSync(join(this.dir, entry.file), time, time); } catch { /* replaced meanwhile */ }
-        if (stale) await rm(join(this.dir, stale), { force: true });
-      } finally {
-        if (this.writing.get(convId) === json) this.writing.delete(convId);
+      await mkdir(this.dir, { recursive: true });
+      const tmp = join(this.dir, `${entry.file}.tmp-${process.pid}`);
+      await writeFile(tmp, json);
+      const time = new Date(entry.usedAt);
+      await utimes(tmp, time, time);
+      await rename(tmp, join(this.dir, entry.file));
+      if (this.unwritten.get(convId) === entry) {
+        this.unwritten.delete(convId);
+        this.written.set(convId, Bun.hash(json));
+        this.trimMemory();
       }
+      if (stale) await rm(join(this.dir, stale), { force: true });
     });
   }
 
@@ -309,10 +328,26 @@ export class ViewCacheStore {
     void next.then(() => { if (this.writes.get(convId) === next) this.writes.delete(convId); });
   }
 
-  private remember(convId: string, text: string): void {
-    this.texts.delete(convId);
-    this.texts.set(convId, text);
-    while (this.texts.size > 4) this.texts.delete(this.texts.keys().next().value!);
+  private hold(view: CachedView): void {
+    this.drop(view.convId);
+    this.views.set(view.convId, view);
+    this.viewBytes += viewSize(view);
+    this.trimMemory();
+  }
+
+  private drop(convId: string): void {
+    const view = this.views.get(convId);
+    if (!view) return;
+    this.views.delete(convId);
+    this.viewBytes -= viewSize(view);
+  }
+
+  private trimMemory(): void {
+    if (this.viewBytes <= this.memoryBytes) return;
+    for (const convId of [...this.views.keys()]) {
+      if (this.viewBytes <= this.memoryBytes) return;
+      if (!this.unwritten.has(convId)) this.drop(convId);
+    }
   }
 
   private evict(): void {
@@ -323,6 +358,24 @@ export class ViewCacheStore {
       this.remove(oldest!);
     }
   }
+}
+
+function serialize(view: CachedView): string {
+  return JSON.stringify({ format: FORMAT, convId: view.convId, loaded: view.loaded, backfill: view.backfill, live: view.live });
+}
+
+const viewSizes = new WeakMap<CachedView, number>();
+
+/** About the size of its file. */
+function viewSize(view: CachedView): number {
+  let size = viewSizes.get(view);
+  if (size === undefined) {
+    const { entries, ...loaded } = view.loaded;
+    size = jsonSize(loaded) + entriesSize(entries) + (view.backfill ? entriesSize(view.backfill.entries) + 400 : 0)
+      + (view.live ? jsonSize({ ...view.live, blocks: [] }) + view.live.blocks.reduce((total, block) => total + keptSize(block) + 1, 0) : 0);
+    viewSizes.set(view, size);
+  }
+  return size;
 }
 
 /** What the TUI is showing, for picking what to refresh and how to ask for it. */
@@ -341,6 +394,8 @@ export interface ViewCacheContext {
 const PEEK_CONCURRENCY = 2;
 /** Most recently opened conversations kept current. */
 const WARM_SET = 12;
+/** Most recently opened conversations read into memory at the start, so opening one reads no file. */
+const READ_AHEAD = 32;
 /** Changes are refreshed this long after the last one, so a burst costs one fetch. */
 const REFRESH_DELAY_MS = 1_500;
 /** A peek unanswered this long (its answer was dropped) no longer holds its conversation back. */
@@ -415,6 +470,7 @@ export class ViewCache {
   connected(send: (command: Command) => void): void {
     this.reset();
     this.send = send;
+    void this.store.warm(READ_AHEAD);
     const ids = this.store.ids();
     if (ids.length === 0) return;
     this.revisionsReqId = `view_revs_${++this.nextReqId}_${Date.now()}`;
@@ -688,9 +744,8 @@ export class ViewCache {
         }
         const view = viewOf(event, load.folded);
         if (event.initialBackfillReqId && event.initialBackfillReqId === load.backfillReqId) {
-          // Kept once its backfill is here too: the pair is one view. UI
-          // handlers may mutate this event before then; a peek's goes nowhere.
-          this.awaitingBackfill.set(event.initialBackfillReqId, { loadReqId: event.reqId!, view: load.peek ? view : structuredClone(view), copySeq: event.copySeq });
+          // Kept once its backfill is here too: the pair is one view.
+          this.awaitingBackfill.set(event.initialBackfillReqId, { loadReqId: event.reqId!, view, copySeq: event.copySeq });
         } else {
           this.loads.delete(event.reqId!);
           this.keep(view, load, event.copySeq);
@@ -753,7 +808,7 @@ export class ViewCache {
         backfill,
         live,
       };
-      if (!this.store.put(next, 0, true)) throw new Error("Not kept");
+      if (!this.store.put(next, 0)) throw new Error("Not kept");
       this.copySeqs.set(convId, push.copySeq);
       this.awaitingPush.delete(convId);
       if (push.rev) this.latest.set(convId, push.rev);

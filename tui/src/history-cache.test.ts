@@ -73,8 +73,6 @@ describe("content-checked remote history cache", () => {
     fill(4, 0);
     const pages = cache.openingFill(open);
     expect(pages.map(p => p.historyStartBlockIndex)).toEqual([4, 0]);
-    pages[0]!.entries.length = 0;
-    expect(cache.openingFill(open)[0]!.entries).toHaveLength(1);
     expect(cache.openingFill({ ...open, historyRev: "epoch.5" })).toEqual([]);
     expect(cache.openingFill({ ...open, historyRev: undefined })).toEqual([]);
     expect(cache.openingFill({ ...open, convId: "b" })).toEqual([]);
@@ -143,12 +141,10 @@ describe("content-checked remote history cache", () => {
     expect(cache.prepare(open("3")).initialBackfill?.cachedEntryHashes).toBeDefined();
   });
 
-  test("pins exact bases across concurrent responses, LRU eviction and UI mutation", () => {
+  test("pins exact bases across concurrent responses, and LRU eviction", () => {
     const cache = new HistoryCache(100_000, 1);
-    const first = response("1");
     cache.prepare(request("1"));
-    cache.receive(first, noRetry);
-    (first.entries[0] as { text: string }).text = "mutated by UI";
+    cache.receive(response("1"), noRetry);
     const a = cache.prepare(request("2"));
     const b = cache.prepare(request("3"));
     cache.prepare(request("4", "b"));
@@ -173,7 +169,7 @@ describe("content-checked remote history cache", () => {
   });
 
   test("limits pinned bytes even when LRU pages fit; errors release pins", () => {
-    const cache = new HistoryCache(5000);
+    const cache = new HistoryCache(3000);
     cache.prepare(request("1")); cache.receive(response("1"), noRetry);
     expect(cache.prepare(request("2")).cachedEntryHashes).toBeDefined();
     expect(cache.prepare(request("3")).cachedEntryHashes).toBeUndefined();

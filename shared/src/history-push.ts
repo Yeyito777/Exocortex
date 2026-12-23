@@ -56,7 +56,7 @@ export function encodePagePush<T extends HistoryResponse>(event: T, base: PageBa
   return { ...event, entries, entryOrder, ...(entryBlocks.length ? { entryBlocks } : {}) };
 }
 
-/** Rebuild a pushed page from the copy's entries it was encoded against. Throws when they cannot hold it. */
+/** Rebuild a pushed page from the copy's entries it was encoded against. Throws when they cannot hold it. Unchanged entries and blocks are the base's own objects. */
 export function decodePagePush<T extends HistoryResponse>(event: T, baseEntries: DisplayEntry[]): T {
   if (!Array.isArray(event.entryOrder)) return event;
   const rebuilt = new Map<number, [number, number[]]>();
@@ -69,7 +69,7 @@ export function decodePagePush<T extends HistoryResponse>(event: T, baseEntries:
     if (index < 0) {
       const entry = baseEntries[-index - 1];
       if (entry === undefined) throw new Error("Missing base entry");
-      return structuredClone(entry);
+      return entry;
     }
     const entry = event.entries[index];
     if (entry === undefined) throw new Error("Missing fresh entry");
@@ -82,7 +82,7 @@ export function decodePagePush<T extends HistoryResponse>(event: T, baseEntries:
       blocks: blocks[1].map(position => {
         const block = position < 0 ? baseEntry.blocks[-position - 1] : entry.blocks[position];
         if (block === undefined || !Number.isSafeInteger(position)) throw new Error("Missing block");
-        return structuredClone(block);
+        return block;
       }),
     };
   });
