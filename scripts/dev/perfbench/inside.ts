@@ -211,7 +211,7 @@ const turn = async (c: Client, convId: string) => {
   return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
 };
 const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, ...(claude ? { provider: "anthropic", model: "claude-opus-5-6" } : { provider: "openrouter", model: "nousresearch/hermes-4-70b" }), title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
-if (want("turn") || want("long")) {
+if (want("turn") || want("long") || want("quiet")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
   if (!offered) throw new Error("the fake model was never offered a shell tool");
@@ -239,6 +239,19 @@ if (want("turn")) {
   });
   put("12 agents busy · daemon CPU per turn ms", [(cpu() - c1) / 12]);
   put("12 agents busy · open ms", opens); put("12 agents busy · token to client ms", busyDelta);
+}
+if (want("quiet")) {
+  // One agent alone, many turns: small differences in a turn's cost show here.
+  rounds = 8;
+  const own = await fresh(client), main = `/task/${daemon!.pid}`;
+  await turn(client, own);
+  await Bun.sleep(3000);
+  const i0 = cpu(), im = cpu(main);
+  await Bun.sleep(5000);
+  put("idle · CPU ms per s", [(cpu() - i0) / 5]); put("idle · main-thread CPU ms per s", [(cpu(main) - im) / 5]);
+  const c0 = cpu(), m0 = cpu(main), n = 14;
+  for (let i = 0; i < n; i++) await turn(client, own);
+  put("quiet agent · CPU per turn ms", [(cpu() - c0) / n]); put("quiet agent · main-thread CPU per turn ms", [(cpu(main) - m0) / n]);
 }
 if (want("long")) {
   // One agent working through many tool rounds: what a round costs must not grow with the chat.
