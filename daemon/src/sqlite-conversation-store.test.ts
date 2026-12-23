@@ -41,32 +41,6 @@ function savedFixture(store: SqliteConversationStore, id: string) {
   return conv;
 }
 
-test("whether a message was delivered is looked up from when it came to exist, past late and undated ones", () => {
-  const store = new SqliteConversationStore({ path: pathFor("delivered-since").path });
-  const hour = 3_600_000, now = 1_800_000_000_000;
-  const conv = createConversation("delivered-since", "openai", "gpt-5.6-sol", 0, "since");
-  const say = (startedAt: number, queueEntryId?: string) => conv.messages.push(
-    { role: "user", content: "hi", metadata: { startedAt, endedAt: startedAt, model: conv.model, tokens: 0, ...(queueEntryId ? { queueEntryId } : {}) } },
-    { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "undated" }], metadata: null },
-  );
-  say(now - 90 * hour, "ancient");
-  for (let i = 0; i < 300; i++) say(now - 50 * hour + i);
-  say(now, "queued");
-  // Typed long ago on a machine that was offline, or with its clock behind.
-  for (let i = 0; i < 199; i++) say(now - 5 * hour);
-  say(now + 1);
-  store.save(conv);
-  const has = (queueEntryId: string, since?: number) => store.hasMessageMetadata(conv.id, { queueEntryId }, "user", since);
-  expect(has("queued", now)).toBe(true);
-  expect(has("queued", now + hour / 2)).toBe(true);
-  expect(has("absent", now)).toBe(false);
-  expect(has("ancient")).toBe(true);
-  expect(has("ancient", now - 90 * hour)).toBe(true);
-  // Not read back that far: nothing that came to exist now is there.
-  expect(has("ancient", now)).toBe(false);
-  store.close();
-});
-
 test("Ultrafast survives reopen, summaries, display pages, and direct clone", () => {
   const { path } = pathFor("ultrafast");
   let store = new SqliteConversationStore({ path });

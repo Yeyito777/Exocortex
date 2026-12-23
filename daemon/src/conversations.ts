@@ -887,8 +887,7 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   return result.conversation;
 }
 
-/** `since`: when what the message carries came to exist; no older message is read from disk. */
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string, since?: number): boolean {
+export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, role?: string): boolean {
   const cached = conversations.get(id);
   if (cached && cached.messages.some(message => (!role || message.role === role)
     && Object.entries(fields).every(([path, value]) => {
@@ -897,7 +896,7 @@ export function hasMessageMetadata(id: string, fields: Record<string, string | n
       return current === value;
     }))) return true;
   if (cached && !archiveWindow(cached.messages)?.sparse) return false;
-  return persistence.hasMessageMetadata(id, fields, role, since === undefined ? undefined : Math.min(since, Date.now()));
+  return persistence.hasMessageMetadata(id, fields, role);
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);

@@ -631,7 +631,7 @@ export function completedSubagentOutcomeFromHistory(
 
 /** Crash-window dedupe: notification was accepted even if its sidecar ack was interrupted. */
 export function hasSubagentNotificationBeenDelivered(record: PendingSubagentNotification): boolean {
-  return convStore.hasMessageMetadata(record.parentConvId, { subagentNotificationId: record.id }, "user", record.childStartedAt);
+  return convStore.hasMessageMetadata(record.parentConvId, { subagentNotificationId: record.id }, "user");
 }
 
 export function registerSubagentNotificationRuntime(server: object, runtime: SubagentNotificationRuntime): void {

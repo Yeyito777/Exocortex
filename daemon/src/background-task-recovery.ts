@@ -30,7 +30,7 @@ export interface BackgroundTaskRecoveryOptions {
   daemonPid?: number;
   pollMs?: number;
   hasConversation?: (convId: string) => boolean;
-  hasDeliveredCompletion?: (convId: string, taskId: string, startedAt: number) => boolean;
+  hasDeliveredCompletion?: (convId: string, taskId: string) => boolean;
 }
 
 interface AdoptedTask {
@@ -71,7 +71,7 @@ export class BackgroundTaskRecovery {
   private readonly daemonPid: number;
   private readonly pollMs: number;
   private readonly hasConversation: (convId: string) => boolean;
-  private readonly hasDeliveredCompletion: (convId: string, taskId: string, startedAt: number) => boolean;
+  private readonly hasDeliveredCompletion: (convId: string, taskId: string) => boolean;
   private readonly adopted = new Map<string, AdoptedTask>();
   private timer: ReturnType<typeof setInterval> | null = null;
   private deliveryEnabled = false;
@@ -85,10 +85,10 @@ export class BackgroundTaskRecovery {
     this.daemonPid = options.daemonPid ?? process.pid;
     this.pollMs = options.pollMs ?? 250;
     this.hasConversation = options.hasConversation ?? ((convId) => convStore.hasConversation(convId));
-    this.hasDeliveredCompletion = options.hasDeliveredCompletion ?? ((convId, taskId, startedAt) => {
+    this.hasDeliveredCompletion = options.hasDeliveredCompletion ?? ((convId, taskId) => {
       if (convStore.hasMessageMetadata(convId, {
         "automation.kind": "background_task_completion", "automation.sourceId": taskId,
-      }, undefined, startedAt)) return true;
+      })) return true;
       return convStore.getQueuedMessages(convId).some(message => (
         message.automation?.kind === "background_task_completion"
         && message.automation.sourceId === taskId
@@ -238,7 +238,7 @@ export class BackgroundTaskRecovery {
     if (completion
         && completion.toolName !== "exec_command"
         && !isBackgroundTaskNotificationSuppressed(recordPath)
-        && !this.hasDeliveredCompletion(record.ownerConversationId, record.taskId, record.startedAt)) {
+        && !this.hasDeliveredCompletion(record.ownerConversationId, record.taskId)) {
       this.callbacks.onComplete(record.ownerConversationId, completion);
       log("info", `background-task-recovery: delivered completion for ${record.taskId} to ${record.ownerConversationId}`);
     }

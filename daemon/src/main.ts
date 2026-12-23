@@ -367,7 +367,7 @@ async function startDaemon(): Promise<void> {
   // removing its queue copy, the transcript's durable queueEntryId wins.
   const deliveredQueueIds = new Set<string>();
   for (const queued of convStore.listQueuedMessages()) {
-    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id }, undefined, queued.createdAt)) {
+    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id })) {
       deliveredQueueIds.add(queued.id);
     }
   }

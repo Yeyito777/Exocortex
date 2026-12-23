@@ -915,7 +915,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const automation = { kind: "background_task_completion" as const, sourceId: pending.completion.taskId };
       const alreadyDurable = convStore.hasMessageMetadata(pending.convId, {
         "automation.kind": automation.kind, "automation.sourceId": automation.sourceId,
-      }, undefined, pending.completion.startedAt) || queuedEntriesFor(pending.convId).some(message => (
+      }) || queuedEntriesFor(pending.convId).some(message => (
         message.automation?.kind === automation.kind
         && message.automation.sourceId === automation.sourceId
       ));
@@ -3161,7 +3161,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (typeof cmd.startedAt !== "number" || !Number.isFinite(cmd.startedAt)) cmd.startedAt = Date.now();
         // An app client resending a prompt after a reconnect (same startedAt): wait for that turn, never run it twice.
         if (cmd.awaitResult === true && isAppConversation(cmd.convId)
-            && convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt }, "user", cmd.startedAt)
+            && convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt }, "user")
             && !appTurnSentByAnother(cmd.convId, cmd.startedAt, client)) {
           const turnId = String(cmd.startedAt);
           const last = getAppRecord(cmd.convId)?.lastTurnResult;
