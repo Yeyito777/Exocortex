@@ -251,9 +251,8 @@ async function startBackgroundTask(session: ClaudeCodeSession, runtime: () => Fa
 
 configureClaudeCodeSessions({
   tasksChanged: (convId) => changed.push(convId),
-  wake: (convId, wakeText, id) => {
+  wake: async (convId, wakeText, id) => {
     wakes.push({ convId, text: wakeText, id });
-    return true;
   },
   cancelWake: (_convId, id) => cancelled.push(id),
   backgroundFailed: (convId, reason) => failedMoves.push({ convId, reason }),

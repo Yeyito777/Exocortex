@@ -65,7 +65,7 @@ export {
 } from "./streaming";
 export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
-  pushQueuedMessage, pushGlobalIdleQueuedMessage, steerGlobalIdleQueuedMessage, drainQueuedMessages,
+  pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
   removeQueuedMessagesById, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
@@ -2577,7 +2577,7 @@ export const saveEvents: persistence.SaveEvents = {
   },
   failed(conv, error) {
     const { id } = conv;
-    if (conversations.get(id) !== conv) return;
+    if (conversations.get(id) !== conv) return false;
     // What was sent is compared with its rows again: it may have been edited in place.
     contextAttributionDirty.delete(id);
     messageContentDirty.add(id);
@@ -2590,9 +2590,10 @@ export const saveEvents: persistence.SaveEvents = {
     }, Math.min(60_000, 500 * 2 ** tries));
     timer.unref?.();
     refusedSaves.set(id, { tries, timer });
-    if (tries > 1) return;
+    if (tries > 1) return true;
     log("error", `conversations: failed to save ${id}, trying again: ${error.message}`);
     saveRefusedListener?.(id, error.message);
+    return true;
   },
 };
 

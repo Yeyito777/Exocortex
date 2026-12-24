@@ -216,11 +216,14 @@ if (want("tools")) {
   put("tool outputs · load all ms", t);
 }
 if (want("edit")) {
-  const t: Record<string, number[]> = { rename: [], mark: [], clone: [] };
+  const t: Record<string, number[]> = { rename: [], mark: [], queue: [], clone: [] };
   for (const convId of typical.slice(0, 12)) {
     t.rename!.push((await client.ask({ type: "rename_conversation", convId, title: `bench ${seq++}` }, "ack")).ms);
     const marked = client.wait(e => e.type === "conversation_marked" && e.convId === convId);
     const s = performance.now(); client.send({ type: "mark_conversation", convId, marked: true }); t.mark!.push((await marked).at - s);
+    const queueId = `bench-${seq++}`;
+    t.queue!.push((await client.ask({ type: "queue_message", convId, queueId, text: "bench", timing: "message-end", source: "global-idle", waitTarget: { type: "delay", delayMs: 3_600_000, label: "1h" } }, "ack")).ms);
+    await client.ask({ type: "unqueue_message", convId, queueId }, "ack");
     t.clone!.push((await client.ask({ type: "clone_conversation", convId }, "conversation_restored")).ms);
   }
   for (const [key, values] of Object.entries(t)) put(`edit · ${key} ms`, values);

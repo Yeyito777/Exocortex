@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationWriter } from "./conversation-writer";
 import { createConversation, type Conversation } from "./messages";
-import { refuseMessages, stopDisk, storedTexts } from "./slow-disk-test-helper";
+import { refuseMessages, refuseWrites, stopDisk, storedTexts } from "./slow-disk-test-helper";
+import type { TrashStackEntry } from "./persistence";
 import { WriterConversationStore } from "./writer-conversation-store";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -19,7 +20,7 @@ async function open(dies = false) {
     new Worker(new URL(workers++ ? "./conversation-writer-worker.ts" : "../test/dying-writer-worker.ts", import.meta.url).href, { type: "module" }) } : {}) });
   await writer.ready();
   const saved: string[] = [], failed: string[] = [];
-  const store = new WriterConversationStore(writer, { saved: id => { saved.push(id); }, failed: (conv, error) => { failed.push(`${conv.id}: ${error.message}`); } });
+  const store = new WriterConversationStore(writer, { saved: id => { saved.push(id); }, failed: (conv, error) => { failed.push(`${conv.id}: ${error.message}`); return true; } });
   cleanups.push(async () => { await writer.settled(); store.close(); await writer.stop(); rmSync(dir, { recursive: true, force: true }); });
   return { store, writer, path, saved, failed };
 }
@@ -134,10 +135,116 @@ test("a write that blocks outlives the writer: it throws, and the next one is ma
   const disk = await stopDisk(path, 300);
   a.title = "die before";
   say(store, a, "one");
-  expect(() => store.saveUnreadCounts({ a: 1 })).toThrow(/writer stopped/);
+  store.saveUnreadCounts({ a: 1 });
+  expect(() => store.popUndoEntry()).toThrow(/writer stopped/);
   disk.release();
+  expect(store.popUndoEntry()).toBeNull();
+  // What was posted goes ahead of it.
+  expect(store.loadUnreadCounts()).toEqual({ a: 1 });
+});
+
+const renamed = (id: string, title: string): TrashStackEntry => ({ type: "rename", convId: id, title } as unknown as TrashStackEntry);
+
+test("a write that blocks goes behind everything posted before it", async () => {
+  const { store, writer, path } = await open();
+  chat(store, "a");
+  await writer.settled();
+  const disk = await stopDisk(path, 300);
+  store.pushTrashEntry(renamed("a", "a"));
+  expect(store.updateChatColumns("a", { title: "new" }, null)).toBe(true);
+  store.pushUndoEntry(renamed("a", "second"));
+  const at = performance.now();
+  expect(store.popUndoEntry()).toEqual(renamed("a", "second"));
+  expect(performance.now() - at).toBeGreaterThan(50);
+  disk.release();
+  expect(store.popUndoEntry()).toEqual(renamed("a", "a"));
+  expect(store.getSummary("a")!.title).toBe("new");
+});
+
+test("a posted write that is refused is made again with its newest value, by itself", async () => {
+  const { store, writer, path, failed } = await open();
+  chat(store, "a");
+  await writer.settled();
+  const allow = refuseWrites(path, "INSERT ON store_metadata", "NEW.key LIKE '%unread%'");
+  store.saveUnreadCounts({ a: 1 });
+  await writer.settled();
+  expect(store.loadUnreadCounts()).toEqual({});
   store.saveUnreadCounts({ a: 2 });
-  expect(store.loadUnreadCounts()).toEqual({ a: 2 });
+  await writer.settled();
+  allow();
+  for (let i = 0; i < 400 && store.loadUnreadCounts().a !== 2; i++) await Bun.sleep(5);
+  expect([store.loadUnreadCounts(), failed]).toEqual([{ a: 2 }, []]);
+});
+
+test("a rename under way holds up neither what does not read it nor who waits for it properly", async () => {
+  const { store, writer, path } = await open();
+  chat(store, "a");
+  await writer.settled();
+  const disk = await stopDisk(path);
+  store.updateChatColumns("a", { title: "new" }, null);
+  const at = performance.now();
+  expect([store.saving("a"), store.policyMetadata("a")!.provider]).toEqual([true, "openai"]);
+  let stored = false;
+  const saved = store.saved("a").then(() => { stored = true; });
+  await Bun.sleep(20);
+  expect(performance.now() - at).toBeLessThan(1_000);
+  expect(stored).toBe(false);
+  disk.release();
+  await saved;
+  expect([store.saving("a"), store.getSummary("a")!.title]).toEqual([false, "new"]);
+});
+
+test("columns of a conversation that is not loaded, refused and made again, do not undo what was set since", async () => {
+  const { store, writer, path } = await open();
+  for (const id of ["a", "b"]) chat(store, id);
+  await writer.settled();
+  const row = (id: string) => { const { title, pinned, sortOrder, marked } = store.getSummary(id)!; return { title, pinned, sortOrder, marked }; };
+  const set = (id: string, fields: Parameters<typeof store.updateChatColumns>[1]) => store.updateChatColumns(id, fields, null);
+  const before = row("a");
+  const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.title='old name' OR NEW.sort_order=77");
+  // One refused, the next stored, then the first is made again.
+  for (const id of ["a", "b"]) {
+    set(id, { title: "old name", marked: true });
+    set(id, { folder_id: null, pinned: true, sort_order: 77 });
+  }
+  await writer.settled();
+  expect(row("a")).toEqual(before);
+  for (const id of ["a", "b"]) { set(id, { title: "new name" }); set(id, { sort_order: 2 }); }
+  await writer.settled();
+  expect(row("a")).toEqual({ ...before, title: "new name", sortOrder: 2 });
+  allow();
+  // b is loaded meanwhile, renamed there, and saved.
+  const b = store.load("b")!;
+  expect([b.title, b.pinned, b.sortOrder, b.marked]).toEqual(["new name", true, 2, true]);
+  b.title = "newest name";
+  store.save(b);
+  for (let i = 0; i < 400 && !row("a").pinned; i++) await Bun.sleep(5);
+  await writer.settled();
+  expect([row("a"), row("b")]).toEqual(["new name", "newest name"].map(title => ({ title, pinned: true, sortOrder: 2, marked: true })));
+});
+
+test("steps of the undo history that are refused are made again in order, before one that blocks", async () => {
+  const { store, writer, path } = await open();
+  const allow = refuseWrites(path, "INSERT ON sidebar_history", "1");
+  store.pushTrashEntry(renamed("a", "one"));
+  store.pushTrashEntry(renamed("a", "two"));
+  await writer.settled();
+  allow();
+  expect([store.popUndoEntry(), store.popUndoEntry(), store.popUndoEntry()]).toEqual([renamed("a", "two"), renamed("a", "one"), null]);
+});
+
+test("the last write before a stop, refused, is made again before the writer closes", async () => {
+  const { store, writer, path } = await open();
+  chat(store, "a");
+  await writer.settled();
+  const allow = refuseWrites(path, "INSERT ON store_metadata", "NEW.key LIKE '%unread%'");
+  const allowed = setTimeout(allow, 150);
+  store.saveUnreadCounts({ a: 3 });
+  expect(store.updateChatColumns("a", { title: "last" }, null)).toBe(true);
+  await store.finish(() => {});
+  await writer.stop();
+  clearTimeout(allowed);
+  expect([store.loadUnreadCounts(), store.getSummary("a")!.title]).toEqual([{ a: 3 }, "last"]);
 });
 
 test("stopping stores what is still queued", async () => {

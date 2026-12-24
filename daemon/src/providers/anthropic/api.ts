@@ -17,10 +17,11 @@
  * configured them (api-credits.ts), through the same Claude Code path.
  */
 
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { access } from "fs/promises";
 import { join } from "path";
-import type { Options as ClaudeQueryOptions } from "@anthropic-ai/claude-agent-sdk";
+import type { Options as ClaudeQueryOptions, SpawnedProcess, SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { claudeCodeSafetyHooks } from "./safety-hooks";
 import { claudeCodeSandboxSettings } from "../../app-sandbox";
 import { ensureAppSandboxTempDir } from "../../app-workspaces";
@@ -51,6 +52,7 @@ import { isProviderProxied, onProxiedClaudeApiCredits, onProxiedClaudeMove, prov
 import { claudeProcessPrompt, createAppToolServer, createHostToolServer, hostToolDefs, type HostToolBinding } from "./host-tools";
 import type { ClaudeCodeAppSurface } from "../types";
 import { appToolCallView } from "../../app-tools";
+import { outsideDaemonUnit } from "../../tools/shell-runner";
 import { ephemeralConversationsSurviveRestart, isEphemeralConversation } from "../../app-registry";
 import type { ConversationRouteNotice } from "../../protocol";
 import { buildClaudeHelperPrompt, buildClaudeUserContent, planClaudePrompt, trailingUserMessages, type ClaudePromptPlan } from "./prompt";
@@ -225,7 +227,16 @@ function helperOptions(model: ModelId, options: StreamOptions, cwd: string, stde
     strictMcpConfig: true,
     maxTurns: 1,
     persistSession: false,
+    spawnClaudeCodeProcess: spawnOptions => spawnHelper(spawnOptions, stderr),
   };
+}
+
+/** Helper requests come by the thousand a day and need more CPU than the daemon itself, so they don't run at its weight. */
+export function spawnHelper({ command, args, cwd, env, signal }: SpawnOptions, stderr: (data: string) => void, unit?: string | null): SpawnedProcess {
+  const [file, ...rest] = outsideDaemonUnit("helper", [command, ...args], unit);
+  const child = job("start Claude Code", () => spawn(file, rest, { cwd, env, signal, stdio: ["pipe", "pipe", "pipe"], windowsHide: true }));
+  child.stderr.setEncoding("utf8").on("data", stderr);
+  return child;
 }
 
 /** When a resume point's session file was pruned, the kept session that holds the same point (session-prune.ts). */

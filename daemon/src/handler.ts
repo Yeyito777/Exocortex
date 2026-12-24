@@ -417,7 +417,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     wake: (convId, text, wakeId) => {
       const conversation = convStore.getPolicyMetadata(convId);
       if (!conversation || getDaemonShutdownMode()) return false;
-      convStore.pushQueuedMessage(
+      return convStore.pushQueuedMessage(
         convId,
         text,
         "next-turn",
@@ -428,7 +428,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         undefined,
         { kind: "background_task_completion", sourceId: wakeId },
       );
-      return true;
     },
     cancelWake: (convId, wakeId) => {
       const queued = convStore.getQueuedMessages(convId).find(message => (
@@ -941,7 +940,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           undefined,
           undefined,
           automation,
-        );
+        ).catch(() => {
+          pendingBackgroundNotifications.set(id, pending);
+          scheduleNotificationRetry();
+        });
       }
       pendingBackgroundNotifications.delete(id);
       log("info", `${alreadyDurable ? "deduplicated" : "queued durable"} background task completion notification ${pending.completion.taskId} for ${pending.convId}`);
@@ -963,7 +965,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       undefined,
       undefined,
       { kind: "subagent_completion", sourceId: record.childConvId },
-    );
+    ).catch(() => scheduleNotificationRetry());
     log("info", `handler: queued durable subagent completion notification ${record.childConvId} -> parent ${record.parentConvId}`);
   };
 
@@ -2128,8 +2130,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const READS_STORED = new Set([
     "load_conversation", "load_conversation_history", "load_display_blocks", "load_tool_outputs", "get_conversation_info",
   ]);
-  /** A turn that is storing this entry has taken it, and removes it from the queue once it has. */
+  /** A turn that is storing this entry has taken it, and removes it from the queue once it has. One just added may still be on its way in. */
   const queueEntryTaken = async (queueId: string | undefined) => {
+    const arriving = queueId && convStore.queuedMessageSettled(queueId);
+    if (arriving) await arriving;
     const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
     if (convId && convStore.saving(convId)) await convStore.saved(convId).catch(() => {});
   };
@@ -3201,7 +3205,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               // queue scheduler starts it immediately when idle or after the
               // conversation's active turn when busy.
               const queueId = `external:${subscription.id}:${eventId}`;
-              convStore.pushQueuedMessage(
+              await convStore.pushQueuedMessage(
                 subscription.convId,
                 envelope,
                 "next-turn",
@@ -3899,6 +3903,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), ...(queueId ? { settledQueueIds: [queueId] } : {}) });
           break;
         }
+        const arriving = queueId && convStore.queuedMessageSettled(queueId);
+        if (arriving) await arriving;
         if (queueId && convStore.getQueuedMessageById(queueId)) {
           // Idempotent replay after a socket reconnect.
           server.sendTo(client, { type: "ack", reqId: cmd.reqId, convId: cmd.convId });
@@ -4007,7 +4013,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
 
         if (cmd.source === "global-idle") {
-          convStore.pushGlobalIdleQueuedMessage(cmd.convId, cmd.text, cmd.images, {
+          await convStore.pushGlobalIdleQueuedMessage(cmd.convId, cmd.text, cmd.images, {
             id: queueId,
             command: queuedCommand,
             target: cmd.target ?? "conversation",
@@ -4024,11 +4030,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const automation = cliDelegationAutomation(cmd);
           const timing = cmd.timing === "steer" && (automation || delegationTarget?.provider !== "openai")
             ? "next-turn" : cmd.timing;
-          convStore.pushQueuedMessage(cmd.convId, cmd.text, timing, cmd.images, undefined, undefined, queueId,
+          await convStore.pushQueuedMessage(cmd.convId, cmd.text, timing, cmd.images, undefined, undefined, queueId,
             undefined, automation, chatReplyId(cmd.replyTo));
           if (timing === "steer") convStore.steerActiveTurn(cmd.convId);
         }
-        if (queuedDraftSettings) {
+        // The same command sent twice may have created it meanwhile.
+        if (queuedDraftSettings && !convStore.hasConversation(cmd.convId)) {
           const { provider, model, effort, fastMode, folderId } = queuedDraftSettings;
           // Queue persistence happens first. If the daemon dies before creation,
           // the scheduler reconstructs this draft from the captured settings.

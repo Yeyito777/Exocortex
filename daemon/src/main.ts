@@ -271,7 +271,7 @@ async function startDaemon(): Promise<void> {
       stopStoredReads();
       stopPageReader();
       stopCommandWorker();
-      await stopConversationPersistence();
+      await stopConversationPersistence(convStore.flushAll);
       profileMark("shutdown_persistence_closed");
       await server.stop();
       clearStopRequest();
@@ -479,7 +479,7 @@ async function startDaemon(): Promise<void> {
     console.log(`  goals: scheduled ${recoveredGoals.length} active goal continuation(s): ${recoveredGoals.join(", ")}`);
     profileMark("active_goals_recovered", { count: recoveredGoals.length });
   }
-  if (requestedRestart) finishRequestedRestartBoot(requestedRestart);
+  if (requestedRestart) void finishRequestedRestartBoot(requestedRestart).catch(error => log("error", `requested-restart: the notice could not be queued: ${formatFatal(error)}`));
   const pendingNotifications = deliverPendingSubagentNotifications(server);
   if (pendingNotifications > 0) {
     console.log(`  subagents: resumed delivery of ${pendingNotifications} parent notification(s)`);

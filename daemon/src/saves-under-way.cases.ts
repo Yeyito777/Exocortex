@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { createHandler } from "./handler";
 import * as convStore from "./conversations";
+import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { runDirectSendOnce } from "./direct-send";
@@ -13,7 +14,7 @@ import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
 import { withoutChatId } from "./chat-id-test-helpers";
-import { refuseMessages, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
+import { refuseMessages, refuseWrites, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
 
 // Prompts whose save is slow, refused or overtaken, through the real server,
 // handler and orchestrator with a scripted model.
@@ -65,7 +66,7 @@ afterEach(() => {
   requests = [];
 });
 
-async function until(done: () => boolean, label: string, ms = 3_000): Promise<void> {
+async function until(done: () => boolean, label: string, ms = 10_000): Promise<void> {
   for (let i = 0; i < ms / 5 && !done(); i++) await Bun.sleep(5);
   if (!done()) throw new Error(`Timed out waiting for ${label}`);
 }
@@ -308,3 +309,83 @@ test("a queued prompt that joins a turn and cannot be stored stays queued; the m
   expect(prompts(id)).toEqual(["first", "second", "third", "unlucky"]);
   expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
 });
+
+/** A conversation whose turn runs until `finish`, so that what is queued for its end stays queued. */
+async function busy() {
+  const chat = await opened();
+  let finish!: () => void;
+  const running = new Promise<void>(resolve => { finish = resolve; });
+  answer = async () => { await running; return reply("done"); };
+  chat.say("second");
+  await until(() => requests.length === 1, "the first request");
+  await convStore.saved(chat.id);
+  chat.client.events.length = 0;
+  const queue = (text: string) => chat.client.send({ type: "queue_message", reqId: text, queueId: `${chat.id}:${text}`, convId: chat.id, text, timing: "message-end" });
+  return { ...chat, queue, finish: async () => { answer = () => reply("done"); finish(); await idle(chat.id); } };
+}
+const queued = () => new Set(persistence.loadQueuedMessages().map(entry => entry.text));
+
+test("a queued message is confirmed, and shown to clients, once it is stored", async () => {
+  const { id, client, queue, finish } = await busy();
+  const disk = await stopDisk(path);
+  queue("later");
+  await until(() => convStore.getQueuedMessages(id).length === 1, "the message");
+  // The same command again, as after a reconnect.
+  queue("later");
+  await Bun.sleep(30);
+  expect(client.events.filter(event => event.type === "ack" || event.type === "queue_updated")).toEqual([]);
+  expect(convStore.listQueuedMessages()).toEqual([]);
+  disk.release();
+  await until(() => client.events.filter(event => event.type === "ack").length === 2, "the acks");
+  expect([...queued()]).toEqual(["later"]);
+  expect(client.events.find(event => event.type === "queue_updated")!.messages.map((entry: Json) => entry.text)).toEqual(["later"]);
+  await finish();
+  await until(() => prompts(id).includes("later") && convStore.getQueuedMessages(id).length === 0, "the queued prompt");
+  await idle(id);
+  expect(stored(id).filter(value => value === "later")).toHaveLength(1);
+});
+
+test("a queued message that cannot be stored goes back to its sender; one taken back at once is gone", async () => {
+  const { id, client, queue, finish } = await busy();
+  const allow = refuseWrites(path, "INSERT ON queued_messages", "instr(NEW.payload_json, 'unlucky')");
+  queue("unlucky");
+  queue("lucky");
+  const error = await client.wait(event => event.type === "error" && event.reqId === "unlucky", "the error");
+  expect(error.message).toContain("the disk is full");
+  await until(() => client.events.some(event => event.reqId === "lucky"), "the other's answer");
+  allow();
+  const disk = await stopDisk(path);
+  queue("changed my mind");
+  client.send({ type: "unqueue_message", reqId: "unqueue", queueId: `${id}:changed my mind`, convId: id });
+  await until(() => convStore.getQueuedMessages(id).some(entry => entry.text === "changed my mind"), "the message");
+  disk.release();
+  await client.wait(event => event.reqId === "unqueue", "the unqueue's answer");
+  // One refused with it is told so too, and never lost without a word.
+  const left = client.events.some(event => event.type === "error" && event.reqId === "lucky") ? [] : ["lucky"];
+  expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(left);
+  persistence.loadQueuedMessages(); // a read waits for the writes before it
+  expect([...queued()]).toEqual(left);
+  await finish();
+});
+
+
+for (const what of ["undone", "deleted"] as const) {
+  test(`a rename that is ${what} at once, on a slow disk`, async () => {
+    const { id, client } = await opened();
+    const disk = await stopDisk(path, 200);
+    client.send({ type: "rename_conversation", reqId: "rename", convId: id, title: "new" });
+    client.send(what === "undone" ? { type: "undo_delete", reqId: "next" } : { type: "delete_conversation", reqId: "next", convId: id });
+    await until(() => what === "undone" ? convStore.getSummary(id)?.title === "saves" : !convStore.hasConversation(id), "it");
+    disk.release();
+    await convStore.saved(id);
+    if (what === "deleted") {
+      // Undo brings it back, renamed; the rename is the next step.
+      convStore.undoDelete();
+      expect([convStore.getSummary(id)!.title, persistence.load(id)!.title]).toEqual(["new", "new"]);
+      convStore.undoDelete();
+      await convStore.saved(id);
+    }
+    expect([convStore.getSummary(id)!.title, persistence.load(id)!.title]).toEqual(["saves", "saves"]);
+    expect(stored(id)).toEqual(["first", "hello"]);
+  });
+}

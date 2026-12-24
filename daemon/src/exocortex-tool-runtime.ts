@@ -214,8 +214,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     return controller || endedSuspended ? "aborted" : pausing ? "paused" : "idle";
   };
   /** Queue an automated note from `senderId`; a busy receiver takes it at its next tool boundary. */
-  const queueNote = (convId: string, text: string, senderId: string) => {
-    convStore.pushQueuedMessage(convId, text, "next-turn", undefined, convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null,
+  const queueNote = async (convId: string, text: string, senderId: string) => {
+    await convStore.pushQueuedMessage(convId, text, "next-turn", undefined, convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null,
       undefined, undefined, undefined, { kind: "exo_send", sourceId: senderId });
   };
 
@@ -225,7 +225,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
    * entries and unsent notices follow the new parent; the new parent, each
    * moved child that is mid-turn, and an old parent that did not ask are told.
    */
-  const reparent = (callerId: string, caller: Conversation, ids: string[], newParentId: string) => {
+  const reparent = async (callerId: string, caller: Conversation, ids: string[], newParentId: string) => {
     const toId = newParentId.trim();
     const targets = [...new Set(ids.map(id => id.trim()))];
     if (targets.length === 0 || targets.some(id => !id)) throw new Error("reparent.conversations must list exact conversation IDs.");
@@ -317,11 +317,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (const item of moved) {
       // One mid-turn hears now; an idle one is told at its next turn (turn notice and Delegation section).
       if (convStore.isStreaming(item.id)) {
-        queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`, callerId);
+        await queueNote(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`, callerId);
       }
     }
     if (toId !== callerId) {
-      queueNote(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`, callerId);
+      await queueNote(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`, callerId);
     }
     const byOldParent = new Map<string, typeof moved>();
     for (const item of moved) {
@@ -329,7 +329,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       byOldParent.set(item.from, [...(byOldParent.get(item.from) ?? []), item]);
     }
     for (const [oldParentId, items] of byOldParent) {
-      queueNote(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`, callerId);
+      await queueNote(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`, callerId);
     }
     return {
       status: "moved",
@@ -393,7 +393,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         if (input.reparent !== undefined) {
           if (!parentId || !parent) throw new Error("reparent requires an active conversation.");
           const request = input.reparent as { conversations: string[]; parent: string };
-          return result(reparent(parentId, parent, request.conversations, request.parent));
+          return result(await reparent(parentId, parent, request.conversations, request.parent));
         }
 
         if (input.message !== undefined) {
@@ -439,7 +439,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
                 relation: toOwnParent ? "parent" : "reply",
                 ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
               });
-            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
+            const entry = await convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
             // A report or an answer pays what this turn owes the receiver.
             markSubagentNotificationsReported(parentId, convId);
@@ -458,7 +458,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             const header = agentMessageHeader({
               from: parentId, title: convStore.getIndexedSummary(parentId)?.title, relation: "note",
             });
-            const entry = convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, undefined, undefined,
+            const entry = await convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, undefined, undefined,
               undefined, undefined, automation);
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,

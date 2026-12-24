@@ -3,18 +3,21 @@
  * cannot write; writes in conversation-writer-worker.ts.
  *
  * Saves of a conversation are posted and this returns at once, with `loaded`
- * already saying what they will leave. Every other write blocks until it is
- * stored. So does any read of something that still has a write under way, so a
- * read always sees the writes made before it.
+ * already saying what they will leave. So are the writes nobody waits to read
+ * back (STATES, STEPS): one that is refused is sent again, by itself or before
+ * the next write that blocks. Every other write blocks until it is stored. So
+ * does any read of something that still has a write under way, so a read always
+ * sees the writes made before it.
  */
 import type { Conversation } from "./messages";
-import type { ChatWriteResult, LoadedConversationState, PreparedChatWrite } from "./chat-writes";
+import type { ChatBase, ChatWriteResult, LoadedConversationState, PreparedChatWrite } from "./chat-writes";
 import { OUR_LAST_WRITE, savedRow } from "./chat-writes";
 import type { ConversationWriter } from "./conversation-writer";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
+import type { ConversationLoadResult } from "./conversation-load-protocol";
 import type { SaveEvents } from "./persistence";
-import { SqliteConversationStore } from "./sqlite-conversation-store";
+import { SqliteConversationStore, type ChatColumns } from "./sqlite-conversation-store";
 
 const LOG_BLOCKED_MS = 50;
 
@@ -26,14 +29,20 @@ interface SaveUnderWay {
   round: number;
 }
 
-/** Writes that block until they have answered. */
-const CALLS = [
-  "updateIndexedGoalStatus", "updateChatColumns", "cloneConversation", "purgeConversations",
-  "trashConversations", "trashFolderRecursive", "restoreConversationSummariesFromTrash",
-  "pushTrashEntry", "pushUndoEntry", "pushRedoEntry", "popUndoEntry", "popRedoEntry",
-  "acknowledgeRecoveredUnwindQueueCleanup", "acknowledgeUnwindQueueCleanup", "removeConversationUnwindReceipt",
+/** Posted, each time the whole of something memory holds: a newer one takes the place of one that was refused. */
+const STATES = [
   "saveFolders", "saveFolderInstructions", "savePendingConversationInstructions", "savePendingModelSelectionsJson",
   "saveUnreadCounts", "saveUnreadConversationIds", "saveQueuedMessages", "saveConversationBtwState",
+] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
+
+/** Posted, each a step of its own. */
+const STEPS = ["pushTrashEntry", "pushUndoEntry", "pushRedoEntry"] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
+
+/** Writes that block until they have answered. */
+const CALLS = [
+  "updateIndexedGoalStatus", "cloneConversation", "purgeConversations",
+  "trashConversations", "trashFolderRecursive", "restoreConversationSummariesFromTrash", "popUndoEntry", "popRedoEntry",
+  "acknowledgeRecoveredUnwindQueueCleanup", "acknowledgeUnwindQueueCleanup", "removeConversationUnwindReceipt",
   "importLegacyIfNeeded", "backup",
 ] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
 
@@ -45,12 +54,24 @@ const READS_ONE = new Set<string>([
   "loadDisplayPage", "loadDisplayEntries", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
+/** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first. */
+const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "policyMetadata"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
+
 /** Built on the writes and reads above, or on memory. */
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting", "readPages", "ownSubagentTest",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "readPages", "ownSubagentTest",
 ]);
+
+/** A posted write that is not stored yet. */
+interface Posted {
+  /** Two with the same one: only the newer has to be stored. */
+  key: string | null;
+  refused: boolean;
+  again(): void;
+}
+const RETRY_MS = 500, RETRY_MAX_MS = 60_000, FINISH_TRIES = 3;
 
 export class WriterConversationStore extends SqliteConversationStore {
   private readonly saves = new Map<number, SaveUnderWay>();
@@ -59,6 +80,14 @@ export class WriterConversationStore extends SqliteConversationStore {
   private readonly rounds = new WeakMap<Conversation, number>();
   private readonly bytes = new Map<string, number>();
   private reading = 0;
+  /** In the order they were made. */
+  private posted: Posted[] = [];
+  private retry: ReturnType<typeof setTimeout> | undefined;
+  private refusals = 0;
+  /** What was last set of conversations that are not loaded, by updateChatColumns, while one of those writes is refused or under way. */
+  private readonly columns = new Map<string, { fields: ChatColumns; writes: number }>();
+  /** Whether a save of a conversation was refused since `finish` last looked. */
+  private refusedChat = false;
 
   constructor(readonly writer: ConversationWriter, private readonly events: SaveEvents) {
     super({ path: writer.path, readonly: true });
@@ -68,50 +97,179 @@ export class WriterConversationStore extends SqliteConversationStore {
   /** Whether a save of this conversation is still under way. */
   saving(id: string): boolean { return this.writer.busy(id); }
 
-  /** Resolves once the last save of this conversation is stored; rejects when it was refused. */
-  saved(id: string): Promise<void> { return this.promises.get(id) ?? Promise.resolve(); }
+  /** Resolves once the last write to this conversation is stored; rejects when that was a save and it was refused. */
+  saved(id: string): Promise<void> { return this.promises.get(id) ?? (this.saving(id) ? this.writer.settled() : Promise.resolve()); }
 
   protected override storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     const before = this.loaded.get(conv);
     const { write } = prepared;
     // Turns save at their end whatever changed.
     if (write.kind === "save" && write.from === null && !write.context && before && before.row === savedRow(write)) return;
-    const round = this.rounds.get(conv) ?? 0;
     let refused: Error | undefined;
+    this.sendChat(conv, before, "applyChatWrite", [write], value => {
+      const result = value as ChatWriteResult;
+      this.bytes.set(conv.id, result.contentBytes);
+      return result.generation;
+    }, error => {
+      refused = error;
+      if (write.kind === "unwind") return;
+      this.events.failed(conv, error);
+    });
+    this.loaded.wrote(conv, prepared, before?.generation == null ? null : before.generation + 1);
+    // An unwind is not in memory yet, and its caller goes on from a stored one.
+    if (write.kind !== "unwind") return;
+    this.blocked("save: unwind", () => this.writer.settle(conv.id));
+    if (refused) throw refused;
+  }
+
+  /**
+   * Post one link of a conversation's chain of saves, made on `before`. Each
+   * raises the generation by one; `stored` tells which one it left. When it is
+   * refused, memory's idea of what is stored goes back to `before`.
+   */
+  private sendChat(conv: Conversation, before: LoadedConversationState | undefined, method: string, args: unknown[],
+    stored: (value: unknown) => number | null, failed: (error: Error) => void): void {
+    const round = this.rounds.get(conv) ?? 0, messageCount = before?.messages.length ?? 0;
     let settle!: { resolve(): void; reject(error: Error): void };
     const promise = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
     promise.catch(() => {}); // told through events.failed even when nobody waits
-    const n = this.writer.send("applyChatWrite", [write], conv.id, {
+    const n = this.writer.send(method, args, conv.id, {
       resolve: value => {
         this.saves.delete(n);
-        const result = value as ChatWriteResult | undefined;
-        if (result) this.bytes.set(conv.id, result.contentBytes);
+        // Undefined: found stored after the writer was lost.
+        const generation = value === undefined ? null : stored(value);
         const state = this.loaded.get(conv);
         if (this.promises.get(conv.id) === promise) {
           this.promises.delete(conv.id);
-          if (state && result) state.generation ??= result.generation;
+          if (state) state.generation ??= generation;
         }
         settle.resolve();
         this.events.saved(conv.id);
       },
       reject: error => {
         this.saves.delete(n);
+        this.refusedChat = true;
         settle.reject(error);
-        refused = error;
-        if ((this.rounds.get(conv) ?? 0) !== round) return;
-        this.rounds.set(conv, round + 1);
-        this.loaded.restore(conv, before, messageCount);
-        if (write.kind !== "unwind") this.events.failed(conv, error);
+        if ((this.rounds.get(conv) ?? 0) === round) {
+          this.rounds.set(conv, round + 1);
+          this.loaded.restore(conv, before, messageCount);
+          failed(error);
+        }
       },
     });
-    const messageCount = before?.messages.length ?? 0;
     this.saves.set(n, { conv, before, messageCount, round });
     this.promises.set(conv.id, promise);
-    this.loaded.wrote(conv, prepared, before?.generation == null ? null : before.generation + 1);
-    // An unwind is not in memory yet, and its caller goes on from a stored one.
-    if (write.kind !== "unwind") return;
-    this.blocked("save: unwind", () => this.writer.settle(conv.id));
-    if (refused) throw refused;
+  }
+
+  /** The caller has the same in memory, or puts it there. */
+  override updateChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): boolean {
+    const conv = base && !this.columns.has(id) ? this.loaded.byId(id) : undefined;
+    if (conv) {
+      // A copy: the caller goes on to change this state (LoadedChats.wroteColumns).
+      this.sendChat(conv, { ...this.loaded.get(conv)! }, "applyChatColumns", [id, fields, base],
+        value => value as number | null, error => { if (!this.events.failed(conv, error)) this.postColumns(id, fields); });
+      return true;
+    }
+    this.postColumns(id, fields);
+    return true;
+  }
+
+  /** For a conversation that is not loaded. Made again, it stores what was set last, which may be newer. */
+  private postColumns(id: string, fields: ChatColumns): void {
+    const known = this.columns.get(id);
+    this.columns.set(id, { fields: { ...known?.fields, ...fields }, writes: (known?.writes ?? 0) + 1 });
+    const send = () => {
+      const columns = this.columns.get(id);
+      if (!columns) return; // loaded since: takeColumns
+      const newest = Object.fromEntries(Object.keys(fields).map(key => [key, columns.fields[key as keyof ChatColumns]]));
+      void this.post(null, "applyChatColumns", [id, newest, null], id, send, () => {
+        if (this.columns.get(id) === columns && --columns.writes === 0) this.columns.delete(id);
+      });
+    };
+    send();
+  }
+
+  /** A conversation just read from the database: what could not be stored of it goes in, and is saved with it from now on. */
+  private takeColumns(conv: Conversation): void {
+    const columns = this.columns.get(conv.id);
+    if (!columns) return;
+    this.columns.delete(conv.id);
+    const { folder_id, sort_order, ...same } = columns.fields;
+    Object.assign(conv, same, folder_id === undefined ? {} : { folderId: folder_id }, sort_order === undefined ? {} : { sortOrder: sort_order });
+    this.save(conv);
+  }
+
+  override adoptLoadedConversation(result: ConversationLoadResult, includeDeleted?: boolean): boolean {
+    const adopted = this.read("adoptLoadedConversation", result, () => super.adoptLoadedConversation(result, includeDeleted));
+    if (adopted && this.reading === 0) this.takeColumns(result.conversation);
+    return adopted;
+  }
+
+  override load(id: string, includeDeleted?: boolean): Conversation | null {
+    const conv = this.read("load", id, () => super.load(id, includeDeleted));
+    if (conv && this.reading === 0) this.takeColumns(conv);
+    return conv;
+  }
+
+  /**
+   * Post a write whose result nobody reads. It resolves once this one is
+   * stored. One that is refused rejects, and is made again by `again`; that may
+   * repeat a step of the undo history that was stored when the writer was lost.
+   */
+  private post(key: string | null, method: string, args: unknown[], chat: string | null = null,
+    again: () => void = () => { void this.post(key, method, args, chat); }, stored: () => void = () => {}): Promise<void> {
+    const write: Posted = { key, again, refused: false };
+    if (key) this.posted = this.posted.filter(older => older.key !== key || !older.refused);
+    this.posted.push(write);
+    const drop = () => { this.posted = this.posted.filter(other => other !== write); };
+    const promise = new Promise<void>((resolve, reject) => {
+      this.writer.send(method, args, chat, {
+        resolve: () => {
+          drop();
+          if (!this.posted.some(other => other.refused)) { this.refusals = 0; clearTimeout(this.retry); this.retry = undefined; }
+          stored();
+          resolve();
+        },
+        reject: error => {
+          if (key && this.posted.findLast(other => other.key === key) !== write) drop();
+          else {
+            write.refused = true;
+            if (this.refusals === 0) log("error", `sqlite: ${method} was refused, trying again: ${error.message}`);
+            this.retry ??= setTimeout(() => { this.retry = undefined; this.resend(); }, Math.min(RETRY_MAX_MS, RETRY_MS * 2 ** this.refusals++));
+            this.retry.unref?.();
+          }
+          reject(error);
+        },
+      });
+    });
+    promise.catch(() => {}); // logged above
+    return promise;
+  }
+
+  /** Make the refused ones again. */
+  private resend(): void {
+    const refused = this.posted.filter(write => write.refused);
+    if (!refused.length) return;
+    this.posted = this.posted.filter(write => !write.refused);
+    for (const { again } of refused) again();
+  }
+
+  /** Before the daemon stops: everything posted is stored, also what was refused if it can be now. `saveChats` saves the conversations that are not. */
+  async finish(saveChats: () => void): Promise<void> {
+    for (let tries = 0; ; tries++) {
+      await this.writer.settled();
+      const refused = this.posted.filter(write => write.refused).length;
+      if (!refused && !this.refusedChat) break;
+      if (tries === FINISH_TRIES) {
+        log("error", `sqlite: stopping with ${refused} write(s)${this.refusedChat ? " and conversations" : ""} not saved`);
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100 * 2 ** tries));
+      this.refusedChat = false;
+      saveChats();
+      this.resend();
+    }
+    clearTimeout(this.retry);
   }
 
   /**
@@ -165,6 +323,7 @@ export class WriterConversationStore extends SqliteConversationStore {
   /** Run a write there and wait for it. */
   call(method: string, args: unknown[]): unknown {
     if (/^(trash|restore|purge)/.test(method)) this.bytes.clear();
+    this.resend(); // it goes behind everything made before it
     return this.blocked(`save: ${method}`, () => this.writer.call(method, args));
   }
 
@@ -173,7 +332,7 @@ export class WriterConversationStore extends SqliteConversationStore {
     const chat = READS_ONE.has(method) ? first as string
       : method === "getLastUnwindReceipt" ? (first as Conversation).id
         : method === "adoptLoadedConversation" ? (first as { conversation: Conversation }).conversation.id : undefined;
-    if (this.reading === 0 && this.writer.busy(chat)) this.blocked(`wait for save: ${method}`, () => this.writer.settle(chat));
+    if (this.reading === 0 && !NEVER_BEHIND.has(method) && this.writer.busy(chat)) this.blocked(`wait for save: ${method}`, () => this.writer.settle(chat));
     this.reading++;
     try { return job(`store ${method}`, body); } finally { this.reading--; }
   }
@@ -183,6 +342,10 @@ type Method = (this: WriterConversationStore, ...args: unknown[]) => unknown;
 const own = WriterConversationStore.prototype as unknown as Record<string, Method>;
 for (const name of CALLS) {
   own[name] = function (...args) { return this.call(name, args); };
+}
+for (const name of [...STATES, ...STEPS]) {
+  const key = (STATES as readonly string[]).includes(name) ? name : null;
+  own[name] = function (...args) { return this["post"](key, name, args); };
 }
 for (const [name, { value }] of Object.entries(Object.getOwnPropertyDescriptors(SqliteConversationStore.prototype))) {
   if (typeof value !== "function" || NEITHER.has(name) || Object.hasOwn(own, name)) continue;

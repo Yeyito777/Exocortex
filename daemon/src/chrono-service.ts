@@ -1207,7 +1207,7 @@ function capOutput(output: string): string {
   return `${output.slice(0, MAX_COMMAND_OUTPUT_IN_WAKE)}\n… [truncated]`;
 }
 
-function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandHardWake, failed: boolean, output: string): void {
+async function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandHardWake, failed: boolean, output: string): Promise<void> {
   if (hardWake.when !== "always" && !failed) return;
   if (!convStore.hasConversation(hardWake.conversationId)) {
     log("warn", `chrono: cannot hard-wake missing conversation ${hardWake.conversationId} for ${occurrence.id}`);
@@ -1225,7 +1225,7 @@ function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandHardWak
     hardWake.message,
     ...(hardWake.includeOutput ? ["", "Command output:", capOutput(output || "(no output)")] : []),
   ].join("\n");
-  convStore.pushQueuedMessage(
+  await convStore.pushQueuedMessage(
     hardWake.conversationId,
     text,
     "next-turn",
@@ -1257,7 +1257,7 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
         log("warn", `chrono: dropping wake ${occurrence.id}; conversation ${occurrence.target.conversationId} no longer exists`);
       } else if (!occurrenceAlreadyDelivered(occurrence)) {
         const text = `[chrono wake: ${occurrence.scheduleId}]\n${occurrence.target.message}`;
-        convStore.pushQueuedMessage(
+        await convStore.pushQueuedMessage(
           occurrence.target.conversationId,
           text,
           "next-turn",
@@ -1315,7 +1315,7 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
       }
       if (failed) log("warn", `chrono: soft wake ${occurrence.scheduleId} failed: ${capOutput(output)}`);
       else log("info", `chrono: soft wake ${occurrence.scheduleId} completed`);
-      if (occurrence.target.hardWake) enqueueHardWake(occurrence, occurrence.target.hardWake, failed, output);
+      if (occurrence.target.hardWake) await enqueueHardWake(occurrence, occurrence.target.hardWake, failed, output);
     }
     pending.delete(occurrence.id);
     persist();

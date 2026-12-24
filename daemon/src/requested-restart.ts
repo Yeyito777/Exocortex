@@ -492,7 +492,7 @@ export function buildRequestedRestartNotice(record: RequestedRestartRecord, star
 export interface RequestedRestartNoticeSink {
   hasConversation(convId: string): boolean;
   /** Durably queue the notice; must be idempotent per token. */
-  queue(convId: string, text: string, token: string, requestedAt: number): void;
+  queue(convId: string, text: string, token: string, requestedAt: number): Promise<unknown> | void;
 }
 
 /** Durable daemon-owned queue, deduplicated by token so a crash before settling cannot double-notify. */
@@ -507,19 +507,20 @@ const conversationNoticeSink: RequestedRestartNoticeSink = {
     ));
     if (alreadyDurable) return;
     const depth = convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null;
-    convStore.pushQueuedMessage(convId, text, "next-turn", undefined, depth, undefined, undefined, undefined, automation);
+    return convStore.pushQueuedMessage(convId, text, "next-turn", undefined, depth, undefined, undefined, undefined, automation);
   },
 };
 
 /** Run after recovery has started replays: queue the caller's notice and settle the record once. */
-export function finishRequestedRestartBoot(
+export async function finishRequestedRestartBoot(
   record: RequestedRestartRecord,
   sink: RequestedRestartNoticeSink = conversationNoticeSink,
   startedAt = daemonStartedAt(),
   pid = process.pid,
-): void {
+): Promise<void> {
   if (sink.hasConversation(record.requestedBy)) {
-    sink.queue(record.requestedBy, buildRequestedRestartNotice(record, startedAt, pid), record.token, record.requestedAt);
+    // Not settled before the notice is stored: the next start queues it otherwise.
+    await sink.queue(record.requestedBy, buildRequestedRestartNotice(record, startedAt, pid), record.token, record.requestedAt);
   } else {
     log("warn", `requested-restart: requesting conversation ${record.requestedBy} no longer exists; dropping notice`);
   }
