@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 /** Every module of ours that importing `entry` loads. */
@@ -17,11 +17,16 @@ function loadedBy(entry: string): string[] {
 }
 
 // Every module is loaded again in every worker: with the tools and providers a
-// loader took ten times as long to start and 10 MB more.
-for (const worker of ["conversation-writer-worker", "conversation-load-worker", "conversation-schema-worker", "stored-read-worker", "display-split-worker", "wal-checkpoint-worker", "command-worker"]) {
+// loader took ten times as long to start and 10 MB more. The display index
+// worker runs once per history and does build displays.
+const workers = readdirSync(import.meta.dir).filter(file => file.endsWith("-worker.ts") && file !== "display-index-worker.ts");
+
+test("the workers are found", () => expect(workers).toContain("conversation-writer-worker.ts"));
+
+for (const worker of workers) {
   test(`${worker} starts without the tools and providers`, () => {
-    const modules = loadedBy(join(import.meta.dir, `${worker}.ts`));
-    expect(modules).toContain(`${worker}.ts`);
+    const modules = loadedBy(join(import.meta.dir, worker));
+    expect(modules).toContain(worker);
     expect(modules.filter(file => file.startsWith("tools/registry") || file.startsWith("providers/") || file === "conversations.ts")).toEqual([]);
   });
 }
