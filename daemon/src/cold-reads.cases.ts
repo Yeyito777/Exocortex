@@ -225,3 +225,26 @@ test("at the start, queued messages that are in their chats already are dropped,
   expect([queuedIn(id), queuedIn(other)]).toEqual([["waiting"], ["alone"]]);
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
+
+test("a chat nobody opened: what it may do is known without the database, also after it changed, and clients are not told", () => {
+  const parent = cold(prompt("parent", LONG_AGO)), child = cold(prompt("task", LONG_AGO));
+  const policy = { parentConversationId: parent, allowEdits: false, parentSystemInstructions: "long", depth: 1, taskLabel: "look" };
+  convStore.setSubagentPolicy(child, policy);
+  convStore.get(child)!.subagentMaxDepth = 1;
+  convStore.appendMessages(child, [prompt("more", LONG_AGO + 1)]);
+  convStore.flushAll();
+  convStore.conversationCacheInternalsForTest.evictClean();
+  const { parentSystemInstructions: _, ...kept } = policy;
+  const expected = { provider: "openai", model: "gpt-6.1-sol", subagentMaxDepth: 1, subagentPolicy: kept } as const;
+  expect(convStore.getCached(child)).toBeUndefined();
+  expect(convStore.getPolicyMetadata(child)).toEqual(expected);
+  expect(convStore.getPolicyMetadata(parent)).toEqual({ provider: "openai", model: "gpt-6.1-sol", subagentMaxDepth: null, subagentPolicy: null });
+  expect(convStore.getPolicyMetadata("none")).toBeNull();
+  // As the next daemon reads it.
+  convStore.reloadStoreChanges([child], []);
+  expect(convStore.getPolicyMetadata(child)).toEqual(expected);
+  for (const row of [convStore.getSummary(child)!, convStore.listSummaries().find(({ id }) => id === child)!]) {
+    expect(row.parentConversationId).toBe(parent);
+    expect(JSON.parse(JSON.stringify(row))).not.toHaveProperty("policy");
+  }
+});

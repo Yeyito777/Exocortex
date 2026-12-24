@@ -39,6 +39,7 @@ import {
   isValidActiveContextEnvelope,
   rememberValidatedActiveContext,
   summarizeConversation,
+  summaryPolicyFields,
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
@@ -303,11 +304,6 @@ interface WrittenChat {
   ours: boolean;
   /** Earlier revisions of the same content (transactKeepingClonesCurrent). */
   same?: Set<string>;
-}
-
-/** A subagent's summary names its parent; a top-level conversation's leaves the field out. */
-function parentConversationField(id: unknown): { parentConversationId?: string } {
-  return typeof id === "string" && id ? { parentConversationId: id } : {};
 }
 
 function parseOptional<T>(value: string | null): T | null {
@@ -1549,7 +1545,7 @@ export class SqliteConversationStore implements ConversationRepository {
       muted: row.muted === 1,
       sortOrder: row.sort_order,
       folderId: row.folder_id,
-      ...parentConversationField(parseOptional<{ parentConversationId?: unknown }>(row.subagent_policy_json)?.parentConversationId),
+      ...summaryPolicyFields(row.subagent_max_depth, parseOptional(row.subagent_policy_json)),
     };
   }
 
@@ -1562,14 +1558,14 @@ export class SqliteConversationStore implements ConversationRepository {
     const rows = this.db.query(`
       SELECT id, provider, model, effort, CASE WHEN ultrafast_mode=1 THEN 2 ELSE fast_mode END, created_at, updated_at,
              message_count, title, goal_json, marked, pinned, muted, sort_order, folder_id,
-             json_extract(subagent_policy_json, '$.parentConversationId')
+             subagent_max_depth, json_remove(subagent_policy_json, '$.parentSystemInstructions')
       FROM conversations NOT INDEXED
       WHERE deleted_at IS NULL
       ORDER BY pinned DESC, sort_order, id
-    `).values() as Array<[string, Conversation["provider"], string, Conversation["effort"], number, number, number, number, string, string | null, number, number, number, number, string | null, unknown]>;
+    `).values() as Array<[string, Conversation["provider"], string, Conversation["effort"], number, number, number, number, string, string | null, number, number, number, number, string | null, number | null, string | null]>;
     return rows.map(([
       id, provider, model, effort, fastMode, createdAt, updatedAt,
-      messageCount, title, goalJson, marked, pinned, muted, sortOrder, folderId, parentConversationId,
+      messageCount, title, goalJson, marked, pinned, muted, sortOrder, folderId, subagentMaxDepth, subagentPolicy,
     ]) => ({
       id,
       provider,
@@ -1586,7 +1582,7 @@ export class SqliteConversationStore implements ConversationRepository {
       muted: muted === 1,
       sortOrder,
       folderId,
-      ...parentConversationField(parentConversationId),
+      ...summaryPolicyFields(subagentMaxDepth, parseOptional(subagentPolicy)),
     }));
   }
 
@@ -2243,14 +2239,6 @@ export class SqliteConversationStore implements ConversationRepository {
     return role
       ? this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND role=? AND ${match} LIMIT 1`).get(id, role, ...params) != null
       : this.findPrompt(id, match, params, since) !== null;
-  }
-
-  policyMetadata(id: string): Pick<Conversation, "provider" | "model" | "subagentPolicy" | "subagentMaxDepth"> | null {
-    const row = this.row(id);
-    return row ? {
-      provider: row.provider, model: row.model, subagentMaxDepth: row.subagent_max_depth,
-      subagentPolicy: parseOptional(row.subagent_policy_json),
-    } : null;
   }
 
   updateIndexedGoalStatus(id: string, status: import("./messages").ConversationGoalStatus, reason?: string) {
