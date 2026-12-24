@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import { clearConversationDefaults, configuredConversationDefaults, productConversationDefaults, saveConversationDefaults } from "@exocortex/shared/config";
-import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { listUserMacros, userMacrosPath } from "./user-macros";
@@ -24,6 +23,7 @@ import { openClaudeCodeSession } from "./providers/anthropic/session";
 import { HISTORY_PAGE_BYTE_BUDGET, THROUGH_PROMPT_BYTE_BUDGET, estimateEntryRows } from "./history-pagination";
 import { computeSidebarDigest } from "@exocortex/shared/sidebar-digest";
 import type { DisplayEntry } from "./display";
+import { ensureConversationWorkspace } from "./workspace-service";
 
 interface TestAssistantOutcome {
   ok: boolean;
@@ -467,7 +467,7 @@ describe("remote file link resolution", () => {
   test("returns correlated remote file metadata without file contents", async () => {
     const id = mkId("resolve-file-link");
     create(id, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
-    const path = join(conversationWorkspaceDir(id), "report one.md");
+    const path = join(ensureConversationWorkspace(id), "report one.md");
     writeFileSync(path, "remote data");
     const sent: Array<Record<string, unknown>> = [];
     const server = {

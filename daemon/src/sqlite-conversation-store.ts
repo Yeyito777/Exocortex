@@ -1553,6 +1553,11 @@ export class SqliteConversationStore implements ConversationRepository {
     return row !== null && row.deleted_at !== null;
   }
 
+  /** All that hasDeleted is true for. */
+  deletedIds(): string[] {
+    return this.db.query<{ id: string }, []>("SELECT id FROM conversations WHERE deleted_at IS NOT NULL").all().map(row => row.id);
+  }
+
   private summaryFromRow(row: ConversationRow): PersistedConversationSummary {
     return {
       id: row.id,

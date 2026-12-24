@@ -4,7 +4,7 @@
 
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as persistenceModule from "./persistence";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationsDir, dataDir, trashedConversationWorkspaceDir, trashDir } from "@exocortex/shared/paths";
 import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
@@ -12,7 +12,7 @@ import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, app
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted } from "./persistence";
-import { createConversationWorkspace } from "./workspace-service";
+import { ensureConversationWorkspace } from "./workspace-service";
 
 const legacyFileTest = isSqliteConversationStore() ? test.skip : test;
 const IDS: string[] = [];
@@ -221,6 +221,7 @@ describe("folders", () => {
     const folder = createFolder(`Workspace Collision Folder ${Date.now()} ${Math.random()}`)!;
     FOLDER_IDS.push(folder.id);
     create(childId, "openai", "gpt-5.4", "child", undefined, false, folder.id);
+    ensureConversationWorkspace(childId);
     expect(deleteFolder(folder.id, "recursive")).toBe(true);
 
     const replacement = conversationWorkspaceDir(childId);
@@ -304,7 +305,7 @@ describe("folders", () => {
   test("creates, trashes, and restores a conversation workspace with its contents", () => {
     const id = mkId("workspace-lifecycle");
     create(id, "openai", "gpt-5.4", "workspace lifecycle");
-    const live = conversationWorkspaceDir(id);
+    const live = ensureConversationWorkspace(id);
     writeFileSync(join(live, "artifact.txt"), "preserved");
 
     expect(remove(id)).toBe(true);
@@ -318,7 +319,7 @@ describe("folders", () => {
   test("blocks undo rather than attaching a colliding replacement workspace", () => {
     const id = mkId("workspace-restore-collision");
     create(id, "openai", "gpt-5.4", "original");
-    writeFileSync(join(conversationWorkspaceDir(id), "original.txt"), "original");
+    writeFileSync(join(ensureConversationWorkspace(id), "original.txt"), "original");
     expect(remove(id)).toBe(true);
 
     const replacement = conversationWorkspaceDir(id);
@@ -349,12 +350,11 @@ describe("folders", () => {
   test("gives a clone a separate empty workspace", async () => {
     const id = mkId("workspace-clone-source");
     create(id, "openai", "gpt-5.4", "workspace clone");
-    writeFileSync(join(conversationWorkspaceDir(id), "source-only.txt"), "source");
+    writeFileSync(join(ensureConversationWorkspace(id), "source-only.txt"), "source");
 
     const cloned = (await clone(id))!;
     IDS.push(cloned.id);
-    expect(existsSync(conversationWorkspaceDir(cloned.id))).toBe(true);
-    expect(existsSync(join(conversationWorkspaceDir(cloned.id), "source-only.txt"))).toBe(false);
+    expect(readdirSync(ensureConversationWorkspace(cloned.id))).toEqual([]);
   });
 
   legacyFileTest("keeps live state when the conversation file cannot be moved to trash", () => {

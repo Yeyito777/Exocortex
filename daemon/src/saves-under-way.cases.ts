@@ -51,6 +51,7 @@ const callbacks: OrchestrationCallbacks = {
 };
 
 beforeAll(async () => {
+  convStore.loadFromDisk();
   dir = mkdtempSync(join(tmpdir(), "exo-saves-"));
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
     if (cmd.type !== "send_message") return handle(client, cmd);
@@ -457,6 +458,37 @@ test("deleting and undoing at once, on a slow disk, keeps the files", async () =
   disk.release();
   await convStore.allStored();
   expect([convStore.hasConversation(id), deleted(id), readFileSync(file, "utf8")]).toEqual([true, false, "kept"]);
+});
+
+test("a new chat starts without a read on the main thread, and an id that is in the trash is refused", async () => {
+  const client = await connect();
+  const [old, id, prompted] = [convStore.generateId(), convStore.generateId(), convStore.generateId()];
+  ids.push(old, id, prompted);
+  convStore.create(old, "openai", "gpt-6.1-sol", "saves");
+  client.send({ type: "delete_conversation", reqId: "delete", convId: old });
+  await until(() => deleted(old), "the delete");
+  await convStore.allStored();
+  const queries = spyOn(Database.prototype, "query"), disk = await stopDisk(path);
+  try {
+    const at = performance.now();
+    client.send({ type: "prewarm_conversation", reqId: "prewarm", convId: old, draft: true });
+    await client.wait(event => event.type === "error" && event.reqId === "prewarm", "the refusal");
+    for (const convId of [old, id]) client.send({ type: "new_conversation", reqId: convId, convId, provider: "openai", model: "gpt-6.1-sol" });
+    await client.wait(event => event.type === "conversation_created" && event.convId === id, "the new chat");
+    expect(client.events.some(event => event.type === "conversation_created" && event.convId === old)).toBe(false);
+    convStore.createWithInitialUserMessage(prompted, "openai", "gpt-6.1-sol", "saves", undefined, false, { text: "first", startedAt: ++clock });
+    expect(performance.now() - at).toBeLessThan(1_000);
+    expect(queries.mock.calls.map(([sql]) => sql)).toEqual([]);
+    // Made for the first turn, not here.
+    expect(existsSync(conversationWorkspaceDir(id))).toBe(false);
+  } finally {
+    queries.mockRestore();
+    disk.release();
+  }
+  await convStore.allStored();
+  expect(stored(prompted)).toEqual(["first"]);
+  client.send({ type: "undo_delete", reqId: "undo" });
+  await until(() => convStore.hasConversation(old), "it to come back");
 });
 
 test("a clone holds nobody else up, and says so when it cannot be made", async () => {

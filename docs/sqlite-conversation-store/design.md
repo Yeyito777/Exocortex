@@ -52,6 +52,11 @@ The main thread's side of it is `conversation-writer.ts`, and
   under way blocks until that is stored; commands that open or page a
   conversation await its save first. Such waits of 50 ms or more are logged
   (`sqlite: waited 120 ms: save: popUndoEntry`).
+- **A new conversation reads nothing** on the main thread. Its ID is checked
+  against the live list and the IDs in the trash, which are read with that list
+  and kept in memory. No write checks it again: a save under the ID of a deleted
+  conversation would bring that one back. An ID stays taken until the delete
+  that frees it is stored.
 - **A refused save** leaves the conversation in memory, where it cannot be
   evicted, tells its clients, and is tried again with growing pauses up to a
   minute. A prompt or queued message that could not be stored is taken out of
