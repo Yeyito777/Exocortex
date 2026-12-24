@@ -2850,22 +2850,25 @@ export function onChunk(id: string): boolean {
 
 /** Get conversation summaries for the sidebar (from in-memory state). */
 export function listSummaries(): ConversationSummary[] {
+  return [...summaryRows()];
+}
+
+/** The rows of listSummaries(), each made when it is asked for; a chat deleted by then is left out. */
+export function* summaryRows(): Generator<ConversationSummary, void> {
   const ownerChat = ownerChatEnabled();
   // Looked up once per listing: walking the folders and subscriptions for each
   // of 10k conversations took most of the time.
   const integrations = externalIntegrationsByConversation();
   const mutedFolders = new Map<string | null, boolean>();
-  const result: ConversationSummary[] = [];
-  for (const summary of summaries.values()) {
+  for (const { id } of sortSidebarEntries([...summaries.values()])) {
+    const summary = summaries.get(id);
     // Temporary and ephemeral app conversations are never listed.
-    if (isHiddenConversation(summary.id)) continue;
-    const folderId = (conversations.get(summary.id) ?? summary).folderId ?? null;
+    if (!summary || isHiddenConversation(id)) continue;
+    const folderId = (conversations.get(id) ?? summary).folderId ?? null;
     let folderMuted = mutedFolders.get(folderId);
     if (folderMuted === undefined) mutedFolders.set(folderId, folderMuted = areFolderNotificationsMuted(folderId));
-    result.push(liveSummary(summary, ownerChat, folderMuted || isDirectlyMuted(summary.id), integrations.get(summary.id) ?? []));
+    yield liveSummary(summary, ownerChat, folderMuted || isDirectlyMuted(id), integrations.get(id) ?? []);
   }
-  sortSidebarEntries(result);
-  return result;
 }
 
 /**

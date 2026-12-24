@@ -179,7 +179,7 @@ await Bun.sleep(500);
 
 if (want("sidebar")) {
   const t: number[] = [], b: number[] = [];
-  for (let i = 0; i < 8; i++) { const r = await client.ask({ type: "list_conversations" }, "conversations_list"); t.push(r.ms); b.push(r.bytes / 1024); }
+  await stall("sidebar list", async () => { for (let i = 0; i < 8; i++) { const r = await client.ask({ type: "list_conversations" }, "conversations_list"); t.push(r.ms); b.push(r.bytes / 1024); await Bun.sleep(100); } });
   put("sidebar · list ms", t); put("sidebar · list KB", b);
 }
 if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]] as const) {

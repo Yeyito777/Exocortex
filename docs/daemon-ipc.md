@@ -179,7 +179,9 @@ saves an SSH host's rows for that (`<alias>.sidebar` beside its view cache), so
 starting it fetches only what changed; saved rows are never shown before the
 daemon's answer confirms them. Search and
 scrolling far down use the whole list, which lands ~0.1 s after the first frame
-over a 20 Mbit link.
+over a 20 Mbit link. A list of more than 500 rows is made and written 500 at
+a time, so other clients do not wait for all of it; what is sent to its client
+meanwhile follows it.
 
 Requests a client needs on the first screen ride the same write instead of
 waiting for the pong: the TUI sends its saved conversation's
