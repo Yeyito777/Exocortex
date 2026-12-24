@@ -384,6 +384,11 @@ export interface ClientCapabilitiesCommand {
    */
   clientHost?: ClientHostInfo;
   /**
+   * A TUI on the daemon's own machine: a conversation the user writes to from
+   * it is told so, like one written to from a clientHost. Older daemons ignore it.
+   */
+  localTerminal?: true;
+  /**
    * With sidebar-digest-sync: the conversation list the client already holds
    * (see shared/src/sidebar-digest.ts). The connection's next
    * conversations_list then carries only rows of buckets whose hash differs.

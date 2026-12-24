@@ -58,6 +58,8 @@ export interface ConnectedClient {
    * provider-proxy events and errors, never broadcasts.
    */
   providerProxyLink?: boolean;
+  /** A TUI on this machine (client_capabilities.localTerminal). */
+  localTerminal?: boolean;
   /** It was sent a conversations_list: it asked for the state the daemon keeps clients up to date on (STATE_UPDATES). */
   hasState?: boolean;
   /** Single-use: the list this client already holds (sidebar-digest-sync). */

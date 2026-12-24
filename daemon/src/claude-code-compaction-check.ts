@@ -7,9 +7,9 @@ import { ContextWindowProviderError } from "./providers/errors";
 import { orchestrateSendMessage } from "./orchestrator";
 import { ensureConversationWorkspace } from "./workspace-service";
 
-const scenario = process.argv[2] as "resumed" | "fresh" | "elsewhere" | "lost";
+const scenario = process.argv[2] as "resumed" | "fresh" | "elsewhere" | "lost" | "switched";
 /** The canonical history is several windows long; only the session held it compacted. */
-const long = scenario === "elsewhere" || scenario === "lost";
+const long = scenario === "elsewhere" || scenario === "lost" || scenario === "switched";
 const SWITCH_NOTICE = 'Claude account switched from "main" to "max2": "main" is at a usage limit.';
 const convId = `claude-code-compaction-check-${scenario}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 let compactionCalls = 0;
@@ -34,7 +34,10 @@ const history: StoredMessage[] = [
     role: "assistant",
     content: "earlier answer",
     metadata: null,
-    ...(scenario === "fresh" ? {} : { providerData: { anthropic: { sessionId: "session-1", resumeAt: "entry-1", cwd: scenario === "elsewhere" ? "/another/folder" : cwd } } }),
+    ...(scenario === "fresh" ? {} : scenario === "switched"
+      // Written by Astra, whose Codex thread held it compacted; then /model moved the chat to Claude.
+      ? { providerData: { codex: { threadId: "thread-1", mark: "m", cwd, fingerprint: "f" } } }
+      : { providerData: { anthropic: { sessionId: "session-1", resumeAt: "entry-1", cwd: scenario === "elsewhere" ? "/another/folder" : cwd } } }),
   },
 ];
 appendMessages(convId, history);
@@ -92,7 +95,7 @@ try {
     conversationCalls,
     sentMessages,
     largestRequest,
-    summarized: ["earlier request", "early finding", "old output", "earlier answer", "new request", "Claude Code session could not supply"].filter(text => summarized.includes(text)),
+    summarized: ["earlier request", "early finding", "old output", "earlier answer", "new request", "Claude Code session could not supply", "Codex thread could not supply"].filter(text => summarized.includes(text)),
     stored: conversation.messages.length,
     activeContextKind: conversation.activeContext?.kind ?? null,
     notices: subscriberEvents.filter((event) => event.type === "system_message").map((event) => event.text),

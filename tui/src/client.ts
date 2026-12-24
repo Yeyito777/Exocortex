@@ -323,7 +323,7 @@ export class DaemonClient {
         this._connected = true;
         resolved = true;
         const sidebarView = this.sidebarViewHint?.(null);
-        this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
+        this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, localTerminal: true, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
         this.localViewCache.connected(command => this.writeCommand(command));
         // Report the queue state atomically with the flush. Input can enqueue a
         // command while the socket attempt is still in flight, so a pre-connect

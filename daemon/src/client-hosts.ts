@@ -534,16 +534,19 @@ const MAX_REMEMBERED_WRITERS = 5_000;
 // Conversation id → machine key of the connection that last sent it a message, least recent first.
 const wroteFrom = new Map<string, string>();
 
+/** Origin key of a TUI on the machine this daemon runs on: no install ID or user@hostname looks like it. */
+const THIS_MACHINE = "this-machine";
+
 /**
  * A connection sent a conversation a message (or queued one). When it is one
- * of the user's machines (a TUI over /ssh), the conversation is told the user
- * writes from there. Other connections (apps, the CLI) change nothing.
+ * of the user's machines (a TUI over /ssh) or a TUI here, the conversation is
+ * told the user writes from there. Other connections (apps, the CLI) change nothing.
  */
 export function noteUserWroteFrom(client: ConnectedClient, convId: string): void {
   const host = hosts.get(client);
-  if (!host) return;
+  if (!host && !client.localTerminal) return;
   wroteFrom.delete(convId);
-  wroteFrom.set(convId, machineKey(host.info));
+  wroteFrom.set(convId, host ? machineKey(host.info) : THIS_MACHINE);
   while (wroteFrom.size > MAX_REMEMBERED_WRITERS) wroteFrom.delete(wroteFrom.keys().next().value!);
 }
 
@@ -591,8 +594,10 @@ export function clientHostNotice(origin: ClientOrigin | null = null): ClientHost
   const lines = machines.length === 1
     ? [`The user's machine ${describeMachine(machines[0])} is connected. client_bash runs commands there; host may be left out while it is the only one. ${elsewhere[0].toUpperCase()}${elsewhere.slice(1)}`]
     : [`The user's machines connected now: ${listMachines(machines)}. client_bash needs host set to the ID of the machine a command is for; ${elsewhere}`];
-  const from = origin ? originMachine(machines, origin.key) : undefined;
-  if (from) lines.push(`The user last wrote ${origin!.viaParent ? "to the conversation that started this task " : "here "}from ${from.id}.`);
+  const from = !origin ? undefined
+    : origin.key === THIS_MACHINE ? `${hostname()}, the machine you run on`
+    : originMachine(machines, origin.key)?.id;
+  if (from) lines.push(`The user last wrote ${origin!.viaParent ? "to the conversation that started this task " : "here "}from ${from}.`);
   return {
     text: lines.join(" "),
     ...(machines.length === 1 ? { defaultHost: machines[0].id } : {}),

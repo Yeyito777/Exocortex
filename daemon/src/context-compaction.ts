@@ -375,7 +375,8 @@ function dialogueWithin(message: ApiMessage, tokenBudget: number, provider: Prov
 
 /**
  * A long-lived Codex thread or Claude Code session can compact many times
- * without shortening the canonical transcript. If it is lost, never send the
+ * without shortening the canonical transcript. If it is lost, or `/model`
+ * moved the chat to an agent that never had it, never send the
  * entire archive to either the agent or the summarizer. Keep a recent suffix of complete tool
  * rounds (half a window) and, before it, the dialogue: the opening request and
  * the newest messages that fit in the other half. The result is at most about
@@ -383,10 +384,10 @@ function dialogueWithin(message: ApiMessage, tokenBudget: number, provider: Prov
  * ceiling below.
  */
 export function lostSessionInput(
-  messages: ApiMessage[], projectedTokens: number, limit: number | null, provider: "openai" | "anthropic", model: ModelId,
+  messages: ApiMessage[], projectedTokens: number, limit: number | null, provider: ProviderId, model: ModelId,
 ): ApiMessage[] {
-  const ownSession = provider === "openai" ? "codex" : "anthropic";
-  if (!exceedsReplayCeiling(projectedTokens, limit) || !messages.some(m => m.providerData?.[ownSession])
+  const holder = messages.findLast(m => m.providerData?.codex || m.providerData?.anthropic || m.providerData?.gemini)?.providerData;
+  if (!exceedsReplayCeiling(projectedTokens, limit) || !holder
       || hasOpaqueCompactionItem(messages)) return messages;
 
   const half = Math.floor((limit || 160_000) / 2);
@@ -415,7 +416,7 @@ export function lostSessionInput(
     if (remaining < 200) break;
   }
   const notice = createModelVisibleSystemNotice(
-    `The previous ${provider === "openai" ? "Codex thread" : "Claude Code session"} could not supply its compacted context. Earlier tool calls and results are omitted here`
+    `The previous ${holder.codex ? "Codex thread" : holder.anthropic ? "Claude Code session" : "Gemini session"} could not supply its compacted context. Earlier tool calls and results are omitted here`
     + (index > openingIndex ? ", and so are the older messages between the opening request and the recent ones" : "")
     + ". The full transcript remains available via exo history. Preserve this limitation in the handoff.",
     model, "context_checkpoint",

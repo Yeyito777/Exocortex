@@ -478,6 +478,26 @@ describe("what the model is told", () => {
     expect(pendingTurnNotices({ id: "conv-1", messages: after })).toEqual([]);
   });
 
+  test("a conversation written to from a terminal on this machine hears so, also after one written from the Mac", () => {
+    const macTui = attach(mac, [], { via: "tui" });
+    const here = { ...fakeClient().client, localTerminal: true };
+    const from = `The user last wrote here from ${hostname()}, the machine you run on.`;
+    noteUserWroteFrom(here, "conv-1");
+    const [first] = pendingTurnNotices({ id: "conv-1", messages: [] });
+    expect(first.text).toStartWith("The user's machine mac (");
+    expect(first.text).toEndWith(from);
+
+    noteUserWroteFrom(macTui.client, "conv-2");
+    const messages = turnNoticeMessages(pendingTurnNotices({ id: "conv-2", messages: [] }), "model", 1);
+    noteUserWroteFrom(here, "conv-2");
+    const [moved] = pendingTurnNotices({ id: "conv-2", messages });
+    expect(moved.text).toEndWith(from);
+    const after = [...messages, ...turnNoticeMessages([moved], "model", 2)];
+    restartClientHostsForTest();
+    attach(mac, [], { via: "tui" });
+    expect(pendingTurnNotices({ id: "conv-2", messages: after })).toEqual([]);
+  });
+
   test("subagents hear where the user last wrote to the conversation that started them, after a restart too", () => {
     setNames({ "root@localhost": "phone" });
     const macTui = attach(mac, [], { via: "tui" });

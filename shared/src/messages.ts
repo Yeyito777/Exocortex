@@ -834,7 +834,7 @@ export interface MessageMetadata {
    * remote_bash may run on without naming it, as the notice told the model.
    */
   defaultHost?: string;
-  /** On a client_host notice: the machine (user@hostname) the user last wrote from. */
+  /** On a client_host notice: the key of the machine the user last wrote from (daemon client-hosts.ts). */
   clientOrigin?: string;
   /** On a folder_agents notice: the agents the model knows are working in its folder after it. */
   folderAgents?: FolderAgentRef[];

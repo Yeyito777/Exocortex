@@ -1345,7 +1345,7 @@ async function orchestrateAdmittedAssistantTurn(
   };
   /** The agent's own session is gone: the same messages when they can be sent again, else what is worth sending of them. */
   const shortenForLostSession = (messages: ApiMessage[], projectedTokens: number): ApiMessage[] =>
-    lostSessionInput(messages, projectedTokens, contextLimit, conv.provider === "anthropic" ? "anthropic" : "openai", conv.model);
+    lostSessionInput(messages, projectedTokens, contextLimit, conv.provider, conv.model);
   const noteShortenedHistory = (): void => pushProviderNotice(
     `The model's earlier session could not be continued, and this conversation is too long to send again in full. ${formatModelDisplayName(liveConv.model)} goes on from a shortened history: a summary of the opening request, the recent messages and the latest tool results. Nothing was removed from the conversation itself.`,
   );
@@ -2265,9 +2265,10 @@ async function orchestrateAdmittedAssistantTurn(
     // Session providers handle their own context. Count only the prompt
     // they need to receive, including any history sent to a new session.
     const claudePlan = conv.provider === "anthropic" ? planClaudePrompt(apiMessages, workingDirectory) : null;
+    const geminiPlan = conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory) : null;
     const pendingPrompt = manualCompaction ? null
       : claudePlan ? claudePlan.pending
-      : conv.provider === "gemini" ? planGeminiPrompt(apiMessages, workingDirectory).pending
+      : geminiPlan ? geminiPlan.pending
       : codexConversation
         ? planCodexThread(apiMessages, workingDirectory, systemPrompt, hostToolDefs(toolDefs), currentCodexThreadScope()).pending
       : null;
@@ -2291,7 +2292,7 @@ async function orchestrateAdmittedAssistantTurn(
       }
     }
 
-    const recovery = codexConversation || (claudePlan && !claudePlan.resume)
+    const recovery = codexConversation || (claudePlan && !claudePlan.resume) || (geminiPlan && !geminiPlan.resume)
       ? shortenForLostSession(apiMessages, projectedTokens) : apiMessages;
     // A replacement for an oversized archive must succeed before opening a
     // thread. Never fall through to the original transcript on failure.

@@ -2921,6 +2921,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (client.capabilities.has("sidebar-incremental") && isSidebarViewHint(cmd.sidebarView)) {
           client.sidebarView = cmd.sidebarView;
         }
+        if (cmd.localTerminal === true && !client.app) client.localTerminal = true;
         if (cmd.clientHost) {
           attachClientHost(client, cmd.clientHost, event => server.sendTo(client, event), {
             via: "tui",
