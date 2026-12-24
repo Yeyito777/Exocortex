@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isCredentialName, loadEnvFile } from "./env";
+import { dropAllocatorSettings, isCredentialName, loadEnvFile } from "./env";
 
 describe("daemon env file", () => {
   test("exports ordinary settings but never credentials, which every child process would inherit", () => {
@@ -30,5 +30,11 @@ describe("daemon env file", () => {
       expect(isCredentialName(name)).toBe(true);
     }
     for (const name of ["DISPLAY", "GIT_CONFIG_GLOBAL", "PATH", "LANG"]) expect(isCredentialName(name)).toBe(false);
+  });
+
+  test("keeps the launcher's allocator settings from what the daemon starts", () => {
+    const env: NodeJS.ProcessEnv = { MIMALLOC_PURGE_DELAY: "5000", MIMALLOC_PURGE_HOLES_MIN_INTERVAL: "5000", PATH: "/bin" };
+    dropAllocatorSettings(env);
+    expect(env).toEqual({ PATH: "/bin" });
   });
 });

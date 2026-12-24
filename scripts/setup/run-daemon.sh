@@ -35,6 +35,13 @@ if (($# > 0)); then
   exec bun run src/main.ts "$@"
 fi
 
+# Keep freed memory 5 s before handing it back to the kernel, not 0.1 s: the
+# main thread fetched the same pages again all the time, and with memory short
+# each fetch can wait for the disk (docs/daemon-freezes.md). main.ts takes these
+# out of the environment again, so nothing the daemon starts gets them.
+export MIMALLOC_PURGE_DELAY="${MIMALLOC_PURGE_DELAY:-5000}"
+export MIMALLOC_PURGE_HOLES_MIN_INTERVAL="${MIMALLOC_PURGE_HOLES_MIN_INTERVAL:-5000}"
+
 # The daemon itself is labelled so a pattern kill aimed at a test daemon
 # (`pkill -f "bun run src/main.ts"`) can't match it: argv[0] names the instance,
 # the entry point is absolute and `--instance` repeats it. A linked worktree's
