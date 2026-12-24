@@ -237,10 +237,11 @@ budget these compact entries. Older Chat requests include the viewport so
 the daemon counts visible rows across automated prompts.
 
 Ctrl+O requests the missing ranges with `load_display_blocks` and
-`folded: true`, newest entries first. The resulting Messages view keeps
+`folded: true`: what is in view, then what is above it. The resulting Messages view keeps
 individual tool inputs and thinking folded. Ctrl+I, detail and search can
 request the original blocks directly from either view. A truncated response
-leaves a reference to the remaining suffix.
+leaves references to what is missing. At the bottom, Ctrl+I asks for the last
+blocks of such a run and shows them; the rest is an older page.
 
 A client that folds turns outside this mode and declares the
 `history-folded-elision` capability gets its folded pages (`viewport.folded`
