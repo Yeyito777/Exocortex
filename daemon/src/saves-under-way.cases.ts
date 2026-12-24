@@ -54,7 +54,7 @@ beforeAll(async () => {
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
     if (cmd.type !== "send_message") return handle(client, cmd);
     // The handler's own path for a direct send, with the scripted model.
-    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, onUserMessageCommitted =>
+    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, false, onUserMessageCommitted =>
       orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
       .catch(error => server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: (error as Error).message }));
   });

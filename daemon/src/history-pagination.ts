@@ -788,7 +788,7 @@ export function buildHistoryUpdatedEvents(
 /** Build the paginated canonical refresh directly from the durable projection. */
 export function buildStoredHistoryUpdatedEvent(
   page: StoredDisplayHistoryPage,
-  options: { resetHistoryWindow?: boolean } = {},
+  pendingAI: NonNullable<HistoryUpdatedEvent["pendingAI"]> | null = null,
 ): HistoryUpdatedEvent {
   return {
     type: "history_updated",
@@ -800,7 +800,6 @@ export function buildStoredHistoryUpdatedEvent(
     hasOlderHistory: page.hasOlder,
     contextTokens: page.contextTokens,
     toolOutputsIncluded: false,
-    pendingAI: null,
-    ...(options.resetHistoryWindow ? { resetHistoryWindow: true } : {}),
+    pendingAI,
   };
 }

@@ -13,6 +13,7 @@ more to the daemon log:
   macOS reports only the whole process's CPU time and calls the rest blocked.
 - `job` is the named work the freeze was in and `parts` the named work inside
   it. `between X and Y` (or `after X`) means none was named: it lies between those.
+  It is listed behind the named jobs when they do not account for the freeze.
 - `jobs` is the time per job since the previous one-second tick.
 
 Name main-thread work that may be slow with `job("what it does", () => …)`; it
@@ -53,3 +54,12 @@ Claude Code run in transient units (`tools/shell-runner.ts`,
 `providers/anthropic/relay-client.ts`), and the Codex and Antigravity servers,
 whose models' commands are their own children, in scopes that end with the
 daemon (`outsideDaemonUnit`).
+
+When the machine is short of memory, a request for a new page can make the main
+thread write other programs' memory to disk first (`rq_qos_wait` in the freeze
+line, with the number of `new pages`). Bun's allocator returned freed memory
+after 0.1 s and fetched it again: about 950 pages a turn on the main thread.
+`run-daemon.sh` makes it wait 5 s (`MIMALLOC_PURGE_DELAY`,
+`MIMALLOC_PURGE_HOLES_MIN_INTERVAL`): about 200 pages, for 5-15 MB more held
+afterwards and 40-60 MB more at the peak (perfbench `faults`). Never returning
+half-used pages (`MIMALLOC_PURGE_HOLES=0`) halves it again but holds 75 MB more.

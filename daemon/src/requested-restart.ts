@@ -498,16 +498,16 @@ export interface RequestedRestartNoticeSink {
 /** Durable daemon-owned queue, deduplicated by token so a crash before settling cannot double-notify. */
 const conversationNoticeSink: RequestedRestartNoticeSink = {
   hasConversation: (convId) => convStore.hasConversation(convId),
-  queue: (convId, text, token, since) => {
+  queue: async (convId, text, token, since) => {
     const automation = { kind: "daemon_restart" as const, sourceId: token };
-    const alreadyDurable = convStore.hasMessageMetadata(convId, {
+    const alreadyDurable = await convStore.askOffThread("hasMessageMetadata", convId, {
       "automation.kind": automation.kind, "automation.sourceId": automation.sourceId,
     }, { since }) || convStore.getQueuedMessages(convId).some(message => (
       message.automation?.kind === automation.kind && message.automation.sourceId === automation.sourceId
     ));
-    if (alreadyDurable) return;
+    if (alreadyDurable || !convStore.hasConversation(convId)) return;
     const depth = convStore.getPolicyMetadata(convId)?.subagentMaxDepth ?? null;
-    return convStore.pushQueuedMessage(convId, text, "next-turn", undefined, depth, undefined, undefined, undefined, automation);
+    await convStore.pushQueuedMessage(convId, text, "next-turn", undefined, depth, undefined, undefined, undefined, automation);
   },
 };
 

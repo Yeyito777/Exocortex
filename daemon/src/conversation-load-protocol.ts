@@ -22,7 +22,10 @@ export interface ConversationLoadResult {
   hashes: Array<[number, string]>;
   /** Of the conversation's messages, when they came from a worker. */
   arrived?: ArrivedMessages;
-  loadDiagnostics?: { cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number };
+  loadDiagnostics?: {
+    cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number;
+    loaded?: "whole"; /** Why all of it. */ why?: string; couldBeginAt?: number;
+  };
   readRevision?: string;
 }
 
@@ -35,7 +38,11 @@ export interface ConversationInstructionsRead {
   readRevision: string;
 }
 
+/** Small questions about a chat's stored prompts, answered by the store's method of that name. */
+export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskText";
+
 export type ConversationLoadRequest =
+  | { type: "ask"; requestId: number; question: StoreQuestion; args: unknown[]; path: string }
   | { type: "instructions"; requestId: number; id: string; path: string }
   | { type: "load"; requestId: number; id: string; full: boolean; path: string }
   | { type: "prefetch"; requestId: number; id: string; path: string }
@@ -58,4 +65,5 @@ export type ConversationLoadResponse =
   | { requestId: number; staleCursor: true; hashes?: never; result?: never; error?: never }
   | { requestId: number; error: string; result?: never; hashes?: never; warmed?: never }
   | { requestId: number; outputs: import("./protocol").ToolOutputInfo[] | null; result?: never; hashes?: never; error?: never }
+  | { requestId: number; answer: unknown; result?: never; hashes?: never; error?: never }
   | { requestId: number; warmed: boolean; result?: never; hashes?: never; error?: never };

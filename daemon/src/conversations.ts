@@ -35,8 +35,12 @@ import { externalIntegrationsByConversation, getConversationExternalIntegrations
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
+import type { StoreQuestion } from "./conversation-load-protocol";
+import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
-import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
+import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
+import { recordLoadStarts } from "./load-start";
+import type { ConversationLoadResult } from "./conversation-load-protocol";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
@@ -67,7 +71,7 @@ export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
-  removeQueuedMessagesById, updateQueuedMessage, moveQueuedMessage,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -838,6 +842,14 @@ export function needsAsyncLoad(id: string): boolean {
   return asyncLoadingRequired && !conversations.has(id) && persistence.isSqliteConversationStore() && hasConversation(id);
 }
 
+/** One line per load: how much of the chat came into memory, and why all of it. */
+function logRuntimeLoad(result: ConversationLoadResult, started: number, more: { attempt?: number; why?: string }): void {
+  if (PROFILE_RUNTIME_LOADS) log("info", `perf: conversation_runtime_load ${JSON.stringify({
+    convId: result.conversation.id, durationMs: performance.now() - started, rows: result.conversation.messages.length,
+    ...result.loadDiagnostics, ...more, archivedHeaders: result.window?.prefixSequence ?? 0,
+  })}`);
+}
+
 /** Coalesce cold reads and adopt only the exact still-current durable generation. */
 export async function getAsync(id: string): Promise<Conversation | undefined> {
   const cached = conversations.get(id);
@@ -864,10 +876,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
       conv.effort = normalizeEffort(conv.provider, conv.model, conv.effort);
       retainConversation(conv);
       updateSummaryFromConversation(conv);
-      if (PROFILE_RUNTIME_LOADS) log("info", `perf: conversation_runtime_load ${JSON.stringify({
-        convId: id, durationMs: performance.now() - started, attempt,
-        ...result.loadDiagnostics, archivedHeaders: result.window?.prefixSequence ?? 0,
-      })}`);
+      logRuntimeLoad(result, started, { attempt });
       return conv;
     }
     throw new Error(`Conversation ${id} kept changing during asynchronous loading`);
@@ -878,7 +887,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
 }
 
 /** Explicit archive rewrites opt into full materialization; ordinary turns never do. */
-export async function getFullAsync(id: string): Promise<Conversation | undefined> {
+export async function getFullAsync(id: string, why: string): Promise<Conversation | undefined> {
   const current = await getAsync(id);
   if (!current) return undefined;
   if (streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id)) {
@@ -886,6 +895,7 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   }
   if (!archiveWindow(current.messages)?.prefixSequence) return current;
   flush(id);
+  const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
   await persistence.saved(id);
   const result = await loadConversationOffThread(id, true);
   if (!result || conversations.get(id) !== current || streaming.isStreaming(id)
@@ -895,15 +905,75 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   }
   releaseArchiveWindow(current.messages);
   retainConversation(result.conversation);
+  logRuntimeLoad(result, started, { why });
   return result.conversation;
 }
 
-/** Whether a prompt with this metadata is stored. Give `since` where it is known: without it every prompt is read. */
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
-  const cached = conversations.get(id);
-  if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
-  if (cached && !archiveWindow(cached.messages)?.sparse) return false;
-  return persistence.hasMessageMetadata(id, fields, search);
+/** What a conversation in memory says of these; undefined where only the store knows. */
+const inMemory = {
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean | undefined {
+    const cached = conversations.get(id);
+    if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
+    return cached && !archiveWindow(cached.messages)?.sparse ? false : undefined;
+  },
+  hasUserTask(id: string, startedAt: number, task: string): boolean | undefined {
+    return conversations.get(id)?.messages.some(message => !isArchivedMessage(message) && message.role === "user"
+      && message.metadata?.system !== true && message.metadata?.startedAt === startedAt
+      && (typeof message.content === "string" ? message.content === task
+        : message.content.some(block => block.type === "text" && block.text === task))) || undefined;
+  },
+  completedTaskText(id: string, startedAt: number): string[] | null | undefined {
+    const messages = conversations.get(id)?.messages;
+    const index = messages?.findLastIndex(message => message.role === "assistant"
+      && message.metadata?.startedAt === startedAt && message.metadata.endedAt != null) ?? -1;
+    if (!messages || index < 0 || isArchivedMessage(messages[index])) return undefined;
+    if (messages.slice(index + 1).some(message => message.role === "system"
+      && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
+    const content = messages[index].content;
+    return typeof content === "string" ? (content ? [content] : [])
+      : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
+  },
+};
+export function hasUserTask(id: string, startedAt: number, task: string): boolean {
+  return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
+}
+export function completedTaskText(id: string, startedAt: number): string[] | null {
+  const known = inMemory.completedTaskText(id, startedAt);
+  return known === undefined ? persistence.completedTaskText(id, startedAt) : known;
+}
+/**
+ * hasMessageMetadata (whether a prompt with this metadata is stored; give
+ * `since` where it is known, without it every prompt is read) or one of the
+ * two above, with what only the store knows read in a worker: the prompts of a
+ * chat not used lately come from disk. It does not see saves under way.
+ */
+export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
+  type Answer = ReturnType<SqliteConversationStore[Q]>;
+  const known = (inMemory[question] as (...args: unknown[]) => Answer | undefined)(...args);
+  if (known !== undefined) return known;
+  if (storedInSqlite(args[0])) {
+    try { return await askStoreOffThread(question, args); }
+    catch (error) { log("warn", `conversations: ${question} is read on the main thread: ${error instanceof Error ? error.message : error}`); }
+  }
+  return (persistence[question] as (...args: unknown[]) => Answer)(...args);
+}
+/** Whether a queue entry's prompt is in its chat, by this daemon or an earlier one. The caller waited: look again at what it relies on. */
+export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt: number | undefined): Promise<boolean> {
+  const known = messageQueue.queuedMessageDelivered(queueEntryId, createdAt);
+  return known ?? (await askOffThread("hasMessageMetadata", convId, { queueEntryId }, Number.isFinite(createdAt) ? { since: createdAt } : {})
+    || messageQueue.queuedMessageDelivered(queueEntryId, createdAt) === true);
+}
+/** At the start: forget the loaded queue entries that are in their chats already. Until that is read, no turn takes any of those chats. */
+export async function dropDeliveredQueueEntries(): Promise<number> {
+  const entries = messageQueue.listInternalQueuedMessages();
+  const chats = new Set(entries.map(entry => entry.convId));
+  for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
+  try {
+    const delivered = await Promise.all(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
+    return messageQueue.removeQueuedMessagesById(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
+  } finally {
+    for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
+  }
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);
@@ -920,28 +990,6 @@ export function hasToolBlock(id: string, type: "tool_use" | "tool_result", toolI
       : block.type === type && block.tool_use_id === toolId))) return true;
   return persistence.hasToolBlock(id, type, toolId, name);
 }
-export function hasUserTask(id: string, startedAt: number, task: string): boolean {
-  const cached = conversations.get(id);
-  if (cached?.messages.some(message => !isArchivedMessage(message) && message.role === "user"
-    && message.metadata?.system !== true && message.metadata?.startedAt === startedAt
-    && (typeof message.content === "string" ? message.content === task
-      : message.content.some(block => block.type === "text" && block.text === task)))) return true;
-  return persistence.hasUserTask(id, startedAt, task);
-}
-export function completedTaskText(id: string, startedAt: number): string[] | null {
-  const messages = conversations.get(id)?.messages;
-  const index = messages?.findLastIndex(message => message.role === "assistant"
-    && message.metadata?.startedAt === startedAt && message.metadata.endedAt != null) ?? -1;
-  if (messages && index >= 0 && !isArchivedMessage(messages[index])) {
-    if (messages.slice(index + 1).some(message => message.role === "system"
-      && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-    const content = messages[index].content;
-    return typeof content === "string" ? (content ? [content] : [])
-      : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
-  }
-  return persistence.completedTaskText(id, startedAt);
-}
-
 /** Check indexed existence without parsing and retaining the canonical transcript. */
 export function hasConversation(id: string): boolean {
   return summaries.has(id) || conversations.has(id);
@@ -1734,7 +1782,7 @@ export async function applyPendingSystemInstructions(id: string): Promise<boolea
   if (!pendingSystemInstructions.has(id) || systemInstructionsLocked(id)) return false;
   let conv: Conversation | undefined;
   try {
-    conv = await getFullAsync(id);
+    conv = await getFullAsync(id, "instructions edited");
   } catch (error) {
     // A turn started meanwhile; its end tries again.
     log("warn", `conversations: pending instructions for ${id} not applied yet: ${error instanceof Error ? error.message : String(error)}`);
@@ -2513,6 +2561,7 @@ export function appendMessages(
   const expectedStoredMessageCount = storedMessageCount(conv.messages);
   const previousUpdatedAt = conv.updatedAt;
   conv.messages.push(...messages);
+  if (conv.provider === "anthropic") recordLoadStarts(conv.messages, previousLocalCount);
   conv.updatedAt = Math.max(previousUpdatedAt, options.updatedAt ?? Date.now());
   invalidateRender(id);
   const ephemeral = isEphemeralConversation(id);

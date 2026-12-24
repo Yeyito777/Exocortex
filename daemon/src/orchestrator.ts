@@ -37,7 +37,7 @@ import type { QueuedMessage } from "./message-queue";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { imagesForEcho } from "./image-requests";
 import type { BackgroundTaskCompletion, ExocortexToolRuntime, ToolExecutionContext } from "./tools/types";
-import { broadcastConversationHistoryUpdated, broadcastConversationUpdated } from "./conversation-events";
+import { broadcastConversationHistoryUpdated, broadcastConversationUpdated, sendNewestHistory } from "./conversation-events";
 import { quarantineActiveContext } from "./active-context-quarantine";
 import { goalContinuationPrompt as formatGoalContinuation, goalTimeLimitReason, updateGoalStatus } from "./goals";
 import { goalRemainingMs } from "@exocortex/shared/goals";
@@ -71,7 +71,6 @@ import { notifyAssistantTurnEnded, notifyLiveTurnRebased } from "./conversation-
 import { appTurnWorkingDirectory } from "./app-workspaces";
 import { appToolCallView } from "./app-tools";
 import { ensureConversationWorkspace, readyConversationWorkspace } from "./workspace-service";
-import { BUFFERED_HISTORY_TURNS, buildHistoryUpdatedEvents, buildStoredHistoryUpdatedEvent } from "./history-pagination";
 import {
   RetryableStreamAbortController,
   StaleStreamRetriesExhaustedError,
@@ -880,7 +879,7 @@ async function orchestrateAdmittedAssistantTurn(
   // compaction. A daemon crash before the first streamed block cannot lose it.
   // The transcript now durably records this queue identity. Removing the queue
   // only after that flush closes the message-loss window on daemon crashes.
-  if (options.queueEntryId) convStore.removeQueuedMessageById(options.queueEntryId);
+  if (options.queueEntryId) convStore.removeDeliveredMessages([options.queueEntryId]);
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
 
   if (blockedByKey && acceptedUserMessage) {
@@ -2099,7 +2098,7 @@ async function orchestrateAdmittedAssistantTurn(
         convStore.noteOwnerTurnInChain(convId);
         getSubagentNotificationRuntime(server)?.trackOwnerTurn?.(convId, latestHuman.metadata?.startedAt ?? Date.now());
       }
-      convStore.removeQueuedMessagesById(drained.map(message => message.id));
+      convStore.removeDeliveredMessages(drained.map(message => message.id));
       for (const qm of drained) {
         if (qm.subagentNotificationId) acknowledgeSubagentNotification(qm.subagentNotificationId);
       }
@@ -2652,6 +2651,7 @@ async function orchestrateAdmittedAssistantTurn(
     // Saving the interrupted suffix here would be both obsolete and a full-file
     // rewrite on the unwind critical path.
     const historyUnwindPending = convStore.isHistoryUnwindPending(convId, ac);
+    let historySent: Promise<void> | undefined;
     if (!historyUnwindPending) {
       convStore.markDirty(convId);
       convStore.flush(convId);
@@ -2671,27 +2671,7 @@ async function orchestrateAdmittedAssistantTurn(
       // the canonical committed ordering. Paginated clients receive the bounded
       // durable projection; only compatibility clients require a full rebuild.
       if (agentState.completedMessages.length > 0 || transcriptMarkers.length > 0 || hadNextTurnInjections) {
-        const storedPage = convStore.getStoredDisplayPage(convId, BUFFERED_HISTORY_TURNS);
-        if (storedPage) {
-          const paginated = buildStoredHistoryUpdatedEvent(storedPage);
-          if (server.hasLegacyHistorySubscribers(convId)) {
-            const displayData = convStore.getRenderSnapshot(convId, false);
-            if (displayData) {
-              const legacy = buildHistoryUpdatedEvents(displayData).legacy;
-              server.sendHistoryUpdatedToSubscribers(convId, legacy, paginated);
-            }
-          } else {
-            server.sendHistoryUpdatedToSubscribers(convId, paginated, paginated);
-          }
-        } else {
-          // Direct in-memory maintenance mutations can deliberately invalidate a
-          // projection. Preserve the legacy safety fallback for those rare paths.
-          const displayData = convStore.getRenderSnapshot(convId, false);
-          if (displayData) {
-            const events = buildHistoryUpdatedEvents(displayData);
-            server.sendHistoryUpdatedToSubscribers(convId, events.legacy, events.paginated);
-          }
-        }
+        historySent = sendNewestHistory(server, convId, shutdownMode !== null);
       }
     } else {
       // Preserve the stream lifecycle for diagnostics and clients that clear
@@ -2775,6 +2755,7 @@ async function orchestrateAdmittedAssistantTurn(
         });
       });
     }
+    await historySent;
   }
 
   return outcome ?? buildErrorOutcome("Assistant turn ended without an outcome.");

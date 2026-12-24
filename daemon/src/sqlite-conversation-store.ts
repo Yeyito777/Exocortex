@@ -74,6 +74,7 @@ import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, with
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { sqliteConversationStorePath } from "./live-database";
+import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, matchesLoadStart, storedLoadStart } from "./load-start";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 export { sqliteConversationStorePath } from "./live-database";
@@ -1894,7 +1895,7 @@ export class SqliteConversationStore implements ConversationRepository {
           },
           generation:row.storage_generation,validatedActiveContext:true,hashes:[...hashes],window,
           archivedTitleContext:JSON.parse(checkpoint.title_context_json),readRevision:this.runtimeCacheToken(id) ?? undefined,
-          loadDiagnostics:{cacheHit:false,archiveRowsRead:full?messages.length:tailRows+instructionRows,archivedBodiesRead:full?floor:instructionRows,archivedHeadersRead:0},
+          loadDiagnostics:{cacheHit:false,archiveRowsRead:full?messages.length:tailRows+instructionRows,archivedBodiesRead:full?floor:instructionRows,archivedHeadersRead:0,...this.wholeBecause(row,floor,full)},
           receipt:receipt?{operationId:receipt.operation_id,userMessageIndex:receipt.user_message_index,historyTotalEntries:receipt.history_total_entries}:null,
         },
         baseHash, tailHash: hash, prefixHashes:[...hashes].filter(([n])=>n<=anchor.historyCount),
@@ -1926,6 +1927,42 @@ export class SqliteConversationStore implements ConversationRepository {
       for(const item of rows)result.set(item.sequence,this.verifyMessage(item,grouped.get(item.sequence)??[]));
     }
     return result;
+  }
+
+  /**
+   * Where a load of this chat may begin instead of at `floor`, its first row in
+   * use: at a recent prompt whose record of the older rows it needs still holds
+   * (load-start.ts). Otherwise why not.
+   */
+  private loadStart(row: ConversationRow, floor: number): { sequence: number } | { reason: string } {
+    if (row.provider !== "anthropic") return { reason: "other provider" };
+    if (row.stored_message_count - floor < SHORT_LOAD_MIN_ROWS) return { reason: "small chat" };
+    const sequence = this.db.query<{ sequence: number }, [string, number, number]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence>? AND sequence<=?
+      ORDER BY sequence DESC LIMIT 1
+    `).get(row.id, floor, row.stored_message_count - SHORT_LOAD_ROWS)?.sequence;
+    if (sequence === undefined) return { reason: "no prompt to begin at" };
+    try {
+      const checkpoint = this.verifiedMessages(row.id, [sequence]).get(sequence);
+      if (!checkpoint?.contextCheckpoint?.loadStart) return { reason: "no field yet" };
+      const start = storedLoadStart(checkpoint, sequence);
+      const before = this.db.query<{ n: number }, [string, number]>(
+        "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
+      ).get(row.id, sequence)!.n;
+      if (!start || before !== checkpoint.contextCheckpoint.transcriptHistoryCount) return { reason: "rows moved" };
+      if (!matchesLoadStart(start, this.verifiedMessages(row.id, [...start.instructions, ...start.notices].sort((a, b) => a - b)))) return { reason: "older rows changed" };
+      return { sequence };
+    } catch (error) {
+      if (error instanceof ConversationIntegrityError) return { reason: "older rows unreadable" };
+      throw error;
+    }
+  }
+
+  /** What the load log says of a load that reads all rows from `floor` on. */
+  private wholeBecause(row: ConversationRow, floor: number, full: boolean): { loaded: "whole"; why?: string; couldBeginAt?: number } {
+    if (full) return { loaded: "whole" };
+    const start = this.loadStart(row, floor);
+    return "reason" in start ? { loaded: "whole", why: start.reason } : { loaded: "whole", why: "short loads not built yet", couldBeginAt: start.sequence };
   }
 
   private *readFullRuntimeWindow(id: string, handle: string, full = false, normalize = false): Generator<void, RuntimeWindowRead | null> {
@@ -2096,6 +2133,7 @@ export class SqliteConversationStore implements ConversationRepository {
           validatedActiveContext: active != null && valid,
           readRevision: this.runtimeCacheToken(id)!,
           window,
+          loadDiagnostics: { cacheHit: false, archiveRowsRead: messages.length, ...this.wholeBecause(row, 0, full) },
           receipt: receipt ? {
             operationId: receipt.operation_id, userMessageIndex: receipt.user_message_index,
             historyTotalEntries: receipt.history_total_entries,

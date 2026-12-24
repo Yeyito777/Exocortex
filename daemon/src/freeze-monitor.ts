@@ -136,10 +136,14 @@ export function describeFreeze(lagMs: number, now = performance.now()): Record<s
   const tail = since(last, reading, `after ${lastJob}`);
   stretches.sort((a, b) => b.ms - a.ms);
   const longest = Math.max(lagMs, stretches[0]?.ms ?? 0);
+  // Named work first. What it does not account for was in the last long stretch nothing was named in.
+  const freezes = stretches.slice(0, 3);
+  if (freezes.length === 0 || lagMs - freezes.reduce((sum, { ms }) => sum + ms, 0) >= FREEZE_WARN_MS) {
+    freezes.push(tail.ms >= STRETCH_MIN_MS || !gap ? tail : gap);
+  }
   const report = longest < FREEZE_WARN_MS ? null : {
     lagMs: Math.round(longest),
-    // Named work first; without any, the last stretch nothing was named in.
-    freezes: stretches.length > 0 ? stretches.slice(0, 3) : [tail.ms >= STRETCH_MIN_MS || !gap ? tail : gap],
+    freezes,
     jobs: rounded(busy),
     rssMb: Math.round(process.memoryUsage.rss() / 1024 / 1024),
   };

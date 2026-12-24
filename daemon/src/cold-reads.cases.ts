@@ -1,0 +1,226 @@
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import type { Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { BackgroundTaskRecovery } from "./background-task-recovery";
+import { backgroundTaskRecordPath, writeBackgroundTaskRecord } from "./background-task-state";
+import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule, startChronoService } from "./chrono-service";
+import { createHandler } from "./handler";
+import * as convStore from "./conversations";
+import * as loader from "./conversation-loader";
+import {
+  enqueueExternalNotificationSoftWake, listPendingExternalNotificationSoftWakes,
+  resetExternalNotificationSoftWakesForTest, startExternalNotificationSoftWakeService,
+} from "./external-notification-soft-wakes";
+import { registerExternalNotificationSource, resetExternalNotificationsForTest, subscribeExternalNotification } from "./external-notifications";
+import { LineSplitter } from "./line-splitter";
+import { createStoredUserMessage, type StoredMessage } from "./messages";
+import * as persistence from "./persistence";
+import type { Command } from "./protocol";
+import { recoverInterruptedStreams } from "./restart-recovery";
+import { DaemonServer, type ConnectedClient } from "./server";
+import {
+  beginPendingSubagentNotification, listPendingSubagentNotifications, mayHaveBeenDelivered, notificationDeliveryFailed,
+  readSubagentProgress, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
+} from "./subagent-notifications";
+
+// What only a chat's old prompts say is read in a worker: they come from disk, a second or more.
+
+const LONG_AGO = Date.now() - 3_600_000;
+const events: Array<Record<string, any>> = [];
+const server = new DaemonServer("unused", () => {});
+const handle = createHandler(server);
+const client = {
+  id: "c", lines: new LineSplitter(), capabilities: new Set(), subscriptions: new Set(),
+  socket: { destroyed: false, write: (line: string) => events.push(JSON.parse(line)) } as unknown as Socket,
+} as ConnectedClient;
+const onMainThread = (["hasMessageMetadata", "hasUserTask", "completedTaskText"] as const).map(name => spyOn(persistence, name));
+
+beforeEach(() => { events.length = 0; for (const read of onMainThread) read.mockClear(); });
+afterEach(() => { convStore.clearAllQueuedMessages(); resetPendingSubagentNotificationsForTest(); });
+
+/** A chat with these messages, stored and no longer in memory. */
+function cold(...messages: StoredMessage[]): string {
+  const id = `cold-${crypto.randomUUID()}`;
+  convStore.create(id, "openai", "gpt-6.1-sol", "cold");
+  convStore.appendMessages(id, messages);
+  convStore.flushAll();
+  convStore.conversationCacheInternalsForTest.evictClean();
+  return id;
+}
+const prompt = (text: string, startedAt: number, queueEntryId?: string) => createStoredUserMessage(text, "gpt-6.1-sol", startedAt, undefined, { queueEntryId });
+const queuedIn = (convId: string) => convStore.getQueuedMessages(convId).map(entry => entry.id);
+const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+/** What happens to a chat once the worker has read the answer about it, just before the one who asked gets it. */
+const whileRead = new Map<string, () => void>();
+const ask = loader.askStoreOffThread;
+spyOn(loader, "askStoreOffThread").mockImplementation((async (question: never, args: [string]) => {
+  const answer = await ask(question, args as never);
+  whileRead.get(args[0])?.();
+  whileRead.delete(args[0]);
+  return answer;
+}) as never);
+const queue = (convId: string, queueId: string, createdAt = LONG_AGO) =>
+  handle(client, { type: "queue_message", reqId: queueId, queueId, convId, text: queueId, timing: "message-end", createdAt } as Command);
+
+test("a queued message sent again after a restart is not delivered twice, and the main thread reads nothing for it", async () => {
+  const id = cold(prompt("before", LONG_AGO - 1), prompt("sent once", LONG_AGO + 1, "sent-once"));
+  await queue(id, "sent-once");
+  expect(events.map(event => event.type)).toEqual(["ack", "queue_updated"]);
+  expect(events[1]).toMatchObject({ messages: [], settledQueueIds: ["sent-once"] });
+  expect(convStore.getQueuedMessages(id)).toEqual([]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});
+
+test("while one is looked up, those behind it keep their order, and taking it back finds it", async () => {
+  const id = cold(prompt("before", LONG_AGO - 1));
+  const first = queue(id, "first"), again = queue(id, "first"), taken = queue(id, "taken"), last = queue(id, "last");
+  const unqueued = handle(client, { type: "unqueue_message", reqId: "unqueue", queueId: "taken" } as Command);
+  await Promise.all([first, again, taken, last, unqueued]);
+  expect(convStore.getQueuedMessages(id).map(entry => entry.id)).toEqual(["first", "last"]);
+  expect(events.filter(event => event.type === "ack").map(event => event.reqId).sort()).toEqual(["first", "first", "last", "taken", "unqueue"]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});
+
+test("without its worker the main thread looks it up itself", async () => {
+  const id = cold(prompt("sent once", LONG_AGO + 1, "sent-once"));
+  const resent = queue(id, "sent-once");
+  loader.stopConversationLoader();
+  await resent;
+  expect(convStore.getQueuedMessages(id)).toEqual([]);
+  expect(onMainThread[0]).toHaveBeenCalledTimes(1);
+});
+
+test("at the start, how far the subagents had come is read in the workers", async () => {
+  const parent = cold(prompt("parent", LONG_AGO));
+  const answered = (text: string): StoredMessage => ({ role: "assistant", content: [{ type: "text", text }], metadata: { startedAt: LONG_AGO, endedAt: LONG_AGO + 5, model: "gpt-6.1-sol", tokens: 1 } });
+  const done = cold(prompt("task", LONG_AGO), answered("the result"));
+  const working = cold(prompt("task", LONG_AGO));
+  const [first, second] = [done, working].map(child => beginPendingSubagentNotification({ convId: parent }, child, "task", LONG_AGO, 0)!);
+  const progress = await readSubagentProgress();
+  expect(progress.get(first!.id)).toEqual({ started: true, outcome: { ok: true, blocks: [{ type: "text", text: "the result" }] } });
+  expect(progress.get(second!.id)).toEqual({ started: true, outcome: null });
+  // What was read is all the recovery needs.
+  convStore.beginStreamHandoff(working);
+  expect(recoverInterruptedStreams(server, [], progress)).toEqual([]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+  convStore.clearStreamHandoff(working);
+});
+
+test("a direct send sent again after a restart is acknowledged, not run again, and those behind it wait for that", async () => {
+  const id = cold(prompt("sent once", LONG_AGO), prompt("later", LONG_AGO + 1));
+  const again = handle(client, { type: "send_message", reqId: "again", convId: id, text: "sent once", startedAt: LONG_AGO, acceptAck: true } as Command);
+  const behind = queue(id, "behind", Date.now() + 3_600_000);
+  await Promise.all([again, behind]);
+  expect(events.filter(event => event.type === "ack").map(event => event.reqId)).toEqual(["again", "behind"]);
+  expect(convStore.isStreaming(id)).toBe(false);
+  expect(convStore.getSummary(id)!.messageCount).toBe(2);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});
+
+test("wakes: one delivered before the restart, one cancelled and one whose chat is deleted meanwhile are not queued, the others in order", async () => {
+  const [id, cancelled, deleted] = [cold(prompt("p", LONG_AGO)), cold(prompt("p", LONG_AGO)), cold(prompt("p", LONG_AGO))];
+  const due = Date.now() + 5_000;
+  await startChronoService();
+  const wake = (convId: string, at: number) =>
+    createChronoSchedule({ ownerConversationId: convId, at: new Date(at).toISOString(), message: "wake" }).schedule!.id;
+  const [first, second, third] = [wake(id, due), wake(id, due + 1), wake(id, due + 2)];
+  const [toCancel, toDelete] = [wake(cancelled, due), wake(deleted, due)];
+  convStore.appendMessages(id, [prompt("second", due, `${second}:${due + 1}`)]);
+  convStore.flushAll();
+  convStore.conversationCacheInternalsForTest.evictClean();
+  whileRead.set(deleted, () => convStore.remove(deleted));
+  whileRead.set(cancelled, () => expect(cancelChronoSchedule(toCancel).cancelled).toBeDefined());
+  await chronoInternalsForTest.processPendingAndDue(due + 2);
+  await until(() => queuedIn(id).length === 2);
+  await Bun.sleep(50);
+  expect(queuedIn(id)).toEqual([`${first}:${due}`, `${third}:${due + 2}`]);
+  expect(queuedIn(cancelled)).toEqual([]);
+  expect(convStore.getQueuedMessageById(`${toDelete}:${due}`)).toBeUndefined();
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+  chronoInternalsForTest.reset();
+});
+
+test("external wakes: one delivered before the restart is not queued again, nor one whose chat is deleted meanwhile", async () => {
+  const [id, deleted] = [cold(prompt("p", LONG_AGO)), cold(prompt("p", LONG_AGO))];
+  registerExternalNotificationSource({ toolName: "mail", id: "mail", label: "Mail" });
+  const subscribe = (convId: string) => subscribeExternalNotification({
+    convId, toolName: "mail", sourceId: "mail", delivery: "soft",
+    softWake: { command: "exit 10", timeoutMs: 5_000, hardWake: { when: "failure", message: "Look.", includeOutput: false } },
+  });
+  const [mine, theirs] = [subscribe(id), subscribe(deleted)];
+  const [before, next] = [await enqueueExternalNotificationSoftWake(mine, { eventId: "1", text: "one" }), await enqueueExternalNotificationSoftWake(mine, { eventId: "2", text: "two" })];
+  const lost = await enqueueExternalNotificationSoftWake(theirs, { eventId: "3", text: "three" });
+  convStore.appendMessages(id, [prompt("one", Date.now(), `${before.occurrenceId}:hard-wake`)]);
+  convStore.flushAll();
+  convStore.conversationCacheInternalsForTest.evictClean();
+  whileRead.set(deleted, () => convStore.remove(deleted));
+  startExternalNotificationSoftWakeService();
+  await until(() => listPendingExternalNotificationSoftWakes().length === 0);
+  expect(queuedIn(id)).toEqual([`${next.occurrenceId}:hard-wake`]);
+  expect(convStore.getQueuedMessageById(`${lost.occurrenceId}:hard-wake`)).toBeUndefined();
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+  resetExternalNotificationSoftWakesForTest();
+  resetExternalNotificationsForTest();
+});
+
+test("commands that ended while the daemon was away are reported once, and their records kept until then", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "exo-cold-tasks-"));
+  const reported = createStoredUserMessage("ended", "gpt-6.1-sol", LONG_AGO + 2, undefined, { automation: { kind: "background_task_completion", sourceId: "task-1" } } as never);
+  const id = cold(prompt("p", LONG_AGO), reported), other = cold(prompt("p", LONG_AGO));
+  const record = (n: number, convId: string) => {
+    const path = backgroundTaskRecordPath(`task-${n}`, directory);
+    writeBackgroundTaskRecord(path, {
+      version: 1, state: "completed", taskId: `task-${n}`, ownerConversationId: convId, toolName: "bash", title: `${n}`, startedAt: LONG_AGO, backgroundedAt: LONG_AGO,
+      originDaemonPid: process.pid + 1, runnerPid: 0, pid: 0, outputPath: join(directory, "output"), cwd: directory,
+      completion: { endedAt: LONG_AGO + n, exitCode: 0, signal: null, byteTruncated: false },
+    } as never);
+    return path;
+  };
+  const paths = [record(1, id), record(2, id), record(3, other), record(4, id)];
+  const completions: string[] = [];
+  const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete: (_id, task) => completions.push(task.taskId) }, { directory });
+  recovery.enableCompletionDelivery();
+  expect(paths.every(path => existsSync(path))).toBe(true);
+  recovery.scan(); // a look at them meanwhile changes nothing
+  await until(() => !paths.some(path => existsSync(path)));
+  expect(completions.sort()).toEqual(["task-2", "task-3", "task-4"]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+
+  // Stopped while it asks: the next daemon reports it.
+  const left = record(5, id);
+  recovery.scan();
+  recovery.stop();
+  await Bun.sleep(100);
+  expect(completions).toHaveLength(3);
+  expect(existsSync(left)).toBe(true);
+  rmSync(directory, { recursive: true, force: true });
+});
+
+test("a report whose delivery failed after it was stored is not delivered again", async () => {
+  const parent = cold(prompt("parent", LONG_AGO)), child = cold(prompt("task", LONG_AGO));
+  const { id } = beginPendingSubagentNotification({ convId: parent }, child, "task", LONG_AGO, 0)!;
+  settlePendingSubagentNotifications(child, { ok: true, blocks: [] });
+  convStore.appendMessages(parent, [createStoredUserMessage("report", "gpt-6.1-sol", LONG_AGO + 1, undefined, { subagentNotificationId: id } as never)]);
+  convStore.flushAll();
+  convStore.conversationCacheInternalsForTest.evictClean();
+  notificationDeliveryFailed(id);
+  expect(mayHaveBeenDelivered(id)).toBe(true);
+  await readSubagentProgress();
+  expect(listPendingSubagentNotifications({ childConvId: child, state: "ready" })).toEqual([]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});
+
+test("at the start, queued messages that are in their chats already are dropped, and no turn takes any before that is known", async () => {
+  const id = cold(prompt("sent once", LONG_AGO + 1, "stored")), other = cold(prompt("p", LONG_AGO));
+  for (const [convId, queueId] of [[id, "stored"], [id, "waiting"], [other, "alone"]] as const) {
+    convStore.pushQueuedMessage(convId, queueId, "message-end", undefined, undefined, undefined, queueId, LONG_AGO);
+  }
+  const checked = convStore.dropDeliveredQueueEntries();
+  expect([id, other].map(convStore.isQueuedMessageDeliverySuspended)).toEqual([true, true]);
+  expect(await checked).toBe(1);
+  expect([id, other].map(convStore.isQueuedMessageDeliverySuspended)).toEqual([false, false]);
+  expect([queuedIn(id), queuedIn(other)]).toEqual([["waiting"], ["alone"]]);
+  for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});

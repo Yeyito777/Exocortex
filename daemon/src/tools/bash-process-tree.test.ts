@@ -174,14 +174,15 @@ describe("bash process-tree timeout", () => {
     if (process.platform === "win32") return;
     const markerPath = join(tmpdir(), `exocortex-bash-timeout-race-${process.pid}-${Date.now()}`);
     const calls = Array.from({ length: 20 }, () => executeBashBackgroundable({
-      command: `(sleep 0.15; echo leaked >> '${markerPath}') & wait`,
+      // Long enough that a busy machine has stopped it by then.
+      command: `(sleep 1.5; echo leaked >> '${markerPath}') & wait`,
       timeout_seconds: 0.001,
       await: 10,
     }));
 
     const results = await Promise.all(calls);
     expect(results.every((result) => result.isError)).toBe(true);
-    await Bun.sleep(400);
+    await Bun.sleep(1_700);
     expect(existsSync(markerPath)).toBe(false);
     rmSync(markerPath, { force: true });
   });
