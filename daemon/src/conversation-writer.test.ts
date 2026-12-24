@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +7,7 @@ import { ConversationWriter } from "./conversation-writer";
 import { createConversation, type Conversation } from "./messages";
 import { refuseMessages, refuseWrites, stopDisk, storedTexts } from "./slow-disk-test-helper";
 import type { TrashStackEntry } from "./persistence";
+import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { WriterConversationStore } from "./writer-conversation-store";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -221,6 +223,69 @@ test("columns of a conversation that is not loaded, refused and made again, do n
   for (let i = 0; i < 400 && !row("a").pinned; i++) await Bun.sleep(5);
   await writer.settled();
   expect([row("a"), row("b")]).toEqual(["new name", "newest name"].map(title => ({ title, pinned: true, sortOrder: 2, marked: true })));
+});
+
+test("which chats are in the trash is known without a read, and stays true when a write is refused", async () => {
+  const { store, writer, path } = await open();
+  const until = async (done: () => boolean) => { for (let i = 0; i < 2_000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+  for (const id of ["a", "b", "c", "old"]) chat(store, id);
+  store.remove("trashConversations", [["old"], true], ["old"]);
+  const inTrash = () => { using db = new Database(path, { readonly: true }); return db.query<{ id: string }, []>("SELECT id FROM conversations WHERE deleted_at IS NOT NULL ORDER BY id").all().map(row => row.id); };
+  const known = () => ["a", "b", "c", "old", "new"].filter(id => store.hasDeleted(id));
+  expect(store.hasDeleted("old")).toBe(true); // Read: the list was not loaded yet.
+  store.loadConversationIndex();
+  const read = spyOn(SqliteConversationStore.prototype, "hasDeleted");
+  try {
+    expect(known()).toEqual(["old"]);
+    // At once, before it is stored.
+    const disk = await stopDisk(path), at = performance.now();
+    store.remove("trashConversations", [["a"], true], ["a"]);
+    expect([known(), inTrash()]).toEqual([["a", "old"], ["old"]]);
+    expect(performance.now() - at).toBeLessThan(1_000);
+    disk.release();
+    expect(store.restoreConversationSummariesFromTrash(["a"]).map(summary => summary.id)).toEqual(["a"]);
+    expect([known(), inTrash()]).toEqual([["old"], ["old"]]);
+    // A folder with all in it.
+    const folder: TrashStackEntry = { type: "folder_recursive", folderId: "f", folders: [], conversationIds: ["a", "b"] };
+    store.remove("trashFolderRecursive", [folder, true], folder.conversationIds);
+    expect(known()).toEqual(["a", "b", "old"]);
+    store.restoreConversationSummariesFromTrash(["a", "b"]);
+    expect([known(), inTrash()]).toEqual([["old"], ["old"]]);
+
+    // Refused: it is made again, and nobody gets the id meanwhile, also not after the list was read again.
+    let allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NOT NULL");
+    store.remove("trashConversations", [["a"], true], ["a"]);
+    await writer.settled();
+    expect([known(), inTrash()]).toEqual([["a", "old"], ["old"]]);
+    store.loadConversationIndex();
+    expect(known()).toEqual(["a", "old"]);
+    allow();
+    await until(() => inTrash().includes("a"));
+    // It cannot be restored: it is still there.
+    allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NULL");
+    expect(() => store.restoreConversationSummariesFromTrash(["a"])).toThrow("the disk is full");
+    allow();
+    expect([known(), inTrash()]).toEqual([["a", "old"], ["a", "old"]]);
+
+    // For good: its id is free once that is stored, not before.
+    allow = refuseWrites(path, "DELETE ON conversations", "1");
+    store.remove("purgeConversations", [["b"]], ["b"]);
+    expect(known()).toEqual(["a", "b", "old"]);
+    allow();
+    await until(() => !store.hasDeleted("b"));
+    store.remove("purgeConversations", [["c"]], ["c"]);
+    expect(store.hasDeleted("c")).toBe(false);
+    using other = new Database(path);
+    expect(other.query("SELECT id FROM conversations ORDER BY id").values().flat()).toEqual(["a", "old"]);
+
+    // What another process did is known when the list is read again.
+    other.run("UPDATE conversations SET deleted_at=NULL WHERE id='old'");
+    store.loadConversationIndex();
+    expect(known()).toEqual(["a"]);
+    store.remove("purgeConversations", [["a"]], ["a"]);
+    await until(() => !store.hasDeleted("a"));
+    expect(read).not.toHaveBeenCalled();
+  } finally { read.mockRestore(); }
 });
 
 test("steps of the undo history that are refused are made again in order, before one that blocks", async () => {

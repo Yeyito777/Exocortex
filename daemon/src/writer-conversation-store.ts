@@ -16,7 +16,8 @@ import type { ConversationWriter } from "./conversation-writer";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
-import type { SaveEvents } from "./persistence";
+import type { PersistedConversationSummary } from "./messages";
+import type { LoadConversationIndexResult, SaveEvents } from "./persistence";
 import { SqliteConversationStore, type ChatColumns } from "./sqlite-conversation-store";
 
 const LOG_BLOCKED_MS = 50;
@@ -38,10 +39,10 @@ const STATES = [
 /** Posted, each a step of its own. */
 const STEPS = ["pushTrashEntry", "pushUndoEntry", "pushRedoEntry"] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
 
-/** Writes that block until they have answered. The daemon deletes and clones without that: see `remove` and `later`. */
+/** Writes that block until they have answered. The daemon deletes and clones without that: see `remove` and `later`. So does restoreConversationSummariesFromTrash. */
 const CALLS = [
   "updateIndexedGoalStatus", "cloneConversation", "purgeConversations",
-  "trashConversations", "trashFolderRecursive", "restoreConversationSummariesFromTrash", "popUndoEntry", "popRedoEntry",
+  "trashConversations", "trashFolderRecursive", "popUndoEntry", "popRedoEntry",
   "acknowledgeRecoveredUnwindQueueCleanup", "acknowledgeUnwindQueueCleanup", "removeConversationUnwindReceipt",
   "importLegacyIfNeeded", "backup",
 ] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
@@ -86,6 +87,10 @@ export class WriterConversationStore extends SqliteConversationStore {
   private refusals = 0;
   /** What was last set of conversations that are not loaded, by updateChatColumns, while one of those writes is refused or under way. */
   private readonly columns = new Map<string, { fields: ChatColumns; writes: number }>();
+  /** The conversations in the trash, also those whose way there is not stored yet; null until the list of all is read. */
+  private trashed: Set<string> | null = null;
+  /** Those a delete that is not stored yet names: trashed, or gone for good. */
+  private readonly leaving = new Set<string>();
   /** Whether a save of a conversation was refused since `finish` last looked. */
   private refusedChat = false;
 
@@ -211,6 +216,29 @@ export class WriterConversationStore extends SqliteConversationStore {
     return conv;
   }
 
+  /** With it, what is in the trash: a new chat's id is looked up there, and that must not wait for the disk. */
+  override loadConversationIndex(): LoadConversationIndexResult {
+    const [index, trashed] = this.read("loadConversationIndex", undefined, () => [super.loadConversationIndex(), super.deletedIds()] as const);
+    // A delete that was refused is made again.
+    this.trashed = new Set([...trashed, ...[...this.leaving].filter(id => this.trashed?.has(id))]);
+    return index;
+  }
+
+  override hasDeleted(id: string): boolean {
+    if (!this.trashed) return this.read("hasDeleted", id, () => super.hasDeleted(id));
+    if (this.trashed.has(id)) return true;
+    if (!this.leaving.has(id)) return false;
+    // Being deleted for good: free once that is stored. A chat created before would go with it.
+    this.blocked("wait for save: hasDeleted", () => this.writer.settle(id));
+    return this.leaving.has(id);
+  }
+
+  override restoreConversationSummariesFromTrash(ids: string[]): PersistedConversationSummary[] {
+    const restored = this.call("restoreConversationSummariesFromTrash", [ids]) as PersistedConversationSummary[];
+    for (const { id } of restored) this.trashed?.delete(id);
+    return restored;
+  }
+
   /**
    * Post a write whose result nobody reads. It resolves once this one is
    * stored. One that is refused rejects, and is made again by `again`; that may
@@ -252,8 +280,18 @@ export class WriterConversationStore extends SqliteConversationStore {
    */
   remove(method: "trashConversations" | "trashFolderRecursive" | "purgeConversations", args: unknown[], ids: readonly string[], stored?: () => void): void {
     this.resend(); // a refused rename of one of them goes first
-    for (const id of ids) this.bytes.delete(id);
-    void this.post(null, method, args, ids, () => this.remove(method, args, ids, stored), stored);
+    for (const id of ids) {
+      this.bytes.delete(id);
+      this.leaving.add(id);
+      if (method !== "purgeConversations") this.trashed?.add(id);
+    }
+    void this.post(null, method, args, ids, () => this.remove(method, args, ids, stored), () => {
+      for (const id of ids) {
+        this.leaving.delete(id);
+        if (method === "purgeConversations") this.trashed?.delete(id);
+      }
+      stored?.();
+    });
   }
 
   /** Make the refused ones again. */
@@ -333,6 +371,7 @@ export class WriterConversationStore extends SqliteConversationStore {
   /** Run a write there and wait for it. */
   call(method: string, args: unknown[]): unknown {
     if (/^(trash|restore|purge)/.test(method)) this.bytes.clear();
+    if (/^(trash|purge)/.test(method)) this.trashed = null; // not through `remove`: nothing here knows them
     this.resend(); // it goes behind everything made before it
     return this.blocked(`save: ${method}`, () => this.writer.call(method, args));
   }

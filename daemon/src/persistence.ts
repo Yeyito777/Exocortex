@@ -463,11 +463,6 @@ export function purgeConversation(id: string): void {
 /** Resolves once every write made so far is stored or refused. */
 export function allStored(): Promise<void> { return written?.writer.settled() ?? Promise.resolve(); }
 
-export function trashFile(id: string): void {
-  if (backend === "sqlite") store().trashConversations([id]);
-  else jsonPersistence.trashFile(id);
-}
-
 /** As trashConversations, for a folder and all in it. */
 export function trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo: boolean, stored: () => void): boolean {
   if (written) {
