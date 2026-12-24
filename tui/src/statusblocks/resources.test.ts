@@ -134,7 +134,7 @@ function toolsAvailable(state: ReturnType<typeof stateWith>): Event {
 }
 
 describe("in the status line", () => {
-  test("sits right of Context and hides first, its GPU column before the rest", () => {
+  test("stays right of Context but keeps resources first when space is tight", () => {
     const state = stateWith(WHALE);
     const usage = usageBlock(state)!.width;
     const context = contextBlock(state)!.width;
@@ -143,18 +143,23 @@ describe("in the status line", () => {
     const line = (cols: number) => stripAnsi(renderStatusLine(state, cols).lines.join("\n"));
 
     const wide = line(usage + context + full.width + 6);
+    expect(wide).toContain("Context");
     expect(wide.indexOf("Context")).toBeLessThan(wide.indexOf("CPU"));
     expect(wide).toContain("VRAM");
 
     const narrower = line(usage + context + full.width + 5);
-    expect(narrower).toContain("CPU");
-    expect(narrower).not.toContain("VRAM");
-    expect(line(usage + context + machineOnly + 6)).toContain("MEM");
+    expect(narrower).not.toContain("Context");
+    expect(narrower).toContain("VRAM");
 
-    const narrow = line(usage + context + machineOnly + 5);
-    expect(narrow).toContain("Context");
+    const narrow = line(usage + machineOnly + 3);
     expect(narrow).toContain("Weekly");
-    expect(narrow).not.toContain("CPU");
+    expect(narrow).toContain("CPU");
+    expect(narrow).not.toContain("VRAM");
+    expect(narrow).not.toContain("Context");
+
+    const smallest = line(usage + machineOnly + 2);
+    expect(smallest).not.toContain("CPU");
+    expect(smallest).toContain("Context");
   });
 
   test("shows whichever daemon's machine sent the latest sample", () => {

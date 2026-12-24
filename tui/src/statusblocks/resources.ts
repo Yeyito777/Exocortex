@@ -8,8 +8,8 @@
  * before the first sample the block shows at that width, bars empty and
  * figures "—", and the sample fills it in place. A figure the machine does
  * not report stays "—"; a machine without GPU figures has no GPU column. The
- * block hides first when the terminal is narrow, its GPU column before the
- * rest. A click on it opens what is using the machine (resourcespanel.ts).
+ * block takes priority over Context and drops its GPU column before hiding
+ * entirely. A click on it opens what is using the machine (resourcespanel.ts).
  */
 
 import { readExocortexConfig } from "@exocortex/shared/config";
@@ -97,7 +97,7 @@ function block(columns: Column[]): StatusBlock {
   const width = lead.length + columns.reduce((sum, col, i) => sum + (i > 0 ? gap.length : 0) + columnWidth(col), 0);
   const rows = [0, 1].map(row =>
     `${lead}${columns.map(col => renderCell(col.cells[row], col.labelWidth, col.figureWidth)).join(gap)}${theme.reset}`);
-  return { id: "resources", priority: -1, width, height: 2, rows };
+  return { id: "resources", priority: 1.5, width, height: 2, rows };
 }
 
 let gpuSetting: boolean | null = null;
