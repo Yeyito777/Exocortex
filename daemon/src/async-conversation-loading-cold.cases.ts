@@ -257,10 +257,10 @@ test("a context-attribution mark does not downgrade a pending full save", async 
     { role: "assistant", content: "hello", metadata: { startedAt: 1, endedAt: null, model: "gpt-6.1-sol", tokens: 0 } },
   ]);
   const conv = (await convStore.getAsync(id))!;
-  // The aborted turn's metadata is stamped in place and flushed later; a
+  // The aborted turn's reply is stamped and flushed later; a
   // context update lands in between.
-  conv.messages[1].metadata!.endedAt = 99;
-  convStore.markDirty(id, "messages");
+  conv.messages[1].metadata = { ...conv.messages[1].metadata!, endedAt: 99 };
+  convStore.markDirty(id);
   convStore.markContextAttributionDirty(id);
   convStore.flush(id);
   expect(persistence.load(id)!.messages[1].metadata?.endedAt).toBe(99);
