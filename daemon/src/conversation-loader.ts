@@ -1,11 +1,11 @@
-import { sqliteConversationStorePath } from "./sqlite-conversation-store";
+import { sqliteConversationStorePath, type SqliteConversationStore } from "./sqlite-conversation-store";
 import { existsSync } from "node:fs";
 import { performanceProfilingEnabled } from "@exocortex/shared/config";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { StoredMessage } from "./messages";
 import { ArrivedMessages } from "./chat-writes";
-import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
+import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult, StoreQuestion } from "./conversation-load-protocol";
 import {
   archiveWindow, archiveHashesAreCurrent, archiveProofSnapshot, archiveProofSnapshotMatches, bindArchiveHashProof,
   archiveGrowth, extendArchiveHashProof,
@@ -79,6 +79,7 @@ type Rpc = Omit<Extract<ConversationLoadRequest, { type: "load" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "hash" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "prefetch" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "instructions" }>, "requestId">
+  | Omit<Extract<ConversationLoadRequest, { type: "ask" }>, "requestId">
   | Omit<Extract<ConversationLoadRequest, { type: "tools" }>, "requestId">;
 function rpc(request: Rpc, lane: number): Promise<ConversationLoadResponse> {
   if (pending.size >= 128) return Promise.reject(new Error("Conversation loader queue is full"));
@@ -140,6 +141,12 @@ export async function loadInstructionsOffThread(id: string, path = sqliteConvers
   const response = await rpc({ type: "instructions", id, path }, chooseLane(keyFor(path, id)));
   if (!("instructions" in response)) throw new Error("Invalid conversation instructions response");
   return response.instructions;
+}
+/** What the store's method answers. The rows of a chat not used lately come from disk, one wait each. */
+export async function askStoreOffThread<Q extends StoreQuestion>(question: Q, args: Parameters<SqliteConversationStore[Q]>, path = sqliteConversationStorePath()): Promise<ReturnType<SqliteConversationStore[Q]>> {
+  const response = await rpc({ type: "ask", question, args, path }, chooseLane(keyFor(path, args[0])));
+  if (!("answer" in response)) throw new Error("Invalid conversation loader response");
+  return response.answer as ReturnType<SqliteConversationStore[Q]>;
 }
 export async function loadToolOutputsOffThread(id: string, toolCallIds?: readonly string[], path = sqliteConversationStorePath()) {
   const response = await rpc({ type: "tools", id, toolCallIds, path }, chooseLane(keyFor(path, id)));

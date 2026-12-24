@@ -23,9 +23,10 @@
  */
 
 import { runCommand } from "../../commands";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
 import { externalToolsDir, runtimeDir } from "@exocortex/shared/paths";
+import { flushDiskSync, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import type { ApiCreditGrantLeft } from "../../messages";
 import { apiKeyDailySpendUsd } from "../openai/api-key-usage";
@@ -147,6 +148,7 @@ function load(): SyncFile {
   if (file) return file;
   file = { orgs: {}, tabs: {} };
   try {
+    flushDiskSync(stateFile());
     const parsed = JSON.parse(readFileSync(stateFile(), "utf-8")) as Partial<SyncFile>;
     for (const [org, entry] of Object.entries(record(parsed.orgs) ?? {})) if (ORG_RE.test(org) && record(entry)) file.orgs[org] = entry as OrgState;
     for (const [context, tab] of Object.entries(record(parsed.tabs) ?? {})) if (typeof tab === "number") file.tabs[context] = tab;
@@ -157,15 +159,10 @@ function load(): SyncFile {
 }
 
 function save(): void {
-  try {
-    const path = stateFile();
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(load()));
-    renameSync(tmp, path);
-  } catch (error) {
-    log("warn", `anthropic: saving the API-credit sync state failed: ${error instanceof Error ? error.message : error}`);
-  }
+  const state = load();
+  writeFileSoon(stateFile(), () => JSON.stringify(state), {
+    onError: error => log("warn", `anthropic: saving the API-credit sync state failed: ${error instanceof Error ? error.message : error}`),
+  });
 }
 
 function orgState(org: string): OrgState {

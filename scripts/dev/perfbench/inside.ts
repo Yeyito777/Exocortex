@@ -178,18 +178,19 @@ if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]
     put(`open ${kind} · ${pass}, with older page ms`, back);
   }
 }
+/** The database's pages are not in memory: the usual case on one many times larger. */
+const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
+const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
+const forget = () => symbols.posix_fadvise(file, 0, 0, DONTNEED);
 if (want("cold")) {
-  // The chat's pages are not in memory: the usual case on a database many times larger.
-  const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
-  const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
   const t: number[] = [], back: number[] = [];
   await stall("open cold", async () => {
     for (let pass = 0; pass < 3; pass++) for (const convId of [...big, ...typical.slice(0, 15)]) {
-      symbols.posix_fadvise(file, 0, 0, DONTNEED);
+      forget();
       const { ms, event } = await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded");
       t.push(ms);
       if (event.hasOlderHistory) {
-        symbols.posix_fadvise(file, 0, 0, DONTNEED);
+        forget();
         back.push((await client.ask({ type: "load_conversation_history", convId, requestSource: "viewport", turns: 15, folded: true, viewport, beforeEntryIndex: event.historyStartIndex, beforeBlockIndex: event.historyStartBlockIndex ?? 0 }, "conversation_history_loaded")).ms);
       }
       client.send({ type: "unsubscribe", convId });
@@ -232,6 +233,33 @@ if (want("edit")) {
     t.clone!.push((await client.ask({ type: "clone_conversation", convId }, "conversation_restored")).ms);
   }
   for (const [key, values] of Object.entries(t)) put(`edit · ${key} ms`, values);
+}
+if (want("move")) {
+  // Ten programs that asked for one thing (llm_complete) and wait, while the owner sorts the sidebar.
+  const programs = await Promise.all(Array.from({ length: 10 }, () => Client.open(false)));
+  let received = 0;
+  for (const program of programs) program.socket.on("data", chunk => { received += chunk.length; });
+  const t: number[] = [], main = `/task/${daemon!.pid}`, c0 = cpu(main);
+  for (const convId of typical.slice(0, 20)) {
+    const patched = client.wait(e => e.type === "sidebar_state_patched"), s = performance.now();
+    client.send({ type: "pin_conversation", convId, pinned: true });
+    t.push((await patched).at - s);
+    await Bun.sleep(50);
+  }
+  put("move in the sidebar · shown ms", t); put("move in the sidebar · main-thread CPU ms each", [(cpu(main) - c0) / t.length]);
+  put("move in the sidebar · KB to each waiting program", [received / 1024 / programs.length / t.length]);
+  for (const program of programs) program.socket.destroy();
+}
+if (want("queue")) {
+  const t: number[] = [];
+  await stall("queue into a cold chat", async () => {
+    for (const convId of [...typical, ...big]) {
+      forget();
+      const queueId = `bench-${seq++}`;
+      t.push((await client.ask({ type: "queue_message", convId, queueId, createdAt: Date.now(), text: "bench", timing: "message-end", source: "global-idle", waitTarget: { type: "delay", delayMs: 3_600_000, label: "1h" } }, "ack")).ms);
+    }
+  });
+  put("queue into a cold chat · ms", t);
 }
 const turn = async (c: Client, convId: string) => {
   const delta: number[] = [];
@@ -295,7 +323,17 @@ if (want("watch")) {
   }
   await done;
   put("working chat · open ms", t);
-  rounds = 8; tokensPerS = 200;
+  // The chats of agents at work, kept current for a client that looks at none of them.
+  const agents = await Promise.all(Array.from({ length: 8 }, () => Client.open())), chats = await Promise.all(agents.map(fresh));
+  let pushes = 0;
+  rounds = 0; await Promise.all(agents.map((agent, i) => turn(agent, chats[i]!)));
+  other.listener = event => { if (event.type === "history_push" && event.loaded) pushes++; };
+  for (const convId of chats) await other.ask({ type: "load_conversation", convId, turns: 15, viewport, peek: true, watch: true, initialBackfill: { reqId: `bench_page_${++seq}`, turns: 10 } }, "conversation_loaded");
+  rounds = 60; tokensPerS = 200;
+  const from = performance.now();
+  await stall("8 watched agents", () => Promise.all(agents.map((agent, i) => turn(agent, chats[i]!))));
+  put("8 watched agents · updated pages per s", [pushes / (performance.now() - from) * 1000]);
+  rounds = 8;
 }
 if (want("faults")) {
   // Pages the daemon asks the kernel for: when memory is short, the main thread frees some first, by writing to disk.

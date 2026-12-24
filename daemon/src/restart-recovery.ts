@@ -27,6 +27,7 @@ import {
   completedSubagentOutcomeFromHistory,
   getSubagentNotificationRuntime,
   hasSubagentTaskStarted,
+  type SubagentProgress,
   listPendingSubagentNotifications,
   settlePendingSubagentNotifications,
 } from "./subagent-notifications";
@@ -180,8 +181,11 @@ function buildRecoveryCallbacks(server: DaemonServer, convId: string) {
   };
 }
 
-/** `alsoReplay`: conversations to replay even if no stream was recorded as interrupted. */
-export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: readonly string[] = []): string[] {
+/**
+ * `alsoReplay`: conversations to replay even if no stream was recorded as interrupted.
+ * `progress`: what readSubagentProgress found; what it lacks is read here.
+ */
+export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: readonly string[] = [], progress: SubagentProgress = new Map()): string[] {
   let convIds: string[];
   try {
     convIds = readInterruptedStreamIds();
@@ -202,7 +206,8 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   const completedBeforeSettlement = new Set<string>();
   const runningNotifications = persistedRunningNotifications.filter((record) => {
     if (sleepingChildren.has(record.childConvId)) return true;
-    const completedOutcome = completedSubagentOutcomeFromHistory(record);
+    const known = progress.get(record.id);
+    const completedOutcome = known ? known.outcome : completedSubagentOutcomeFromHistory(record);
     if (!completedOutcome) return true;
     settlePendingSubagentNotifications(record.childConvId, completedOutcome);
     completedBeforeSettlement.add(record.childConvId);
@@ -284,7 +289,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     const callbacks = buildRecoveryCallbacks(server, convId);
     const pendingNotification = runningNotifications.find((record) => record.childConvId === convId);
     if (pendingNotification) {
-      const taskAlreadyStarted = hasSubagentTaskStarted(pendingNotification);
+      const taskAlreadyStarted = progress.get(pendingNotification.id)?.started || hasSubagentTaskStarted(pendingNotification);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
       const turn = taskAlreadyStarted
         ? orchestrateReplayConversation(

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { createInitialState, type RenderState } from "./state";
 import {
   beginOlderHistoryLoad,
+  copyBackfillTurns,
+  INITIAL_BUFFER_ADDITIONAL_TURNS,
   MAX_HISTORY_REQUEST_TURNS,
   olderHistoryDue,
   openingHistoryTurns,
@@ -267,4 +269,17 @@ describe("conversation history pagination", () => {
     expect(renderQuietly(state)).toBe(true);
   });
 
+});
+
+test("reopening a chat asks for the pages its kept copy has, unless the copy is replaced anyway", () => {
+  const state = createInitialState();
+  const one = {}, both = { backfill: {} };
+  expect(copyBackfillTurns(state, "c", one, true)).toBe(0);
+  expect(copyBackfillTurns(state, "c", both, true)).toBe(INITIAL_BUFFER_ADDITIONAL_TURNS);
+  expect(copyBackfillTurns(state, "c", both, false)).toBeUndefined();
+  expect(copyBackfillTurns(state, "c", null, true)).toBeUndefined();
+  state.conversationScroll.positions.set("c", 1);
+  expect(copyBackfillTurns(state, "c", one, true)).toBe(0);
+  state.conversationScroll.positions.set("c", 0.4);
+  expect(copyBackfillTurns(state, "c", one, true)).toBeUndefined();
 });

@@ -187,8 +187,8 @@ export function checkAppToolsForModel(spec: AppCreateSpec, provider: ProviderId,
   }
 }
 
-/** Record a new app conversation, before it is created. Returns its record. */
-export function registerAppCreate(convId: string, spec: AppCreateSpec, now = Date.now()): AppConversationRecord {
+/** Record a new app conversation, before it is created. Resolves with its record once that is stored. */
+export async function registerAppCreate(convId: string, spec: AppCreateSpec, now = Date.now()): Promise<AppConversationRecord> {
   const record: AppConversationRecord = {
     convId,
     app: spec.app,
@@ -204,7 +204,7 @@ export function registerAppCreate(convId: string, spec: AppCreateSpec, now = Dat
     ...(spec.route ? { route: spec.route } : {}),
     ...(spec.sandbox ? { sandbox: spec.sandbox } : {}),
   };
-  registerAppConversation(record);
+  await registerAppConversation(record);
   return record;
 }
 
@@ -670,7 +670,7 @@ export function announceAppConversation(convId: string, creator: ConnectedClient
 }
 
 /** attach_app_conversation: become the owner, optionally replacing the app tools and route; or just follow it (join). */
-export function attachAppConversation(client: ConnectedClient, cmd: AttachAppConversationCommand): void {
+export async function attachAppConversation(client: ConnectedClient, cmd: AttachAppConversationCommand): Promise<void> {
   const record = getAppRecord(cmd.convId);
   const fail = (message: string) => server?.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message });
   if (!record || !convStore.hasConversation(cmd.convId)) return void fail(`App conversation ${cmd.convId} not found`);
@@ -702,8 +702,12 @@ export function attachAppConversation(client: ConnectedClient, cmd: AttachAppCon
   } catch (error) {
     return void fail(error instanceof Error ? error.message : String(error));
   }
-  if (tools) setAppTools(cmd.convId, tools);
-  if (cmd.route !== undefined) setAppRoute(cmd.convId, route);
+  if (tools || cmd.route !== undefined) {
+    await Promise.all([tools && setAppTools(cmd.convId, tools), cmd.route !== undefined && setAppRoute(cmd.convId, route)]);
+    // Ended meanwhile, or its client left.
+    if (getAppRecord(cmd.convId) !== record) return void fail(`App conversation ${cmd.convId} not found`);
+    if (client.socket.destroyed) return;
+  }
   touchAppConversation(cmd.convId);
   setAppConversationOwner(cmd.convId, client);
   server?.sendTo(client, {
@@ -949,7 +953,7 @@ function restoreHandedOff(): Set<string> {
     const { record, conversation, account } = handed;
     if (record?.lifetime !== "ephemeral" || conversation?.id !== record.convId || convStore.hasConversation(record.convId)) continue;
     try {
-      registerAppConversation(record);
+      void registerAppConversation(record);
       convStore.adoptEphemeralConversation(handed);
     } catch (error) {
       removeAppConversationRecord(record.convId);

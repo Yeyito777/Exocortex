@@ -44,6 +44,11 @@ const observers = new Set<() => void>();
 const deliverySuspended = new Set<string>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
+/** Entries whose prompt this daemon stored, by ID. */
+const delivered = new Set<string>();
+const startedAt = Date.now();
+/** Clients stamp entries with their own clock. */
+const CLOCK_MARGIN_MS = 10 * 60_000, AHEAD_MS = 60_000;
 let persistenceFailureForTest: Error | null = null;
 
 function publicEntry(entry: QueuedMessage): QueuedMessageInfo {
@@ -318,6 +323,22 @@ export function removeQueuedMessagesById(ids: Iterable<string>): number {
   const removed = before - messages.filter(entry => !remove.has(entry.id)).length;
   if (removed > 0) mutateAndCommit(() => { messages = messages.filter(entry => !remove.has(entry.id)); });
   return removed;
+}
+
+/** These entries' prompts are stored in their conversations. */
+export function removeDeliveredMessages(ids: readonly string[]): void {
+  for (const id of ids) delivered.add(id);
+  removeQueuedMessagesById(ids);
+}
+
+/**
+ * Whether an entry a client sends (again?) was delivered before. Undefined when
+ * only its conversation knows: it was made before this daemon started, or its
+ * time, by which that is told, is missing or wrong.
+ */
+export function queuedMessageDelivered(id: string, createdAt: number | undefined): boolean | undefined {
+  if (delivered.has(id)) return true;
+  return typeof createdAt === "number" && createdAt > startedAt + CLOCK_MARGIN_MS && createdAt < Date.now() + AHEAD_MS ? false : undefined;
 }
 
 /** Force the current in-memory queue snapshot to the durable queue file. */

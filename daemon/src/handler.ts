@@ -299,6 +299,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     backfillCursors?: string;
     live: LiveBlocksBase | null;
     liveKey: string | null;
+    /** The client has just left it: the next update goes out even when nothing changed. */
+    left?: boolean;
+    /** An update of it is queued behind other page reads. */
+    waitsForPage?: boolean;
   }
   /** What a copy's live part shows besides token counts (`described` its blocks): an update goes out when it changes. */
   const liveKeyOf = (live: AIMessagePayload | null, described: LiveBlocksBase | null): string | null => live
@@ -1342,14 +1346,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     if (cmd.turns === undefined ? !client.capabilities?.has("history-pagination") : !isValidHistoryTurns(cmd.turns)) return null;
     if (cmd.viewport !== undefined && !isValidHistoryViewport(cmd.viewport)) return null;
-    const { turns, options } = openingWindow(client, convId, cmd.turns, cmd.viewport);
-    const backfill = isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill : undefined;
+    return readNewestPages(client, convId, cmd.turns, cmd.viewport, isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill.turns : undefined);
+  };
+  const readNewestPages = (client: ConnectedClient, convId: string, turns: number | undefined, viewport: HistoryViewport | undefined, backfillTurns: number | undefined, attempts?: number): Promise<PageRead | null> => {
+    const newest = openingWindow(client, convId, turns, viewport);
     return convStore.readPagesAhead({
       id: convId,
-      first: pageRequest(turns, undefined, options),
-      ...(backfill ? { older: pageRequest(backfill.turns, undefined,
-        olderWindow(client, convId, cmd.viewport?.folded === true, { chatViewport: cmd.viewport })) } : {}),
-    });
+      first: pageRequest(newest.turns, undefined, newest.options),
+      ...(backfillTurns ? { older: pageRequest(backfillTurns, undefined,
+        olderWindow(client, convId, viewport?.folded === true, { chatViewport: viewport })) } : {}),
+    }, attempts);
   };
   const isValidHistoryTurns = (turns: number) => Number.isSafeInteger(turns) && turns >= 1 && turns <= MAX_HISTORY_REQUEST_TURNS;
   const isValidHistoryPageRequest = ({ beforeEntryIndex, beforeBlockIndex = 0, turns }: LoadConversationHistoryCommand) =>
@@ -1639,17 +1645,49 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       for (const convId of dirty) {
         const record = records.get(convId);
         // An open conversation's events follow it; leaving it marks it again.
-        if (record && !client.subscriptions?.has(convId)) job("history_push page", () => pushCopyUpdate(client, records, convId, record));
+        if (record && !client.subscriptions?.has(convId)) pushCopyUpdate(client, records, convId, record);
       }
     }
   }
 
+  /** The pages of watched copies are read one after another: an open waits for one of them at most. */
+  let copyReads = Promise.resolve();
+
   /**
-   * Bring one watched copy up to date: a changed page against the last one
-   * sent, the live blocks against theirs. With `confirm`, an unchanged copy
-   * is confirmed current too (the client just left it, so it followed events).
+   * Bring one watched copy up to date: now when its page is the same, else
+   * once a save under way is stored and the page reader has the new one. A
+   * chat that changes meanwhile is pushed once, as it is by then.
    */
-  function pushCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord, confirm = false): void {
+  function pushCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord): void {
+    if (!convStore.getSummary(convId) || isHiddenConversation(convId) || convStore.getHistoryRev(convId) === record.rev) {
+      return sendCopyUpdate(client, records, convId, record);
+    }
+    if (record.waitsForPage) return;
+    record.waitsForPage = true;
+    // Opened again, an open's events follow it, and leaving it marks it again.
+    const gone = () => client.socket?.destroyed || records.get(convId) !== record || client.subscriptions?.has(convId);
+    const update = async () => {
+      record.waitsForPage = false;
+      if (gone()) return;
+      const { turns, viewport, backfillTurns } = record.request;
+      const read = convStore.saving(convId) ? undefined : await readNewestPages(client, convId, turns, viewport, backfillTurns, 1);
+      const older = await read?.stored?.older ?? null;
+      if (gone()) return;
+      if (read === undefined || (read && (convStore.saving(convId) || !(read.failed || convStore.isCurrentRead(convId, read))))) return markHistoryPushDirty(convId);
+      job("history_push page", () => sendCopyUpdate(client, records, convId, record, read, older));
+    };
+    // The save is waited for outside the queue: a slow one holds up no other chat's update.
+    void convStore.saved(convId).catch(() => {}).then(() => {
+      copyReads = copyReads.then(update).catch(error => log("warn", `handler: updating a client's copy of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`));
+    });
+  }
+
+  /**
+   * Send what changed: the page against the last one sent, the live blocks
+   * against theirs. A copy the client has just left is confirmed current too
+   * when nothing did (it followed events until then).
+   */
+  function sendCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord, read: PageRead | null = null, older: PageAnswer | null = null): void {
     const unwatch = () => {
       records.delete(convId);
       server.sendTo(client, { type: "history_push", convId, unwatched: true });
@@ -1661,7 +1699,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const rev = convStore.getHistoryRev(convId);
     if (rev !== record.rev) {
       const { turns, viewport, backfillTurns } = record.request;
-      const built = sendCompactConversationLoaded(client, convId, undefined, turns, undefined, undefined, viewport, backfillTurns ? "push" : undefined, { build: true });
+      const built = sendCompactConversationLoaded(client, convId, undefined, turns, undefined, undefined, viewport, backfillTurns ? "push" : undefined, { build: true, read });
       if (!built) return unwatch();
       const { pendingAI, initialBackfillReqId: _backfill, ...page } = built.full;
       push.loaded = encodePagePush(page, record.page);
@@ -1669,7 +1707,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // The backfill from the same snapshot, as an open would follow it with.
       const backfill = backfillTurns && built.olderCursor
         ? sendCompactConversationHistory(client, convId, built.olderCursor.beforeEntryIndex, built.olderCursor.beforeBlockIndex,
-          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport })
+          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport, ...(older ? { older: { answer: older, rev } } : {}) })
         : null;
       if (backfill) {
         const next = pageBase(backfill.entries);
@@ -1697,7 +1735,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       record.live = described;
       record.liveKey = liveKey;
     }
-    if (!confirm && !push.loaded && push.live === undefined) return;
+    if (!record.left && !push.loaded && push.live === undefined) return;
+    record.left = false;
     record.previous = previous;
     push.copySeq = record.seq = nextCopySeq++;
     server.sendTo(client, push);
@@ -2132,6 +2171,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   ]);
   /** A turn that is storing this entry has taken it, and removes it from the queue once it has. One just added may still be on its way in. */
   const queueEntryTaken = async (queueId: string | undefined) => {
+    const joining = queueId && joiningQueue.get(queueId);
+    if (joining) await startingConversationCommands.get(joining);
     const arriving = queueId && convStore.queuedMessageSettled(queueId);
     if (arriving) await arriving;
     const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
@@ -2144,6 +2185,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const startingConversationCommands = new Map<string, Promise<void>>();
   /** Per client, the opens and older pages asked for that are not answered yet. */
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
+  /** The queue entries of those commands, with their conversations: not in the queue yet. */
+  const joiningQueue = new Map<string, string>();
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
     if (holdAppCommandUntilReady(client, cmd.type, () => { void handleCommand(client, cmd); })) return;
@@ -2155,6 +2198,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
+    // Only a chat's old prompts say whether an entry from before this daemon was delivered.
+    const queueId = cmd.type === "queue_message" && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
+    const lookup = queueId !== "" && !convStore.getQueuedMessageById(queueId)
+      && convStore.queuedMessageDelivered(queueId, (cmd as { createdAt?: number }).createdAt) === undefined;
+    let deliveredBefore = false;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
@@ -2168,12 +2216,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       answered = () => { underWay.delete(promise); resolve(); };
     }
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms || readsPages || waitsForSave())) {
+    if (convId !== null && (earlier || warms || lookup || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       void started.then(() => {
         if (startingConversationCommands.get(convId) === started) startingConversationCommands.delete(convId);
       });
+      if (queueId) joiningQueue.set(queueId, convId);
     }
     try {
       if (earlier) await earlier;
@@ -2184,6 +2233,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
         await convStore.getAsync(convId);
+      } else if (cmd.type === "queue_message" && lookup) {
+        deliveredBefore = await convStore.askOffThread("hasMessageMetadata", cmd.convId, { queueEntryId: queueId },
+          Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {});
       }
       if (cmd.type === "trim_conversation" || cmd.type === "set_system_instructions") {
         if (convStore.isStreaming(cmd.convId)) {
@@ -2212,6 +2264,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     } finally {
       // Waiters resume in a microtask, after this command's synchronous body.
       if (!read?.stored?.older) markStarted?.();
+      if (queueId) joiningQueue.delete(queueId);
     }
     try { switch (cmd.type) {
 
@@ -2531,7 +2584,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         if (cmd.convId && (!isSafeClientConversationId(cmd.convId)
             || convStore.hasConversation(cmd.convId)
-            || convStore.hasDeletedConversation(cmd.convId))) {
+            || convStore.hasDeletedConversation(cmd.convId)
+            // Its app record is being stored: the conversation follows.
+            || isAppConversation(cmd.convId))) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid or duplicate client-supplied conversation id" });
           break;
         }
@@ -2622,6 +2677,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        if (appSpec) {
+          try { await registerAppCreate(id, appSpec); } catch (error) {
+            abandonAppCreate(id);
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
+            break;
+          }
+        }
         const title = cmd.title ?? (initialMessage || goalObjective || titleContext ? PENDING_TITLE : undefined);
         const previousSubagentSidebarState = cmd.subagent || appSpec?.lifetime === "saved" ? convStore.listSidebarState() : null;
         const subagentFolder = cmd.subagent
@@ -2635,8 +2697,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (appSpec) {
           try {
             if (appSpec.lifetime === "saved") appFolderId = ensureAppFolder(appSpec.app);
-            registerAppCreate(id, appSpec);
           } catch (error) {
+            abandonAppCreate(id);
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
             break;
           }
@@ -2675,7 +2737,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             abandonAppCreate(id);
             throw error;
           }
-          setAppConversationOwner(id, client);
+          // It may have left while the record was stored.
+          if (!client.socket.destroyed) setAppConversationOwner(id, client);
         } else {
           convStore.create(id, provider, model, title, effort, fastMode, folderId);
         }
@@ -2860,7 +2923,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Its copy, followed by events while open, is brought up to date (or confirmed) now and kept current from here.
         const records = copyRecords.get(client);
         const record = records?.get(cmd.convId);
-        if (records && record) pushCopyUpdate(client, records, cmd.convId, record, true);
+        if (records && record) {
+          record.left = true;
+          pushCopyUpdate(client, records, cmd.convId, record);
+        }
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, convId: cmd.convId });
         break;
       }
@@ -3911,7 +3977,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (queueId && convStore.hasMessageMetadata(cmd.convId, { queueEntryId: queueId }, Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {})) {
+        if (queueId && (convStore.queuedMessageDelivered(queueId, cmd.createdAt) ?? deliveredBefore)) {
           // The daemon may have accepted and removed this entry before the
           // caller observed its acknowledgement. Durable history deduplicates
           // that replay as well as queue-file crash recovery.
@@ -5069,7 +5135,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // ── App API (docs/app-api.md) ─────────────────────────────────
 
       case "attach_app_conversation": {
-        attachAppConversation(client, cmd);
+        await attachAppConversation(client, cmd);
         break;
       }
 
@@ -5111,7 +5177,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             break;
           }
           // Answered on this reqId: an error ends the run's request, a success is ignored by clients.
-          attachAppConversation(client, { type: "attach_app_conversation", reqId: cmd.reqId, convId: id });
+          await attachAppConversation(client, { type: "attach_app_conversation", reqId: cmd.reqId, convId: id });
           if (appConversationOwner(id) !== client) break;
           await handleCommand(client, {
             type: "send_message", reqId: cmd.reqId, convId: id, text: cmd.prompt, startedAt,

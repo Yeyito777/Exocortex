@@ -161,6 +161,8 @@ try {
   });
   expectType(await client!.request({ type: "rename_conversation", convId: id, title: "IPC persisted rename" }), "ack");
   expectType(await client!.request({ type: "mark_conversation", convId: id, marked: true }, "conversation_marked"), "conversation_marked");
+  // Only a client that has the list is told how it changes.
+  expectType(await client!.request({ type: "list_conversations" }), "conversations_list");
   expectType(await client!.request({ type: "pin_conversation", convId: id, pinned: true }, "conversation_moved"), "conversation_moved");
   // Exact owned-instance restart protocol, not a service/main-daemon restart.
   expectType(await client!.request({ type: "restart_daemon" }), "ack");

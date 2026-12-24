@@ -1,10 +1,10 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonServer, broadcastUsageUpdate, type ConnectedClient } from "./server";
-import type { Command, HistoryUpdatedEvent } from "./protocol";
+import type { Command, HistoryUpdatedEvent, TokenStatsSnapshot } from "./protocol";
 import { LineSplitter } from "./line-splitter";
 
 function client(): ConnectedClient {
@@ -173,11 +173,45 @@ describe("daemon command handler failures", () => {
   });
 });
 
+test("a client that never asked for the state gets no updates of it; one that did gets them as before", () => {
+  const server = new DaemonServer("unused", () => {});
+  function connected(id: string, ...capabilities: Array<"sidebar-state-patch" | "sidebar-reorder-delta">) {
+    const connection = client(), received: string[] = [];
+    for (const capability of capabilities) connection.capabilities.add(capability);
+    connection.socket = { write: (line: string) => received.push(JSON.parse(line).type) } as unknown as Socket;
+    (server as any).clients.set(id, connection);
+    return { connection, received };
+  }
+  const program = connected("a"), listed = connected("b"), tui = connected("c", "sidebar-state-patch", "sidebar-reorder-delta");
+  for (const { connection, received } of [listed, tui]) {
+    server.sendTo(connection, { type: "conversations_list", conversations: [], folders: [] });
+    received.length = 0;
+  }
+  const whole = mock(() => ({ type: "conversation_moved" as const, conversations: [], folders: [] }));
+  const renew = () => {
+    server.broadcastSidebarStatePatched({ type: "sidebar_state_patched", folders: [] }, whole);
+    server.broadcastSidebarItemsReordered({ type: "sidebar_items_reordered", updates: [] }, whole);
+    server.broadcastLegacyTokenStats(() => ({}) as TokenStatsSnapshot);
+    server.broadcast({ type: "queue_updated", messages: [] });
+    server.broadcast({ type: "conversation_deleted", convId: "one" });
+  };
+  renew();
+  // What concerns a single chat still reaches everyone: `exo` waits for such events.
+  expect(program.received).toEqual(["conversation_deleted"]);
+  expect(listed.received).toEqual(["conversation_moved", "conversation_moved", "token_stats", "queue_updated", "conversation_deleted"]);
+  expect(tui.received).toEqual(["sidebar_state_patched", "sidebar_items_reordered", "token_stats", "queue_updated", "conversation_deleted"]);
+  // With only such a program connected, the whole sidebar is not even put together.
+  whole.mockClear();
+  (server as any).clients.delete("b");
+  renew();
+  expect(whole).not.toHaveBeenCalled();
+});
+
 describe("token statistics fan-out", () => {
   function recordingClient(capabilities: string[] = []): ConnectedClient & { written: string[] } {
     const written: string[] = [];
     return {
-      id: "c", lines: new LineSplitter(), capabilities: new Set(capabilities as never[]), subscriptions: new Set(), written,
+      id: "c", lines: new LineSplitter(), capabilities: new Set(capabilities as never[]), subscriptions: new Set(), written, hasState: true,
       socket: { destroyed: false, write: (data: string) => { written.push(data); return true; } } as unknown as Socket,
     };
   }
@@ -222,7 +256,7 @@ describe("usage fan-out", () => {
   test("skips a broadcast identical to the provider's previous one", () => {
     const server = new DaemonServer("unused", () => {});
     const written: string[] = [];
-    const connection = { ...client(), socket: { destroyed: false, write: (data: string) => { written.push(data); return true; } } as unknown as Socket };
+    const connection = { ...client(), hasState: true, socket: { destroyed: false, write: (data: string) => { written.push(data); return true; } } as unknown as Socket };
     (server as any).clients = new Map([["a", connection]]);
     const usage = { fiveHour: { utilization: 10, resetsAt: 1 } } as never;
     broadcastUsageUpdate(server, "anthropic", usage);

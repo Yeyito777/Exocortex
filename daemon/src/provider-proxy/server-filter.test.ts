@@ -17,6 +17,7 @@ describe("/proxy link connections on the remote daemon", () => {
     const tui: string[] = [];
     const linkClient = client(true, link);
     const tuiClient = client(false, tui);
+    for (const each of [linkClient, tuiClient]) each.hasState = true;
     (server as unknown as { clients: Map<string, ConnectedClient> }).clients.set("a", linkClient).set("b", tuiClient);
     server.broadcast({ type: "token_stats", stats: null as never });
     server.sendToSubscribers("conv", { type: "streaming_started", convId: "conv" } as never);

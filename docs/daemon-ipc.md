@@ -325,7 +325,7 @@ breakdown: what is using the daemon's machine, grouped by owner
 `resources_breakdown` event at once (with the `reqId`; memory only, CPU null),
 one with CPU ~0.5 s later, then one every 2 s until `watch: false` or the
 client disconnects. It reads per-process figures only while some client
-watches. Groups are Exocortex conversations (the Claude Code relay's unit or
+watches, in the command worker (`daemon/src/linux-processes.ts`). Groups are Exocortex conversations (the Claude Code relay's unit or
 process tree and the shell commands their tools run, named by title), the
 daemon itself, systemd units (a dwm-cli nested X environment's units as one),
 macOS app bundles, or process names; CPU is a share of the whole machine, so

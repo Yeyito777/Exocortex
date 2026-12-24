@@ -79,6 +79,18 @@ export function openingBackfillTurns(state: RenderState, convId: string): number
   return 0;
 }
 
+/**
+ * The same when a kept copy is shown meanwhile: the pages the copy has, as with
+ * another number of them the answer replaces it. (A place kept as a percentage
+ * is one of both pages.) Undefined, the usual choice, for a remote copy known
+ * to be old: it is replaced anyway, and the link carries no page nobody asked for.
+ */
+export function copyBackfillTurns(state: RenderState, convId: string, copy: { backfill?: unknown } | null, copyMayStay: boolean): number | undefined {
+  const position = state.conversationScroll.positions.get(convId);
+  if (!copy || !copyMayStay || (typeof position === "number" && position !== 1)) return undefined;
+  return copy.backfill ? INITIAL_BUFFER_ADDITIONAL_TURNS : 0;
+}
+
 /** Use the painted rows to catch short pages, even on older daemons. */
 export function needsOpeningBackfill(state: RenderState, pushed: boolean, restoring: boolean): boolean {
   return pushed || restoring || !state.convId || !opensAsChat(state, state.convId) || olderHistoryDue(state);

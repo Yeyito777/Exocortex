@@ -31,6 +31,7 @@ import { createHandler } from "./handler";
 import { experimentalFeatures } from "./experimental";
 import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
+import { readSubagentProgress, type SubagentProgress } from "./subagent-notifications";
 import * as convStore from "./conversations";
 import { hasMessageMetadata, isSqliteConversationStore, readChatListAhead, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
@@ -462,6 +463,11 @@ async function startDaemon(): Promise<void> {
 
   // Before recovery, so goals whose time ran out while the daemon was down do not resume.
   scheduleActiveGoalTimeLimits(server);
+  // Reads an old prompt or two of every subagent at work: in the workers, during the next step.
+  const subagentProgress = readSubagentProgress().catch((err): SubagentProgress => {
+    log("error", `exocortexd: reading the subagents' progress failed: ${formatFatal(err)}`);
+    return new Map();
+  });
   // Claude Code processes a previous daemon left running; replaying a
   // conversation whose process is mid-turn shows the rest of that turn.
   const adoptedClaudeCodeTurns = await adoptClaudeCodeProcesses((convId) => convStore.hasConversation(convId)).catch((err) => {
@@ -469,8 +475,10 @@ async function startDaemon(): Promise<void> {
     return [];
   });
   profileMark("claude_code_processes_adopted", { runningTurns: adoptedClaudeCodeTurns.length });
+  const progress = await subagentProgress;
+  profileMark("subagent_progress_read", { count: progress.size });
   const requestedRestart = prepareRequestedRestartBoot();
-  const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit]));
+  const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit], progress));
   if (recoveredStreams.length > 0) {
     console.log(`  replay: scheduled ${recoveredStreams.length} interrupted conversation(s): ${recoveredStreams.join(", ")}`);
     profileMark("interrupted_streams_recovered", { count: recoveredStreams.length });

@@ -450,6 +450,11 @@ export interface UnsubscribeCommand {
   convId: string;
 }
 
+/**
+ * Like the bootstrap ping, it also makes this client one that is told how that
+ * state goes on: the list, the queue, tools, usage and the like. A client that
+ * asked for neither gets only its answers and what happens to conversations.
+ */
 export interface ListConversationsCommand {
   type: "list_conversations";
   reqId?: string;
