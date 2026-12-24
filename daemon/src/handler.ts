@@ -44,7 +44,7 @@ import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instruct
 import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } from "./delegation-models";
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
-import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type StoredMessage, type UserMessageAutomation } from "./messages";
+import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
@@ -197,6 +197,8 @@ export interface HandlerOptions extends HandlerLifecycle {
  */
 /** get_history_revisions answers at most this many conversations. */
 const MAX_HISTORY_REVISION_IDS = 512;
+/** Rows of the chat list made and sent at once: about 2 ms. */
+const CHAT_LIST_SLICE = 500;
 /** Copies a client keeps current with history_push: the most recently opened or peeked. */
 const MAX_WATCHED_COPIES = 16;
 /** Changes to watched copies within this window go out as one history_push each. */
@@ -638,13 +640,48 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     });
     return true;
   };
-  /** The sidebar bootstrap, reduced to changed rows when the client sent a digest. */
-  const conversationsListFor = (client: ConnectedClient, reqId?: string, state = convStore.listSidebarState()): Extract<Event, { type: "conversations_list" }> => {
+  /**
+   * A conversations_list of many rows, made and sent a slice at a time: the
+   * 8 MB of 20,000 chats at once hold everything else up for 60-180 ms. What
+   * changes meanwhile reaches the client after the list.
+   */
+  const sendConversationRows = (client: ConnectedClient, event: Omit<Extract<Event, { type: "conversations_list" }>, "conversations">, rows: Iterator<ConversationSummary>): void => {
+    // Behind another answer still being read, all of it takes its place in the queue now.
+    const length = client.sendingRead ? Infinity : CHAT_LIST_SLICE;
+    const take = () => {
+      const slice: ConversationSummary[] = [];
+      while (slice.length < length) {
+        const { value, done } = rows.next();
+        if (done) break;
+        slice.push(value);
+      }
+      return slice;
+    };
+    const conversations = job("send chat list", take);
+    if (conversations.length < length) { server.sendTo(client, { ...event, conversations }); return; }
+    void server.sendRead(client, { ...event, conversations }, "conversations", {
+      head: null,
+      inMemory: true,
+      async next() {
+        await new Promise(resolve => setImmediate(resolve));
+        return job("send chat list", () => {
+          const slice = take();
+          return slice.length > 0 ? Buffer.from(JSON.stringify(slice).slice(1, -1)) : null;
+        });
+      },
+      close() {},
+    });
+  };
+  /** The sidebar, reduced to changed rows when the client sent a digest. */
+  const sendConversationsList = (client: ConnectedClient, reqId?: string, state?: SidebarState): void => {
     const digest = client.sidebarDigest;
-    if (!digest) return { type: "conversations_list", reqId, ...state };
     client.sidebarDigest = undefined;
-    const delta = sidebarListDelta(state.conversations, state.folders, digest);
-    return { type: "conversations_list", reqId, ...(delta ?? state) };
+    if (digest) {
+      state ??= convStore.listSidebarState();
+      const delta = sidebarListDelta(state.conversations, state.folders, digest);
+      if (delta) { server.sendTo(client, { type: "conversations_list", reqId, ...delta }); return; }
+    }
+    sendConversationRows(client, { type: "conversations_list", reqId, folders: state?.folders ?? convStore.listFolders() }, state?.conversations.values() ?? convStore.summaryRows());
   };
   /**
    * The bootstrap's conversation list: with sidebar-incremental and a view, a
@@ -652,10 +689,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * changed since), worked out once the page is on its way; both come from one
    * snapshot, sent with nothing that changes the sidebar in between.
    */
-  const bootstrapConversationsLists = (client: ConnectedClient): [Extract<Event, { type: "conversations_list" }>, (() => Extract<Event, { type: "conversations_list" }>)?] => {
+  const bootstrapConversationsLists = (client: ConnectedClient): { firstPage?: Extract<Event, { type: "conversations_list" }>; sendRest: () => void } => {
     const view = client.sidebarView;
     client.sidebarView = undefined;
-    if (!view || !client.capabilities?.has("sidebar-incremental")) return [conversationsListFor(client)];
+    if (!view || !client.capabilities?.has("sidebar-incremental")) return { sendRest: () => sendConversationsList(client) };
     const state = convStore.listSidebarState();
     const { conversations, folders } = state;
     const first = new Set([
@@ -671,15 +708,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     const page = conversations.filter(conversation => first.has(conversation.id));
     const rest = conversations.filter(conversation => !first.has(conversation.id));
-    return [
-      {
+    return {
+      firstPage: {
         type: "conversations_list",
         conversations: page,
         folders,
         sidebarPartial: { remaining: rest.length, folderConversationCounts: sidebarFolderConversationCounts(conversations, folders) },
       },
-      () => client.sidebarDigest ? conversationsListFor(client, undefined, state) : { type: "conversations_list", conversations: rest, sidebarRest: true },
-    ];
+      sendRest: () => client.sidebarDigest
+        ? sendConversationsList(client, undefined, state)
+        : sendConversationRows(client, { type: "conversations_list", sidebarRest: true }, rest.values()),
+    };
   };
   const broadcastTokenStats = () => {
     server.broadcastLegacyTokenStats(getTokenStatsSnapshot);
@@ -2369,8 +2408,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         sendBootstrapScratchpads(client, client.sidebarView?.conversationIds ?? []);
         // An incremental first page is small and drawn together with the
         // conversation, so it leads; a whole list stays behind the small events.
-        const [conversationsList, restOfList] = bootstrapConversationsLists(client);
-        if (restOfList) server.sendTo(client, conversationsList);
+        const { firstPage, sendRest } = bootstrapConversationsLists(client);
+        if (firstPage) server.sendTo(client, firstPage);
         const externalStyles = getExternalToolStyles();
         server.sendTo(client, {
           type: "tools_available",
@@ -2395,13 +2434,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (updateStatus) server.sendTo(client, { type: "update_status", status: updateStatus });
         // The sidebar is the startup-critical payload. Token statistics can be
         // large and are independent, so never put them ahead of first paint.
-        if (!restOfList) server.sendTo(client, conversationsList);
+        if (!firstPage) sendRest();
         if (!client.capabilities?.has("token-stats-on-demand")) {
           void readOtherTokenStats().then(() => server.sendTo(client, { type: "token_stats", stats: getTokenStatsSnapshot() }));
         }
         server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
         server.sendTo(client, { type: "connectivity_status", ...connectivity.snapshot() });
-        if (restOfList) server.sendTo(client, restOfList());
+        if (firstPage) sendRest();
         for (const provider of getProviders()) {
           if (!hasConfiguredCredentials(provider.id)) continue;
           refreshUsage(provider.id, (usage) => broadcastUsage(provider.id, usage));
@@ -3740,7 +3779,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "list_conversations": {
         client.queueImages = undefined; // Also serves as a full queue resync.
-        server.sendTo(client, conversationsListFor(client, cmd.reqId));
+        sendConversationsList(client, cmd.reqId);
         server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
         break;
       }
