@@ -41,9 +41,8 @@ import {
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
-import { buildDisplayData } from "./display";
+import { buildDisplayData, type ToolSummarizerFn } from "./display";
 import type { DisplayEntry } from "./display";
-import { summarizeTool } from "./tools/registry";
 import type {
   ConversationBtwPersistenceState,
   ConversationIndexEntry,
@@ -77,6 +76,13 @@ import { sqliteConversationStorePath } from "./live-database";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 export { sqliteConversationStorePath } from "./live-database";
+
+/**
+ * Loaded when a display is first built. The registry brings in every tool and
+ * provider, 200 modules against this store's 34, and most workers that open the
+ * store never build a display: starting one took ten times as long for it.
+ */
+const summarizeTool: ToolSummarizerFn = (...args) => (require("./tools/registry") as typeof import("./tools/registry")).summarizeTool(...args);
 
 const SCHEMA_VERSION = 16;
 /** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
@@ -415,8 +421,8 @@ function sqlPlaceholders(count: number): string {
 
 /**
  * True when opening `path` for writing would neither migrate the schema nor run
- * the legacy import, so startup can skip the schema worker (whose module graph
- * alone costs ~200ms). Any doubt, including a missing file, answers false.
+ * the legacy import, so startup can skip the schema worker.
+ * Any doubt, including a missing file, answers false.
  */
 export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boolean): boolean {
   if (!existsSync(path)) return false;

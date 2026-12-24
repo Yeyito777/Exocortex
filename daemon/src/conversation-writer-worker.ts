@@ -10,6 +10,7 @@ const BUSY_MS = 30_000;
 /** Writes that share a commit. */
 const BATCH = 64;
 const IDLE_MS = 500;
+const TOOLS_AFTER_MS = 3_000;
 
 let store: SqliteConversationStore;
 let port: MessagePort;
@@ -102,6 +103,8 @@ globalThis.onmessage = ({ data }: MessageEvent<WriterRequest>) => {
     // On an older SQLite nobody else may checkpoint: between writes, then, or they wait for it.
     checkpointsItself = !checkpointsBesideWriters(store.sqliteVersion());
     if (checkpointsItself) store.setBackgroundCheckpoints(true);
+    // What the first save with a tool call needs; later, as the daemon waits for answers while it starts.
+    setTimeout(() => void import("./tools/registry"), TOOLS_AFTER_MS);
   } catch (error) {
     broken();
     throw error;
