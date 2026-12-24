@@ -1,8 +1,9 @@
 /** Turns of a long Claude chat that is in memory from a recent prompt on (load-start.ts), against the same turns with all of it loaded. */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { updateExocortexConfig } from "@exocortex/shared/config";
 import { REACTION_KIND, SENT_MESSAGE_KIND } from "@exocortex/shared/messages";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
+import { streamMessage } from "./api";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { prepareBtwRun } from "./btw/runner";
@@ -11,7 +12,10 @@ import { loadConversationOffThread } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateSendMessage } from "./orchestrator";
+import { setClaudeAuthProbeForTests } from "./providers/anthropic/auth-cache";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
+import { loadClaudeSdks } from "./providers/anthropic/sdk";
+import { closeAllClaudeCodeSessions } from "./providers/anthropic/session";
 import { sqliteConversationStorePath } from "./live-database";
 
 const MODEL = "claude-opus-5-6";
@@ -208,6 +212,143 @@ test("a session lost during a turn is replaced from the whole history", async ()
   expect(whole.map(message => message.content)).toEqual(expected.map(message => message.content));
   // The chat itself went on as it was.
   expect(isRecentPart(cached(id).messages)).toBe(true);
+}, 60_000);
+
+/**
+ * The real provider, with only the Claude Code process played: one asked to
+ * resume a session named in `gone` ends as Claude Code does without its file.
+ */
+async function withClaudeCode(gone: Set<string>, run: (starts: ClaudeStart[], answer: (messages: ApiMessage[], options: any, callbacks: any) => unknown) => Promise<void>) {
+  const starts: ClaudeStart[] = [], relay = process.env.EXOCORTEX_CLAUDE_RELAY;
+  const sdks = await loadClaudeSdks(), { claude } = sdks;
+  const query = ({ prompt, options }: { prompt: string | AsyncIterable<{ uuid?: string; message: { content: unknown } }>; options: any }) => {
+    const start: ClaudeStart = { resume: options.resume ?? null, resumeAt: options.resumeSessionAt ?? null, told: [] };
+    const session = `new-${starts.push(start)}`, closed = Promise.withResolvers<{ done: true; value: undefined }>();
+    async function* output() {
+      if (gone.has(options.resume)) {
+        options.stderr(`No conversation found with session ID: ${options.resume}\n`);
+        throw new Error("Claude Code process exited with code 1");
+      }
+      // A helper request, such as a summary, is one string.
+      const input = typeof prompt === "string" ? async function* () { yield { uuid: undefined, message: { content: prompt } }; }() : prompt[Symbol.asyncIterator]();
+      while (true) {
+        const next = await Promise.race([input.next(), closed.promise]);
+        if (next.done) return;
+        start.told.push(next.value.message.content);
+        const from = { session_id: options.resume ?? session, parent_tool_use_id: null };
+        yield { type: "system", subtype: "init", ...from };
+        yield { type: "assistant", uuid: `said-${starts.length}-${start.told.length}`, ...from, message: { content: [{ type: "text", text: "understood" }] } };
+        yield { type: "result", subtype: "success", is_error: false, stop_reason: "end_turn", ...from, user_message_uuid: next.value.uuid, user_message_uuids: [next.value.uuid] };
+      }
+    }
+    return Object.assign(output(), { close: () => closed.resolve({ done: true, value: undefined }), interrupt: async () => ({ still_queued: [] }) });
+  };
+  process.env.EXOCORTEX_CLAUDE_RELAY = "0";
+  setClaudeAuthProbeForTests(async () => ({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty" }));
+  sdks.claude = { ...claude, query: query as never };
+  try {
+    await run(starts, (messages, options, callbacks) => streamMessage("anthropic", messages, MODEL as never, callbacks, options));
+  } finally {
+    closeAllClaudeCodeSessions("test over");
+    sdks.claude = claude;
+    setClaudeAuthProbeForTests(null);
+    if (relay === undefined) delete process.env.EXOCORTEX_CLAUDE_RELAY; else process.env.EXOCORTEX_CLAUDE_RELAY = relay;
+  }
+}
+interface ClaudeStart { resume: string | null; resumeAt: string | null; told: unknown[] }
+/** What a process was told, without what differs between any two chats. */
+const told = (start: ClaudeStart, id: string) => JSON.stringify(start.told).replaceAll(id, "ID").replace(/\[msg:[^\]]+\]/g, "[msg]");
+
+test("the new session for a lost one is told exactly what a whole load would tell it", async () => {
+  const run = async (label: string, recent: boolean) => {
+    const id = await longChat(label);
+    wholeLoads(!recent);
+    let result!: { first: string; next: string; starts: unknown[] };
+    await withClaudeCode(new Set(["session"]), async (starts, answer) => {
+      const { asked, outcome } = await turn(id, "go on", answer);
+      expect(outcome.error).toBeUndefined();
+      expect(asked.map(({ recent }) => recent)).toEqual([recent]);
+      expect(starts).toHaveLength(2);
+      expect(starts[0]).toEqual({ resume: "session", resumeAt: expect.stringMatching(/^old-/), told: [] });
+      closeAllClaudeCodeSessions("the daemon restarts");
+      await evict();
+      expect((await turn(id, "and on", answer)).outcome.error).toBeUndefined();
+      result = { first: told(starts[1]!, id), next: told(starts[2]!, id), starts: starts.map(({ resume, resumeAt }) => ({ resume, resumeAt })) };
+    });
+    return { ...result, rows: stored(id).rows };
+  };
+  const whole = await run("lost-whole", false), short = await run("lost-short", true);
+  for (const text of ["first", "prompt 0", "answer 5", "go on"]) expect(short.first).toContain(text);
+  expect(short.first.split("a goal told once")).toHaveLength(2);
+  expect(short.first === whole.first).toBe(true);
+  // From then on the new session is the one resumed.
+  expect(short.starts.slice(1)).toEqual([{ resume: null, resumeAt: null }, { resume: "new-2", resumeAt: "said-2-1" }]);
+  expect(short.next).toContain("and on");
+  expect(short.next).not.toContain("go on");
+  expect(short.next).toBe(whole.next);
+  expect(short.starts).toEqual(whole.starts);
+  expect(short.rows).toEqual(whole.rows);
+}, 60_000);
+
+test("whether a lost session's chat still fits is asked of all of it, not of its recent part", async () => {
+  const id = await longChat("lost-long");
+  const conv = (await convStore.getFullAsync(id, "test"))!;
+  conv.messages[conv.messages.findIndex(message => message.content === "answer 5")]!.content = "a long answer ".repeat(650_000);
+  convStore.markDirty(id, "messages");
+  convStore.flush(id);
+  await evict();
+  await withClaudeCode(new Set(["session"]), async (starts, answer) => {
+    const { asked, outcome } = await turn(id, "go on", answer);
+    expect(outcome.error).toBeUndefined();
+    expect(asked[0]!.recent).toBe(true);
+    // The lost one, the summary of all that fits, and the session that goes on from it.
+    expect(starts.map(({ resume }) => resume)).toEqual(["session", null, null]);
+    expect(told(starts[2]!, id)).toContain("go on");
+    expect(told(starts[2]!, id)).not.toContain("a long answer");
+    expect(cached(id).activeContext).toBeDefined();
+  });
+}, 60_000);
+
+test("a lost session whose older messages cannot be read ends the turn with its own error, and nothing is lost", async () => {
+  const id = await longChat("lost-unreadable");
+  const before = persistence.load(id)!.messages.length, gone = new Set(["session"]);
+  await withClaudeCode(gone, async (starts, answer) => {
+    const reading = spyOn(convStore, "readOlderMessages").mockRejectedValue(new Error("the disk said no"));
+    try {
+      const { outcome } = await turn(id, "go on", answer);
+      expect(reading).toHaveBeenCalled();
+      expect(outcome.ok).toBe(false);
+      expect(outcome.error).toContain("exited with code 1");
+      expect(outcome.error).not.toContain("the disk said no");
+    } finally { reading.mockRestore(); }
+    // No session began with a part of the chat.
+    expect(starts.every(({ resume, told }) => resume === "session" && told.length === 0)).toBe(true);
+    await evict();
+    const { messages } = persistence.load(id)!;
+    expect(messages.length).toBeGreaterThan(before);
+    expect(messages.filter(isRealUserMessage).at(-1)!.content).toContain("go on");
+
+    // The next turn tries again, and the prompt without an answer is told too.
+    const tries = starts.length;
+    expect((await turn(id, "once more", answer)).outcome.error).toBeUndefined();
+    expect(starts.slice(tries).map(({ resume }) => resume)).toEqual(["session", null]);
+    for (const text of ["prompt 0", "go on", "once more"]) expect(told(starts.at(-1)!, id)).toContain(text);
+  });
+}, 60_000);
+
+test("a session that is there again after such an error is resumed where it was", async () => {
+  const id = await longChat("lost-back"), gone = new Set(["session"]);
+  await withClaudeCode(gone, async (starts, answer) => {
+    const reading = spyOn(convStore, "readOlderMessages").mockRejectedValue(new Error("the disk said no"));
+    try { expect((await turn(id, "go on", answer)).outcome.ok).toBe(false); } finally { reading.mockRestore(); }
+    gone.clear();
+    await evict();
+    expect((await turn(id, "once more", answer)).outcome.error).toBeUndefined();
+    expect(starts.at(-1)).toMatchObject({ resume: "session", resumeAt: starts[0]!.resumeAt });
+    const said = told(starts.at(-1)!, id);
+    for (const text of ["go on", "once more"]) expect(said).toContain(text);
+    expect(said).not.toContain("prompt 0");
+  });
 }, 60_000);
 
 test("a compaction, asked for or forced by a lost session, summarizes the whole chat", async () => {
