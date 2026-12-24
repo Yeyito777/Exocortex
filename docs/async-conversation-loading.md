@@ -29,7 +29,8 @@ changed it is stored; the copies' pages are read one after another, so an open
 waits for one of them at most. A chat that changes meanwhile is pushed once,
 as it is by then: a push never reads here because of that. Leaving a chat is
 acknowledged at once, its copy's update follows. `load_display_blocks` is read
-on the main thread.
+there too (`display-blocks.ts`): only what the answer holds, which ends where a
+stored part does, so that the next request reads none of it again.
 
 `history_updated` (the newest turns, at the end of a turn and when a sleep or
 instructions change what is stored; `sendNewestHistory`) goes only to a chat

@@ -52,7 +52,7 @@ const READS_ONE = new Set<string>([
   "has", "hasDeleted", "getSummary", "load", "loadRuntimeWindow", "runtimeCacheToken", "storedGeneration", "loadSystemInstructions",
   "loadPrefixHash", "hasMessageMetadata", "hasToolBlock", "hasUserTask", "completedTaskText", "findChatMessage",
   "displayMetadata", "displayEntryCountBeforeUser", "hasConversationUnwindReceipt", "loadToolOutputs",
-  "loadDisplayPage", "loadDisplayEntries", "exportConversation",
+  "loadDisplayPage", "readDisplayBlocks", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
 /** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first, or was waited for. */
@@ -62,7 +62,7 @@ const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "hasConversationUnwi
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "remove", "readPages", "ownSubagentTest",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "remove", "readPages", "ownSubagentTest", "displayBlocks",
 ]);
 
 /** A posted write that is not stored yet. */

@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import {
   renderAdaptiveUserMessageRows,
@@ -28,6 +29,19 @@ describe("rehydrated block render caching", () => {
   const styles: ExternalToolStyle[] = [];
   const paint = (block: Block, width = 80, expanded = false, errored = false) =>
     renderBlockCached(block, width, registry, styles, expanded, errored);
+
+  test("keeps a row as one string, not the pieces it was put together from", () => {
+    const strings = () => { Bun.gc(true); return heapStats().objectTypeCounts.string ?? 0; };
+    const before = strings();
+    const kept = Array.from({ length: 20 }, (_, block) => paint({
+      type: "thinking",
+      text: Array.from({ length: 50 }, (_, line) => `Row ${line} of file-${block}.ts with some words and more of them, so that it wraps at the width of this view`).join("\n"),
+    }));
+    const rows = kept.reduce((count, { lines }) => count + lines.length, 0);
+    expect(rows).toBeGreaterThan(1_500);
+    expect((strings() - before) / rows).toBeLessThan(2);
+    expect(kept).toHaveLength(20);
+  });
 
   test("streaming reuses only completed paragraphs and preserves copy and link metadata", () => {
     const block: Block = { type: "text", text: "" };

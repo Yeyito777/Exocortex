@@ -1,11 +1,12 @@
-/** Reads pages of chats for page-reads.ts. */
+/** Reads pages of chats, and hidden blocks of them, for page-reads.ts. */
 import type { PageWorkerRequest, PageWorkerResponse } from "./page-reads";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 
 let path: string;
 let store: SqliteConversationStore | undefined;
 
-const post = (response: PageWorkerResponse) => globalThis.postMessage(response);
+const post = (response: PageWorkerResponse, transfer: ArrayBuffer[] = []) => globalThis.postMessage(response, { transfer });
+const encoder = new TextEncoder();
 
 globalThis.onmessage = ({ data }: MessageEvent<PageWorkerRequest>) => {
   if (data.type === "start") {
@@ -16,6 +17,13 @@ globalThis.onmessage = ({ data }: MessageEvent<PageWorkerRequest>) => {
   }
   try {
     store ??= new SqliteConversationStore({ path, readonly: true, readAhead: true });
+    if (data.type === "blocks") {
+      const { ranges, truncated, revision, storedMessageCount } = store.readDisplayBlocks(data.id, data.request)
+        ?? { ranges: "", truncated: false, revision: null, storedMessageCount: null };
+      const bytes = encoder.encode(ranges);
+      post({ read: data.read, blocks: { ranges: bytes, truncated, revision, storedMessageCount } }, [bytes.buffer as ArrayBuffer]);
+      return;
+    }
     const older = store.readPages(data.request, first => post({ read: data.read, first }));
     if (older) post({ read: data.read, older });
   } catch (error) {

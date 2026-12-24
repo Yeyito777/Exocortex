@@ -129,7 +129,7 @@ import { currentCodexServer } from "./providers/openai/codex/server";
 import { StartupGate } from "./startup-gate";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
-import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
+import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
 import { randomUUID } from "crypto";
 import { openAllToolOutputs, openWholeDisplay, type StoredRead } from "./stored-reads";
@@ -4478,38 +4478,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid display block selection" });
           break;
         }
-        let entries;
+        let blocks;
         try {
-          entries = convStore.getDisplayEntries(cmd.convId, ranges, cmd.folded === true);
+          blocks = await convStore.loadDisplayBlocks(cmd.convId, { ranges, folded: cmd.folded === true, maxBytes: Math.min(cmd.maxBytes ?? DISPLAY_BLOCKS_RESPONSE_BYTES, DISPLAY_BLOCKS_RESPONSE_BYTES) });
         } catch (error) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Could not load display blocks: ${error instanceof Error ? error.message : String(error)}` });
           break;
         }
-        if (!entries) {
+        if (!blocks) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           break;
         }
-        // Ranges are answered in order until the response is this large; the client asks again for the rest.
-        const responseBytes = Math.min(cmd.maxBytes ?? DISPLAY_BLOCKS_RESPONSE_BYTES, DISPLAY_BLOCKS_RESPONSE_BYTES);
-        let bytes = 0;
-        let truncated = false;
-        const loaded: Array<{ entry: number; start: number; blocks: Block[] }> = [];
-        for (const range of ranges) {
-          const entry = entries.get(range.entry);
-          if (entry?.type !== "ai" || range.start >= entry.blocks.length) continue;
-          const blocks: Block[] = [];
-          for (let index = range.start; index < Math.min(range.end, entry.blocks.length); index++) {
-            const source = entry.blocks[index]!;
-            const block = cmd.folded === true ? foldedWorkBlock(source, range.entry, index) : source;
-            const blockBytes = JSON.stringify(block).length;
-            if (bytes > 0 && bytes + blockBytes > responseBytes) { truncated = true; break; }
-            bytes += blockBytes;
-            blocks.push(block);
-          }
-          if (blocks.length > 0) loaded.push({ entry: range.entry, start: range.start, blocks });
-          if (truncated) break;
-        }
-        server.sendTo(client, { type: "display_blocks_loaded", reqId: cmd.reqId, convId: cmd.convId, ranges: loaded, ...(truncated ? { truncated } : {}) });
+        server.sendWith(client, { type: "display_blocks_loaded", reqId: cmd.reqId, convId: cmd.convId, ranges: [], ...(blocks.truncated ? { truncated: true } : {}) }, "ranges", blocks.ranges);
         break;
       }
 

@@ -839,6 +839,34 @@ export function invalidateCommittedHistoryCache(state: RenderState): void {
   committedHistoryCaches.delete(state);
 }
 
+/** What the rows of every message depend on in the view a state shows. */
+function viewKey(state: RenderState, contentWidth: number): unknown[] {
+  const imageCell = inlineImageCellSize();
+  return [
+    state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatViewActive(state), state.showDiagnostics, state.toolRegistry,
+    state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
+    inlineImagesActive(), imageCell.width, imageCell.height,
+    // Metadata finish times follow /clock and read "yesterday"/dates relative to the local day.
+    localDayKey(Date.now()), state.clock, state.chatBubbles ?? DEFAULT_BUBBLE_SIDE,
+  ];
+}
+
+/** Tells the messages whose rows are kept from when `state` last showed `view`. */
+export function keptIn(state: RenderState, view: Partial<RenderState>, availableWidth: number): (message: Message) => boolean {
+  const key = viewKey({ ...state, ...view }, availableWidth - 4);
+  const kept = committedHistoryCaches.get(state)?.find(entry => key.every((value, i) => value === entry.key[i]));
+  if (!kept) return () => false;
+  const { sourceRefs, sourceRefEnds } = kept;
+  const at = new Map(sourceRefEnds.map((end, i) => {
+    const start = i ? sourceRefEnds[i - 1]! : 0;
+    return [sourceRefs[start], { start, end }];
+  }));
+  return message => {
+    const refs = at.get(message);
+    return refs !== undefined && messageSourceRefsMatch(message, sourceRefs, refs.start, refs.end);
+  };
+}
+
 function appendBlockSourceRefs(block: Block, out: unknown[]): void {
   out.push(block);
   switch (block.type) {
@@ -1402,11 +1430,7 @@ export function buildMessageLines(
   const continuesGroup = (index: number) => groups?.continues[index - startMessageIndex] === true;
   const repeatsQuote = (index: number) => groups?.repeatsQuote[index - startMessageIndex] === true;
   const cacheKey: unknown[] = [
-    state.convId, contentWidth, state.showToolOutput, state.showTurnWork, chatView, state.showDiagnostics, state.toolRegistry,
-    state.externalToolStyles, theme.name, state.rows, inlineImageGeneration(), mathImageGeneration(),
-    inlineImagesActive(), imageCell.width, imageCell.height, userMessageNeedsTopMargin(messages, startMessageIndex),
-    // Metadata finish times follow /clock and read "yesterday"/dates relative to the local day.
-    localDayKey(Date.now()), state.clock, bubbleSide,
+    ...viewKey(state, contentWidth), userMessageNeedsTopMargin(messages, startMessageIndex),
     // The oldest loaded message's day row waits for the page before it.
     olderHistoryUnloaded(state),
   ];
