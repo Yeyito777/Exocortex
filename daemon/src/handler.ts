@@ -1348,14 +1348,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (cmd.viewport !== undefined && !isValidHistoryViewport(cmd.viewport)) return null;
     return readNewestPages(client, convId, cmd.turns, cmd.viewport, isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill.turns : undefined);
   };
-  const readNewestPages = (client: ConnectedClient, convId: string, turns: number | undefined, viewport: HistoryViewport | undefined, backfillTurns: number | undefined): Promise<PageRead | null> => {
+  const readNewestPages = (client: ConnectedClient, convId: string, turns: number | undefined, viewport: HistoryViewport | undefined, backfillTurns: number | undefined, attempts?: number): Promise<PageRead | null> => {
     const newest = openingWindow(client, convId, turns, viewport);
     return convStore.readPagesAhead({
       id: convId,
       first: pageRequest(newest.turns, undefined, newest.options),
       ...(backfillTurns ? { older: pageRequest(backfillTurns, undefined,
         olderWindow(client, convId, viewport?.folded === true, { chatViewport: viewport })) } : {}),
-    });
+    }, attempts);
   };
   const isValidHistoryTurns = (turns: number) => Number.isSafeInteger(turns) && turns >= 1 && turns <= MAX_HISTORY_REQUEST_TURNS;
   const isValidHistoryPageRequest = ({ beforeEntryIndex, beforeBlockIndex = 0, turns }: LoadConversationHistoryCommand) =>
@@ -1666,16 +1666,20 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     record.waitsForPage = true;
     // Opened again, an open's events follow it, and leaving it marks it again.
     const gone = () => client.socket?.destroyed || records.get(convId) !== record || client.subscriptions?.has(convId);
-    copyReads = copyReads.then(async () => {
+    const update = async () => {
       record.waitsForPage = false;
       if (gone()) return;
       const { turns, viewport, backfillTurns } = record.request;
-      const read = await readNewestPages(client, convId, turns, viewport, backfillTurns);
+      const read = convStore.saving(convId) ? undefined : await readNewestPages(client, convId, turns, viewport, backfillTurns, 1);
       const older = await read?.stored?.older ?? null;
       if (gone()) return;
-      if (read && (convStore.saving(convId) || !(read.failed || convStore.isCurrentRead(convId, read)))) return markHistoryPushDirty(convId);
+      if (read === undefined || (read && (convStore.saving(convId) || !(read.failed || convStore.isCurrentRead(convId, read))))) return markHistoryPushDirty(convId);
       job("history_push page", () => sendCopyUpdate(client, records, convId, record, read, older));
-    }).catch(error => log("warn", `handler: updating a client's copy of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`));
+    };
+    // The save is waited for outside the queue: a slow one holds up no other chat's update.
+    void convStore.saved(convId).catch(() => {}).then(() => {
+      copyReads = copyReads.then(update).catch(error => log("warn", `handler: updating a client's copy of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`));
+    });
   }
 
   /**

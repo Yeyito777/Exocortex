@@ -3610,11 +3610,11 @@ export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: nu
  * follows. Null when the store does not have this chat's display. A chat that
  * keeps changing is read here in the end; its pages are in memory by then.
  */
-export async function readPagesAhead(request: PagesRequest): Promise<PageRead | null> {
+export async function readPagesAhead(request: PagesRequest, attempts = 3): Promise<PageRead | null> {
   const { id } = request;
   const startedAt = performance.now();
   const took = () => ({ ms: performance.now() - startedAt });
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (!displayIsStored(id)) return null;
     // What is on its way to the disk is part of the page.
     if (saving(id)) await saved(id).catch(() => {});

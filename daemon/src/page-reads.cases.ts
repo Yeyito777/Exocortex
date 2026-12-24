@@ -224,6 +224,22 @@ test("a watched copy waits for the save and its pages without holding anyone up"
   expect(readHere.mock.calls.length).toBe(0);
 });
 
+test("a chat whose save hangs holds up no other chat's update", async () => {
+  const { send, pushes } = await watching({ peek: true });
+  const slow = id, other = `${id}-other`;
+  convStore.create(other, "anthropic", "claude-opus-5-5", "pages");
+  const talk = (content: string) => { id = other; say(content); id = slow; };
+  talk("first");
+  await convStore.saved(other);
+  await send(open({ convId: other, watch: true, peek: true }));
+  const saved = spyOn(convStore, "saved").mockImplementation(chat => chat === slow ? new Promise(() => {}) : Promise.resolve());
+  try {
+    say("never stored");
+    talk("second");
+    expect((await pushes()).map(push => push.convId)).toEqual([other]);
+  } finally { saved.mockRestore(); convStore.remove(other); }
+});
+
 test("a watched copy of a chat that keeps changing gets one push, the newest state", async () => {
   const { events, pushes } = await watching({ peek: true });
   let changes = 0;
