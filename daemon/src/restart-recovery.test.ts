@@ -5,6 +5,7 @@ import { join } from "path";
 import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
 import { DEFAULT_EFFORT } from "./messages";
+import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { beginStreamHandoff, clearStreamHandoff } from "./streaming";
 
 const orchestrateReplayConversation = mock(async () => ({ ok: true }));
@@ -161,6 +162,27 @@ describe("restart recovery file", () => {
     expect(ac.signal.aborted).toBe(true);
     expect(ac.signal.reason).toBe("daemon-restart");
     expect(readInterruptedStreamIds()).toEqual([convId]);
+  });
+
+  test("a daemon restarted before a replay began leaves it to the next one", async () => {
+    const [loading, refused, done] = ["loading", "refused", "done"].map(makeConversation);
+    let refuse!: (outcome: { ok: boolean }) => void;
+    orchestrateReplayConversation
+      .mockImplementationOnce(() => new Promise(() => {}))
+      .mockImplementationOnce(() => new Promise(resolve => { refuse = resolve; }))
+      .mockImplementationOnce(async () => ({ ok: true }));
+    writeInterruptedStreamIds([loading!, refused!, done!]);
+    expect(recoverInterruptedStreams(makeServer())).toEqual([loading!, refused!, done!]);
+    expect(readInterruptedStreamIds()).toEqual([]);
+    await Bun.sleep(0);
+    beginStreamHandoff(loading!); // as the orchestrator does while it loads the chat
+    beginDaemonShutdown("restart");
+    try {
+      refuse({ ok: false });
+      await Bun.sleep(0);
+      expect(await prepareCatchableShutdownForReplay(30)).toEqual({ convIds: [loading!, refused!], stillStreaming: [] });
+      expect(readInterruptedStreamIds()).toEqual([loading!, refused!]);
+    } finally { resetDaemonShutdownModeForTest(); clearStreamHandoff(loading!); }
   });
 
   test("catchable shutdown returns as soon as interrupted turns settle", async () => {
