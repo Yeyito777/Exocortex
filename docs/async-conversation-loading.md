@@ -112,6 +112,12 @@ of each named row, and reads the whole chat when anything differs.
   job runs, only compacted archives qualify, and it gives way to every other
   load. This is not a startup scan or provider request.
   Same-conversation admission joins that lane rather than duplicating its read.
+- The rows of one chat lie all over the database file, and SQLite waits for one
+  page after another. On Linux the worker therefore has the system read them many
+  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). Opens do without:
+  their disk waits are few and mostly in `display_parts`.
+- A compaction divider without a checkpoint is found while the rows are read,
+  not by a scan of the chat before it.
 - Each worker retains at most eight verified windows with a 64 MiB accounted
   budget (32 MiB maximum per entry). Full/uncompacted/invalid-checkpoint results
   are not retained. Cache entries contain checkpoint, prefix descriptor, real tail, and
@@ -180,12 +186,22 @@ as `.js`, while source installations use `.ts`.
   asynchronous loading, reserves a handoff first, and verifies its exact token
   again after awaits. Stop acknowledges without waiting for the worker.
 - Whether an old prompt is in a chat (`askOffThread`) is read in a loader worker:
-  its rows come from disk one by one, a second or more on a busy machine. A
-  queued message sent again after a restart is looked up this way, with the
-  chat's later commands waiting behind it; for one written since the start the
-  daemon remembers what it delivered (`queuedMessageDelivered`) and reads
-  nothing. At the start, how far each running subagent had come is read while
-  the running Claude Code processes are adopted, before turns are replayed.
+  its rows come from disk one by one, a second or more on a busy machine.
+  - A queued message or direct send sent again after a restart is looked up this
+    way, with the chat's later commands waiting behind it. For what was written
+    since the start the daemon remembers what it stored (`queuedMessageDelivered`,
+    `directSendStored`) and reads nothing.
+  - Chrono wakes, external wakes, restart notices and commands that ended while
+    the daemon was away: whoever asks looks again afterwards whether the chat
+    still exists and the wake still stands. A task's record goes only once its
+    report is queued.
+  - A subagent's report can have been delivered already only if it was on disk at
+    the start or its delivery failed. Those are not delivered until they are
+    looked up (`resolveUncertainNotifications`).
+  - At the start, the queue's entries, those reports and how far each running
+    subagent had come are read while the running Claude Code processes are
+    adopted, before turns are replayed. No turn takes a queued message of such a
+    chat before that.
 - Everything else on the way to a turn stays off the synchronous path too: a
   subagent's admission loads the conversations above it for its client notice
   (one that cannot load only ends that walk), and a deferred Chrono sleep loads

@@ -41,8 +41,8 @@ export interface ConversationInstructionsRead {
   readRevision: string;
 }
 
-/** Small questions about a chat's stored prompts, answered by the store's method of that name. */
-export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskText" | "findChatMessage";
+/** Small questions, most about a chat's stored prompts, answered by the store's method of that name. */
+export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskText" | "unsplitConversations" | "findChatMessage";
 
 export type ConversationLoadRequest =
   | { type: "ask"; requestId: number; question: StoreQuestion; args: unknown[]; path: string }

@@ -87,8 +87,9 @@ import {
   beginPendingSubagentNotification,
   cancelRunningSubagentNotifications,
   followUpTrigger,
-  hasSubagentNotificationBeenDelivered,
-  hasSubagentTaskStarted,
+  mayHaveBeenDelivered,
+  notificationDeliveryFailed,
+  resolveUncertainNotifications,
   listPendingSubagentNotifications,
   markSubagentNotificationsAsked,
   registerSubagentNotificationRuntime,
@@ -98,7 +99,7 @@ import {
   type PendingSubagentNotification,
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
-import { runDirectSendOnce } from "./direct-send";
+import { directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
 import { prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
@@ -365,6 +366,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   let exocortexRuntime: ExocortexToolRuntime | undefined;
   let btwManager: BtwSessionManager;
   const pendingBackgroundNotifications = new Map<string, { convId: string; completion: BackgroundTaskCompletion }>();
+  /** Tasks whose end was queued for their conversations, by both. A task an earlier daemon left comes here only if that daemon queued nothing (background-task-recovery.ts). */
+  const notifiedBackgroundTasks = new Set<string>();
   const enqueueBackgroundTaskCompletion = (convId: string, completion: BackgroundTaskCompletion): void => {
     const id = `${convId}:${completion.taskId}:${completion.endedAt}`;
     pendingBackgroundNotifications.set(id, { convId, completion });
@@ -900,7 +903,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
   const scheduleNotificationRetry = (): void => {
     if (notificationRetryTimer) return;
-    notificationRetryTimer = setTimeout(() => {
+    notificationRetryTimer = setTimeout(async () => {
+      try { await resolveUncertainNotifications(); }
+      catch (error) { log("error", `handler: could not read whether subagent notices were delivered: ${error instanceof Error ? error.message : String(error)}`); }
       notificationRetryTimer = null;
       deliverReadyParentNotifications();
       deliverPendingBackgroundNotifications();
@@ -923,13 +928,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       const text = buildBackgroundTaskNotificationText(pending.completion);
       const automation = { kind: "background_task_completion" as const, sourceId: pending.completion.taskId };
-      const alreadyDurable = convStore.hasMessageMetadata(pending.convId, {
-        "automation.kind": automation.kind, "automation.sourceId": automation.sourceId,
-      }, { since: pending.completion.startedAt }) || queuedEntriesFor(pending.convId).some(message => (
+      const task = `${pending.convId} ${automation.sourceId}`;
+      const alreadyNotified = notifiedBackgroundTasks.has(task) || queuedEntriesFor(pending.convId).some(message => (
         message.automation?.kind === automation.kind
         && message.automation.sourceId === automation.sourceId
       ));
-      if (!alreadyDurable) {
+      if (!alreadyNotified) {
+        notifiedBackgroundTasks.add(task);
         // Persist every completion through the daemon-owned queue before
         // acknowledging its runner sidecar. Idle conversations drain this on the
         // next scheduler tick; streaming or temporarily unauthenticated owners
@@ -945,12 +950,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           undefined,
           automation,
         ).catch(() => {
+          notifiedBackgroundTasks.delete(task);
           pendingBackgroundNotifications.set(id, pending);
           scheduleNotificationRetry();
         });
       }
       pendingBackgroundNotifications.delete(id);
-      log("info", `${alreadyDurable ? "deduplicated" : "queued durable"} background task completion notification ${pending.completion.taskId} for ${pending.convId}`);
+      log("info", `${alreadyNotified ? "deduplicated" : "queued durable"} background task completion notification ${pending.completion.taskId} for ${pending.convId}`);
     }
   }
 
@@ -1040,8 +1046,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const deliverReadyParentNotifications = (childConvId?: string): void => {
     for (const record of listPendingSubagentNotifications({ childConvId, state: "ready" })) {
       if (deliveringNotificationIds.has(record.id)) continue;
-      if (hasSubagentNotificationBeenDelivered(record)) {
-        acknowledgeSubagentNotification(record.id);
+      if (mayHaveBeenDelivered(record.id)) {
+        scheduleNotificationRetry();
         continue;
       }
       if (record.parentConvId === record.childConvId) {
@@ -1093,10 +1099,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Preflight failures do not accept the user message and therefore leave
         // the durable record in place. Retry without duplicating accepted turns.
         if (listPendingSubagentNotifications().some((candidate) => candidate.id === record.id)) {
+          notificationDeliveryFailed(record.id);
           scheduleNotificationRetry();
         }
       }).catch((err) => {
         deliveringNotificationIds.delete(record.id);
+        notificationDeliveryFailed(record.id);
         const msg = err instanceof Error ? err.message : String(err);
         log("error", `handler: parent notification send failed for ${record.parentConvId}: ${msg}`);
         scheduleNotificationRetry();
@@ -1877,7 +1885,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       validate: noArgumentQueuedCommand("/replay"),
       execute: async (entry) => {
         const pending = listPendingSubagentNotifications({ childConvId: entry.convId, state: "running" })[0];
-        const outcome = pending && !hasSubagentTaskStarted(pending)
+        const outcome = pending && !await convStore.askOffThread("hasUserTask", pending.childConvId, pending.childStartedAt, pending.task)
           ? await orchestrateSendMessage(
               server,
               null,
@@ -2187,6 +2195,24 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
   /** The queue entries of those commands, with their conversations: not in the queue yet. */
   const joiningQueue = new Map<string, string>();
+  /** How to read whether this command's prompt is stored already; null when that needs no reading or doesn't matter. */
+  const storedLookup = (cmd: Command, queueId: string): (() => Promise<boolean>) | null => {
+    if (cmd.type === "queue_message") {
+      return queueId !== "" && !convStore.getQueuedMessageById(queueId) && convStore.queuedMessageDelivered(queueId, cmd.createdAt) === undefined
+        ? () => convStore.queueEntryDelivered(cmd.convId, queueId, cmd.createdAt) : null;
+    }
+    if (cmd.type === "send_message") {
+      const { convId, startedAt } = cmd;
+      return (cmd.acceptAck === true || (cmd.awaitResult === true && isAppConversation(convId)))
+          && Number.isFinite(startedAt) && directSendStored(convId, startedAt) === undefined
+        ? () => convStore.askOffThread("hasMessageMetadata", convId, { startedAt }, { since: startedAt }) : null;
+    }
+    if (cmd.type === "replay_conversation") {
+      const task = listPendingSubagentNotifications({ childConvId: cmd.convId, state: "running" })[0];
+      return task ? () => convStore.askOffThread("hasUserTask", task.childConvId, task.childStartedAt, task.task) : null;
+    }
+    return null;
+  };
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
     if (holdAppCommandUntilReady(client, cmd.type, () => { void handleCommand(client, cmd); })) return;
@@ -2198,11 +2224,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
-    // Only a chat's old prompts say whether an entry from before this daemon was delivered.
+    // Only a chat's old prompts say whether something sent before this daemon started is among them.
     const queueId = cmd.type === "queue_message" && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
-    const lookup = queueId !== "" && !convStore.getQueuedMessageById(queueId)
-      && convStore.queuedMessageDelivered(queueId, (cmd as { createdAt?: number }).createdAt) === undefined;
-    let deliveredBefore = false;
+    const lookup = storedLookup(cmd, queueId);
+    let storedBefore = false;
     let olderForAside: StoredMessage[] | undefined;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
@@ -2235,9 +2260,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       } else if (warmCommands.has(cmd.type) && convId !== null) {
         const conv = await convStore.getAsync(convId);
         if (conv && (cmd.type === "btw_query" || cmd.type === "btw_followup")) olderForAside = await convStore.readOlderMessages(conv, "/btw");
-      } else if (cmd.type === "queue_message" && lookup) {
-        deliveredBefore = await convStore.askOffThread("hasMessageMetadata", cmd.convId, { queueEntryId: queueId },
-          Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {});
+      } else if (lookup) {
+        storedBefore = await lookup();
       }
       if (cmd.type === "trim_conversation" || cmd.type === "set_system_instructions") {
         if (convStore.isStreaming(cmd.convId)) {
@@ -3319,7 +3343,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (typeof cmd.startedAt !== "number" || !Number.isFinite(cmd.startedAt)) cmd.startedAt = Date.now();
         // An app client resending a prompt after a reconnect (same startedAt): wait for that turn, never run it twice.
         if (cmd.awaitResult === true && isAppConversation(cmd.convId)
-            && convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt }, { since: cmd.startedAt })
+            && (directSendStored(cmd.convId, cmd.startedAt) ?? storedBefore)
             && !appTurnSentByAnother(cmd.convId, cmd.startedAt, client)) {
           const turnId = String(cmd.startedAt);
           const last = getAppRecord(cmd.convId)?.lastTurnResult;
@@ -3403,6 +3427,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             {
               subagentMaxDepth: null,
               automation: cliDelegationAutomation({ ...cmd, delegation: true }, trackedParentId),
+              onUserMessageCommitted: () => noteDirectSendStored(cmd.convId, cmd.startedAt),
             },
           );
           maybeStartAutoTitleGeneration(cmd.convId);
@@ -3444,13 +3469,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             server, client, cmd.reqId, cmd.convId, cmd.text, startedAt,
             callbacks,
             cmd.images,
-            { ...policy, onUserMessageCommitted, ...(chatReplyId(cmd.replyTo) ? { replyTo: chatReplyId(cmd.replyTo) } : {}) },
+            { ...policy, onUserMessageCommitted: () => { noteDirectSendStored(cmd.convId, startedAt); onUserMessageCommitted?.(); }, ...(chatReplyId(cmd.replyTo) ? { replyTo: chatReplyId(cmd.replyTo) } : {}) },
           );
           maybeStartAutoTitleGeneration(cmd.convId);
           return turn;
         };
         const outcome = cmd.acceptAck === true && !awaited
-          ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt }, run)
+          ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt }, directSendStored(cmd.convId, startedAt) ?? storedBefore, run)
           : run();
         try {
           const settled = await outcome;
@@ -3467,7 +3492,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (target?.provider === "openai"
             && rejectDuringOpenAIAccountMutation(client, cmd.reqId, cmd.convId)) break;
         const pending = listPendingSubagentNotifications({ childConvId: cmd.convId, state: "running" })[0];
-        const outcome = pending && !hasSubagentTaskStarted(pending)
+        const outcome = pending && !storedBefore
           ? await orchestrateSendMessage(
               server,
               client,
@@ -3979,7 +4004,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (queueId && (convStore.queuedMessageDelivered(queueId, cmd.createdAt) ?? deliveredBefore)) {
+        if (queueId && (convStore.queuedMessageDelivered(queueId, cmd.createdAt) ?? storedBefore)) {
           // The daemon may have accepted and removed this entry before the
           // caller observed its acknowledgement. Durable history deduplicates
           // that replay as well as queue-file crash recovery.

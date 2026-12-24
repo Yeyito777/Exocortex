@@ -1013,7 +1013,7 @@ function fromFile(file: ConversationFile, validateActiveContext = true): Convers
 
 // ── Summary index ───────────────────────────────────────────────────
 
-const INDEX_VERSION = 3;
+const INDEX_VERSION = 4;
 
 export interface ConversationIndexEntry extends PersistedConversationSummary {
   fileSize: number;

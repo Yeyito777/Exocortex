@@ -54,7 +54,7 @@ beforeAll(async () => {
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
     if (cmd.type !== "send_message") return handle(client, cmd);
     // The handler's own path for a direct send, with the scripted model.
-    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, onUserMessageCommitted =>
+    void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, false, onUserMessageCommitted =>
       orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
       .catch(error => server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: (error as Error).message }));
   });
@@ -72,9 +72,9 @@ afterEach(() => {
   requests = [];
 });
 
-async function until(done: () => boolean, label: string, ms = 10_000): Promise<void> {
+async function until(done: () => boolean, label: string | (() => string), ms = 10_000): Promise<void> {
   for (let i = 0; i < ms / 5 && !done(); i++) await Bun.sleep(5);
-  if (!done()) throw new Error(`Timed out waiting for ${label}`);
+  if (!done()) throw new Error(`Timed out waiting for ${typeof label === "string" ? label : label()}`);
 }
 
 async function connect(): Promise<Conn> {
@@ -310,7 +310,8 @@ test("a queued prompt that joins a turn and cannot be stored stays queued; the m
   allow();
   answer = () => reply("done");
   say("third");
-  await until(() => prompts(id).includes("unlucky") && convStore.getQueuedMessages(id).length === 0, "the queued prompt");
+  await until(() => prompts(id).includes("unlucky") && convStore.getQueuedMessages(id).length === 0,
+    () => `the queued prompt: ${JSON.stringify({ prompts: prompts(id), queued: convStore.getQueuedMessages(id), streaming: convStore.isStreaming(id), events: client.events.slice(-8) })}`);
   await idle(id);
   expect(prompts(id)).toEqual(["first", "second", "third", "unlucky"]);
   expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));

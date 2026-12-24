@@ -49,13 +49,13 @@ const CALLS = [
 /** Reads of the one conversation their first argument names; every other method reads anything. */
 const READS_ONE = new Set<string>([
   "has", "hasDeleted", "getSummary", "load", "loadRuntimeWindow", "runtimeCacheToken", "storedGeneration", "loadSystemInstructions",
-  "loadPrefixHash", "hasMessageMetadata", "policyMetadata", "hasToolBlock", "hasUserTask", "completedTaskText", "findChatMessage",
+  "loadPrefixHash", "hasMessageMetadata", "hasToolBlock", "hasUserTask", "completedTaskText", "findChatMessage",
   "displayMetadata", "displayEntryCountBeforeUser", "hasConversationUnwindReceipt", "loadToolOutputs",
   "loadDisplayPage", "loadDisplayEntries", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
 /** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first, or was waited for. */
-const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "policyMetadata", "hasConversationUnwindReceipt"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
+const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "hasConversationUnwindReceipt"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
 /** Built on the writes and reads above, or on memory. */
 const NEITHER = new Set<string>([

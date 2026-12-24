@@ -5,8 +5,9 @@ import { tmpdir } from "os";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { createHandler } from "./handler";
 import { create, get, remove } from "./conversations";
+import { hasMessageMetadata } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
-import { runDirectSendOnce } from "./direct-send";
+import { noteDirectSendStored, runDirectSendOnce } from "./direct-send";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
@@ -121,9 +122,9 @@ async function harness(answer: (request: number) => Promise<string>): Promise<Ha
       const send = { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt };
       const run = (onCommitted?: () => void) => orchestrateSendMessage(
         server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt, callbacks, cmd.images,
-        { subagentMaxDepth: null, onUserMessageCommitted: () => { daemon.onCommitted?.(); onCommitted?.(); } },
+        { subagentMaxDepth: null, onUserMessageCommitted: () => { noteDirectSendStored(cmd.convId, cmd.startedAt); daemon.onCommitted?.(); onCommitted?.(); } },
       );
-      return cmd.acceptAck ? runDirectSendOnce(server, client, send, run) : run();
+      return cmd.acceptAck ? runDirectSendOnce(server, client, send, hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt }), run) : run();
     };
     const server: DaemonServer = new DaemonServer(socketPath, (client, cmd) => void dispatch(client, cmd));
     handler = createHandler(server);

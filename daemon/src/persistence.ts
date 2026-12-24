@@ -163,9 +163,6 @@ export function hasMessageMetadata(id: string, fields: Record<string, string | n
   return jsonPersistence.load(id)?.messages.some(message => messageHasMetadata(message, fields, search.role)) ?? false;
 }
 
-export function policyMetadata(id: string) {
-  return backend === "sqlite" ? store().policyMetadata(id) : jsonPersistence.load(id);
-}
 
 export function updateIndexedGoalStatus(id: string, status: import("./messages").ConversationGoalStatus, reason?: string) {
   return store().updateIndexedGoalStatus(id, status, reason);
@@ -234,9 +231,9 @@ export async function stopConversationPersistence(saveChats: () => void = () => 
 
 let stopDisplaySplitting: (() => void) | null = null;
 
-/** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
+/** The daemon only, when unsplitConversations has any: finish the display of conversations stored before schema v16; nothing waits for it. */
 export function startDisplaySplitting(): void {
-  if (backend !== "sqlite" || stopDisplaySplitting || !store().unsplitConversations().length) return;
+  if (backend !== "sqlite" || stopDisplaySplitting) return;
   stopDisplaySplitting = splitStoredDisplay(store(), undefined, written?.later);
 }
 

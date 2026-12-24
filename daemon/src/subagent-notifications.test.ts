@@ -10,13 +10,14 @@ import {
   finalTextFromBlocks,
   cancelRunningSubagentNotifications,
   followUpTrigger,
-  hasSubagentNotificationBeenDelivered,
+  mayHaveBeenDelivered,
   listPendingSubagentNotifications,
   markSubagentNotificationsAsked,
   pendingSubagentNotificationsPath,
   releaseHeldSubagentNotifications,
   reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest,
+  resolveUncertainNotifications,
   retargetSubagentNotifications,
   settlePendingSubagentNotifications,
 } from "./subagent-notifications";
@@ -345,7 +346,7 @@ describe("durable subagent notifications", () => {
     expect(followUpTrigger({ kind: "external_notification" }, parentConvId)).toBe("an external notification");
   });
 
-  test("deduplicates the crash window after the parent accepted the notification", () => {
+  test("deduplicates the crash window after the parent accepted the notification", async () => {
     const parentConvId = conversation("dedupe-parent");
     const childConvId = conversation("dedupe-child");
     const pending = beginLegacy({ convId: parentConvId }, childConvId, "finish", 300, 0);
@@ -362,9 +363,15 @@ describe("durable subagent notifications", () => {
       },
     });
 
-    const ready = listPendingSubagentNotifications({ state: "ready" })[0];
-    expect(hasSubagentNotificationBeenDelivered(ready)).toBe(true);
-    expect(acknowledgeSubagentNotification(ready.id)).toBe(true);
-    expect(listPendingSubagentNotifications()).toEqual([]);
+    const undelivered = beginLegacy({ convId: parentConvId }, conversation("dedupe-other"), "finish", 300, 0);
+    settlePendingSubagentNotifications(undelivered.childConvId, { ok: true, blocks: [] });
+    expect(mayHaveBeenDelivered(pending.id)).toBe(false);
+
+    // The next daemon finds both records ready, and only the transcript knows which one was delivered.
+    reloadPendingSubagentNotifications();
+    expect(mayHaveBeenDelivered(pending.id)).toBe(true);
+    await resolveUncertainNotifications();
+    expect(listPendingSubagentNotifications().map(record => record.id)).toEqual([undelivered.id]);
+    expect(mayHaveBeenDelivered(undelivered.id)).toBe(false);
   });
 });

@@ -1081,8 +1081,26 @@ export function countConversationMessages(messages: readonly StoredMessage[]): n
 export type PersistedConversationSummary = Omit<
   ConversationSummary,
   "streaming" | "restartRecoverable" | "unread" | "notificationsMuted" | "subagentCount" | "backgroundTaskCount" | "tasks" | "integrations" | "ownerChat"
->;
+> & {
+  /** The daemon's own, for conversations.getPolicyMetadata: clients do not get it. Absent when there is neither. */
+  policy?: {
+    subagentMaxDepth: number | null;
+    /** Without its instructions, which can be long. */
+    subagentPolicy: Omit<SubagentPolicy, "parentSystemInstructions"> | null;
+  };
+};
 export type PersistedFolderSummary = Omit<FolderSummary, "effectiveInstructions">;
+
+/** A subagent's summary names its parent; a top-level conversation's leaves the field out. */
+export function summaryPolicyFields(subagentMaxDepth: number | null | undefined, stored: Partial<SubagentPolicy> | null | undefined): Pick<PersistedConversationSummary, "parentConversationId" | "policy"> {
+  if (!stored && subagentMaxDepth == null) return {};
+  const { parentSystemInstructions: _long, ...subagentPolicy } = (stored ?? {}) as SubagentPolicy;
+  const parent = subagentPolicy.parentConversationId;
+  return {
+    ...(typeof parent === "string" && parent ? { parentConversationId: parent } : {}),
+    policy: { subagentMaxDepth: subagentMaxDepth ?? null, subagentPolicy: stored ? subagentPolicy : null },
+  };
+}
 
 export function summarizeConversation(
   conv: Conversation,
@@ -1104,7 +1122,7 @@ export function summarizeConversation(
     muted: conv.muted === true,
     sortOrder: conv.sortOrder,
     folderId: conv.folderId ?? null,
-    ...(conv.subagentPolicy?.parentConversationId ? { parentConversationId: conv.subagentPolicy.parentConversationId } : {}),
+    ...summaryPolicyFields(conv.subagentMaxDepth, conv.subagentPolicy),
   };
 }
 

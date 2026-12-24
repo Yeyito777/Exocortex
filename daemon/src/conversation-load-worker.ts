@@ -57,7 +57,7 @@ function urgentStore(path: string) {
 }
 function takeStore(path: string) {
   const index = idleStores.findIndex(store => store.path === path);
-  return index < 0 ? new SqliteConversationStore({ path, readonly: true }) : idleStores.splice(index, 1)[0];
+  return index < 0 ? new SqliteConversationStore({ path, readonly: true, readAhead: true }) : idleStores.splice(index, 1)[0];
 }
 function giveStore(store: SqliteConversationStore) {
   idleStores.push(store);

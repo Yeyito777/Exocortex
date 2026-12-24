@@ -8,6 +8,8 @@ import { createHandler } from "./handler";
 import * as convStore from "./conversations";
 import { orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { registerTurnAwait } from "./app-api";
+import { noteDirectSendStored } from "./direct-send";
+import { hasMessageMetadata } from "./persistence";
 import { setAppRegistryPathForTests } from "./app-registry";
 import type { streamMessage } from "./api";
 import type { Block } from "./messages";
@@ -38,9 +40,10 @@ beforeAll(async () => {
   setAppRegistryPathForTests(join(dir, "app-conversations.json"));
   server = new DaemonServer(join(dir, "daemon.sock"), (client: ConnectedClient, cmd: Command) => {
     // The handler's own path for an awaited send, with the scripted model; a send again goes to the handler.
-    if (cmd.type === "send_message" && !convStore.hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt! })) {
+    if (cmd.type === "send_message" && !hasMessageMetadata(cmd.convId, { startedAt: cmd.startedAt! })) {
       if (cmd.awaitResult) registerTurnAwait(client, cmd.reqId, cmd.convId, String(cmd.startedAt));
-      return void orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null });
+      return void orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined,
+        { subagentMaxDepth: null, onUserMessageCommitted: () => noteDirectSendStored(cmd.convId, cmd.startedAt!) });
     }
     return handle(client, cmd);
   });

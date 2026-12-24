@@ -87,6 +87,7 @@ describe("background task restart recovery", () => {
       expect(changed).toEqual(["recovery-owner", "recovery-owner"]);
 
       recovery.enableCompletionDelivery();
+      await Bun.sleep(1);
       expect(completions).toMatchObject(toolName === "bash" ? [{
         taskId,
         title: "sleep 30",
@@ -138,7 +139,7 @@ describe("background task restart recovery", () => {
     }, {
       directory,
       hasConversation: () => true,
-      hasDeliveredCompletion: () => false,
+      hasDeliveredCompletion: async () => false,
     });
     try {
       recovery.scan();
@@ -166,7 +167,7 @@ describe("background task restart recovery", () => {
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: () => {},
       onComplete: (_convId, completion) => completions.push(completion),
-    }, { directory, daemonPid: process.pid + 1, hasConversation: () => true, hasDeliveredCompletion: () => false });
+    }, { directory, daemonPid: process.pid + 1, hasConversation: () => true, hasDeliveredCompletion: async () => false });
     const until = async (done: () => boolean) => { for (let i = 0; i < 500 && !done(); i++) await Bun.sleep(10); };
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
@@ -193,6 +194,7 @@ describe("background task restart recovery", () => {
       else expect(stopBackgroundTask(taskId, false).result).toBe("stopping");
       expect(await runner.exited).toBe(0);
       recovery.scan();
+      await until(() => completions.length > 0);
       expect(completions).toMatchObject([{ taskId, exitCode: 0, outputPath }]);
       expect((await Bun.file(outputPath).text()).includes("final")).toBe(how === "finishes");
     } finally {
@@ -204,7 +206,7 @@ describe("background task restart recovery", () => {
     }
   });
 
-  test("consumes a completed record without duplicating an already-durable notification", () => {
+  test("consumes a completed record without duplicating an already-durable notification", async () => {
     const directory = mkdtempSync(join(tmpdir(), `exocortex-background-dedup-${process.pid}-`));
     const taskId = "bash:123:already-delivered";
     const recordPath = backgroundTaskRecordPath(taskId, directory);
@@ -238,12 +240,13 @@ describe("background task restart recovery", () => {
       daemonPid: process.pid,
       pollMs: 60_000,
       hasConversation: () => true,
-      hasDeliveredCompletion: () => true,
+      hasDeliveredCompletion: async () => true,
     });
 
     try {
       expect(recovery.start()).toBe(0);
       recovery.enableCompletionDelivery();
+      await Bun.sleep(1);
       expect(completions).toEqual([]);
       expect(existsSync(recordPath)).toBe(false);
     } finally {
@@ -265,7 +268,7 @@ describe("background task restart recovery", () => {
     for (const name of ["done", "gone"]) writeBackgroundTaskRecord(path(name), task(name));
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({ onConversationChanged: () => {}, onComplete: (_convId, completion) => completions.push(completion) },
-      { directory, daemonPid: process.pid, pollMs: 5, hasConversation: () => true, hasDeliveredCompletion: () => false });
+      { directory, daemonPid: process.pid, pollMs: 5, hasConversation: () => true, hasDeliveredCompletion: async () => false });
     const scan = recovery.scan.bind(recovery);
     let scans = 0;
     recovery.scan = () => { scans++; scan(); };

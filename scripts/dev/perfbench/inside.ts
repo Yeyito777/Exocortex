@@ -107,10 +107,15 @@ class Client {
 }
 
 // ── Daemon ──
+/** The allocator settings REPO's launcher gives its daemon; one set by hand wins. */
+function launcherSettings(): Record<string, string> {
+  const launcher = readFileSync(join(repo, "scripts/setup/run-daemon.sh"), "utf8");
+  return Object.fromEntries([...launcher.matchAll(/^export (MIMALLOC_\w+)="\$\{\1:-(\w+)\}"$/gm)].map(match => [match[1]!, match[2]!]));
+}
 let daemon: ReturnType<typeof Bun.spawn>;
 async function startDaemon(): Promise<{ socketMs: number; listMs: number }> {
   const t = performance.now();
-  daemon = Bun.spawn([...(process.env.SYSCALLS ? ["strace", "-D", "-y", "-T", "-ttt", "-s", "0", "-e", "trace=%file,%desc,ftruncate,fsync,fdatasync", "-o", `${config}/strace`] : []), "bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", ...(process.env.PRELOAD ? ["--preload", process.env.PRELOAD] : []), join(repo, "daemon/src/main.ts"), "--instance", "bench"], { cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
+  daemon = Bun.spawn([...(process.env.SYSCALLS ? ["strace", "-D", "-y", "-T", "-ttt", "-s", "0", "-e", "trace=%file,%desc,ftruncate,fsync,fdatasync", "-o", `${config}/strace`] : []), "bun", ...(process.env.PROF ? ["--cpu-prof", `--cpu-prof-dir=${config}/prof`] : []), "run", ...(process.env.PRELOAD ? ["--preload", process.env.PRELOAD] : []), join(repo, "daemon/src/main.ts"), "--instance", "bench"], { env: { ...launcherSettings(), ...process.env }, cwd: join(repo, "daemon"), stdout: Bun.file(join(config, "daemon.out")), stderr: Bun.file(join(config, "daemon.err")) });
   let client: Client | null = null;
   while (!client) {
     if (daemon.exitCode !== null) throw new Error(`daemon exited (${daemon.exitCode}): ${["err", "out"].map(f => readFileSync(join(config, `daemon.${f}`), "utf8").slice(-2000)).join("\n")}`);
@@ -269,7 +274,7 @@ const turn = async (c: Client, convId: string) => {
   return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
 };
 const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, ...(claude ? { provider: "anthropic", model: "claude-opus-5-6" } : { provider: "openrouter", model: "nousresearch/hermes-4-70b" }), title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
-if (want("turn") || want("watch") || want("long") || want("quiet")) {
+if (want("turn") || want("watch") || want("long") || want("quiet") || want("faults")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
   if (!offered) throw new Error("the fake model was never offered a shell tool");
@@ -329,6 +334,33 @@ if (want("watch")) {
   await stall("8 watched agents", () => Promise.all(agents.map((agent, i) => turn(agent, chats[i]!))));
   put("8 watched agents · updated pages per s", [pushes / (performance.now() - from) * 1000]);
   rounds = 8;
+}
+if (want("faults")) {
+  // Pages the daemon asks the kernel for: when memory is short, the main thread frees some first, by writing to disk.
+  const faults = (thread = "") => Number(readFileSync(`/proc/${daemon.pid}${thread}/stat`, "utf8").split(") ")[1]!.split(" ")[7]);
+  const main = `/task/${daemon!.pid}`;
+  const count = async (label: string, per: number, run: () => Promise<unknown>) => {
+    const all = faults(), own = faults(main), c = cpu();
+    await run();
+    put(`faults · ${label}`, [(faults() - all) / per]); put(`faults · ${label}, main thread`, [(faults(main) - own) / per]); put(`faults · ${label}, CPU ms`, [(cpu() - c) / per]);
+  };
+  const chats = [...typical, ...big];
+  const open = async () => { for (const convId of chats) { await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded"); client.send({ type: "unsubscribe", convId }); await Bun.sleep(30); } };
+  const agents = await Promise.all(Array.from({ length: 6 }, () => Client.open())), convs = await Promise.all(agents.map(fresh));
+  rounds = 8;
+  const work = async (turns: number) => { for (let i = 0; i < turns; i++) await Promise.all(agents.map((c, n) => turn(c, convs[n]!))); };
+  await Promise.all([open(), work(1)]);
+  // The kernel's own count of time lost waiting for memory, in the daemon's and this benchmark's cgroup.
+  const group = `/sys/fs/cgroup${readFileSync("/proc/self/cgroup", "utf8").trim().split("::")[1]}/memory.pressure`;
+  const lost = () => { try { return Number(/some .*total=(\d+)/.exec(readFileSync(group, "utf8"))![1]) / 1000; } catch { return NaN; } };
+  const lostBefore = lost();
+  await stall("faults", async () => {
+    await count("per open", chats.length * 2, async () => { await open(); await open(); });
+    await count("per turn, 6 agents", 18, () => work(3));
+  });
+  put("faults · waiting for memory ms", [lost() - lostBefore]);
+  await count("per s, idle", 10, () => Bun.sleep(10_000));
+  put("faults · memory at the end MB", [rss()]); put("faults · most memory held MB", [+/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${daemon.pid}/status`, "utf8"))![1]! / 1024]);
 }
 if (want("quiet")) {
   // One agent alone, many turns: small differences in a turn's cost show here.

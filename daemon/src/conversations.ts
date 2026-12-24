@@ -35,7 +35,6 @@ import { externalIntegrationsByConversation, getConversationExternalIntegrations
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
-import type { StoreQuestion } from "./conversation-load-protocol";
 import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
@@ -71,7 +70,7 @@ export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
-  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -977,10 +976,6 @@ const inMemory = {
       : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
   },
 };
-/** Whether a prompt with this metadata is stored. Give `since` where it is known: without it every prompt is read. */
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
-  return inMemory.hasMessageMetadata(id, fields, search) ?? persistence.hasMessageMetadata(id, fields, search);
-}
 export function hasUserTask(id: string, startedAt: number, task: string): boolean {
   return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
 }
@@ -989,10 +984,12 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
   return known === undefined ? persistence.completedTaskText(id, startedAt) : known;
 }
 /**
- * One of the questions above, with what only the store knows read in a worker: the
- * prompts of a chat not used lately come from disk. It does not see saves under way.
+ * hasMessageMetadata (whether a prompt with this metadata is stored; give
+ * `since` where it is known, without it every prompt is read) or one of the
+ * questions above, with what only the store knows read in a worker: the prompts of a
+ * chat not used lately come from disk. It does not see saves under way.
  */
-export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
+export async function askOffThread<Q extends keyof typeof inMemory>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
   type Answer = ReturnType<SqliteConversationStore[Q]>;
   const known = (inMemory[question] as (...args: unknown[]) => Answer | undefined)(...args);
   if (known !== undefined) return known;
@@ -1002,8 +999,30 @@ export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args
   }
   return (persistence[question] as (...args: unknown[]) => Answer)(...args);
 }
-export function getPolicyMetadata(id: string) {
-  return conversations.get(id) ?? persistence.policyMetadata(id);
+/** Whether a queue entry's prompt is in its chat, by this daemon or an earlier one. The caller waited: look again at what it relies on. */
+export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt: number | undefined): Promise<boolean> {
+  const known = messageQueue.queuedMessageDelivered(queueEntryId, createdAt);
+  return known ?? (await askOffThread("hasMessageMetadata", convId, { queueEntryId }, Number.isFinite(createdAt) ? { since: createdAt } : {})
+    || messageQueue.queuedMessageDelivered(queueEntryId, createdAt) === true);
+}
+/** At the start: forget the loaded queue entries that are in their chats already. Until that is read, no turn takes any of those chats. */
+export async function dropDeliveredQueueEntries(): Promise<number> {
+  const entries = messageQueue.listInternalQueuedMessages();
+  const chats = new Set(entries.map(entry => entry.convId));
+  for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
+  try {
+    const delivered = await Promise.all(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
+    return messageQueue.removeQueuedMessagesById(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
+  } finally {
+    for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
+  }
+}
+/** Who runs a chat and what it may do, from memory: chats nobody opened are asked about on every kind of wake. */
+export function getPolicyMetadata(id: string): Pick<Conversation, "provider" | "model"> & NonNullable<PersistedConversationSummary["policy"]> | null {
+  const summary = conversations.get(id) ?? summaries.get(id);
+  if (!summary) return null;
+  const { subagentMaxDepth = null, subagentPolicy = null } = "messages" in summary ? summary : summary.policy ?? {};
+  return { provider: summary.provider, model: summary.model, subagentMaxDepth, subagentPolicy };
 }
 /** What a subagent's entry in its parent's Tasks panel shows: its prompt excerpt, else (older records) its title. */
 export function subagentTaskTitle(id: string): string | undefined {
@@ -3328,7 +3347,8 @@ function liveSummary(
   const pendingModel = pendingModelSelections.get(id);
   // One copy, then assignments: this runs for each of 10k rows of a listing.
   // Clients compare rows by their JSON (sidebar-digest.ts), so the order counts.
-  const row = { ...summary } as ConversationSummary;
+  const row = { ...summary } as ConversationSummary & Pick<PersistedConversationSummary, "policy">;
+  if (row.policy) row.policy = undefined; // stays here; JSON leaves it out
   if (ownerChat && ownerChatShape(id)) row.ownerChat = true;
   row.streaming = isStreaming;
   row.providerWaiting = streaming.getConnectionWaitStartedAt(id) != null;

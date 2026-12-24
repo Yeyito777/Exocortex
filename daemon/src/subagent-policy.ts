@@ -1,5 +1,5 @@
 import { readExocortexConfig, type ExocortexConfig } from "@exocortex/shared/config";
-import { MAX_EXO_SUBAGENT_DEPTH, type Conversation } from "./messages";
+import { MAX_EXO_SUBAGENT_DEPTH, type Conversation, type SubagentPolicy } from "./messages";
 import type { BuildSystemPromptOptions } from "./system";
 
 /** Top-level → child → grandchild. Configurable as `agent.maxSubagentDepth`. */
@@ -41,7 +41,7 @@ export function maxSubagentDepth(config: ExocortexConfig = readExocortexConfig()
 }
 
 /** 0 for a top-level conversation, 1 for its child, 2 for a grandchild. */
-export function subagentDepth(conversation: Pick<Conversation, "subagentPolicy">): number {
+export function subagentDepth(conversation: { subagentPolicy?: Pick<SubagentPolicy, "depth"> | null }): number {
   const policy = conversation.subagentPolicy;
   if (!policy) return 0;
   // Records from before nesting were all direct children.
