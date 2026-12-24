@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -280,6 +280,59 @@ test("a round of a long turn rewrites its last part, not the turn", () => {
   expect(store.db.query<{ part: number }, []>("SELECT part FROM touched").all().every(row => row.part >= before.length - 1)).toBe(true);
   const written = store.db.query<{ n: number }, []>("SELECT octet_length(full_json) AS n FROM display_parts ORDER BY part DESC LIMIT 1").get()!.n;
   expect(written).toBeLessThan(2 * PART_BYTES);
+});
+
+/** A turn of `rounds` rounds after one prompt, as entry 1. */
+function longTurn(id: string, rounds: number): Conversation {
+  const conv = createConversation(id, "anthropic", "claude-opus-5-5"), r = random(5);
+  conv.messages.push({ role: "user", content: "go", metadata: null });
+  for (let i = 0; i < rounds; i++) conv.messages.push(...toolRound(r, true));
+  store.save(conv);
+  return conv;
+}
+const blocksOf = (entry: DisplayEntry) => (entry as { blocks: unknown[] }).blocks;
+
+test("blocks by reference come a stored part at a time, none read twice", () => {
+  const conv = longTurn("blocks", 100), all = blocksOf(expected(conv)[1]!);
+  expect(parts()).toBeGreaterThan(8);
+  const verified = spyOn(store as unknown as { verifiedPart(...args: unknown[]): unknown }, "verifiedPart");
+  const read = (ranges: Array<{ entry: number; start: number; end: number }>, maxBytes: number) => {
+    const answer = store.readDisplayBlocks(conv.id, { ranges, folded: false, maxBytes })!;
+    return { ...answer, ranges: JSON.parse(`[${answer.ranges}]`) as Array<{ start: number; blocks: unknown[] }>, bytes: answer.ranges.length };
+  };
+  const got: unknown[] = [];
+  let answers = 0;
+  for (let more = true; more; answers++) {
+    const answer = read([{ entry: 1, start: got.length, end: 1_000_000 }], 150_000);
+    got.push(...answer.ranges[0]!.blocks);
+    expect(answer.bytes).toBeLessThan(2 * 150_000);
+    more = answer.truncated;
+  }
+  expect(got).toEqual(all);
+  expect(answers).toBeGreaterThan(3);
+  expect(verified).toHaveBeenCalledTimes(parts());
+
+  // A block each, newest first, as the newest screen is asked for.
+  verified.mockClear();
+  const newest = Array.from({ length: 20 }, (_, i) => ({ entry: 1, start: all.length - 1 - i, end: all.length - i }));
+  expect(read(newest, 1_000_000).ranges.map(range => range.blocks[0])).toEqual(all.slice(-20).reverse());
+  expect(verified.mock.calls.length).toBeLessThan(6);
+
+  // One block at least; nothing past the end, of a prompt or of an entry that is not there.
+  expect(read([{ entry: 1, start: 3, end: 5 }], 1).ranges).toEqual([{ entry: 1, start: 3, blocks: all.slice(3, 5) }] as never);
+  expect(read([{ entry: 1, start: all.length, end: all.length + 1 }, { entry: 0, start: 0, end: 1 }, { entry: 7, start: 0, end: 1 }], 1)).toMatchObject({ ranges: [], truncated: false });
+  expect(store.readDisplayBlocks("none", { ranges: [], folded: false, maxBytes: 1 })).toBeNull();
+});
+
+test("blocks of a damaged or missing part are not given", () => {
+  const conv = longTurn("damaged-blocks", 100);
+  const read = () => store.readDisplayBlocks(conv.id, { ranges: [{ entry: 1, start: 0, end: 1_000 }], folded: false, maxBytes: 10_000_000 });
+  store.db.query("UPDATE display_parts SET full_json=replace(full_json, 'call', 'cal1') WHERE part=1").run();
+  expect(read).toThrow("part checksum");
+  store.db.query("DELETE FROM display_parts WHERE part=1").run();
+  expect(read).toThrow("parts are missing");
+  store.db.query("DELETE FROM display_parts WHERE part=0").run();
+  expect(read).toThrow("parts are missing");
 });
 
 test("a damaged or missing part is reported, never shown as shorter history", () => {

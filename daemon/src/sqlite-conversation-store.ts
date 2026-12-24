@@ -56,9 +56,10 @@ import type {
   SaveUnwindOptions,
   TrashStackEntry,
 } from "./json-persistence";
+import { answerDisplayBlocks, type BlocksFrom, type DisplayBlocksAnswer, type DisplayBlocksRequest } from "./display-blocks";
 import type { FirstPage, PageAnswer, PageRequest, PagesRequest } from "./page-reads";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
-import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
+import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
 import { log } from "./log";
 import type { ConversationRepository } from "./conversation-repository";
@@ -275,6 +276,9 @@ const DISPLAY_ROWS = `
   FROM display_entries d LEFT JOIN display_integrity i
   ON i.conversation_id=d.conversation_id AND i.pinned=d.pinned AND i.entry_index=d.entry_index`;
 
+/** `revision`: runtimeCacheToken. */
+export interface StoredDisplayBlocks extends DisplayBlocksAnswer { revision: string | null; storedMessageCount: number }
+
 interface DisplayReadOptions {
   /** Read hidden blocks elided (HistoryWindowCandidate.wholeBlock reads one whole). */
   folded?: boolean;
@@ -283,8 +287,6 @@ interface DisplayReadOptions {
    * hold. The blocks before them are holes in the entry's array.
    */
   tail?: { bytes: number; endBlock: number };
-  /** Read only the parts holding these blocks; the others are holes. */
-  ranges?: ReadonlyArray<{ start: number; end: number }>;
 }
 
 interface CheckpointReceipt {
@@ -1170,17 +1172,6 @@ export class SqliteConversationStore implements ConversationRepository {
     return JSON.parse(row.json) as T;
   }
 
-  /** The parts of a long entry that hold any of these blocks. */
-  private partsHolding(id: string, row: ProjectionRow, ranges: ReadonlyArray<{ start: number; end: number }>): number[] {
-    const parts = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
-      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? ORDER BY part
-    `).all(id, row.pinned, row.entry_index);
-    return parts.filter((part, index) => {
-      const end = parts[index + 1]?.first_block ?? Number.POSITIVE_INFINITY;
-      return ranges.some(range => range.start < end && range.end > part.first_block);
-    }).map(part => part.part);
-  }
-
   /** A user entry with its images' bytes, which only message_blobs holds. An image that cannot be read stays empty. */
   private withStoredImages(id: string, entry: DisplayEntry, userIndex: number | null): DisplayEntry {
     if (entry.type !== "user" || userIndex === null || !entry.images?.some(image => !image.base64)) return entry;
@@ -1208,9 +1199,8 @@ export class SqliteConversationStore implements ConversationRepository {
     const column = options.folded ? "fold" : "full";
     const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${row.entry_index}: ${what}`);
     const blocks: Block[] = new Array(blockCount);
-    const { tail, ranges } = options;
+    const { tail } = options;
     const endBlock = Math.min(tail?.endBlock ?? blockCount, blockCount);
-    const wanted = ranges ? this.partsHolding(id, row, ranges) : null;
     type PartRow = { part: number; first_block: number; json: string; hash: string };
     let next: number | null = null;
     let bytes = 0;
@@ -1219,15 +1209,15 @@ export class SqliteConversationStore implements ConversationRepository {
     const sql = `
       SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
       WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
-      ${wanted ? `AND part IN (${wanted.join(",")})` : ""} ORDER BY part DESC
+      ORDER BY part DESC
     `;
     const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
-    if (blockCount > 0) for (const part of tail || wanted ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
+    if (blockCount > 0) for (const part of tail ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
       : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
       if (!options.folded) unpackBlocks(read);
       const end = part.first_block + read.length;
-      if (wanted ? end > blockCount : next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
+      if (next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
         throw broken("parts are not contiguous");
       }
       for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
@@ -1237,7 +1227,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (full) break;
       full = tail !== undefined && bytes > tail.bytes;
     }
-    if (blockCount > 0 && !wanted && !full && next !== 0) throw broken("parts are missing");
+    if (blockCount > 0 && !full && next !== 0) throw broken("parts are missing");
     const wholeParts = new Map<number, Block[]>();
     return {
       entry: { ...entry, blocks },
@@ -3953,28 +3943,48 @@ export class SqliteConversationStore implements ConversationRepository {
     };
   }
 
-  /**
-   * Stored display entries at the absolute history indices these block ranges
-   * name (load_display_blocks); missing ones are left out. Blocks of a long
-   * entry outside its ranges may be holes.
-   */
-  loadDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
+  /** What load_display_blocks asks for (display-blocks.ts), of one snapshot; null when there is no such chat. */
+  readDisplayBlocks(id: string, request: DisplayBlocksRequest): StoredDisplayBlocks | null {
     return this.db.transaction(() => {
       const row = this.row(id);
       if (!row) return null;
-      const query = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
-      const byEntry = new Map<number, DisplayBlockRange[]>();
-      for (const range of ranges) {
-        const wanted = byEntry.get(range.entry);
-        if (wanted) wanted.push(range); else byEntry.set(range.entry, [range]);
-      }
-      const entries = new Map<number, DisplayEntry>();
-      for (const [index, wanted] of byEntry) {
-        const entry = query.get(id, index);
-        if (entry) entries.set(index, this.readDisplay(id, entry, { folded, ranges: wanted }).entry);
-      }
-      return { entries, storedMessageCount: row.stored_message_count };
+      return { ...answerDisplayBlocks(request, this.displayBlocks(id, request.folded)), storedMessageCount: row.stored_message_count, revision: this.runtimeCacheToken(id) };
     })();
+  }
+
+  /** The blocks of a chat's display, a stored part at a time. The last one stays in hand: ranges may be a block each. */
+  private displayBlocks(id: string, folded: boolean): BlocksFrom {
+    const entries = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
+    const column = folded ? "fold" : "full";
+    type PartRow = { part: number; first_block: number; json: string; hash: string };
+    const select = `SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?`;
+    const holding = this.db.query<PartRow, [string, number, number]>(`${select} AND first_block<=? ORDER BY part DESC LIMIT 1`);
+    const following = this.db.query<PartRow, [string, number, number]>(`${select} AND part=?`);
+    let index = -1, count = 0, whole: Block[] | null = null;
+    let part = -1, first = 0, read: Block[] = [];
+    return (entry, from) => {
+      if (entry !== index) {
+        const row = entries.get(id, entry);
+        const head = row && this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
+        index = entry; part = -1; read = [];
+        whole = head?.type === "ai" && head.parts === undefined ? head.blocks : null;
+        count = head?.type === "ai" ? head.parts ?? head.blocks.length : 0;
+      }
+      if (from >= count) return null;
+      if (whole) return whole.slice(from, from + 1);
+      const end = first + read.length;
+      if (part < 0 || from < first || from >= end) {
+        const next = part >= 0 && from === end;
+        const found = next ? following.get(id, entry, part + 1) : holding.get(id, entry, from);
+        const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${entry}: ${what}`);
+        if (!found) throw broken("parts are missing");
+        read = this.verifiedPart<Block[]>(entry, found);
+        if (!folded) unpackBlocks(read);
+        ({ part, first_block: first } = found);
+        if ((next && first !== end) || from >= first + read.length || first + read.length > count) throw broken("parts are not contiguous");
+      }
+      return read.slice(from - first);
+    };
   }
 
   searchTitles(query: string, limit = 50): PersistedConversationSummary[] {

@@ -43,7 +43,7 @@ export interface ConnectedClient {
   socket: Socket;
   subscriptions: Set<string>;
   /** Lines waiting for the one sendRead is writing. */
-  held?: string[];
+  held?: Array<string | Uint8Array>;
   /** Until that one is written. */
   sendingRead?: Promise<unknown>;
   /** Subscribed pages opened folded, so canonical refreshes can omit hidden work too. */
@@ -318,6 +318,15 @@ export class DaemonServer {
     }
   }
 
+  /** Send an event whose array `field` holds `items`: JSON, comma-separated. */
+  sendWith<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, items: Uint8Array): void {
+    if (client.socket.destroyed) return;
+    const { [field]: _empty, ...rest } = event;
+    for (const data of [`${JSON.stringify(rest).slice(0, -1)},${JSON.stringify(field)}:[`, items, "]}\n"]) {
+      if (client.held) client.held.push(data); else client.socket.write(data);
+    }
+  }
+
   /**
    * Send an event whose array `field` goes on with what `read` gives, a piece
    * at a time as the client takes them. What else is sent to the client
@@ -334,7 +343,7 @@ export class DaemonServer {
   private async writeRead<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, read: StoredRead): Promise<number> {
     const { socket } = client;
     if (socket.destroyed) { read.close(); return 0; }
-    const held: string[] = client.held = [];
+    const held: Array<string | Uint8Array> = client.held = [];
     const { [field]: first, ...rest } = event;
     const items = JSON.stringify(first).slice(1, -1);
     let bytes = 0;

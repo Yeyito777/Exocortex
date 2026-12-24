@@ -15,6 +15,7 @@ let id = "";
 let next = 0;
 /** Pages read on this thread. */
 let readHere: { mockClear(): void; mock: { calls: unknown[][] } };
+let blocksHere: typeof readHere;
 
 /** Patient: a worker may take seconds to start on a busy machine. */
 const reader = new PageReader(path, 10_000);
@@ -25,6 +26,8 @@ const silent = () => new Worker(URL.createObjectURL(new Blob(["postMessage({ rea
 beforeEach(async () => {
   readHere = spyOn(WriterConversationStore.prototype, "loadDisplayPage") as never;
   readHere.mockClear();
+  blocksHere = spyOn(WriterConversationStore.prototype, "readDisplayBlocks") as never;
+  blocksHere.mockClear();
   id = `pages-${next++}`;
   const conv = convStore.create(id, "anthropic", "claude-opus-5-5", "pages");
   for (let turn = 0; turn < 60; turn++) {
@@ -41,8 +44,8 @@ beforeEach(async () => {
 });
 afterEach(() => { convStore.remove(id); });
 /** For the rest of the case. */
-function readWith(other: Pick<PageReader, "read" | "stop">): Disposable {
-  usePageReaderForTest(other);
+function readWith(other: Partial<Pick<PageReader, "read" | "readBlocks">>): Disposable {
+  usePageReaderForTest({ stop() {}, read: request => (other.read ? other.read(request) : reader.read(request)), readBlocks: (chat, request) => (other.readBlocks ? other.readBlocks(chat, request) : reader.readBlocks(chat, request)) });
   return { [Symbol.dispose]() { stopPageReader(); usePageReaderForTest(reader); } };
 }
 
@@ -50,6 +53,7 @@ function client(...without: string[]) {
   const events: Event[] = [], calls: string[] = [];
   const target = { capabilities: new Set(CAPS.filter(cap => !without.includes(cap))), subscriptions: new Set<string>() };
   const handle = createHandler({
+    sendWith: (_client: unknown, event: Event, field: string, items: Uint8Array) => { events.push({ ...event, [field]: JSON.parse(`[${new TextDecoder().decode(items)}]`) }); },
     sendTo: (_client: unknown, event: Event) => { events.push(event); if (event.type === "conversation_loaded") calls.push("loaded"); return 0; },
     broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {}, sendHistoryUpdatedToSubscribers() {},
     hasSubscribers: () => false, hasLegacyHistorySubscribers: () => false,
@@ -95,6 +99,39 @@ test("every kind of page is the one read here", async () => {
   expect(there[0]!.map(event => event.type)).toEqual(["conversation_loaded", "conversation_history_loaded"]);
 });
 
+const hidden = (more: object = {}) => ({ type: "load_display_blocks", convId: id, reqId: "blocks", ranges: [{ entry: 119, start: 0, end: 30 }, { entry: 1, start: 1, end: 3 }], ...more }) as Command;
+
+test("hidden blocks are read there too, the same as here", async () => {
+  const requests = [hidden(), hidden({ folded: true }), hidden({ maxBytes: 9_000 }), hidden({ convId: "none" })];
+  const answers = async () => { const { send, events } = client(); for (const cmd of requests) await send(cmd); return events; };
+  const there = await answers();
+  expect(there).toMatchObject([
+    { ranges: [{ entry: 119, start: 0, blocks: { length: 19 } }, { entry: 1, start: 1, blocks: [{ type: "tool_call", input: { command: "x ".repeat(3000) } }, { type: "tool_result" }] }] },
+    { ranges: [{ blocks: { length: 19 } }, { blocks: [{ type: "tool_call", input: {}, elided: { entry: 1, block: 1 } }, { type: "tool_result" }] }] },
+    { truncated: true, ranges: [{ entry: 119, start: 0 }] },
+    { type: "error" },
+  ]);
+  expect(blocksHere.mock.calls.length).toBe(0);
+  using _failing = readWith(new PageReader(path, 20, silent));
+  expect(await answers()).toEqual(there);
+  expect(blocksHere.mock.calls.length).toBe(3);
+  // A chat memory has more of than the store is read from memory, and cut there where the limit is.
+  convStore.get(id)!.messages.push({ role: "user", content: "unsaved", metadata: null });
+  expect((await answers()).slice(0, 2)).toEqual(there.slice(0, 2));
+});
+
+test("hidden blocks of a chat that changes meanwhile are read again, in the end here", async () => {
+  const { send, events } = client();
+  let reads = 0;
+  using _changing = readWith({ readBlocks: async (chat, request) => { const blocks = await reader.readBlocks(chat, request); if (++reads < 3) say("again"); return blocks; } });
+  await send(hidden());
+  expect([reads, blocksHere.mock.calls.length, events.length]).toEqual([3, 0, 1]);
+  using _always = readWith({ readBlocks: async (chat, request) => { const blocks = await reader.readBlocks(chat, request); say("again"); return blocks; } });
+  await send(hidden());
+  expect(blocksHere.mock.calls.length).toBe(1);
+  expect((events[1] as { ranges?: unknown }).ranges).toEqual((events[0] as { ranges?: unknown }).ranges);
+});
+
 test("a chat that changes while it is read is read there again", async () => {
   const { send, events } = client();
   const opened = send(open());
@@ -106,7 +143,6 @@ test("a chat that changes while it is read is read there again", async () => {
 
 test("a chat that never holds still is read here in the end", async () => {
   using _changing = readWith({
-    stop() {},
     read: async request => { const pages = await reader.read(request); say("again"); return pages; },
   });
   const { send, events } = client();
@@ -132,7 +168,6 @@ test("a save on its way to the disk is waited for without holding anyone up", as
 test("the newest page does not wait for the older one, which is of the same snapshot", async () => {
   const older = Promise.withResolvers<void>();
   using _slow = readWith({
-    stop() {},
     read: async request => {
       const pages = await reader.read(request);
       return pages && { ...pages, older: Promise.all([pages.older, older.promise]).then(([page]) => page) };
@@ -245,7 +280,6 @@ test("a watched copy of a chat that keeps changing gets one push, the newest sta
   const { events, pushes } = await watching({ peek: true });
   let changes = 0;
   using _changing = readWith({
-    stop() {},
     read: async request => {
       const pages = await reader.read(request);
       await pages?.older;
@@ -263,7 +297,7 @@ test("a watched copy of a chat that keeps changing gets one push, the newest sta
 
 test("a push has the pages an open would send, wherever they are read", async () => {
   for (const read of [reader.read.bind(reader), async () => null]) {
-    using _reads = readWith({ stop() {}, read });
+    using _reads = readWith({ read });
     readHere.mockClear();
     const { send, events, pushes } = await watching({ peek: true });
     say("another");

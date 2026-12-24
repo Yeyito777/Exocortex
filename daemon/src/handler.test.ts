@@ -4140,6 +4140,7 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     const sent: Array<any> = [];
     const server = {
       sendTo: mock((_client: unknown, event: unknown) => { sent.push(event); }),
+      sendWith: mock((_client: unknown, event: object, field: string, items: Uint8Array) => { sent.push({ ...event, [field]: JSON.parse(`[${new TextDecoder().decode(items)}]`) }); }),
       broadcast: mock(() => {}), sendToSubscribers: mock(() => {}),
       sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}),
       unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
@@ -4212,7 +4213,7 @@ describe("handler load_conversation late-join streaming snapshots", () => {
     expect(limited.truncated).toBe(true);
     expect(limited.ranges.length).toBeGreaterThan(0);
     expect(limited.ranges.length).toBeLessThan(10);
-    expect(JSON.stringify(limited.ranges).length).toBeLessThan(5_000 + 2_500);
+    expect(JSON.stringify(limited.ranges).length).toBeLessThan(2 * 5_000);
     expect(limited.ranges[0]).toMatchObject({ start: firstCall, blocks: [{ toolCallId: "call-0" }] });
     const [tiny] = await run(capable, { type: "load_display_blocks", convId, reqId: "tiny", ranges: singles, maxBytes: 1 });
     expect(tiny.ranges).toHaveLength(1);

@@ -84,14 +84,16 @@ test("other events of the client wait for the read's line, a second read for the
   const event = (convId: string) => ({ type: "tool_outputs_loaded", reqId: convId, convId, outputs: [] }) as Extract<Event, { type: "tool_outputs_loaded" }>;
   const first = server!.sendRead(client, event("one"), "outputs", (await openAllToolOutputs(conv.id, path))!);
   server!.sendTo(client, { type: "ack", reqId: "between" });
+  server!.sendWith(client, { type: "display_blocks_loaded", reqId: "blocks", convId: "c", ranges: [], truncated: true }, "ranges", new TextEncoder().encode('{"entry":1,"start":0,"blocks":[]}'));
   const second = server!.sendRead(client, event("two"), "outputs", (await openAllToolOutputs(conv.id, path))!);
   await Promise.all([first, second]);
   server!.sendTo(client, { type: "ack", reqId: "after" });
-  await until(() => lines().length === 4);
+  await until(() => lines().length === 5);
   const got = lines().map(line => JSON.parse(line));
-  expect(got.map(item => item.reqId)).toEqual(["one", "between", "two", "after"]);
+  expect(got.map(item => item.reqId)).toEqual(["one", "between", "blocks", "two", "after"]);
+  expect(got[2]).toEqual({ type: "display_blocks_loaded", reqId: "blocks", convId: "c", truncated: true, ranges: [{ entry: 1, start: 0, blocks: [] }] });
   expect(got[0].outputs).toEqual(store.loadToolOutputs(conv.id));
-  expect(got[2].outputs).toEqual(got[0].outputs);
+  expect(got[3].outputs).toEqual(got[0].outputs);
   socket.destroy();
 }, 15_000);
 
