@@ -14,7 +14,9 @@ more to the daemon log:
 - `job` is the named work the freeze was in and `parts` the named work inside
   it. `between X and Y` (or `after X`) means none was named: it lies between those.
   It is listed behind the named jobs when they do not account for the freeze.
-- `jobs` is the time per job since the previous one-second tick.
+  Such a freeze is only seen by a tick (every 50 ms) that comes late, so one
+  under 150 ms can be missed; `ms` includes up to 50 ms before it began.
+- `jobs` is the time per job since the previous tick.
 
 Name main-thread work that may be slow with `job("what it does", () => …)`; it
 costs 0.15 µs. Only its synchronous part counts, up to the first `await`;

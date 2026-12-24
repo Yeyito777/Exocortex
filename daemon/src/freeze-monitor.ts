@@ -11,7 +11,8 @@
 import { openSync, readSync } from "node:fs";
 import { log } from "./log";
 
-const TICK_MS = 1_000;
+/** A freeze outside any job shows only as a late tick, so one can go unseen up to this long past FREEZE_WARN_MS. Costs about 1 ms of CPU a second. */
+const TICK_MS = 50;
 export const FREEZE_WARN_MS = 100;
 /** Shorter stretches are not worth keeping a breakdown of. */
 const STRETCH_MIN_MS = 50;
@@ -133,6 +134,13 @@ function rounded(times: Map<string, number>): Record<string, number> {
  */
 export function describeFreeze(lagMs: number, now = performance.now()): Record<string, unknown> | null {
   const reading = read(now);
+  if (lagMs < FREEZE_WARN_MS && stretches.length === 0) {
+    faults = process.resourceUsage().majorPageFault;
+    last = reading;
+    busy.clear();
+    gap = null;
+    return null;
+  }
   const tail = since(last, reading, `after ${lastJob}`);
   stretches.sort((a, b) => b.ms - a.ms);
   const longest = Math.max(lagMs, stretches[0]?.ms ?? 0);
@@ -156,14 +164,14 @@ export function describeFreeze(lagMs: number, now = performance.now()): Record<s
 
 let timer: ReturnType<typeof setInterval> | null = null;
 
-export function startFreezeMonitor(): void {
+export function startFreezeMonitor(onFreeze = (report: Record<string, unknown>) => log("warn", `perf: event_loop_lag ${JSON.stringify(report)}`)): void {
   if (timer) return;
   let expectedAt = performance.now() + TICK_MS;
   timer = setInterval(() => {
     const now = performance.now();
     const report = describeFreeze(now - expectedAt, now);
     expectedAt = now + TICK_MS;
-    if (report) log("warn", `perf: event_loop_lag ${JSON.stringify(report)}`);
+    if (report) onFreeze(report);
   }, TICK_MS);
   timer.unref();
 }

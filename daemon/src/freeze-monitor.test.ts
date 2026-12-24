@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { describeFreeze, job, jobs } from "./freeze-monitor";
+import { describeFreeze, job, jobs, startFreezeMonitor, stopFreezeMonitor } from "./freeze-monitor";
 
 const spin = (ms: number) => { const end = performance.now() + ms; while (performance.now() < end) { /* busy */ } };
 type Report = { lagMs: number; freezes: Array<Record<string, any>>; jobs: Record<string, number> };
@@ -49,4 +49,19 @@ test("short work is no freeze, and errors and results pass through", () => {
   const wrapped = jobs("turn", { value: 3, add: (a: number, b: number) => a + b });
   expect([wrapped.value, wrapped.add(1, 2)]).toEqual([3, 3]);
   expect(describeFreeze(0)).toBeNull();
+});
+
+test("the running monitor sees a freeze nothing is named in, wherever it falls", async () => {
+  const reports: Report[] = [];
+  startFreezeMonitor(report => reports.push(report as Report));
+  try {
+    for (const idle of [70, 130]) {
+      await Bun.sleep(idle);
+      job("append to chat", () => {});
+      reports.length = 0;
+      Bun.sleepSync(250);
+      await Bun.sleep(60);
+      expect(reports.some(({ lagMs, freezes }) => lagMs >= 190 && freezes[0]!.job === "after append to chat" && freezes[0]!.ms >= 245)).toBe(true);
+    }
+  } finally { stopFreezeMonitor(); }
 });
