@@ -346,12 +346,12 @@ describe("folders", () => {
     expect(getSummary(id)).toMatchObject({ id, title: "original" });
   });
 
-  test("gives a clone a separate empty workspace", () => {
+  test("gives a clone a separate empty workspace", async () => {
     const id = mkId("workspace-clone-source");
     create(id, "openai", "gpt-5.4", "workspace clone");
     writeFileSync(join(conversationWorkspaceDir(id), "source-only.txt"), "source");
 
-    const cloned = clone(id)!;
+    const cloned = (await clone(id))!;
     IDS.push(cloned.id);
     expect(existsSync(conversationWorkspaceDir(cloned.id))).toBe(true);
     expect(existsSync(join(conversationWorkspaceDir(cloned.id), "source-only.txt"))).toBe(false);
@@ -431,7 +431,7 @@ describe("folders", () => {
     expect(getFolderInstructions(folder.id)).toBe("");
   });
 
-  test("undo restores conversation mark, rename, pin, and clone sidebar actions", () => {
+  test("undo restores conversation mark, rename, pin, and clone sidebar actions", async () => {
     const id = mkId("undo-conv-metadata");
     create(id, "openai", "gpt-5.4", "Original Title");
 
@@ -450,7 +450,7 @@ describe("folders", () => {
     expect(undoDelete()).toEqual({ type: "sidebar_state" });
     expect(getSummary(id)?.pinned).toBe(false);
 
-    const cloned = clone(id)!;
+    const cloned = (await clone(id))!;
     IDS.push(cloned.id);
     expect(getSummary(cloned.id)).toMatchObject({ id: cloned.id });
     expect(undoDelete()).toEqual({ type: "sidebar_state", deletedConvIds: [cloned.id] });
@@ -541,11 +541,11 @@ describe("folders", () => {
     expect(listSidebarState().folders.some(candidate => candidate.id === unwrapFolder.id)).toBe(false);
   });
 
-  test("redo restores a clone after undo removes it", () => {
+  test("redo restores a clone after undo removes it", async () => {
     const id = mkId("redo-clone-source");
     create(id, "openai", "gpt-5.4", "clone source");
 
-    const cloned = clone(id)!;
+    const cloned = (await clone(id))!;
     IDS.push(cloned.id);
     expect(undoDelete()).toEqual({ type: "sidebar_state", deletedConvIds: [cloned.id] });
     expect(getSummary(cloned.id)).toBeNull();

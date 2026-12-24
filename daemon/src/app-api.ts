@@ -782,6 +782,9 @@ export async function endAppConversation(convId: string, reason: AppConversation
   if (live?.sessionId) claude.push({ sessionId: live.sessionId, ...(record.cwd ? { cwd: record.cwd } : {}) });
   live?.close(`its app conversation ended (${reason})`);
   const existed = convStore.purge(convId) || !convStore.hasConversation(convId);
+  // Deleted for good is only said once it is.
+  await convStore.allStored();
+  if (getAppRecord(convId) !== record) return false;
   // The daemon's own working directory is the Claude Code project of its sessions alone.
   const workspace = daemonCreatedAppWorkspace(record);
   removeClaudeSessionFiles(claude);

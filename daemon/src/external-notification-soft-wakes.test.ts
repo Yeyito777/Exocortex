@@ -277,10 +277,10 @@ describe("external notification command soft wakes", () => {
     }
     startExternalNotificationSoftWakeService();
 
-    await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0);
+    await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0, 15_000); // three Python processes
     expect(readFileSync(outputPath, "utf8").replace(/\r\n/g, "\n")).toBe("0\n1\n2\n");
     rmSync(outputPath, { force: true });
-  });
+  }, 20_000);
 
   test("retries a checkpointed hard wake after durable message-queue persistence recovers", async () => {
     const convId = makeConversation("soft-wake-queue-retry");

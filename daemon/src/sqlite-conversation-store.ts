@@ -41,9 +41,8 @@ import {
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
-import { buildDisplayData } from "./display";
+import { buildDisplayData, type ToolSummarizerFn } from "./display";
 import type { DisplayEntry } from "./display";
-import { summarizeTool } from "./tools/registry";
 import type {
   ConversationBtwPersistenceState,
   ConversationIndexEntry,
@@ -54,6 +53,7 @@ import type {
   SaveUnwindOptions,
   TrashStackEntry,
 } from "./json-persistence";
+import type { FirstPage, PageAnswer, PageRequest, PagesRequest } from "./page-reads";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
 import { pageWindowLimits, selectHistoryWindow, type HistoryWindow, type DisplayBlockRange, type HistoryWindowCandidate, type HistoryWindowOptions } from "./history-pagination";
 import * as legacy from "./json-persistence";
@@ -76,6 +76,13 @@ import { sqliteConversationStorePath } from "./live-database";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 export { sqliteConversationStorePath } from "./live-database";
+
+/**
+ * Loaded when a display is first built. The registry brings in every tool and
+ * provider, 200 modules against this store's 34, and most workers that open the
+ * store never build a display: starting one took ten times as long for it.
+ */
+const summarizeTool: ToolSummarizerFn = (...args) => (require("./tools/registry") as typeof import("./tools/registry")).summarizeTool(...args);
 
 const SCHEMA_VERSION = 16;
 /** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
@@ -414,8 +421,8 @@ function sqlPlaceholders(count: number): string {
 
 /**
  * True when opening `path` for writing would neither migrate the schema nor run
- * the legacy import, so startup can skip the schema worker (whose module graph
- * alone costs ~200ms). Any doubt, including a missing file, answers false.
+ * the legacy import, so startup can skip the schema worker.
+ * Any doubt, including a missing file, answers false.
  */
 export function sqliteConversationStoreIsCurrent(path: string, importLegacy: boolean): boolean {
   if (!existsSync(path)) return false;
@@ -3477,7 +3484,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo = true): boolean {
     const existing = entry.conversationIds.filter((id) => this.has(id));
-    if (existing.length !== entry.conversationIds.length) return false;
+    if (!existing.length && entry.conversationIds.length) return false;
     this.db.transaction(() => {
       const now = Date.now();
       for (const id of existing) {
@@ -3589,6 +3596,33 @@ export class SqliteConversationStore implements ConversationRepository {
     windowOptions: HistoryWindowOptions = {},
   ): StoredDisplayHistoryPage | null {
     return this.db.transaction(() => this.loadVerifiedDisplayPage(id, turns, beforeEntryIndex, windowOptions))();
+  }
+
+  /** The pages page-reads.ts asks for, of one snapshot: the first and the chat's revision to `found`, then the older one. */
+  readPages({ id, first, older }: PagesRequest, found: (page: FirstPage) => void): PageAnswer | null {
+    return this.db.transaction((): PageAnswer | null => {
+      const read = (request: PageRequest): PageAnswer => ({ request, page: this.loadVerifiedDisplayPage(id, request.turns, request.beforeEntryIndex,
+        { ...request.options, ...(request.asksForSubagents ? { isOwnSubagent: this.ownSubagentTest(id) } : {}) }) });
+      const answer = read(first), newest = answer.page;
+      const olderFollows = older !== undefined && newest?.hasOlder === true;
+      found({ ...answer, revision: this.runtimeCacheToken(id), olderFollows });
+      return olderFollows
+        ? read({ ...older, beforeEntryIndex: newest.startIndex, options: { ...older.options, beforeBlockIndex: newest.startBlockIndex } }) : null;
+    })();
+  }
+
+  private ownSubagentTest(id: string): (sender: string) => boolean {
+    const known = new Map<string, boolean>();
+    return sender => {
+      let own = known.get(sender);
+      if (own === undefined) {
+        const parent = this.db.query<{ parent: string | null }, [string]>(
+          "SELECT json_extract(subagent_policy_json, '$.parentConversationId') AS parent FROM conversations WHERE id=? AND deleted_at IS NULL",
+        ).get(sender)?.parent;
+        known.set(sender, own = parent === id);
+      }
+      return own;
+    };
   }
 
   /**

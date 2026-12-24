@@ -442,22 +442,44 @@ export function appendMessages(conv: Conversation, expectedStoredMessageCount: n
   jsonPersistence.save(conv);
 }
 
-export function trashConversations(ids: string[], recordUndo = true): string[] {
-  return backend === "sqlite" ? store().trashConversations(ids, recordUndo) : jsonPersistence.trashConversations(ids, recordUndo);
+/**
+ * Returns the conversations deleted: with a writer all of them, which may not
+ * be stored yet. `stored` runs once they are.
+ */
+export function trashConversations(ids: string[], recordUndo: boolean, stored: () => void): string[] {
+  if (written) {
+    written.remove("trashConversations", [ids, recordUndo], ids, stored);
+    return ids;
+  }
+  const moved = backend === "sqlite" ? store().trashConversations(ids, recordUndo) : jsonPersistence.trashConversations(ids, recordUndo);
+  if (moved.length > 0) stored();
+  return moved;
 }
 
-/** Delete conversations for good (app conversations): no trash, no undo entry. */
-export function purgeConversations(ids: string[]): string[] {
-  return backend === "sqlite" ? store().purgeConversations(ids) : jsonPersistence.purgeConversations(ids);
+/** Delete a conversation for good (app conversations): no trash, no undo entry. `allStored` tells when it is stored. */
+export function purgeConversation(id: string): void {
+  if (written) written.remove("purgeConversations", [[id]], [id]);
+  else if (backend === "sqlite") store().purgeConversations([id]);
+  else jsonPersistence.purgeConversations([id]);
 }
+
+/** Resolves once every write made so far is stored or refused. */
+export function allStored(): Promise<void> { return written?.writer.settled() ?? Promise.resolve(); }
 
 export function trashFile(id: string): void {
   if (backend === "sqlite") store().trashConversations([id]);
   else jsonPersistence.trashFile(id);
 }
 
-export function trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo = true): boolean {
-  return backend === "sqlite" ? store().trashFolderRecursive(entry, recordUndo) : jsonPersistence.trashFolderRecursive(entry, recordUndo);
+/** As trashConversations, for a folder and all in it. */
+export function trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo: boolean, stored: () => void): boolean {
+  if (written) {
+    written.remove("trashFolderRecursive", [entry, recordUndo], entry.conversationIds, stored);
+    return true;
+  }
+  const moved = backend === "sqlite" ? store().trashFolderRecursive(entry, recordUndo) : jsonPersistence.trashFolderRecursive(entry, recordUndo);
+  if (moved) stored();
+  return moved;
 }
 
 export function restoreConversationsFromTrash(ids: string[]): Conversation[] {
@@ -474,10 +496,11 @@ export function load(id: string): Conversation | null {
 }
 
 /** Clone canonical state plus undo while allowing normalized stores to copy rows in-place. */
-export function cloneConversation(
+export async function cloneConversation(
   sourceId: string,
   target: ConversationCloneTarget,
-): PersistedConversationSummary | null {
+): Promise<PersistedConversationSummary | null> {
+  if (written) return written.later("cloneConversation", [sourceId, target], true);
   if (backend === "sqlite") return store().cloneConversation(sourceId, target);
   const source = jsonPersistence.load(sourceId);
   if (!source) return null;

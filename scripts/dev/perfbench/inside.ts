@@ -1,6 +1,7 @@
 // Runs inside the sandbox made by ./run. See docs/perfbench.md.
 import net from "node:net";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dlopen, FFIType } from "bun:ffi";
+import { existsSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { loadavg } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
@@ -172,6 +173,26 @@ if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]
     put(`open ${kind} · ${pass}, with older page ms`, back);
   }
 }
+if (want("cold")) {
+  // The chat's pages are not in memory: the usual case on a database many times larger.
+  const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
+  const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
+  const t: number[] = [], back: number[] = [];
+  await stall("open cold", async () => {
+    for (let pass = 0; pass < 3; pass++) for (const convId of [...big, ...typical.slice(0, 15)]) {
+      symbols.posix_fadvise(file, 0, 0, DONTNEED);
+      const { ms, event } = await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded");
+      t.push(ms);
+      if (event.hasOlderHistory) {
+        symbols.posix_fadvise(file, 0, 0, DONTNEED);
+        back.push((await client.ask({ type: "load_conversation_history", convId, requestSource: "viewport", turns: 15, folded: true, viewport, beforeEntryIndex: event.historyStartIndex, beforeBlockIndex: event.historyStartBlockIndex ?? 0 }, "conversation_history_loaded")).ms);
+      }
+      client.send({ type: "unsubscribe", convId });
+      await Bun.sleep(15);
+    }
+  });
+  put("open cold · ms", t); put("open cold · older page ms", back);
+}
 if (want("scroll")) {
   const t: number[] = [];
   for (const convId of [...big, ...typical.slice(0, 10)]) {
@@ -220,7 +241,7 @@ const turn = async (c: Client, convId: string) => {
   return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
 };
 const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, ...(claude ? { provider: "anthropic", model: "claude-opus-5-6" } : { provider: "openrouter", model: "nousresearch/hermes-4-70b" }), title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
-if (want("turn") || want("long") || want("quiet")) {
+if (want("turn") || want("watch") || want("long") || want("quiet")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
   if (!offered) throw new Error("the fake model was never offered a shell tool");
@@ -256,20 +277,41 @@ if (want("turn")) {
   put("12 agents busy · daemon CPU per turn ms", [(cpu() - c1) / 12]);
   put("12 agents busy · open ms", opens); put("12 agents busy · token to client ms", busyDelta);
 }
+if (want("watch")) {
+  // Going to and from a chat whose agent is working: it changes while its page is read.
+  rounds = 40; tokensPerS = 1000;
+  const convId = await fresh(client), other = await Client.open(), t: number[] = [];
+  let running = true;
+  const done = turn(client, convId).finally(() => { running = false; });
+  while (running) {
+    t.push((await other.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded")).ms);
+    other.send({ type: "unsubscribe", convId });
+    await Bun.sleep(7);
+  }
+  await done;
+  put("working chat · open ms", t);
+  rounds = 8; tokensPerS = 200;
+}
 if (want("quiet")) {
   // One agent alone, many turns: small differences in a turn's cost show here.
   rounds = 8;
-  const own = await fresh(client), main = `/task/${daemon!.pid}`;
+  const own = await fresh(client);
   await turn(client, own);
   await Bun.sleep(3000);
-  const threads = () => new Map(readdirSync(`/proc/${daemon.pid}/task`).map(id => [`${readFileSync(`/proc/${daemon.pid}/task/${id}/comm`, "utf8").trim()} ${id}`, cpu(`/task/${id}`)]));
-  const before = threads(), i0 = cpu(), im = cpu(main);
-  await Bun.sleep(5000);
-  console.log("idle CPU ms by thread:", [...threads()].map(([name, ms]) => [name, ms - (before.get(name) ?? 0)] as const).filter(([, ms]) => ms > 0).map(([name, ms]) => `${name}: ${ms}`).join(", "));
-  put("idle · CPU ms per s", [(cpu() - i0) / 5]); put("idle · main-thread CPU ms per s", [(cpu(main) - im) / 5]);
-  const c0 = cpu(), m0 = cpu(main), n = 14;
-  for (let i = 0; i < n; i++) await turn(client, own);
-  put("quiet agent · CPU per turn ms", [(cpu() - c0) / n]); put("quiet agent · main-thread CPU per turn ms", [(cpu(main) - m0) / n]);
+  // Run time in ns by thread; the process's own clock only ticks every 10 ms.
+  const threads = () => new Map(readdirSync(`/proc/${daemon.pid}/task`).flatMap(id => {
+    const read = (file: string) => readFileSync(`/proc/${daemon.pid}/task/${id}/${file}`, "utf8");
+    try { return [[id === String(daemon.pid) ? "main" : `${read("comm").trim()} ${id}`, Number(read("schedstat").split(" ")[0]) / 1e6] as const]; } catch { return []; }
+  }));
+  const measure = async (label: string, per: number, run: () => Promise<unknown>) => {
+    const before = threads();
+    await run();
+    const spent = [...threads()].map(([name, ms]) => [name, (ms - (before.get(name) ?? 0)) / per] as const).sort((a, b) => b[1] - a[1]);
+    console.log(`${label} by thread:`, spent.filter(([, ms]) => ms >= 0.05).map(([name, ms]) => `${name}: ${ms.toFixed(2)}`).join(", "));
+    put(label, [spent.reduce((sum, [, ms]) => sum + ms, 0)]); put(`${label}, main thread`, [spent.find(([name]) => name === "main")![1]]);
+  };
+  await measure("idle · CPU ms per s", 15, () => Bun.sleep(15_000));
+  await measure("quiet agent · CPU per turn ms", 14, async () => { for (let i = 0; i < 14; i++) await turn(client, own); });
 }
 if (want("long")) {
   // One agent working through many tool rounds: what a round costs must not grow with the chat.
@@ -289,6 +331,9 @@ if (want("start")) {
   for (let i = 0; i < 3; i++) { stops.push(await stopDaemon()); starts.push(await startDaemon()); }
   put("start · socket ms", starts.slice(1).map(s => s.socketMs)); put("start · sidebar ready ms", starts.slice(1).map(s => s.listMs)); put("stop ms", stops);
 }
+const reads: Record<string, number> = {};
+for (const [, from] of readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/"pageRead":"([^"]+)"/g)) reads[from!] = (reads[from!] ?? 0) + 1;
+console.log("pages read", JSON.stringify(reads));
 const lags = existsSync(join(runtimeDir(), "exocortex.log")) ? [...readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").matchAll(/event_loop_lag \{"lagMs":([\d.]+)/g)].map(m => +m[1]!) : [];
 put("daemon-logged freezes ms", lags);
 await stopDaemon();

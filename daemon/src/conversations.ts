@@ -34,6 +34,7 @@ import { contextMessageChars } from "./context-token-attribution";
 import { externalIntegrationsByConversation, getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
+import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
@@ -789,7 +790,7 @@ export function setSubagentPolicy(id: string, policy: SubagentPolicy): boolean {
 }
 
 /** Copy the latest checkpoint/tail with a new ID, placed right after the original. */
-export function clone(id: string): ConversationSummary | null {
+export async function clone(id: string): Promise<ConversationSummary | null> {
   if (dirty.has(id)) flush(id);
   const source = summaries.get(id);
   if (!source) return null;
@@ -813,7 +814,7 @@ export function clone(id: string): ConversationSummary | null {
     newOrder = source.sortOrder + 1;
   }
 
-  const cloned = persistence.cloneConversation(id, {
+  const cloned = await persistence.cloneConversation(id, {
     id: newId,
     title: (source.title || "clone") + " 📋",
     sortOrder: newOrder,
@@ -821,6 +822,8 @@ export function clone(id: string): ConversationSummary | null {
     updatedAt: now,
   });
   if (!cloned) return null;
+  // Its folder may have been deleted meanwhile.
+  if (cloned.folderId && !folders.has(cloned.folderId)) cloned.folderId = null;
   summaries.set(newId, cloned);
   saveSummaryIndex();
   return getSummary(newId);
@@ -1059,6 +1062,16 @@ function stopConversationWorkspaceUsers(id: string): void {
   stopBackgroundTasksForConversation(id);
 }
 
+/**
+ * Moves deleted conversations' files to the trash at its second call: made once
+ * the deletion is stored (one that comes back after a crash still has its
+ * files) and once nothing of theirs is running, in either order.
+ */
+function trashWorkspacesAfter(ids: readonly string[]): () => void {
+  let calls = 0;
+  return () => { if (++calls === 2) ids.forEach(trashWorkspaceAfterConversation); };
+}
+
 function trashWorkspaceAfterConversation(id: string): void {
   try {
     trashConversationWorkspace(id);
@@ -1103,13 +1116,14 @@ export function removeMany(ids: string[], recordUndo = true): string[] {
   if (existing.length === 0) return [];
 
   for (const id of existing) materializeConversationOverlaysForTrash(id);
-  const moved = persistence.trashConversations(existing, recordUndo);
+  const trashFiles = trashWorkspacesAfter(existing);
+  const moved = persistence.trashConversations(existing, recordUndo, trashFiles);
   if (moved.length === 0) return [];
 
   for (const id of moved) stopConversationWorkspaceUsers(id);
+  trashFiles();
   let unreadChanged = false;
   for (const id of moved) {
-    trashWorkspaceAfterConversation(id);
     displayPageStore.removeDisplayProjection(id);
     unreadChanged = removeConversationState(id) || unreadChanged;
   }
@@ -1128,10 +1142,10 @@ function deleteConversationWithoutUndo(id: string): boolean {
     return false;
   }
   materializeConversationOverlaysForTrash(id);
-  const moved = persistence.trashConversations([id], false).length > 0;
-  if (!moved) return false;
+  const trashFiles = trashWorkspacesAfter([id]);
+  if (persistence.trashConversations([id], false, trashFiles).length === 0) return false;
   stopConversationWorkspaceUsers(id);
-  trashWorkspaceAfterConversation(id);
+  trashFiles();
   displayPageStore.removeDisplayProjection(id);
   const unreadChanged = removeConversationState(id);
   if (unreadChanged) saveUnreadState();
@@ -1151,7 +1165,7 @@ export function purge(id: string): boolean {
     return false;
   }
   stopConversationWorkspaceUsers(id);
-  if (!isEphemeralConversation(id)) persistence.purgeConversations([id]);
+  if (!isEphemeralConversation(id)) persistence.purgeConversation(id);
   if (pendingSystemInstructions.delete(id)) savePendingSystemInstructions();
   if (pendingModelSelections.delete(id)) savePendingModelSelections();
   displayPageStore.removeDisplayProjection(id);
@@ -2537,6 +2551,9 @@ export function appendMessages(
 /** Resolves once everything saved of this conversation so far is stored, and rejects when it was refused. */
 export function saved(id: string): Promise<void> { return persistence.saved(id); }
 
+/** Resolves once every write made so far is stored or refused. */
+export function allStored(): Promise<void> { return persistence.allStored(); }
+
 /** Whether a save of this conversation is under way: reading its history would wait for it. */
 export function saving(id: string): boolean { return persistence.saving(id); }
 
@@ -3131,11 +3148,12 @@ export function deleteFolder(folderId: string, mode: "recursive" | "unwrap" = "r
   }
 
   for (const convId of conversationIds) materializeConversationOverlaysForTrash(convId);
-  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds, ...folderInstructionSnapshots(folderIds) }, recordUndo)) {
+  const trashFiles = trashWorkspacesAfter(conversationIds);
+  if (!persistence.trashFolderRecursive({ type: "folder_recursive", folderId, folders: folderSnapshots, conversationIds, ...folderInstructionSnapshots(folderIds) }, recordUndo, trashFiles)) {
     return false;
   }
   for (const convId of conversationIds) stopConversationWorkspaceUsers(convId);
-  for (const convId of conversationIds) trashWorkspaceAfterConversation(convId);
+  trashFiles();
   for (const convId of conversationIds) displayPageStore.removeDisplayProjection(convId);
 
   let unreadChanged = false;
@@ -3290,6 +3308,8 @@ export type PendingStreamSnapshot = NonNullable<ConversationRenderSnapshot["pend
 
 /** Optional phase timings for diagnosing slow conversation opens/history loads. */
 export interface RenderSnapshotDiagnostics {
+  /** Where a stored page was read: "worker", or "here" and why. */
+  pageRead?: string;
   conversationCacheHit: boolean;
   snapshotCacheHit: boolean;
   /** Compact page projection hit; false means this request built the index. */
@@ -3320,6 +3340,7 @@ export function getStoredDisplayPage(
   beforeEntryIndex?: number,
   diagnostics?: Partial<RenderSnapshotDiagnostics>,
   windowOptions?: HistoryWindowOptions,
+  read?: PageRead,
 ): StoredDisplayHistoryPage | null {
   // Ephemeral conversations have no stored projection: callers build it from memory.
   if (isEphemeralConversation(id)) return null;
@@ -3331,7 +3352,12 @@ export function getStoredDisplayPage(
   if (persistence.isSqliteConversationStore()) {
     if (dirty.has(id)) return null;
     const readStartedAt = diagnostics ? performance.now() : 0;
-    const page = persistence.loadDisplayPage(id, turns, beforeEntryIndex, windowOptions);
+    const readThere = read?.stored && persistence.conversationReadIsCurrent(id, read.stored.revision)
+      ? pageFor(read.stored, pageRequest(turns, beforeEntryIndex, windowOptions)) : undefined;
+    if (read) read.used = readThere !== undefined;
+    const from = readThere !== undefined ? "worker" : !read ? "here" : read.failed ? "here: reader failed" : "here: changed meanwhile";
+    const page = readThere !== undefined ? readThere
+      : job(`page read ${from}`, () => persistence.loadDisplayPage(id, turns, beforeEntryIndex, windowOptions));
     const loadedConversation = conversations.get(id);
     // Preserve the existing safety fallback for direct in-memory mutations that
     // have not yet been marked dirty/flushed (notably test and maintenance code).
@@ -3342,6 +3368,7 @@ export function getStoredDisplayPage(
       diagnostics.conversationCacheHit = conversationCacheHit;
       diagnostics.snapshotCacheHit = false;
       diagnostics.displayPageHit = true;
+      diagnostics.pageRead = from;
       diagnostics.displayPageReadMs = performance.now() - readStartedAt;
       diagnostics.displayPageWriteMs = 0;
       diagnostics.streaming = streaming.isStreaming(id);
@@ -3573,6 +3600,29 @@ export function displayIsStored(id: string): boolean {
   const runtime = conversations.get(id);
   if (runtime && dirty.has(id) && archiveWindow(runtime.messages)) flush(id);
   return !dirty.has(id);
+}
+
+/** What reading a chat's pages ahead gave: them, or why there are none. */
+export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: number; /** getStoredDisplayPage gave this page. */ used?: boolean }
+
+/**
+ * Pages read in a worker, for getStoredDisplayPage to use in the step that
+ * follows. Null when the store does not have this chat's display. A chat that
+ * keeps changing is read here in the end; its pages are in memory by then.
+ */
+export async function readPagesAhead(request: PagesRequest): Promise<PageRead | null> {
+  const { id } = request;
+  const startedAt = performance.now();
+  const took = () => ({ ms: performance.now() - startedAt });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!displayIsStored(id)) return null;
+    // What is on its way to the disk is part of the page.
+    if (saving(id)) await saved(id).catch(() => {});
+    const stored = await readPages(request);
+    if (!stored) return { stored: null, failed: true, ...took() };
+    if (displayIsStored(id) && !saving(id) && persistence.conversationReadIsCurrent(id, stored.revision)) return { stored, ...took() };
+  }
+  return { stored: null, ...took() };
 }
 
 /** What getRenderSnapshot gives, but for the entries that follow `head`; null when `head` is no longer current. */
