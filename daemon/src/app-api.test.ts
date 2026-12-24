@@ -1,4 +1,4 @@
-import { flushDiskSync } from "./disk-queue";
+import { diskSettled, flushDiskSync } from "./disk-queue";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { connect, type Socket } from "node:net";
@@ -273,9 +273,10 @@ describe("creating app conversations", () => {
     const saved = await createApp(client, { tools: { app: [{ name: "lookup", description: "d", inputSchema: { type: "object" } }] } });
     const temporary = await createApp(client, { lifetime: "temporary", idleTtlMs: 5000 });
     const ephemeral = await createApp(client, { lifetime: "ephemeral" });
-    const file = JSON.parse(readFileSync(registry.appRegistryPath(), "utf8")) as { conversations: Record<string, unknown> };
+    const file = JSON.parse(readFileSync(registry.appRegistryPath(), "utf8")) as { shared: unknown[]; conversations: Record<string, { appTools: number }> };
     expect(Object.keys(file.conversations).sort()).toEqual([saved, temporary].sort());
-    expect(file.conversations[saved]).toMatchObject({ app: "demo", lifetime: "saved", appTools: [{ name: "lookup" }] });
+    expect(file.conversations[saved]).toMatchObject({ app: "demo", lifetime: "saved" });
+    expect(file.shared[file.conversations[saved]!.appTools]).toMatchObject([{ name: "lookup" }]);
     expect(file.conversations[temporary]).toMatchObject({ lifetime: "temporary", idleTtlMs: 5000 });
     // A restart reads them back; the ephemeral one is gone with the daemon.
     registry.resetAppRegistryForTests();
@@ -284,6 +285,54 @@ describe("creating app conversations", () => {
     expect(registry.isAppConversation(ephemeral)).toBe(false);
     created.splice(created.indexOf(ephemeral), 1);
     convStore.purge(ephemeral);
+  });
+});
+
+describe("the record file", () => {
+  const record = (convId: string) => ({
+    convId, app: "demo", lifetime: "saved" as const, createdAt: 1, lastActivityAt: 1,
+    system: { text: "SAME SYSTEM", base: "none" as const }, builtin: [], appTools: [{ name: "lookup", description: "SAME TOOL", inputSchema: { type: "object" as const } }],
+  });
+  const text = () => readFileSync(registry.appRegistryPath(), "utf8");
+
+  test("holds a system prompt and tools many conversations share once, and reads the older format", async () => {
+    const old = { version: 1, conversations: { "old-1": record("old-1"), "old-2": record("old-2") } };
+    await diskSettled();
+    writeFileSync(registry.appRegistryPath(), JSON.stringify(old));
+    registry.resetAppRegistryForTests();
+    expect(registry.loadAppRegistry()).toBe(2);
+    expect(registry.getAppRecord("old-1")!.appTools).toBe(registry.getAppRecord("old-2")!.appTools);
+    await Promise.all([registry.registerAppConversation(record("new-1")), registry.setAppTools("old-2", [])]);
+    expect([text().split("SAME SYSTEM").length, text().split("SAME TOOL").length]).toEqual([2, 2]);
+    // What a daemon that only knows the older format can go back to.
+    expect(JSON.parse(readFileSync(`${registry.appRegistryPath()}.v1`, "utf8"))).toEqual(old);
+    registry.resetAppRegistryForTests();
+    expect(registry.loadAppRegistry()).toBe(3);
+    expect(registry.getAppRecord("old-1")).toEqual(record("old-1"));
+    expect(registry.getAppRecord("new-1")).toEqual(record("new-1"));
+    expect(registry.getAppRecord("old-2")).toEqual({ ...record("old-2"), appTools: [] });
+    registry.resetAppRegistryForTests();
+    rmSync(registry.appRegistryPath());
+  });
+
+  test("a conversation is created only once its record is stored, and not at all when it cannot be", async () => {
+    const client = await asApp();
+    const path = registry.appRegistryPath();
+    registry.setAppRegistryPathForTests(join(scratch, "a-file", "app-conversations.json"));
+    writeFileSync(join(scratch, "a-file"), "");
+    try {
+      const id = convStore.generateId();
+      const [answer] = await run(client, { type: "new_conversation", reqId: "no", convId: id, app: "demo", provider: "openai", model: "gpt-5.4" });
+      expect(answer).toMatchObject({ type: "error", reqId: "no" });
+      expect([registry.isAppConversation(id), convStore.hasConversation(id)]).toEqual([false, false]);
+    } finally { registry.setAppRegistryPathForTests(path); rmSync(join(scratch, "a-file")); }
+    // The same id again while the first is being stored.
+    const id = convStore.generateId();
+    created.push(id);
+    const events = (await Promise.all(["one", "two"].map(reqId => run(client, { type: "new_conversation", reqId, convId: id, app: "demo", provider: "openai", model: "gpt-5.4" })))).flat();
+    expect(events.filter(event => event.type === "conversation_created")).not.toHaveLength(0);
+    expect(events).toContainEqual(expect.objectContaining({ type: "error", reqId: "two" }));
+    expect(text()).toContain(id);
   });
 });
 
@@ -443,6 +492,7 @@ describe("deleting and expiring", () => {
     created.splice(created.indexOf(withWorkspace), 1);
     expect(existsSync(workspace)).toBe(false);
     expect(existsSync(join(dataDir(), "trash", "workspaces", withWorkspace))).toBe(false);
+    await diskSettled();
     expect(readFileSync(registry.appRegistryPath(), "utf8")).not.toContain(withWorkspace);
   });
 
@@ -471,7 +521,7 @@ describe("deleting and expiring", () => {
   });
 
   test("startup drops records whose conversation is gone and sweeps what crashed ephemeral conversations left", async () => {
-    registry.registerAppConversation({ convId: "gone-1", app: "demo", lifetime: "saved", createdAt: 0, lastActivityAt: 0, system: { text: "", base: "none" }, builtin: [], appTools: [] });
+    await registry.registerAppConversation({ convId: "gone-1", app: "demo", lifetime: "saved", createdAt: 0, lastActivityAt: 0, system: { text: "", base: "none" }, builtin: [], appTools: [] });
     const leftover = join(workspaces.ephemeralWorkspaceRoot(), "crashed-conv");
     mkdirSync(leftover, { recursive: true });
     const project = join(scratch, "claude", "projects", workspaces.claudeProjectDirName(leftover));
@@ -490,6 +540,7 @@ describe("the server keeps hidden conversations and app clients apart", () => {
     const realServer = new DaemonServer(path, (client, command) => {
       if (command.type === "client_capabilities" && command.app) client.app = command.app;
       if (command.type === "subscribe") realServer.subscribe(client, command.convId);
+      if (command.type === "ping") client.hasState = true;
     });
     realServer.setHiddenConversationFilter(convId => convId === "hidden-1");
     await realServer.start();
@@ -508,6 +559,7 @@ describe("the server keeps hidden conversations and app clients apart", () => {
       app.socket.write(`${JSON.stringify({ type: "client_capabilities", capabilities: [], app: { name: "demo" } })}\n`);
       app.socket.write(`${JSON.stringify({ type: "subscribe", convId: "app-conv" })}\n`);
       watcher.socket.write(`${JSON.stringify({ type: "subscribe", convId: "hidden-1" })}\n`);
+      for (const { socket } of [tui, app, watcher]) socket.write(`${JSON.stringify({ type: "ping" })}\n`);
       await Bun.sleep(50);
       const closed: string[] = [];
       realServer.onClientClosed(client => closed.push(client.id));

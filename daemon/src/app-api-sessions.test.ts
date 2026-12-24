@@ -513,6 +513,8 @@ describe("what ephemeral conversations never write", () => {
     expect(await resolveImageForPreview(attachments.imageIdForBytes(Buffer.from(sent.base64, "base64")), ephemeral)).not.toBeNull();
     expect(stored(sent)).toBe(false);
     rememberSentImages(convStore.generateId(), [sent]);
+    // A preview asked for at once waits for it to be there.
+    expect(await resolveImageForPreview(attachments.imageIdForBytes(Buffer.from(sent.base64, "base64")))).not.toBeNull();
     expect(stored(sent)).toBe(true);
   });
 

@@ -11,10 +11,11 @@
  * directory across restarts.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
 import { dataDir } from "@exocortex/shared/paths";
 import { isProviderId, type AnnouncedReset, type ProviderId, type UsageData } from "./messages";
+import { flushDiskSync, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
 /** How long an announcement outlives its time when no reset is seen. */
@@ -118,18 +119,15 @@ export function createAnnouncedResetStore(options: AnnouncedResetStoreOptions = 
     if (!path) return;
     const data: Record<string, unknown> = {};
     for (const [provider, entry] of entries) data[provider] = { ...entry.reset, ...(entry.last ? { last: entry.last } : {}) };
-    try {
-      mkdirSync(dirname(path), { recursive: true });
-      const tmp = `${path}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`);
-      renameSync(tmp, path);
-    } catch (err) {
-      log("warn", `announced-resets: could not save ${path}: ${err instanceof Error ? err.message : err}`);
-    }
+    writeFileSoon(path, () => `${JSON.stringify(data, null, 2)}\n`, {
+      onError: err => log("warn", `announced-resets: could not save ${path}: ${err instanceof Error ? err.message : err}`),
+    });
   }
 
   function load(): void {
-    if (!path || !existsSync(path)) return;
+    if (!path) return;
+    flushDiskSync(path);
+    if (!existsSync(path)) return;
     try {
       const data = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
       for (const [provider, value] of Object.entries(data ?? {})) {

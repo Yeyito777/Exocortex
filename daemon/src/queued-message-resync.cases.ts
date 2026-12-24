@@ -106,6 +106,7 @@ async function harness(streamMessageFn: typeof streamMessage): Promise<Harness> 
   const state = createInitialState();
   const client: DaemonClient = new DaemonClient(event => handleEvent(event, state, client), socketPath);
   await client.connect();
+  client.listConversations();
   Object.assign(h, {
     server, client, state, callbacks,
     hold: () => { holding = true; },

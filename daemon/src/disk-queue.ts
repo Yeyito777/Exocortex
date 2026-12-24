@@ -16,7 +16,8 @@ import { appendFileSync, mkdirSync, renameSync, rmSync, writeFileSync } from "no
 import { appendFile, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
-interface State { content: (() => string) | null; mode?: number }
+interface State { content: (() => string) | null; mode?: number; waiting: Waiting[] }
+interface Waiting { stored: () => void; failed: (error: unknown) => void }
 
 interface Queue {
   /** The newest state to put in the file; null removes it. */
@@ -81,14 +82,21 @@ async function drain(path: string, queue: Queue): Promise<void> {
         await inDirectory(path, () => appendFile(path, append, { mode: queue.appendMode }));
       }
       queue.error = null;
+      answer(state);
     } catch (error) {
       queue.error = error;
       queue.onError?.(error);
+      answer(state, error);
     }
   }
   queue.writing = undefined;
   queue.running = null;
   if (!queue.error) queues.delete(path);
+}
+
+/** Tell who waits for this content. A second answer changes nothing. */
+function answer(state: State | undefined, error?: unknown): void {
+  for (const { stored, failed } of state?.waiting ?? []) error === undefined ? stored() : failed(error);
 }
 
 function run(path: string, queue: Queue): void {
@@ -98,13 +106,20 @@ function run(path: string, queue: Queue): void {
 /** Replace a state file. `content` is called when the write starts, so a burst of changes is written once. */
 export function writeFileSoon(path: string, content: () => string, options: { mode?: number; onError?: (error: unknown) => void } = {}): void {
   const queue = queueFor(path, options.onError);
-  queue.state = { content, mode: options.mode };
+  // Newer content includes what the replaced one had, for who waits for that.
+  queue.state = { content, mode: options.mode, waiting: queue.state?.waiting ?? [] };
   run(path, queue);
+}
+
+/** Like writeFileSoon; resolves once this content, or newer, is in the file, and rejects when it could not be written. */
+export function writeFileStored(path: string, content: () => string, options: { mode?: number } = {}): Promise<void> {
+  writeFileSoon(path, content, options);
+  return new Promise((stored, failed) => queues.get(path)!.state!.waiting.push({ stored, failed }));
 }
 
 export function removeFileSoon(path: string, onError?: (error: unknown) => void): void {
   const queue = queueFor(path, onError);
-  queue.state = { content: null };
+  queue.state = { content: null, waiting: queue.state?.waiting ?? [] };
   run(path, queue);
 }
 
@@ -134,6 +149,7 @@ export async function diskSettled(path?: string): Promise<void> {
 
 function flushQueue(path: string, queue: Queue): void {
   const state = queue.state ?? queue.writing, { append } = queue;
+  const waiting = [...queue.writing?.waiting ?? [], ...queue.state?.waiting ?? []];
   queue.state = queue.writing = undefined;
   queue.append = "";
   try {
@@ -150,6 +166,7 @@ function flushQueue(path: string, queue: Queue): void {
       database?.settle();
       rmSync(path, { force: true });
     }
+    for (const { stored } of waiting) stored();
     if (append) {
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       appendFileSync(path, append, { mode: queue.appendMode });
@@ -157,6 +174,7 @@ function flushQueue(path: string, queue: Queue): void {
   } catch (error) {
     queue.error = error;
     queue.onError?.(error);
+    for (const { failed } of waiting) failed(error);
   }
 }
 

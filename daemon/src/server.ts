@@ -58,6 +58,8 @@ export interface ConnectedClient {
    * provider-proxy events and errors, never broadcasts.
    */
   providerProxyLink?: boolean;
+  /** It was sent a conversations_list: it asked for the state the daemon keeps clients up to date on (STATE_UPDATES). */
+  hasState?: boolean;
   /** Single-use: the list this client already holds (sidebar-digest-sync). */
   sidebarDigest?: SidebarDigest;
   /** sidebar-incremental: the view the next bootstrap's first page is for (used once). */
@@ -72,6 +74,16 @@ export interface ConnectedClient {
   /** Large queue payloads last written to this socket, by stable queue id. */
   queueImages?: Map<string, string[]>;
 }
+
+/**
+ * Broadcasts that renew state a client gets whole when it asks (ping,
+ * list_conversations). A program with one request (llm_complete, a
+ * notification) never does, and gets none: they are up to MBs each. So is the
+ * whole sidebar for clients without sidebar-state-patch.
+ */
+const STATE_UPDATES: ReadonlySet<Event["type"]> = new Set([
+  "conversation_moved", "token_stats", "queue_updated", "tools_available", "user_macros", "usage_update", "connectivity_status",
+]);
 
 /** The first snapshot is self-contained. Later ones reuse only exact matches.
  * Keep metadata on the wire so changing the caption or dimensions still works. */
@@ -223,12 +235,12 @@ export class DaemonServer {
   }
 
   /**
-   * Whether a broadcast goes to this client. App clients and hidden
+   * Whether a broadcast goes to this client: STATE_UPDATES only to one that has the state. App clients and hidden
    * conversations' events go only to subscribers; app clients also learn of a
    * daemon shutdown.
    */
   private receivesBroadcast(client: ConnectedClient, event: Event, convId: string | undefined, hidden: boolean): boolean {
-    if (!client.app && !hidden) return true;
+    if (!client.app && !hidden) return client.hasState === true || !STATE_UPDATES.has(event.type);
     if (convId !== undefined && client.subscriptions.has(convId)) return true;
     return client.app !== undefined && event.type === "daemon_shutdown";
   }
@@ -277,6 +289,7 @@ export class DaemonServer {
 
   private write(client: ConnectedClient, event: Event, measureBytes: boolean): number {
     if (client.socket.destroyed) return 0;
+    if (event.type === "conversations_list") client.hasState = true;
     if (client.providerProxyLink && event.type !== "error" && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type)) return 0;
     try {
       if (event.type === "queue_updated" && client.capabilities.has("queue-image-reuse")) {
@@ -369,7 +382,7 @@ export class DaemonServer {
 
   /**
    * Send the compact reorder delta to capable clients. Materialize the legacy
-   * full sidebar snapshot at most once, and only when an older client needs it.
+   * full sidebar snapshot at most once, and only when an older client that has the list needs it.
    */
   broadcastSidebarItemsReordered(
     event: Extract<Event, { type: "sidebar_items_reordered" }>,
@@ -380,7 +393,7 @@ export class DaemonServer {
       if (client.app) continue;
       if (client.capabilities.has("sidebar-reorder-delta")) {
         this.sendTo(client, event);
-      } else {
+      } else if (client.hasState) {
         legacy ??= legacyEvent();
         this.sendTo(client, legacy);
       }
@@ -389,7 +402,7 @@ export class DaemonServer {
 
   /**
    * Send structural sidebar upserts/removals to capable clients. Older clients
-   * still receive the canonical full snapshot, materialized at most once.
+   * that have the list still receive the canonical full snapshot, materialized at most once.
    */
   broadcastSidebarStatePatched(
     event: Extract<Event, { type: "sidebar_state_patched" }>,
@@ -400,7 +413,7 @@ export class DaemonServer {
       if (client.app) continue;
       if (client.capabilities.has("sidebar-state-patch")) {
         this.sendTo(client, event);
-      } else {
+      } else if (client.hasState) {
         legacy ??= legacyEvent();
         this.sendTo(client, legacy);
       }
@@ -415,7 +428,7 @@ export class DaemonServer {
   broadcastLegacyTokenStats(snapshot: () => TokenStatsSnapshot): void {
     let event: Extract<Event, { type: "token_stats" }> | undefined;
     for (const client of this.clients.values()) {
-      if (client.capabilities.has("token-stats-on-demand") || client.providerProxyLink || client.app) continue;
+      if (client.capabilities.has("token-stats-on-demand") || client.providerProxyLink || client.app || !client.hasState) continue;
       this.sendTo(client, event ??= { type: "token_stats", stats: snapshot() });
     }
   }

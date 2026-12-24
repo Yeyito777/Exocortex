@@ -14,6 +14,7 @@
  */
 
 import { runCommand } from "./commands";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
@@ -145,6 +146,18 @@ export function findStoredImage(id: string): StoredImage | null {
 }
 
 /** Write bytes into the content-addressed store (idempotent). */
+export async function storeImageBytes(bytes: Buffer, mediaType: ImageMediaType): Promise<string> {
+  const id = imageIdForBytes(bytes);
+  const path = storedPath(id, mediaType);
+  if (existsSync(path)) return id;
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  await mkdir(attachmentsDir(), { recursive: true, mode: 0o700 });
+  await writeFile(temp, bytes, { mode: 0o600 });
+  await rename(temp, path);
+  return id;
+}
+
+/** storeImageBytes for code that cannot wait: the main thread does, for the disk. */
 export function putImageBytes(bytes: Buffer, mediaType: ImageMediaType): string {
   const id = imageIdForBytes(bytes);
   const path = storedPath(id, mediaType);
@@ -201,7 +214,7 @@ export async function storeImageFile(path: string, name = basename(path)): Promi
     await runMagick([magickInput(sniffed.mediaType), "-format", "%w", "info:-"], bytes);
   }
 
-  const id = putImageBytes(bytes, sniffed.mediaType);
+  const id = await storeImageBytes(bytes, sniffed.mediaType);
   return {
     id,
     mediaType: sniffed.mediaType,

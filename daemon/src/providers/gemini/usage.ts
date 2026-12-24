@@ -17,10 +17,11 @@
 import { job } from "../../freeze-monitor";
 import type { UsageData, UsageWindow } from "@exocortex/shared/messages";
 import type { GeminiQuotaWindows } from "@exocortex/shared/protocol";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
+import { flushDiskSync, removeFileSoon, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import { agyBinary, agyEnv, hasAgyBinary } from "./cli";
 
@@ -104,24 +105,17 @@ function refusalPath(): string {
 }
 
 function saveRefusal(): void {
-  try {
-    if (!refusal) {
-      rmSync(refusalPath(), { force: true });
-      return;
-    }
-    mkdirSync(dataDir(), { recursive: true });
-    const tmp = `${refusalPath()}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(refusal));
-    renameSync(tmp, refusalPath());
-  } catch (error) {
-    log("warn", `gemini usage: could not save the quota refusal: ${error instanceof Error ? error.message : error}`);
-  }
+  const onError = (error: unknown) => log("warn", `gemini usage: could not save the quota refusal: ${error instanceof Error ? error.message : error}`);
+  const content = JSON.stringify(refusal);
+  if (refusal) writeFileSoon(refusalPath(), () => content, { onError });
+  else removeFileSoon(refusalPath(), onError);
 }
 
 /** The refusal in force at `now`, read from disk after a restart. */
 function activeRefusal(now: number): GeminiQuotaRefusal | null {
   if (refusal === undefined) {
     refusal = null;
+    flushDiskSync(refusalPath());
     try {
       if (existsSync(refusalPath())) {
         const parsed = JSON.parse(readFileSync(refusalPath(), "utf8")) as Partial<GeminiQuotaRefusal>;

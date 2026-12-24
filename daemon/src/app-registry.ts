@@ -11,11 +11,12 @@
  * written (ephemeral). Kept free of heavy imports so the store can use it.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, linkSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { AppLifetime, AppRouteSpec, AppSandboxSpec, AppSystemBase, AppToolDef } from "@exocortex/shared/app-api";
 import type { TurnResultEvent } from "@exocortex/shared/protocol";
+import { flushDiskSync, writeFileSoon, writeFileStored } from "./disk-queue";
 import { log } from "./log";
 
 export interface AppConversationRecord {
@@ -45,12 +46,20 @@ export interface AppConversationRecord {
   endAfterTurn?: boolean;
 }
 
+/**
+ * An app gives most of its conversations the same system prompt and tools:
+ * `shared` holds each of those once and a record its place in it. (Version 1
+ * had them in every record.)
+ */
 interface RegistryFile {
-  version: 1;
-  conversations: Record<string, AppConversationRecord>;
+  version: 2;
+  shared: unknown[];
+  conversations: Record<string, Omit<AppConversationRecord, "system" | "appTools"> & { system: number; appTools: number }>;
 }
 
 const records = new Map<string, AppConversationRecord>();
+/** The systems and app tools of the records on disk by their JSON, so that equal ones are one object. */
+const common = new Map<string, object>();
 let fileOverride: string | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 const SAVE_DEBOUNCE_MS = 1_000;
@@ -66,7 +75,9 @@ export function setAppRegistryPathForTests(path: string | null): void {
 
 /** Forget every record (tests). */
 export function resetAppRegistryForTests(): void {
+  flushDiskSync(appRegistryPath());
   records.clear();
+  common.clear();
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = null;
 }
@@ -93,13 +104,17 @@ export function setEphemeralConversationsSurviveRestart(enabled: boolean): void 
 
 /** Read the saved and temporary records; ephemeral ones from an earlier daemon are gone with it. */
 export function loadAppRegistry(): number {
-  for (const [id, record] of records) if (record.lifetime !== "ephemeral") records.delete(id);
   const path = appRegistryPath();
+  flushDiskSync(path);
+  for (const [id, record] of records) if (record.lifetime !== "ephemeral") records.delete(id);
   if (!existsSync(path)) return 0;
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as RegistryFile;
-    for (const [id, record] of Object.entries(parsed.conversations ?? {})) {
-      if (isRecord(record) && record.convId === id) records.set(id, record);
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: number; shared?: unknown[]; conversations?: Record<string, Record<string, unknown>> };
+    // A daemon from before version 2 cannot read that: it can go back to this file.
+    if (parsed.version === 1) try { linkSync(path, `${path}.v1`); } catch { /* kept already */ }
+    for (const [id, stored] of Object.entries(parsed.conversations ?? {})) {
+      const record = parsed.shared ? { ...stored, system: parsed.shared[stored.system as number], appTools: parsed.shared[stored.appTools as number] } : stored;
+      if (isRecord(record) && record.convId === id) records.set(id, shareCommon(record));
       else log("warn", `app-registry: ignoring an invalid record for ${id}`);
     }
   } catch (error) {
@@ -108,51 +123,73 @@ export function loadAppRegistry(): number {
   return records.size;
 }
 
-function writeNow(): void {
+function oneOf<T extends object>(value: T): T {
+  const key = JSON.stringify(value);
+  const known = common.get(key) as T | undefined;
+  if (!known) common.set(key, value);
+  return known ?? value;
+}
+
+function shareCommon(record: AppConversationRecord): AppConversationRecord {
+  record.system = oneOf(record.system);
+  record.appTools = oneOf(record.appTools);
+  return record;
+}
+
+function fileContent(): string {
+  const places = new Map<object, number>();
+  const place = (value: object) => {
+    let at = places.get(value);
+    if (at === undefined) places.set(value, at = places.size);
+    return at;
+  };
+  const conversations: RegistryFile["conversations"] = {};
+  for (const record of records.values()) {
+    if (record.lifetime !== "ephemeral") conversations[record.convId] = { ...record, system: place(record.system), appTools: place(record.appTools) };
+  }
+  // No record has these any more.
+  for (const [key, value] of common) if (!places.has(value)) common.delete(key);
+  return JSON.stringify({ version: 2, shared: [...places.keys()], conversations } satisfies RegistryFile);
+}
+
+function saveSoon(): void {
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = null;
-  const conversations: Record<string, AppConversationRecord> = {};
-  for (const record of records.values()) {
-    if (record.lifetime !== "ephemeral") conversations[record.convId] = record;
-  }
-  const path = appRegistryPath();
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify({ version: 1, conversations } satisfies RegistryFile), { mode: 0o600 });
-    renameSync(tmp, path);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
+  writeFileSoon(appRegistryPath(), fileContent, {
+    mode: 0o600,
+    onError: error => log("error", `app-registry: could not save: ${error instanceof Error ? error.message : String(error)}`),
+  });
 }
 
 function scheduleWrite(): void {
   if (saveTimer) return;
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    try { writeNow(); } catch (error) {
-      log("error", `app-registry: could not save: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }, SAVE_DEBOUNCE_MS);
+  saveTimer = setTimeout(saveSoon, SAVE_DEBOUNCE_MS);
   saveTimer.unref?.();
 }
 
-/** Write any pending activity times (shutdown). */
+/** Write any pending activity times (shutdown, which waits for the disk before it exits). */
 export function flushAppRegistry(): void {
-  if (saveTimer) writeNow();
+  if (saveTimer) saveSoon();
+}
+
+/** A change of `record` in effect now; resolves once it is on the disk. */
+function save(record: AppConversationRecord): Promise<void> {
+  if (record.lifetime === "ephemeral") return Promise.resolve();
+  shareCommon(record);
+  return writeFileStored(appRegistryPath(), fileContent, { mode: 0o600 });
 }
 
 /**
- * Record a new app conversation before the conversation itself is created, so
- * a hidden one is never briefly an ordinary one. Throws when it cannot be saved.
+ * Record a new app conversation. Create the conversation itself only once this
+ * resolves, so a hidden one is never briefly an ordinary one, even after a
+ * crash. Rejects, forgetting the record, when it cannot be saved.
  */
-export function registerAppConversation(record: AppConversationRecord): void {
+export async function registerAppConversation(record: AppConversationRecord): Promise<void> {
   records.set(record.convId, record);
-  if (record.lifetime === "ephemeral") return;
   try {
-    writeNow();
+    await save(record);
   } catch (error) {
-    records.delete(record.convId);
+    if (records.get(record.convId) === record) records.delete(record.convId);
     throw error;
   }
 }
@@ -161,11 +198,7 @@ export function removeAppConversationRecord(convId: string): boolean {
   const record = records.get(convId);
   if (!record) return false;
   records.delete(convId);
-  if (record.lifetime !== "ephemeral") {
-    try { writeNow(); } catch (error) {
-      log("error", `app-registry: could not save after removing ${convId}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
+  if (record.lifetime !== "ephemeral") saveSoon();
   return true;
 }
 
@@ -216,19 +249,21 @@ export function touchAppConversation(convId: string, now = Date.now()): void {
   if (record.lifetime !== "ephemeral") scheduleWrite();
 }
 
-export function setAppTools(convId: string, appTools: AppToolDef[]): void {
+/** In effect at once; resolves when it is stored. */
+export async function setAppTools(convId: string, appTools: AppToolDef[]): Promise<void> {
   const record = records.get(convId);
   if (!record) return;
   record.appTools = appTools;
-  if (record.lifetime !== "ephemeral") writeNow();
+  await save(record);
 }
 
-export function setAppRoute(convId: string, route: AppRouteSpec | undefined): void {
+/** In effect at once; resolves when it is stored. */
+export async function setAppRoute(convId: string, route: AppRouteSpec | undefined): Promise<void> {
   const record = records.get(convId);
   if (!record) return;
   if (route) record.route = route;
   else delete record.route;
-  if (record.lifetime !== "ephemeral") writeNow();
+  await save(record);
 }
 
 /** Whether a conversation's Claude turns may run on API credits (only an app's can say no). */

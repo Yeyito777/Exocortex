@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { rename } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appendFileSoon, diskSettled, flushDiskSync, removeFileSoon, writeFileSoon, writeStateAfter } from "./disk-queue";
+import { appendFileSoon, diskSettled, flushDiskSync, removeFileSoon, writeFileSoon, writeFileStored, writeStateAfter } from "./disk-queue";
 
 let dir = "";
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "exo-disk-queue-")); });
@@ -36,6 +36,25 @@ test("a change during a write is written after it, and removal keeps its place",
   writeFileSoon(path, () => "back");
   await diskSettled();
   expect(text(path)).toBe("back");
+});
+
+test("who waits for its content hears when that, or newer, is in the file, or that it could not be written", async () => {
+  const path = join(dir, "state.json");
+  const heard: string[] = [];
+  const first = writeFileStored(path, () => "1").then(() => heard.push(`first ${text(path)}`));
+  const second = writeFileStored(path, () => "2").then(() => heard.push(`second ${text(path)}`));
+  await Promise.all([first, second]);
+  expect(heard).toEqual(["first 2", "second 2"]);
+  // Written at once by a caller that cannot wait.
+  const flushed = writeFileStored(path, () => "3");
+  flushDiskSync(path);
+  await flushed;
+  expect(text(path)).toBe("3");
+  writeFileSoon(join(dir, "file"), () => "");
+  await diskSettled();
+  await expect(writeFileStored(join(dir, "file/state.json"), () => "4")).rejects.toThrow();
+  removeFileSoon(join(dir, "file/state.json"));
+  await diskSettled();
 });
 
 test("appends keep their order across writes, and may rotate the file between them", async () => {

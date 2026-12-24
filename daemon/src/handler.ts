@@ -2570,7 +2570,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         if (cmd.convId && (!isSafeClientConversationId(cmd.convId)
             || convStore.hasConversation(cmd.convId)
-            || convStore.hasDeletedConversation(cmd.convId))) {
+            || convStore.hasDeletedConversation(cmd.convId)
+            // Its app record is being stored: the conversation follows.
+            || isAppConversation(cmd.convId))) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Invalid or duplicate client-supplied conversation id" });
           break;
         }
@@ -2661,6 +2663,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        if (appSpec) {
+          try { await registerAppCreate(id, appSpec); } catch (error) {
+            abandonAppCreate(id);
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
+            break;
+          }
+        }
         const title = cmd.title ?? (initialMessage || goalObjective || titleContext ? PENDING_TITLE : undefined);
         const previousSubagentSidebarState = cmd.subagent || appSpec?.lifetime === "saved" ? convStore.listSidebarState() : null;
         const subagentFolder = cmd.subagent
@@ -2674,8 +2683,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (appSpec) {
           try {
             if (appSpec.lifetime === "saved") appFolderId = ensureAppFolder(appSpec.app);
-            registerAppCreate(id, appSpec);
           } catch (error) {
+            abandonAppCreate(id);
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
             break;
           }
@@ -2714,7 +2723,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             abandonAppCreate(id);
             throw error;
           }
-          setAppConversationOwner(id, client);
+          // It may have left while the record was stored.
+          if (!client.socket.destroyed) setAppConversationOwner(id, client);
         } else {
           convStore.create(id, provider, model, title, effort, fastMode, folderId);
         }
@@ -5111,7 +5121,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // ── App API (docs/app-api.md) ─────────────────────────────────
 
       case "attach_app_conversation": {
-        attachAppConversation(client, cmd);
+        await attachAppConversation(client, cmd);
         break;
       }
 
@@ -5153,7 +5163,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             break;
           }
           // Answered on this reqId: an error ends the run's request, a success is ignored by clients.
-          attachAppConversation(client, { type: "attach_app_conversation", reqId: cmd.reqId, convId: id });
+          await attachAppConversation(client, { type: "attach_app_conversation", reqId: cmd.reqId, convId: id });
           if (appConversationOwner(id) !== client) break;
           await handleCommand(client, {
             type: "send_message", reqId: cmd.reqId, convId: id, text: cmd.prompt, startedAt,

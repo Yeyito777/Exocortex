@@ -14,6 +14,7 @@ import { basename } from "node:path";
 import { job } from "./freeze-monitor";
 import { startCommand, type CommandResult, type CommandSpec } from "./command-run";
 import type { CommandReply, CommandRequest } from "./command-worker";
+import { createLinuxReader, type ProcessReading } from "./linux-processes";
 import { log } from "./log";
 
 export type { CommandResult } from "./command-run";
@@ -61,7 +62,7 @@ function createWorker(): Worker {
   return created;
 }
 
-function ask(worker: Worker, request: Extract<CommandRequest, { run: unknown } | { readAhead: unknown }>): Promise<Answer> {
+function ask(worker: Worker, request: Exclude<CommandRequest, { kill: true }>): Promise<Answer> {
   const answer = new Promise<Answer>((resolve, reject) => pending.set(request.id, { resolve, reject }));
   worker.postMessage(request);
   return answer;
@@ -72,6 +73,15 @@ export async function readTableAhead(path: string, table: string, column: string
   if (!enabled) return;
   try { await ask(worker ??= createWorker(), { id: ++nextId, readAhead: { path, table, column } }); }
   catch (error) { log("debug", `reading ${table} ahead failed: ${error instanceof Error ? error.message : error}`); }
+}
+
+let processes: ReturnType<typeof createLinuxReader> | null = null;
+
+/** Every process of this machine, and the CPU counters of `cgroups` (linux-processes.ts). */
+export async function readLinuxProcesses(cgroups: ReadonlySet<string>): Promise<ProcessReading> {
+  if (!enabled) return (processes ??= createLinuxReader()).read(cgroups);
+  const answer = await ask(worker ??= createWorker(), { id: ++nextId, readProcesses: cgroups });
+  return (answer as Extract<Answer, { processes: unknown }>).processes;
 }
 
 const asBuffer = (bytes: Uint8Array) => Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);

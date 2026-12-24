@@ -9,12 +9,13 @@
  * same key are not seen. Days are kept for 400 days, enough to count a
  * year-long credit grant (`providers.openai.credit`) from the day it began.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import { resolveModelTokenPricing, type TokenPricingServiceTier } from "@exocortex/shared/token-pricing";
 import type { ApiKeyCredit, ApiKeySpend, ApiKeyUsage } from "../../messages";
 import type { OpenAICreditConfig } from "@exocortex/shared/config";
+import { flushDiskSync, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 
 const KEEP_DAYS = 400;
@@ -65,6 +66,7 @@ function emptySpend(): ApiKeySpend {
 
 function loadLedger(): LedgerFile {
   if (ledger) return ledger;
+  flushDiskSync(ledgerPath());
   try {
     const parsed = JSON.parse(readFileSync(ledgerPath(), "utf-8")) as LedgerFile;
     if (parsed?.version === 1 && parsed.byAccount && typeof parsed.byAccount === "object") ledger = parsed;
@@ -76,11 +78,10 @@ function loadLedger(): LedgerFile {
 }
 
 function saveLedger(file: LedgerFile): void {
-  const path = ledgerPath();
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(file), { mode: 0o600 });
-  renameSync(tmp, path);
+  writeFileSoon(ledgerPath(), () => JSON.stringify(file), {
+    mode: 0o600,
+    onError: error => log("warn", `openai api-key usage: could not save the ledger: ${error instanceof Error ? error.message : error}`),
+  });
 }
 
 function localDay(timestamp: number): string {
@@ -218,5 +219,6 @@ export function apiKeyCredit(accountKey: string, credit: OpenAICreditConfig, now
 
 export function resetApiKeyUsageForTest(): void {
   ledger = null;
+  flushDiskSync(ledgerPath());
   rmSync(ledgerPath(), { force: true });
 }
