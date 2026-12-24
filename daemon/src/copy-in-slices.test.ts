@@ -126,6 +126,7 @@ test("until it is finished it is nowhere to be seen, and the source and others g
     expect([store.has(target.id), store.getSummary(target.id), store.deletedIds()]).toEqual([false, null, inTrash ? ["source"] : []]);
     expect(store.loadConversationIndex().summaries.map(summary => summary.id).sort()).toEqual(inTrash ? ["other"] : ["other", "source"]);
     expect(store.searchTitles("copy", 10)).toEqual([]);
+    expect(store.diagnostics().deletedConversations).toBe(inTrash ? 1 : 0);
     // Moving the source to the trash and back changes nothing for it.
     if (nth === 5) store.trashConversations(["source"], false);
     if (nth === 9) {
@@ -183,6 +184,25 @@ test("a copy that is refused leaves nothing, and can be made again", async () =>
   expect(store.popUndoEntry()).toBeNull();
   allow();
   expect(await copy(store)).not.toBeNull();
+});
+
+test("a copy whose conversation is gone stores no more rows", async () => {
+  const store = database();
+  source(store);
+  const pieces: CopySlice[] = [];
+  await copy(store, piece => { pieces.push(piece); });
+  store.purgeConversations([target.id]);
+  await expect(copy(store, (_piece, nth) => { if (nth === 5) store.purgeConversations([target.id]); })).rejects.toThrow("given up");
+  nothingLeft(store);
+
+  for (const piece of pieces) store.storeCopyPiece(target.id, piece);
+  store.purgeConversations([target.id]);
+  expect(() => store.finishCopy(target.id, false)).toThrow("given up");
+  expect(store.discardCopy(target.id)).toBe(false);
+  nothingLeft(store);
+  // Of the first copy only.
+  expect(store.popUndoEntry()).toEqual({ type: "conversation_removed", id: target.id });
+  expect(store.popUndoEntry()).toBeNull();
 });
 
 test("what an interrupted copy left is removed, a little at a time, and one under way is not", async () => {

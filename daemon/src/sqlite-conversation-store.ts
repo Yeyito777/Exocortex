@@ -1478,7 +1478,7 @@ export class SqliteConversationStore implements ConversationRepository {
       pageCount: scalar("PRAGMA page_count"),
       freePages: scalar("PRAGMA freelist_count"),
       liveConversations: scalar("SELECT COUNT(*) FROM conversations WHERE deleted_at IS NULL"),
-      deletedConversations: scalar("SELECT COUNT(*) FROM conversations WHERE deleted_at IS NOT NULL"),
+      deletedConversations: this.deletedIds().length,
       messages: scalar("SELECT COUNT(*) FROM messages"),
       canonicalContentBytes: scalar("SELECT COALESCE(SUM(content_bytes), 0) FROM conversations"),
       messageBlobs: scalar("SELECT COUNT(*) FROM resolved_message_blobs"),
@@ -2660,7 +2660,8 @@ export class SqliteConversationStore implements ConversationRepository {
   storeCopyPiece(id: string, piece: CopySlice): void {
     this.withoutParentChecks(() => this.db.transaction(() => {
       if (piece.table === "conversations") this.setMetadata(COPYING_KEY + id, "1");
-      else if (this.metadata(COPYING_KEY + id) === null) throw new Error("This copy was given up");
+      // Nothing else would notice that its rows belong to no conversation.
+      else if (this.metadata(COPYING_KEY + id) === null || !this.hasDeleted(id)) throw new Error("This copy was given up");
       storePiece(this.db, id, piece);
       if (piece.table === "conversations") this.db.query("UPDATE conversations SET deleted_at=? WHERE id=?").run(Date.now(), id);
     }).immediate());
@@ -2679,7 +2680,7 @@ export class SqliteConversationStore implements ConversationRepository {
   /** With this it is a conversation like any other. */
   finishCopy(id: string, unsplit: boolean): PersistedConversationSummary {
     this.db.transaction(() => {
-      if (this.db.query("DELETE FROM store_metadata WHERE key=?").run(COPYING_KEY + id).changes !== 1) throw new Error("This copy was given up");
+      if (this.db.query("DELETE FROM store_metadata WHERE key=?").run(COPYING_KEY + id).changes !== 1 || !this.hasDeleted(id)) throw new Error("This copy was given up");
       this.db.query("UPDATE conversations SET deleted_at=NULL WHERE id=?").run(id);
       this.completeCopy(id, unsplit);
     }).immediate();

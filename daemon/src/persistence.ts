@@ -502,7 +502,10 @@ export function load(id: string): Conversation | null {
 }
 
 /** Not in one transaction with what else waits: that would be answered later for it. */
-const storeAlone: CopyWrite = (method, args) => written!.later(method, args, true);
+const storeAlone: CopyWrite = async (method, args) => {
+  if (!written) throw new Error("Not copied: the daemon is stopping");
+  return written.later(method, args, true);
+};
 
 /** The daemon only: what copies left that did not get to their end. */
 export async function discardLeftOverCopies(ids: readonly string[]): Promise<void> {
