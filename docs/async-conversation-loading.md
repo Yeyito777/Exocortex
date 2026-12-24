@@ -145,8 +145,10 @@ the whole chat.
   Same-conversation admission joins that lane rather than duplicating its read.
 - The rows of one chat lie all over the database file, and SQLite waits for one
   page after another. On Linux the worker therefore has the system read them many
-  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). Opens do without:
-  their disk waits are few and mostly in `display_parts`.
+  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). The worker that
+  reads a page of the display does the same for its entries, 32 at first and
+  twice as many at each step: the chat view of an owner chat goes back through
+  hundreds of them.
 - A compaction divider without a checkpoint is found while the rows are read,
   not by a scan of the chat before it.
 - Each worker retains at most eight verified windows with a 64 MiB accounted

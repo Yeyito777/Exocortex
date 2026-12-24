@@ -155,11 +155,16 @@ function filePages(path: string, size: number): FilePages {
 
 /** Rows asked for in one step, and how far ahead of the reader. */
 const STEP_ROWS = 512;
+/** Display entries asked for first; each step asks for twice as many as the one before. */
+const FIRST_ENTRIES = 32;
 
-/** For one connection: stays ahead of a reader that goes through a chat's messages in order. */
+/** For one connection: stays ahead of a reader that goes through a chat's messages in order, or back through its display. */
 export class ChatReadAhead {
   private pages: RowPages | null = null;
   private roots: number[] = [];
+  private displayRoots: number[] = [];
+  /** Display entries from this one on have been asked for, and how many come next. */
+  private entries = { id: "", from: 0, step: 0 };
   private id = "";
   /** Every row before this one has been asked for. */
   private asked = 0;
@@ -180,11 +185,33 @@ export class ChatReadAhead {
     }
   }
 
+  /** The reader starts at the display entry `last` and goes back, as far as its page reaches. */
+  entriesBack(id: string, last: number): void {
+    this.entries = { id, from: last + 1, step: FIRST_ENTRIES };
+    this.askEntries();
+  }
+
+  /** The reader of entriesBack is at this one. */
+  entry(index: number): void {
+    // The second half of what was asked for last.
+    if (index < this.entries.from + this.entries.step / 4) this.askEntries();
+  }
+
+  private askEntries(): void {
+    const { id, from: before, step } = this.entries, from = Math.max(0, before - step);
+    if (process.platform !== "linux" || before === 0) return;
+    this.open();
+    for (const root of this.displayRoots) this.pages!.ask(root, [id, 0, from], [id, 0, before - 1]);
+    this.entries = { id, from, step: step * 2 };
+  }
+
   private open(): void {
     if (this.pages) return;
     const size = this.db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size;
     this.pages = new RowPages(filePages(this.path, size), size);
-    this.roots = ["messages", "message_integrity", "message_blobs", "message_blob_aliases"].flatMap(name =>
-      this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE type='table' AND name=?").get(name)?.rootpage ?? []);
+    const rootsOf = (names: string[]) => names.flatMap(name =>
+      this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?").get(name)?.rootpage ?? []);
+    this.roots = rootsOf(["messages", "message_integrity", "message_blobs", "message_blob_aliases"]);
+    this.displayRoots = rootsOf(["display_entries", "display_integrity", "sqlite_autoindex_display_parts_1"]);
   }
 }

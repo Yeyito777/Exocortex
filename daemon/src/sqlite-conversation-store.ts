@@ -139,7 +139,7 @@ export interface SqliteConversationStoreOptions {
   path?: string;
   autoImportLegacy?: boolean;
   readonly?: boolean;
-  /** Have the system read a chat's rows ahead of a load (chat-read-ahead.ts). */
+  /** Have the system read a chat's rows ahead of a load, or a page's (chat-read-ahead.ts). */
   readAhead?: boolean;
   /** Test-only schema checkpoint builder. Production always migrates to the latest version. */
   targetSchemaVersion?: number;
@@ -3924,10 +3924,12 @@ export class SqliteConversationStore implements ConversationRepository {
       const store = this;
       const candidates = function* (): Generator<HistoryWindowCandidate> {
         let expected = lastIndex;
+        store.ahead?.entriesBack(id, lastIndex);
         for (const row of store.iterateRows<ProjectionRow, [string, number, number]>(`${DISPLAY_ROWS}
           WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index>=? AND d.entry_index<=? ORDER BY d.entry_index DESC
         `, id, startIndex, lastIndex)) {
           if (row.entry_index !== expected--) throw new ConversationIntegrityError("Requested display chunk is non-contiguous");
+          store.ahead?.entry(row.entry_index);
           const read = store.readDisplay(id, row, {
             folded,
             // A folded viewport looks through a whole entry for its reply.
