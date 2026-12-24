@@ -118,15 +118,17 @@ export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_REST
     }
   };
 
-  let stillStreaming = convStore.listRunningConversationIds();
-  record([...convStore.listRestartRecoverableConversationIds(), ...[...notReplayedYet].filter(id => convStore.hasConversation(id) && !convStore.isStreaming(id))]);
+  // A replay still being loaded has nothing to save, and is refused once it is: not waited for.
+  const running = () => convStore.listRunningConversationIds().filter(id => convStore.getActiveJob(id) || !notReplayedYet.has(id));
+  let stillStreaming = running();
+  record([...convStore.listRestartRecoverableConversationIds(), ...[...notReplayedYet].filter(id => convStore.hasConversation(id))]);
   abortRunning(stillStreaming);
 
   const deadline = Date.now() + timeoutMs;
   while (stillStreaming.length > 0 && Date.now() < deadline) {
     const delayMs = Math.min(SHUTDOWN_SETTLE_POLL_MS, Math.max(0, deadline - Date.now()));
     if (delayMs > 0) await sleep(delayMs);
-    stillStreaming = convStore.listRunningConversationIds();
+    stillStreaming = running();
     record(convStore.listRestartRecoverableConversationIds());
     abortRunning(stillStreaming);
   }

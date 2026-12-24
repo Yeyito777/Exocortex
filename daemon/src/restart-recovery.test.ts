@@ -175,13 +175,14 @@ describe("restart recovery file", () => {
     expect(recoverInterruptedStreams(makeServer())).toEqual([loading!, refused!, done!]);
     expect(readInterruptedStreamIds()).toEqual([]);
     await Bun.sleep(0);
+    beginStreamHandoff(loading!); // as the orchestrator does while it loads the chat
     beginDaemonShutdown("restart");
     try {
       refuse({ ok: false });
       await Bun.sleep(0);
-      expect((await prepareCatchableShutdownForReplay(30)).convIds).toEqual([loading!, refused!]);
+      expect(await prepareCatchableShutdownForReplay(30)).toEqual({ convIds: [loading!, refused!], stillStreaming: [] });
       expect(readInterruptedStreamIds()).toEqual([loading!, refused!]);
-    } finally { resetDaemonShutdownModeForTest(); }
+    } finally { resetDaemonShutdownModeForTest(); clearStreamHandoff(loading!); }
   });
 
   test("catchable shutdown returns as soon as interrupted turns settle", async () => {
