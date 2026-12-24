@@ -12,13 +12,13 @@
  * arrives folded while the work is shown is filled in the same way.
  */
 import { getViewStart, preserveViewportAcrossHistoryMutation, preserveViewportAcrossViewChange } from "../chatscroll";
-import { saveTurnWorkPreference } from "../diagnostics";
+import { saveAllMessagesPreference, saveTurnWorkPreference } from "../diagnostics";
 import { prepareLayout } from "../historylayout";
 import type { Block, ElidedBlockRef, Message } from "../messages";
 import type { Event } from "../protocol";
 import { chatViewActive, isProvisionalStale, type RenderState } from "../state";
 import { jumpToSearchMatch } from "../search";
-import { keptByCut, planHistoryTrimAboveView, trimHistoryAboveView, type HistoryCut } from "./history-trim";
+import { keptByCut, planHistoryTrimAboveView, restoreHistoryAboveView, trimHistoryAboveView, type HistoryCut } from "./history-trim";
 import { omittedToolOutputIdsNearViewport, requestToolOutputs } from "./tool-outputs";
 import type { DaemonActions } from "./types";
 
@@ -165,6 +165,30 @@ export function canUnfoldNow(state: RenderState, unfold: Unfold): boolean {
   return !hasElidedBlocks(state) && unfoldLaidOut(state, unfold);
 }
 
+/** Ctrl+O: fold everything to the chat, or to every turn's final response (`shown`), once that is laid out. Returns whether it is. */
+export function switchAllMessages(state: RenderState, shown: boolean): boolean {
+  state.allMessagesAfterLayout = shown;
+  if (!laidOut(state, { showAllMessages: shown, showTurnWork: false, showToolOutput: false }, state.messages, () => state.messages)) return false;
+  finishAllMessagesSwitch(state);
+  return true;
+}
+
+/** Do what Ctrl+O is about to, laid out or not: the next key builds on it. */
+export function finishAllMessagesSwitch(state: RenderState): void {
+  const shown = state.allMessagesAfterLayout;
+  if (shown === null) return;
+  state.allMessagesAfterLayout = null;
+  const unfolded = state.showTurnWork || state.showToolOutput;
+  preserveViewportAcrossViewChange(state, () => {
+    state.showAllMessages = shown;
+    state.showTurnWork = false;
+    state.showToolOutput = false;
+    if (unfolded) restoreHistoryAboveView(state);
+  });
+  if (unfolded) saveTurnWorkPreference(false);
+  saveAllMessagesPreference(shown);
+}
+
 /**
  * After each frame and history change: fetch elided blocks while they are
  * needed, or, with none left, do what was waiting for them. Call it again on a
@@ -176,6 +200,7 @@ export function requestElidedBlocksIfNeeded(
   daemon: Pick<DaemonActions, "loadDisplayBlocks" | "loadToolOutputs">,
 ): boolean {
   state.preparingLayout = false;
+  if (state.allMessagesAfterLayout !== null) return switchAllMessages(state, state.allMessagesAfterLayout);
   if (state.preparingBlocks) {
     const held = state.preparingBlocks;
     state.preparingBlocks = null;

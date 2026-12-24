@@ -313,9 +313,12 @@ export function prepareLayout(state: RenderState, view: Partial<RenderState>, ab
   const { messages } = at;
   const deadline = performance.now() + PREPARE_SLICE_MS;
   while (at.next < messages.length) {
-    // One at a time, on a copy: the rows on screen and what is cached for them stay.
-    if (!layoutUntil(deadline, () => { buildMessageLines({ ...state, ...view, messages: [messages[at.next]!] }, width); })) return false;
-    at.next++;
+    // A turn at a time (folding looks at all of it), on a copy: the rows on screen and what is cached for them stay.
+    let end = at.next + 1;
+    while (end < messages.length && messages[end]!.role !== "user") end++;
+    const turn = { ...state, ...view, messages: messages.slice(at.next, end), pendingAI: end === messages.length ? state.pendingAI : null };
+    if (!layoutUntil(deadline, () => { buildMessageLines(turn, width); })) return false;
+    at.next = end;
     if (performance.now() >= deadline) break;
   }
   if (at.next < messages.length) return false;

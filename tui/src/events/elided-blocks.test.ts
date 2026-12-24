@@ -425,6 +425,78 @@ describe("laying out work below a scrolled-up reader", () => {
     });
   }
 
+  describe("Ctrl+O", () => {
+    /** A chat whose 40 quiet turns only Messages shows, read from its first rows. */
+    function chatFromTheTop(): RenderState {
+      const state = foldedState();
+      state.showAllMessages = state.showToolOutput = false;
+      state.sidebar.conversations = [{
+        id: state.convId!, ownerChat: true, provider: state.provider, model: state.model, effort: state.effort,
+        fastMode: false, createdAt: 1, updatedAt: 2, messageCount: 2, title: "chat", marked: false,
+        pinned: false, streaming: false, unread: false, sortOrder: 0,
+      }];
+      const lines = (name: string) => Array.from({ length: 60 }, (_, line) => `${name} ${line}`).join("\n");
+      state.messages = [{ role: "user", text: lines("first"), metadata: null }];
+      for (let turn = 0; turn < 40; turn++) state.messages.push(
+        { role: "user", text: `wake ${turn}`, metadata: { startedAt: turn + 1, endedAt: turn + 2, model: state.model, tokens: 0, automation: { kind: "chrono_wake", sourceId: "w" } } },
+        { role: "assistant", blocks: [{ type: "text", text: `quiet answer ${turn}` }], metadata: null },
+      );
+      state.messages.push({ role: "user", text: lines("last"), metadata: null });
+      render(state);
+      state.scrollOffset = state.layout.totalLines - state.layout.messageAreaHeight - 1;
+      render(state);
+      let clock = 0;
+      const now = spyOn(performance, "now").mockImplementation(() => (clock += 5));
+      slow.restore = () => now.mockRestore();
+      return state;
+    }
+    const press = (state: RenderState, key: "ctrl-o" | "ctrl-i" = "ctrl-o") => { handleFocusedKey({ type: key }, state); };
+
+    test("takes a slice per tick, the chat staying until the messages are laid out", () => {
+      const state = chatFromTheTop();
+      const { daemon, requests } = fakeDaemon();
+      const rows = state.historyLines, top = topRow(state);
+      press(state);
+      for (let tick = 0; tick < 5; tick++) {
+        requestElidedBlocksIfNeeded(state, daemon);
+        expect(state.showAllMessages).toBe(false);
+        expect(state.historyLines).toBe(rows);
+      }
+      expect(layOutFoldedWork(state, daemon)).toBeGreaterThan(5);
+      expect(state.showAllMessages).toBe(true);
+      expect(requests).toHaveLength(0);
+      render(state);
+      expect(state.historyLines.length).toBeGreaterThan(rows.length + 40);
+      expect(topRow(state)).toBe(top!);
+    });
+
+    test("again before it shows, or another chat, gives it up", () => {
+      const state = chatFromTheTop();
+      const { daemon } = fakeDaemon();
+      for (const giveUp of [() => press(state), () => resetToolOutputState(state)]) {
+        press(state);
+        requestElidedBlocksIfNeeded(state, daemon);
+        expect(state.preparingLayout).toBe(true);
+        giveUp();
+        expect(requestElidedBlocksIfNeeded(state, daemon)).toBe(false);
+        expect([state.preparingLayout, state.showAllMessages]).toEqual([false, false]);
+      }
+    });
+
+    test("Ctrl+I right after it finds it done", () => {
+      const state = chatFromTheTop();
+      const { daemon } = fakeDaemon();
+      press(state);
+      press(state, "ctrl-i");
+      expect(state.showAllMessages).toBe(true);
+      layOutFoldedWork(state, daemon);
+      expect(state.showTurnWork).toBe(true);
+      press(state);
+      layOutFoldedWork(state, daemon);
+      expect([state.showTurnWork, state.showAllMessages]).toEqual([false, false]);
+    });
+  });
+
   test("a remembered copy shows its loaded work without waiting for the open's answer", () => {
     const state = readingFromTheTop("loaded");
     const { daemon, requests } = fakeDaemon();
