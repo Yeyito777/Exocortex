@@ -2,7 +2,7 @@
 
 `scripts/dev/perfbench/run REPO LABEL [groups]` starts REPO's daemon on a
 throwaway copy of a fixture database and times what a client sees, to the last
-byte of each answer. Groups: `sidebar open cold scroll full tools edit move queue turn watch long start`
+byte of each answer. Groups: `sidebar open cold scroll full tools edit move queue turn watch faults quiet long start`
 (default all, about a minute). Results: `~/.cache/exo-perf/results/LABEL.json`,
 with the daemon's log beside it. `scripts/dev/perfbench/compare A B` prints two
 runs side by side.
@@ -14,7 +14,7 @@ runs side by side.
 - In the turn group, "a tool call to the next request" is the daemon's own cost
   of a round (the tool's process included). "Overhead per round" also counts how
   late the fake model's 40 short sleeps ran, so it follows the machine's load.
-- `faults` (only when named) counts the pages the daemon asks the kernel for, per
+- `faults` counts the pages the daemon asks the kernel for, per
   open and per turn, and the memory it holds. When memory is short each one can
   freeze the main thread. The daemon gets the allocator settings of REPO's
   `run-daemon.sh`; `MIMALLOC_PURGE_DELAY=100 run …` overrides one.
