@@ -6,7 +6,8 @@ import { listUserMacros, userMacrosPath } from "./user-macros";
 import { join } from "node:path";
 import { resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./message-queue";
 import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
-import { appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
+import { DaemonServer, type ConnectedClient } from "./server";
+import { listSummaries, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
 import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
 import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedMessageCount } from "./streaming";
 import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
@@ -221,6 +222,43 @@ test("an incremental bootstrap leads with the view's first page and ends with th
     const lists = sent.filter(event => event.type === "conversations_list");
     expect(lists).toHaveLength(1);
     expect(lists[0]!.sidebarPartial).toBeUndefined();
+  } finally {
+    for (const conversation of created) remove(conversation.id);
+  }
+});
+
+test("a long chat list goes out in slices, and what changes meanwhile follows it", async () => {
+  const server = new DaemonServer("unused", () => {});
+  const handle = createHandler(server);
+  const written: string[] = [];
+  const socket = { destroyed: false, write: (data: string | Uint8Array) => { written.push(typeof data === "string" ? data : new TextDecoder().decode(data)); return false; } };
+  const client = { id: "plain", capabilities: new Set(), subscriptions: new Set(), socket } as unknown as ConnectedClient;
+  (server as any).clients.set("plain", client);
+  const created = Array.from({ length: 600 }, (_, i) => create(`sliced-${i}`, "openai", "gpt-5.4", `sliced ${i}`, "high"));
+  const lines = () => written.join("").trim().split("\n").map(line => JSON.parse(line) as Record<string, any>);
+  try {
+    const expected = listSummaries().map(row => row.id);
+    await handle(client, { type: "list_conversations", reqId: "all" });
+    expect(written.length).toBe(1);
+    const last = expected.filter(id => id.startsWith("sliced-")).slice(-2);
+    // One not sent yet goes, one is renamed, and both are told as well.
+    await handle(client, { type: "delete_conversation", convId: last[0]! });
+    await handle(client, { type: "rename_conversation", convId: last[1]!, title: "renamed meanwhile" });
+    expect(written.length).toBe(1);
+    await client.sendingRead;
+    const [list, ...after] = lines();
+    expect(list).toMatchObject({ type: "conversations_list", reqId: "all", folders: expect.any(Array) });
+    expect(list!.conversations.map((row: { id: string }) => row.id)).toEqual(expected.filter(id => id !== last[0]));
+    expect(list!.conversations.find((row: { id: string }) => row.id === last[1]).title).toBe("renamed meanwhile");
+    expect(after.map(event => event.type)).toEqual(expect.arrayContaining(["queue_updated", "conversation_deleted", "conversation_updated"]));
+    // Two at once: each is whole.
+    written.length = 0;
+    await handle(client, { type: "list_conversations", reqId: "one" });
+    await handle(client, { type: "list_conversations", reqId: "two" });
+    await client.sendingRead;
+    const lists = lines().filter(event => event.type === "conversations_list");
+    expect(lists.map(event => event.reqId)).toEqual(["one", "two"]);
+    expect(lists[1]!.conversations).toEqual(lists[0]!.conversations);
   } finally {
     for (const conversation of created) remove(conversation.id);
   }

@@ -20,6 +20,8 @@ export type StoredReadResponse =
 
 export interface StoredRead<Head = unknown> {
   head: Head;
+  /** It holds no database snapshot open, so a client that takes nothing has it buffered like any event. */
+  inMemory?: true;
   /** More array items as JSON, comma-separated; null after the last. */
   next(): Promise<Uint8Array | null>;
   /** Give up the rest. Needed unless next() returned null or failed. */
