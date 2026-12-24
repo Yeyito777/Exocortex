@@ -341,6 +341,23 @@ describe("OpenAI multi-account auth", () => {
     expect(storedTokens()).toEqual(["token-a2-refresh", "token-b-refresh"]);
   });
 
+  test("a checked login is written only when more than its date changed", async () => {
+    const accountCheck = { accounts: { acct_one: { account: { account_id: "acct_one", plan_type: "pro" } } } };
+    globalThis.fetch = mock(() => Promise.resolve(Response.json(accountCheck))) as unknown as typeof fetch;
+    const fresh = { ...makeAuth("one@example.com", "acct_one", "token-one"), updatedAt: "2026-01-01T00:00:00.000Z" };
+    const stored = () => loadProviderAuth<StoredOpenAIAuthPool>("openai")!.accounts[0]!;
+    saveProviderAuth("openai", { ...fresh, multiAccountVersion: 1, accounts: [fresh], currentIndex: 0 } satisfies StoredOpenAIAuthPool);
+    await ensureAuthenticated();
+    await getVerifiedSession();
+    expect(stored().updatedAt).toBe(fresh.updatedAt);
+    const changed = { ...fresh, tokens: { ...fresh.tokens, subscriptionType: "free" } };
+    saveProviderAuth("openai", { ...changed, multiAccountVersion: 1, accounts: [changed], currentIndex: 0 } satisfies StoredOpenAIAuthPool);
+    await ensureAuthenticated();
+    await getVerifiedSession();
+    expect(stored().tokens.subscriptionType).toBe("pro");
+    expect(stored().updatedAt).not.toBe(fresh.updatedAt);
+  });
+
   test("removing another account during a login check does not overwrite a third one", async () => {
     const accounts = ["z", "a", "b"].map(name => makeAuth(`${name}@example.com`, `acct_${name}`, `token-${name}`));
     saveProviderAuth("openai", { ...accounts[1], multiAccountVersion: 1, accounts, currentIndex: 1 } satisfies StoredOpenAIAuthPool);

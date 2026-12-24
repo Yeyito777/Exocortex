@@ -7,7 +7,7 @@
  * never used.
  */
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -120,8 +120,8 @@ export const DISABLED_CODEX_FEATURES = [
 /**
  * Write the Codex home's config.toml: no stored credentials (the API key is
  * passed at sign-in and kept in memory), no update checks or analytics, the
- * replaced features off, and the safety hook. Rewritten on every app-server
- * start; the hook's trust entry is added through the app-server (server.ts).
+ * replaced features off, and the safety hook. Made sure of on every
+ * app-server start; the hook's trust entry is added through the app-server (server.ts).
  */
 export function writeCodexConfig(home = codexHome()): string {
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -148,6 +148,7 @@ export function writeCodexConfig(home = codexHome()): string {
     "",
   ];
   const path = join(home, "config.toml");
-  writeFileSync(path, lines.join("\n"), { mode: 0o600 });
+  const content = lines.join("\n");
+  if (!existsSync(path) || readFileSync(path, "utf8") !== content) writeFileSync(path, content, { mode: 0o600 });
   return path;
 }
