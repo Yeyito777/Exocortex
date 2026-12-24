@@ -511,3 +511,31 @@ test("a clone holds nobody else up, and says so when it cannot be made", async (
   expect((await client.wait(event => event.type === "error" && event.reqId === "refused", "the error")).message).toContain("the disk is full");
   allow();
 });
+
+test("while a large chat is copied, prompts elsewhere are stored and answered; the copy shows when it is whole", async () => {
+  const { id, client } = await opened();
+  const { client: other, say } = await opened();
+  answer = () => reply("hello");
+  const conv = convStore.get(id)!;
+  for (let i = 0; i < 3_000; i++) conv.messages.push({ role: "assistant", content: `answer ${i}`, metadata: null });
+  convStore.markDirty(id);
+  convStore.flush(id);
+  await convStore.allStored();
+  client.send({ type: "clone_conversation", reqId: "clone", convId: id });
+  const answered: string[] = [];
+  const copied = () => client.events.some(event => event.type === "conversation_restored");
+  for (let i = 0; i < 100 && !copied(); i++) {
+    const reqId = say(`prompt ${i}`);
+    await other.wait(event => event.type === "ack" && event.reqId === reqId, "the prompt's ack");
+    if (!copied()) answered.push(reqId);
+    await idle(ids.at(-1)!);
+  }
+  expect(answered.length).toBeGreaterThan(1);
+  const { summary } = await client.wait(event => event.type === "conversation_restored" && event.reqId === "clone", "the clone");
+  ids.push(summary.id);
+  expect(client.events.some(event => event.type === "error")).toBe(false);
+  expect(stored(summary.id)).toHaveLength(3_002);
+  client.send({ type: "undo_delete", reqId: "undo" });
+  await until(() => !convStore.hasConversation(summary.id), "the copy to be taken back");
+  expect(convStore.hasConversation(id)).toBe(true);
+});

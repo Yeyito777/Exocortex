@@ -33,7 +33,7 @@ import { conversationDefaultsSnapshot } from "./conversation-defaults";
 import { handleLogin } from "./cli";
 import { readSubagentProgress, type SubagentProgress } from "./subagent-notifications";
 import * as convStore from "./conversations";
-import { hasMessageMetadata, isSqliteConversationStore, readChatListAhead, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
+import { discardLeftOverCopies, hasMessageMetadata, isSqliteConversationStore, readChatListAhead, prepareConversationStoreSchema, startBackgroundCheckpoints, startConversationWriter, startDisplaySplitting, stopConversationPersistence } from "./persistence";
 import { OWNER_CHAT_SINCE, runOwnerReplyRestampOnce } from "./owner-reply-restamp";
 import { ownerChatShape } from "./owner-chat";
 import { stopStoredReads } from "./stored-reads";
@@ -359,6 +359,8 @@ async function startDaemon(): Promise<void> {
   if (isSqliteConversationStore()) setTimeout(async () => {
     const unsplit = await askStoreOffThread("unsplitConversations", []).catch(() => []);
     if (unsplit.length > 0 && !getDaemonShutdownMode()) startDisplaySplitting();
+    await askStoreOffThread("unfinishedCopies", []).then(discardLeftOverCopies)
+      .catch(err => { log("warn", `exocortexd: unfinished copies were not removed: ${formatFatal(err)}`); });
   }, 10_000).unref?.();
   void commandHandler.startScratchpads();
   profileMark("conversations_loaded", conversationLoadStats);

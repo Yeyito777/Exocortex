@@ -61,7 +61,7 @@ const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "hasConversationUnwi
 /** Built on the writes and reads above, or on memory. */
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
-  "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
+  "cloneSmallConversation", "storeCopyPiece", "finishCopy", "discardCopy", "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
   "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "remove", "readPages", "ownSubagentTest",
 ]);
 

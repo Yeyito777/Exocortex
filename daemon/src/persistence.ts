@@ -21,6 +21,7 @@ import { existsSync } from "node:fs";
 import { WalCheckpointer, checkpointsBesideWriters } from "./wal-checkpointer";
 import { writeStateAfter } from "./disk-queue";
 import { splitStoredDisplay } from "./display-splitting";
+import { copyInSlices, discardUnfinishedCopies, type CopyWrite } from "./copy-in-slices";
 import { ConversationWriter } from "./conversation-writer";
 import type { WriterConversationStore } from "./writer-conversation-store";
 import { readTableAhead } from "./commands";
@@ -500,12 +501,23 @@ export function load(id: string): Conversation | null {
   return backend === "sqlite" ? store().load(id) : jsonPersistence.load(id);
 }
 
+/** Not in one transaction with what else waits: that would be answered later for it. */
+const storeAlone: CopyWrite = (method, args) => written!.later(method, args, true);
+
+/** The daemon only: what copies left that did not get to their end. */
+export async function discardLeftOverCopies(ids: readonly string[]): Promise<void> {
+  if (written) await discardUnfinishedCopies(ids, storeAlone);
+}
+
 /** Clone canonical state plus undo while allowing normalized stores to copy rows in-place. */
 export async function cloneConversation(
   sourceId: string,
   target: ConversationCloneTarget,
 ): Promise<PersistedConversationSummary | null> {
-  if (written) return written.later("cloneConversation", [sourceId, target], true);
+  if (written) {
+    const copied = await written.later<PersistedConversationSummary | null | "large">("cloneSmallConversation", [sourceId, target], true);
+    return copied === "large" ? copyInSlices(written.path, sourceId, target, storeAlone) : copied;
+  }
   if (backend === "sqlite") return store().cloneConversation(sourceId, target);
   const source = jsonPersistence.load(sourceId);
   if (!source) return null;

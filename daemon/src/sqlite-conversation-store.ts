@@ -67,6 +67,7 @@ import {
   type ChatBase, type ChatContextWrite, type ChatFields, type ChatWrite, type ChatWriteResult, type PreparedChatWrite,
 } from "./chat-writes";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
+import { COPYING_KEY, copyMadeApart, pieces, storePiece, wholeCopy, type ChatCopy, type CopySlice } from "./conversation-copy";
 import { pagedUserFingerprint, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
 import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiveCheckpoint, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
@@ -97,6 +98,12 @@ const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
 /** Followed by a conversation id: where a load of it may begin (load-start.ts). */
 const LOAD_START_KEY = "load_start:";
+/** What is copied in one write: about 40 ms on a busy machine. */
+const SMALL_COPY_ROWS = 400, SMALL_COPY_BYTES = 2_000_000;
+const DISCARD_MS = 10;
+/** SqliteConversationStore.deletedIds */
+const DELETED_IDS = `SELECT id FROM conversations WHERE deleted_at IS NOT NULL
+  AND id NOT IN (SELECT substr(key, ${COPYING_KEY.length + 1}) FROM store_metadata WHERE key GLOB '${COPYING_KEY}*')`;
 const INTEGRITY_TABLES = ["message_integrity", "checkpoint_integrity", "display_integrity"];
 const RUNTIME_REVISION_TRIGGERS: Record<string, string> = {};
 for (const [table, id] of [
@@ -138,6 +145,8 @@ export interface SqliteConversationStoreOptions {
   path?: string;
   autoImportLegacy?: boolean;
   readonly?: boolean;
+  /** A store of its own for rows that go elsewhere; `path` is not used. */
+  inMemory?: boolean;
   /** Have the system read a chat's rows ahead of a load (chat-read-ahead.ts). */
   readAhead?: boolean;
   /** Test-only schema checkpoint builder. Production always migrates to the latest version. */
@@ -486,15 +495,15 @@ export class SqliteConversationStore implements ConversationRepository {
   private readonly ahead?: ChatReadAhead;
 
   constructor(options: SqliteConversationStoreOptions = {}) {
-    this.path = resolve(options.path ?? sqliteConversationStorePath());
+    this.path = options.inMemory ? ":memory:" : resolve(options.path ?? sqliteConversationStorePath());
     this.readOnly = options.readonly ?? false;
     this.faultInjection = options.faultInjection;
-    if (!this.readOnly) mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
+    if (!this.readOnly && !options.inMemory) mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     this.db = new Database(this.path, { create: !options.readonly, readonly: options.readonly ?? false });
     try {
-      const identity = statSync(this.path);
+      const identity = options.inMemory ? { dev: 0, ino: 0 } : statSync(this.path);
       this.openFileIdentity = `${identity.dev}:${identity.ino}`;
-      if (!this.readOnly) {
+      if (!this.readOnly && !options.inMemory) {
         try { chmodSync(this.path, 0o600); } catch { /* best effort, especially on Windows */ }
       }
       this.configure();
@@ -1415,6 +1424,13 @@ export class SqliteConversationStore implements ConversationRepository {
     if ((statSync(`${this.path}-wal`, { throwIfNoEntry: false })?.size ?? 0) >= bytes) this.checkpoint("PASSIVE");
   }
 
+  /** Pages of the log that are not in the database file yet; null where only a checkpoint could tell (SQLite before 3.51). */
+  uncheckpointedPages(): number | null {
+    if (!/^3\.(5[1-9]|[6-9]\d)\./.test(this.sqliteVersion())) return null;
+    const { log, checkpointed } = this.db.query<{ log: number; checkpointed: number }, []>("PRAGMA wal_checkpoint(NOOP)").get()!;
+    return log - checkpointed;
+  }
+
   sqliteVersion(): string {
     return this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version;
   }
@@ -1553,9 +1569,9 @@ export class SqliteConversationStore implements ConversationRepository {
     return row !== null && row.deleted_at !== null;
   }
 
-  /** All that hasDeleted is true for. */
+  /** What hasDeleted is true for, without copies under way: they are nobody's yet. */
   deletedIds(): string[] {
-    return this.db.query<{ id: string }, []>("SELECT id FROM conversations WHERE deleted_at IS NOT NULL").all().map(row => row.id);
+    return this.db.query<{ id: string }, []>(DELETED_IDS).all().map(row => row.id);
   }
 
   private summaryFromRow(row: ConversationRow): PersistedConversationSummary {
@@ -2517,164 +2533,157 @@ export class SqliteConversationStore implements ConversationRepository {
     if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
 
     const sourceRevision = this.runtimeCacheToken(sourceId);
-    const active = this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(sourceId);
-    const compacted = active ? this.loadRuntimeWindow(sourceId, `clone:${target.id}`)?.result : null;
-    if (active && !compacted) throw new ConversationIntegrityError("Clone source checkpoint is missing");
-    if (!active) this.assertNoMissingCheckpoint(sourceId);
-    if (compacted?.window) adoptArchiveWindow(compacted.conversation.messages, compacted.window, compacted.hashes);
-    const boundedClone = compacted ? clonedConversationValue(compacted.conversation, target) : null;
-    if (boundedClone?.activeContext) {
+    const compacted = this.compactedCopy(sourceId, target);
+    this.withoutParentChecks(() => this.db.transaction(() => {
+      if ((compacted?.readRevision ?? sourceRevision) !== this.runtimeCacheToken(sourceId)) {
+        throw new Error("Clone source changed; retry copying");
+      }
+      if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
+      if (compacted) this.storeCompactedCopy(compacted.copy);
+      else {
+        const copy = this.wholeCopy(sourceId, target);
+        for (const piece of pieces(copy)) storePiece(this.db, target.id, piece);
+        this.completeCopy(target.id, copy.unsplit);
+      }
+      this.faultInjection?.("clone.before-commit");
+    })());
+    return this.getSummary(target.id);
+  }
+
+  /** As cloneConversation, unless other writes would have to wait too long for it: "large" (copy-in-slices.ts). */
+  cloneSmallConversation(sourceId: string, target: ConversationCloneTarget): PersistedConversationSummary | null | "large" {
+    const size = this.db.query<{ rows: number; bytes: number }, [string]>(`
+      SELECT c.stored_message_count-COALESCE(i.sequence_floor,0) AS rows,
+             c.content_bytes-COALESCE(i.archived_bytes,0)+COALESCE(octet_length(a.payload_json),0) AS bytes
+      FROM conversations c LEFT JOIN active_contexts a ON a.conversation_id=c.id LEFT JOIN checkpoint_integrity i ON i.conversation_id=c.id
+      WHERE c.id=? AND c.deleted_at IS NULL
+    `).get(sourceId);
+    return size && (size.rows > SMALL_COPY_ROWS || size.bytes > SMALL_COPY_BYTES) ? "large" : this.cloneConversation(sourceId, target);
+  }
+
+  /** The copy of a compacted conversation, which starts at its last compaction; null for one that was never compacted. */
+  private compactedCopy(sourceId: string, target: ConversationCloneTarget): { copy: Conversation; readRevision: string | undefined; sourceCount: number } | null {
+    if (!this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(sourceId)) {
+      this.assertNoMissingCheckpoint(sourceId);
+      return null;
+    }
+    const compacted = this.loadRuntimeWindow(sourceId, `clone:${target.id}`)?.result;
+    if (!compacted) throw new ConversationIntegrityError("Clone source checkpoint is missing");
+    if (compacted.window) adoptArchiveWindow(compacted.conversation.messages, compacted.window, compacted.hashes);
+    const copy = clonedConversationValue(compacted.conversation, target);
+    if (copy.activeContext) {
       // Runtime SQLite fingerprints extend a checkpoint-relative chain. Rebase
       // recent edit checkpoints onto that chain too; the legacy backend uses
       // stream hashes instead. Counts at/before a legacy replay cursor keep
       // their canonical prefix hashes for rewinding within active.messages.
-      const active = boundedClone.activeContext;
+      const active = copy.activeContext;
       const hash = checkpointTailHasher({ historyCount: active.transcriptHistoryCount, hash: active.transcriptPrefixHash });
       let count = 0;
-      for (const message of boundedClone.messages) {
+      for (const message of copy.messages) {
         if (message.contextCheckpoint && count >= active.transcriptHistoryCount) {
           message.contextCheckpoint.transcriptPrefixHash = hash.copy().digest("hex").slice(0, 24);
         }
         if (isReplayHistoryMessage(message) && count++ >= active.transcriptHistoryCount) updateCheckpointTailHash(hash, message);
       }
     }
+    return {
+      copy, readRevision: compacted.readRevision,
+      sourceCount: (compacted.window?.sparse ? compacted.window.prefixSequence : 0) + compacted.conversation.messages.length,
+    };
+  }
 
+  private storeCompactedCopy(copy: Conversation): void {
+    this.upsertConversationRow(copy, 1, summarizeConversation(copy).messageCount, copy.messages.length);
+    this.faultInjection?.("clone.after-conversation");
+    let bytes = 0;
+    for (let sequence = 0; sequence < copy.messages.length; sequence++) {
+      bytes += this.insertMessage(copy.id, sequence, copy.messages[sequence]!);
+    }
+    this.faultInjection?.("clone.after-messages");
+    this.rebuildDisplay(copy, 0, { editableStart: projectedEditableHistoryStart(copy), storedCount: copy.messages.length });
+    this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, copy.id);
+    this.saveActiveContext(copy.id, { value: copy.activeContext, validated: contextIsValidated(copy) });
+    this.completeCopy(copy.id, false);
+    this.faultInjection?.("clone.after-display");
+  }
+
+  private wholeCopy(sourceId: string, target: ConversationCloneTarget): ChatCopy {
+    // Prompts get new identities, so check them before they are signed again.
+    for (const entry of this.iterateRows<ProjectionRow, [string]>(
+      `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
+    )) this.readDisplay(sourceId, entry, { folded: true });
+    return wholeCopy(this.db, sourceId, target, row => this.displayHash(row));
+  }
+
+  /** The copy and its undo record are there together. */
+  private completeCopy(id: string, unsplit: boolean): void {
+    if (unsplit) this.db.query("INSERT INTO display_splits_pending VALUES (?)").run(id);
+    this.appendStackEntry("undo", { type: "conversation_removed", id });
+    this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
+  }
+
+  /** All rows of a copy, for storing it elsewhere in slices (a worker, on a read-only connection); null when the source is gone. */
+  readCopy(sourceId: string, target: ConversationCloneTarget): ChatCopy | null {
+    if (!this.row(sourceId)) return null;
+    const compacted = this.compactedCopy(sourceId, target);
+    if (!compacted) return this.db.transaction(() => this.row(sourceId) ? this.wholeCopy(sourceId, target) : null)();
+    const apart = new SqliteConversationStore({ inMemory: true });
+    try {
+      apart.db.transaction(() => apart.storeCompactedCopy(compacted.copy))();
+      return copyMadeApart(apart.db, target.id, { db: this.db, id: sourceId, offset: compacted.sourceCount - compacted.copy.messages.length });
+    } finally { apart.close(); }
+  }
+
+  /** The first piece is the conversation's own row. */
+  storeCopyPiece(id: string, piece: CopySlice): void {
+    this.withoutParentChecks(() => this.db.transaction(() => {
+      if (piece.table === "conversations") this.setMetadata(COPYING_KEY + id, "1");
+      else if (this.metadata(COPYING_KEY + id) === null) throw new Error("This copy was given up");
+      storePiece(this.db, id, piece);
+      if (piece.table === "conversations") this.db.query("UPDATE conversations SET deleted_at=? WHERE id=?").run(Date.now(), id);
+    }).immediate());
+  }
+
+  /**
+   * For the rows of a copy, which were stored with their parents where they
+   * come from. Each check would look a message up by its key, and that reads
+   * the long rows next to it whole. No effect in a transaction.
+   */
+  private withoutParentChecks(body: () => void): void {
+    this.db.exec("PRAGMA foreign_keys=OFF");
+    try { body(); } finally { this.db.exec("PRAGMA foreign_keys=ON"); }
+  }
+
+  /** With this it is a conversation like any other. */
+  finishCopy(id: string, unsplit: boolean): PersistedConversationSummary {
     this.db.transaction(() => {
-      if ((compacted?.readRevision ?? sourceRevision) !== this.runtimeCacheToken(sourceId)) {
-        throw new Error("Clone source changed; retry copying");
-      }
-      if (this.row(target.id, true)) throw new Error(`Conversation already exists: ${target.id}`);
-      if (boundedClone && compacted) {
-        this.upsertConversationRow(boundedClone, 1, summarizeConversation(boundedClone).messageCount, boundedClone.messages.length);
-        this.faultInjection?.("clone.after-conversation");
-        let bytes = 0;
-        for (let sequence = 0; sequence < boundedClone.messages.length; sequence++) {
-          bytes += this.insertMessage(target.id, sequence, boundedClone.messages[sequence]);
-        }
-        this.faultInjection?.("clone.after-messages");
-        this.rebuildDisplay(boundedClone, 0, { editableStart: projectedEditableHistoryStart(boundedClone), storedCount: boundedClone.messages.length });
-        this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(bytes, target.id);
-        this.saveActiveContext(boundedClone.id, { value: boundedClone.activeContext, validated: contextIsValidated(boundedClone) });
-        this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
-        this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
-        this.faultInjection?.("clone.after-display");
-        this.faultInjection?.("clone.before-commit");
-        return;
-      }
-      // Prompts get new identities below, so check them before they are signed again.
-      for (const entry of this.iterateRows<ProjectionRow, [string]>(
-        `${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.type='user'`, sourceId,
-      )) this.readDisplay(sourceId, entry, { folded: true });
-      this.db.query(`
-        INSERT INTO conversations(
-          id, provider, model, effort, fast_mode, created_at, updated_at,
-          last_context_tokens, marked, pinned, muted, sort_order, folder_id, title,
-          goal_json, subagent_max_depth, subagent_policy_json, tool_policy_json,
-          storage_generation, message_count, stored_message_count,
-          display_entry_count, content_bytes, deleted_at, ultrafast_mode
-        )
-        SELECT ?, provider, model, effort, fast_mode, ?, ?,
-               last_context_tokens, marked, pinned, muted, ?, folder_id, ?,
-               NULL, NULL, NULL, tool_policy_json,
-               1, message_count, stored_message_count,
-               display_entry_count, content_bytes, NULL, ultrafast_mode
-        FROM conversations WHERE id=? AND deleted_at IS NULL
-      `).run(
-        target.id,
-        target.createdAt,
-        target.updatedAt,
-        target.sortOrder,
-        target.title,
-        sourceId,
-      );
-      this.faultInjection?.("clone.after-conversation");
+      if (this.db.query("DELETE FROM store_metadata WHERE key=?").run(COPYING_KEY + id).changes !== 1) throw new Error("This copy was given up");
+      this.db.query("UPDATE conversations SET deleted_at=NULL WHERE id=?").run(id);
+      this.completeCopy(id, unsplit);
+    }).immediate();
+    return this.getSummary(id)!;
+  }
 
-      this.db.query(`
-        INSERT INTO messages(
-          conversation_id, sequence, role, content_json, metadata_json,
-          provider_data_json, context_tokens_json, context_checkpoint_json,
-          is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
-          has_provider_data, has_context_tokens, has_context_checkpoint
-        )
-        SELECT ?, sequence, role, content_json, metadata_json,
-               provider_data_json, context_tokens_json, context_checkpoint_json,
-               is_real_user, is_replay_history, content_bytes, content_hash, message_hash,
-               has_provider_data, has_context_tokens, has_context_checkpoint
-        FROM messages WHERE conversation_id=? ORDER BY sequence
-      `).run(target.id, sourceId);
+  /** Copies that were not finished: under way, or left by a daemon that stopped. */
+  unfinishedCopies(): string[] {
+    return this.db.query<{ key: string }, []>(`SELECT key FROM store_metadata WHERE key GLOB '${COPYING_KEY}*'`).all().map(row => row.key.slice(COPYING_KEY.length));
+  }
 
-      this.db.query(`
-        INSERT INTO tool_outputs(
-          conversation_id, message_sequence, ordinal, tool_call_id, output, is_error
-        )
-        SELECT ?, message_sequence, ordinal, tool_call_id, output, is_error
-        FROM tool_outputs WHERE conversation_id=?
-      `).run(target.id, sourceId);
-      this.db.query(`
-        INSERT INTO message_blob_aliases(
-          conversation_id, message_sequence, kind, ordinal,
-          owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
-          payload_bytes, content_hash
-        )
-        SELECT ?, message_sequence, kind, ordinal,
-               conversation_id, message_sequence, kind, ordinal,
-               payload_bytes, content_hash
-        FROM message_blobs WHERE conversation_id=?
-        UNION ALL
-        SELECT ?, message_sequence, kind, ordinal,
-               owner_conversation_id, owner_message_sequence, owner_kind, owner_ordinal,
-               payload_bytes, content_hash
-        FROM message_blob_aliases WHERE conversation_id=?
-      `).run(target.id, sourceId, target.id, sourceId);
-      this.faultInjection?.("clone.after-messages");
-
-      this.db.query(`
-        INSERT INTO display_entries(
-          conversation_id, pinned, entry_index, user_index, type, payload_json
-        )
-        SELECT ?, d.pinned, d.entry_index, d.user_index, d.type, d.payload_json
-        FROM display_entries d WHERE d.conversation_id=?
-      `).run(target.id, sourceId);
-      this.db.query("INSERT INTO display_splits_pending SELECT ? FROM display_splits_pending WHERE conversation_id=?").run(target.id, sourceId);
-
-      // New page-v2 identities derive directly from already-stored content hashes,
-      // so cloning never has to parse user text or image payloads.
-      this.db.query(`
-        WITH users(user_index, content_hash) AS MATERIALIZED (
-          SELECT ROW_NUMBER() OVER (ORDER BY sequence) - 1 AS user_index, content_hash
-          FROM messages WHERE conversation_id=? AND is_real_user=1
-        )
-        UPDATE display_entries AS entry
-        SET payload_json=json_set(
-          entry.payload_json,
-          '$.unwindFingerprint',
-          'page-v2:' || substr(users.content_hash, 1, 24)
-        )
-        FROM users
-        WHERE entry.conversation_id=? AND entry.pinned=0 AND entry.type='user'
-          AND users.user_index=entry.user_index
-      `).run(target.id, target.id);
-      this.db.query(`INSERT OR IGNORE INTO message_integrity SELECT ?,sequence,envelope_hash FROM message_integrity WHERE conversation_id=?`).run(target.id,sourceId);
-      this.db.query(`INSERT INTO display_integrity SELECT ?,pinned,entry_index,payload_hash FROM display_integrity WHERE conversation_id=?`).run(target.id,sourceId);
-      this.db.query(`
-        INSERT INTO display_parts
-        SELECT ?, pinned, entry_index, part, first_block, fold_hash, full_hash, fold_json, full_json
-        FROM display_parts WHERE conversation_id=?
-      `).run(target.id, sourceId);
-      // Only user projections changed during clone rebinding.
-      for(const item of this.iterateRows<{pinned:number;entry_index:number;user_index:number|null;type:string;payload_json:string},[string]>(
-        "SELECT * FROM display_entries WHERE conversation_id=? AND type='user'",
-        target.id,
-      ))this.db.query("UPDATE display_integrity SET payload_hash=? WHERE conversation_id=? AND pinned=? AND entry_index=?")
-        .run(this.displayHash(item),target.id,item.pinned,item.entry_index);
-      // Clone creation and its undo record commit together.
-      this.appendStackEntry("undo", { type: "conversation_removed", id: target.id });
-      this.db.query("DELETE FROM sidebar_history WHERE stack='redo'").run();
-      this.faultInjection?.("clone.after-display");
-      this.faultInjection?.("clone.before-commit");
-    })();
-
-    return this.getSummary(target.id);
+  /** Remove some of an unfinished copy; whether there is more. */
+  discardCopy(id: string): boolean {
+    if (this.metadata(COPYING_KEY + id) === null) return false;
+    let more = true;
+    this.transactKeepingClonesCurrent([id], () => {
+      const until = performance.now() + DISCARD_MS;
+      const last = (table: string, key: string) => this.db.query(`DELETE FROM ${table} WHERE conversation_id=?1 AND ${key} IN
+        (SELECT ${key} FROM ${table} WHERE conversation_id=?1 ORDER BY ${key} DESC LIMIT 20)`).run(id).changes;
+      while (performance.now() < until) if (!last("display_entries", "entry_index") && !last("messages", "sequence")) { more = false; break; }
+      if (more) return;
+      this.db.query("DELETE FROM conversations WHERE id=?").run(id);
+      this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
+      this.db.query("DELETE FROM store_metadata WHERE key=?").run(COPYING_KEY + id);
+    });
+    return more;
   }
 
   private insertMessage(id: string, sequence: number, message: StoredMessage): number {
@@ -4049,9 +4058,7 @@ export class SqliteConversationStore implements ConversationRepository {
       writeFileSync(join(convDir, `${summary.id}.json`), body, { mode: 0o600 });
       manifest.conversations.push({ id: summary.id, sha256: sha256(body), bytes: Buffer.byteLength(body) });
     }
-    const deletedIds = this.db.query<{ id: string }, []>(
-      "SELECT id FROM conversations WHERE deleted_at IS NOT NULL ORDER BY id",
-    ).all().map((row) => row.id);
+    const deletedIds = this.deletedIds().sort();
     for (const id of deletedIds) {
       const value = this.exportConversation(id, true)!;
       collectImages(value);

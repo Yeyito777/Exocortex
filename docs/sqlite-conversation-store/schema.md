@@ -9,7 +9,7 @@ Current schema version: **16**
 - `schema_migrations(version, name, applied_at)` — ordered transactional schema
   migrations; future versions are rejected.
 - `store_metadata(key, value, updated_at)` — canonical-backend and resumable
-  import state.
+  import state, and `copying:<id>` for each copy of a conversation under way.
 - `import_sources(conversation_id, source_size, source_mtime_ms,
   source_generation, source_sha256, imported_at)` — stable legacy-source identity.
 

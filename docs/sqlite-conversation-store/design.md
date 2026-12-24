@@ -46,6 +46,7 @@ The main thread's side of it is `conversation-writer.ts`, and
   comes back after a crash still has its files. An app hears that its
   conversation is deleted once it is.
 - **A clone is awaited**: nothing blocks, and clients hear of it once it is stored.
+  A large one goes [in slices](#copying-a-large-conversation).
 - **Every other write blocks** until the worker has stored it, behind all that
   was posted before: restoring, taking an undo step, undoing a prompt.
 - **Reads see every write made before them.** A read of something with a write
@@ -127,6 +128,37 @@ Only SQLite opens the database's files in the daemon process. Closing any other
 descriptor of them drops SQLite's own locks (POSIX locks belong to the process),
 and another program could then delete the log in use. Tools that open a path a
 model chose call `refuseLiveDatabase` first (`daemon/src/live-database.ts`).
+
+## Copying a large conversation
+
+All writes go through one writer, so a copy of a large conversation that is one
+write keeps every other save waiting, up to half a minute for the largest. One
+with more than 400 messages or 2 MB to copy is therefore stored in slices
+(`copy-in-slices.ts`; smaller ones are still one write).
+
+- **Reading.** A worker reads the source in one read transaction, so the copy is
+  the source as it was when copying began, and builds all rows of the copy in
+  memory (`conversation-copy.ts`). A compacted conversation's copy, which starts
+  at the last compaction, is made in a database in memory first.
+- **Storing.** The rows go to the writer in pieces of at most 100 rows and 256 K
+  characters (a longer row goes alone), each a transaction of its own, and other
+  saves are stored in between. When the log grows faster than it is brought into
+  the database, copying pauses, because a full log holds every write up.
+- **Hidden until its last step.** Until then the conversation's row has
+  `deleted_at` set and `store_metadata` has a `copying:<id>` key, which keeps it
+  out of `deletedIds()` as well. The last transaction removes both and adds the
+  undo step.
+- **Large content is shared** with the source through `message_blob_aliases`,
+  not stored again. Each time the writer checks that the source's message is
+  still the one that was read and finds who has its blob now. If the message was
+  taken back or trimmed, the copy is thrown away and made again; if the source is
+  deleted for good, there is no copy. Messages added meanwhile are not in it.
+- **An interrupted copy** is removed at once if it failed, and shortly after the
+  next start if the daemon stopped; that too goes a little at a time.
+- **No parent checks.** `PRAGMA foreign_keys` is off for the transactions that
+  store a copy's rows. Finding a parent row by its key makes SQLite read the long
+  rows next to it, which was most of the time a copy took. The rows come from a
+  database where the checks held.
 
 ## Message identity and append behavior
 
