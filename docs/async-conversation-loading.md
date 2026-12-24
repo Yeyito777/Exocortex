@@ -112,6 +112,12 @@ of each named row, and reads the whole chat when anything differs.
   job runs, only compacted archives qualify, and it gives way to every other
   load. This is not a startup scan or provider request.
   Same-conversation admission joins that lane rather than duplicating its read.
+- The rows of one chat lie all over the database file, and SQLite waits for one
+  page after another. On Linux the worker therefore has the system read them many
+  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). Opens do without:
+  their disk waits are few and mostly in `display_parts`.
+- A compaction divider without a checkpoint is found while the rows are read,
+  not by a scan of the chat before it.
 - Each worker retains at most eight verified windows with a 64 MiB accounted
   budget (32 MiB maximum per entry). Full/uncompacted/invalid-checkpoint results
   are not retained. Cache entries contain checkpoint, prefix descriptor, real tail, and

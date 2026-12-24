@@ -133,7 +133,8 @@ test("wakes: one delivered before the restart, one cancelled and one whose chat 
   whileRead.set(deleted, () => convStore.remove(deleted));
   whileRead.set(cancelled, () => expect(cancelChronoSchedule(toCancel).cancelled).toBeDefined());
   await chronoInternalsForTest.processPendingAndDue(due + 2);
-  await until(() => queuedIn(id).length === 2);
+  // The other chats' answers too: a read still under way would count in the next test.
+  await until(() => queuedIn(id).length === 2 && whileRead.size === 0);
   await Bun.sleep(50);
   expect(queuedIn(id)).toEqual([`${first}:${due}`, `${third}:${due + 2}`]);
   expect(queuedIn(cancelled)).toEqual([]);
