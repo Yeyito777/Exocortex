@@ -2047,6 +2047,7 @@ export class SqliteConversationStore implements ConversationRepository {
       let count = historyCount;
       for (let start = begin; start < row.stored_message_count; start += 128) {
         const end = Math.min(start + 128, row.stored_message_count);
+        this.ahead?.messages(id, start, end, row.stored_message_count);
         for (const message of this.verifiedMessages(id, Array.from({ length: end - start }, (_, index) => start + index)).values()) {
           if (isReplayHistoryMessage(message)) { updateCheckpointTailHash(hash, message); count++; }
           hashes.set(count, hash.copy().digest("hex").slice(0, 24));
