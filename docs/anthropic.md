@@ -131,7 +131,8 @@ conversations:
   instructions or tool text change, history is rewound past it, or the daemon
   stops. Idle processes are capped: past 12 idle ones, or once every live
   process together uses more than a fifth of the machine's memory (measured
-  from the relays' process trees; 6 GiB on a 31 GiB machine), the one idle
+  from the relays' process trees within 5 s of a process going idle; 6 GiB on
+  a 31 GiB machine), the one idle
   longest closes first; a process with a turn or background tasks is
   never closed for room. Its tasks end with it; a resumed session reports them
   as stopped.

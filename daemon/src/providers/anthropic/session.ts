@@ -23,11 +23,11 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { readdirSync, readFileSync } from "fs";
 import { totalmem } from "os";
 import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createAbortError, createDetachedTurnError } from "../../abort";
 import type { ToolExecutor } from "../../agent";
+import { readLinuxProcesses } from "../../commands";
 import { restoreRunningBackgroundTask, setBackgroundTaskActive } from "../../conversation-activity";
 import { getDaemonShutdownMode } from "../../daemon-lifecycle";
 import { log } from "../../log";
@@ -120,11 +120,13 @@ export interface ClaudeIdlePolicy {
 /** Thirty minutes, at most 12 idle, and every live process together within a fifth of the machine's memory. */
 const DEFAULT_IDLE_POLICY: ClaudeIdlePolicy = { keepMs: 30 * 60_000, maxIdle: 12, maxRssBytes: Math.round(totalmem() / 5) };
 let idlePolicy = DEFAULT_IDLE_POLICY;
-let readProcessRss: (pid: number) => number | null = processTreeRss;
+let readMemory = processTreesMemory;
+let memoryCheckMs = 5_000;
 
-export function setClaudeIdlePolicyForTest(policy: Partial<ClaudeIdlePolicy> | null, rss?: (pid: number) => number | null): void {
+export function setClaudeIdlePolicyForTest(policy: Partial<ClaudeIdlePolicy> | null, memory?: typeof processTreesMemory): void {
   idlePolicy = policy ? { ...DEFAULT_IDLE_POLICY, ...policy } : DEFAULT_IDLE_POLICY;
-  readProcessRss = rss ?? processTreeRss;
+  readMemory = memory ?? processTreesMemory;
+  memoryCheckMs = policy ? 5 : 5_000;
 }
 /** How long an interrupted turn may take to end before its process is given up. */
 const INTERRUPT_GRACE_MS = 30_000;
@@ -204,49 +206,58 @@ export async function stopAllClaudeCodeSessions(reason: string): Promise<void> {
 /** What a process the daemon cannot measure (no relay pid, or no /proc) is assumed to use. */
 const UNMEASURED_PROCESS_BYTES = 400 * 1024 ** 2;
 
-/** Resident memory of a process and its descendants (Linux /proc), or null when unknown. */
-export function processTreeRss(pid: number): number | null {
-  if (process.platform !== "linux") return null;
-  const status = (id: number) => { try { return readFileSync(`/proc/${id}/status`, "utf8"); } catch { return null; } };
-  const own = status(pid);
-  if (own === null) return null;
-  let bytes = 0;
-  const seen = new Set<number>();
-  const visit = (id: number, text: string | null) => {
-    if (seen.has(id) || text === null) return;
-    seen.add(id);
-    bytes += Number(/^VmRSS:\s+(\d+) kB/m.exec(text)?.[1] ?? 0) * 1024;
-    let tasks: string[] = [];
-    try { tasks = readdirSync(`/proc/${id}/task`); } catch { /* exited */ }
-    for (const task of tasks) {
-      let children = "";
-      try { children = readFileSync(`/proc/${id}/task/${task}/children`, "utf8"); } catch { /* exited */ }
-      for (const child of children.split(/\s+/).filter(Boolean).map(Number)) visit(child, status(child));
-    }
-  };
-  visit(pid, own);
-  return bytes;
+/** Resident memory of each of these processes with its descendants (Linux /proc, read in the command worker); one that is unknown is left out. */
+export async function processTreesMemory(pids: readonly number[]): Promise<Map<number, number>> {
+  if (process.platform !== "linux") return new Map();
+  const { processes } = await readLinuxProcesses(new Set());
+  const own = new Map(processes.map(entry => [entry.pid, entry.memoryBytes]));
+  const children = Map.groupBy(processes, entry => entry.ppid);
+  const tree = (pid: number): number => (children.get(pid) ?? []).reduce((sum, child) => sum + tree(child.pid), own.get(pid) ?? 0);
+  return new Map(pids.filter(pid => own.has(pid)).map(pid => [pid, tree(pid)]));
 }
+
+/** The idle processes, idle longest first. */
+function idleSessions(): ClaudeCodeSession[] {
+  return [...sessions.values()]
+    .filter(session => !session.isClosed && session.idleFor !== null)
+    .sort((a, b) => b.idleFor! - a.idleFor!);
+}
+
+let memoryCheck: ReturnType<typeof setTimeout> | null = null;
 
 /**
  * Keep idle processes within the policy's caps: close the ones idle longest
- * past `maxIdle`, then while every live process together uses more than
- * `maxRssBytes`. A process running a turn or background tasks is never closed
- * here, only counted.
+ * past `maxIdle` now, and look at the memory a little later, once for every
+ * process started or gone idle in between (a daemon start adopts dozens).
  */
 function enforceIdleCaps(): void {
-  const live = [...sessions.values()].filter(session => !session.isClosed);
-  const idle = live.filter(session => session.idleFor !== null).sort((a, b) => b.idleFor! - a.idleFor!);
+  const idle = idleSessions();
   while (idle.length > idlePolicy.maxIdle) {
     idle.shift()!.close(`more than ${idlePolicy.maxIdle} Claude Code processes were idle, and it was idle longest`);
   }
-  const usage = new Map(live.filter(session => !session.isClosed).map(session => {
-    const pid = session.pid;
-    return [session, (pid === null ? null : readProcessRss(pid)) ?? UNMEASURED_PROCESS_BYTES] as const;
-  }));
+  if (idle.length === 0 || memoryCheck) return;
+  memoryCheck = setTimeout(() => {
+    void enforceMemoryCap()
+      .catch(error => log("warn", `anthropic: could not check the memory of idle Claude Code processes: ${error instanceof Error ? error.message : error}`))
+      .finally(() => { memoryCheck = null; });
+  }, memoryCheckMs);
+  memoryCheck.unref?.();
+}
+
+/**
+ * While every live process together uses more than `maxRssBytes`, close the one
+ * idle longest. A process running a turn or background tasks is never closed
+ * here, only counted.
+ */
+async function enforceMemoryCap(): Promise<void> {
+  if (idleSessions().length === 0) return;
+  const live = [...sessions.values()].filter(session => !session.isClosed);
+  const measured = await readMemory(live.map(session => session.pid).filter(pid => pid !== null));
+  const usage = new Map(live.filter(session => !session.isClosed).map(session => [session, measured.get(session.pid ?? -1) ?? UNMEASURED_PROCESS_BYTES]));
   let total = [...usage.values()].reduce((sum, bytes) => sum + bytes, 0);
-  while (total > idlePolicy.maxRssBytes && idle.length > 0) {
-    const session = idle.shift()!;
+  // Who is idle is asked again: a turn may have started while the memory was read.
+  for (const session of idleSessions()) {
+    if (total <= idlePolicy.maxRssBytes) return;
     session.close(`Claude Code processes used ${formatBytes(total)}, over the ${formatBytes(idlePolicy.maxRssBytes)} cap, and it was idle longest`);
     total -= usage.get(session) ?? 0;
   }
