@@ -9,6 +9,7 @@ import { layOutFoldedWork } from "../testhelpers/foldedwork";
 import { createInitialState, resetToolOutputState, type RenderState } from "../state";
 import type { Block } from "../messages";
 import type { DaemonActions } from "./types";
+import { planHistoryTrimAboveView, topInView } from "./history-trim";
 import { bottomScreenFilledIn, elidedBlockRanges, hasElidedBlocks, prefetchBottomScreen, PREFETCH_SCREEN_BYTES, requestElidedBlocksIfNeeded, requestVisibleFoldedCalls } from "./elided-blocks";
 
 const ENTRY = 4;
@@ -156,14 +157,28 @@ describe("elided history blocks", () => {
     expect((state.messages[0] as { blocks: Block[] }).blocks).toEqual(fullBlocks(200).slice(start));
   });
 
-  test("a window whose references disagree with its cursor is never cut", () => {
-    const state = foldedState(200);
-    const { daemon, requests } = fakeDaemon();
-    handleFocusedKey({ type: "ctrl-i" }, state);
-    requestElidedBlocksIfNeeded(state, daemon);
-    expect(state.messages).toHaveLength(2);
-    expect(state.historyStartBlockIndex).toBe(0);
-    expect(requests).toHaveLength(1);
+  test("the cut names the right entry where the window has entries with no message, or notices with no entry", () => {
+    const refs = (entry: number, rounds: number) => elidedBlocks(rounds).map((block): Block => "elided" in block && block.elided ? { ...block, elided: { ...block.elided, entry } } : block);
+    const turn = (entry: number, rounds: number) => ({ role: "assistant" as const, blocks: refs(entry, rounds), metadata: null });
+    const prompt = { role: "user" as const, text: "Go on.", metadata: null };
+    const cutOf = (messages: RenderState["messages"], startIndex = 0) => {
+      const state = foldedState();
+      state.messages = messages;
+      state.historyStartIndex = startIndex;
+      layOut(state);
+      const cut = planHistoryTrimAboveView(state);
+      return cut && { at: cut.at, keepFrom: cut.keepFrom > 0, entry: cut.entry };
+    };
+    // Entries 0 to 3, all with a message.
+    expect(cutOf([prompt, turn(1, 60), prompt, turn(3, 60)])).toEqual({ at: 3, keepFrom: true, entry: 3 });
+    // Entry 2 has none: the last turn names itself.
+    expect(cutOf([prompt, turn(1, 60), prompt, turn(4, 60)])).toEqual({ at: 3, keepFrom: true, entry: 4 });
+    // A notice between: a cut among the short turns could be either side of it, so it falls at the turn before.
+    const notice = { role: "system" as const, text: "Model changed", metadata: null };
+    const short = { role: "assistant" as const, blocks: [{ type: "text" as const, text: "Fine." }], metadata: null };
+    const tail = Array.from({ length: 24 }, () => [prompt, short]).flat();
+    expect(cutOf([prompt, turn(1, 9), prompt, ...tail])).toEqual({ at: 5, keepFrom: false, entry: 5 });
+    expect(cutOf([prompt, turn(1, 9), prompt, turn(3, 9), notice, ...tail, turn(52, 9)])).toEqual({ at: 3, keepFrom: false, entry: 3 });
   });
 
   test("a second Ctrl+I while the content loads stays folded", () => {
@@ -340,9 +355,38 @@ describe("elided history blocks", () => {
     expect([state.historyStartIndex, state.historyStartBlockIndex]).toEqual([ENTRY - 1, 0]);
   });
 
+  test("Ctrl+I far up in Chat asks for the first screen of the runs in view only, and shows it with the first row where it was", () => {
+    const state = foldedState(), stored = fullBlocks(400);
+    const run = (entry: number, end: number): Block => ({ type: "thinking", text: "", elided: { entry, block: 0, end, tool: true } });
+    state.messages = Array.from({ length: 40 }, (_, turn) => [
+      { role: "user" as const, text: `Prompt ${turn}`, metadata: null },
+      { role: "assistant" as const, blocks: [run(2 * turn + 1, 1200), stored.at(-1)!], metadata: null },
+    ]).flat();
+    render(state);
+    state.scrollOffset = Math.floor(state.layout.totalLines / 2);
+    render(state);
+    const top = state.historyLines[getViewStart(state)];
+    const entry = topInView(state)!.message;
+    const { daemon, requests, limits } = fakeDaemon();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests[0]).toEqual([{ entry: entry % 2 ? entry : entry + 1, start: 0, end: 2 * state.rows }]);
+    expect(limits[0]).toBeLessThanOrEqual(128 * 1024);
+
+    // Cut at its limit, a screen of it is in all the same; the rest is asked for once it shows.
+    answer(state, daemon, "blocks-1", requests[0]!, { rounds: 400, limit: 50, truncated: true });
+    layOutFoldedWork(state, daemon);
+    expect(state.showTurnWork).toBe(true);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.length).toBeGreaterThan(1);
+    render(state);
+    expect(state.historyLines[getViewStart(state)]).toBe(top!);
+    expect(state.historyLines.slice(getViewStart(state), getViewStart(state) + 20).join("\n")).toContain("needle-3");
+  });
+
   test("a run the daemon no longer has is asked for once more, whole, and then left", () => {
     const state = foldedState();
-    state.messages[1] = { role: "assistant", blocks: [{ type: "thinking", text: "", elided: { entry: ENTRY, block: 0, end: 900, tool: true } }, fullBlocks(3).at(-1)!], metadata: null };
+    state.messages[1] = { role: "assistant", blocks: [{ type: "thinking", text: "", elided: { entry: ENTRY, block: 0, end: 900, tool: true } }], metadata: null };
     const { daemon, requests } = fakeDaemon();
     handleFocusedKey({ type: "ctrl-i" }, state);
     requestElidedBlocksIfNeeded(state, daemon);

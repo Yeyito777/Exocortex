@@ -18,7 +18,7 @@ import type { Block, ElidedBlockRef, Message } from "../messages";
 import type { Event } from "../protocol";
 import { chatViewActive, isProvisionalStale, type RenderState } from "../state";
 import { jumpToSearchMatch } from "../search";
-import { keptByCut, planHistoryTrimAboveView, restoreHistoryAboveView, trimHistoryAboveView, type HistoryCut } from "./history-trim";
+import { keptByCut, planHistoryTrimAboveView, restoreHistoryAboveView, topInView, trimHistoryAboveView, type HistoryCut } from "./history-trim";
 import { omittedToolOutputIdsNearViewport, requestToolOutputs } from "./tool-outputs";
 import type { DaemonActions } from "./types";
 
@@ -222,18 +222,19 @@ export function requestElidedBlocksIfNeeded(
   let through: number | undefined;
   let cut: HistoryCut | null = null;
   if (state.unfoldAfterElidedLoad !== null && state.searchAfterElidedLoad === null) {
-    // At the bottom, a screen already filled in (the open's prefetch) shows at
-    // once; the work above it is fetched right after, out of view.
-    if (state.scrollOffset === 0 && bottomScreenFilledIn(state)) {
+    // A screen already filled in (at the bottom by the open's prefetch) shows at
+    // once; the work around it is fetched right after, out of view.
+    const bottom = state.scrollOffset === 0;
+    if (bottom ? bottomScreenFilledIn(state) : walkScreenFromTop(state, () => true)) {
       const settled = settleElidedBlocks(state, daemon);
       if (settled) requestElidedBlocksIfNeeded(state, daemon);
       return settled;
     }
-    // Chat left out whole runs there: only their end is on that screen.
-    const screen = state.scrollOffset === 0 && daemon.loadDisplayBlocks ? bottomScreenRanges(state) : [];
+    // Chat left out whole runs there: only a part of them is on that screen.
+    const screen = daemon.loadDisplayBlocks ? bottom ? bottomScreenRanges(state) : screenRangesFromTop(state) : [];
     if (screen.length > 0) {
       state.elidedBlocksRequestRanges = screen;
-      state.elidedBlocksRequestId = daemon.loadDisplayBlocks!(state.convId!, screen, BOTTOM_SCREEN_BYTES) ?? null;
+      state.elidedBlocksRequestId = daemon.loadDisplayBlocks!(state.convId!, screen, SCREEN_BYTES) ?? null;
       return false;
     }
     through = lastMessageInView(state);
@@ -259,7 +260,7 @@ export function requestElidedBlocksIfNeeded(
 /** About one screen of tool calls and thinking: the prefetch's reply limit. */
 export const PREFETCH_SCREEN_BYTES = 32 * 1024;
 /** What Ctrl+I waits for: enough for a screen of long calls. */
-const BOTTOM_SCREEN_BYTES = 128 * 1024;
+const SCREEN_BYTES = 128 * 1024;
 
 /** Rows a block shows at least once folded work is shown (Ctrl+I), at `cols` wide. */
 function shownRows(block: Block, cols: number): number {
@@ -273,14 +274,21 @@ function shownRows(block: Block, cols: number): number {
   }
 }
 
+/** The rows and text columns history is shown in. */
+function screenSize(state: RenderState): { height: number; cols: number } {
+  return {
+    height: state.layout.messageAreaHeight > 0 ? state.layout.messageAreaHeight : state.rows,
+    cols: Math.max(20, (state.layout.chatWidth > 0 ? state.layout.chatWidth : state.cols) - 6),
+  };
+}
+
 /**
  * Elided blocks from the bottom of the history up, until the blocks below them
  * fill a screen once folded work is shown. `visit` returns true to stop; the
  * result says whether the screen was filled without an elided block.
  */
 function walkBottomScreen(state: RenderState, visit: (ref: ElidedBlockRef) => boolean | void): boolean {
-  const height = state.layout.messageAreaHeight > 0 ? state.layout.messageAreaHeight : state.rows;
-  const cols = Math.max(20, (state.layout.chatWidth > 0 ? state.layout.chatWidth : state.cols) - 6);
+  const { height, cols } = screenSize(state);
   let rows = 0;
   let clean = true;
   for (let index = state.messages.length - 1; index >= 0 && rows < height; index--) {
@@ -318,6 +326,52 @@ function bottomScreenRanges(state: RenderState): Array<{ entry: number; start: n
       if (!state.elidedBlocksUnavailable.has(`${entry}:${at}`)) ranges.push({ entry, start: at, end: at + 1 });
     }
     return run;
+  });
+  return run ? ranges : [];
+}
+
+/**
+ * The same scrolled up, where the first row in view stays: elided blocks from
+ * there down. False when nothing says what is in view.
+ */
+function walkScreenFromTop(state: RenderState, visit: (ref: ElidedBlockRef) => boolean | void): boolean {
+  const { height, cols } = screenSize(state);
+  const top = topInView(state);
+  if (!top) return false;
+  let rows = 0;
+  let clean = true;
+  for (let index = top.message; index < state.messages.length && rows < height; index++) {
+    const message = state.messages[index]!;
+    if (message.role !== "assistant") {
+      // The first may show no more than its last row.
+      rows += index === top.message ? 0 : 2;
+      continue;
+    }
+    const from = index === top.message ? top.block : 0;
+    for (let block = from; block < message.blocks.length && rows < height; block++) {
+      const candidate = message.blocks[block]!;
+      const ref = elidedRef(candidate);
+      if (ref && !state.elidedBlocksUnavailable.has(refKey(ref))) {
+        clean = false;
+        if (visit(ref) === true) return false;
+        // Of a run, a round is a call and its result, often after some thinking.
+        rows += Math.max(1, Math.floor(((ref.end ?? ref.block) - ref.block) / 3));
+      } else if (index !== top.message || block !== from) {
+        rows += shownRows(candidate, cols);
+      }
+    }
+  }
+  return clean;
+}
+
+/** Its ranges, in history order, when a run Chat left out is among them. Of a run, its first blocks. */
+function screenRangesFromTop(state: RenderState): Array<{ entry: number; start: number; end: number }> {
+  const ranges: Array<{ entry: number; start: number; end: number }> = [];
+  let run = false;
+  walkScreenFromTop(state, ({ entry, block, end = block + 1 }) => {
+    if (end > block + 1) run = true;
+    ranges.push({ entry, start: block, end: Math.min(end, block + 2 * state.rows) });
+    return end - block >= 2 * state.rows || ranges.length === MAX_RANGES_PER_REQUEST;
   });
   return run ? ranges : [];
 }
