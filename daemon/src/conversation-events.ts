@@ -7,8 +7,9 @@
  */
 
 import * as convStore from "./conversations";
-import { buildHistoryUpdatedEvents } from "./history-pagination";
+import { BUFFERED_HISTORY_TURNS, buildHistoryUpdatedEvents, buildStoredHistoryUpdatedEvent } from "./history-pagination";
 import { log } from "./log";
+import { pageRequest } from "./page-reads";
 import type { DaemonServer } from "./server";
 import type { StreamingStopReason } from "./protocol";
 
@@ -42,13 +43,37 @@ export function broadcastConversationUpdated(
   return true;
 }
 
-/** Rebuild the canonical history shown by every subscriber of a conversation. */
-export function broadcastConversationHistoryUpdated(server: DaemonServer, convId: string): boolean {
-  const snapshot = convStore.getRenderSnapshot(convId, false);
-  if (!snapshot) return false;
-  const events = buildHistoryUpdatedEvents(snapshot);
-  server.sendHistoryUpdatedToSubscribers(convId, events.legacy, events.paginated);
-  return true;
+/** Bring what everyone who has the conversation open shows up to date with its stored history. */
+export function broadcastConversationHistoryUpdated(server: DaemonServer, convId: string): void {
+  void sendNewestHistory(server, convId);
+}
+
+/**
+ * The newest turns for everyone who has the conversation open, once its last
+ * save is stored. The page reader reads them; a daemon that is stopping reads
+ * them here. A turn may be running by then: its live part goes along.
+ */
+export async function sendNewestHistory(server: DaemonServer, convId: string, stopping = false): Promise<void> {
+  if (!server.hasSubscribers(convId)) return;
+  try {
+    if (!stopping) await convStore.saved(convId).catch(() => {});
+    const paged = !server.hasLegacyHistorySubscribers(convId);
+    const read = paged && !stopping ? await convStore.readPagesAhead({ id: convId, first: pageRequest(BUFFERED_HISTORY_TURNS, undefined) }) : null;
+    const page = paged ? convStore.getStoredDisplayPage(convId, BUFFERED_HISTORY_TURNS, undefined, undefined, undefined, read ?? undefined) : null;
+    if (page) {
+      const pending = convStore.getPendingStreamSnapshot(convId);
+      const event = buildStoredHistoryUpdatedEvent(page, pending && { blocks: pending.blocks, metadata: pending.metadata, blockOffset: pending.blockOffset });
+      server.sendHistoryUpdatedToSubscribers(convId, event, event);
+      return;
+    }
+    // A client from before pages, or a chat the store does not have as memory has it: all of it.
+    const snapshot = convStore.getRenderSnapshot(convId, false);
+    if (!snapshot) return;
+    const events = buildHistoryUpdatedEvents(snapshot);
+    server.sendHistoryUpdatedToSubscribers(convId, events.legacy, events.paginated);
+  } catch (error) {
+    log("warn", `conversation-events: sending the newest history of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** Notify clients after a conversation instruction document changes. */

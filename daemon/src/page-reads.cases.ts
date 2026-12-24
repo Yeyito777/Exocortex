@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { sendNewestHistory } from "./conversation-events";
 import * as convStore from "./conversations";
 import { createHandler, setHistoryPushDelayForTest } from "./handler";
 import { PageReader, pageRequest, stopPageReader, usePageReaderForTest, type PageWorkerResponse } from "./page-reads";
@@ -292,4 +293,29 @@ test("leaving a chat is answered at once and its copy follows, unless it was ope
   const loaded = events.filter(event => event.type === "conversation_loaded" || event.type === "history_push");
   expect(loaded.at(-1)).toMatchObject({ type: "conversation_loaded" });
   expect(JSON.stringify(loaded.at(-1))).toContain("before leaving again");
+});
+
+test("the history sent when a turn ends waits for its save without holding anyone up, and has the next turn's live part", async () => {
+  const events: Event[] = [];
+  let open = false;
+  const server = {
+    hasSubscribers: () => open, hasLegacyHistorySubscribers: () => false,
+    sendHistoryUpdatedToSubscribers: (_id: string, _legacy: Event, event: Event) => { events.push(event); },
+  } as never;
+  const disk = await stopDisk(path, 10_000);
+  say("the turn's end");
+  await sendNewestHistory(server, id);
+  open = true;
+  const sent = sendNewestHistory(server, id);
+  for (let turn = 0; turn < 20; turn++) await Bun.sleep(1);
+  expect(events).toEqual([]);
+  convStore.setActiveJob(id, new AbortController(), 1);
+  convStore.initStreamingState(id);
+  convStore.appendToStreamingBlock(id, "text", "already answering");
+  disk.release();
+  await sent;
+  convStore.clearActiveJob(id);
+  expect(events).toMatchObject([{ type: "history_updated", pendingAI: { blocks: [{ type: "text", text: "already answering" }] } }]);
+  expect(JSON.stringify(events[0])).toContain("the turn's end");
+  expect(readHere.mock.calls.length).toBe(0);
 });
