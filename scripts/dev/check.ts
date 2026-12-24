@@ -21,7 +21,7 @@
  *   (FIRST_IN_FRESH_WORKER files ahead of all: a bun hang workaround).
  * - All temp files go in one per-run TMPDIR, removed at the end, also on
  *   failure, timeout or Ctrl-C.
- * - A step that outlives --timeout (default 90 s) has its process group
+ * - A step that outlives --timeout (default 90 s, more on a busy machine: PATIENCE) has its process group
  *   killed; failures list file and test name; exit status 1 on any failure.
  * - On Linux it runs in a systemd scope with a larger CPU share (runInCpuScope).
  *
@@ -49,11 +49,16 @@ interface Options { jobs?: number; timeoutMs: number; updateTimings: boolean; st
  */
 function defaultJobs(suite: Suite): number {
   const cores = availableParallelism();
-  return Math.max(2, Math.round(suite === "daemon" ? cores * 7 / 6 : cores / 2));
+  return Math.max(2, Math.round((suite === "daemon" ? cores * 7 / 6 : cores / 2) / (LOAD > 3 ? 2 : 1)));
 }
 
+/** Processes per core that want to run, from others: past 3, more workers only cost memory (200 MB each) and make tests time out. */
+const LOAD = os.loadavg()[0]! / availableParallelism();
+/** On a busy machine everything takes longer, and so may a step or a test: up to six times. */
+const PATIENCE = Math.min(6, Math.max(1, LOAD / 2));
+
 function parseArgs(argv: string[]): Options {
-  const options: Options = { timeoutMs: 90_000, updateTimings: false, steps: [], changed: false };
+  const options: Options = { timeoutMs: 90_000 * PATIENCE, updateTimings: false, steps: [], changed: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     const value = () => {
@@ -152,7 +157,7 @@ function run(label: string, cmd: string[], cwd: string, env: NodeJS.ProcessEnv, 
       children.delete(child);
       let output = Buffer.concat(chunks).toString("utf8");
       if (error) output += `\n${error.message}\n`;
-      if (timedOut) output += `\ncheck: ${label} still running after ${timeoutMs / 1000}s; killed its processes:\n${stuck}\n`;
+      if (timedOut) output += `\ncheck: ${label} still running after ${Math.round(timeoutMs / 1000)}s; killed its processes:\n${stuck}\n`;
       resolvePromise({ label, ok: code === 0 && !timedOut, output, ms: performance.now() - started, timedOut });
     };
     child.on("error", error => void finish(null, error));
@@ -285,7 +290,7 @@ async function suite(name: Suite, options: Options, env: NodeJS.ProcessEnv, runT
   const runTimings = join(runTmp, `${name}-timings.json`);
   const junit = join(runTmp, `${name}.junit.xml`);
   const pinned = writeRunTimings(name, runTimings, local, tracked);
-  const cmd = [process.execPath, "test", `--parallel=${options.jobs ?? defaultJobs(name)}`, `--timings=${runTimings}`, "--update-timings",
+  const cmd = [process.execPath, "test", `--timeout=${Math.round(5_000 * PATIENCE)}`, `--parallel=${options.jobs ?? defaultJobs(name)}`, `--timings=${runTimings}`, "--update-timings",
     "--reporter=junit", `--reporter-outfile=${junit}`, ...(files ?? []).map(file => `./${file}`)];
   const result = await run(`${name} tests`, cmd, cwd, env, options.timeoutMs);
   // bun rewrote the run's file with what it measured; a pin it didn't measure goes back.
