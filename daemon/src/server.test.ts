@@ -268,3 +268,26 @@ describe("usage fan-out", () => {
       .toEqual([["anthropic", 10], ["openai", 10], ["anthropic", 11], ["anthropic", null]]);
   });
 });
+
+test("answered() waits for clients that are asking, and no longer than its limit", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "exo-answered-")), path = join(directory, "s.sock");
+  let handled = 0;
+  const server = new DaemonServer(path, () => { handled++; const end = performance.now() + 30; while (performance.now() < end) { /* busy */ } });
+  await server.start();
+  const socket = connect(path);
+  try {
+    await new Promise(resolve => socket.once("connect", resolve));
+    for (let i = 0; i < 3; i++) socket.write('{"type":"ping"}\n');
+    await server.answered(5_000);
+    expect(handled).toBe(3);
+    const asking = setInterval(() => socket.write('{"type":"ping"}\n'), 1);
+    const from = performance.now();
+    await server.answered(150);
+    clearInterval(asking);
+    expect(performance.now() - from).toBeGreaterThanOrEqual(150);
+  } finally {
+    socket.destroy();
+    await server.stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

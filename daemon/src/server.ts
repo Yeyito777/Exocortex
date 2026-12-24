@@ -142,6 +142,8 @@ export class DaemonServer {
   /** Hidden conversations' events reach only their subscribers (app-registry.ts). */
   private isHiddenConversation: (convId: string) => boolean = () => false;
 
+  private commandsReceived = 0;
+
   constructor(socketPath: string, handler: CommandHandler) {
     this.socketPath = socketPath;
     this.handler = handler;
@@ -263,6 +265,7 @@ export class DaemonServer {
         return;
       }
       const cmd = parsed as Command;
+      this.commandsReceived++;
       // A failed handler still answers the request, so the client's pending
       // reqId (and any optimistic state keyed on it) settles instead of hanging.
       const fail = (err: unknown) => {
@@ -279,6 +282,16 @@ export class DaemonServer {
         fail(err);
       }
     });
+  }
+
+  /** Resolves once clients stopped asking for a moment and took everything sent to them, or after `limitMs`. */
+  async answered(limitMs: number): Promise<void> {
+    const until = performance.now() + limitMs;
+    let before: number;
+    do {
+      before = this.commandsReceived;
+      await Bun.sleep(10);
+    } while (performance.now() < until && (this.commandsReceived !== before || [...this.clients.values()].some(({ socket }) => socket.writableLength > 0)));
   }
 
   // ── Event dispatch ──────────────────────────────────────────────

@@ -69,6 +69,7 @@ import { startDisplayIndexBackfill } from "./display-index-backfill";
 import { broadcastConversationUpdated } from "./conversation-events";
 import { BackgroundTaskRecovery } from "./background-task-recovery";
 import { adoptClaudeCodeProcesses } from "./providers/anthropic/api";
+import { loadClaudeSdks } from "./providers/anthropic/sdk";
 import { ensureClaudeRetentionSettings, scheduleClaudeSessionPrune } from "./providers/anthropic/session-prune-schedule";
 import { detachAllClaudeCodeSessions, stopAllClaudeCodeSessions } from "./providers/anthropic/session";
 import { flushAssignments } from "./providers/anthropic/account-pool";
@@ -466,6 +467,9 @@ async function startDaemon(): Promise<void> {
     log("error", `exocortexd: reading the subagents' progress failed: ${formatFatal(err)}`);
     return new Map();
   });
+  // Clients have been waiting since the socket opened: they get their sidebar
+  // now, before adoption stops the main thread to load the Claude SDK (0.2 s).
+  await server.answered(500);
   // Claude Code processes a previous daemon left running; replaying a
   // conversation whose process is mid-turn shows the rest of that turn.
   const adoptedClaudeCodeTurns = await adoptClaudeCodeProcesses((convId) => convStore.hasConversation(convId)).catch((err) => {
@@ -509,6 +513,10 @@ async function startDaemon(): Promise<void> {
   // forks they no longer need (session-prune.ts).
   ensureClaudeRetentionSettings();
   if (isSqliteConversationStore()) scheduleClaudeSessionPrune();
+  // Unless adoption or a replay did: now, not when the first Claude turn waits for it.
+  if (hasConfiguredCredentials("anthropic")) {
+    void server.answered(5_000).then(loadClaudeSdks).catch(err => log("warn", `exocortexd: loading the Claude SDK failed: ${formatFatal(err)}`));
+  }
 }
 
 // ── Main ────────────────────────────────────────────────────────────
