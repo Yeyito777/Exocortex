@@ -616,6 +616,10 @@ function renderDelayForEvent(event: Event): number {
     case "btw_thinking_chunk":
     case "btw_content":
       return msUntilStreamFrame(lastFrameStartedAt);
+    // What a key or the view asked for.
+    case "display_blocks_loaded":
+    case "tool_outputs_loaded":
+      return 0;
     default:
       return FRAME_DELAY_MS;
   }
