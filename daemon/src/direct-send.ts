@@ -32,8 +32,18 @@ function admissionKey(send: DirectSend): string {
   return `${send.convId}\n${send.startedAt}`;
 }
 
-function alreadySent(send: DirectSend): boolean {
-  return convStore.hasMessageMetadata(send.convId, { startedAt: send.startedAt }, { since: send.startedAt });
+/** Direct sends whose prompt this daemon stored. */
+const stored = new Set<string>();
+
+/** For every direct send, once its prompt is in the transcript. */
+export function noteDirectSendStored(convId: string, startedAt: number): void {
+  stored.add(admissionKey({ convId, startedAt }));
+}
+
+/** Whether this send's prompt is in the transcript. Undefined: an earlier daemon may have stored it, only the transcript knows. */
+export function directSendStored(convId: string, startedAt: number): boolean | undefined {
+  if (stored.has(admissionKey({ convId, startedAt }))) return true;
+  return convStore.madeSinceStart(startedAt) ? false : undefined;
 }
 
 function ack(server: DaemonServer, client: ConnectedClient, send: DirectSend): void {
@@ -42,20 +52,23 @@ function ack(server: DaemonServer, client: ConnectedClient, send: DirectSend): v
 
 /**
  * Run `send` once. `run` starts its turn and must call `onCommitted` once the
- * user message is in the transcript. Returns the turn's outcome, or null for a
- * repeat that was answered here.
+ * user message is in the transcript. `alreadyStored`: the prompt was there when
+ * the send came. Returns the turn's outcome, or null for a repeat that was
+ * answered here.
  */
 export async function runDirectSendOnce(
   server: DaemonServer,
   client: ConnectedClient,
   send: DirectSend,
+  alreadyStored: boolean,
   run: (onCommitted: () => void) => Promise<AssistantTurnOutcome>,
 ): Promise<AssistantTurnOutcome | null> {
   const key = admissionKey(send);
+  const isStored = () => alreadyStored || stored.has(key);
   const earlier = admissions.get(key);
   if (earlier) {
     const refusal = await earlier;
-    if (refusal === null || alreadySent(send)) ack(server, client, send);
+    if (refusal === null || isStored()) ack(server, client, send);
     else {
       server.sendTo(client, {
         type: "error", reqId: send.reqId, convId: send.convId, message: refusal,
@@ -64,7 +77,7 @@ export async function runDirectSendOnce(
     }
     return null;
   }
-  if (alreadySent(send)) {
+  if (isStored()) {
     ack(server, client, send);
     return null;
   }
