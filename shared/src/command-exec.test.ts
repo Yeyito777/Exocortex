@@ -88,8 +88,11 @@ describe.skipIf(process.platform === "win32")("ClientExecutor", () => {
   }
 
   test.skipIf(process.platform !== "linux")("a timeout answers even when a process that left the group holds the output", async () => {
-    const outcome = await run(new ClientExecutor(tempHome()), "setsid sleep 30 & echo $!", { timeoutMs: 300 });
-    process.kill(Number(outcome.output.trim()), "SIGKILL");
+    // It says its number once it has left the group: until then the timeout stops it too.
+    const outcome = await run(new ClientExecutor(tempHome()), "setsid sh -c 'echo $$; exec sleep 30' &", { timeoutMs: 1_000 });
+    const pid = Number(outcome.output.trim());
+    expect(pid).toBeGreaterThan(1);
+    process.kill(pid, "SIGKILL");
     expect(outcome.timedOut).toBe(true);
   });
 
