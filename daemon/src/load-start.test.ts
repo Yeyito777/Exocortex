@@ -5,4 +5,4 @@ import { runSqliteCases } from "./sqlite-cases-test-helper";
 const cases = (file: string, passes: number) => () => runSqliteCases(join(import.meta.dir, file), passes, { args: ["--timeout=60000"], timeout: 110_000, stores: ["writer"] });
 
 test.concurrent("a long Claude chat loads from a recent prompt on", cases("load-start.cases.ts", 14), 115_000);
-test.concurrent("turns of a chat loaded so are those of the whole chat", cases("short-load-turns.cases.ts", 12), 115_000);
+test.concurrent("turns of a chat loaded so are those of the whole chat", cases("short-load-turns.cases.ts", 16), 115_000);
