@@ -378,15 +378,10 @@ async function startDaemon(): Promise<void> {
   }
   const queuedMessageCount = convStore.loadQueuedMessagesFromDisk();
   // If the daemon crashed after persisting a queued user message but before
-  // removing its queue copy, the transcript's durable queueEntryId wins.
-  const deliveredQueueIds = new Set<string>();
-  for (const queued of convStore.listQueuedMessages()) {
-    if (convStore.hasMessageMetadata(queued.convId, { queueEntryId: queued.id }, { since: queued.createdAt })) {
-      deliveredQueueIds.add(queued.id);
-    }
-  }
-  if (deliveredQueueIds.size > 0) convStore.removeQueuedMessagesById(deliveredQueueIds);
-  profileMark("message_queue_loaded", { queuedMessageCount, deduplicated: deliveredQueueIds.size });
+  // removing its queue copy, the transcript's durable queueEntryId wins. Read
+  // in the workers meanwhile; no turn takes these entries before.
+  const queueChecked = convStore.dropDeliveredQueueEntries();
+  profileMark("message_queue_loaded", { queuedMessageCount });
   const pendingExternalSoftWakeCount = startExternalNotificationSoftWakeService();
   profileMark("external_notification_soft_wakes_started", { pendingCount: pendingExternalSoftWakeCount });
   const chronoScheduleCount = await startChronoService({ deferWaitSubscriptions: true });
@@ -476,6 +471,7 @@ async function startDaemon(): Promise<void> {
   profileMark("claude_code_processes_adopted", { runningTurns: adoptedClaudeCodeTurns.length });
   const progress = await subagentProgress;
   profileMark("subagent_progress_read", { count: progress.size });
+  profileMark("message_queue_checked", { deduplicated: await queueChecked });
   const requestedRestart = prepareRequestedRestartBoot();
   const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit], progress));
   if (recoveredStreams.length > 0) {

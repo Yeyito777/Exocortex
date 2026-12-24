@@ -331,6 +331,11 @@ export function removeDeliveredMessages(ids: readonly string[]): void {
   removeQueuedMessagesById(ids);
 }
 
+/** Something made at this time, by a client's clock too, is no earlier daemon's. False for a missing or wrong time. */
+export function madeSinceStart(at: number | undefined): boolean {
+  return typeof at === "number" && at > startedAt + CLOCK_MARGIN_MS && at < Date.now() + AHEAD_MS;
+}
+
 /**
  * Whether an entry a client sends (again?) was delivered before. Undefined when
  * only its conversation knows: it was made before this daemon started, or its
@@ -338,7 +343,7 @@ export function removeDeliveredMessages(ids: readonly string[]): void {
  */
 export function queuedMessageDelivered(id: string, createdAt: number | undefined): boolean | undefined {
   if (delivered.has(id)) return true;
-  return typeof createdAt === "number" && createdAt > startedAt + CLOCK_MARGIN_MS && createdAt < Date.now() + AHEAD_MS ? false : undefined;
+  return madeSinceStart(createdAt) ? false : undefined;
 }
 
 /** Force the current in-memory queue snapshot to the durable queue file. */

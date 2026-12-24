@@ -295,13 +295,6 @@ function capOutput(output: string): string {
   return `${output.slice(0, MAX_COMMAND_OUTPUT_IN_WAKE)}\n… [truncated]`;
 }
 
-function hardWakeAlreadyDelivered(occurrence: PendingExternalNotificationSoftWake, queueId: string): boolean {
-  return Boolean(
-    convStore.getQueuedMessageById(queueId)
-    || convStore.hasMessageMetadata(occurrence.convId, { queueEntryId: queueId }, { since: occurrence.createdAt }),
-  );
-}
-
 async function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake): Promise<void> {
   const hardWake = occurrence.softWake.hardWake;
   const result = occurrence.commandResult;
@@ -312,7 +305,9 @@ async function enqueueHardWake(occurrence: PendingExternalNotificationSoftWake):
   }
 
   const queueId = `${occurrence.id}:hard-wake`;
-  if (hardWakeAlreadyDelivered(occurrence, queueId)) return;
+  if (await convStore.queueEntryDelivered(occurrence.convId, queueId, occurrence.createdAt) || convStore.getQueuedMessageById(queueId)) return;
+  // Meanwhile the conversation can have been deleted, or the subscription removed.
+  if (!convStore.getSummary(occurrence.convId) || !routeCanRun(occurrence)) return;
   let text: string;
   if (result.selected || !result.failed) {
     const event = buildExternalNotificationEnvelope(occurrence, occurrence.event);

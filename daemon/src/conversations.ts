@@ -69,7 +69,7 @@ export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
-  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -925,10 +925,6 @@ const inMemory = {
       : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
   },
 };
-/** Whether a prompt with this metadata is stored. Give `since` where it is known: without it every prompt is read. */
-export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
-  return inMemory.hasMessageMetadata(id, fields, search) ?? persistence.hasMessageMetadata(id, fields, search);
-}
 export function hasUserTask(id: string, startedAt: number, task: string): boolean {
   return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
 }
@@ -937,8 +933,10 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
   return known === undefined ? persistence.completedTaskText(id, startedAt) : known;
 }
 /**
- * One of the three above, with what only the store knows read in a worker: the
- * prompts of a chat not used lately come from disk. It does not see saves under way.
+ * hasMessageMetadata (whether a prompt with this metadata is stored; give
+ * `since` where it is known, without it every prompt is read) or one of the
+ * two above, with what only the store knows read in a worker: the prompts of a
+ * chat not used lately come from disk. It does not see saves under way.
  */
 export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
   type Answer = ReturnType<SqliteConversationStore[Q]>;
@@ -949,6 +947,24 @@ export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args
     catch (error) { log("warn", `conversations: ${question} is read on the main thread: ${error instanceof Error ? error.message : error}`); }
   }
   return (persistence[question] as (...args: unknown[]) => Answer)(...args);
+}
+/** Whether a queue entry's prompt is in its chat, by this daemon or an earlier one. The caller waited: look again at what it relies on. */
+export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt: number | undefined): Promise<boolean> {
+  const known = messageQueue.queuedMessageDelivered(queueEntryId, createdAt);
+  return known ?? (await askOffThread("hasMessageMetadata", convId, { queueEntryId }, Number.isFinite(createdAt) ? { since: createdAt } : {})
+    || messageQueue.queuedMessageDelivered(queueEntryId, createdAt) === true);
+}
+/** At the start: forget the loaded queue entries that are in their chats already. Until that is read, no turn takes any of those chats. */
+export async function dropDeliveredQueueEntries(): Promise<number> {
+  const entries = messageQueue.listInternalQueuedMessages();
+  const chats = new Set(entries.map(entry => entry.convId));
+  for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
+  try {
+    const delivered = await Promise.all(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
+    return messageQueue.removeQueuedMessagesById(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
+  } finally {
+    for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
+  }
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);

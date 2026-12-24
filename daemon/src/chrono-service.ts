@@ -1197,9 +1197,10 @@ export function quiesceChronoCommandsForConversation(conversationId: string): nu
   return stopped;
 }
 
-function occurrenceAlreadyDelivered(occurrence: PendingOccurrence): boolean {
-  if (occurrence.target.kind !== "conversation") return false;
-  return convStore.hasMessageMetadata(occurrence.target.conversationId, { queueEntryId: occurrence.id }, { since: occurrence.dueAt });
+/** Whether this wake is still to be queued: not delivered before, and neither cancelled nor its conversation deleted while that was read. */
+async function wakeIsDue(occurrence: PendingOccurrence, conversationId: string, queueId: string): Promise<boolean> {
+  return !await convStore.queueEntryDelivered(conversationId, queueId, occurrence.dueAt)
+    && pending.has(occurrence.id) && convStore.hasConversation(conversationId) && !convStore.getQueuedMessageById(queueId);
 }
 
 function capOutput(output: string): string {
@@ -1214,8 +1215,7 @@ async function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandH
     return;
   }
   const queueId = `${occurrence.id}:hard-wake`;
-  const alreadyDelivered = convStore.hasMessageMetadata(hardWake.conversationId, { queueEntryId: queueId }, { since: occurrence.dueAt });
-  if (alreadyDelivered || convStore.getQueuedMessageById(queueId)) return;
+  if (!await wakeIsDue(occurrence, hardWake.conversationId, queueId)) return;
   const status = failed ? "failed or reported an escalation condition" : "completed";
   const text = [
     `[chrono hard wake: ${occurrence.scheduleId}]`,
@@ -1255,7 +1255,7 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
     if (occurrence.target.kind === "conversation") {
       if (!convStore.hasConversation(occurrence.target.conversationId)) {
         log("warn", `chrono: dropping wake ${occurrence.id}; conversation ${occurrence.target.conversationId} no longer exists`);
-      } else if (!occurrenceAlreadyDelivered(occurrence)) {
+      } else if (await wakeIsDue(occurrence, occurrence.target.conversationId, occurrence.id)) {
         const text = `[chrono wake: ${occurrence.scheduleId}]\n${occurrence.target.message}`;
         await convStore.pushQueuedMessage(
           occurrence.target.conversationId,

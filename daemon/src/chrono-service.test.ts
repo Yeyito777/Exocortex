@@ -160,6 +160,7 @@ describe("Chrono scheduler", () => {
       ownerConversationId: owner, at: new Date(first).toISOString(), repeat: { unit: "day" }, timezone: "Europe/Berlin", message: "daily",
     });
     await chronoInternalsForTest.processPendingAndDue(first);
+    for (let i = 0; i < 400 && getQueuedMessages(owner).length === 0; i++) await Bun.sleep(5);
     expect(getQueuedMessages(owner)).toHaveLength(1);
     expect(new Date(listChronoSchedules(owner)[0]!.nextAt).toISOString()).toBe("2027-11-01T01:30:00.000Z");
   });
