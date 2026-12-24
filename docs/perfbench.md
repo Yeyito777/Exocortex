@@ -2,7 +2,7 @@
 
 `scripts/dev/perfbench/run REPO LABEL [groups]` starts REPO's daemon on a
 throwaway copy of a fixture database and times what a client sees, to the last
-byte of each answer. Groups: `sidebar open cold scroll full tools edit move queue turn watch faults quiet long start`
+byte of each answer. Groups: `sidebar open cold scroll full tools edit move queue turn watch faults quiet long restart start`
 (default all, about a minute). Results: `~/.cache/exo-perf/results/LABEL.json`,
 with the daemon's log beside it. `scripts/dev/perfbench/compare A B` prints two
 runs side by side.
@@ -18,6 +18,9 @@ runs side by side.
   open and per turn, and the memory it holds. When memory is short each one can
   freeze the main thread. The daemon gets the allocator settings of REPO's
   `run-daemon.sh`; `MIMALLOC_PURGE_DELAY=100 run …` overrides one.
+- `restart` (needs `PROVIDER=claude`) restarts the daemon while 24 big chats are
+  at work, as the live one does: how long it takes to cut off and save their
+  turns, to be gone, and to show the sidebar again.
 - `STALLS=1` also runs `scripts/dev/stall-watch.py`, which says what each freeze
   was made of (running, waiting for a CPU, blocked on disk); it works on any
   daemon or TUI PID. `PROF=1` writes a CPU profile (LABEL.prof.md). `KEEP=1`

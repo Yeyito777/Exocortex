@@ -81,10 +81,10 @@ export interface LoadedMessageSnapshot {
   role: StoredMessage["role"];
   contentRef: unknown;
   contentString: string | null;
-  metadataJson: string | null;
+  metadataRef: StoredMessage["metadata"];
   providerDataRef: unknown;
   hasProviderData: boolean;
-  contextTokensJson: string | null;
+  contextTokensRef: StoredMessage["contextTokens"];
   hasContextTokens: boolean;
   checkpointJson: string | null;
   hasCheckpoint: boolean;
@@ -114,10 +114,10 @@ export function messageSnapshot(message: StoredMessage): LoadedMessageSnapshot {
     role: message.role,
     contentRef: message.content,
     contentString: typeof message.content === "string" ? message.content : null,
-    metadataJson: optionalJson(message.metadata),
+    metadataRef: message.metadata,
     providerDataRef: message.providerData,
     hasProviderData: Object.hasOwn(message, "providerData"),
-    contextTokensJson: optionalJson(message.contextTokens),
+    contextTokensRef: message.contextTokens,
     hasContextTokens: Object.hasOwn(message, "contextTokens"),
     checkpointJson: optionalJson(message.contextCheckpoint),
     hasCheckpoint: Object.hasOwn(message, "contextCheckpoint"),
@@ -147,19 +147,23 @@ export class ArrivedMessages {
   }
 }
 
+/** Neither is ever edited, and a chat has thousands of them: only another object is looked into. */
+const differs = (stored: object | null | undefined, now: object | null | undefined): boolean =>
+  stored !== now && optionalJson(stored) !== optionalJson(now);
+
 function messageChangedExceptContextAttribution(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
   if (snapshot.ref !== message || snapshot.role !== message.role) return true;
   if (snapshot.contentRef !== message.content) return true;
   if (typeof message.content === "string" && snapshot.contentString !== message.content) return true;
   if (snapshot.providerDataRef !== message.providerData || snapshot.hasProviderData !== Object.hasOwn(message, "providerData")) return true;
-  if (snapshot.metadataJson !== optionalJson(message.metadata)) return true;
+  if (differs(snapshot.metadataRef, message.metadata)) return true;
   return snapshot.hasCheckpoint !== Object.hasOwn(message, "contextCheckpoint")
     || snapshot.checkpointJson !== optionalJson(message.contextCheckpoint);
 }
 
 function messageContextAttributionChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
   return snapshot.hasContextTokens !== Object.hasOwn(message, "contextTokens")
-    || snapshot.contextTokensJson !== optionalJson(message.contextTokens);
+    || differs(snapshot.contextTokensRef, message.contextTokens);
 }
 
 function messageShallowChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {

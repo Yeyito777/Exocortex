@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
@@ -14,6 +14,7 @@ import { runDirectSendOnce } from "./direct-send";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
+import { LoadedChats, type PreparedChatWrite } from "./chat-writes";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { refuseMessages, refuseWrites, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
@@ -27,7 +28,7 @@ interface Conn { events: Json[]; send(cmd: Json): void; wait(match: (event: Json
 const path = sqliteConversationStorePath();
 let dir: string, server: DaemonServer, handle: ReturnType<typeof createHandler>;
 let requests: string[][] = [];
-let answer: (round: number) => ReturnType<typeof streamMessage>;
+let answer: (round: number, onText: (text: string) => void) => ReturnType<typeof streamMessage>;
 const sockets: Socket[] = [], ids: string[] = [];
 let clock = Date.now();
 
@@ -43,9 +44,9 @@ const reply = (value: string) => Promise.resolve({
 });
 const callbacks: OrchestrationCallbacks = {
   onHeaders() {}, onComplete() {},
-  streamMessageFn: ((_provider, messages) => {
+  streamMessageFn: ((_provider, messages, _model, { onText }) => {
     requests.push(messages.filter(message => message.role === "user").map(text));
-    return answer(requests.length);
+    return answer(requests.length, onText);
   }) as typeof streamMessage,
 };
 
@@ -157,6 +158,29 @@ test("a turn's end is announced once its answer is stored, and the next prompt i
   expect((await client.wait(event => event.reqId === reqId, "the next prompt's answer")).type).toBe("ack");
   await idle(id);
   expect(prompts(id)).toEqual(["first", "second", "third"]);
+});
+
+test("a turn cut off by a restart keeps its text, and its save leaves the messages before it alone", async () => {
+  const { id, client, say } = await opened();
+  answer = async (round, onText) => {
+    if (round === 1) return { ...await reply(""), blocks: [], stopReason: "tool_use" as const, toolCalls: [{ id: "tool", name: "read", input: { file_path: "/etc/hosts" } }] };
+    onText("half an ans");
+    convStore.getActiveJob(id)!.abort("daemon-restart");
+    throw new Error("interrupted");
+  };
+  const saves = spyOn(LoadedChats.prototype, "save");
+  say("second");
+  await client.wait(event => event.type === "streaming_stopped", "the end of the turn");
+  const from = saves.mock.results.map(({ value }) => (value as PreparedChatWrite).write)
+    .flatMap(write => write.kind === "save" && write.from !== null ? [[write.from, write.compare]] : []);
+  saves.mockRestore();
+  expect(from).toEqual([[3, false]]);
+  expect(stored(id).slice(-2)).toEqual(["half an ans", "✗ Daemon restarted"]);
+  await idle(id);
+  const { messages } = convStore.get(id)!;
+  expect(messages.map(message => message.role)).toEqual(["user", "assistant", "user", "assistant", "user", "assistant", "system"]);
+  expect(messages[3]!.metadata!.endedAt).toBeNumber();
+  expect(persistence.load(id)!.messages.map(({ metadata }) => metadata)).toEqual(messages.map(({ metadata }) => metadata));
 });
 
 test("60 prompts on a slow disk, each sent the moment the last turn's end arrives: none is refused", async () => {

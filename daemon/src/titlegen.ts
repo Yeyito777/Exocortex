@@ -70,6 +70,7 @@ function getMarkPrefix(title: string): string | null {
 
 export function isPendingTitle(title: string): boolean {
   const trimmed = title.trim();
+  if (!trimmed.endsWith(PENDING_TITLE)) return false; // asked of every chat at the start
   if (trimmed === PENDING_TITLE) return true;
   const markPrefix = getMarkPrefix(trimmed);
   return markPrefix ? trimmed === `${markPrefix} ${PENDING_TITLE}` : false;

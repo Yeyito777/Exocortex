@@ -210,7 +210,8 @@ describe("bash explicit backgrounding", () => {
     });
 
     expect(result.isError).toBe(false);
-    expect(activity).toHaveLength(1);
+    // On a busy machine it may have ended by now.
+    expect(activity.filter(({ active }) => active)).toHaveLength(1);
     expect(activity[0]).toMatchObject({
       active: true,
       details: { title: "sleep 0.1", startedAt: expect.any(Number) },

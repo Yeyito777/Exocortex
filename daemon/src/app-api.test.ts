@@ -302,6 +302,10 @@ describe("the record file", () => {
     registry.resetAppRegistryForTests();
     expect(registry.loadAppRegistry()).toBe(2);
     expect(registry.getAppRecord("old-1")!.appTools).toBe(registry.getAppRecord("old-2")!.appTools);
+    // The next start reads the short one, though no app did anything.
+    registry.flushAppRegistry();
+    await diskSettled();
+    expect(JSON.parse(text())).toMatchObject({ version: 2, shared: { length: 2 } });
     await Promise.all([registry.registerAppConversation(record("new-1")), registry.setAppTools("old-2", [])]);
     expect([text().split("SAME SYSTEM").length, text().split("SAME TOOL").length]).toEqual([2, 2]);
     // What a daemon that only knows the older format can go back to.

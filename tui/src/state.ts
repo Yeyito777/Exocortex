@@ -424,6 +424,8 @@ export interface RenderState {
   elidedBlocksUnavailable: Set<string>;
   /** Ctrl+I or Ctrl+Shift+I pressed while folded work was still elided: applied once it arrives. */
   unfoldAfterElidedLoad: "turn_work" | "tool_output" | null;
+  /** What Ctrl+O switches showAllMessages to, once it is laid out. */
+  allMessagesAfterLayout: boolean | null;
   /** Work about to show off-screen is being laid out in slices (prepareLayout): go on at the next tick. */
   preparingLayout: boolean;
   /** Blocks that arrived and go into the history once their layout is prepared; their request still counts as in flight. */
@@ -722,6 +724,7 @@ export function resetToolOutputState(state: RenderState): void {
   state.showToolOutput = false;
   clearToolOutputRequests(state);
   state.unfoldAfterElidedLoad = null;
+  state.allMessagesAfterLayout = null;
   state.searchAfterElidedLoad = null;
 }
 
@@ -1014,6 +1017,7 @@ export function createInitialState(): RenderState {
     elidedBlocksRequestRanges: [],
     elidedBlocksUnavailable: new Set(),
     unfoldAfterElidedLoad: null,
+    allMessagesAfterLayout: null,
     preparingLayout: false,
     preparingBlocks: null,
     searchAfterElidedLoad: null,
