@@ -76,6 +76,25 @@ The main thread's side of it is `conversation-writer.ts`, and
 thread write through one connection of its own instead, as other programs that
 open the store (scripts, tests, migration) do. JSON storage is never affected.
 
+The setting is there to go back with a restart while the writer is new (live
+since Dec 23 2026). It can go once all of this holds:
+
+- The writer has been in daily use for at least three days and several restarts
+  on Linux and on macOS, where it checkpoints itself, without the setting being
+  needed.
+- In those days' `exocortex.log`, on both, there is no `sqlite: the writer
+  stopped`, no `not saved`, and no `was refused, trying again` without a known
+  cause that has been dealt with.
+- Nobody has found a lost, doubled or reordered message, and
+  `PRAGMA quick_check` on a backup from each machine made after those days says
+  `ok`.
+- What `sqlite: waited N ms` still names is understood: no wait there is a
+  reason to want the old way back.
+
+Then remove `inlineSaves` from `shared/src/config.ts` and `main.ts`, its case in
+`daemon-start.test.ts` and `INLINE=1` from perfbench. The store's own way of
+writing stays: the worker, scripts, tests and the migration use it.
+
 Connection policy:
 
 - `journal_mode=WAL`
