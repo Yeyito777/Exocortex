@@ -13,6 +13,7 @@ more to the daemon log:
   macOS reports only the whole process's CPU time and calls the rest blocked.
 - `job` is the named work the freeze was in and `parts` the named work inside
   it. `between X and Y` (or `after X`) means none was named: it lies between those.
+  It is listed behind the named jobs when they do not account for the freeze.
 - `jobs` is the time per job since the previous one-second tick.
 
 Name main-thread work that may be slow with `job("what it does", () => …)`; it
