@@ -11,8 +11,9 @@
  *   bun run src/main.ts run-requested-restart <token>   Executor for an exo-requested restart
  */
 
-import { loadEnvFile } from "./env";
+import { dropAllocatorSettings, loadEnvFile } from "./env";
 loadEnvFile();
+dropAllocatorSettings();
 // Every child (bash, Claude Code, tool daemons) reaches this instance's
 // socket, e.g. for tools that ask the daemon to make provider calls.
 process.env.EXOCORTEX_SOCKET = socketPath();

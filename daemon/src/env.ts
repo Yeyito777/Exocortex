@@ -85,3 +85,13 @@ export function loadEnvFile(path = ENV_PATH, env: NodeJS.ProcessEnv = process.en
     log("warn", `env: not exporting credential variable(s) ${withheld.join(", ")} from ${path}; agents get secrets through \`secrets run --allow NAME\``);
   }
 }
+
+/**
+ * The launcher's allocator settings (scripts/setup/run-daemon.sh) are read when
+ * this process starts and are meant for it alone: Claude Code, itself a Bun
+ * program, would hold more memory with them. A child gets this environment only
+ * when it is passed: `Bun.spawn` without `env` uses the original one.
+ */
+export function dropAllocatorSettings(env: NodeJS.ProcessEnv = process.env): void {
+  for (const name of Object.keys(env)) if (name.startsWith("MIMALLOC_")) delete env[name];
+}
