@@ -2552,7 +2552,10 @@ describe("exo CLI deliveries are automated, from the conversation that ran the C
     hasSubscribers: mock(() => false),
   });
   const policyOf = (convId: string) => (orchestrateSendMessage.mock.calls as unknown as unknown[][])
-    .filter(call => call[3] === convId).map(call => call[8]);
+    .filter(call => call[3] === convId).map(call => {
+      const { onUserMessageCommitted, ...policy } = call[8] as { onUserMessageCommitted?: unknown };
+      return policy;
+    });
 
   beforeEach(() => { orchestrateSendMessage.mockClear(); });
   afterEach(cleanupIds);
