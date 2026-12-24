@@ -116,6 +116,7 @@ import { stripStartupLaunchEcho } from "./startupinput";
 import { focusedConversationTasks, msUntilTaskPanelEntryUpdate, taskPanelHoverChanged } from "./activitypanel";
 import {
   beginOlderHistoryLoad,
+  copyBackfillTurns,
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   olderHistoryPageTurns,
   openingBackfillTurns,
@@ -1208,11 +1209,7 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   // the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
-  // Ask for the pages the copy has: with another number of them the answer would replace it. (A place kept
-  // as a percentage is one of both pages.)
-  const position = state.conversationScroll.positions.get(convId);
-  const backfillTurns = cached && !daemon.remoteAlias && (typeof position !== "number" || position === 1)
-    ? cached.backfill ? INITIAL_BUFFER_ADDITIONAL_TURNS : 0 : undefined;
+  const backfillTurns = copyBackfillTurns(state, convId, cached, current || !daemon.remoteAlias);
   const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state), backfillTurns);
   switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
