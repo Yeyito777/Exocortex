@@ -16,7 +16,7 @@ export * from "@exocortex/shared/messages";
 import { CONTEXT_COMPACTION_FINISHED_KIND, DEFAULT_EFFORT, LEGACY_CALL_STATUS_KIND, createMessageMetadata, type ProviderId, type ModelId, type EffortLevel, type MessageMetadata, type ConversationSummary, type FolderSummary, type ImageAttachment, type ImageRef, type ConversationGoal, type ToolCallPresentation, type UserMessageAutomation } from "@exocortex/shared/messages";
 import type { AssistantProviderData } from "./providers/provider-data";
 import { createHash } from "crypto";
-import { archiveWindow, provenArchiveHashes, provenReplayEdge, assertCanonicalMessage, replayHistoryCount, type ArchiveWindow } from "./conversation-window";
+import { archiveWindow, findLatestNotice, provenArchiveHashes, provenReplayEdge, assertCanonicalMessage, replayHistoryCount, type ArchiveWindow } from "./conversation-window";
 
 export interface ContextTokenBreakdown {
   userText: number;
@@ -264,11 +264,8 @@ export function createModelVisibleSystemNotice(
  * the model was told, and the machine is checked to still be the only one.
  */
 export function announcedHost(messages: readonly StoredMessage[], kind: string): string | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (isModelVisibleSystemNotice(message) && message.metadata?.kind === kind) return message.metadata.defaultHost ?? null;
-  }
-  return null;
+  return findLatestNotice(messages, message => isModelVisibleSystemNotice(message) && message.metadata?.kind === kind)
+    ?.metadata?.defaultHost ?? null;
 }
 
 /** True for actual user/assistant API history turns, excluding UI-only daemon entries. */

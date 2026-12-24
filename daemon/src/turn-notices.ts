@@ -18,6 +18,7 @@ import {
   createModelVisibleSystemNotice, isModelVisibleSystemNotice, type ConversationGoal, type FolderAgentRef, type MessageMetadata, type ModelId,
   type StoredMessage, type SubagentPolicy,
 } from "./messages";
+import { findLatestNotice } from "./conversation-window";
 import { folderAgentsNotice } from "./folder-agents";
 import { CLIENT_HOST_DETACHED_NOTICE, clientHostNotice, userWroteFrom, type ClientOrigin } from "./client-hosts";
 import { log } from "./log";
@@ -75,12 +76,10 @@ export function turnNoticeMessages(notices: readonly TurnNotice[], model: ModelI
 
 /** The latest notice of a kind the model still sees: none from before the latest compaction. */
 function latestNotice(messages: readonly StoredMessage[], kind: string): StoredMessage | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role === "system" && message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) return null;
-    if (isModelVisibleSystemNotice(message) && message.metadata?.kind === kind) return message;
-  }
-  return null;
+  const compaction = (message: StoredMessage) => message.role === "system" && message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND;
+  const latest = findLatestNotice(messages, message => compaction(message)
+    || (isModelVisibleSystemNotice(message) && message.metadata?.kind === kind));
+  return latest && !compaction(latest) ? latest : null;
 }
 
 function noticeText(message: StoredMessage | null): string | null {
@@ -108,11 +107,8 @@ function changedNotice(
 
 /** The machine the latest client_host notice says the user wrote from, whether or not the model still sees it. */
 function storedClientOrigin(messages: readonly StoredMessage[]): string | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (isModelVisibleSystemNotice(message) && message.metadata?.kind === CLIENT_HOST_NOTICE_KIND) return message.metadata.clientOrigin ?? null;
-  }
-  return null;
+  return findLatestNotice(messages, message => isModelVisibleSystemNotice(message) && message.metadata?.kind === CLIENT_HOST_NOTICE_KIND)
+    ?.metadata?.clientOrigin ?? null;
 }
 
 /**

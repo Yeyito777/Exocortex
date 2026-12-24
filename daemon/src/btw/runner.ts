@@ -4,7 +4,7 @@ import { runAgentLoop } from "../agent";
 import { buildConversationApiContext } from "../context-compaction";
 import { buildConversationRequestSurface } from "../conversation-request-surface";
 import * as convStore from "../conversations";
-import type { ApiContentBlock, ApiMessage, Block, Conversation, ConversationBtw, ConversationBtwTurn, ProviderId, ToolCallBlock, ToolResultBlock } from "../messages";
+import type { ApiContentBlock, ApiMessage, Block, Conversation, ConversationBtw, ConversationBtwTurn, ProviderId, StoredMessage, ToolCallBlock, ToolResultBlock } from "../messages";
 import type { ContentBlock as ProviderContentBlock } from "../providers/types";
 import { getCurrentAccountScope as getCurrentOpenAIAccountScope } from "../providers/openai/auth";
 import { buildCodexWindowId } from "../providers/openai/identity";
@@ -257,8 +257,8 @@ export function projectBtwTurnReplay(turn: ConversationBtwTurn): ApiMessage[] {
   return completeBtwReplayToolCalls(replay);
 }
 
-/** Freeze source replay/settings and build every provider/tool input synchronously. */
-export function prepareBtwRun(conv: Conversation, command: BtwQueryCommand, query: string): PreparedBtwRun {
+/** Freeze source replay/settings and build every provider/tool input synchronously. `older` is for a chat in memory from a recent prompt on. */
+export function prepareBtwRun(conv: Conversation, command: BtwQueryCommand, query: string, older?: readonly StoredMessage[]): PreparedBtwRun {
   let workingDirectory: string;
   try {
     workingDirectory = ensureConversationWorkspace(command.convId);
@@ -268,7 +268,7 @@ export function prepareBtwRun(conv: Conversation, command: BtwQueryCommand, quer
 
   const provider = conv.provider;
   const accountScope = provider === "openai" ? getCurrentOpenAIAccountScope() ?? undefined : undefined;
-  const builtSnapshot = buildConversationApiContext(conv, accountScope);
+  const builtSnapshot = buildConversationApiContext(conv, accountScope, older);
   const sourceWindowId = builtSnapshot.usedActiveContext && conv.activeContext
     ? conv.activeContext.windowId
     : buildCodexWindowId(command.convId);
@@ -333,6 +333,7 @@ export function prepareBtwFollowupRun(
   command: BtwFollowupCommand,
   btw: ConversationBtw,
   query: string,
+  older?: readonly StoredMessage[],
 ): PreparedBtwRun {
   const prepared = prepareBtwRun(conv, {
     type: "btw_query",
@@ -340,7 +341,7 @@ export function prepareBtwFollowupRun(
     sessionId: command.turnId,
     query,
     startedAt: command.startedAt,
-  }, query);
+  }, query, older);
   const latestQuery = prepared.messages.pop()!;
   const history = ensureConversationBtwTurns(btw)
     .filter(turn => turn.id !== command.turnId)

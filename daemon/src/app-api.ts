@@ -771,7 +771,8 @@ export async function endAppConversation(convId: string, reason: AppConversation
   if (!record) return false;
   let messages: readonly (StoredMessage | undefined)[] = [];
   try {
-    messages = (await convStore.getAsync(convId))?.messages ?? [];
+    const conv = await convStore.getAsync(convId);
+    if (conv) messages = [...await convStore.readOlderMessages(conv, "app conversation ended"), ...conv.messages];
   } catch (error) {
     log("warn", `app-api: could not read ${convId} before deleting it: ${error instanceof Error ? error.message : String(error)}`);
   }

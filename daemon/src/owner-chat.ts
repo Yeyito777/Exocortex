@@ -81,6 +81,7 @@ export function storedOwnerReplyMark(message: StoredMessage): OwnerReplyMark {
  * the message stored for it. A reply (`reply.id`, his r on a chat message
  * found in `reply.messages` or still waiting in the queue) starts with a line naming what it answers
  * (ownerReplyLine); an id that names nothing here leaves his message as typed.
+ * `reply.older` is what was found of it before the messages in memory.
  */
 export function ownerChatPrompt(
   convId: string,
@@ -88,11 +89,12 @@ export function ownerChatPrompt(
   text: string,
   automation: unknown,
   queueEntryId?: string,
-  reply?: { id: string | undefined; messages: () => readonly StoredMessage[] },
+  reply?: { id: string | undefined; messages: () => readonly StoredMessage[]; older?: ChatTarget | null },
 ): { text: string; messageId?: string; replyTo?: MessageQuote } {
   if (automation || !qualifiesForOwnerChat(convId, conv)) return { text };
   const messageId = chatMessageId(queueEntryId);
-  const replyTo = reply?.id ? findChatTarget(reply.messages(), reply.id) ?? findWaitingTarget(convId, reply.id) ?? undefined : undefined;
+  const older = reply?.older?.id === reply?.id ? reply?.older : null;
+  const replyTo = reply?.id ? findChatTarget(reply.messages(), reply.id) ?? older ?? findWaitingTarget(convId, reply.id) ?? undefined : undefined;
   const body = replyTo ? withOwnerReply(text, replyTo) : text;
   return { text: ensureOwnerMessageId(body, messageId), messageId, ...(replyTo ? { replyTo } : {}) };
 }

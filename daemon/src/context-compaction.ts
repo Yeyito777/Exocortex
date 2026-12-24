@@ -16,6 +16,7 @@ import {
   type ModelId,
   type ProviderId,
   type TokenTrackingContext,
+  type StoredMessage,
 } from "./messages";
 import { contextMessageChars } from "./context-token-attribution";
 import type { ProviderTurnSession, ServiceTier, StreamCallbacks, StreamOptions, StreamRequestBudget, StreamResult } from "./providers/types";
@@ -252,8 +253,12 @@ export function isActiveContextCompatible(
   ));
 }
 
-/** Build model replay while leaving the complete visible transcript untouched. */
-export function buildConversationApiContext(conv: Conversation, accountScope?: string): {
+/**
+ * Build model replay while leaving the complete visible transcript untouched.
+ * A chat may be in memory from a recent prompt on (isRecentPart): then `older`
+ * is what readOlderMessages gave, or "left out" where a part is enough.
+ */
+export function buildConversationApiContext(conv: Conversation, accountScope?: string, older?: readonly StoredMessage[] | "left out"): {
   messages: ApiMessage[];
   usedActiveContext: boolean;
   tailMessages: ApiMessage[];
@@ -269,14 +274,19 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
       + "Restore a valid checkpoint or switch back to its original provider/account/model, then /replay.",
     );
   }
+  const window = archiveWindow(conv.messages);
+  const partial = window?.sparse?.recent !== undefined
+    && (active == null || active.transcriptHistoryCount < window.prefixHistoryCount);
+  if (partial && older === undefined) throw new Error("The older messages of this conversation are not loaded; refusing to replay a part of it");
+  const before = partial && older !== "left out" ? older! : [];
   if (!active) {
-    if (archiveWindow(conv.messages)?.sparse || conv.messages.some(isArchivedMessage)) {
+    if ((window?.sparse && !partial) || conv.messages.some(isArchivedMessage)) {
       throw new Error("Saved compaction checkpoint is missing; refusing archive-header replay");
     }
     // Provider data is scoped independently on every assistant response. This
     // also protects ordinary, never-compacted transcripts after model/account
     // switches and conservatively sanitizes legacy unscoped encrypted data.
-    const messages = conv.messages
+    const messages = [...before, ...conv.messages]
       .filter(isReplayHistoryMessage)
       .map((message) => asApiMessage(
         message,
@@ -295,9 +305,8 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
     active.accountScope,
   );
   const tailMessages: ApiMessage[] = [];
-  const window = archiveWindow(conv.messages);
-  let historyIndex = window?.sparse ? window.prefixHistoryCount : 0;
-  for (const message of conv.messages) {
+  let historyIndex = (window?.sparse ? window.prefixHistoryCount : 0) - before.filter(isReplayHistoryMessage).length;
+  for (const message of [...before, ...conv.messages]) {
     if (!isReplayHistoryMessage(message)) continue;
     if (historyIndex++ < active.transcriptHistoryCount) continue;
     tailMessages.push(asApiMessage(
@@ -313,7 +322,7 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
       ),
     ));
   }
-  const messages = [...structuredClone(active.messages), ...tailMessages];
+  const messages = partial && older === "left out" ? tailMessages : [...structuredClone(active.messages), ...tailMessages];
   assertReplayBounded(conv, messages);
   return {
     messages,

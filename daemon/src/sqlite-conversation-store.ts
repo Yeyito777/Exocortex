@@ -27,6 +27,7 @@ import type {
 } from "./messages";
 import {
   activeContextCompactionHistoryCount,
+  type ConversationLoadStart,
   CONTEXT_COMPACTION_FINISHED_KIND,
   countConversationMessages,
   isLegacyAgentMessage,
@@ -73,7 +74,7 @@ import { buildParts, PART_BYTES, storedAIEntry, storedAIHead, unpackBlocks, with
 import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { sqliteConversationStorePath } from "./live-database";
-import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, matchesLoadStart, storedLoadStart } from "./load-start";
+import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, loadStartAt, matchesLoadStart, storedLoadStart, type LeftLoadStart } from "./load-start";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 export { sqliteConversationStorePath } from "./live-database";
@@ -92,6 +93,8 @@ const OLDER_PROMPTS_READ = 16;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
+/** Followed by a conversation id: where a load of it may begin (load-start.ts). */
+const LOAD_START_KEY = "load_start:";
 const INTEGRITY_TABLES = ["message_integrity", "checkpoint_integrity", "display_integrity"];
 const RUNTIME_REVISION_TRIGGERS: Record<string, string> = {};
 for (const [table, id] of [
@@ -343,6 +346,28 @@ function storedMessageFromRow(row: MessageRow, blobs: MessageBlobRow[] = []): St
   const checkpoint = parseOptional<NonNullable<StoredMessage["contextCheckpoint"]>>(row.context_checkpoint_json);
   if (row.has_context_checkpoint === 1) (message as unknown as Record<string, unknown>).contextCheckpoint = checkpoint;
   return message;
+}
+
+function conversationOf(row: ConversationRow, messages: StoredMessage[], active?: Conversation["activeContext"]): Conversation {
+  return {
+    id: row.id, provider: row.provider, model: row.model, effort: row.effort,
+    fastMode: row.ultrafast_mode === 1 ? "ultrafast" : row.fast_mode === 1,
+    messages, ...(active ? { activeContext: active } : {}),
+    createdAt: row.created_at, updatedAt: row.updated_at, lastContextTokens: row.last_context_tokens,
+    marked: row.marked === 1, pinned: row.pinned === 1, muted: row.muted === 1,
+    sortOrder: row.sort_order, folderId: row.folder_id, title: row.title,
+    goal: normalizeConversationGoal(parseOptional(row.goal_json)),
+    subagentMaxDepth: row.subagent_max_depth,
+    subagentPolicy: parseOptional(row.subagent_policy_json),
+    toolPolicy: parseOptional(row.tool_policy_json),
+  };
+}
+
+function parseLeftLoadStart(json: string | null): LeftLoadStart | null {
+  try {
+    const left = JSON.parse(json ?? "null") as Partial<LeftLoadStart> | null;
+    return left && typeof left.prompt === "string" && Number.isSafeInteger(left.start?.sequence) ? left as LeftLoadStart : null;
+  } catch { return null; }
 }
 
 /** Prefix-only projection plus exact canonical hashing bytes, never large bodies. */
@@ -1807,7 +1832,14 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** Cooperative worker read; the snapshot remains pinned across batch yields. */
-  *readRuntimeWindow(id: string, handle: string, full = false, includeDeleted = false): Generator<void, RuntimeWindowRead | null> {
+  *readRuntimeWindow(id: string, handle: string, full = false, includeDeleted = false, short = false): Generator<void, RuntimeWindowRead | null> {
+    if (short && !full && !includeDeleted) {
+      const recent = yield* this.readRecentWindow(id, handle);
+      if (typeof recent !== "string") return recent;
+      const whole = yield* this.readRuntimeWindow(id, handle);
+      if (whole) whole.result.loadDiagnostics = { ...whole.result.loadDiagnostics!, why: recent };
+      return whole;
+    }
     if (!this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(id)) {
       if (!full) this.assertNoMissingCheckpoint(id);
       return yield* this.readFullRuntimeWindow(id, handle, full);
@@ -1874,21 +1906,13 @@ export class SqliteConversationStore implements ConversationRepository {
       // The result crosses a structured-clone boundary. Bind/freeze identities
       // once, at foreground adoption, rather than doing the same O(header count)
       // work here on identities that will immediately be discarded.
-      const receipt = this.db.query<{ operation_id: string; user_message_index: number; history_total_entries: number }, [string]>("SELECT * FROM unwind_receipts WHERE conversation_id=?").get(id);
       return {
         result: {
-          conversation: {
-            id:row.id,provider:row.provider,model:row.model,effort:row.effort,
-            fastMode:row.ultrafast_mode===1?"ultrafast":row.fast_mode===1,
-            messages,activeContext:active,createdAt:row.created_at,updatedAt:row.updated_at,lastContextTokens:row.last_context_tokens,
-            marked:row.marked===1,pinned:row.pinned===1,muted:row.muted===1,sortOrder:row.sort_order,folderId:row.folder_id,title:row.title,
-            goal:normalizeConversationGoal(parseOptional(row.goal_json)),subagentMaxDepth:row.subagent_max_depth,
-            subagentPolicy:parseOptional(row.subagent_policy_json),toolPolicy:parseOptional(row.tool_policy_json),
-          },
+          conversation: conversationOf(row, messages, active),
           generation:row.storage_generation,validatedActiveContext:true,hashes:[...hashes],window,
           archivedTitleContext:JSON.parse(checkpoint.title_context_json),readRevision:this.runtimeCacheToken(id) ?? undefined,
-          loadDiagnostics:{cacheHit:false,archiveRowsRead:full?messages.length:tailRows+instructionRows,archivedBodiesRead:full?floor:instructionRows,archivedHeadersRead:0,...this.wholeBecause(row,floor,full)},
-          receipt:receipt?{operationId:receipt.operation_id,userMessageIndex:receipt.user_message_index,historyTotalEntries:receipt.history_total_entries}:null,
+          loadDiagnostics:{cacheHit:false,archiveRowsRead:full?messages.length:tailRows+instructionRows,archivedBodiesRead:full?floor:instructionRows,archivedHeadersRead:0,loaded:"whole"},...(full?{}:this.leaveLoadStart(row,floor,messages)),
+          receipt: this.unwindReceipt(id),
         },
         baseHash, tailHash: hash, prefixHashes:[...hashes].filter(([n])=>n<=anchor.historyCount),
       };
@@ -1921,40 +1945,173 @@ export class SqliteConversationStore implements ConversationRepository {
     return result;
   }
 
-  /**
-   * Where a load of this chat may begin instead of at `floor`, its first row in
-   * use: at a recent prompt whose record of the older rows it needs still holds
-   * (load-start.ts). Otherwise why not.
-   */
-  private loadStart(row: ConversationRow, floor: number): { sequence: number } | { reason: string } {
-    if (row.provider !== "anthropic") return { reason: "other provider" };
-    if (row.stored_message_count - floor < SHORT_LOAD_MIN_ROWS) return { reason: "small chat" };
-    const sequence = this.db.query<{ sequence: number }, [string, number, number]>(`
+  /** The newest prompt a short load could begin at: enough rows after it, and all rows from `floor` on are in use. */
+  private promptToBeginAt(row: ConversationRow, floor: number): number | null {
+    return this.db.query<{ sequence: number }, [string, number, number]>(`
       SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence>? AND sequence<=?
       ORDER BY sequence DESC LIMIT 1
-    `).get(row.id, floor, row.stored_message_count - SHORT_LOAD_ROWS)?.sequence;
-    if (sequence === undefined) return { reason: "no prompt to begin at" };
-    try {
-      const checkpoint = this.verifiedMessages(row.id, [sequence]).get(sequence);
-      if (!checkpoint?.contextCheckpoint?.loadStart) return { reason: "no field yet" };
-      const start = storedLoadStart(checkpoint, sequence);
-      const before = this.db.query<{ n: number }, [string, number]>(
+    `).get(row.id, floor, row.stored_message_count - SHORT_LOAD_ROWS)?.sequence ?? null;
+  }
+
+  private messageChecksum(id: string, sequence: number): string | null {
+    return this.db.query<{ envelope_hash: string }, [string, number]>(
+      "SELECT envelope_hash FROM message_integrity WHERE conversation_id=? AND sequence=?",
+    ).get(id, sequence)?.envelope_hash ?? null;
+  }
+
+  /** Whether the count and hash stored with a prompt are of the rows now before it. */
+  private countsRowsBefore({ contextCheckpoint }: StoredMessage, id: string, sequence: number): boolean {
+    return /^[0-9a-f]{24}$/.test(contextCheckpoint?.transcriptPrefixHash ?? "")
+      && contextCheckpoint!.transcriptHistoryCount === this.db.query<{ n: number }, [string, number]>(
         "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1 AND sequence<?",
-      ).get(row.id, sequence)!.n;
-      if (!start || before !== checkpoint.contextCheckpoint.transcriptHistoryCount) return { reason: "rows moved" };
-      if (!matchesLoadStart(start, this.verifiedMessages(row.id, [...start.instructions, ...start.notices].sort((a, b) => a - b)))) return { reason: "older rows changed" };
-      return { sequence };
+      ).get(id, sequence)!.n;
+  }
+
+  /**
+   * Where a load of this chat may begin instead of at `floor`: at a recent
+   * prompt whose record of the older rows it needs still holds (load-start.ts),
+   * with those rows. Otherwise why not.
+   */
+  private loadStart(row: ConversationRow, floor: number): { prompt: StoredMessage; start: ConversationLoadStart; older: Map<number, StoredMessage> } | string {
+    if (row.provider !== "anthropic") return "other provider";
+    if (row.stored_message_count - floor < SHORT_LOAD_MIN_ROWS) return "small chat";
+    const newest = this.promptToBeginAt(row, floor);
+    if (newest === null) return "no prompt to begin at";
+    const check = (sequence: number, left?: LeftLoadStart) => {
+      const prompt = this.verifiedMessages(row.id, [sequence]).get(sequence)!;
+      const checkpoint = prompt.contextCheckpoint, found = left?.start ?? checkpoint?.loadStart;
+      if (!found || !checkpoint) return "no field yet";
+      const start = storedLoadStart(found, sequence);
+      if (!start || !isRealUserMessage(prompt) || (left && left.prompt !== this.messageChecksum(row.id, sequence))
+          || !this.countsRowsBefore(prompt, row.id, sequence)) return "rows moved";
+      const older = this.verifiedMessages(row.id, [...start.instructions, ...start.notices].sort((a, b) => a - b));
+      return matchesLoadStart(start, older) ? { prompt, start, older } : "older rows changed";
+    };
+    try {
+      const recorded = check(newest);
+      if (typeof recorded !== "string") return recorded;
+      const left = parseLeftLoadStart(this.metadata(LOAD_START_KEY + row.id));
+      if (!left || left.start.sequence <= floor || left.start.sequence > newest) return recorded;
+      const fromLeft = check(left.start.sequence, left);
+      return typeof fromLeft === "string" ? recorded : fromLeft;
     } catch (error) {
-      if (error instanceof ConversationIntegrityError) return { reason: "older rows unreadable" };
+      if (error instanceof ConversationIntegrityError) return "older rows unreadable";
       throw error;
     }
   }
 
-  /** What the load log says of a load that reads all rows from `floor` on. */
-  private wholeBecause(row: ConversationRow, floor: number, full: boolean): { loaded: "whole"; why?: string; couldBeginAt?: number } {
-    if (full) return { loaded: "whole" };
-    const start = this.loadStart(row, floor);
-    return "reason" in start ? { loaded: "whole", why: start.reason } : { loaded: "whole", why: "short loads not built yet", couldBeginAt: start.sequence };
+  /** After a load read every row from `floor` on: where the next may begin, unless prompts already say so. */
+  private leaveLoadStart(row: ConversationRow, floor: number, messages: readonly StoredMessage[]): { leftLoadStart?: LeftLoadStart } {
+    if (typeof this.loadStart(row, floor) !== "string") return {};
+    const sequence = row.provider === "anthropic" && row.stored_message_count - floor >= SHORT_LOAD_MIN_ROWS ? this.promptToBeginAt(row, floor) : null;
+    const prompt = sequence === null || !this.countsRowsBefore(messages[sequence - floor]!, row.id, sequence) ? null : this.messageChecksum(row.id, sequence);
+    return sequence === null || !prompt ? {} : { leftLoadStart: { start: loadStartAt(messages, sequence - floor, floor), prompt } };
+  }
+
+  saveLoadStart(id: string, left: LeftLoadStart): void {
+    this.db.transaction(() => { if (this.row(id)) this.setMetadata(LOAD_START_KEY + id, JSON.stringify(left)); })();
+  }
+
+  /**
+   * The recent part of a long Claude chat: from a prompt on, with the few older
+   * rows a turn looks for (load-start.ts). Its hashes go on from the one stored
+   * with that prompt. Answers why when all rows in use have to be read.
+   */
+  private *readRecentWindow(id: string, handle: string): Generator<void, RuntimeWindowRead | null | string> {
+    this.db.exec("BEGIN");
+    try {
+      const row = this.row(id);
+      if (!row) return null;
+      const checkpoint = this.verifiedCheckpoint(id);
+      const covered = checkpoint ? this.checkpointDescriptor(checkpoint, row) : null;
+      const floor = covered?.floor ?? 0;
+      const found = this.loadStart(row, floor);
+      if (typeof found === "string") return found;
+      const begin = found.start.sequence;
+      const { transcriptHistoryCount: historyCount, transcriptPrefixHash } = found.prompt.contextCheckpoint!;
+      if (covered && covered.anchor.historyCount > historyCount) return "checkpoint of an older kind";
+      yield;
+      const anchor: CheckpointHashAnchor = { historyCount, hash: transcriptPrefixHash };
+      const hash = checkpointTailHasher(anchor), baseHash = hash.copy();
+      const hashes = new Map<number, string>([[anchor.historyCount, anchor.hash]]);
+      if (covered) {
+        hashes.set(covered.anchor.historyCount, covered.anchor.hash);
+        if (covered.active.compactionHistoryCount !== undefined) hashes.set(covered.active.compactionHistoryCount, covered.active.compactionPrefixHash);
+      }
+      const prefixHashes = [...hashes];
+      const messages: StoredMessage[] = [];
+      let count = historyCount;
+      for (let start = begin; start < row.stored_message_count; start += 128) {
+        const end = Math.min(start + 128, row.stored_message_count);
+        for (const message of this.verifiedMessages(id, Array.from({ length: end - start }, (_, index) => start + index)).values()) {
+          if (isReplayHistoryMessage(message)) { updateCheckpointTailHash(hash, message); count++; }
+          hashes.set(count, hash.copy().digest("hex").slice(0, 24));
+          messages.push(message);
+        }
+        yield;
+      }
+      if (!messages.some(message => message.providerData?.anthropic)) return "no session in the recent part";
+      const divider = (message: StoredMessage) => message.metadata?.kind === "context_compaction_finished";
+      if (!covered && (messages.some(divider) || [...found.older.values()].some(divider))) return "checkpoint missing";
+      if (covered && !isValidActiveContextEnvelope(covered.active, count)) throw new ConversationIntegrityError("Checkpoint envelope is invalid");
+      // A checkpoint says itself which rows before it still apply.
+      const covers = new Set(covered?.summary.instructions), instructions = found.start.instructions.filter((sequence: number) => sequence >= floor);
+      const older = this.verifiedMessages(id, [...covers, ...instructions]);
+      const notices = new Map([...found.older].filter(([sequence]) => sequence >= floor && found.start.notices.includes(sequence)));
+      const { archivedTitleContext, userCount, archivedBytes } = this.beforeRecentWindow(id, floor, begin, checkpoint);
+      const window = {
+        handle, conversationId: id, path: this.path, prefixSequence: begin, prefixHistoryCount: historyCount,
+        prefixHash: anchor.hash, archivedBytes, hashAnchor: anchor,
+        sparse: {
+          userCount, messageCount: row.message_count - countConversationMessages(messages), instructions: [...older.values()],
+          recent: { instructions, notices, hasCheckpoint: covered !== null },
+        },
+      };
+      return {
+        result: {
+          conversation: conversationOf(row, messages, covered?.active),
+          generation: row.storage_generation, validatedActiveContext: covered !== null, hashes: [...hashes], window, archivedTitleContext,
+          readRevision: this.runtimeCacheToken(id) ?? undefined,
+          loadDiagnostics: { cacheHit: false, archiveRowsRead: messages.length + older.size + notices.size, loaded: "short" },
+          receipt: this.unwindReceipt(id),
+        },
+        baseHash, tailHash: hash, prefixHashes,
+      };
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  /** What a recent window needs to know of the rows before it, besides its record. */
+  private beforeRecentWindow(id: string, floor: number, begin: number, checkpoint: CheckpointReceipt | null) {
+    const archivedTitleContext: string[] = checkpoint ? JSON.parse(checkpoint.title_context_json) : [];
+    let remaining = MAX_TITLE_CONTEXT_CHARS - archivedTitleContext.reduce((sum, text) => sum + text.length, 0);
+    for (let from = floor; remaining > 0;) {
+      const next = this.db.query<{ sequence: number }, [string, number, number]>(
+        "SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence>=? AND sequence<? ORDER BY sequence LIMIT 8",
+      ).all(id, from, begin).map(row => row.sequence);
+      if (!next.length) break;
+      for (const message of this.verifiedMessages(id, next).values()) {
+        const text = remaining > 0 ? titleUserText(message.content) : "";
+        if (text) { archivedTitleContext.push(text.slice(0, remaining)); remaining -= text.length; }
+      }
+      from = next.at(-1)! + 1;
+    }
+    const userCount = this.db.query<{ n: number }, [string, number]>(
+      "SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_real_user=1 AND sequence<?",
+    ).get(id, begin)!.n;
+    const { bytes } = this.db.query<{ bytes: number }, [string, string, number]>(`
+      SELECT (SELECT content_bytes FROM conversations WHERE id=?)
+        - (SELECT COALESCE(SUM(content_bytes),0) FROM messages WHERE conversation_id=? AND sequence>=?) AS bytes
+    `).get(id, id, begin)!;
+    return { archivedTitleContext, userCount, archivedBytes: Math.max(0, bytes) };
+  }
+
+  private unwindReceipt(id: string): PersistedUnwindReceipt | null {
+    const receipt = this.db.query<{ operation_id: string; user_message_index: number; history_total_entries: number }, [string]>(
+      "SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?",
+    ).get(id);
+    return receipt ? {
+      operationId: receipt.operation_id, userMessageIndex: receipt.user_message_index, historyTotalEntries: receipt.history_total_entries,
+    } : null;
   }
 
   private *readFullRuntimeWindow(id: string, handle: string, full = false, normalize = false): Generator<void, RuntimeWindowRead | null> {
@@ -2105,33 +2262,16 @@ export class SqliteConversationStore implements ConversationRepository {
         this.db.exec("ROLLBACK"); snapshotOpen = false;
         return yield* this.readFullRuntimeWindow(id, handle, full, true);
       }
-      const conversation: Conversation = {
-        id: row.id, provider: row.provider, model: row.model, effort: row.effort,
-        fastMode: row.ultrafast_mode === 1 ? "ultrafast" : row.fast_mode === 1,
-        messages, ...(active ? { activeContext: active } : {}),
-        createdAt: row.created_at, updatedAt: row.updated_at,
-        lastContextTokens: valid ? row.last_context_tokens : null,
-        marked: row.marked === 1, pinned: row.pinned === 1, muted: row.muted === 1,
-        sortOrder: row.sort_order, folderId: row.folder_id, title: row.title,
-        goal: normalizeConversationGoal(parseOptional(row.goal_json)),
-        subagentMaxDepth: row.subagent_max_depth,
-        subagentPolicy: parseOptional(row.subagent_policy_json),
-        toolPolicy: parseOptional(row.tool_policy_json),
-      };
-      const receipt = this.db.query<{
-        operation_id: string; user_message_index: number; history_total_entries: number;
-      }, [string]>("SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?").get(id);
+      const conversation = { ...conversationOf(row, messages, active), ...(valid ? {} : { lastContextTokens: null }) };
       return {
         result: {
           conversation, generation: row.storage_generation, hashes: [...hashes], archivedTitleContext,
           validatedActiveContext: active != null && valid,
           readRevision: this.runtimeCacheToken(id)!,
           window,
-          loadDiagnostics: { cacheHit: false, archiveRowsRead: messages.length, ...this.wholeBecause(row, 0, full) },
-          receipt: receipt ? {
-            operationId: receipt.operation_id, userMessageIndex: receipt.user_message_index,
-            historyTotalEntries: receipt.history_total_entries,
-          } : null,
+          loadDiagnostics: { cacheHit: false, archiveRowsRead: messages.length, loaded: "whole" },
+          ...(prefixSequence === 0 ? this.leaveLoadStart(row, 0, messages) : {}),
+          receipt: this.unwindReceipt(id),
         },
         baseHash,
         tailHash: hash,
@@ -2334,6 +2474,29 @@ export class SqliteConversationStore implements ConversationRepository {
     const content = JSON.parse(row.content_json);
     return typeof content === "string" ? (content ? [content] : [])
       : content.filter((block: { type: string }) => block.type === "text").map((block: { text: string }) => block.text);
+  }
+
+  /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */
+  findChatMessage(id: string, chatId: string): StoredMessage | null {
+    const prompt = this.db.query<{ sequence: number }, [string, string]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND json_extract(metadata_json,'$.messageId')=?
+      ORDER BY sequence DESC LIMIT 1
+    `).get(id, chatId);
+    const total = this.row(id)?.stored_message_count ?? 0;
+    const replayed = new Set(this.db.query<{ sequence: number }, [string]>(
+      "SELECT sequence FROM messages WHERE conversation_id=? AND is_replay_history=1",
+    ).all(id).map(row => row.sequence));
+    const shown = Array.from({ length: total }, (_, sequence) => sequence).filter(sequence => !replayed.has(sequence));
+    let sent = -1;
+    for (let start = 0; start < shown.length; start += 128) {
+      const batch = shown.slice(start, start + 128);
+      for (const { sequence } of this.db.query<{ sequence: number }, string[]>(`
+        SELECT sequence FROM messages WHERE conversation_id=? AND sequence IN (${sqlPlaceholders(batch.length)})
+        AND role='system' AND json_extract(metadata_json,'$.sent.id')=?
+      `).all(id, ...batch.map(String), chatId)) sent = Math.max(sent, sequence);
+    }
+    const sequence = Math.max(sent, prompt?.sequence ?? -1);
+    return sequence < 0 ? null : this.verifiedMessages(id, [sequence]).get(sequence)!;
   }
 
   loadAllConversations(): Conversation[] {
@@ -3513,6 +3676,7 @@ export class SqliteConversationStore implements ConversationRepository {
           this.db.query(`DELETE FROM ${table} WHERE conversation_id=?`).run(id);
         }
         this.db.query("DELETE FROM conversation_runtime_revisions WHERE id=?").run(id);
+        this.db.query("DELETE FROM store_metadata WHERE key=?").run(LOAD_START_KEY + id);
         this.remember(id, undefined);
         if (deleted) purged.push(id);
       }

@@ -278,6 +278,11 @@ export interface StreamOptions {
   toolExecutor?: ToolExecutor;
   /** The turn's queued next-turn messages, for providers that run their own agent loop. */
   queuedInput?: QueuedInputSource;
+  /**
+   * The whole history, where the request's messages may begin at a recent one
+   * because the provider's own session holds the rest: for when it does not.
+   */
+  wholeHistory?: (messages: ApiMessage[]) => Promise<ApiMessage[]>;
   /** Request a provider-native context checkpoint instead of an assistant reply. */
   compaction?: boolean;
   /** Shared cap for all native-compaction request submissions and transports. */

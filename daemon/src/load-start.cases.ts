@@ -7,7 +7,12 @@ import * as persistence from "./persistence";
 import { loadConversationOffThread } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, recordLoadStarts } from "./load-start";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
-import { CLIENT_HOST_NOTICE_KIND, GOAL_NOTICE_KIND, createConversation, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, type Conversation, type StoredMessage } from "./messages";
+import { SENT_MESSAGE_KIND } from "@exocortex/shared/messages";
+import { archivedUserCount, findLatestNotice, inheritArchiveHashProof, isRecentPart, replayHistoryCount, storedMessageCount, systemInstructionMessages } from "./conversation-window";
+import { buildConversationApiContext } from "./context-compaction";
+import { CLIENT_HOST_NOTICE_KIND, GOAL_NOTICE_KIND, createConversation, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, isRealUserMessage, summarizeConversation, type Conversation, type StoredMessage } from "./messages";
+import { planClaudePrompt } from "./providers/anthropic/prompt";
+import { pendingTurnNotices } from "./turn-notices";
 import { cleanupLoaderFixtures, fixture, roots, stores } from "./conversation-loader-test-helpers";
 
 afterEach(cleanupLoaderFixtures);
@@ -23,47 +28,52 @@ const built = new Map<number, { file: string; conv: Conversation }>();
 const builtIn = mkdtempSync(join(tmpdir(), "exo-load-start-"));
 afterAll(() => rmSync(builtIn, { recursive: true, force: true }));
 
-/** A Claude chat of about `rows` rows as turns append it, with notices in its first rows only. Built once, copied per case. */
-function claudeChat(rows = SHORT_LOAD_MIN_ROWS + 400): { store: SqliteConversationStore; conv: Conversation } {
-  const known = built.get(rows);
-  if (known) {
-    const root = mkdtempSync(join(tmpdir(), "exo-archive-worker-"));
-    roots.push(root);
-    copyFileSync(known.file, join(root, "store.sqlite3"));
-    const store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
-    stores.push(store);
-    return { store, conv: structuredClone(known.conv) };
+/** A Claude chat of about `rows` rows as turns store it, with notices in its first rows only. Built once, copied per case. */
+async function claudeChat(rows = SHORT_LOAD_MIN_ROWS + 400): Promise<{ store: SqliteConversationStore; conv: Conversation }> {
+  if (!built.has(rows)) {
+    const conv = createConversation("claude-chat", "anthropic", MODEL, 0, "fixture");
+    const add = (...messages: StoredMessage[]) => {
+      const from = conv.messages.length;
+      conv.messages.push(...messages);
+      recordLoadStarts(conv.messages, from);
+    };
+    add({ role: "system_instructions", content: "instructions", metadata: null });
+    add(notice(CLIENT_HOST_NOTICE_KIND, "first machine"));
+    add(notice(GOAL_NOTICE_KIND, "goal"), notice(CLIENT_HOST_NOTICE_KIND, "second machine"));
+    for (let n = 0; conv.messages.length < rows; n++) {
+      const contextCheckpoint = { version: 1 as const, provider: "anthropic" as const, model: MODEL as never, windowId: null,
+        transcriptHistoryCount: replayHistoryCount(conv.messages), transcriptPrefixHash: "", contextTokens: 1 };
+      add(createStoredUserMessage(`prompt ${n}`, MODEL, n, undefined, { contextCheckpoint, messageId: `m${n}` }));
+      for (let i = 0; i < 9; i++) add(answer(n * 10 + i));
+    }
+    const file = join(builtIn, `${rows}.sqlite3`);
+    const store = new SqliteConversationStore({ path: file });
+    store.save(conv);
+    // The hashes a load of all of it finds are those a turn would have stored.
+    const hashes = new Map((await loadConversationOffThread(conv.id, false, file))!.hashes);
+    for (const { contextCheckpoint } of conv.messages) if (contextCheckpoint) contextCheckpoint.transcriptPrefixHash = hashes.get(contextCheckpoint.transcriptHistoryCount)!;
+    store.save(conv, { forceMessages: true });
+    store.close();
+    built.set(rows, { file, conv });
   }
-  const conv = createConversation("claude-chat", "anthropic", MODEL, 0, "fixture");
-  const add = (...messages: StoredMessage[]) => {
-    const from = conv.messages.length;
-    conv.messages.push(...messages);
-    recordLoadStarts(conv.messages, from);
-  };
-  add({ role: "system_instructions", content: "instructions", metadata: null });
-  add(notice(CLIENT_HOST_NOTICE_KIND, "first machine"));
-  add(notice(GOAL_NOTICE_KIND, "goal"), notice(CLIENT_HOST_NOTICE_KIND, "second machine"));
-  for (let n = 0; conv.messages.length < rows; n++) {
-    // Loads compare the count only, and hashing each prefix of a long chat here would take most of the test.
-    const contextCheckpoint = { version: 1 as const, provider: "anthropic" as const, model: MODEL as never, windowId: null,
-      transcriptHistoryCount: conv.messages.length - 1, transcriptPrefixHash: "0".repeat(24), contextTokens: 1 };
-    add(createStoredUserMessage(`prompt ${n}`, MODEL, n, undefined, { contextCheckpoint }));
-    for (let i = 0; i < 9; i++) add(answer(n * 10 + i));
-  }
-  const file = join(builtIn, `${rows}.sqlite3`);
-  const store = new SqliteConversationStore({ path: file });
-  store.save(conv);
-  store.close();
-  built.set(rows, { file, conv });
-  return claudeChat(rows);
+  const { file, conv } = built.get(rows)!;
+  const root = mkdtempSync(join(tmpdir(), "exo-archive-worker-"));
+  roots.push(root);
+  copyFileSync(file, join(root, "store.sqlite3"));
+  const store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  stores.push(store);
+  return { store, conv: structuredClone(conv) };
 }
-const said = async (store: SqliteConversationStore, id: string) => {
-  const { loaded, why, couldBeginAt } = (await loadConversationOffThread(id, false, store.path))!.loadDiagnostics!;
-  return { loaded, why, couldBeginAt };
+const short = async (store: SqliteConversationStore, id: string) => (await loadConversationOffThread(id, false, store.path, true))!;
+const adopted = async (store: SqliteConversationStore, id: string, shortly: boolean) => {
+  const result = (await loadConversationOffThread(id, false, store.path, shortly))!;
+  expect(store.adoptLoadedConversation(result)).toBe(true);
+  return result;
 };
+const strip = (message: StoredMessage) => { const { loadStart: _, ...checkpoint } = message.contextCheckpoint!; message.contextCheckpoint = checkpoint; };
 
-test("a prompt records the older rows a load beginning at it needs", () => {
-  const { conv } = claudeChat(40);
+test("a prompt records the older rows a load beginning at it needs", async () => {
+  const { conv } = await claudeChat(40);
   const prompts = conv.messages.flatMap((message, sequence) => message.contextCheckpoint ? [{ sequence, start: message.contextCheckpoint.loadStart }] : []);
   expect(prompts.length).toBeGreaterThan(2);
   // The goal at 2 and the second of two client machines at 3.
@@ -79,52 +89,153 @@ test("several prompts of one append each name what is before them", () => {
   expect(messages.map(message => message.contextCheckpoint?.loadStart?.notices)).toEqual([undefined, [0], undefined, [2]]);
 });
 
-test("a load says where it could begin, and why it cannot", async () => {
-  const { store, conv } = claudeChat();
-  const begin = (await said(store, conv.id)).couldBeginAt!;
-  expect(conv.messages[begin]!.contextCheckpoint).toBeDefined();
-  expect(conv.messages.length - begin).toBeGreaterThanOrEqual(SHORT_LOAD_ROWS);
-  expect(conv.messages.length - begin).toBeLessThan(SHORT_LOAD_ROWS + 10);
-  expect((await loadConversationOffThread(conv.id, true, store.path))!.loadDiagnostics!.why).toBeUndefined();
+test("a short load begins at a recent prompt and answers what a whole load does", async () => {
+  const { store, conv } = await claudeChat();
+  const whole = (await adopted(store, conv.id, false)).conversation;
+  expect(whole.messages).toHaveLength(conv.messages.length);
+  const { conversation: part, window, loadDiagnostics, leftLoadStart, archivedTitleContext, ...result } = await adopted(store, conv.id, true);
+  expect(loadDiagnostics).toMatchObject({ loaded: "short" });
+  expect(leftLoadStart).toBeUndefined();
+  const begin = window!.prefixSequence;
+  expect(part.messages.length).toBeGreaterThanOrEqual(SHORT_LOAD_ROWS);
+  expect(part.messages.length).toBeLessThan(SHORT_LOAD_ROWS + 10);
+  expect(part.messages[0]!.contextCheckpoint).toBeDefined();
+  expect(part.messages).toEqual(whole.messages.slice(begin));
+  const { messages: _part, ...rest } = part, { messages: _whole, ...expected } = whole;
+  expect(rest).toEqual(expected);
 
-  const small = fixture(8, 1);
-  expect((await said(small.store, small.conv.id)).why).toBe("other provider");
-  const short = claudeChat(100);
-  expect((await said(short.store, short.conv.id)).why).toBe("small chat");
-});
+  expect(isRecentPart(part.messages)).toBe(true);
+  expect(isRecentPart(whole.messages)).toBe(false);
+  expect(storedMessageCount(part.messages)).toBe(whole.messages.length);
+  expect(replayHistoryCount(part.messages)).toBe(replayHistoryCount(whole.messages));
+  expect(archivedUserCount(part.messages)).toBe(whole.messages.slice(0, begin).filter(isRealUserMessage).length);
+  expect(summarizeConversation(part).messageCount).toBe(summarizeConversation(whole).messageCount);
+  expect(systemInstructionMessages(part.messages)).toEqual(systemInstructionMessages(whole.messages));
+  expect(archivedTitleContext![0]).toBe("prompt 0");
+  expect(pendingTurnNotices(part)).toEqual(pendingTurnNotices(whole));
+  expect(findLatestNotice(part.messages, message => message.metadata?.kind === CLIENT_HOST_NOTICE_KIND)).toEqual(conv.messages[3]!);
 
-test("a record that no longer fits its rows is not used", async () => {
-  const change = async (edit: (messages: StoredMessage[], begin: number) => void) => {
-    const { store, conv } = claudeChat();
-    edit(conv.messages, (await said(store, conv.id)).couldBeginAt!);
-    store.save(conv, { forceMessages: true });
-    const { why, couldBeginAt } = await said(store, conv.id);
-    expect(couldBeginAt).toBeUndefined();
-    return why;
+  // The same session is resumed at the same point with the same messages.
+  const prompt = (loaded: Conversation, older?: "left out") => planClaudePrompt(buildConversationApiContext(loaded, undefined, older).messages, "/w");
+  expect(prompt(part, "left out")).toEqual(prompt(whole));
+  expect(prompt(whole).resume).not.toBeNull();
+  // And nothing replays a part as if it were everything.
+  expect(() => buildConversationApiContext(part)).toThrow(/older messages/);
+  expect(buildConversationApiContext(part, undefined, whole.messages.slice(0, begin)).messages).toEqual(buildConversationApiContext(whole).messages);
+
+  // The first prompt's own count and hash are what the hashes go on from.
+  const start = part.messages[0]!.contextCheckpoint!;
+  expect(new Map(result.hashes).get(start.transcriptHistoryCount)).toBe(start.transcriptPrefixHash);
+  // A prompt added now records the same rows as one added to all of it.
+  const next = (loaded: Conversation) => {
+    const messages = [...loaded.messages];
+    inheritArchiveHashProof(loaded.messages, messages);
+    messages.push(createStoredUserMessage("next", MODEL, 9, undefined, { contextCheckpoint: createStoredUserContextCheckpoint(loaded) }));
+    recordLoadStarts(messages, messages.length - 1);
+    return messages.at(-1)!.contextCheckpoint!;
   };
-  const strip = (message: StoredMessage) => { const { loadStart: _, ...checkpoint } = message.contextCheckpoint!; message.contextCheckpoint = checkpoint; };
-  expect(await change((messages, begin) => strip(messages[begin]!))).toBe("no field yet");
-  // Instructions added at the front move every row by one.
-  expect(await change(messages => { messages.unshift({ role: "system_instructions", content: "new", metadata: null }); })).toBe("rows moved");
-  // One row fewer and one more: the sequences fit again, the history before the prompt does not.
-  expect(await change(messages => {
-    messages.splice(10, 1); messages.unshift({ role: "system_instructions", content: "new", metadata: null });
-  })).toBe("rows moved");
-  expect(await change(messages => { messages[2] = { ...messages[2]!, metadata: { ...messages[2]!.metadata!, kind: "other" } }; })).toBe("older rows changed");
-  // The same notice twice says nothing about the kind it leaves out.
-  expect(await change(messages => { messages[2] = { ...messages[2]!, metadata: messages[3]!.metadata }; })).toBe("older rows changed");
+  const { transcriptPrefixHash: after, ...fromPart } = next(part), { transcriptPrefixHash: before, ...fromWhole } = next(whole);
+  expect(fromPart).toEqual(fromWhole);
+  expect(after).not.toBe(before);
 }, 30_000);
 
-test("a damaged older row keeps the load whole, and the whole load refuses it as before", async () => {
-  const { store, conv } = claudeChat();
+test("a load is short only for a long Claude chat whose session it can resume", async () => {
+  const why = async ({ store, conv }: { store: SqliteConversationStore; conv: Conversation }) => {
+    const { loadDiagnostics } = await short(store, conv.id);
+    expect(loadDiagnostics!.loaded).toBe("whole");
+    return loadDiagnostics!.why;
+  };
+  expect(await why(fixture(8, 1))).toBe("other provider");
+  expect(await why(await claudeChat(100))).toBe("small chat");
+  const foreign = await claudeChat();
+  for (const message of foreign.conv.messages) delete message.providerData;
+  foreign.store.save(foreign.conv, { forceMessages: true });
+  expect(await why(foreign)).toBe("no session in the recent part");
+  const { store, conv } = await claudeChat();
+  expect((await loadConversationOffThread(conv.id, false, store.path))!.loadDiagnostics).toMatchObject({ loaded: "whole" });
+}, 30_000);
+
+test("a chat whose prompts have no record is short from the second load on", async () => {
+  const { store, conv } = await claudeChat();
+  const begin = (await short(store, conv.id)).window!.prefixSequence;
+  const recorded = conv.messages[begin]!.contextCheckpoint!.loadStart!;
+  for (const message of conv.messages) if (message.contextCheckpoint) strip(message);
+  store.save(conv, { forceMessages: true });
+
+  const first = await short(store, conv.id);
+  expect(first.loadDiagnostics).toMatchObject({ loaded: "whole", why: "no field yet" });
+  expect(first.leftLoadStart!.start).toEqual(recorded);
+  store.saveLoadStart(conv.id, first.leftLoadStart!);
+  const second = await adopted(store, conv.id, true);
+  expect(second.loadDiagnostics!.loaded).toBe("short");
+  expect(second.window!.prefixSequence).toBe(begin);
+  expect([...second.window!.sparse!.recent!.notices.keys()]).toEqual(recorded.notices);
+  // Later prompts go on from it.
+  const more = second.conversation;
+  more.messages.push(createStoredUserMessage("next", MODEL, 9, undefined, { contextCheckpoint: createStoredUserContextCheckpoint(more) }));
+  recordLoadStarts(more.messages, more.messages.length - 1);
+  expect(more.messages.at(-1)!.contextCheckpoint!.loadStart).toEqual({ ...recorded, sequence: conv.messages.length });
+
+  // It belongs to the prompt it was made for, and to the older rows as they were.
+  const { start, prompt } = first.leftLoadStart!;
+  for (const [left, why] of [
+    [{ start, prompt: "0".repeat(prompt.length) }, "no field yet"],
+    [{ start: { ...start, notices: [2] }, prompt: "x" }, "no field yet"],
+    [{ start: { ...start, notices: [1, 2, 3] }, prompt }, "no field yet"],
+    [{ start: { ...start, sequence: start.sequence + 1 }, prompt }, "no field yet"],
+    [{ start: { ...start, instructions: [1] }, prompt }, "no field yet"],
+  ] as const) {
+    store.saveLoadStart(conv.id, left as never);
+    const { loadDiagnostics, leftLoadStart } = await short(store, conv.id);
+    expect(loadDiagnostics).toMatchObject({ loaded: "whole", why });
+    expect(leftLoadStart).toEqual(first.leftLoadStart);
+  }
+  store.db.query("UPDATE store_metadata SET value='{' WHERE key LIKE 'load_start:%'").run();
+  expect((await short(store, conv.id)).loadDiagnostics!.loaded).toBe("whole");
+  store.saveLoadStart(conv.id, first.leftLoadStart!);
+  store.purgeConversations([conv.id]);
+  expect(store.db.query("SELECT 1 FROM store_metadata WHERE key LIKE 'load_start:%'").all()).toEqual([]);
+  store.saveLoadStart(conv.id, first.leftLoadStart!);
+  expect(store.db.query("SELECT 1 FROM store_metadata WHERE key LIKE 'load_start:%'").all()).toEqual([]);
+}, 60_000);
+
+const changed: [string, string, (messages: StoredMessage[], begin: number) => void][] = [
+  ["the prompt lost its record", "no field yet", (messages, begin) => strip(messages[begin]!)],
+  ["instructions at the front moved every row by one", "rows moved", messages => { messages.unshift({ role: "system_instructions", content: "new", metadata: null }); }],
+  // The sequences fit again, the history before the prompt does not.
+  ["one row fewer and one more", "rows moved", messages => {
+    messages.splice(10, 1); messages.unshift({ role: "system_instructions", content: "new", metadata: null });
+  }],
+  ["a notice became something else", "older rows changed", messages => { messages[2] = { ...messages[2]!, metadata: { ...messages[2]!.metadata!, kind: "other" } }; }],
+  // The same notice twice says nothing about the kind it leaves out.
+  ["two notices of one kind", "older rows changed", messages => { messages[2] = { ...messages[2]!, metadata: messages[3]!.metadata }; }],
+];
+for (const [name, why, edit] of changed) test(`everything is loaded when ${name}`, async () => {
+  const { store, conv } = await claudeChat();
+  edit(conv.messages, (await short(store, conv.id)).window!.prefixSequence);
+  store.save(conv, { forceMessages: true });
+  const { loadDiagnostics, conversation, leftLoadStart } = await short(store, conv.id);
+  expect(loadDiagnostics).toMatchObject({ loaded: "whole", why });
+  expect(conversation.messages).toHaveLength(conv.messages.length);
+  // What it leaves for the next load is right again, or nothing when the prompt itself no longer counts the rows before it.
+  if (name === "one row fewer and one more") return expect(leftLoadStart).toBeUndefined();
+  store.saveLoadStart(conv.id, leftLoadStart!);
+  const { conversation: part, window } = await adopted(store, conv.id, true);
+  expect(isRecentPart(part.messages)).toBe(true);
+  expect(pendingTurnNotices(part)).toEqual(pendingTurnNotices(conversation));
+  expect(window!.sparse!.instructions).toEqual(conversation.messages.filter(message => message.role === "system_instructions"));
+}, 30_000);
+
+test("a damaged older row that is needed keeps the load whole, and the whole load refuses it as before", async () => {
+  const { store, conv } = await claudeChat();
   store.db.query("UPDATE messages SET metadata_json=json_set(metadata_json,'$.startedAt',5) WHERE conversation_id=? AND sequence=2").run(conv.id);
-  await expect(loadConversationOffThread(conv.id, false, store.path)).rejects.toThrow(/checksum/);
+  await expect(short(store, conv.id)).rejects.toThrow(/checksum/);
 }, 30_000);
 
 test("a copy of a chat keeps records only while its rows are the source's", async () => {
-  const { store, conv } = claudeChat();
+  const { store, conv } = await claudeChat();
   store.cloneConversation(conv.id, { id: "copy", title: "copy", sortOrder: 1, createdAt: 2, updatedAt: 2 });
-  expect((await said(store, "copy")).couldBeginAt).toBe((await said(store, conv.id)).couldBeginAt!);
+  expect((await short(store, "copy")).window!.prefixSequence).toBe((await short(store, conv.id)).window!.prefixSequence);
 
   const compacted = fixture();
   compacted.conv.messages.at(-2)!.contextCheckpoint = {
@@ -137,6 +248,17 @@ test("a copy of a chat keeps records only while its rows are the source's", asyn
   const checkpoint = copy.messages.find(message => message.contextCheckpoint)!.contextCheckpoint!;
   expect(checkpoint.loadStart).toBeUndefined();
 }, 30_000);
+
+test("a chat message is found among all stored by its id", async () => {
+  const { store, conv } = await claudeChat(100);
+  const sent = (id: string, text: string): StoredMessage => ({ role: "system", content: text, metadata: { startedAt: 7, endedAt: 7, model: MODEL, tokens: 0, kind: SENT_MESSAGE_KIND, sent: { route: "chat", id } } });
+  conv.messages.splice(20, 0, sent("s1", "first"), sent("s2", "second"));
+  store.save(conv, { forceMessages: true });
+  expect(store.findChatMessage(conv.id, "s1")!.content).toBe("first");
+  expect(store.findChatMessage(conv.id, "m3")!.content).toContain("prompt 3");
+  expect(store.findChatMessage(conv.id, "nothing")).toBeNull();
+  expect(store.findChatMessage("no chat", "m3")).toBeNull();
+});
 
 test("prompts added to a Claude chat carry the record, others none", () => {
   for (const [provider, model] of [["anthropic", MODEL], ["openai", "gpt-6.1-sol"]] as const) {

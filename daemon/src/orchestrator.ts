@@ -10,9 +10,9 @@ import { fastModeServiceTier } from "@exocortex/shared/messages";
 
 import { log } from "./log";
 import { job, jobs, mark } from "./freeze-monitor";
-import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat } from "./owner-chat";
+import { SUBAGENT_OWNER_REFUSAL, findChatTarget, ownerChatPrompt, ownerLeftUnanswered, ownerMaySend, ownerPresent, pushToOwner, qualifiesForOwnerChat, type ChatTarget } from "./owner-chat";
 import type { OutgoingReaction, OutgoingUserMessage, RefusedOwnerMessage, SentReaction, SentUserMessage, UnknownChatTarget } from "./tools/types";
-import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
+import { isQueuedObligation, REACTION_KIND, SENT_MESSAGE_KIND, chatMessageId, isOwnerPrompt, runsOwnAgentLoop, splitOwnerMessageId, type SentMessageRoute } from "@exocortex/shared/messages";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { planGeminiPrompt } from "./providers/gemini/prompt";
 import { hostToolDefs } from "./providers/anthropic/host-tools";
@@ -21,7 +21,7 @@ import { planCodexThread } from "./providers/openai/codex/prompt";
 import { geminiUsageAvailability } from "./providers/gemini/usage";
 import { isDeepStrictEqual } from "node:util";
 import { prepareArchiveHashes } from "./conversation-loader";
-import { archiveWindow, inheritArchiveHashProof, storedMessageCount } from "./conversation-window";
+import { archiveWindow, inheritArchiveHashProof, isRecentPart, storedMessageCount } from "./conversation-window";
 import { interruptedRunWorkTimer, sleptLong } from "./work-timer";
 import { appendGenerationRate, createGenerationThroughput } from "@exocortex/shared/generation-throughput";
 import { hasConfiguredCredentials } from "./auth";
@@ -31,7 +31,7 @@ import { formatModelDisplayName } from "@exocortex/shared/model-display";
 import { buildExecutor, summarizeTool, toolCallsRequireWatchdogPause } from "./tools/registry";
 import * as convStore from "./conversations";
 import type { DaemonServer, ConnectedClient } from "./server";
-import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, MAX_EXO_SUBAGENT_DEPTH, PROVIDER_NOTICE_KIND, createMessageMetadata, createStoredUserContextCheckpoint, createStoredUserMessage, currentReplayHistoryPrefix, isHistoryMessage, isRealUserMessage, isReplayHistoryMessage, isValidActiveContextCached, type ActiveContext, type StoredMessage, type ApiContentBlock, type ApiMessage, type Block, type UserMessageAutomation, type MessageBilling } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, MAX_EXO_SUBAGENT_DEPTH, PROVIDER_NOTICE_KIND, createMessageMetadata, createStoredUserContextCheckpoint, createStoredUserMessage, currentReplayHistoryPrefix, isHistoryMessage, isRealUserMessage, isReplayHistoryMessage, isValidActiveContextCached, type ActiveContext, type StoredMessage, type ApiContentBlock, type ApiMessage, type Block, type Conversation, type UserMessageAutomation, type MessageBilling } from "./messages";
 import type { ContentBlock as ProviderContentBlock, QueuedInput, QueuedInputSource, StreamRetryMetadata } from "./providers/types";
 import type { QueuedMessage } from "./message-queue";
 import type { ImageAttachment } from "@exocortex/shared/messages";
@@ -41,6 +41,7 @@ import { broadcastConversationHistoryUpdated, broadcastConversationUpdated, send
 import { quarantineActiveContext } from "./active-context-quarantine";
 import { goalContinuationPrompt as formatGoalContinuation, goalTimeLimitReason, updateGoalStatus } from "./goals";
 import { goalRemainingMs } from "@exocortex/shared/goals";
+import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { LONG_CHRONO_SLEEP_THRESHOLD_MS } from "@exocortex/shared/chrono";
 import { isDetachedTurnError } from "./abort";
 import { createProviderTurnSession, streamMessage } from "./api";
@@ -521,6 +522,21 @@ async function orchestrateAssistantTurn(
   }
 }
 
+/** The chat message with this id, looked for among all stored when the one in memory begin at a recent prompt and do not have it. */
+async function findOlderChatTarget(conv: Conversation, id: string | undefined): Promise<ChatTarget | null> {
+  if (!id || !isRecentPart(conv.messages) || findChatTarget(conv.messages, id)) return null;
+  const message = await convStore.askOffThread("findChatMessage", conv.id, id);
+  return message ? findChatTarget([message], id) : null;
+}
+
+/** Why a turn needs the messages before those in memory of a chat that begins at a recent prompt; null when it does not. */
+function whyOlderMessages(conv: Conversation, manualCompaction: boolean, workingDirectory: () => string): string | null {
+  if (!isRecentPart(conv.messages)) return null;
+  if (conv.provider !== "anthropic") return `switched to ${conv.provider}`;
+  if (manualCompaction) return "compaction";
+  return planClaudePrompt(buildConversationApiContext(conv, undefined, "left out").messages, workingDirectory()).resume ? null : "no session to resume";
+}
+
 async function orchestrateAdmittedAssistantTurn(
   server: DaemonServer,
   client: ConnectedClient | null,
@@ -532,31 +548,35 @@ async function orchestrateAdmittedAssistantTurn(
   ac: RetryableStreamAbortController,
 ): Promise<AssistantTurnOutcome> {
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
+  const refuse = (message: string): AssistantTurnOutcome => {
+    if (client) server.sendTo(client, { type: "error", reqId, convId, message });
+    return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
+  };
+  const couldNotLoad = (error: unknown) => refuse(`Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`);
+  const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken;
+  const { manualCompaction = false } = options;
   let conv;
   let readyWorkspace: string | null = null;
   try {
     conv = await convStore.getAsync(convId);
     if (conv) [readyWorkspace] = await Promise.all([readyConversationWorkspace(convId), prepareArchiveHashes(conv.messages)]);
-  } catch (error) {
-    const message = `Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`;
-    if (client) server.sendTo(client, { type: "error", reqId, convId, message });
-    return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
-  }
-  if (!acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken) {
-    const message = "Turn handoff cancelled.";
-    if (client) server.sendTo(client, { type: "error", reqId, convId, message });
-    return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
-  }
-  if (!conv) {
-    const message = `Conversation ${convId} not found`;
-    if (client) server.sendTo(client, { type: "error", reqId, convId, message });
-    return { ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now(), error: message };
-  }
+  } catch (error) { return couldNotLoad(error); }
+  if (handoffLost()) return refuse("Turn handoff cancelled.");
+  if (!conv) return refuse(`Conversation ${convId} not found`);
   // A model switch queued during the previous turn takes effect before this
   // one reads the model. A turn resumed after an interruption is still the
   // turn it was queued behind.
   if (!options.resumesInterruptedRun && convStore.applyPendingModel(convId, true)) {
     conv = convStore.get(convId) ?? conv;
+  }
+  // A long Claude chat may be in memory from a recent prompt on (load-start.ts), which is enough only for a turn that resumes its session.
+  const older = whyOlderMessages(conv, manualCompaction, () => appTurnWorkingDirectory(convId) ?? readyWorkspace ?? conversationWorkspaceDir(convId));
+  if (older) {
+    try {
+      conv = await convStore.getWholeAsync(conv, older);
+      await prepareArchiveHashes(conv.messages);
+    } catch (error) { return couldNotLoad(error); }
+    if (handoffLost()) return refuse("Turn handoff cancelled.");
   }
   const liveConv = conv;
 
@@ -576,7 +596,6 @@ async function orchestrateAdmittedAssistantTurn(
   const {
     userMessage: requestedUserMessage,
     goalContinuationPrompt,
-    manualCompaction = false,
   } = options;
   // Goal continuations are daemon-authored notification turns, just like
   // background-task and subagent completion notifications. Persist and
@@ -767,6 +786,9 @@ async function orchestrateAdmittedAssistantTurn(
         const cancelledAfterNotice = handoffCancelled();
         if (cancelledAfterNotice) return cancelledAfterNotice;
       }
+      const olderTarget = await findOlderChatTarget(conv, options.queueEntryId ? convStore.getQueuedMessageById(options.queueEntryId)?.replyTo : admittedReplyTo);
+      const cancelledAfterTarget = handoffCancelled();
+      if (cancelledAfterTarget) return cancelledAfterTarget;
       // Admission yielded since this queue entry was selected: the user may
       // have withdrawn or edited it meanwhile. Commit what the queue holds now.
       if (options.queueEntryId) {
@@ -780,7 +802,7 @@ async function orchestrateAdmittedAssistantTurn(
         }
       }
       const contextCheckpoint = createStoredUserContextCheckpoint(conv);
-      const prompt = ownerChatPrompt(convId, conv, admittedText, automation, options.queueEntryId, { id: admittedReplyTo, messages: () => conv.messages });
+      const prompt = ownerChatPrompt(convId, conv, admittedText, automation, options.queueEntryId, { id: admittedReplyTo, messages: () => conv.messages, older: olderTarget });
       admittedText = prompt.text;
       acceptedUserMessage = createStoredUserMessage(admittedText, conv.model, startedAt, admittedImages, {
         subagentNotificationId: options.subagentNotificationId,
@@ -925,21 +947,42 @@ async function orchestrateAdmittedAssistantTurn(
     entry.timing === "steer" && conv.provider === "openai" && !entry.automation ? "steer" : "next-turn";
   /** Entries as last offered, to commit one taken before it changed or left the queue. */
   const offeredQueueEntries = new Map<string, QueuedMessage>();
+  /** What queued replies name from before the messages in memory. An entry is offered once that is looked up. */
+  const olderTargets = new Map<string, ChatTarget | null>();
+  const lookedUp = new Set<string>();
+  const inputListeners = new Set<() => void>();
+  const targetKnown = ({ replyTo }: QueuedMessage): boolean => {
+    if (!replyTo || olderTargets.has(replyTo) || !isRecentPart(liveConv.messages) || findChatTarget(transcriptSoFar(), replyTo)) return true;
+    if (lookedUp.has(replyTo)) return false;
+    lookedUp.add(replyTo);
+    void findOlderChatTarget(liveConv, replyTo).catch(error => {
+      log("warn", `orchestrator: could not look up the message ${convId}'s queued reply answers: ${error instanceof Error ? error.message : error}`);
+      return null;
+    }).then(target => {
+      olderTargets.set(replyTo, target);
+      for (const listener of inputListeners) listener();
+    });
+    return false;
+  };
   const queuedInput: QueuedInputSource = {
     pending() {
       return convStore.getQueuedMessages(convId)
-        .filter(entry => !convStore.waitsForTurnEnd(entry))
+        .filter(entry => !convStore.waitsForTurnEnd(entry) && targetKnown(entry))
         .map((entry) => {
           offeredQueueEntries.set(entry.id, entry);
-          const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, { id: entry.replyTo, messages: () => transcriptSoFar() }).text;
+          const text = ownerChatPrompt(convId, liveConv, entry.text, entry.automation, entry.id, {
+            id: entry.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(entry.replyTo ?? ""),
+          }).text;
           return { id: entry.id, timing: inputTiming(entry), text, ...(entry.images ? { images: entry.images } : {}) };
         });
     },
     subscribe(listener) {
       const unsubscribe = convStore.observeQueuedMessages(listener);
       queuedInputSubscriptions.add(unsubscribe);
+      inputListeners.add(listener);
       return () => {
         queuedInputSubscriptions.delete(unsubscribe);
+        inputListeners.delete(listener);
         unsubscribe();
       };
     },
@@ -1129,6 +1172,7 @@ async function orchestrateAdmittedAssistantTurn(
       callbacks,
       (attemptSignal) => (ext.streamMessageFn ?? streamMessage)(provider, messages, model, callbacks, {
         ...streamOptions,
+        wholeHistory: withOlder,
         signal: attemptSignal,
       }),
       );
@@ -1171,12 +1215,30 @@ async function orchestrateAdmittedAssistantTurn(
       // Preserve the checkpoint in place as well: clearing it would make the
       // next /replay silently submit the full archive again.
     }
-    apiMessages = job("build model context", () => buildConversationApiContext(conv, accountScope).messages);
+    apiMessages = job("build model context", () => buildConversationApiContext(conv, accountScope, "left out").messages);
   } catch (error) {
     // Surface preparation failures through the normal turn error/finally path
     // below, so streaming state, subscriptions and the abort controller settle.
     contextPreparationError = error;
   }
+
+  const firstMessage = apiMessages[0];
+  let olderApiMessages: Promise<ApiMessage[]> | null = null;
+  /**
+   * These messages of the turn with those before them that were left out of
+   * memory: what a compaction or a new session of the provider needs. A
+   * compaction's replacement begins with its summary and is complete.
+   */
+  const withOlder = async (messages: ApiMessage[]): Promise<ApiMessage[]> => {
+    if (!isRecentPart(liveConv.messages) || !firstMessage || messages[0] !== firstMessage) return messages;
+    olderApiMessages ??= convStore.readOlderMessages(liveConv, "session lost or compaction during a turn")
+      .then(older => {
+        const whole = buildConversationApiContext(liveConv, accountScope, older).messages;
+        return whole.slice(0, whole.length - liveConv.messages.filter(isReplayHistoryMessage).length);
+      });
+    try { return [...await olderApiMessages, ...messages]; }
+    catch (error) { olderApiMessages = null; throw error; }
+  };
 
   // Track whether any next-turn messages were injected mid-stream.
   // When true, the success path sends history_updated so the TUI
@@ -1318,7 +1380,8 @@ async function orchestrateAdmittedAssistantTurn(
    */
   const deliverUserMessage = async (message: OutgoingUserMessage): Promise<SentUserMessage | UnknownChatTarget | RefusedOwnerMessage> => {
     if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
-    const target = message.replyTo !== undefined ? findChatTarget(transcriptSoFar(), message.replyTo) : null;
+    const target = message.replyTo !== undefined
+      ? findChatTarget(transcriptSoFar(), message.replyTo) ?? await findOlderChatTarget(liveConv, message.replyTo) : null;
     if (message.replyTo !== undefined && !target) return { unknownTarget: message.replyTo };
     const id = chatMessageId();
     let route: SentMessageRoute = ownerPresent() ? "terminal" : "chat";
@@ -1352,8 +1415,8 @@ async function orchestrateAdmittedAssistantTurn(
   /** react_to_message: a display-only reaction entry, drawn under his message. It is never pushed, marks nothing unread and doesn't ping. */
   const reactToOwnerMessage = async (reaction: OutgoingReaction): Promise<SentReaction | UnknownChatTarget | RefusedOwnerMessage> => {
     if (!ownerMaySend(liveConv, ownerInTurn)) return { refused: SUBAGENT_OWNER_REFUSAL };
-    const target = findChatTarget(transcriptSoFar(), reaction.messageId, true);
-    if (!target) return { unknownTarget: reaction.messageId };
+    const target = findChatTarget(transcriptSoFar(), reaction.messageId, true) ?? await findOlderChatTarget(liveConv, reaction.messageId);
+    if (target?.author !== "owner") return { unknownTarget: reaction.messageId };
     const now = Date.now();
     const metadata: import("./messages").MessageMetadata = {
       ...createMessageMetadata(now, liveConv.model, { endedAt: now }),
@@ -2040,10 +2103,10 @@ async function orchestrateAdmittedAssistantTurn(
       // proofs; shallow copies must not silently return to foreground hashing.
       await prepareArchiveHashes(liveConv.messages);
       inheritArchiveHashProof(liveConv.messages, checkpointTranscript);
-      let checkpointContextTokens = Math.max(
-        liveConv.lastContextTokens ?? 0,
-        estimateContextTokens(agentState.contextMessages, liveConv.provider),
-      );
+      // A provider that keeps its own session has compacted much of what the transcript still holds.
+      let checkpointContextTokens = runsOwnAgentLoop(liveConv.provider) && liveConv.lastContextTokens != null
+        ? liveConv.lastContextTokens
+        : Math.max(liveConv.lastContextTokens ?? 0, estimateContextTokens(agentState.contextMessages, liveConv.provider));
       for (const qm of drained) {
         await prepareArchiveHashes(checkpointTranscript);
         if (ac.signal.aborted) { release(); return []; }
@@ -2053,7 +2116,9 @@ async function orchestrateAdmittedAssistantTurn(
           checkpointTranscript,
           checkpointContextTokens,
         );
-        const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id, { id: qm.replyTo, messages: () => transcriptSoFar() });
+        const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id, {
+          id: qm.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(qm.replyTo ?? "") ?? await findOlderChatTarget(liveConv, qm.replyTo).catch(() => null),
+        });
         const storedUser = createStoredUserMessage(prompt.text, conv.model, injectedStartedAt, qm.images, {
           subagentNotificationId: qm.subagentNotificationId,
           queueEntryId: qm.id,
@@ -2148,7 +2213,8 @@ async function orchestrateAdmittedAssistantTurn(
       // folded into completedMessages, closing the crash window before compact.
       persistCompletedTurnPrefix();
     },
-    async compactContext(messages, reason, projectedTokens) {
+    async compactContext(kept, reason, projectedTokens) {
+      const messages = await withOlder(kept);
       const input = reason === "context_error" && (codexConversation || conv.provider === "anthropic")
         ? shortenForLostSession(messages, estimateContextTokens(messages, conv.provider) + requestOverheadTokens) : messages;
       const compacted = await performContextCompaction(input, reason, projectedTokens);
@@ -2234,7 +2300,7 @@ async function orchestrateAdmittedAssistantTurn(
       convStore.markDirty(convId);
       convStore.flush(convId);
     } else if (shouldAutoCompact(projectedTokens, contextLimit)) {
-      apiMessages = await performContextCompaction(apiMessages, "pre_turn", projectedTokens) ?? apiMessages;
+      apiMessages = await performContextCompaction(await withOlder(apiMessages), "pre_turn", projectedTokens) ?? apiMessages;
       await syncActiveContext(apiMessages);
       convStore.markDirty(convId);
       convStore.flush(convId);

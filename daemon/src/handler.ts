@@ -44,7 +44,7 @@ import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instruct
 import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } from "./delegation-models";
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
-import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type UserMessageAutomation } from "./messages";
+import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
@@ -2203,6 +2203,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const lookup = queueId !== "" && !convStore.getQueuedMessageById(queueId)
       && convStore.queuedMessageDelivered(queueId, (cmd as { createdAt?: number }).createdAt) === undefined;
     let deliveredBefore = false;
+    let olderForAside: StoredMessage[] | undefined;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
@@ -2232,7 +2233,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       } else if (cmd.type === "load_instructions" && convId) {
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
-        await convStore.getAsync(convId);
+        const conv = await convStore.getAsync(convId);
+        if (conv && (cmd.type === "btw_query" || cmd.type === "btw_followup")) olderForAside = await convStore.readOlderMessages(conv, "/btw");
       } else if (cmd.type === "queue_message" && lookup) {
         deliveredBefore = await convStore.askOffThread("hasMessageMetadata", cmd.convId, { queueEntryId: queueId },
           Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {});
@@ -2996,7 +2998,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.start(client, cmd);
+        btwManager.start(client, cmd, olderForAside);
         break;
       }
 
@@ -3005,7 +3007,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.followup(client, cmd);
+        btwManager.followup(client, cmd, olderForAside);
         break;
       }
 
