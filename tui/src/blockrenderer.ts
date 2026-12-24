@@ -68,12 +68,21 @@ const blockRenderCache = new WeakMap<Block, BlockCacheEntry>();
 const NOTHING: WrapResult = { lines: [], cont: [], join: [], copy: [], links: [] };
 const rehydratedBlockRenderCache = new RehydratedRenderCache<BlockCacheEntry>();
 
+/**
+ * The length of a string, joined. One put together from pieces keeps them all,
+ * several times its size, until all of it is read: a row, until it is drawn.
+ */
+function joinedLength(text: string): number {
+  // charCodeAt() reads one piece only; a search has to join them.
+  return Math.max(text.length, text.indexOf("\0"));
+}
+
 function wrapResultBytes(result: WrapResult): number {
   // Account for strings plus row/copy/link array objects without serializing the
   // entire rendered history just to decide whether to cache it.
   let bytes = result.lines.length * 256;
-  for (const line of result.lines) bytes += line.length * 2;
-  for (const line of result.copy ?? []) bytes += (line?.text.length ?? 0) * 2;
+  for (const line of result.lines) bytes += joinedLength(line) * 2;
+  for (const line of result.copy ?? []) bytes += joinedLength(line?.text ?? "") * 2;
   for (const spans of result.links ?? []) {
     for (const span of spans ?? []) bytes += 128 + span.target.length * 2;
   }
