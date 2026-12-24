@@ -892,7 +892,9 @@ export async function getFullAsync(id: string, why: string): Promise<Conversatio
   if (!current) return undefined;
   const busy = () => streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id);
   if (busy()) throw new Error("Cannot materialize a changing archive");
-  return archiveWindow(current.messages)?.prefixSequence ? replaceByLoad(current, true, why, busy) : current;
+  const window = archiveWindow(current.messages);
+  // A copy of a compacted chat begins at its summary: nothing before it, and still not to be rewritten as it is.
+  return window?.prefixSequence || window?.sparse ? replaceByLoad(current, true, why, busy) : current;
 }
 
 /**
