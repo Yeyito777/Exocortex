@@ -3478,7 +3478,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo = true): boolean {
     const existing = entry.conversationIds.filter((id) => this.has(id));
-    if (existing.length !== entry.conversationIds.length) return false;
+    if (!existing.length && entry.conversationIds.length) return false;
     this.db.transaction(() => {
       const now = Date.now();
       for (const id of existing) {

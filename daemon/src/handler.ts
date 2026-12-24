@@ -3757,7 +3757,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "clone_conversation": {
         const previousSidebarState = convStore.listSidebarState();
-        const cloned = convStore.clone(cmd.convId);
+        const cloned = await convStore.clone(cmd.convId);
         if (cloned) {
           log("info", `handler: cloned conversation ${cmd.convId} → ${cloned.id}`);
           server.broadcast({ type: "conversation_restored", reqId: cmd.reqId, summary: cloned });

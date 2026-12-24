@@ -198,7 +198,7 @@ test("cold sidebar mutations, clones and undo do not hydrate canonical archives"
   expect(convStore.getCached(id)).toBeUndefined();
   expect((await convStore.undoDeleteAsync())?.type).toBe("sidebar_state");
   expect(convStore.getCached(id)).toBeUndefined();
-  const copy = convStore.clone(id)!;
+  const copy = (await convStore.clone(id))!;
   ids.push(copy.id);
   expect(copy.title).toContain("cold renamed");
   expect(convStore.getCached(copy.id)).toBeUndefined();
