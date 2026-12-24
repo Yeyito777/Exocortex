@@ -147,6 +147,10 @@ conversations:
     tool round the old daemon saved (the relay replays Claude Code's output
     since then), without resending the prompt. Background tasks reappear in
     the Tasks UI and still wake the conversation when they finish;
+  - clients are answered before that. Whatever starts, stops or changes a turn
+    waits until the processes are adopted and the replays have begun
+    (`daemon/src/startup-gate.ts`): a prompt admitted earlier would open a
+    second process and end the one at work;
   - an Exocortex tool call (`chrono`, `exo`) the old daemon was running gets
     an "interrupted because the daemon restarted" result;
   - an adopted process keeps the tools and instructions it started with.

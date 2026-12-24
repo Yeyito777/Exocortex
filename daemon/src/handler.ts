@@ -111,7 +111,7 @@ import { inlineLongSleepStartedAt } from "@exocortex/shared/chrono";
 import { configureClaudeCodeSessions, getClaudeCodeSession } from "./providers/anthropic/session";
 import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
-import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, holdAppCommandUntilReady, listAppConversations, markAppApiReady, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
+import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { checkAppSandboxSurface } from "./app-sandbox";
 import { getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
@@ -126,6 +126,7 @@ import { createResourcesBreakdownWatch, readRelayRecords } from "./resources-bre
 import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
 import { currentCodexServer } from "./providers/openai/codex/server";
+import { StartupGate } from "./startup-gate";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, foldedWorkBlock, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -173,14 +174,15 @@ export interface DaemonCommandHandler {
   backgroundTaskComplete(convId: string, completion: BackgroundTaskCompletion): void;
   /** /proxy links of this daemon; main.ts starts and stops them. */
   providerProxies: ProviderProxyManager;
-  /** Release queue delivery held by `holdQueueDeliveryUntilReady`. */
+  /** Release what `holdQueueDeliveryUntilReady` held. */
   startQueueDelivery(): void;
 }
 
 export interface HandlerOptions extends HandlerLifecycle {
   providerProxies?: ProviderProxyManager;
   /**
-   * Daemon boot: dispatch no queued message until startup recovery has adopted
+   * Daemon boot: dispatch no queued message, and start no turn a client asks
+   * for (startup-gate.ts), until startup recovery has adopted
    * surviving Claude Code processes and scheduled interrupted-turn replays.
    * Otherwise a preserved queue entry starts a fresh turn that replaces the
    * adopted process, or answers instead of the interrupted turn's replay.
@@ -250,8 +252,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const lifecycle = options;
   // A client gone is a terminal the owner is no longer at (owner-chat.ts).
   const stopPresence = typeof server.onClientClosed === "function" ? server.onClientClosed(client => forgetClientPresence(client.id)) : () => {};
-  // App clients' commands wait for startup recovery like queued messages do (startQueueDelivery).
-  const stopAppApi = configureAppApi(server, { holdUntilReady: options.holdQueueDeliveryUntilReady === true });
+  /** Until startup recovery is done (startQueueDelivery), queued messages, turns and app clients' commands wait. */
+  const startup = new StartupGate();
+  if (!options.holdQueueDeliveryUntilReady) startup.open();
+  const stopAppApi = configureAppApi(server);
   let videoPlayback: VideoPlayback | null = null;
   const videos = () => videoPlayback ??= new VideoPlayback({
     sendTo: (client, event) => server.sendTo(client, event),
@@ -389,7 +393,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // clients before replaying so the resumed provider and TUI share history.
       broadcastConversationHistoryUpdated(server, sleep.conversationId);
       broadcastConversationUpdated(server, sleep.conversationId);
-      const outcome = await orchestrateReplayConversation(
+      const outcome = await startup.start(() => orchestrateReplayConversation(
         server,
         null,
         undefined,
@@ -403,7 +407,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             ? { resumesInterruptedRun: true, resumedRunChargesGap: true }
             : { resumesInterruptedRun: !sleptLong(sleep.startedAt, sleep.resumedAt ?? Date.now()) }),
         },
-      );
+      ));
       // Chrono owns a durable replay, but it does not own an unrelated active
       // detached-send notification. A lost admission must remain retryable;
       // settling by child id here would falsely report that active send failed.
@@ -1164,7 +1168,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * record leaves "held" before delivery, and a newer turn replaces it.
    */
   const releaseHeldNotifications = (childConvId?: string): void => {
-    if (getDaemonShutdownMode()) return;
+    if (getDaemonShutdownMode() || !startup.recovered) return;
     const held = listPendingSubagentNotifications({ childConvId, state: "held" });
     for (const convId of new Set(held.map((record) => record.childConvId))) {
       if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
@@ -1226,7 +1230,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   exocortexRuntime = createExocortexToolRuntime({
     server,
     runTurn: (convId, text, maxDepth, startedAt, automation) => {
-      const turn = orchestrateSendMessage(
+      const turn = startup.start(() => orchestrateSendMessage(
         server,
         null,
         undefined,
@@ -1236,7 +1240,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         buildOrchestrationCallbacks(convId),
         undefined,
         { subagentMaxDepth: maxDepth, automation },
-      );
+      ));
       maybeStartAutoTitleGeneration(convId);
       return turn;
     },
@@ -2042,10 +2046,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     log("info", `handler: recovered queued draft conversation ${entry.convId} from durable queue ${entry.id}`);
   };
 
-  let queueDeliveryReady = !options.holdQueueDeliveryUntilReady;
   let preparedRestartTimer: ReturnType<typeof setTimeout> | null = null;
   const pumpQueuedMessages = (): void => {
-    if (getDaemonShutdownMode() || !queueDeliveryReady) return;
+    if (getDaemonShutdownMode() || !startup.recovered) return;
     const queued = convStore.listInternalQueuedMessages();
     const queuedIds = new Set(queued.map(entry => entry.id));
     for (const id of queueRetryAfter.keys()) {
@@ -2214,8 +2217,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     return null;
   };
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
-    // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
-    if (holdAppCommandUntilReady(client, cmd.type, () => { void handleCommand(client, cmd); })) return;
+    const recovery = startup.hold(client, cmd);
+    if (recovery) await recovery;
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
     // Any command on a temporary app conversation keeps it from expiring.
     if (convId !== null && isAppConversation(convId)) touchAppConversation(convId);
@@ -5272,6 +5275,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   return Object.assign(handleCommand, {
     startScratchpads: () => scratchpads.start(),
     stop: async () => {
+      startup.stop();
       await shutdownAppConversations();
       stopAppApi();
       stopPresence();
@@ -5290,9 +5294,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     backgroundTaskComplete: enqueueBackgroundTaskCompletion,
     providerProxies,
     startQueueDelivery: () => {
-      markAppApiReady();
-      if (queueDeliveryReady) return;
-      queueDeliveryReady = true;
+      if (startup.recovered) return;
+      startup.open();
       scheduleQueuePump(0);
     },
   });

@@ -480,25 +480,31 @@ async function startDaemon(): Promise<void> {
   const progress = await subagentProgress;
   profileMark("subagent_progress_read", { count: progress.size });
   profileMark("message_queue_checked", { deduplicated: await queueChecked });
-  const requestedRestart = prepareRequestedRestartBoot();
-  const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit], progress));
-  if (recoveredStreams.length > 0) {
-    console.log(`  replay: scheduled ${recoveredStreams.length} interrupted conversation(s): ${recoveredStreams.join(", ")}`);
-    profileMark("interrupted_streams_recovered", { count: recoveredStreams.length });
-  }
-  const recoveredGoals = recoverActiveGoals(server, recoveredStreams);
-  if (recoveredGoals.length > 0) {
-    console.log(`  goals: scheduled ${recoveredGoals.length} active goal continuation(s): ${recoveredGoals.join(", ")}`);
-    profileMark("active_goals_recovered", { count: recoveredGoals.length });
-  }
-  if (requestedRestart) void finishRequestedRestartBoot(requestedRestart).catch(error => log("error", `requested-restart: the notice could not be queued: ${formatFatal(error)}`));
-  const pendingNotifications = deliverPendingSubagentNotifications(server);
-  if (pendingNotifications > 0) {
-    console.log(`  subagents: resumed delivery of ${pendingNotifications} parent notification(s)`);
-    profileMark("subagent_notifications_recovered", { count: pendingNotifications });
+  try {
+    const requestedRestart = prepareRequestedRestartBoot();
+    const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit], progress));
+    if (recoveredStreams.length > 0) {
+      console.log(`  replay: scheduled ${recoveredStreams.length} interrupted conversation(s): ${recoveredStreams.join(", ")}`);
+      profileMark("interrupted_streams_recovered", { count: recoveredStreams.length });
+    }
+    const recoveredGoals = recoverActiveGoals(server, recoveredStreams);
+    if (recoveredGoals.length > 0) {
+      console.log(`  goals: scheduled ${recoveredGoals.length} active goal continuation(s): ${recoveredGoals.join(", ")}`);
+      profileMark("active_goals_recovered", { count: recoveredGoals.length });
+    }
+    if (requestedRestart) void finishRequestedRestartBoot(requestedRestart).catch(error => log("error", `requested-restart: the notice could not be queued: ${formatFatal(error)}`));
+    const pendingNotifications = deliverPendingSubagentNotifications(server);
+    if (pendingNotifications > 0) {
+      console.log(`  subagents: resumed delivery of ${pendingNotifications} parent notification(s)`);
+      profileMark("subagent_notifications_recovered", { count: pendingNotifications });
+    }
+  } catch (err) {
+    // Prompts and queued messages wait for this: go on without what it did not reach.
+    log("error", `exocortexd: startup recovery failed: ${formatFatal(err)}`);
   }
   backgroundTaskRecovery.enableCompletionDelivery();
-  // Replays and adopted Claude Code turns now own their conversations.
+  // Replays and adopted Claude Code turns now own their conversations: queued
+  // messages and the prompts clients sent meanwhile come after them.
   commandHandler.startQueueDelivery();
   // Instructions saved mid-turn before the restart; streaming ones land when their turns end.
   convStore.applyAllPendingSystemInstructions();

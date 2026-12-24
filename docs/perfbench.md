@@ -20,7 +20,8 @@ runs side by side.
   `run-daemon.sh`; `MIMALLOC_PURGE_DELAY=100 run …` overrides one.
 - `restart` (needs `PROVIDER=claude`) restarts the daemon while 24 big chats are
   at work, as the live one does: how long it takes to cut off and save their
-  turns, to be gone, and to show the sidebar again.
+  turns, to be gone, and to show the sidebar again. It then sends prompts to six
+  of them, and fails if one takes the place of a turn that goes on.
 - `STALLS=1` also runs `scripts/dev/stall-watch.py`, which says what each freeze
   was made of (running, waiting for a CPU, blocked on disk); it works on any
   daemon or TUI PID. `PROF=1` writes a CPU profile (LABEL.prof.md). `KEEP=1`

@@ -1337,6 +1337,55 @@ describe("handler daemon-owned queue", () => {
     }
   });
 
+  test("what starts or changes a turn waits for startup recovery in the order it came; reads and sidebar edits do not", async () => {
+    const id = mkId("prompt-boot-hold"), other = mkId("prompt-boot-other"), free = mkId("prompt-boot-free");
+    for (const convId of [id, other, free]) create(convId, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    const sent: Array<Record<string, unknown>> = [];
+    const server = {
+      sendTo: mock((_client: unknown, event: Record<string, unknown>) => { sent.push(event); }), broadcast: mock(() => {}), sendToSubscribers: mock(() => {}),
+      sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
+    };
+    const start = () => createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+    const callsBefore = orchestrateSendMessage.mock.calls.length;
+    const prompts = () => orchestrateSendMessage.mock.calls.slice(callsBefore).map(call => (call as unknown as unknown[])[4]);
+    const client = { capabilities: new Set() } as never;
+    const send = (handle: ReturnType<typeof start>, convId: string, text: string) => handle(client, { type: "send_message", reqId: text, convId, text, startedAt: Date.now() });
+    try {
+      const handle = start();
+      const held = [
+        send(handle, id, "one"), handle(client, { type: "set_effort", reqId: "effort", convId: id, effort: "low" }), send(handle, id, "two"),
+        // Behind a prompt of its chat; the same command for a chat nothing waits on is stored at once.
+        handle(client, { type: "queue_message", reqId: "queued", convId: id, queueId: "boot-behind", text: "three", timing: "message-end" }),
+        handle(client, { type: "abort", reqId: "stop", convId: other }),
+      ];
+      await handle(client, { type: "queue_message", reqId: "free", convId: free, queueId: "boot-free", text: "free", timing: "message-end", source: "global-idle", waitTarget: { type: "delay", delayMs: 3_600_000, label: "1h" } });
+      await handle(client, { type: "list_conversations", reqId: "list" });
+      await handle(client, { type: "rename_conversation", reqId: "rename", convId: id, title: "Renamed" });
+      await Bun.sleep(5);
+      expect(getQueuedMessageById("boot-free")).toBeDefined();
+      expect(getQueuedMessageById("boot-behind")).toBeUndefined();
+      expect(sent.map(event => event.reqId).filter(Boolean)).toEqual(expect.arrayContaining(["free", "list", "rename"]));
+      expect(sent.some(event => ["effort", "queued", "stop"].includes(event.reqId as string))).toBe(false);
+      expect(prompts()).toEqual([]);
+
+      handle.startQueueDelivery();
+      await Promise.all(held);
+      expect(prompts().filter(text => text !== "three")).toEqual(["one", "two"]);
+      expect(sent.filter(event => ["effort", "queued", "stop"].includes(event.reqId as string)).map(event => event.reqId).sort()).toEqual(["effort", "queued", "stop"]);
+      await handle.stop();
+
+      // Stopped before recovery was done: the prompt goes the way of any that comes while stopping, instead of vanishing.
+      const stopped = start();
+      const late = send(stopped, id, "late");
+      await stopped.stop();
+      await late;
+      expect(prompts().at(-1)).toBe("late");
+    } finally {
+      removeQueuedMessageById("boot-behind");
+      removeQueuedMessageById("boot-free");
+    }
+  });
+
   test("holds a due timed /queue entry until its own conversation is idle", async () => {
     const id = mkId("queue-delay-busy");
     create(id, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);

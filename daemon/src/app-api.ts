@@ -719,34 +719,6 @@ export async function attachAppConversation(client: ConnectedClient, cmd: Attach
   });
 }
 
-// ── Startup: app commands wait for recovery ─────────────────────────
-
-let ready = true;
-const held: (() => void)[] = [];
-/** What an app client may send before startup recovery is done. */
-const BEFORE_READY = new Set(["client_capabilities", "ping", "app_tool_result"]);
-
-/**
- * An app client's command while the daemon is still starting (conversations
- * loading, interrupted turns not yet replayed) waits until it is done, so an
- * attach right after a restart sees the replayed turn running rather than a
- * conversation that seems idle or missing. True when held.
- */
-export function holdAppCommandUntilReady(client: ConnectedClient, type: string, run: () => void): boolean {
-  if (ready || !client.app || BEFORE_READY.has(type)) return false;
-  held.push(run);
-  return true;
-}
-
-/** Startup recovery is done: run what app clients sent meanwhile, in order. */
-export function markAppApiReady(): void {
-  if (ready) return;
-  ready = true;
-  const runs = held.splice(0);
-  if (runs.length > 0) log("info", `app-api: running ${runs.length} app command(s) held during startup`);
-  for (const run of runs) run();
-}
-
 // ── Ending ──────────────────────────────────────────────────────────
 
 export type AppConversationEndReason = "deleted" | "expired" | "owner_disconnected" | "run_finished";
@@ -1049,8 +1021,6 @@ export async function shutdownAppConversations(): Promise<void> {
 export function configureAppApi(target: DaemonServer, options: {
   ownerWaitMs?: number;
   sweepIntervalMs?: number | null;
-  /** App clients' commands wait for markAppApiReady (startup recovery). */
-  holdUntilReady?: boolean;
   /** Tests: the default reconnect grace. */
   reconnectGraceMs?: number;
 } = {}): () => void {
@@ -1064,8 +1034,6 @@ export function configureAppApi(target: DaemonServer, options: {
   awaits.clear();
   lastTurnBlocks.clear();
   graceOverrideMs = options.reconnectGraceMs ?? null;
-  ready = options.holdUntilReady !== true;
-  held.length = 0;
   const survives = readExocortexConfig().appApi?.ephemeralSurvivesRestart;
   setEphemeralConversationsSurviveRestart(survives !== false);
   // Test doubles of the server may lack these.
@@ -1105,8 +1073,6 @@ export function configureAppApi(target: DaemonServer, options: {
     stopRebaseListener = null;
     setConversationToolResolver(null);
     appToolBroker.configure(null);
-    ready = true;
-    held.length = 0;
     graceOverrideMs = null;
     server = null;
     // Kept for handOffAppConversations while a graceful restart's turns settle.

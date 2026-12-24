@@ -404,7 +404,7 @@ describe("graceful restarts", () => {
     handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
     const back = fakeClient();
     await asApp({ session: welcome.session, reconnectGraceMs: 60_000 }, back);
-    expect(await run(back, { type: "attach_app_conversation", reqId: "a", convId: ephemeral })).toEqual([]);
+    const attached = run(back, { type: "attach_app_conversation", reqId: "a", convId: ephemeral });
     await appApi.recoverAppConversations();
     expect(existsSync(file)).toBe(false);
     expect(registry.getAppRecord(ephemeral)).toMatchObject({ lifetime: "ephemeral", route: { credits: "never" } });
@@ -413,8 +413,9 @@ describe("graceful restarts", () => {
     expect(accountPool.getConversationAccount(ephemeral)).toEqual({ account: "max2", lastUsedAt: 1234 });
     expect(appApi.appConversationOwner(temporary)).toBe(back as never);
     expect(back.events).toContainEqual(expect.objectContaining({ type: "turn_result", convId: temporary, turnId: "8888" }));
+    expect(back.events.some(event => event.type === "app_conversation_attached")).toBe(false);
     handle.startQueueDelivery();
-    await until(() => back.events.some(event => event.type === "app_conversation_attached"));
+    await attached;
     expect(back.events.at(-1)).toMatchObject({ type: "app_conversation_attached", reqId: "a", convId: ephemeral });
   });
 

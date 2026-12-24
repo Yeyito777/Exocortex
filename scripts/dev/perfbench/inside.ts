@@ -407,6 +407,12 @@ if (want("restart") && claude) {
   await stall("restart", async () => put("restart · winding down ms", [(await c.ask({ type: "prepare_shutdown", mode: "restart", interruptForReplay: true }, "shutdown_prepared")).ms]));
   await stopDaemon(); put("restart · old daemon gone ms", [performance.now() - t]);
   starts.push(await startDaemon()); put("restart · sidebar back ms", [performance.now() - t]);
+  // Prompts to chats whose turns go on: each is told so, and no turn is lost to it.
+  const early = await Client.open();
+  const verdicts = await Promise.all(working.slice(0, 6).map(async convId => { const sent = performance.now(); const said = await early.ask({ type: "send_message", convId, text: "early prompt", startedAt: Date.now(), acceptAck: true }).then(() => "accepted", error => String(error)); return { said, ms: performance.now() - sent }; }));
+  put("restart · prompt answered ms", verdicts.map(verdict => verdict.ms));
+  const taken = verdicts.filter(({ said }) => !said.includes("Already streaming")).length + readFileSync(join(runtimeDir(), "exocortex.log"), "utf8").split("stopping a Claude Code process left for").length - 1;
+  if (taken) throw new Error(`${taken} prompts sent at the start took the place of a running turn`);
   rounds = 8;
 }
 if (want("start")) {
