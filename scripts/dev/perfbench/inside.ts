@@ -173,18 +173,19 @@ if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]
     put(`open ${kind} · ${pass}, with older page ms`, back);
   }
 }
+/** The database's pages are not in memory: the usual case on one many times larger. */
+const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
+const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
+const forget = () => symbols.posix_fadvise(file, 0, 0, DONTNEED);
 if (want("cold")) {
-  // The chat's pages are not in memory: the usual case on a database many times larger.
-  const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
-  const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
   const t: number[] = [], back: number[] = [];
   await stall("open cold", async () => {
     for (let pass = 0; pass < 3; pass++) for (const convId of [...big, ...typical.slice(0, 15)]) {
-      symbols.posix_fadvise(file, 0, 0, DONTNEED);
+      forget();
       const { ms, event } = await client.ask({ type: "load_conversation", convId, turns: 15, viewport }, "conversation_loaded");
       t.push(ms);
       if (event.hasOlderHistory) {
-        symbols.posix_fadvise(file, 0, 0, DONTNEED);
+        forget();
         back.push((await client.ask({ type: "load_conversation_history", convId, requestSource: "viewport", turns: 15, folded: true, viewport, beforeEntryIndex: event.historyStartIndex, beforeBlockIndex: event.historyStartBlockIndex ?? 0 }, "conversation_history_loaded")).ms);
       }
       client.send({ type: "unsubscribe", convId });
@@ -243,6 +244,17 @@ if (want("move")) {
   put("move in the sidebar · shown ms", t); put("move in the sidebar · main-thread CPU ms each", [(cpu(main) - c0) / t.length]);
   put("move in the sidebar · KB to each waiting program", [received / 1024 / programs.length / t.length]);
   for (const program of programs) program.socket.destroy();
+}
+if (want("queue")) {
+  const t: number[] = [];
+  await stall("queue into a cold chat", async () => {
+    for (const convId of [...typical, ...big]) {
+      forget();
+      const queueId = `bench-${seq++}`;
+      t.push((await client.ask({ type: "queue_message", convId, queueId, createdAt: Date.now(), text: "bench", timing: "message-end", source: "global-idle", waitTarget: { type: "delay", delayMs: 3_600_000, label: "1h" } }, "ack")).ms);
+    }
+  });
+  put("queue into a cold chat · ms", t);
 }
 const turn = async (c: Client, convId: string) => {
   const delta: number[] = [];
