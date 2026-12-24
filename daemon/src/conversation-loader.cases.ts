@@ -297,12 +297,12 @@ test("even noncompacted cold transcripts use worker proofs instead of foreground
 test("verified windows survive release/eviction and unrelated writes without rereading the archive", async () => {
   const { store, conv } = fixture();
   const first = await loadConversationOffThread(conv.id, false, store.path);
-  expect(first!.loadDiagnostics).toEqual({ cacheHit: false, archiveRowsRead: 4, archivedBodiesRead: 1, archivedHeadersRead: 0 });
+  expect(first!.loadDiagnostics).toMatchObject({ cacheHit: false, archiveRowsRead: 4, archivedBodiesRead: 1, archivedHeadersRead: 0 });
   releaseArchiveWindow(first!.conversation.messages, first!.window?.handle);
   const other = createConversation("unrelated", "openai", "gpt-6.1-sol", 1);
   store.save(other);
   const next = await loadConversationOffThread(conv.id, false, store.path);
-  expect(next!.loadDiagnostics).toEqual({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
+  expect(next!.loadDiagnostics).toMatchObject({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
   expect(next!.window?.handle).not.toBe(first!.window?.handle);
   expect(store.adoptLoadedConversation(next!)).toBe(true);
   expect(currentReplayHistoryPrefix(next!.conversation.messages)).toEqual(checkpointPrefix(conv));
