@@ -11,14 +11,14 @@
  */
 
 import { runCommand } from "./commands";
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync } from "node:fs";
-import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { closeSync, createReadStream, existsSync, openSync, readSync, statSync } from "node:fs";
+import { copyFile, mkdir, rename, rm } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { audioWaveform } from "./audio-waveform";
 import type { AudioMediaType, ImageRef, VideoMediaType, VideoRef } from "./messages";
 import { refuseLiveDatabase } from "./live-database";
-import { attachmentsDir, putImageBytes, runMagick, sniffImage, storeImageFile, storedVideoPath } from "./attachments";
+import { attachmentsDir, runMagick, sniffImage, storeImageBytes, storeImageFile, storedVideoPath } from "./attachments";
 
 /** Largest video the attach tool copies. */
 export const MAX_ATTACH_VIDEO_BYTES = 1024 * 1024 * 1024;
@@ -228,16 +228,16 @@ async function hashFile(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
-function copyIntoStore(source: string, id: string, mediaType: VideoRef["mediaType"]): string {
+async function copyIntoStore(source: string, id: string, mediaType: VideoRef["mediaType"]): Promise<string> {
   const path = storedVideoPath(id, mediaType);
   if (existsSync(path)) return path;
-  mkdirSync(attachmentsDir(), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  await mkdir(attachmentsDir(), { recursive: true, mode: 0o700 });
+  const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    copyFileSync(source, temp);
-    renameSync(temp, path);
+    await copyFile(source, temp);
+    await rename(temp, path);
   } catch (error) {
-    try { unlinkSync(temp); } catch { /* never written */ }
+    await rm(temp, { force: true });
     throw error;
   }
   return path;
@@ -267,12 +267,12 @@ async function storePlayable(path: string, container: VideoRef["mediaType"]): Pr
   }
   const probed = visual || !audio ? parseProbe(probe) : null;
   const id = await hashFile(path);
-  const stored = copyIntoStore(path, id, mediaType);
+  const stored = await copyIntoStore(path, id, mediaType);
   const waveform = !probed ? await audioWaveform(stored) : null;
   const poster = waveform?.poster ?? await posterFrame(stored, probed?.durationMs, mediaType === "image/gif");
   const sniffed = sniffImage(poster);
   if (!sniffed) throw new Error("creating the attachment preview failed");
-  const posterId = putImageBytes(poster, sniffed.mediaType);
+  const posterId = await storeImageBytes(poster, sniffed.mediaType);
   const video: VideoRef = { id, mediaType, sizeBytes: stat.size, path: stored, ...(probed ?? {
     width: sniffed.width, height: sniffed.height, hasAudio: true, codec: audio?.codec_name, durationMs: waveform?.durationMs,
   }) };

@@ -6,6 +6,7 @@
  * Relative paths resolve from the trusted execution-context cwd.
  */
 
+import { mkdir, writeFile } from "fs/promises";
 import { dirname, isAbsolute, resolve } from "path";
 import { refuseLiveDatabase } from "../live-database";
 import type { Tool, ToolExecutionContext, ToolResult, ToolSummary } from "./types";
@@ -33,11 +34,11 @@ async function executeWrite(input: Record<string, unknown>, context?: ToolExecut
     // Create parent directories if needed
     const dir = dirname(filePath);
     if (dir && dir !== filePath) {
-      const { mkdirSync } = await import("fs");
-      try { mkdirSync(dir, { recursive: true }); } catch { /* directory may already exist */ }
+      try { await mkdir(dir, { recursive: true }); } catch { /* directory may already exist */ }
     }
 
-    await Bun.write(filePath, content);
+    // Not Bun.write: it writes a small file on the calling thread, which may wait for the disk.
+    await writeFile(filePath, content);
 
     const lines = content.split("\n").length;
     const bytes = Buffer.byteLength(content, "utf-8");
