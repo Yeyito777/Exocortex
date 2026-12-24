@@ -111,3 +111,24 @@ test("stays ahead of a reader, starts over with another, and leaves this process
   } finally { RowPages.prototype.ask = ask; }
   expect(heldLocks([path])).toHaveLength(1);
 }));
+
+test("stays ahead of a page that goes back through the display", () => withDatabase((db, path) => {
+  db.run("CREATE TABLE display_entries (id TEXT, pinned INTEGER, entry_index INTEGER, body TEXT, PRIMARY KEY (id, pinned, entry_index)) WITHOUT ROWID");
+  const ahead = new ChatReadAhead(db, path), asked: string[] = [];
+  const ask = RowPages.prototype.ask;
+  RowPages.prototype.ask = function (_root, from, to) { asked.push(`${from.join(" ")}-${to[2]}`); return 0; };
+  const read = (from: number, to: number) => { for (let index = from; index >= to; index--) ahead.entry(index); return asked.splice(0); };
+  try {
+    ahead.entriesBack("chat", 299);
+    expect(asked.splice(0)).toEqual(["chat 0 268-299"]);
+    expect(read(299, 284)).toEqual([]);
+    expect(read(283, 236)).toEqual(["chat 0 204-267"]);
+    expect(read(235, 200)).toEqual(["chat 0 76-203"]);
+    expect(read(199, 0)).toEqual(["chat 0 0-75"]);
+    // A page of another chat, and one that ends before the first entry.
+    ahead.entriesBack("z", 3);
+    expect(asked.splice(0)).toEqual(["z 0 0-3"]);
+    ahead.entriesBack("z", -1);
+    expect(read(3, 0)).toEqual([]);
+  } finally { RowPages.prototype.ask = ask; }
+}));
