@@ -1,0 +1,113 @@
+import { Database } from "bun:sqlite";
+import { expect, test as anyTest } from "bun:test";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ChatReadAhead, RowPages, type FilePages } from "./chat-read-ahead";
+import { heldLocks } from "./held-locks-test-helper";
+
+const test = anyTest.skipIf(process.platform !== "linux");
+const SIZE = 1024;
+/** Every width SQLite stores a whole number in. */
+const WIDE = [40_000, 70_000, 9_000_000, 3_000_000_000, 2 ** 40, 2 ** 50];
+
+function withDatabase(run: (db: Database, path: string, dir: string) => void): void {
+  const dir = mkdtempSync(join(tmpdir(), "exo-chat-ahead-")), path = join(dir, "store.sqlite3");
+  try {
+    using db = new Database(path);
+    db.run(`PRAGMA page_size=${SIZE}`);
+    db.run("PRAGMA journal_mode=WAL");
+    for (const table of ["messages", "message_integrity", "message_blobs"]) {
+      db.run(`CREATE TABLE ${table} (id TEXT, sequence INTEGER, body TEXT, PRIMARY KEY (id, sequence)) WITHOUT ROWID`);
+    }
+    run(db, path, dir);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+/** Rows of several chats that grew side by side, some of them long. */
+function fill(db: Database): void {
+  db.transaction(() => {
+    for (const sequence of [...Array(1_500).keys(), ...WIDE]) for (const id of ["a", "chat", "chat-2", "z"]) {
+      db.run("INSERT INTO messages VALUES (?, ?, ?)", [id, sequence, `<${id} ${sequence}>`.repeat(sequence % 7 === 0 ? 700 : 10)]);
+    }
+  })();
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+}
+const rootOf = (db: Database) => db.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name='messages'").get()!.rootpage;
+
+function recorded(bytes: Buffer): { file: FilePages; pages: Set<number> } {
+  const pages = new Set<number>();
+  return { pages, file: {
+    read: (page, into) => page > 0 && page * SIZE <= bytes.length && bytes.copy(into, 0, (page - 1) * SIZE, page * SIZE) === SIZE,
+    ask: (page, count) => { for (let i = 0; i < count; i++) pages.add(page + i); },
+  } };
+}
+
+test("the pages asked for are all that a range is read from, and few others", () => withDatabase((db, path, dir) => {
+  fill(db);
+  const root = rootOf(db), bytes = readFileSync(path), copy = join(dir, "copy.sqlite3");
+  const all = db.query<{ pageno: number; path: string; pagetype: string }, []>("SELECT pageno, path, pagetype FROM dbstat WHERE name='messages' ORDER BY path").all();
+  const of = "FROM messages WHERE id=? AND sequence BETWEEN ? AND ? ORDER BY sequence";
+  for (const [id, from, to] of [["chat", 0, 2 ** 50], ["chat", 300, 420], ["chat", 1_499, 2 ** 40], ["chat", 9_000_000, 9_000_000], ["a", 0, 0], ["z", 1_000, 2 ** 52]] as const) {
+    const { file, pages } = recorded(bytes);
+    expect(new RowPages(file, SIZE).ask(root, [id, from], [id, to])).toBe(pages.size);
+    // The rest of each long row of the range, taken to follow its first page (it nearly always does).
+    const rest = new Set<number>();
+    for (const { pageno, path } of all.filter(page => page.path.endsWith("+000000"))) {
+      const text = bytes.toString("latin1", (pageno - 1) * SIZE + 4, pageno * SIZE); // After the next page's number.
+      const [, owner, sequence] = /<([\w-]+) (\d+)>/.exec(text)!;
+      if (owner !== id || +sequence! < from || +sequence! > to) continue;
+      const count = all.filter(page => page.path.startsWith(path.slice(0, -6)) && page.pagetype === "overflow").length;
+      for (let i = 0; i < count; i++) rest.add(pageno + i);
+    }
+    const tree = new Set(all.filter(page => page.pagetype !== "overflow").map(page => page.pageno));
+    expect([...pages].filter(page => !tree.has(page) || rest.has(page)).sort()).toEqual([...rest].sort());
+    // A copy without the others that hold rows. (Of long ones SQLite also reads those it passes on its way.)
+    const others = [...tree].filter(page => page !== root && !pages.has(page));
+    copyFileSync(path, copy);
+    const left = Buffer.from(bytes);
+    for (const page of others) left.fill(0, (page - 1) * SIZE, page * SIZE);
+    writeFileSync(copy, left);
+    using reader = new Database(copy, { readonly: true });
+    const rows = db.query<{ body: string }, [string, number, number]>(`SELECT * ${of}`).all(id, from, to);
+    expect(rows.length).toBeGreaterThan(0);
+    expect(reader.query(`SELECT * ${of}`).all(id, from, to)).toEqual(rows);
+    // What the rows fill, half of it again, and the way down on both sides.
+    expect(pages.size).toBeLessThan(rows.reduce((sum, row) => sum + row.body.length + 40, 0) / SIZE * 1.5 + 12);
+  }
+  const { file, pages } = recorded(bytes);
+  new RowPages(file, SIZE).ask(root, ["missing", 0], ["missing", 9]);
+  expect(pages.size).toBeLessThan(6);
+}));
+
+test("pages that hold something else by now do no harm", () => {
+  let seed = 1;
+  const random = () => (seed = seed * 48_271 % 2_147_483_647);
+  for (let round = 0; round < 300; round++) {
+    const bytes = Buffer.from(Array.from({ length: 16 * SIZE }, random));
+    // Pages that claim to be of an index, with few enough entries to be looked at.
+    for (let page = 0; page < 16; page++) { bytes[page * SIZE] = random() % 2 ? 0x02 : 0x0a; bytes.writeUInt16BE(random() % 8, page * SIZE + 3); bytes.writeUInt32BE(random() % 20, page * SIZE + 8); }
+    new RowPages(recorded(bytes).file, SIZE).ask(1, ["chat", 0], ["chat", 2 ** 50]);
+  }
+});
+
+test("stays ahead of a reader, starts over with another, and leaves this process its locks", () => withDatabase((db, path) => {
+  fill(db);
+  const ahead = new ChatReadAhead(db, path), asked: string[] = [];
+  const ask = RowPages.prototype.ask;
+  RowPages.prototype.ask = function (root, from, to) { if (root === rootOf(db)) asked.push(`${from.join(" ")}-${to[1]}`); return ask.call(this, root, from, to); };
+  try {
+    ahead.messages("chat", 0, 128, 1_500);
+    expect(asked.splice(0)).toEqual(["chat 0-511", "chat 512-1023"]);
+    ahead.messages("chat", 128, 256, 1_500);
+    expect(asked).toEqual([]);
+    ahead.messages("chat", 256, 640, 1_500);
+    expect(asked.splice(0)).toEqual(["chat 1024-1499"]);
+    ahead.messages("chat", 640, 1_500, 1_500);
+    expect(asked).toEqual([]);
+    ahead.messages("z", 1_400, 1_500, 1_500);
+    ahead.messages("chat", 1_400, 1_500, 1_500);
+    expect(asked).toEqual(["z 1400-1499", "chat 1400-1499"]);
+  } finally { RowPages.prototype.ask = ask; }
+  expect(heldLocks([path])).toHaveLength(1);
+}));

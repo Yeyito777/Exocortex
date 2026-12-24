@@ -1,4 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { ChatReadAhead } from "./chat-read-ahead";
 import { applyGoalStatus, normalizeConversationGoal } from "@exocortex/shared/goals";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -132,6 +133,8 @@ export interface SqliteConversationStoreOptions {
   path?: string;
   autoImportLegacy?: boolean;
   readonly?: boolean;
+  /** Have the system read a chat's rows ahead of a load (chat-read-ahead.ts). */
+  readAhead?: boolean;
   /** Test-only schema checkpoint builder. Production always migrates to the latest version. */
   targetSchemaVersion?: number;
   /** Test-only crash/fault boundary hook; throwing rolls back the active transaction. */
@@ -458,6 +461,8 @@ export class SqliteConversationStore implements ConversationRepository {
   private verifiedRuntimeSchema: number | null = null;
   private readonly openFileIdentity: string;
 
+  private readonly ahead?: ChatReadAhead;
+
   constructor(options: SqliteConversationStoreOptions = {}) {
     this.path = resolve(options.path ?? sqliteConversationStorePath());
     this.readOnly = options.readonly ?? false;
@@ -471,6 +476,7 @@ export class SqliteConversationStore implements ConversationRepository {
         try { chmodSync(this.path, 0o600); } catch { /* best effort, especially on Windows */ }
       }
       this.configure();
+      if (options.readAhead) this.ahead = new ChatReadAhead(this.db, this.path);
       if (!this.readOnly) this.migrate(options.targetSchemaVersion ?? SCHEMA_VERSION);
       else if (this.db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations").get()?.version !== SCHEMA_VERSION) {
         throw new Error("Archive loader requires the current SQLite schema");
@@ -1827,6 +1833,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (full) {
         for (let start = 0; start < floor; start += 128) {
           const end = Math.min(start + 128, floor);
+          this.ahead?.messages(id, start, end, row.stored_message_count);
           for (const message of this.verifiedMessages(id, Array.from({ length: end - start }, (_, i) => start + i)).values()) {
             messages.push(message);
             count += Number(isReplayHistoryMessage(message));
@@ -1846,6 +1853,7 @@ export class SqliteConversationStore implements ConversationRepository {
       let tailRows = 0;
       for (let start = floor; start < row.stored_message_count; start += 128) {
         const end = Math.min(start + 128, row.stored_message_count);
+        this.ahead?.messages(id, start, end, row.stored_message_count);
         const verified = this.verifiedMessages(id, Array.from({ length: end - start }, (_, index) => start + index));
         for (const message of verified.values()) {
           if (isReplayHistoryMessage(message)) {
@@ -1975,6 +1983,7 @@ export class SqliteConversationStore implements ConversationRepository {
       hashes.set(0, hash.copy().digest("hex").slice(0, 24));
       for (let start = 0; start < row.stored_message_count; start += 128) {
         const end = Math.min(row.stored_message_count, start + 128);
+        this.ahead?.messages(id, start, end, row.stored_message_count);
         const rows = this.db.query<MessageRow, [string, number, number]>(`
           SELECT m.*, i.envelope_hash FROM messages m LEFT JOIN message_integrity i
           ON i.conversation_id=m.conversation_id AND i.sequence=m.sequence
