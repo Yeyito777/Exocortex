@@ -63,11 +63,11 @@ describe("appWorkingDirectoryGone", () => {
   beforeEach(() => setAppRegistryPathForTests(join(scratch, "app-conversations.json")));
   afterEach(() => { resetAppRegistryForTests(); setAppRegistryPathForTests(null); });
 
-  test("true only for an app conversation whose own cwd has been removed", () => {
+  test("true only for an app conversation whose own cwd has been removed", async () => {
     const job = join(scratch, "job");
     mkdirSync(job);
-    registerAppConversation({ ...base, convId: "1796544288894-j7vg4h", cwd: job });
-    registerAppConversation({ ...base, convId: "1796544288894-nocwd1" });
+    await registerAppConversation({ ...base, convId: "1796544288894-j7vg4h", cwd: job });
+    await registerAppConversation({ ...base, convId: "1796544288894-nocwd1" });
     expect(appWorkingDirectoryGone("1796544288894-j7vg4h")).toBe(false);
     rmSync(job, { recursive: true });
     expect(appWorkingDirectoryGone("1796544288894-j7vg4h")).toBe(true);

@@ -127,7 +127,7 @@ describe("restart recovery file", () => {
     expect(orchestrateGoalCycle).not.toHaveBeenCalled();
   });
 
-  test("an app conversation whose app removed its working directory is not replayed", () => {
+  test("an app conversation whose app removed its working directory is not replayed", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "exo-rr-app-"));
     setAppRegistryPathForTests(join(scratch, "app-conversations.json"));
     try {
@@ -135,8 +135,8 @@ describe("restart recovery file", () => {
       const liveJobConvId = makeConversation("live-job");
       const base = { app: "t", lifetime: "saved" as const, createdAt: 1, lastActivityAt: 1, system: { text: "", base: "none" as never }, builtin: [] as string[], appTools: [] };
       mkdirSync(join(scratch, "live"));
-      registerAppConversation({ ...base, convId: jobConvId, cwd: join(scratch, "removed") });
-      registerAppConversation({ ...base, convId: liveJobConvId, cwd: join(scratch, "live") });
+      await registerAppConversation({ ...base, convId: jobConvId, cwd: join(scratch, "removed") });
+      await registerAppConversation({ ...base, convId: liveJobConvId, cwd: join(scratch, "live") });
       writeInterruptedStreamIds([jobConvId, liveJobConvId]);
 
       expect(recoverInterruptedStreams(makeServer())).toEqual([liveJobConvId]);

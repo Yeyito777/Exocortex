@@ -105,7 +105,9 @@ bars or other conversations' events. `ping` answers only `pong`.
 - What makes a conversation an app's (app, lifetime, system prompt, tools,
   cwd, last turn result) is kept for saved and temporary ones in
   `app-conversations.json` beside the conversation store, so ordinary
-  conversations are stored exactly as before.
+  conversations are stored exactly as before. A system prompt or tool list
+  that several conversations share is in it once. A conversation is created
+  only once its record is stored.
 
 ## System prompt
 
