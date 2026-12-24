@@ -155,6 +155,13 @@ as `.js`, while source installations use `.ts`.
 - Production rejects synchronous cold SQLite `get` calls. Turn admission owns
   asynchronous loading, reserves a handoff first, and verifies its exact token
   again after awaits. Stop acknowledges without waiting for the worker.
+- Whether an old prompt is in a chat (`askOffThread`) is read in a loader worker:
+  its rows come from disk one by one, a second or more on a busy machine. A
+  queued message sent again after a restart is looked up this way, with the
+  chat's later commands waiting behind it; for one written since the start the
+  daemon remembers what it delivered (`queuedMessageDelivered`) and reads
+  nothing. At the start, how far each running subagent had come is read while
+  the running Claude Code processes are adopted, before turns are replayed.
 - Everything else on the way to a turn stays off the synchronous path too: a
   subagent's admission loads the conversations above it for its client notice
   (one that cannot load only ends that walk), and a deferred Chrono sleep loads

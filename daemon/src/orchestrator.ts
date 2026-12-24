@@ -880,7 +880,7 @@ async function orchestrateAdmittedAssistantTurn(
   // compaction. A daemon crash before the first streamed block cannot lose it.
   // The transcript now durably records this queue identity. Removing the queue
   // only after that flush closes the message-loss window on daemon crashes.
-  if (options.queueEntryId) convStore.removeQueuedMessageById(options.queueEntryId);
+  if (options.queueEntryId) convStore.removeDeliveredMessages([options.queueEntryId]);
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
 
   if (blockedByKey && acceptedUserMessage) {
@@ -2099,7 +2099,7 @@ async function orchestrateAdmittedAssistantTurn(
         convStore.noteOwnerTurnInChain(convId);
         getSubagentNotificationRuntime(server)?.trackOwnerTurn?.(convId, latestHuman.metadata?.startedAt ?? Date.now());
       }
-      convStore.removeQueuedMessagesById(drained.map(message => message.id));
+      convStore.removeDeliveredMessages(drained.map(message => message.id));
       for (const qm of drained) {
         if (qm.subagentNotificationId) acknowledgeSubagentNotification(qm.subagentNotificationId);
       }
