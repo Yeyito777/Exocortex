@@ -1016,6 +1016,12 @@ export async function askOffThread<Q extends keyof typeof inMemory>(question: Q,
   }
   return (persistence[question] as (...args: unknown[]) => Answer)(...args);
 }
+/** A pasted image's base64 as its chat's stored rows have it, looked for in a worker: that reads all of the chat's images. */
+export async function findStoredImage(id: string, imageId: string): Promise<string | null> {
+  if (!storedInSqlite(id)) return null;
+  await persistence.saved(id).catch(() => {});
+  return askStoreOffThread("findImage", [id, imageId]);
+}
 /** Whether a queue entry's prompt is in its chat, by this daemon or an earlier one. The caller waited: look again at what it relies on. */
 export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt: number | undefined): Promise<boolean> {
   const known = messageQueue.queuedMessageDelivered(queueEntryId, createdAt);
