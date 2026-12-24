@@ -1723,8 +1723,9 @@ export class SqliteConversationStore implements ConversationRepository {
     `).get(id, limit) != null;
   }
 
+  /** Asks for the role first, so that it need not read a chat's long rows to their end. */
   private assertNoMissingCheckpoint(id: string): void {
-    if (this.db.query(`SELECT 1 FROM messages WHERE conversation_id=?
+    if (this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND role='system'
         AND json_valid(metadata_json) AND json_extract(metadata_json,'$.kind')='context_compaction_finished' LIMIT 1`).get(id)) {
       throw new ConversationIntegrityError("Compaction checkpoint is missing");
     }
@@ -1808,7 +1809,6 @@ export class SqliteConversationStore implements ConversationRepository {
   /** Cooperative worker read; the snapshot remains pinned across batch yields. */
   *readRuntimeWindow(id: string, handle: string, full = false, includeDeleted = false): Generator<void, RuntimeWindowRead | null> {
     if (!this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(id)) {
-      if (!full) this.assertNoMissingCheckpoint(id);
       return yield* this.readFullRuntimeWindow(id, handle, full);
     }
     this.db.exec("BEGIN");
@@ -1964,12 +1964,6 @@ export class SqliteConversationStore implements ConversationRepository {
             ORDER BY sequence DESC LIMIT 1
           `).get(id, boundary)?.sequence ?? 0;
         }
-      } else {
-        const lostCheckpoint = this.db.query<{ sequence: number }, [string]>(`
-          SELECT sequence FROM messages WHERE conversation_id=?
-          AND json_extract(metadata_json, '$.kind')='context_compaction_finished' LIMIT 1
-        `).get(id);
-        if (lostCheckpoint) prefixSequence = row.stored_message_count;
       }
       const messages: StoredMessage[] = [];
       const archivedTitleContext: string[] = [];
@@ -2009,6 +2003,9 @@ export class SqliteConversationStore implements ConversationRepository {
                   && Number.isSafeInteger(active?.transcriptHistoryCount) && historyCount < active!.transcriptHistoryCount,
                 normalize) : null;
           const message = archived?.message ?? this.verifyMessage(messageRow, messageBlobs);
+          if (!full && !active && message.metadata?.kind === CONTEXT_COMPACTION_FINISHED_KIND) {
+            throw new ConversationIntegrityError("Compaction checkpoint is missing");
+          }
           if (sequence === prefixSequence) {
             baseHash = hash.copy();
             prefixHistoryCount = historyCount;
@@ -2319,10 +2316,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const active = this.db.query("SELECT 1 FROM active_contexts WHERE conversation_id=?").get(sourceId);
     const compacted = active ? this.loadRuntimeWindow(sourceId, `clone:${target.id}`)?.result : null;
     if (active && !compacted) throw new ConversationIntegrityError("Clone source checkpoint is missing");
-    if (!active && this.db.query(`SELECT 1 FROM messages WHERE conversation_id=?
-        AND json_valid(metadata_json) AND json_extract(metadata_json,'$.kind')='context_compaction_finished' LIMIT 1`).get(sourceId)) {
-      throw new ConversationIntegrityError("Compaction checkpoint is missing");
-    }
+    if (!active) this.assertNoMissingCheckpoint(sourceId);
     if (compacted?.window) adoptArchiveWindow(compacted.conversation.messages, compacted.window, compacted.hashes);
     const boundedClone = compacted ? clonedConversationValue(compacted.conversation, target) : null;
     if (boundedClone?.activeContext) {
