@@ -35,8 +35,10 @@ import { externalIntegrationsByConversation, getConversationExternalIntegrations
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
+import type { StoreQuestion } from "./conversation-load-protocol";
+import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
-import { loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
+import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
@@ -67,7 +69,7 @@ export {
   getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById,
-  removeQueuedMessagesById, updateQueuedMessage, moveQueuedMessage,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -898,12 +900,55 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   return result.conversation;
 }
 
+/** What a conversation in memory says of these; undefined where only the store knows. */
+const inMemory = {
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean | undefined {
+    const cached = conversations.get(id);
+    if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
+    return cached && !archiveWindow(cached.messages)?.sparse ? false : undefined;
+  },
+  hasUserTask(id: string, startedAt: number, task: string): boolean | undefined {
+    return conversations.get(id)?.messages.some(message => !isArchivedMessage(message) && message.role === "user"
+      && message.metadata?.system !== true && message.metadata?.startedAt === startedAt
+      && (typeof message.content === "string" ? message.content === task
+        : message.content.some(block => block.type === "text" && block.text === task))) || undefined;
+  },
+  completedTaskText(id: string, startedAt: number): string[] | null | undefined {
+    const messages = conversations.get(id)?.messages;
+    const index = messages?.findLastIndex(message => message.role === "assistant"
+      && message.metadata?.startedAt === startedAt && message.metadata.endedAt != null) ?? -1;
+    if (!messages || index < 0 || isArchivedMessage(messages[index])) return undefined;
+    if (messages.slice(index + 1).some(message => message.role === "system"
+      && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
+    const content = messages[index].content;
+    return typeof content === "string" ? (content ? [content] : [])
+      : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
+  },
+};
 /** Whether a prompt with this metadata is stored. Give `since` where it is known: without it every prompt is read. */
 export function hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean {
-  const cached = conversations.get(id);
-  if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
-  if (cached && !archiveWindow(cached.messages)?.sparse) return false;
-  return persistence.hasMessageMetadata(id, fields, search);
+  return inMemory.hasMessageMetadata(id, fields, search) ?? persistence.hasMessageMetadata(id, fields, search);
+}
+export function hasUserTask(id: string, startedAt: number, task: string): boolean {
+  return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
+}
+export function completedTaskText(id: string, startedAt: number): string[] | null {
+  const known = inMemory.completedTaskText(id, startedAt);
+  return known === undefined ? persistence.completedTaskText(id, startedAt) : known;
+}
+/**
+ * One of the three above, with what only the store knows read in a worker: the
+ * prompts of a chat not used lately come from disk. It does not see saves under way.
+ */
+export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
+  type Answer = ReturnType<SqliteConversationStore[Q]>;
+  const known = (inMemory[question] as (...args: unknown[]) => Answer | undefined)(...args);
+  if (known !== undefined) return known;
+  if (storedInSqlite(args[0])) {
+    try { return await askStoreOffThread(question, args); }
+    catch (error) { log("warn", `conversations: ${question} is read on the main thread: ${error instanceof Error ? error.message : error}`); }
+  }
+  return (persistence[question] as (...args: unknown[]) => Answer)(...args);
 }
 export function getPolicyMetadata(id: string) {
   return conversations.get(id) ?? persistence.policyMetadata(id);
@@ -920,28 +965,6 @@ export function hasToolBlock(id: string, type: "tool_use" | "tool_result", toolI
       : block.type === type && block.tool_use_id === toolId))) return true;
   return persistence.hasToolBlock(id, type, toolId, name);
 }
-export function hasUserTask(id: string, startedAt: number, task: string): boolean {
-  const cached = conversations.get(id);
-  if (cached?.messages.some(message => !isArchivedMessage(message) && message.role === "user"
-    && message.metadata?.system !== true && message.metadata?.startedAt === startedAt
-    && (typeof message.content === "string" ? message.content === task
-      : message.content.some(block => block.type === "text" && block.text === task)))) return true;
-  return persistence.hasUserTask(id, startedAt, task);
-}
-export function completedTaskText(id: string, startedAt: number): string[] | null {
-  const messages = conversations.get(id)?.messages;
-  const index = messages?.findLastIndex(message => message.role === "assistant"
-    && message.metadata?.startedAt === startedAt && message.metadata.endedAt != null) ?? -1;
-  if (messages && index >= 0 && !isArchivedMessage(messages[index])) {
-    if (messages.slice(index + 1).some(message => message.role === "system"
-      && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-    const content = messages[index].content;
-    return typeof content === "string" ? (content ? [content] : [])
-      : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
-  }
-  return persistence.completedTaskText(id, startedAt);
-}
-
 /** Check indexed existence without parsing and retaining the canonical transcript. */
 export function hasConversation(id: string): boolean {
   return summaries.has(id) || conversations.has(id);

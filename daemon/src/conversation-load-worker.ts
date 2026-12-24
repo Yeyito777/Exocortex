@@ -8,7 +8,7 @@ import { isReplayHistoryMessage, type StoredMessage } from "./messages";
 import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
 import { checkpointTailHasher, type ReplayHash } from "./checkpoint-tail-integrity";
 
-/** One connection per path for hashes and instructions, which never wait for a job. */
+/** One connection per path for hashes, instructions and questions, which never wait for a job. */
 const urgentStores = new Map<string, SqliteConversationStore>();
 /** A job reads one snapshot across its turns, so each has a connection of its own; two are kept for the next. */
 const idleStores: SqliteConversationStore[] = [];
@@ -224,6 +224,11 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
   }
   if (request.type === "instructions") {
     try { send({ requestId: request.requestId, instructions: urgentStore(request.path).loadSystemInstructions(request.id) }); }
+    catch (error) { fail(request.requestId, error); }
+    return;
+  }
+  if (request.type === "ask") {
+    try { send({ requestId: request.requestId, answer: (urgentStore(request.path)[request.question] as (...args: unknown[]) => unknown)(...request.args) }); }
     catch (error) { fail(request.requestId, error); }
     return;
   }

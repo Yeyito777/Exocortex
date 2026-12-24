@@ -2171,6 +2171,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   ]);
   /** A turn that is storing this entry has taken it, and removes it from the queue once it has. One just added may still be on its way in. */
   const queueEntryTaken = async (queueId: string | undefined) => {
+    const joining = queueId && joiningQueue.get(queueId);
+    if (joining) await startingConversationCommands.get(joining);
     const arriving = queueId && convStore.queuedMessageSettled(queueId);
     if (arriving) await arriving;
     const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
@@ -2183,6 +2185,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const startingConversationCommands = new Map<string, Promise<void>>();
   /** Per client, the opens and older pages asked for that are not answered yet. */
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
+  /** The queue entries of those commands, with their conversations: not in the queue yet. */
+  const joiningQueue = new Map<string, string>();
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     // An app client reconnecting while the daemon starts waits until replays have started (app-api.ts).
     if (holdAppCommandUntilReady(client, cmd.type, () => { void handleCommand(client, cmd); })) return;
@@ -2194,6 +2198,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
       || cmd.type === "trim_conversation" || cmd.type === "set_system_instructions";
+    // Only a chat's old prompts say whether an entry from before this daemon was delivered.
+    const queueId = cmd.type === "queue_message" && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
+    const lookup = queueId !== "" && !convStore.getQueuedMessageById(queueId)
+      && convStore.queuedMessageDelivered(queueId, (cmd as { createdAt?: number }).createdAt) === undefined;
+    let deliveredBefore = false;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
@@ -2207,12 +2216,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       answered = () => { underWay.delete(promise); resolve(); };
     }
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms || readsPages || waitsForSave())) {
+    if (convId !== null && (earlier || warms || lookup || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       void started.then(() => {
         if (startingConversationCommands.get(convId) === started) startingConversationCommands.delete(convId);
       });
+      if (queueId) joiningQueue.set(queueId, convId);
     }
     try {
       if (earlier) await earlier;
@@ -2223,6 +2233,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
         await convStore.getAsync(convId);
+      } else if (cmd.type === "queue_message" && lookup) {
+        deliveredBefore = await convStore.askOffThread("hasMessageMetadata", cmd.convId, { queueEntryId: queueId },
+          Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {});
       }
       if (cmd.type === "trim_conversation" || cmd.type === "set_system_instructions") {
         if (convStore.isStreaming(cmd.convId)) {
@@ -2251,6 +2264,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     } finally {
       // Waiters resume in a microtask, after this command's synchronous body.
       if (!read?.stored?.older) markStarted?.();
+      if (queueId) joiningQueue.delete(queueId);
     }
     try { switch (cmd.type) {
 
@@ -3963,7 +3977,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (queueId && convStore.hasMessageMetadata(cmd.convId, { queueEntryId: queueId }, Number.isFinite(cmd.createdAt) ? { since: cmd.createdAt } : {})) {
+        if (queueId && (convStore.queuedMessageDelivered(queueId, cmd.createdAt) ?? deliveredBefore)) {
           // The daemon may have accepted and removed this entry before the
           // caller observed its acknowledgement. Durable history deduplicates
           // that replay as well as queue-file crash recovery.

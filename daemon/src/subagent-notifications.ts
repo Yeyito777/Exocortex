@@ -620,13 +620,31 @@ export function hasSubagentTaskStarted(record: PendingSubagentNotification): boo
 export function completedSubagentOutcomeFromHistory(
   record: PendingSubagentNotification,
 ): SubagentNotificationOutcome | null {
-  if (!hasSubagentTaskStarted(record)) return null;
-  const text = convStore.completedTaskText(record.childConvId, record.childStartedAt);
+  return hasSubagentTaskStarted(record) ? outcomeOf(convStore.completedTaskText(record.childConvId, record.childStartedAt)) : null;
+}
+
+function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
   if (!text) return null;
   // History keeps only the turn's text, not where its tool calls fell: report the last of it.
   const last = text.findLast(part => part.trim());
   const blocks: Block[] = last ? [{ type: "text", text: last }] : [];
   return { ok: true, blocks };
+}
+
+/** How far each running subagent's task had come when the daemon stopped, by notification ID. */
+export type SubagentProgress = ReadonlyMap<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>;
+
+/** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, read in the loader's workers. */
+export async function readSubagentProgress(): Promise<SubagentProgress> {
+  const progress = new Map<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>();
+  const records = listPendingSubagentNotifications({ state: "running" }).values();
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (const { id, childConvId, childStartedAt, task } of records) {
+      const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
+      progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt)) : null });
+    }
+  }));
+  return progress;
 }
 
 /** Crash-window dedupe: notification was accepted even if its sidecar ack was interrupted. */

@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { conversationsDir } from "@exocortex/shared/paths";
@@ -17,6 +17,8 @@ import {
   observeQueuedMessages,
   pushGlobalIdleQueuedMessage,
   pushQueuedMessage,
+  queuedMessageDelivered,
+  removeDeliveredMessages,
   removeQueuedMessageById,
   setMessageQueuePersistenceFailureForTest,
   setQueuedMessagesChangedListener,
@@ -51,6 +53,21 @@ describe("durable daemon message queue", () => {
     stop();
     pushQueuedMessage("conv-observed", "unobserved", "next-turn");
     expect(changes).toBe(5);
+  });
+
+  test("knows what it delivered, and that what was made since it started was not delivered otherwise", async () => {
+    const start = Date.now(), minutes = (n: number) => start + n * 60_000;
+    await pushQueuedMessage("conv-a", "hello", "next-turn", undefined, undefined, undefined, "sent", start);
+    removeDeliveredMessages(["sent"]);
+    expect(getQueuedMessageById("sent")).toBeUndefined();
+    expect(queuedMessageDelivered("sent", start)).toBe(true);
+    try {
+      setSystemTime(minutes(30));
+      expect(queuedMessageDelivered("new", minutes(30))).toBe(false);
+      expect(queuedMessageDelivered("new", minutes(12))).toBe(false);
+      // From before the start, by a clock that may be off; without a time; from a clock far ahead.
+      for (const createdAt of [minutes(-1), minutes(9), undefined, minutes(32)]) expect(queuedMessageDelivered("new", createdAt)).toBeUndefined();
+    } finally { setSystemTime(); }
   });
 
   test("rolls back in-memory mutations when durable queue persistence fails", async () => {
