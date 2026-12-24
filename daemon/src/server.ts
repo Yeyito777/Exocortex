@@ -320,7 +320,7 @@ export class DaemonServer {
 
   /** Send an event whose array `field` holds `items`: JSON, comma-separated. */
   sendWith<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, items: Uint8Array): void {
-    if (client.socket.destroyed) return;
+    if (client.socket.destroyed || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) return;
     const { [field]: _empty, ...rest } = event;
     for (const data of [`${JSON.stringify(rest).slice(0, -1)},${JSON.stringify(field)}:[`, items, "]}\n"]) {
       if (client.held) client.held.push(data); else client.socket.write(data);
@@ -342,7 +342,8 @@ export class DaemonServer {
 
   private async writeRead<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, read: StoredRead): Promise<number> {
     const { socket } = client;
-    if (socket.destroyed) { read.close(); return 0; }
+    if (socket.destroyed || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) { read.close(); return 0; }
+    if (event.type === "conversations_list") client.hasState = true;
     const held: Array<string | Uint8Array> = client.held = [];
     const { [field]: first, ...rest } = event;
     const items = JSON.stringify(first).slice(1, -1);
@@ -354,7 +355,7 @@ export class DaemonServer {
       for (let piece = await read.next(); piece && !socket.destroyed; piece = await read.next()) {
         if (any) write(",");
         any = true;
-        if (!write(piece)) await drained(socket);
+        if (!write(piece) && !read.inMemory) await drained(socket);
       }
       write("]}\n");
     } catch (err) {

@@ -3,7 +3,8 @@
  *
  * Model-attached images are in the managed store. User-pasted images live in
  * the conversation itself (as provider image blocks); the first preview of one
- * copies it into the store, so later requests skip the conversation scan.
+ * copies it into the store, so later requests skip the search. The chat is not
+ * loaded for it.
  * Images a client sends are also copied into the store on arrival: the turn
  * stores its user message only after loading the conversation, and a client's
  * first preview of its own paste would otherwise race it. An ephemeral app
@@ -22,16 +23,16 @@ export interface ImageSource {
   mediaType: ImageMediaType;
 }
 
+function imageSource(base64: string): ImageSource | null {
+  const bytes = Buffer.from(base64, "base64"), sniffed = sniffImage(bytes);
+  return sniffed && { bytes, mediaType: sniffed.mediaType };
+}
+
 function findInMessages(messages: readonly StoredMessage[], imageId: string): ImageSource | null {
   for (const message of messages) {
     if (message.role !== "user" || !Array.isArray(message.content)) continue;
     for (const block of message.content) {
-      if (block.type !== "image" || !block.source.data) continue;
-      const bytes = Buffer.from(block.source.data, "base64");
-      if (imageIdForBytes(bytes) !== imageId) continue;
-      const sniffed = sniffImage(bytes);
-      if (!sniffed) return null;
-      return { bytes, mediaType: sniffed.mediaType };
+      if (block.type === "image" && block.source.data && imageIdForBytes(Buffer.from(block.source.data, "base64")) === imageId) return imageSource(block.source.data);
     }
   }
   return null;
@@ -43,18 +44,9 @@ export async function resolveImageForPreview(imageId: string, convId?: string): 
   if (stored) return { bytes: await readFile(stored.path), mediaType: stored.mediaType };
   if (!convId) return null;
 
-  const conv = await convStore.getAsync(convId);
-  let found = findInMessages(conv?.messages ?? [], imageId);
-  if (conv && !found) {
-    // Older messages may be outside the loaded archive window.
-    try {
-      const why = "older image shown";
-      found = findInMessages(await convStore.readOlderMessages(conv, why), imageId)
-        ?? findInMessages((await convStore.getFullAsync(convId, why))?.messages ?? [], imageId);
-    } catch {
-      return null;
-    }
-  }
+  const base64 = await convStore.findStoredImage(convId, imageId);
+  // Only what is in memory: an ephemeral conversation, and a prompt not saved yet.
+  const found = base64 === null ? findInMessages((convStore.needsAsyncLoad(convId) ? undefined : convStore.get(convId))?.messages ?? [], imageId) : imageSource(base64);
   if (found && !isEphemeralConversation(convId)) await storeImageBytes(found.bytes, found.mediaType);
   return found;
 }

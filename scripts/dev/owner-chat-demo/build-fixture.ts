@@ -73,9 +73,12 @@ const SEND_RESULT: Record<Route, string> = {
   phone: "Sent; the user is away, so it also went to their phone.",
 };
 /** The transcript entry send_user_message leaves (display-only, system role). */
+let chatIds = 0;
 function sentMessageEntry(text: string, ms: number, route: Route): Msg {
-  return { role: "system", content: text, metadata: { startedAt: ms, endedAt: ms, model: MODEL, tokens: 0, kind: "sent_message", sent: { route } } };
+  return { role: "system", content: text, metadata: { startedAt: ms, endedAt: ms, model: MODEL, tokens: 0, kind: "sent_message", sent: { route, id: chatId() } } };
 }
+/** Chat ids, as the daemon gives his messages and sent ones: what a reply or reaction names. */
+function chatId(): string { return `d${(++chatIds).toString(36).padStart(4, "0")}`; }
 /** Where the entry sits in the turn: right after the tool call's result. */
 const SENT_ENTRY_AFTER_TOOL_RESULT = true;
 
@@ -113,6 +116,7 @@ function turnMessages(turn: Turn): Msg[] {
     userMeta.queueEntryId = `fixture-${start}`;
   }
   if (turn.subagentNotificationId) userMeta.subagentNotificationId = turn.subagentNotificationId;
+  if (turn.owner) userMeta.messageId = chatId();
   out.push({ role: "user", content: turn.prompt, metadata: userMeta });
 
   const steps = [...turn.steps];

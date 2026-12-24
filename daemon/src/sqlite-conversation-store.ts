@@ -78,6 +78,7 @@ import { parseUnreadCounts } from "./unread-counts";
 import { copyStoredImages } from "./attachments";
 import { sqliteConversationStorePath } from "./live-database";
 import { SHORT_LOAD_MIN_ROWS, SHORT_LOAD_ROWS, loadStartAt, matchesLoadStart, storedLoadStart, type LeftLoadStart } from "./load-start";
+import { imageIdForBytes } from "@exocortex/shared/image-sniff";
 import { checkpointTailHasher, updateCheckpointTailHash, integritySha, ConversationIntegrityError, type CheckpointHashAnchor, type ReplayHash } from "./checkpoint-tail-integrity";
 
 export { sqliteConversationStorePath } from "./live-database";
@@ -2487,6 +2488,27 @@ export class SqliteConversationStore implements ConversationRepository {
     }
     const sequence = Math.max(sent, prompt?.sequence ?? -1);
     return sequence < 0 ? null : this.verifiedMessages(id, [sequence]).get(sequence)!;
+  }
+
+  /** The base64 of a chat's pasted image, newest first; null when it has none with this id. */
+  findImage(id: string, imageId: string): string | null {
+    if (!this.row(id)) return null;
+    // By name: SQLite would take the primary key and read past every tool result of the chat.
+    const images = this.db.query<{ sequence: number; ordinal: number }, [string, string]>(`
+      SELECT message_sequence AS sequence, ordinal FROM message_blobs INDEXED BY message_blobs_lookup_idx WHERE conversation_id=? AND kind='image'
+      UNION ALL
+      SELECT message_sequence, ordinal FROM message_blob_aliases INDEXED BY message_blob_aliases_lookup_idx WHERE conversation_id=? AND kind='image'
+      ORDER BY 1 DESC, 2
+    `).all(id, id);
+    for (const { sequence, ordinal } of images) {
+      const blob = this.db.query<{ payload_json: string; content_hash: string }, [string, number, number]>(`
+        SELECT payload_json, content_hash FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence=? AND kind='image' AND ordinal=?
+      `).get(id, sequence, ordinal);
+      if (!blob || integritySha(blob.payload_json) !== blob.content_hash) continue;
+      const { value } = JSON.parse(blob.payload_json) as { value: unknown };
+      if (typeof value === "string" && imageIdForBytes(Buffer.from(value, "base64")) === imageId) return value;
+    }
+    return null;
   }
 
   loadAllConversations(): Conversation[] {

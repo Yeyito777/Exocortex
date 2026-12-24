@@ -104,8 +104,9 @@ client that turns JPEG into PNG itself asks with `jpeg: true` (the TUI over
 /ssh with ImageMagick, `tui/src/imagefetch.ts`): a JPEG source's viewer
 preview then comes as `format: "jpeg"`, its own bytes within 1.25× the box,
 else resized at quality 95 with full-resolution colour, about a fifth of the
-PNG. A pasted image is found in
-its conversation on first request and then copied into the store. Previews are
+PNG. A pasted image is found among
+its conversation's stored images on first request (in a worker, without loading
+the chat) and then copied into the store. Previews are
 rendered by ImageMagick and cached in memory and on disk
 (`attachments/previews/`, 256 MB, least recently used first), so a restarted
 daemon answers without the image or ImageMagick.
