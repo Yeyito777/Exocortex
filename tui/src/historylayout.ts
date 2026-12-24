@@ -6,7 +6,7 @@
 import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
 import { hasReadyConversationScrollRestore } from "./conversationscroll";
 import { SIDEBAR_WIDTH } from "./sidebar";
-import { buildMessageLines, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
+import { buildMessageLines, keptIn, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
 import { layoutUntil } from "./blockrenderer";
 import type { Message } from "./messages";
 import { theme } from "./theme";
@@ -295,8 +295,20 @@ export function hasDeferredHistoryRenderWork(state: RenderState): boolean {
 
 /** What one slice of prepareLayout takes: a key pressed meanwhile waits no longer than this. */
 const PREPARE_SLICE_MS = 8;
-/** How far prepareLayout is with what a key object stands for, by view. */
-const prepared = new WeakMap<object, Map<string, { messages: Message[]; next: number }>>();
+/** What prepareLayout has left of what a key object stands for, by view: a turn each. */
+const prepared = new WeakMap<object, Map<string, Array<{ messages: Message[]; newest: boolean }>>>();
+
+/** Without those that still have their rows from when the view was last shown. */
+function turnsToLayOut(messages: Message[], kept: (message: Message) => boolean): Array<{ messages: Message[]; newest: boolean }> {
+  const turns = [];
+  for (let start = 0, end; start < messages.length; start = end) {
+    end = start + 1;
+    while (end < messages.length && messages[end]!.role !== "user") end++;
+    const turn = messages.slice(start, end);
+    if (!turn.every(kept)) turns.push({ messages: turn, newest: end === messages.length });
+  }
+  return turns.reverse();
+}
 
 /**
  * Lay out the messages `about` stands for as `view` shows them, a slice per
@@ -305,25 +317,20 @@ const prepared = new WeakMap<object, Map<string, { messages: Message[]; next: nu
  */
 export function prepareLayout(state: RenderState, view: Partial<RenderState>, about: object, messagesOf: () => Message[]): boolean {
   const width = Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0));
-  const views = prepared.get(about) ?? new Map<string, { messages: Message[]; next: number }>();
+  const deadline = performance.now() + PREPARE_SLICE_MS;
+  const views = prepared.get(about) ?? new Map<string, Array<{ messages: Message[]; newest: boolean }>>();
   prepared.set(about, views);
   const key = JSON.stringify([width, view]);
-  let at = views.get(key);
-  if (!at) views.set(key, at = { messages: messagesOf(), next: 0 });
-  const { messages } = at;
-  const deadline = performance.now() + PREPARE_SLICE_MS;
-  while (at.next < messages.length) {
+  let turns = views.get(key);
+  if (!turns) views.set(key, turns = turnsToLayOut(messagesOf(), keptIn(state, view, width)));
+  while (turns.length > 0) {
     // A turn at a time (folding looks at all of it), on a copy: the rows on screen and what is cached for them stay.
-    let end = at.next + 1;
-    while (end < messages.length && messages[end]!.role !== "user") end++;
-    const turn = { ...state, ...view, messages: messages.slice(at.next, end), pendingAI: end === messages.length ? state.pendingAI : null };
+    const { messages, newest } = turns.at(-1)!;
+    const turn = { ...state, ...view, messages, pendingAI: newest ? state.pendingAI : null };
     if (!layoutUntil(deadline, () => { buildMessageLines(turn, width); })) return false;
-    at.next = end;
-    if (performance.now() >= deadline) break;
+    turns.pop();
+    if (turns.length > 0 && performance.now() >= deadline) return false;
   }
-  if (at.next < messages.length) return false;
-  at.messages = [];
-  at.next = 0;
   return true;
 }
 

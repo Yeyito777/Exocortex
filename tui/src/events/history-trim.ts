@@ -82,6 +82,9 @@ export function planHistoryTrimAboveView(state: RenderState): HistoryCut | null 
   for (;;) {
     const message = state.messages[at]!;
     if (message.role === "assistant") {
+      // At the bottom, what is after the newest run Chat left out fills the screen: no more is needed.
+      const run = state.scrollOffset === 0 ? lastRun(message.blocks.slice(0, keepFrom)) : -1;
+      if (run >= 0 && keepFrom - run <= budget) { keepFrom = run; break; }
       if (keepFrom > budget) { keepFrom -= budget; break; }
       budget -= keepFrom;
       keepFrom = 0;
@@ -95,10 +98,15 @@ export function planHistoryTrimAboveView(state: RenderState): HistoryCut | null 
   }
   const message = state.messages[at]!;
   if (message.role === "assistant") {
-    // A Chat range stands for several stored blocks. Cut at the entry
-    // boundary until the original block indices are available again.
-    if (message.blocks.some(block => elidedRef(block)?.end !== undefined)) keepFrom = 0;
-    while (keepFrom > 0 && !(message.blocks[keepFrom - 1]!.type === "tool_result" && message.blocks[keepFrom]!.type !== "tool_result")) keepFrom--;
+    const { blocks } = message, run = lastRun(blocks);
+    // Whether a round starts there; after a run, whose rounds are not known, a text does.
+    const startsRound = (index: number) => blocks[index - 1]!.type === "tool_result" ? blocks[index]?.type !== "tool_result" : index === run + 1 && blocks[index]?.type === "text";
+    if (run >= keepFrom) {
+      // The run goes too where a screen of what is after it is loaded, else the entry stays whole.
+      keepFrom = 0;
+      if (state.scrollOffset === 0) for (let index = run + 1; index < blocks.length && !keepFrom; index++) if (startsRound(index)) keepFrom = index;
+    }
+    while (keepFrom > 0 && !startsRound(keepFrom)) keepFrom--;
     if (keepFrom >= message.blocks.length) { at++; keepFrom = 0; }
   }
   if ((at === first && keepFrom === 0) || !state.messages[at]) return null;
@@ -114,6 +122,15 @@ export function planHistoryTrimAboveView(state: RenderState): HistoryCut | null 
   }
   return elidedAbove ? { first, at, keepFrom } : null;
 }
+
+/** The last block that stands for a run Chat left out, or -1. */
+const lastRun = (blocks: readonly Block[]): number => blocks.findLastIndex(block => elidedRef(block)?.end !== undefined);
+
+/** How many stored blocks these stand for: one that replaces a run, all of the run. */
+const storedCount = (blocks: readonly Block[]): number => blocks.reduce((count, block) => {
+  const { block: start, end } = elidedRef(block) ?? {};
+  return count + (end === undefined ? 1 : end - start!);
+}, 0);
 
 /** Whether `block` of message `index` is kept by `cut` (no cut keeps everything). */
 export function keptByCut(cut: HistoryCut | null, index: number, block: number): boolean {
@@ -144,7 +161,7 @@ export function trimHistoryAboveView(state: RenderState): void {
   const trimmed: TrimmedHistory = {
     convId: state.convId,
     cutIndex: state.historyStartIndex + offset,
-    cutBlockIndex: (offset === 0 ? state.historyStartBlockIndex : 0) + keepFrom,
+    cutBlockIndex: (offset === 0 ? state.historyStartBlockIndex : 0) + (kept.role === "assistant" ? storedCount(kept.blocks.slice(0, keepFrom)) : 0),
     startIndex: previous?.startIndex ?? state.historyStartIndex,
     startBlockIndex: previous?.startBlockIndex ?? state.historyStartBlockIndex,
     startUserIndex: previous?.startUserIndex ?? state.historyStartUserIndex,

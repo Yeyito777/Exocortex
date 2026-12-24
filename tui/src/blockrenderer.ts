@@ -65,7 +65,7 @@ interface BlockCacheEntry {
 }
 
 const blockRenderCache = new WeakMap<Block, BlockCacheEntry>();
-const HIDDEN_TOOL_RESULT: WrapResult = { lines: [], cont: [], join: [], copy: [], links: [] };
+const NOTHING: WrapResult = { lines: [], cont: [], join: [], copy: [], links: [] };
 const rehydratedBlockRenderCache = new RehydratedRenderCache<BlockCacheEntry>();
 
 function wrapResultBytes(result: WrapResult): number {
@@ -393,17 +393,18 @@ function foldedToolCallRow(
   return { line, copy: { text: plain, displayStart: 2, source: full } };
 }
 
-/** When a layout within a deadline stops at the next block never laid out before, and whether it has laid one out. */
-let newLayoutLimit: { deadline: number; progressed: boolean } | null = null;
+/** While blocks are laid out ahead: when to stop at the next one that is not yet, and whether one was. */
+let layoutAhead: { deadline: number; progressed: boolean } | null = null;
 const OUT_OF_TIME = new Error("layout out of time");
 
 /**
- * Run a layout until `deadline`, or until its first new block if that is later.
- * Returns whether it finished; if not, the blocks it laid out stay cached, so
- * running it again gets further.
+ * Run a layout for the blocks it renders only: they are cached for when it is
+ * shown, and count as empty here, so that it costs little to get to the next
+ * one. Runs until `deadline`, or until its first new block if that is later.
+ * Returns whether it finished; if not, running it again gets further.
  */
 export function layoutUntil(deadline: number, layout: () => void): boolean {
-  newLayoutLimit = { deadline, progressed: false };
+  layoutAhead = { deadline, progressed: false };
   try {
     layout();
     return true;
@@ -411,7 +412,7 @@ export function layoutUntil(deadline: number, layout: () => void): boolean {
     if (error === OUT_OF_TIME) return false;
     throw error;
   } finally {
-    newLayoutLimit = null;
+    layoutAhead = null;
   }
 }
 
@@ -433,7 +434,7 @@ export function renderBlockCached(
   foldedRow = false,
 ): WrapResult {
   // Hidden results render nothing; do not key a cache on a possibly huge body.
-  if (block.type === "tool_result" && !showToolOutput) return HIDDEN_TOOL_RESULT;
+  if (block.type === "tool_result" && !showToolOutput) return NOTHING;
   const mathKey = mathImages && block.type === "text" ? mathImageCacheKey() : "";
   const chronoView = isChronoCallBlock(block) ? chrono : {};
   const chronoKey = `${chronoView.progress ? formatChronoProgress(chronoView.progress) : ""}|${chronoView.showTarget ? 1 : 0}`;
@@ -452,7 +453,13 @@ export function renderBlockCached(
   // Fast path: this exact block object with unchanged field references. Every
   // history frame passes here for every loaded block, so it must not
   // serialize or copy content.
-  if (own && sameSourceRefs(own.sourceRefs, block) && sameLayout(own)) return own.result;
+  const sameSource = own !== undefined && sameSourceRefs(own.sourceRefs, block);
+  if (sameSource && sameLayout(own)) return layoutAhead ? NOTHING : own.result;
+  // What changes with every frame is not laid out for good: it takes no part.
+  if (layoutAhead && (sameSource || !own) && !chronoView.progress) {
+    if (layoutAhead.progressed && performance.now() >= layoutAhead.deadline) throw OUT_OF_TIME;
+    layoutAhead.progressed = true;
+  }
 
   const sourceRefs = blockSourceRefs(block);
   const contentKey = blockContentKey(block);
@@ -460,7 +467,7 @@ export function renderBlockCached(
   const cached = own ?? rehydratedBlockRenderCache.get(rehydratedKey);
   if (cached && cached.contentKey === contentKey && sameLayout(cached)) {
     blockRenderCache.set(block, { ...cached, sourceRefs });
-    return cached.result;
+    return layoutAhead ? NOTHING : cached.result;
   }
 
   const mathGeneration = mathImageGeneration();
@@ -469,11 +476,6 @@ export function renderBlockCached(
   const stream: MarkdownStream | undefined = streaming && block.type === "text"
     ? { previous: sameLayout(own) ? own : undefined }
     : undefined;
-  // What changes with every frame is never cached for the next run: it takes no part.
-  if (newLayoutLimit && !streaming && !chronoView.progress) {
-    if (newLayoutLimit.progressed && performance.now() >= newLayoutLimit.deadline) throw OUT_OF_TIME;
-    newLayoutLimit.progressed = true;
-  }
   const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream);
   const entry: BlockCacheEntry = {
     prefix: stream?.prefix,
@@ -498,7 +500,7 @@ export function renderBlockCached(
   if (!streaming && !chronoView.progress) {
     rehydratedBlockRenderCache.set(rehydratedKey, { ...entry, sourceRefs: NO_SOURCE_REFS }, contentKey.length * 2 + wrapResultBytes(result));
   }
-  return result;
+  return layoutAhead ? NOTHING : result;
 }
 
 function renderBlock(

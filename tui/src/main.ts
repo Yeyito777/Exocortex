@@ -229,7 +229,7 @@ let renderTimer: ReturnType<typeof setTimeout> | null = null;
 let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
-let prepareLayoutTimer: ReturnType<typeof setTimeout> | null = null;
+let layoutPreparation: ReturnType<typeof setImmediate> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let wakeTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
@@ -414,14 +414,14 @@ function scheduleDeferredHistoryRenderWork(): void {
   }, 0);
 }
 
-/** Fetch folded work a view needs, or go on preparing its layout, a slice per tick. */
+/** Fetch folded work a view needs, or go on preparing its layout, a slice per tick: only input comes between two. */
 function advanceFoldedWork(): void {
   if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
-  if (!state.preparingLayout || prepareLayoutTimer) return;
-  prepareLayoutTimer = setTimeout(() => {
-    prepareLayoutTimer = null;
+  if (!state.preparingLayout || layoutPreparation) return;
+  layoutPreparation = setImmediate(() => {
+    layoutPreparation = null;
     advanceFoldedWork();
-  }, 0);
+  });
 }
 
 function unsubscribeConversation(convId: string): void {

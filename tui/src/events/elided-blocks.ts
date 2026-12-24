@@ -24,6 +24,8 @@ import type { DaemonActions } from "./types";
 
 /** Most ranges one request names (the daemon accepts up to 1,000). */
 const MAX_RANGES_PER_REQUEST = 500;
+/** Size of an answer with folded blocks of runs Ctrl+O fills in: many screens of them, and quick to read, send and lay out. */
+const FOLDED_RUNS_BYTES = 256 * 1024;
 
 const refKey = (ref: ElidedBlockRef): string => `${ref.entry}:${ref.block}`;
 
@@ -109,10 +111,12 @@ export function requestVisibleFoldedCalls(state: RenderState, daemon: Pick<Daemo
   if (!state.showAllMessages || !state.convId || !daemon.loadDisplayBlocks || state.elidedBlocksRequestId !== null
       || isProvisionalStale(state) || needsElidedBlocks(state)) return;
   const ranges: Array<{ entry: number; start: number; end: number }> = [];
-  // Ctrl+O (also when a Chat page arrives after the toggle). Restore the
-  // newest ranges first, leaving individual tool inputs folded for Ctrl+I.
-  for (let i = state.messages.length - 1; i >= 0 && ranges.length < MAX_RANGES_PER_REQUEST; i--) {
-    const message = state.messages[i]!;
+  // Ctrl+O (also when a Chat page arrives after the toggle). Restore what is
+  // in view first, then what is above it, leaving individual tool inputs
+  // folded for Ctrl+I.
+  const count = state.messages.length, inView = lastMessageInView(state);
+  for (let i = 0; i < count && ranges.length < MAX_RANGES_PER_REQUEST; i++) {
+    const message = state.messages[(inView - i + count) % count]!;
     if (message.role !== "assistant") continue;
     for (const block of message.blocks) {
       const ref = elidedRef(block);
@@ -123,7 +127,7 @@ export function requestVisibleFoldedCalls(state: RenderState, daemon: Pick<Daemo
   }
   if (ranges.length) {
     state.elidedBlocksRequestRanges = ranges;
-    state.elidedBlocksRequestId = daemon.loadDisplayBlocks(state.convId, ranges, undefined, true) ?? null;
+    state.elidedBlocksRequestId = daemon.loadDisplayBlocks(state.convId, ranges, FOLDED_RUNS_BYTES, true) ?? null;
     return;
   }
   const seen = new Set<string>();
@@ -225,6 +229,13 @@ export function requestElidedBlocksIfNeeded(
       if (settled) requestElidedBlocksIfNeeded(state, daemon);
       return settled;
     }
+    // Chat left out whole runs there: only their end is on that screen.
+    const screen = state.scrollOffset === 0 && daemon.loadDisplayBlocks ? bottomScreenRanges(state) : [];
+    if (screen.length > 0) {
+      state.elidedBlocksRequestRanges = screen;
+      state.elidedBlocksRequestId = daemon.loadDisplayBlocks!(state.convId!, screen, BOTTOM_SCREEN_BYTES) ?? null;
+      return false;
+    }
     through = lastMessageInView(state);
     cut = planHistoryTrimAboveView(state);
   }
@@ -247,6 +258,8 @@ export function requestElidedBlocksIfNeeded(
 
 /** About one screen of tool calls and thinking: the prefetch's reply limit. */
 export const PREFETCH_SCREEN_BYTES = 32 * 1024;
+/** What Ctrl+I waits for: enough for a screen of long calls. */
+const BOTTOM_SCREEN_BYTES = 128 * 1024;
 
 /** Rows a block shows at least once folded work is shown (Ctrl+I), at `cols` wide. */
 function shownRows(block: Block, cols: number): number {
@@ -291,6 +304,24 @@ function walkBottomScreen(state: RenderState, visit: (ref: ElidedBlockRef) => bo
   return clean;
 }
 
+/**
+ * The bottom screen's elided blocks, newest first and one range each, so that
+ * an answer cut at its limit has the newest: when a run Chat left out is among
+ * them. Of a run, its last blocks: a screen of calls and their results.
+ */
+function bottomScreenRanges(state: RenderState): Array<{ entry: number; start: number; end: number }> {
+  const ranges: Array<{ entry: number; start: number; end: number }> = [];
+  let run = false;
+  walkBottomScreen(state, ({ entry, block, end = block + 1 }) => {
+    if (end > block + 1) run = true;
+    for (let at = end - 1; at >= Math.max(block, end - 2 * state.rows) && ranges.length < MAX_RANGES_PER_REQUEST; at--) {
+      if (!state.elidedBlocksUnavailable.has(`${entry}:${at}`)) ranges.push({ entry, start: at, end: at + 1 });
+    }
+    return run;
+  });
+  return run ? ranges : [];
+}
+
 /** Whether the bottom screen, folded work shown, has nothing left to fetch. */
 export function bottomScreenFilledIn(state: RenderState): boolean {
   return walkBottomScreen(state, () => true);
@@ -320,9 +351,11 @@ export function prefetchBottomScreen(state: RenderState, daemon: Pick<DaemonActi
 
 /** Put fetched blocks in place of the elided ones they answer. */
 export function applyDisplayBlocks(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): number {
-  const loaded = new Map<string, Block>();
-  for (const range of ranges) {
-    range.blocks.forEach((block, offset) => loaded.set(`${range.entry}:${range.start + offset}`, block));
+  const loaded = new Map<number, Map<number, Block>>();
+  for (const { entry, start, blocks } of ranges) {
+    let of = loaded.get(entry);
+    if (!of) loaded.set(entry, of = new Map());
+    for (let at = 0; at < blocks.length; at++) of.set(start + at, blocks[at]!);
   }
   let patched = 0;
   for (const message of state.messages) {
@@ -332,26 +365,36 @@ export function applyDisplayBlocks(state: RenderState, ranges: Extract<Event, { 
     for (let index = 0; index < message.blocks.length; index++) {
       const block = message.blocks[index]!;
       const ref = elidedRef(block);
-      if (!ref) continue;
-      const full = loaded.get(refKey(ref));
-      if (!full) continue;
-      if (ref.end === undefined && (full.type !== block.type || elidedRef(full)
-          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId))) continue;
+      const of = ref && loaded.get(ref.entry);
+      if (!of) continue;
+      let replacement: Block[];
+      if (ref.end === undefined) {
+        const full = of.get(ref.block);
+        if (!full || full.type !== block.type || elidedRef(full)
+          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId)) continue;
+        replacement = [full];
+        patched++;
+      } else {
+        // Any part of a run may have come: what is before and after it stays elided.
+        replacement = [];
+        let left = ref.block;
+        const leave = (end: number) => { if (end > left) replacement.push({ type: "thinking", text: "", elided: { ...ref, block: left, end } }); };
+        for (let at = ref.block; at < ref.end; at++) {
+          const full = of.get(at);
+          if (!full) continue;
+          leave(at);
+          replacement.push(full);
+          left = at + 1;
+          patched++;
+        }
+        if (left === ref.block) continue;
+        leave(ref.end);
+      }
       // The original array may be shared with the SSH history cache.
       blocks ??= [];
       while (copied < index) blocks.push(message.blocks[copied++]!);
       copied = index + 1;
-      const end = ref.end ?? ref.block + 1;
-      let next = ref.block;
-      while (next < end) {
-        const value = loaded.get(`${ref.entry}:${next}`);
-        if (!value) break;
-        blocks.push(value);
-        next++;
-        patched++;
-      }
-      // A byte-limited answer can stop inside a run. Only ask for its suffix.
-      if (next < end) blocks.push({ type: "thinking", text: "", elided: { ...ref, block: next } });
+      for (const next of replacement) blocks.push(next);
     }
     if (blocks) message.blocks = blocks.concat(message.blocks.slice(copied));
   }
