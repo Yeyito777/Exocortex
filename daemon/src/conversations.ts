@@ -3620,9 +3620,15 @@ export async function readPagesAhead(request: PagesRequest): Promise<PageRead | 
     if (saving(id)) await saved(id).catch(() => {});
     const stored = await readPages(request);
     if (!stored) return { stored: null, failed: true, ...took() };
-    if (displayIsStored(id) && !saving(id) && persistence.conversationReadIsCurrent(id, stored.revision)) return { stored, ...took() };
+    const read: PageRead = { stored, ...took() };
+    if (isCurrentRead(id, read)) return read;
   }
   return { stored: null, ...took() };
+}
+
+/** Whether pages read ahead are still what the store has. */
+export function isCurrentRead(id: string, { stored }: PageRead): boolean {
+  return stored !== null && displayIsStored(id) && !saving(id) && persistence.conversationReadIsCurrent(id, stored.revision);
 }
 
 /** What getRenderSnapshot gives, but for the entries that follow `head`; null when `head` is no longer current. */

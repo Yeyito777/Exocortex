@@ -290,7 +290,17 @@ if (want("watch")) {
   }
   await done;
   put("working chat · open ms", t);
-  rounds = 8; tokensPerS = 200;
+  // The chats of agents at work, kept current for a client that looks at none of them.
+  const agents = await Promise.all(Array.from({ length: 8 }, () => Client.open())), chats = await Promise.all(agents.map(fresh));
+  let pushes = 0;
+  rounds = 0; await Promise.all(agents.map((agent, i) => turn(agent, chats[i]!)));
+  other.listener = event => { if (event.type === "history_push" && event.loaded) pushes++; };
+  for (const convId of chats) await other.ask({ type: "load_conversation", convId, turns: 15, viewport, peek: true, watch: true, initialBackfill: { reqId: `bench_page_${++seq}`, turns: 10 } }, "conversation_loaded");
+  rounds = 60; tokensPerS = 200;
+  const from = performance.now();
+  await stall("8 watched agents", () => Promise.all(agents.map((agent, i) => turn(agent, chats[i]!))));
+  put("8 watched agents · updated pages per s", [pushes / (performance.now() - from) * 1000]);
+  rounds = 8;
 }
 if (want("quiet")) {
   // One agent alone, many turns: small differences in a turn's cost show here.

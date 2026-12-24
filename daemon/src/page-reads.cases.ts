@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as convStore from "./conversations";
-import { createHandler } from "./handler";
+import { createHandler, setHistoryPushDelayForTest } from "./handler";
 import { PageReader, pageRequest, stopPageReader, usePageReaderForTest, type PageWorkerResponse } from "./page-reads";
 import type { Command, Event } from "./protocol";
 import { stopDisk } from "./slow-disk-test-helper";
@@ -47,14 +47,20 @@ function readWith(other: Pick<PageReader, "read" | "stop">): Disposable {
 
 function client(...without: string[]) {
   const events: Event[] = [], calls: string[] = [];
-  const target = { capabilities: new Set(CAPS.filter(cap => !without.includes(cap))) };
+  const target = { capabilities: new Set(CAPS.filter(cap => !without.includes(cap))), subscriptions: new Set<string>() };
   const handle = createHandler({
     sendTo: (_client: unknown, event: Event) => { events.push(event); if (event.type === "conversation_loaded") calls.push("loaded"); return 0; },
     broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {}, sendHistoryUpdatedToSubscribers() {},
     hasSubscribers: () => false, hasLegacyHistorySubscribers: () => false,
-    subscribe() { calls.push("subscribe"); }, unsubscribe() { calls.push("unsubscribe"); },
+    subscribe(_client: unknown, convId: string) { calls.push("subscribe"); target.subscriptions.add(convId); },
+    unsubscribe(_client: unknown, convId: string) { calls.push("unsubscribe"); target.subscriptions.delete(convId); },
   } as never);
-  return { events, calls, send: (cmd: Command) => handle(target as never, cmd) as unknown as Promise<void> };
+  const pushes = async (count = 1) => {
+    const all = () => events.filter(event => event.type === "history_push");
+    for (let i = 0; i < 2000 && all().length < count; i++) await Bun.sleep(5);
+    return all();
+  };
+  return { target, events, calls, pushes, send: (cmd: Command) => handle(target as never, cmd) as unknown as Promise<void> };
 }
 const say = (content: string) => {
   convStore.get(id)!.messages.push({ role: "user", content, metadata: null });
@@ -191,4 +197,83 @@ test("a chat that is not there is answered, not waited for", async () => {
   const { send, events } = client();
   await send(open({ convId: "nobody" }));
   expect(events.map(event => event.type)).toEqual(["error"]);
+});
+
+/** A client that keeps a copy of the chat: what it was sent when it opened it, and the copy's number. */
+async function watching(more: object = {}) {
+  setHistoryPushDelayForTest(5);
+  const watcher = client();
+  watcher.target.capabilities.add("history-push");
+  await watcher.send(open({ watch: true, ...more }));
+  const loaded = watcher.events.find(event => event.type === "conversation_loaded")!;
+  watcher.events.length = 0;
+  return { ...watcher, copySeq: loaded.copySeq };
+}
+afterAll(() => setHistoryPushDelayForTest(500));
+
+test("a watched copy waits for the save and its pages without holding anyone up", async () => {
+  const { events, pushes, copySeq } = await watching({ peek: true });
+  const disk = await stopDisk(path, 10_000);
+  say("a round");
+  for (let turn = 0; turn < 20; turn++) await Bun.sleep(1);
+  expect(events).toEqual([]);
+  disk.release();
+  const [push] = await pushes();
+  expect(push).toMatchObject({ base: copySeq, rev: convStore.getHistoryRev(id) });
+  expect(JSON.stringify(push!.loaded)).toContain("a round");
+  expect(readHere.mock.calls.length).toBe(0);
+});
+
+test("a watched copy of a chat that keeps changing gets one push, the newest state", async () => {
+  const { events, pushes } = await watching({ peek: true });
+  let changes = 0;
+  using _changing = readWith({
+    stop() {},
+    read: async request => {
+      const pages = await reader.read(request);
+      await pages?.older;
+      if (changes < 5) say(`change ${++changes}`);
+      return pages;
+    },
+  });
+  say("change 0");
+  const [push] = await pushes();
+  for (let change = 0; change <= 5; change++) expect(JSON.stringify(push!.loaded)).toContain(`change ${change}`);
+  await Bun.sleep(50);
+  expect(events.length).toBe(1);
+  expect(readHere.mock.calls.length).toBe(0);
+});
+
+test("a push has the pages an open would send, wherever they are read", async () => {
+  for (const read of [reader.read.bind(reader), async () => null]) {
+    using _reads = readWith({ stop() {}, read });
+    readHere.mockClear();
+    const { send, events, pushes } = await watching({ peek: true });
+    say("another");
+    const [push] = await pushes();
+    events.length = 0;
+    // Against the copy as the push left it, there is nothing new.
+    await send(open({ watch: true, baseCopy: push!.copySeq }));
+    expect(events[0]).toMatchObject({ type: "conversation_loaded", baseCopy: push!.copySeq, entries: [], historyRev: push!.rev! });
+    expect(readHere.mock.calls.length > 0).toBe(read.length === 0);
+  }
+});
+
+test("leaving a chat is answered at once and its copy follows, unless it was opened again meanwhile", async () => {
+  const { send, events, pushes, copySeq } = await watching();
+  say("while it was open");
+  await send({ type: "unsubscribe", convId: id });
+  expect(events.map(event => event.type)).toEqual(["ack"]);
+  const [push] = await pushes();
+  expect(push).toMatchObject({ base: copySeq });
+  expect(JSON.stringify(push!.loaded)).toContain("while it was open");
+
+  await send(open({ watch: true, baseCopy: push!.copySeq }));
+  events.length = 0;
+  say("before leaving again");
+  await Promise.all([send({ type: "unsubscribe", convId: id }), send(open({ watch: true, baseCopy: push!.copySeq }))]);
+  await Bun.sleep(50);
+  const loaded = events.filter(event => event.type === "conversation_loaded" || event.type === "history_push");
+  expect(loaded.at(-1)).toMatchObject({ type: "conversation_loaded" });
+  expect(JSON.stringify(loaded.at(-1))).toContain("before leaving again");
 });

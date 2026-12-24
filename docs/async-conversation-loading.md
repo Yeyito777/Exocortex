@@ -24,8 +24,12 @@ answer in 2 s, the main thread reads. The freeze log names that
 Commands for the same chat wait for the read, so they keep their order. Opens
 of two chats may be answered in either order; clients go by `reqId`.
 
-`history_push` pages (`history_push page` in the freeze log) and
-`load_display_blocks` are read on the main thread.
+`history_push` takes a changed page from the same worker, after the save that
+changed it is stored; the copies' pages are read one after another, so an open
+waits for one of them at most. A chat that changes meanwhile is pushed once,
+as it is by then: a push never reads here because of that. Leaving a chat is
+acknowledged at once, its copy's update follows. `load_display_blocks` is read
+on the main thread.
 
 ## Read and integrity model
 
