@@ -84,19 +84,50 @@ that reset the window (`/trim`, an unwind) still build it at once.
   replay retains the original native SHA definition.
   Eviction/stale loads release handles; shutdown terminates the loader.
 
-### Where a load of a Claude chat may begin
+### The recent part of a Claude chat
 
-Claude Code compacts its own session, so such a chat gets no checkpoint of ours
-and each load reads all of it. Every prompt added to a Claude chat therefore
-records in its `contextCheckpoint.loadStart` which older rows a load beginning
-there needs: the system instructions, and the last notice of each kind
-(`load-start.ts`). Nothing begins there yet. With `diagnostics.performanceProfiling`
-the log line `perf: conversation_runtime_load` says for each load how many rows
-came into memory, and `why` it was the whole chat, or `couldBeginAt`.
+Claude Code keeps and compacts its own session. A turn resumes it and sends only
+what was added since, so it needs the recent messages and a few older rows: the
+system instructions, and the last notice of each kind, which says what the model
+was already told. A Claude chat with 3,000 rows or more in use therefore comes
+into memory from a recent prompt on: the newest with at least 2,000 rows after
+it (`readRecentWindow`, `load-start.ts`).
 
-A record holds only while its rows are where it says. A reader compares the
-prompt's own sequence, the number of replayed messages before it and the kind
-of each named row, and reads the whole chat when anything differs.
+- **Where to begin.** Every prompt added to a Claude chat records in its
+  `contextCheckpoint.loadStart` where those older rows are. For a chat whose
+  prompts have no such record yet, the load that reads all of it leaves one in
+  `store_metadata` (`load_start:<id>`, removed with the chat), with the checksum
+  of the prompt it belongs to, and the next load is short.
+- **When in doubt, everything.** A record holds only while its rows are where it
+  says. The load compares the prompt's sequence, the number of replayed messages
+  before it, and the kind of each named row. It also needs an answer of Claude
+  Code among the rows it read. If anything is missing or differs, it reads the
+  whole chat as before.
+- **Hashes** go on from the count and hash stored with that prompt, as they do
+  from a checkpoint. So the hash a prompt gets depends on where the load before
+  it began, and only its count, model and provider are compared later. Rows
+  before the start are checked when something reads them, as in a compacted chat.
+- `isRecentPart(messages)` tells such a chat from a compacted one, where a
+  summary stands for the rows left out. `buildConversationApiContext` refuses it
+  unless told that a part is enough.
+
+What needs the older messages reads them then:
+
+| Who | How |
+|---|---|
+| A turn without a session to resume (another folder, another provider), a compaction asked for | `getWholeAsync` replaces the chat in memory before the turn starts |
+| An unwind to an older prompt | the same; a running turn is stopped only once the prompt is known to exist |
+| Trim, new instructions | `getFullAsync`, as for a compacted chat |
+| During a turn: a lost session, a compaction; `/btw`; an older image; the end of an app conversation | `readOlderMessages`: a load of its own, nothing in memory changes |
+| A reply or reaction to an older message | `findChatMessage` in the worker, one row |
+
+A chat that stays in memory keeps growing: the short form is taken only by a
+load. `diagnostics.wholeChatLoads: true` in the config, read at each load, turns
+short loads off; it goes away with `inlineSaves`
+([design](sqlite-conversation-store/design.md)). With
+`diagnostics.performanceProfiling` the log line `perf: conversation_runtime_load`
+says for each load whether it was `short` or `whole`, the rows, and `why` it was
+the whole chat.
 
 ### Cooperative loading and verified reuse
 

@@ -94,6 +94,8 @@ since Dec 23 2026). It can go once all of this holds:
 Then remove `inlineSaves` from `shared/src/config.ts` and `main.ts`, its case in
 `daemon-start.test.ts` and `INLINE=1` from perfbench. The store's own way of
 writing stays: the worker, scripts, tests and the migration use it.
+Remove `wholeChatLoads` with it, if nobody had to set it: it turns off the
+[short loads of Claude chats](../async-conversation-loading.md#the-recent-part-of-a-claude-chat).
 
 Connection policy:
 

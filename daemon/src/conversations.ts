@@ -889,8 +889,10 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
 /** Explicit archive rewrites opt into full materialization; ordinary turns never do. */
 export async function getFullAsync(id: string, why: string): Promise<Conversation | undefined> {
   const current = await getAsync(id);
-  if (!current || !archiveWindow(current.messages)?.prefixSequence) return current;
-  return replaceByLoad(current, true, why, () => streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id));
+  if (!current) return undefined;
+  const busy = () => streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id);
+  if (busy()) throw new Error("Cannot materialize a changing archive");
+  return archiveWindow(current.messages)?.prefixSequence ? replaceByLoad(current, true, why, busy) : current;
 }
 
 /**
