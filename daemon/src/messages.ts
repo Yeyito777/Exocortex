@@ -66,20 +66,21 @@ export interface ApiMessage {
    * Optional persistence/display metadata. Provider request builders ignore it;
    * the daemon uses it for model-visible checkpoint/system notices.
    */
-  metadata?: MessageMetadata | null;
+  metadata?: Readonly<MessageMetadata> | null;
   providerData?: AssistantProviderData;
-  contextTokens?: MessageContextTokenAttribution | null;
+  contextTokens?: Readonly<MessageContextTokenAttribution> | null;
   /** Daemon-only rewind metadata; provider request builders intentionally ignore it. */
   contextCheckpoint?: StoredUserContextCheckpoint;
 }
 
 /** A message with optional metadata for persistence. */
 export interface StoredMessage {
+  // `metadata` and `contextTokens` are replaced, never edited: a save finds what changed by reference (chat-writes.ts).
   role: "user" | "assistant" | "system" | "system_instructions";
   content: string | ApiContentBlock[];
-  metadata: MessageMetadata | null;
+  metadata: Readonly<MessageMetadata> | null;
   providerData?: AssistantProviderData;
-  contextTokens?: MessageContextTokenAttribution | null;
+  contextTokens?: Readonly<MessageContextTokenAttribution> | null;
   /** Context/replay state immediately before this real user message was added. */
   contextCheckpoint?: StoredUserContextCheckpoint;
 }

@@ -110,8 +110,12 @@ export function loadAppRegistry(): number {
   if (!existsSync(path)) return 0;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: number; shared?: unknown[]; conversations?: Record<string, Record<string, unknown>> };
-    // A daemon from before version 2 cannot read that: it can go back to this file.
-    if (parsed.version === 1) try { linkSync(path, `${path}.v1`); } catch { /* kept already */ }
+    // A daemon from before version 2 cannot read that: it can go back to this file. Written
+    // anew at once: every start reads it, and the old one can be 100 times the size.
+    if (parsed.version === 1) {
+      try { linkSync(path, `${path}.v1`); } catch { /* kept already */ }
+      scheduleWrite();
+    }
     for (const [id, stored] of Object.entries(parsed.conversations ?? {})) {
       const record = parsed.shared ? { ...stored, system: parsed.shared[stored.system as number], appTools: parsed.shared[stored.appTools as number] } : stored;
       if (isRecord(record) && record.convId === id) records.set(id, shareCommon(record));

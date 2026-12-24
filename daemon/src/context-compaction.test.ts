@@ -9,7 +9,7 @@ import {
   isContextWindowError,
   shouldAutoCompact,
 } from "./context-compaction";
-import {
+import { type MessageMetadata,
   createConversation,
   activeContextCompactionHistoryCount,
   historyPrefixHash,
@@ -54,7 +54,7 @@ test("the replay shares what the transcript has frozen and copies what can still
   expect<unknown>(messages.map(({ role, content, metadata }) => ({ role, content, metadata }))).toEqual(conv.messages);
   expect(messages[0].content).toBe(conv.messages[0].content);
   (messages[1].content as Array<{ text: string }>)[0].text = "changed";
-  messages[1].metadata!.tokens = 0;
+  (messages[1].metadata as MessageMetadata).tokens = 0;
   expect(conv.messages[1]).toMatchObject({ content: [{ text: "new" }], metadata: { tokens: 3 } });
 });
 

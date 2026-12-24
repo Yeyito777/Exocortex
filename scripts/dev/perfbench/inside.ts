@@ -137,6 +137,7 @@ const ids = (sql: string) => (db.query(sql).all() as Array<{ id: string }>).map(
 const has = "deleted_at IS NULL AND EXISTS (SELECT 1 FROM display_entries d WHERE d.conversation_id=conversations.id)";
 const big = ids(`SELECT id FROM conversations WHERE ${has} ORDER BY content_bytes DESC LIMIT 5`);
 const typical = ids(`SELECT id FROM conversations WHERE ${has} AND message_count BETWEEN 20 AND 4000 ORDER BY updated_at DESC LIMIT 60`).filter(id => !big.includes(id)).slice(0, 40);
+const working = ids(`SELECT id FROM conversations WHERE ${has} AND provider='anthropic' ORDER BY content_bytes DESC LIMIT 24`);
 db.close();
 
 const starts: Array<{ socketMs: number; listMs: number }> = [await startDaemon()];
@@ -274,7 +275,7 @@ const turn = async (c: Client, convId: string) => {
   return { ack: ack.ms, first: requestAt[before]! - t, total: end.at - t, delta };
 };
 const fresh = async (c: Client) => { const convId = `${Date.now()}-${(seq++).toString(36).padStart(6, "b")}`; await c.ask({ type: "new_conversation", convId, ...(claude ? { provider: "anthropic", model: "claude-opus-5-6" } : { provider: "openrouter", model: "nousresearch/hermes-4-70b" }), title: "bench" }, "conversation_created"); c.send({ type: "subscribe", convId }); return convId; };
-if (want("turn") || want("watch") || want("long") || want("quiet") || want("faults")) {
+if (want("turn") || want("watch") || want("long") || want("quiet") || want("faults") || want("restart")) {
   // The catalog that says this model takes tools arrives once every provider's refresh settled.
   for (let i = 0; i < 30 && !offered; i++) { rounds = 0; await turn(client, await fresh(client)); if (!offered) await Bun.sleep(500); }
   if (!offered) throw new Error("the fake model was never offered a shell tool");
@@ -396,6 +397,18 @@ if (want("long")) {
   rounds = 8; tokensPerS = 200;
 }
 put("memory · daemon MB", [rss()]);
+if (want("restart") && claude) {
+  // The live daemon restarts with 40 chats at work: their turns are cut off and saved before it may go.
+  rounds = 1000;
+  const c = await Client.open();
+  for (const convId of working) await c.ask({ type: "send_message", convId, text: "benchmark prompt", startedAt: Date.now(), acceptAck: true }, "ack");
+  await Bun.sleep(8000);
+  const t = performance.now();
+  await stall("restart", async () => put("restart · winding down ms", [(await c.ask({ type: "prepare_shutdown", mode: "restart", interruptForReplay: true }, "shutdown_prepared")).ms]));
+  await stopDaemon(); put("restart · old daemon gone ms", [performance.now() - t]);
+  starts.push(await startDaemon()); put("restart · sidebar back ms", [performance.now() - t]);
+  rounds = 8;
+}
 if (want("start")) {
   const stops: number[] = [];
   for (let i = 0; i < 3; i++) { stops.push(await stopDaemon()); starts.push(await startDaemon()); }

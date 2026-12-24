@@ -2522,8 +2522,8 @@ async function orchestrateAdmittedAssistantTurn(
       if (!convStore.appendMessages(convId, salvageTail, { updatedAt: endedAt })) {
         throw new Error(`Conversation ${convId} disappeared while committing interrupted stream recovery`);
       }
-      // Persist the in-place metadata stamp through the explicit rewrite path.
-      if (completedAssistantMetadataChanged) convStore.markDirty(convId, "messages");
+      // The save finds the stamped message by its metadata and writes from there.
+      if (completedAssistantMetadataChanged) convStore.markDirty(convId);
       server.sendToSubscribers(convId, {
         type: "system_message",
         convId,

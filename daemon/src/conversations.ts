@@ -2464,12 +2464,14 @@ export function loadFromDisk(): LoadFromDiskStats {
       || (a.pinned === b.pinned ? 0 : a.pinned ? -1 : 1)
       || a.sortOrder - b.sortOrder,
   );
-  const seen = new Set<string>();    // "folder:pinned:sortOrder"
+  let section: string | undefined;
+  const seen = new Set<number>();    // the section's sortOrders
   let fixed = 0;
   for (const summary of sorted) {
     if (isHiddenConversation(summary.id)) continue;
-    const key = `${summary.folderId ?? "root"}:${summary.pinned}:${summary.sortOrder}`;
-    if (seen.has(key)) {
+    const its = `${summary.folderId ?? ""}:${summary.pinned}`;
+    if (its !== section) { section = its; seen.clear(); }
+    if (seen.has(summary.sortOrder)) {
       summary.sortOrder += 0.001 * ++fixed;
       const conv = get(summary.id);
       if (conv) {
@@ -2477,7 +2479,7 @@ export function loadFromDisk(): LoadFromDiskStats {
         markDirty(conv.id);
       }
     }
-    seen.add(`${summary.folderId ?? "root"}:${summary.pinned}:${summary.sortOrder}`);
+    seen.add(summary.sortOrder);
   }
   if (fixed > 0 || normalizedEffortCount > 0 || index.saved) {
     log("info", `conversations: repaired index (deduplicated=${fixed}, normalizedEffort=${normalizedEffortCount})`);
