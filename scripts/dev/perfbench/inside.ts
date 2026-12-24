@@ -182,9 +182,15 @@ if (want("sidebar")) {
   for (let i = 0; i < 8; i++) { const r = await client.ask({ type: "list_conversations" }, "conversations_list"); t.push(r.ms); b.push(r.bytes / 1024); }
   put("sidebar · list ms", t); put("sidebar · list KB", b);
 }
+/** The database's pages are not in memory: the usual case on one many times larger. */
+const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
+const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
+const forget = () => symbols.posix_fadvise(file, 0, 0, DONTNEED);
 if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]] as const) {
   for (const pass of ["first", "again"]) {
     const t: number[] = [], b: number[] = [], back: number[] = [];
+    // What is still in memory when a run starts differs from run to run.
+    if (pass === "first") forget();
     for (const convId of set) {
       const pageId = `bench_page_${++seq}`;
       const page = client.wait(e => e.reqId === pageId, 20_000).catch(() => null);
@@ -199,10 +205,6 @@ if (want("open")) for (const [kind, set] of [["typical", typical], ["huge", big]
     put(`open ${kind} · ${pass}, with older page ms`, back);
   }
 }
-/** The database's pages are not in memory: the usual case on one many times larger. */
-const { symbols } = dlopen("libc.so.6", { posix_fadvise: { args: [FFIType.i32, FFIType.i64, FFIType.i64, FFIType.i32], returns: FFIType.i32 } });
-const file = openSync(process.env.BENCH_DB!, "r"), DONTNEED = 4;
-const forget = () => symbols.posix_fadvise(file, 0, 0, DONTNEED);
 if (want("cold")) {
   const t: number[] = [], back: number[] = [];
   await stall("open cold", async () => {
