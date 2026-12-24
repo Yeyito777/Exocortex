@@ -11,7 +11,8 @@ import type { LeftLoadStart } from "./load-start";
 import { log } from "./log";
 import type { ToolOutputInfo } from "./protocol";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
-import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
+import type { HistoryWindowOptions } from "./history-pagination";
+import type { DisplayBlocksRequest } from "./display-blocks";
 import type { DisplayEntry } from "./display";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
@@ -25,7 +26,7 @@ import { copyInSlices, discardUnfinishedCopies, type CopyWrite } from "./copy-in
 import { ConversationWriter } from "./conversation-writer";
 import type { WriterConversationStore } from "./writer-conversation-store";
 import { readTableAhead } from "./commands";
-import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport } from "./sqlite-conversation-store";
+import { SqliteConversationStore, sqliteConversationStoreIsCurrent, sqliteConversationStorePath, type IntegrityReport, type LegacyImportReport, type StoredDisplayBlocks } from "./sqlite-conversation-store";
 
 export type {
   ConversationBtwPersistenceState,
@@ -552,8 +553,8 @@ export function loadDisplayPage(
   return backend === "sqlite" ? store().loadDisplayPage(id, turns, beforeEntryIndex, windowOptions) : null;
 }
 
-export function loadDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): { entries: Map<number, DisplayEntry>; storedMessageCount: number } | null {
-  return backend === "sqlite" ? store().loadDisplayEntries(id, ranges, folded) : null;
+export function readDisplayBlocks(id: string, request: DisplayBlocksRequest): StoredDisplayBlocks | null {
+  return backend === "sqlite" ? store().readDisplayBlocks(id, request) : null;
 }
 
 export function loadToolOutputs(id: string, toolCallIds?: readonly string[]): ToolOutputInfo[] | null {

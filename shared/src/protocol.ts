@@ -625,7 +625,7 @@ export interface LoadDisplayBlocksCommand {
   ranges: Array<{ entry: number; start: number; end: number }>;
   /** Return folded blocks, leaving tool inputs and thinking for a later expansion. */
   folded?: boolean;
-  /** Stop the reply at about this many serialized bytes (still at least one block); default and cap 2 MB. */
+  /** Stop the reply at about this many serialized bytes (still at least one block, and up to 128 kB more to end where a stored part does); default and cap 2 MB. */
   maxBytes?: number;
 }
 

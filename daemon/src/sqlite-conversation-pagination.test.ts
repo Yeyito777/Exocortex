@@ -286,9 +286,7 @@ test("folded pages elide the stored projection, and its entries are read back by
   if (turn.type !== "ai") throw new Error("not ai");
   expect(turn.blocks[0]).toMatchObject({ type: "tool_call", toolCallId: "call-0", summary: "", elided: { entry: 1, block: 0 } });
 
-  const read = store.loadDisplayEntries(conv.id, [{ entry: 1, start: 0, end: 1 }, { entry: 99, start: 0, end: 1 }])!;
-  expect([...read.entries.keys()]).toEqual([1]);
-  const stored = read.entries.get(1)!;
-  expect(stored.type === "ai" ? stored.blocks[0] : null).toMatchObject({ type: "tool_call", toolCallId: "call-0", summary: expect.stringContaining("make step-0") });
+  const read = store.readDisplayBlocks(conv.id, { ranges: [{ entry: 1, start: 0, end: 1 }, { entry: 99, start: 0, end: 1 }], folded: false, maxBytes: 1_000_000 })!;
+  expect(JSON.parse(`[${read.ranges}]`)).toMatchObject([{ entry: 1, start: 0, blocks: [{ type: "tool_call", toolCallId: "call-0", summary: expect.stringContaining("make step-0") }] }]);
   expect(read.storedMessageCount).toBe(full.storedMessageCount);
 });

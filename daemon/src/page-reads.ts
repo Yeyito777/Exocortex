@@ -2,12 +2,14 @@
  * Pages of a chat's display, read off the main thread.
  *
  * Opening a chat takes up to a thousand reads that may each wait for the disk,
- * and unpacking what they give takes tens of milliseconds. A worker of its own
- * does both, so that an open waits neither for whole-chat reads
+ * and unpacking what they give takes tens of milliseconds; so does the hidden
+ * work of a long turn. A worker of its own does both, so that an open waits
+ * neither for whole-chat reads
  * (stored-reads.ts) nor for a worker to start. The main thread uses the pages
  * only if the chat is still what the worker read (conversations.ts).
  */
 import { existsSync } from "node:fs";
+import type { DisplayBlocksRequest } from "./display-blocks";
 import type { HistoryWindowOptions } from "./history-pagination";
 import { log } from "./log";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
@@ -34,8 +36,19 @@ export interface FirstPage extends PageAnswer {
 }
 /** Both pages are of one snapshot. The first does not wait for the older one; that is null if it could not be read. */
 export interface StoredPages extends FirstPage { older: Promise<PageAnswer | null> | null }
-export type PageWorkerRequest = { type: "start"; path: string } | { type: "read"; read: number; request: PagesRequest };
-export type PageWorkerResponse = { ready: true } | { read: number; first: FirstPage } | { read: number; older: PageAnswer } | { read: number; error: string };
+/** What load_display_blocks answers with. */
+export interface ReadBlocks {
+  /** DisplayBlocksAnswer.ranges as UTF-8. */
+  ranges: Uint8Array;
+  truncated: boolean;
+  /** Of the chat it was read from; both null when the worker's store has no such chat. */
+  revision: string | null;
+  storedMessageCount: number | null;
+}
+export type PageWorkerRequest = { type: "start"; path: string } | { type: "read"; read: number; request: PagesRequest }
+  | { type: "blocks"; read: number; id: string; request: DisplayBlocksRequest };
+export type PageWorkerResponse = { ready: true } | { read: number; first: FirstPage } | { read: number; older: PageAnswer }
+  | { read: number; blocks: ReadBlocks } | { read: number; error: string };
 
 export function pageRequest(turns: number, beforeEntryIndex: number | undefined, windowOptions: HistoryWindowOptions = {}): PageRequest {
   const { isOwnSubagent, ...options } = windowOptions;
@@ -52,6 +65,8 @@ const ANSWER_MS = 2000;
 /** On a very busy machine a worker needs seconds to start; past this it never will. */
 const START_MS = 15_000;
 
+type Answered = (answer: Exclude<PageWorkerResponse, { ready: true }> | null) => void;
+
 export class PageReader {
   private worker: Worker | null = null;
   /** Until when the worker may be starting; 0 once it has. */
@@ -59,7 +74,7 @@ export class PageReader {
   private last = 0;
   private limit: ReturnType<typeof setTimeout> | undefined;
   /** Who waits for each read's next answer; null when there will be none. */
-  private readonly waiting = new Map<number, (answer: Exclude<PageWorkerResponse, { ready: true }> | null) => void>();
+  private readonly waiting = new Map<number, Answered>();
 
   constructor(private readonly path: string, private readonly answerMs = ANSWER_MS, private readonly createWorker = defaultWorker) {
     this.start();
@@ -67,10 +82,8 @@ export class PageReader {
 
   /** Null when the worker failed or took too long. */
   read(request: PagesRequest): Promise<StoredPages | null> {
-    const worker = this.worker ?? this.start();
-    const read = ++this.last;
     const { promise, resolve } = Promise.withResolvers<StoredPages | null>();
-    this.waiting.set(read, answer => {
+    const read = this.ask(read => ({ type: "read", read, request }), answer => {
       if (!answer || !("first" in answer)) return resolve(null);
       let older: Promise<PageAnswer | null> | null = null;
       if (answer.first.olderFollows) older = new Promise(done => {
@@ -78,9 +91,23 @@ export class PageReader {
       });
       resolve({ ...answer.first, older });
     });
-    if (this.waiting.size === 1) this.watch();
-    worker.postMessage({ type: "read", read, request } satisfies PageWorkerRequest);
     return promise;
+  }
+
+  /** Null when the worker failed or took too long. */
+  readBlocks(id: string, request: DisplayBlocksRequest): Promise<ReadBlocks | null> {
+    return new Promise(resolve => {
+      this.ask(read => ({ type: "blocks", read, id, request }), answer => resolve(answer && "blocks" in answer ? answer.blocks : null));
+    });
+  }
+
+  private ask(request: (read: number) => PageWorkerRequest, answered: Answered): number {
+    const worker = this.worker ?? this.start();
+    const read = ++this.last;
+    this.waiting.set(read, answered);
+    if (this.waiting.size === 1) this.watch();
+    worker.postMessage(request(read));
+    return read;
   }
 
   stop(): void { this.end(); }
@@ -136,12 +163,13 @@ function defaultWorker(): Worker {
   return new Worker((existsSync(source) ? source : new URL("./page-read-worker.js", import.meta.url)).href, { type: "module" });
 }
 
-type Reader = Pick<PageReader, "read" | "stop">;
+type Reader = Pick<PageReader, "read" | "readBlocks" | "stop">;
 let reader: Reader | null = null;
 /** At daemon start: starting a worker takes a few hundred milliseconds, which the first open would wait for. */
 export function startPageReader(): Reader { return reader ??= new PageReader(sqliteConversationStorePath()); }
 export function stopPageReader(): void { reader?.stop(); reader = null; }
 export function readPages(request: PagesRequest): Promise<StoredPages | null> { return startPageReader().read(request); }
+export function readBlocks(id: string, request: DisplayBlocksRequest): Promise<ReadBlocks | null> { return startPageReader().readBlocks(id, request); }
 /** Returns the one used before. */
 export function usePageReaderForTest(next: Reader): Reader | null {
   const previous = reader;

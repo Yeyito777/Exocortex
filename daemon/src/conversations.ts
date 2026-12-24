@@ -33,8 +33,9 @@ import { isDeepStrictEqual } from "node:util";
 import { contextMessageChars } from "./context-token-attribution";
 import { externalIntegrationsByConversation, getConversationExternalIntegrations } from "./external-notifications";
 import * as displayPageStore from "./display-page-store";
-import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
-import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
+import type { HistoryWindowOptions } from "./history-pagination";
+import { answerDisplayBlocks, type DisplayBlocksAnswer, type DisplayBlocksRequest } from "./display-blocks";
+import { pageFor, pageRequest, readBlocks, readPages, type PagesRequest, type StoredPages } from "./page-reads";
 import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
@@ -3783,12 +3784,15 @@ export function displayIsStored(id: string): boolean {
 /** What reading a chat's pages ahead gave: them, or why there are none. */
 export interface PageRead { stored: StoredPages | null; failed?: boolean; ms: number; /** getStoredDisplayPage gave this page. */ used?: boolean }
 
+/** How often a chat that changes while it is read is read again in the worker. */
+const READ_ATTEMPTS = 3;
+
 /**
  * Pages read in a worker, for getStoredDisplayPage to use in the step that
  * follows. Null when the store does not have this chat's display. A chat that
  * keeps changing is read here in the end; its pages are in memory by then.
  */
-export async function readPagesAhead(request: PagesRequest, attempts = 3): Promise<PageRead | null> {
+export async function readPagesAhead(request: PagesRequest, attempts = READ_ATTEMPTS): Promise<PageRead | null> {
   const { id } = request;
   const startedAt = performance.now();
   const took = () => ({ ms: performance.now() - startedAt });
@@ -3924,26 +3928,39 @@ export function getDisplayData(id: string, includeToolOutputs = true): Conversat
 }
 
 /**
- * The display entries these block ranges name by absolute history index (as
- * history cursors count), for load_display_blocks. Indices past the history
- * are left out; blocks outside the ranges may be holes, and with `folded`
- * hidden ones may come elided.
+ * What load_display_blocks answers: blocks by reference (absolute history index,
+ * as history cursors count), read in a worker like pages. Those past the history
+ * are left out. Null when there is no such chat.
  */
-export function getDisplayEntries(id: string, ranges: readonly DisplayBlockRange[], folded = false): Map<number, DisplayEntry> | null {
-  const runtime = conversations.get(id);
-  if (runtime && archiveWindow(runtime.messages) && dirty.has(id)) flush(id);
-  if (!summaries.has(id) && !conversations.has(id)) return null;
-  if (storedInSqlite(id) && !dirty.has(id)) {
-    const read = persistence.loadDisplayEntries(id, ranges, folded);
-    const loaded = conversations.get(id);
-    if (read && !(loaded && read.storedMessageCount !== storedMessageCount(loaded.messages))) return read.entries;
+export async function loadDisplayBlocks(id: string, request: DisplayBlocksRequest): Promise<{ ranges: Uint8Array; truncated: boolean } | null> {
+  for (let attempt = 0; attempt < READ_ATTEMPTS && displayIsStored(id); attempt++) {
+    // What is on its way to the disk is part of the answer.
+    if (saving(id)) await saved(id).catch(() => {});
+    const read = await readBlocks(id, request);
+    if (!read) break;
+    if (displayIsStored(id) && !saving(id) && persistence.conversationReadIsCurrent(id, read.revision) && countsLoaded(id, read.storedMessageCount)) return read;
   }
-  const snapshot = getRenderSnapshot(id, false);
-  if (!snapshot) return null;
-  const history = snapshot.entries.filter((entry) => entry.type !== "system_instructions");
-  const entries = new Map<number, DisplayEntry>();
-  for (const { entry: index } of ranges) if (index >= 0 && index < history.length) entries.set(index, history[index]!);
-  return entries;
+  const { ranges, truncated } = displayBlocksHere(id, request) ?? {};
+  return ranges === undefined ? null : { ranges: new TextEncoder().encode(ranges), truncated: truncated! };
+}
+
+/** Of a chat whose display is not all stored, that keeps changing, or that the worker failed to read. */
+function displayBlocksHere(id: string, request: DisplayBlocksRequest): DisplayBlocksAnswer | null {
+  if (displayIsStored(id)) {
+    const read = job("display blocks read here", () => persistence.readDisplayBlocks(id, request));
+    if (read && countsLoaded(id, read.storedMessageCount)) return read;
+  }
+  const history = getRenderSnapshot(id, false)?.entries.filter(entry => entry.type !== "system_instructions");
+  return history ? answerDisplayBlocks(request, (index, from) => {
+    const entry = history[index];
+    return entry?.type === "ai" && from < entry.blocks.length ? entry.blocks.slice(from, from + 1) : null;
+  }) : null;
+}
+
+/** Whether a read has every message of the chat in memory, also ones it was given without being marked dirty. */
+function countsLoaded(id: string, stored: number | null): boolean {
+  const runtime = conversations.get(id);
+  return !runtime || stored === storedMessageCount(runtime.messages);
 }
 
 export function getToolOutputs(id: string, toolCallIds?: readonly string[]): ToolOutputInfo[] | null {

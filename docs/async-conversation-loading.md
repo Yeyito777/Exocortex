@@ -29,7 +29,8 @@ changed it is stored; the copies' pages are read one after another, so an open
 waits for one of them at most. A chat that changes meanwhile is pushed once,
 as it is by then: a push never reads here because of that. Leaving a chat is
 acknowledged at once, its copy's update follows. `load_display_blocks` is read
-on the main thread.
+there too (`display-blocks.ts`): only what the answer holds, which ends where a
+stored part does, so that the next request reads none of it again.
 
 `history_updated` (the newest turns, at the end of a turn and when a sleep or
 instructions change what is stored; `sendNewestHistory`) goes only to a chat
@@ -145,8 +146,10 @@ the whole chat.
   Same-conversation admission joins that lane rather than duplicating its read.
 - The rows of one chat lie all over the database file, and SQLite waits for one
   page after another. On Linux the worker therefore has the system read them many
-  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). Opens do without:
-  their disk waits are few and mostly in `display_parts`.
+  at a time, 512 to 1,024 rows ahead (`chat-read-ahead.ts`). The worker that
+  reads a page of the display does the same for its entries, 32 at first and
+  twice as many at each step: the chat view of an owner chat goes back through
+  hundreds of them.
 - A compaction divider without a checkpoint is found while the rows are read,
   not by a scan of the chat before it.
 - Each worker retains at most eight verified windows with a 64 MiB accounted
