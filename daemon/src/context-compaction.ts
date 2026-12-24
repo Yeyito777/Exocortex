@@ -278,6 +278,10 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
   const partial = lacksOlderMessages(conv);
   if (partial && older === undefined) throw new Error("The older messages of this conversation are not loaded; refusing to replay a part of it");
   const before = partial && older !== "left out" ? older! : [];
+  if (partial && older !== "left out"
+      && before.filter(isReplayHistoryMessage).length < window!.prefixHistoryCount - (active?.transcriptHistoryCount ?? 0)) {
+    throw new Error("The older messages of this conversation do not reach those in memory; refusing to replay it with a gap");
+  }
   if (!active) {
     if ((window?.sparse && !partial) || conv.messages.some(isArchivedMessage)) {
       throw new Error("Saved compaction checkpoint is missing; refusing archive-header replay");

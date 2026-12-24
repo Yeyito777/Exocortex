@@ -899,13 +899,22 @@ export async function getFullAsync(id: string, why: string): Promise<Conversatio
 
 /**
  * All rows in use of a chat that is in memory from a recent prompt on
- * (load-start.ts), for a turn that cannot go on from there. No turn may be
- * running; the caller owns the conversation meanwhile.
+ * (load-start.ts), for a turn that cannot go on from there, which gives its
+ * handoff token. No other may be running or starting: it holds the object that
+ * is replaced here.
  */
-export async function getWholeAsync(conv: Conversation, why: string): Promise<Conversation> {
-  return isRecentPart(conv.messages) ? replaceByLoad(conv, false, why, () => streaming.getActiveJob(conv.id) !== undefined) : conv;
+export async function getWholeAsync(conv: Conversation, why: string, turn?: symbol): Promise<Conversation> {
+  const busy = () => streaming.getActiveJob(conv.id) !== undefined
+    || (streaming.isStreamHandoffActive(conv.id) && streaming.getStreamHandoffToken(conv.id) !== turn);
+  return isRecentPart(conv.messages) ? replaceByLoad(conv, false, why, busy) : conv;
 }
 
+/** Until no turn is starting: it runs, or gave up. */
+async function startingTurnSettled(id: string, timeoutMs = 10_000): Promise<void> {
+  for (const deadline = Date.now() + timeoutMs; streaming.isStreamHandoffActive(id) && Date.now() < deadline;) await Bun.sleep(10);
+}
+
+/** The only place where an object in memory is replaced; `busy` says whether anyone else holds it. */
 async function replaceByLoad(current: Conversation, full: boolean, why: string, busy: () => boolean): Promise<Conversation> {
   const id = current.id;
   if (busy()) throw new Error("Cannot materialize a changing archive");
@@ -918,6 +927,7 @@ async function replaceByLoad(current: Conversation, full: boolean, why: string, 
       releaseArchiveWindow(current.messages);
       // All of it is stored as it was in memory. A turn about to continue the goal knows it by the object (goalAtAdmission).
       result.conversation.goal = current.goal;
+      result.conversation.effort = normalizeEffort(current.provider, current.model, result.conversation.effort);
       retainConversation(result.conversation);
       logRuntimeLoad(result, started, { why });
       return result.conversation;
@@ -1848,6 +1858,11 @@ export async function applyPendingSystemInstructions(id: string): Promise<boolea
   }
   const text = pendingSystemInstructions.get(id);
   if (text === undefined || systemInstructionsLocked(id)) return false;
+  if (archiveWindow(conv.messages)?.sparse) {
+    // Setting them would come back here at once, without end.
+    log("error", `conversations: pending instructions for ${id} not applied: its full load is still a part`);
+    return false;
+  }
   setSystemInstructions(id, text);
   log("info", `conversations: applied instructions saved mid-turn for ${id}`);
   return true;
@@ -2058,7 +2073,12 @@ async function performUnwindTo(
   deferLeaseRelease: boolean,
   onCommitted: ((result: ConversationUnwindResult) => void) | undefined,
 ): Promise<ConversationUnwindResult | null> {
-  const loaded = conversations.get(id) ?? await getAsync(id);
+  let loaded = conversations.get(id) ?? await getAsync(id);
+  if (loaded && isRecentPart(loaded.messages)) {
+    // A turn that is starting may need the whole chat too, and replace what is in memory.
+    await startingTurnSettled(id);
+    loaded = conversations.get(id) ?? await getAsync(id);
+  }
   const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt);
   if (!reaching) return null;
   const conv = reaching.conv;
