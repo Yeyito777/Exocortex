@@ -1780,7 +1780,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       for (const update of result.folderInstructions ?? []) {
         server.broadcast({ type: "folder_instructions_updated", reqId, folderId: update.folderId, text: update.text });
         for (const convId of convStore.listFolderConversationIds(update.folderId)) {
-          sendCompactHistoryUpdated(convId);
+          broadcastConversationHistoryUpdated(server, convId);
         }
       }
       broadcastSidebarStatePatch(previousSidebarState);
@@ -3677,7 +3677,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const result = convStore.reloadStoreChanges(cmd.changed, cmd.removed);
         broadcastSidebarStatePatch(before);
         for (const id of result.changed) {
-          if (server.hasSubscribers(id)) broadcastConversationHistoryUpdated(server, id);
+          broadcastConversationHistoryUpdated(server, id);
         }
         server.sendTo(client, { type: "store_changes_reloaded", reqId: cmd.reqId, ...result });
         break;

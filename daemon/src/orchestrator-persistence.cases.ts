@@ -42,7 +42,7 @@ function server(events: Array<Record<string, unknown>> = []) {
     sendToSubscribersExcept: (_convId: string, event: Record<string, unknown>) => { events.push(event); },
     subscribe: () => {},
     unsubscribe: () => {},
-    hasSubscribers: () => false,
+    hasSubscribers: () => true,
     hasLegacyHistorySubscribers: () => false,
     sendHistoryUpdatedToSubscribers: (
       _convId: string,

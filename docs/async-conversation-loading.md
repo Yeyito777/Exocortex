@@ -31,6 +31,12 @@ as it is by then: a push never reads here because of that. Leaving a chat is
 acknowledged at once, its copy's update follows. `load_display_blocks` is read
 on the main thread.
 
+`history_updated` (the newest turns, at the end of a turn and when a sleep or
+instructions change what is stored; `sendNewestHistory`) goes only to a chat
+somebody has open, after its save, from the same worker. It may come when the
+next turn is already running, and then carries that turn's live part. Rewrites
+that reset the window (`/trim`, an unwind) still build it at once.
+
 ## Read and integrity model
 
 - `conversation-load-worker.ts` owns readonly SQLite connections. A consistent

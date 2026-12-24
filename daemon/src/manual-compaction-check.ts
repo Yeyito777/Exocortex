@@ -47,6 +47,9 @@ const server = {
   hasSubscribers() {
     return true;
   },
+  hasLegacyHistorySubscribers() {
+    return false;
+  },
 };
 
 try {

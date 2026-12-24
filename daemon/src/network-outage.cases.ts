@@ -35,7 +35,7 @@ function server(events: Event[] = []) {
     sendToSubscribersExcept: (_convId: string, event: Event) => { events.push(event); },
     subscribe: () => {},
     unsubscribe: () => {},
-    hasSubscribers: () => false,
+    hasSubscribers: () => true,
     hasLegacyHistorySubscribers: () => false,
     sendHistoryUpdatedToSubscribers: (_convId: string, _legacy: Event, paginated: Event) => { events.push(paginated); },
   };
