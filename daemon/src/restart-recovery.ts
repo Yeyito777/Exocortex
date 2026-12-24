@@ -12,7 +12,8 @@ import {
   readInterruptedStreamIds,
   writeInterruptedStreamIds,
 } from "./restart-markers";
-import { orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage } from "./orchestrator";
+import { orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
+import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { broadcastUsageUpdate, type DaemonServer } from "./server";
 import * as convStore from "./conversations";
 import { handleUsageHeaders, refreshUsage } from "./usage";
@@ -55,6 +56,21 @@ export interface PrepareShutdownReplayResult {
  * graceful-restart time whenever anything was streaming.
  */
 const SHUTDOWN_SETTLE_POLL_MS = 10;
+
+/**
+ * Conversations this daemon is to replay whose turn has not begun: a big one
+ * takes seconds to load. Stopped again before that, it leaves them to the next.
+ */
+const notReplayedYet = new Set<string>();
+
+function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>): Promise<T> {
+  notReplayedYet.add(convId);
+  turn.then((outcome) => {
+    // A daemon that is stopping refuses to begin it.
+    if (outcome.ok || outcome.aborted || !getDaemonShutdownMode()) notReplayedYet.delete(convId);
+  }, () => { notReplayedYet.delete(convId); });
+  return turn;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -103,7 +119,7 @@ export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_REST
   };
 
   let stillStreaming = convStore.listRunningConversationIds();
-  record(convStore.listRestartRecoverableConversationIds());
+  record([...convStore.listRestartRecoverableConversationIds(), ...[...notReplayedYet].filter(id => convStore.hasConversation(id) && !convStore.isStreaming(id))]);
   abortRunning(stillStreaming);
 
   const deadline = Date.now() + timeoutMs;
@@ -249,7 +265,8 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   }
 
   // Clear once we have captured the work list. This avoids an infinite replay
-  // loop if a recovered replay itself errors or the daemon is restarted again.
+  // loop if a recovered replay itself errors or crashes the daemon. One that has
+  // not begun when the daemon is restarted again is recorded anew (trackReplay).
   clearInterruptedStreamIds();
 
   const scheduled: string[] = [];
@@ -291,7 +308,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     if (pendingNotification) {
       const taskAlreadyStarted = progress.get(pendingNotification.id)?.started || hasSubagentTaskStarted(pendingNotification);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
-      const turn = taskAlreadyStarted
+      const turn = trackReplay(convId, taskAlreadyStarted
         ? orchestrateReplayConversation(
             server,
             null,
@@ -317,7 +334,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
                 sourceId: pendingNotification.parentConvId,
               },
             },
-          );
+          ));
       void turn.then((outcome) => {
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
@@ -342,7 +359,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     // Starting with a fresh goal continuation here would instead skip the interrupted
     // worker turn entirely.
     log("info", `restart-recovery: replaying interrupted conversation ${convId}`);
-    void orchestrateReplayConversation(
+    void trackReplay(convId, orchestrateReplayConversation(
       server,
       null,
       undefined,
@@ -350,7 +367,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       Date.now(),
       callbacks,
       { resumesInterruptedRun: true },
-    ).then((outcome) => {
+    )).then((outcome) => {
       if (outcome.ok) {
         log("info", `restart-recovery: replay completed for ${convId}`);
       } else {
