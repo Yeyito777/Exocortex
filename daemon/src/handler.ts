@@ -299,6 +299,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     backfillCursors?: string;
     live: LiveBlocksBase | null;
     liveKey: string | null;
+    /** The client has just left it: the next update goes out even when nothing changed. */
+    left?: boolean;
+    /** An update of it is queued behind other page reads. */
+    waitsForPage?: boolean;
   }
   /** What a copy's live part shows besides token counts (`described` its blocks): an update goes out when it changes. */
   const liveKeyOf = (live: AIMessagePayload | null, described: LiveBlocksBase | null): string | null => live
@@ -1342,14 +1346,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     if (cmd.turns === undefined ? !client.capabilities?.has("history-pagination") : !isValidHistoryTurns(cmd.turns)) return null;
     if (cmd.viewport !== undefined && !isValidHistoryViewport(cmd.viewport)) return null;
-    const { turns, options } = openingWindow(client, convId, cmd.turns, cmd.viewport);
-    const backfill = isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill : undefined;
+    return readNewestPages(client, convId, cmd.turns, cmd.viewport, isValidInitialBackfill(cmd.initialBackfill) ? cmd.initialBackfill.turns : undefined);
+  };
+  const readNewestPages = (client: ConnectedClient, convId: string, turns: number | undefined, viewport: HistoryViewport | undefined, backfillTurns: number | undefined, attempts?: number): Promise<PageRead | null> => {
+    const newest = openingWindow(client, convId, turns, viewport);
     return convStore.readPagesAhead({
       id: convId,
-      first: pageRequest(turns, undefined, options),
-      ...(backfill ? { older: pageRequest(backfill.turns, undefined,
-        olderWindow(client, convId, cmd.viewport?.folded === true, { chatViewport: cmd.viewport })) } : {}),
-    });
+      first: pageRequest(newest.turns, undefined, newest.options),
+      ...(backfillTurns ? { older: pageRequest(backfillTurns, undefined,
+        olderWindow(client, convId, viewport?.folded === true, { chatViewport: viewport })) } : {}),
+    }, attempts);
   };
   const isValidHistoryTurns = (turns: number) => Number.isSafeInteger(turns) && turns >= 1 && turns <= MAX_HISTORY_REQUEST_TURNS;
   const isValidHistoryPageRequest = ({ beforeEntryIndex, beforeBlockIndex = 0, turns }: LoadConversationHistoryCommand) =>
@@ -1639,17 +1645,49 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       for (const convId of dirty) {
         const record = records.get(convId);
         // An open conversation's events follow it; leaving it marks it again.
-        if (record && !client.subscriptions?.has(convId)) job("history_push page", () => pushCopyUpdate(client, records, convId, record));
+        if (record && !client.subscriptions?.has(convId)) pushCopyUpdate(client, records, convId, record);
       }
     }
   }
 
+  /** The pages of watched copies are read one after another: an open waits for one of them at most. */
+  let copyReads = Promise.resolve();
+
   /**
-   * Bring one watched copy up to date: a changed page against the last one
-   * sent, the live blocks against theirs. With `confirm`, an unchanged copy
-   * is confirmed current too (the client just left it, so it followed events).
+   * Bring one watched copy up to date: now when its page is the same, else
+   * once a save under way is stored and the page reader has the new one. A
+   * chat that changes meanwhile is pushed once, as it is by then.
    */
-  function pushCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord, confirm = false): void {
+  function pushCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord): void {
+    if (!convStore.getSummary(convId) || isHiddenConversation(convId) || convStore.getHistoryRev(convId) === record.rev) {
+      return sendCopyUpdate(client, records, convId, record);
+    }
+    if (record.waitsForPage) return;
+    record.waitsForPage = true;
+    // Opened again, an open's events follow it, and leaving it marks it again.
+    const gone = () => client.socket?.destroyed || records.get(convId) !== record || client.subscriptions?.has(convId);
+    const update = async () => {
+      record.waitsForPage = false;
+      if (gone()) return;
+      const { turns, viewport, backfillTurns } = record.request;
+      const read = convStore.saving(convId) ? undefined : await readNewestPages(client, convId, turns, viewport, backfillTurns, 1);
+      const older = await read?.stored?.older ?? null;
+      if (gone()) return;
+      if (read === undefined || (read && (convStore.saving(convId) || !(read.failed || convStore.isCurrentRead(convId, read))))) return markHistoryPushDirty(convId);
+      job("history_push page", () => sendCopyUpdate(client, records, convId, record, read, older));
+    };
+    // The save is waited for outside the queue: a slow one holds up no other chat's update.
+    void convStore.saved(convId).catch(() => {}).then(() => {
+      copyReads = copyReads.then(update).catch(error => log("warn", `handler: updating a client's copy of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`));
+    });
+  }
+
+  /**
+   * Send what changed: the page against the last one sent, the live blocks
+   * against theirs. A copy the client has just left is confirmed current too
+   * when nothing did (it followed events until then).
+   */
+  function sendCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord, read: PageRead | null = null, older: PageAnswer | null = null): void {
     const unwatch = () => {
       records.delete(convId);
       server.sendTo(client, { type: "history_push", convId, unwatched: true });
@@ -1661,7 +1699,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const rev = convStore.getHistoryRev(convId);
     if (rev !== record.rev) {
       const { turns, viewport, backfillTurns } = record.request;
-      const built = sendCompactConversationLoaded(client, convId, undefined, turns, undefined, undefined, viewport, backfillTurns ? "push" : undefined, { build: true });
+      const built = sendCompactConversationLoaded(client, convId, undefined, turns, undefined, undefined, viewport, backfillTurns ? "push" : undefined, { build: true, read });
       if (!built) return unwatch();
       const { pendingAI, initialBackfillReqId: _backfill, ...page } = built.full;
       push.loaded = encodePagePush(page, record.page);
@@ -1669,7 +1707,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // The backfill from the same snapshot, as an open would follow it with.
       const backfill = backfillTurns && built.olderCursor
         ? sendCompactConversationHistory(client, convId, built.olderCursor.beforeEntryIndex, built.olderCursor.beforeBlockIndex,
-          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport })
+          backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport, ...(older ? { older: { answer: older, rev } } : {}) })
         : null;
       if (backfill) {
         const next = pageBase(backfill.entries);
@@ -1697,7 +1735,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       record.live = described;
       record.liveKey = liveKey;
     }
-    if (!confirm && !push.loaded && push.live === undefined) return;
+    if (!record.left && !push.loaded && push.live === undefined) return;
+    record.left = false;
     record.previous = previous;
     push.copySeq = record.seq = nextCopySeq++;
     server.sendTo(client, push);
@@ -2870,7 +2909,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Its copy, followed by events while open, is brought up to date (or confirmed) now and kept current from here.
         const records = copyRecords.get(client);
         const record = records?.get(cmd.convId);
-        if (records && record) pushCopyUpdate(client, records, cmd.convId, record, true);
+        if (records && record) {
+          record.left = true;
+          pushCopyUpdate(client, records, cmd.convId, record);
+        }
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, convId: cmd.convId });
         break;
       }
