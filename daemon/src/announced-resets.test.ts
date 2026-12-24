@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "fs";
+import { flushDiskSync } from "./disk-queue";
 import { tmpdir } from "os";
 import { join } from "path";
 import { ANNOUNCED_RESET_GRACE_MS, createAnnouncedResetStore, validateAnnouncedReset, weeklyResetLanded, type AnnouncedResetStore } from "./announced-resets";
@@ -29,6 +30,8 @@ function weekly(utilization: number, resetsAt: number | null, capacity?: number)
 }
 
 const flush = () => new Promise<void>(resolve => queueMicrotask(resolve));
+
+const saved = (path: string) => { flushDiskSync(path); return JSON.parse(readFileSync(path, "utf8")); };
 
 describe("validateAnnouncedReset", () => {
   test("accepts a time ahead with a link and note", () => {
@@ -138,14 +141,14 @@ describe("announced reset store", () => {
     const first = harness(path);
     first.store.set("openai", { landsBy: T0 + DAY, url: "https://x.com/a/status/1" });
     first.store.observe("openai", weekly(85, T0 + 3 * DAY));
-    expect(JSON.parse(readFileSync(path, "utf8")).openai.landsBy).toBe(T0 + DAY);
+    expect(saved(path).openai.landsBy).toBe(T0 + DAY);
 
     const second = harness(path);
     expect(second.store.get("openai")).toEqual({ landsBy: T0 + DAY, setAt: T0, url: "https://x.com/a/status/1" });
     // The reading from before the restart still counts: the next one shows the reset.
     second.store.observe("openai", weekly(0, T0 + 7 * DAY));
     expect(second.store.get("openai")).toBeNull();
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({});
+    expect(saved(path)).toEqual({});
   });
 
   test("an expired file entry is dropped on load", () => {
@@ -157,6 +160,6 @@ describe("announced reset store", () => {
     const second = createAnnouncedResetStore({ path, now: () => T0 + HOUR + ANNOUNCED_RESET_GRACE_MS + 1 });
     stores.push(second);
     expect(second.list()).toEqual({});
-    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({});
+    expect(saved(path)).toEqual({});
   });
 });

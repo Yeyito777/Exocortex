@@ -26,13 +26,14 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { EXEC_ACK_TIMEOUT_MS, EXEC_SILENCE_TIMEOUT_MS, ExecLiveness, INSTALL_ID_PATTERN, execStallMessage } from "@exocortex/shared/command-exec";
 import { readExocortexConfig } from "@exocortex/shared/config";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ClientExecRequestEvent, ClientExecResultCommand, ClientHostInfo, Event } from "@exocortex/shared/protocol";
+import { flushDiskSync, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 import type { ConnectedClient } from "./server";
 import { timerDelayMs } from "./tools/util";
@@ -163,6 +164,7 @@ function registryPath(): string {
 function loadedRegistry(): Map<string, MachineRecord> {
   if (registry) return registry;
   registry = new Map();
+  flushDiskSync(registryPath());
   try {
     const file = JSON.parse(readFileSync(registryPath(), "utf8")) as { machines?: Record<string, Partial<MachineRecord>> } | null;
     for (const [key, record] of Object.entries(file?.machines ?? {})) {
@@ -188,14 +190,9 @@ function saveRegistry(map: Map<string, MachineRecord>): void {
     map.delete(stalest[0]);
   }
   const path = registryPath();
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ version: 2, machines: Object.fromEntries(map) }, null, 2) + "\n");
-    renameSync(tmp, path);
-  } catch (error) {
-    log("warn", `client-hosts: could not save ${path}: ${error instanceof Error ? error.message : String(error)}`);
-  }
+  writeFileSoon(path, () => JSON.stringify({ version: 2, machines: Object.fromEntries(map) }, null, 2) + "\n", {
+    onError: error => log("warn", `client-hosts: could not save ${path}: ${error instanceof Error ? error.message : String(error)}`),
+  });
 }
 
 /** user@hostname with the hostname lowercased, for matching what the user typed. */
@@ -620,6 +617,7 @@ export function resetClientHostsForTest(): void {
   pending.clear();
   wroteFrom.clear();
   registry = new Map();
+  flushDiskSync(registryPath());
   rmSync(registryPath(), { force: true });
   setClientExecLivenessForTest(null);
 }

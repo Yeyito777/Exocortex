@@ -184,8 +184,9 @@ function isCurrentStoredSession(stored: StoredOpenAIAuth): boolean {
   return authSessionFingerprint(loadStoredAuth()) === authSessionFingerprint(stored);
 }
 
+/** Sessions are checked every minute of use: nothing is written when only the date would change. */
 function persistIfChanged(current: StoredOpenAIAuth, next: StoredOpenAIAuth): void {
-  if (JSON.stringify(current) !== JSON.stringify(next)) {
+  if (JSON.stringify({ ...current, updatedAt: "" }) !== JSON.stringify({ ...next, updatedAt: "" })) {
     saveStoredAuth(next);
   }
 }
@@ -790,7 +791,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
   ) {
     const enriched = await enrichStoredAuth(stored);
     if (!isCurrentStoredSession(stored)) return getVerifiedChatGPTSession();
-    saveStoredAuth(enriched);
+    persistIfChanged(stored, enriched);
     return cacheVerifiedSession({ kind: "chatgpt", accessToken: enriched.tokens.accessToken, accountId: enriched.accountId, accountKey: getAccountKey(enriched) });
   }
 
@@ -811,7 +812,7 @@ async function getVerifiedChatGPTSession(opts: { forceRefresh?: boolean } = {}):
   if (stored?.tokens?.accessToken && await verifyStoredSession(stored.tokens.accessToken, stored.accountId)) {
     const enriched = await enrichStoredAuth(stored);
     if (!isCurrentStoredSession(stored)) return getVerifiedChatGPTSession();
-    saveStoredAuth(enriched);
+    persistIfChanged(stored, enriched);
     return cacheVerifiedSession({ kind: "chatgpt", accessToken: enriched.tokens.accessToken, accountId: enriched.accountId, accountKey: getAccountKey(enriched) });
   }
 

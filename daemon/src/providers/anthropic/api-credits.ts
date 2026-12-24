@@ -33,13 +33,14 @@
  */
 
 import { runCommand } from "../../commands";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
-import { dirname, join } from "path";
+import { existsSync, readFileSync } from "fs";
+import { join } from "path";
 import { readExocortexConfig } from "@exocortex/shared/config";
 import { externalToolsDir, runtimeDir } from "@exocortex/shared/paths";
 import { claudeRequestCostUsd, type ClaudeRequestUsage } from "@exocortex/shared/token-pricing";
 import type { ApiCreditGrantLeft, ApiCreditPool, ApiCreditsUsage } from "../../messages";
 import type { AccountCredits } from "@exocortex/shared/protocol";
+import { flushDiskSync, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
 import { apiKeyCredit, apiKeyDailySpendUsd, recordApiKeyUsage } from "../openai/api-key-usage";
 import { consoleOrgs, consoleSignInNeeded, startCreditSync, syncConsoleCredits, syncedBalance } from "./credit-sync";
@@ -293,6 +294,7 @@ function loadStates(): Map<string, KeyState> {
   if (states) return states;
   states = new Map();
   try {
+    flushDiskSync(stateFile());
     const parsed = JSON.parse(readFileSync(stateFile(), "utf-8")) as Record<string, KeyState>;
     for (const [id, entry] of Object.entries(parsed)) {
       if (SECRET_NAME_RE.test(id) && typeof entry?.spentUntil === "number") {
@@ -310,15 +312,9 @@ function saveStates(): void {
   for (const [id, entry] of loadStates()) {
     if (entry.spentUntil !== undefined) out[id] = { spentUntil: entry.spentUntil, ...(entry.spentReason ? { spentReason: entry.spentReason } : {}) };
   }
-  try {
-    const path = stateFile();
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify(out));
-    renameSync(tmp, path);
-  } catch (error) {
-    log("warn", `anthropic: saving API-credit key state failed: ${error instanceof Error ? error.message : error}`);
-  }
+  writeFileSoon(stateFile(), () => JSON.stringify(out), {
+    onError: error => log("warn", `anthropic: saving API-credit key state failed: ${error instanceof Error ? error.message : error}`),
+  });
 }
 
 function stateOf(id: string): KeyState {

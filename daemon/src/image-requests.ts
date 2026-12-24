@@ -12,10 +12,10 @@
 
 import * as convStore from "./conversations";
 import { isEphemeralConversation } from "./app-registry";
-import { findStoredImage, imageIdForBytes, putImageBytes, sniffImage } from "./attachments";
+import { findStoredImage, imageIdForBytes, sniffImage, storeImageBytes } from "./attachments";
 import type { ImageAttachment, ImageMediaType, StoredMessage } from "./messages";
 import { log } from "./log";
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 
 export interface ImageSource {
   bytes: Buffer;
@@ -38,8 +38,9 @@ function findInMessages(messages: readonly StoredMessage[], imageId: string): Im
 }
 
 export async function resolveImageForPreview(imageId: string, convId?: string): Promise<ImageSource | null> {
+  await arriving.get(imageId);
   const stored = findStoredImage(imageId);
-  if (stored) return { bytes: readFileSync(stored.path), mediaType: stored.mediaType };
+  if (stored) return { bytes: await readFile(stored.path), mediaType: stored.mediaType };
   if (!convId) return null;
 
   let found = findInMessages((await convStore.getAsync(convId))?.messages ?? [], imageId);
@@ -51,22 +52,29 @@ export async function resolveImageForPreview(imageId: string, convId?: string): 
       return null;
     }
   }
-  if (found && !isEphemeralConversation(convId)) putImageBytes(found.bytes, found.mediaType);
+  if (found && !isEphemeralConversation(convId)) await storeImageBytes(found.bytes, found.mediaType);
   return found;
 }
+
+/** Sent images on their way to the store, by id. */
+const arriving = new Map<string, Promise<unknown>>();
 
 /** Store the images of a message a client just sent to `convId` (sent or queued), so previews never wait on the turn. */
 export function rememberSentImages(convId: string | undefined, images: readonly ImageAttachment[] | undefined): void {
   if (!images?.length || (convId !== undefined && isEphemeralConversation(convId))) return;
+  const failed = (error: unknown) => log("warn", `image-requests: could not store a sent image: ${error instanceof Error ? error.message : String(error)}`);
   for (const image of images) {
     if (!image.base64) continue;
     try {
       const bytes = Buffer.from(image.base64, "base64");
       const sniffed = sniffImage(bytes);
-      if (sniffed) putImageBytes(bytes, sniffed.mediaType);
-    } catch (error) {
-      log("warn", `image-requests: could not store a sent image: ${error instanceof Error ? error.message : String(error)}`);
-    }
+      if (!sniffed) continue;
+      const id = imageIdForBytes(bytes);
+      const stored: Promise<unknown> = storeImageBytes(bytes, sniffed.mediaType).catch(failed).finally(() => {
+        if (arriving.get(id) === stored) arriving.delete(id);
+      });
+      arriving.set(id, stored);
+    } catch (error) { failed(error); }
   }
 }
 
