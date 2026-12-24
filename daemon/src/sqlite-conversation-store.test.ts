@@ -78,6 +78,10 @@ test("a subagent's summary names its parent; a top-level conversation's leaves i
   expect(listed.get("child")?.parentConversationId).toBe("top");
   expect(store.getSummary("child")?.parentConversationId).toBe("top");
   expect(summarizeConversation(child).parentConversationId).toBe("top");
+  const { parentSystemInstructions: _, ...subagentPolicy } = child.subagentPolicy;
+  for (const summary of [listed.get("child")!, store.getSummary("child")!, summarizeConversation(child)]) {
+    expect(summary.policy).toEqual({ subagentMaxDepth: null, subagentPolicy });
+  }
   for (const id of [top.id, "external"]) {
     expect("parentConversationId" in listed.get(id)!).toBe(false);
     expect("parentConversationId" in store.getSummary(id)!).toBe(false);

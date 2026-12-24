@@ -161,9 +161,6 @@ export function hasMessageMetadata(id: string, fields: Record<string, string | n
   return jsonPersistence.load(id)?.messages.some(message => messageHasMetadata(message, fields, search.role)) ?? false;
 }
 
-export function policyMetadata(id: string) {
-  return backend === "sqlite" ? store().policyMetadata(id) : jsonPersistence.load(id);
-}
 
 export function updateIndexedGoalStatus(id: string, status: import("./messages").ConversationGoalStatus, reason?: string) {
   return store().updateIndexedGoalStatus(id, status, reason);

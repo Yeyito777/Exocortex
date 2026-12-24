@@ -20,7 +20,7 @@ import { log } from "./log";
 import { requestDaemonRestart, type RestartRequestOptions } from "./requested-restart";
 import {
   MAX_ACTIVE_EXO_SUBAGENTS_GLOBAL, MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT, SUBAGENTS_FOLDER_NAME,
-  type Conversation, type EffortLevel, type ProviderId,
+  type Conversation, type EffortLevel, type ProviderId, type SubagentPolicy,
 } from "./messages";
 import type { UserMessageAutomation } from "@exocortex/shared/protocol";
 import type { AssistantTurnOutcome } from "./orchestrator";
@@ -128,7 +128,7 @@ type PeerRelation = "sibling" | "folder";
 
 /** How a subagent's message target is its peer: a sibling, or an agent in its project folder. Null when neither. */
 function peerRelation(caller: Pick<Conversation, "id" | "subagentPolicy">, targetId: string,
-  target: Pick<Conversation, "subagentPolicy">): PeerRelation | null {
+  target: { subagentPolicy: Pick<SubagentPolicy, "parentConversationId"> | null }): PeerRelation | null {
   const callerParent = caller.subagentPolicy?.parentConversationId ?? null;
   if (callerParent && target.subagentPolicy?.parentConversationId === callerParent) return "sibling";
   const subagentsFolderId = convStore.findTopLevelFolderByName(SUBAGENTS_FOLDER_NAME)?.id ?? null;

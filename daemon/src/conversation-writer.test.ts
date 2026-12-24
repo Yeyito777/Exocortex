@@ -183,7 +183,7 @@ test("a rename under way holds up neither what does not read it nor who waits fo
   const disk = await stopDisk(path);
   store.updateChatColumns("a", { title: "new" }, null);
   const at = performance.now();
-  expect([store.saving("a"), store.policyMetadata("a")!.provider]).toEqual([true, "openai"]);
+  expect([store.saving("a"), store.hasMessageMetadata("a", { queueEntryId: "none" })]).toEqual([true, false]);
   let stored = false;
   const saved = store.saved("a").then(() => { stored = true; });
   await Bun.sleep(20);

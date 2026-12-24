@@ -966,8 +966,12 @@ export async function dropDeliveredQueueEntries(): Promise<number> {
     for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
   }
 }
-export function getPolicyMetadata(id: string) {
-  return conversations.get(id) ?? persistence.policyMetadata(id);
+/** Who runs a chat and what it may do, from memory: chats nobody opened are asked about on every kind of wake. */
+export function getPolicyMetadata(id: string): Pick<Conversation, "provider" | "model"> & NonNullable<PersistedConversationSummary["policy"]> | null {
+  const summary = conversations.get(id) ?? summaries.get(id);
+  if (!summary) return null;
+  const { subagentMaxDepth = null, subagentPolicy = null } = "messages" in summary ? summary : summary.policy ?? {};
+  return { provider: summary.provider, model: summary.model, subagentMaxDepth, subagentPolicy };
 }
 /** What a subagent's entry in its parent's Tasks panel shows: its prompt excerpt, else (older records) its title. */
 export function subagentTaskTitle(id: string): string | undefined {
@@ -3247,7 +3251,8 @@ function liveSummary(
   const pendingModel = pendingModelSelections.get(id);
   // One copy, then assignments: this runs for each of 10k rows of a listing.
   // Clients compare rows by their JSON (sidebar-digest.ts), so the order counts.
-  const row = { ...summary } as ConversationSummary;
+  const row = { ...summary } as ConversationSummary & Pick<PersistedConversationSummary, "policy">;
+  if (row.policy) row.policy = undefined; // stays here; JSON leaves it out
   if (ownerChat && ownerChatShape(id)) row.ownerChat = true;
   row.streaming = isStreaming;
   row.providerWaiting = streaming.getConnectionWaitStartedAt(id) != null;
