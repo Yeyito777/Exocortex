@@ -138,7 +138,7 @@ test("indexed tail unwind and explicit archive rewrite preserve canonical histor
   const result = await convStore.unwindTo(id, 1, "worker-tail-unwind");
   expect(result?.status).toBe("applied");
   expect(persistence.load(id)!.messages).toEqual(original.slice(0, -2));
-  const loaded = await convStore.getFullAsync(id);
+  const loaded = await convStore.getFullAsync(id, "test");
   expect(loaded!.messages.some(isArchivedMessage)).toBe(false);
   expect(archiveWindow(loaded!.messages)?.prefixSequence).toBe(0);
   expect(convStore.setSystemInstructions(id, "new instructions")).toBe(true);
@@ -152,7 +152,7 @@ test("indexed tail unwind and explicit archive rewrite preserve canonical histor
 test("a compacted conversation still loads after /trim and a restart, with all of its history editable", async () => {
   for (const mode of ["messages", "toolresults"] as const) {
     const id = seed();
-    await convStore.getFullAsync(id);
+    await convStore.getFullAsync(id, "test");
     expect(convStore.trimConversation(id, mode, 2)?.changed).toBe(true);
     const kept = convStore.get(id)!.messages.length;
     convStore.conversationCacheInternalsForTest.evictClean();
@@ -167,7 +167,7 @@ test("an asynchronous full-read preparation cannot overwrite a new stream handof
   ids.push(id);
   // Zero-header windows need the same post-await busy guard as compacted ones.
   convStore.create(id, "openai", "gpt-6.1-sol", "noncompacted");
-  const preparing = convStore.getFullAsync(id);
+  const preparing = convStore.getFullAsync(id, "test");
   convStore.beginStreamHandoff(id);
   let error: unknown;
   try { await preparing; } catch (caught) { error = caught; }

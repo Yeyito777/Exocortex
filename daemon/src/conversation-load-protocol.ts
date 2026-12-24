@@ -22,7 +22,10 @@ export interface ConversationLoadResult {
   hashes: Array<[number, string]>;
   /** Of the conversation's messages, when they came from a worker. */
   arrived?: ArrivedMessages;
-  loadDiagnostics?: { cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number };
+  loadDiagnostics?: {
+    cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number;
+    loaded?: "whole"; /** Why all of it. */ why?: string; couldBeginAt?: number;
+  };
   readRevision?: string;
 }
 
