@@ -6,7 +6,7 @@ import {
   closeAllClaudeCodeSessions,
   configureClaudeCodeSessions,
   openClaudeCodeSession,
-  processTreeRss,
+  processTreesMemory,
   setClaudeIdlePolicyForTest,
   type ClaudeCodeSession,
   type ClaudeRuntime,
@@ -92,7 +92,7 @@ function hello(overrides: Partial<RelayHello> = {}): RelayHello {
 
 configureClaudeCodeSessions({ tasksChanged: () => {}, wake: async () => {}, cancelWake: () => {}, backgroundFailed: () => {} });
 
-beforeEach(() => setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1e15 }, () => 0));
+beforeEach(() => setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1e15 }, async () => new Map()));
 afterEach(() => {
   closeAllClaudeCodeSessions("test cleanup");
   setClaudeIdlePolicyForTest(null);
@@ -100,7 +100,7 @@ afterEach(() => {
 
 describe("idle Claude Code processes", () => {
   test("stay after their turn and close once idle for the policy's time", async () => {
-    setClaudeIdlePolicyForTest({ keepMs: 40, maxIdle: 10, maxRssBytes: 1e15 }, () => 0);
+    setClaudeIdlePolicyForTest({ keepMs: 40, maxIdle: 10, maxRssBytes: 1e15 }, async () => new Map());
     const { session } = await idleProcess();
     expect(session.isClosed).toBe(false);
     expect(session.idleFor).not.toBeNull();
@@ -108,7 +108,7 @@ describe("idle Claude Code processes", () => {
   });
 
   test("past the count cap, the one idle longest closes", async () => {
-    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 2, maxRssBytes: 1e15 }, () => 0);
+    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 2, maxRssBytes: 1e15 }, async () => new Map());
     const first = await idleProcess();
     await Bun.sleep(2);
     const second = await idleProcess();
@@ -122,7 +122,7 @@ describe("idle Claude Code processes", () => {
 
   test("past the memory cap, idle processes close idle longest first; busy ones only count", async () => {
     const rss = new Map([[101, 300], [102, 300], [103, 300], [104, 300]]);
-    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1000 }, pid => rss.get(pid) ?? null);
+    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1000 }, async () => rss);
     // A process with a background task is busy: never closed for room.
     const busy = await idleProcess({ pid: 101, extra: [tasks("b1")] });
     expect(busy.session.idleFor).toBeNull();
@@ -131,13 +131,15 @@ describe("idle Claude Code processes", () => {
     const b = await idleProcess({ pid: 103 });
     await Bun.sleep(2);
     expect([busy, a, b].map(p => p.session.isClosed)).toEqual([false, false, false]);
-    // 4 × 300 > 1000: the oldest idle one goes.
+    // 4 × 300 > 1000: the oldest idle one goes, a moment later.
     const c = await idleProcess({ pid: 104 });
+    await until(() => a.session.isClosed);
+    await Bun.sleep(20);
     expect([busy, a, b, c].map(p => p.session.isClosed)).toEqual([false, true, false, false]);
   });
 
   test("an idle timer leaves a process that has since become busy, and going idle again does not extend it", async () => {
-    setClaudeIdlePolicyForTest({ keepMs: 60, maxIdle: 10, maxRssBytes: 1e15 }, () => 0);
+    setClaudeIdlePolicyForTest({ keepMs: 60, maxIdle: 10, maxRssBytes: 1e15 }, async () => new Map());
     const { session, runtime } = await idleProcess();
     const idleAt = Date.now();
     runtime.emit(tasks("b1"));
@@ -153,7 +155,7 @@ describe("idle Claude Code processes", () => {
   });
 
   test("an adopted process with nothing running is idle from adoption; one whose relay saw tasks is not", async () => {
-    setClaudeIdlePolicyForTest({ keepMs: 40, maxIdle: 10, maxRssBytes: 1e15 }, () => 0);
+    setClaudeIdlePolicyForTest({ keepMs: 40, maxIdle: 10, maxRssBytes: 1e15 }, async () => new Map());
     const adopt = (taskStarts: Record<string, number>) => {
       const relay = { hello: hello({ pending: false, taskStarts }), commit() {}, delivered() {}, detach() {}, async terminate() {} };
       return openClaudeCodeSession(`claude-idle-adopted-${counter++}`, KEY, input => new FakeRuntime(input) as unknown as ClaudeRuntime, { relay: relay as unknown as ClaudeRelay });
@@ -165,9 +167,40 @@ describe("idle Claude Code processes", () => {
     expect(working.isClosed).toBe(false);
   });
 
-  test("measures a process tree's memory from /proc", () => {
+  test("processes going idle together have their memory read once, and not at all while none is idle", async () => {
+    let reads = 0;
+    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1000 }, async () => { reads++; return new Map(); });
+    await idleProcess({ pid: 201, extra: [tasks("b1")] });
+    await Bun.sleep(20);
+    expect(reads).toBe(0);
+    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1e15 }, async () => { reads++; return new Map(); });
+    await Promise.all([idleProcess(), idleProcess(), idleProcess()]);
+    await until(() => reads > 0);
+    expect(reads).toBe(1);
+  });
+
+  test("a process that starts a turn while the memory is read is not closed for room", async () => {
+    let read!: () => void;
+    const started = new Promise<void>(resolve => { read = resolve; });
+    let answer!: (memory: Map<number, number>) => void;
+    setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1000 }, () => { read(); return new Promise(resolve => { answer = resolve; }); });
+    const { session, runtime } = await idleProcess({ pid: 301 });
+    await started;
+    runtime.emit(tasks("b1"));
+    await until(() => session.idleFor === null);
+    answer(new Map([[301, 5000]]));
+    await Bun.sleep(20);
+    expect(session.isClosed).toBe(false);
+  });
+
+  test("measures a process tree's memory from /proc", async () => {
     if (process.platform !== "linux") return;
-    expect(processTreeRss(process.pid)).toBeGreaterThan(1024 * 1024);
-    expect(processTreeRss(2 ** 30)).toBeNull();
+    const child = Bun.spawn(["sleep", "30"]);
+    try {
+      const memory = await processTreesMemory([process.pid, child.pid, 2 ** 30]);
+      expect(memory.get(child.pid)).toBeGreaterThan(0);
+      expect(memory.get(process.pid)).toBeGreaterThan(1024 * 1024 + memory.get(child.pid)!);
+      expect(memory.has(2 ** 30)).toBe(false);
+    } finally { child.kill(); }
   });
 });
