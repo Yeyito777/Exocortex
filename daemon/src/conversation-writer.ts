@@ -20,7 +20,7 @@ export const DONE = 0, BROKEN = 1;
 
 interface Pending {
   n: number;
-  chat: string | null;
+  chats: readonly string[];
   resolve(value: unknown): void;
   reject(error: Error): void;
 }
@@ -112,7 +112,7 @@ export class ConversationWriter {
       const write = this.pending.get(n);
       if (!write) continue;
       this.pending.delete(n);
-      if (write.chat !== null && this.lastOf.get(write.chat) === n) this.lastOf.delete(write.chat);
+      for (const chat of write.chats) if (this.lastOf.get(chat) === n) this.lastOf.delete(chat);
       if (error) write.reject(Object.assign(new Error(error.message), { name: error.name }, error.code ? { code: error.code } : {}));
       else write.resolve(value);
     }
@@ -129,7 +129,7 @@ export class ConversationWriter {
   }
 
   /** Copied as it is now; `settled` is called, in order, when it is stored or refused. */
-  send(method: string, args: unknown[], chat: string | null, settled: { resolve(value: unknown): void; reject(error: Error): void }, alone = false): number {
+  send(method: string, args: unknown[], chat: string | readonly string[] | null, settled: { resolve(value: unknown): void; reject(error: Error): void }, alone = false): number {
     if (!this.worker) {
       queueMicrotask(() => settled.reject(new Error(DOWN)));
       return 0;
@@ -138,8 +138,9 @@ export class ConversationWriter {
     this.worker.postMessage({ type: "op", op } satisfies WriterRequest);
     this.last = op.n;
     if (this.pending.size === 0) { this.watch(); this.port!.ref(); }
-    this.pending.set(op.n, { n: op.n, chat, ...settled });
-    if (chat !== null) this.lastOf.set(chat, op.n);
+    const chats = chat === null ? [] : typeof chat === "string" ? [chat] : chat;
+    this.pending.set(op.n, { n: op.n, chats, ...settled });
+    for (const id of chats) this.lastOf.set(id, op.n);
     return op.n;
   }
 

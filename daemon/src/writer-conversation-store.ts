@@ -4,10 +4,10 @@
  *
  * Saves of a conversation are posted and this returns at once, with `loaded`
  * already saying what they will leave. So are the writes nobody waits to read
- * back (STATES, STEPS): one that is refused is sent again, by itself or before
- * the next write that blocks. Every other write blocks until it is stored. So
- * does any read of something that still has a write under way, so a read always
- * sees the writes made before it.
+ * back (STATES, STEPS, `remove`): one that is refused is sent again, by itself
+ * or before the next write that blocks. A clone is awaited (`later`). Every
+ * other write blocks until it is stored. So does any read of something that
+ * still has a write under way, so a read always sees the writes made before it.
  */
 import type { Conversation } from "./messages";
 import type { ChatBase, ChatWriteResult, LoadedConversationState, PreparedChatWrite } from "./chat-writes";
@@ -38,7 +38,7 @@ const STATES = [
 /** Posted, each a step of its own. */
 const STEPS = ["pushTrashEntry", "pushUndoEntry", "pushRedoEntry"] as const satisfies ReadonlyArray<keyof SqliteConversationStore>;
 
-/** Writes that block until they have answered. */
+/** Writes that block until they have answered. The daemon deletes and clones without that: see `remove` and `later`. */
 const CALLS = [
   "updateIndexedGoalStatus", "cloneConversation", "purgeConversations",
   "trashConversations", "trashFolderRecursive", "restoreConversationSummariesFromTrash", "popUndoEntry", "popRedoEntry",
@@ -54,14 +54,14 @@ const READS_ONE = new Set<string>([
   "loadDisplayPage", "loadDisplayEntries", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
-/** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first. */
-const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "policyMetadata"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
+/** Reads that need not wait: what may be under way of it is in memory, where conversations.ts looks first, or was waited for. */
+const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "policyMetadata", "hasConversationUnwindReceipt"] satisfies ReadonlyArray<keyof SqliteConversationStore>);
 
 /** Built on the writes and reads above, or on memory. */
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "remove",
 ]);
 
 /** A posted write that is not stored yet. */
@@ -216,7 +216,7 @@ export class WriterConversationStore extends SqliteConversationStore {
    * stored. One that is refused rejects, and is made again by `again`; that may
    * repeat a step of the undo history that was stored when the writer was lost.
    */
-  private post(key: string | null, method: string, args: unknown[], chat: string | null = null,
+  private post(key: string | null, method: string, args: unknown[], chat: string | readonly string[] | null = null,
     again: () => void = () => { void this.post(key, method, args, chat); }, stored: () => void = () => {}): Promise<void> {
     const write: Posted = { key, again, refused: false };
     if (key) this.posted = this.posted.filter(older => older.key !== key || !older.refused);
@@ -244,6 +244,16 @@ export class WriterConversationStore extends SqliteConversationStore {
     });
     promise.catch(() => {}); // logged above
     return promise;
+  }
+
+  /**
+   * Delete conversations. The caller has none of them in memory from now on.
+   * `stored` runs once they are, before any later write has an answer.
+   */
+  remove(method: "trashConversations" | "trashFolderRecursive" | "purgeConversations", args: unknown[], ids: readonly string[], stored?: () => void): void {
+    this.resend(); // a refused rename of one of them goes first
+    for (const id of ids) this.bytes.delete(id);
+    void this.post(null, method, args, ids, () => this.remove(method, args, ids, stored), stored);
   }
 
   /** Make the refused ones again. */
@@ -313,8 +323,8 @@ export class WriterConversationStore extends SqliteConversationStore {
   }
 
   /** Run a write there and go on; nothing else is told of it. */
-  readonly later = <T>(method: string, args: unknown[]): Promise<T> =>
-    new Promise<T>((resolve, reject) => { this.writer.send(method, args, null, { resolve: value => resolve(value as T), reject }); });
+  readonly later = <T>(method: string, args: unknown[], alone = false): Promise<T> =>
+    new Promise<T>((resolve, reject) => { this.writer.send(method, args, null, { resolve: value => resolve(value as T), reject }, alone); });
 
   override setBackgroundCheckpoints(active: boolean): void {
     void this.later("setBackgroundCheckpoints", [active]).catch(() => {});

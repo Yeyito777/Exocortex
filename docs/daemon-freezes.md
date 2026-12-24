@@ -1,7 +1,7 @@
 # When the daemon freezes
 
 One thread answers every client, so whatever blocks it freezes everyone.
-`daemon/src/freeze-monitor.ts` is always on and logs each freeze of 250 ms or
+`daemon/src/freeze-monitor.ts` is always on and logs each freeze of 100 ms or
 more to the daemon log:
 
     perf: event_loop_lag {"lagMs":360,"freezes":[{"job":"command new_conversation","ms":360,
