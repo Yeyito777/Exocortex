@@ -54,7 +54,7 @@ function harness(name: Backend, id: string): Harness {
     const open = () => {
       const writer = new ConversationWriter({ path: join(root, "store.sqlite3") });
       writer.call("sqliteVersion", []); // the database exists from here on
-      return new WriterConversationStore(writer, { saved() {}, failed(_conv, error) { refused.push(error); } });
+      return new WriterConversationStore(writer, { saved() {}, failed(_conv, error) { refused.push(error); return true; } });
     };
     const refused: Error[] = [];
     let current = open();

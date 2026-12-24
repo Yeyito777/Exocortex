@@ -89,8 +89,8 @@ test("deletion wins over a pending cold read and never resurrects state", async 
 
 test("multiple queued prompts get exact preceding-prefix proofs and remain durable until commit", async () => {
   const id = seed();
-  const first = convStore.pushQueuedMessage(id, "queued one", "next-turn");
-  const second = convStore.pushQueuedMessage(id, "queued two", "next-turn");
+  const first = await convStore.pushQueuedMessage(id, "queued one", "next-turn");
+  const second = await convStore.pushQueuedMessage(id, "queued two", "next-turn");
   let calls = 0;
   const outcome = await send(id, "start a tool round", (async () => {
     if (++calls === 1) return {

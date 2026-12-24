@@ -358,6 +358,7 @@ export function unitOwner(unit: string, context: OwnerContext, envConvId?: strin
   match = /^exo-xenv-(.+)-(?:dwm|watcher|xephyr)-[0-9a-f]{8}\.service$/.exec(unit);
   if (match) return { key: `xenv:${match[1]}`, kind: "unit", name: `xenv ${match[1]}` };
   if (unit === "exocortex-daemon.service") return DAEMON_OWNER;
+  if (/^exocortex-helper-[0-9a-f]+\.scope$/.test(unit)) return { key: "unit:exocortex-helper", kind: "unit", name: "Helper requests" };
   // Login sessions, init, the user manager and anonymous `systemd-run` units say nothing about who runs what.
   if (/^(session-[^.]+|init|user@\d+|user-runtime-dir@\d+|run-[a-z0-9-]+)\.(scope|service)$/.test(unit)) return null;
   // app-org.chromium.Chromium-3830042.scope, app-gnome-firefox-1234.scope

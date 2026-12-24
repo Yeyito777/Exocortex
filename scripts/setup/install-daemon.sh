@@ -55,7 +55,7 @@ Restart=always
 RestartPreventExitStatus=78
 RestartSec=2
 TimeoutStopSec=10
-CPUWeight=1000
+CPUWeight=10000
 MemorySwapMax=0
 
 [Install]

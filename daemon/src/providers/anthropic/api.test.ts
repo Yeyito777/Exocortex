@@ -7,7 +7,7 @@ import type { ConversationRouteNotice } from "@exocortex/shared/protocol";
 import type { StreamOptions } from "../types";
 import { emitProxiedClaudeApiCredits, resetProviderProxyRoutesForTest, setProviderProxyRoute } from "../../provider-proxy/route";
 import { conversationOnApiCredits, flushAssignments, setAssignmentsFileForTests, type ClaudeTurnRoute } from "./account-pool";
-import { agentTurnOptions, creditSwitchNotices, isLostSessionError, prunedSessionAlias } from "./api";
+import { agentTurnOptions, creditSwitchNotices, isLostSessionError, prunedSessionAlias, spawnHelper } from "./api";
 import { CLAUDE_SESSION_ALIASES_FILE, claudeProjectDirName, writeClaudeSessionAliases } from "./session-prune";
 
 describe("Claude Code turn options", () => {
@@ -23,6 +23,32 @@ describe("Claude Code turn options", () => {
     );
     expect(options.disallowedTools).toEqual(expect.arrayContaining(["Agent", "Task", "AskUserQuestion", "ScheduleWakeup"]));
   });
+});
+
+test.skipIf(process.platform !== "linux")("a helper request leaves the daemon's unit, with its pipes, environment and abort", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "exo-helper-"));
+  try {
+    // Runs what follows "--", as systemd-run --scope does.
+    writeFileSync(join(dir, "systemd-run"), `#!/bin/sh\necho "$*" >&2\nwhile [ "$1" != -- ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 });
+    const start = (args: string[], signal: AbortSignal, stderr: (data: string) => void) =>
+      spawnHelper({ command: "/bin/sh", args, env: { PATH: `${dir}:/usr/bin:/bin`, WORD: "hello" }, signal }, stderr, "exocortex-daemon.service");
+    let errors = "", output = "";
+    const child = start(["-c", 'read line; echo "$WORD $line"'], new AbortController().signal, data => { errors += data; });
+    child.stdout.on("data", data => { output += data; });
+    child.stdin.end("world\n");
+    await new Promise(resolve => (child as import("node:child_process").ChildProcess).once("close", resolve));
+    expect(output).toBe("hello world\n");
+    expect(errors).toMatch(/^--user --scope .*--unit=exocortex-helper-\w+ .*BindsTo=exocortex-daemon\.service/);
+
+    const abort = new AbortController();
+    const stopped = start(["-c", "sleep 60"], abort.signal, () => {});
+    const ended = new Promise(resolve => stopped.once("exit", (_code, signal) => resolve(signal)));
+    stopped.once("error", () => {});
+    abort.abort();
+    expect(await ended).toBe("SIGTERM");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("only Claude Code saying the session is gone counts as a lost session", () => {

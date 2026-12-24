@@ -228,6 +228,7 @@ let renderTimer: ReturnType<typeof setTimeout> | null = null;
 let renderDueAt = 0;
 let streamTickTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredHistoryRenderTimer: ReturnType<typeof setTimeout> | null = null;
+let prepareLayoutTimer: ReturnType<typeof setTimeout> | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let wakeTimer: ReturnType<typeof setInterval> | null = null;
 let eventLoopLagTimer: ReturnType<typeof setInterval> | null = null;
@@ -319,14 +320,15 @@ let startupProfileUsageProviders = new Set<string>();
 function startupProfileComponents(): Record<string, boolean> {
   const onTargetRoute = (daemon?.remoteAlias ?? null) === launchOptions.sshAlias
     && (!launchOptions.sshAlias || state.sshRemote?.connected === true);
+  // The SSH progress view covers whatever has already arrived.
+  const drawn = onTargetRoute && !state.sshConnecting;
   const update = state.sidebar.updateStatus;
   return {
-    // The real UI replaced the SSH progress view.
-    ui: onTargetRoute && !state.sshConnecting,
-    sidebarComplete: onTargetRoute && startupProfileRouteData.sidebar && state.sidebar.partial === null,
-    tools: onTargetRoute && startupProfileRouteData.tools,
-    sidebar: onTargetRoute && startupProfileRouteData.sidebar,
-    conversation: !startupProfileConvId || (onTargetRoute && startupProfileRouteData.conversation
+    ui: drawn,
+    sidebarComplete: drawn && startupProfileRouteData.sidebar && state.sidebar.partial === null,
+    tools: drawn && startupProfileRouteData.tools,
+    sidebar: drawn && startupProfileRouteData.sidebar,
+    conversation: !startupProfileConvId || (drawn && startupProfileRouteData.conversation
       && state.convId === startupProfileConvId && !isActiveConversationLoading(state) && state.messages.length > 0),
     usage: onTargetRoute && startupProfileUsageProviders.size > 0,
     accounts: onTargetRoute && state.accountsSnapshotCache !== null,
@@ -408,6 +410,16 @@ function scheduleDeferredHistoryRenderWork(): void {
     deferredHistoryRenderTimer = null;
     if (!advanceDeferredHistoryRender(state)) return;
     performRender();
+  }, 0);
+}
+
+/** Fetch folded work a view needs, or go on preparing its layout, a slice per tick. */
+function advanceFoldedWork(): void {
+  if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
+  if (!state.preparingLayout || prepareLayoutTimer) return;
+  prepareLayoutTimer = setTimeout(() => {
+    prepareLayoutTimer = null;
+    advanceFoldedWork();
   }, 0);
 }
 
@@ -525,7 +537,7 @@ function performRender(): number {
   }
   requestVisibleToolOutputs(state, daemon);
   requestVisibleFoldedCalls(state, daemon);
-  if (requestElidedBlocksIfNeeded(state, daemon)) scheduleRender(0);
+  advanceFoldedWork();
   scheduleSmoothScrollFrame();
   resetStreamTick();
   if (STARTUP_PROFILE && !startupProfileReported) startupProfileMark("frame", { renderMs: Math.round(renderMs * 10) / 10 });
@@ -660,8 +672,9 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
   if (!pushedReqId && isProvisionalStale(state)) return false;
   const request = beginOlderHistoryLoad(state, turns);
   if (!request) return false;
-  const restoreAnchor = isConversationScrollRestoreWaitingForInitialBackfill(state) && conversationScrollRestoreMissingTurns(state) > 0;
-  if (restoreAnchor) requestSource = "initial-backfill";
+  const throughUserIndex = isConversationScrollRestoreWaitingForInitialBackfill(state) && conversationScrollRestoreMissingTurns(state) > 0
+    ? state.conversationScroll.pendingRestore!.anchor!.userIndex : undefined;
+  if (throughUserIndex !== undefined) requestSource = "initial-backfill";
   // Automatic pages that fill a short Chat are part of its opening, even
   // when layout discovers the gap after the first page has arrived.
   if (!state.pendingHistoryNavigation && state.scrollOffset === 0 && chatViewActive(state)
@@ -675,14 +688,14 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
     request.beforeBlockIndex,
     viewport.folded === true,
     chatViewActive(state) ? viewport : undefined,
-    restoreAnchor,
+    throughUserIndex,
   );
   return true;
 }
 
 /** Open (or reload) a conversation with a window sized to fill this screen. */
-function loadConversationWindow(convId: string, chatPreview = false): string {
-  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), openingBackfillTurns(state, convId), chatPreview);
+function loadConversationWindow(convId: string, chatPreview = false, backfillTurns = openingBackfillTurns(state, convId)): string {
+  const reqId = daemon.loadConversation(convId, openingHistoryTurns(state.rows), openingViewport(state), backfillTurns, chatPreview);
   noteConversationOpenRequest(state, convId, reqId);
   // A reload (reconnect, reopen) of a cached copy still on screen: this answer settles it.
   const provisional = state.provisionalOpen;
@@ -889,7 +902,7 @@ function onDaemonEvent(event: Event): void {
       }
       if (outcome.wasStale) prefetchBottomScreen(state, daemon);
       if (outcome.done) {
-        requestElidedBlocksIfNeeded(state, daemon);
+        advanceFoldedWork();
         maybeRequestOlderHistory();
       }
       scheduleRender();
@@ -953,6 +966,17 @@ function onDaemonEvent(event: Event): void {
       accepted: event.convId === state.convId,
       expanded: state.showToolOutput,
       historyLines: state.historyLines.length,
+    })}`);
+  }
+  if (PERFORMANCE_PROFILING_ENABLED && event.type === "display_blocks_loaded") {
+    log("info", `perf: display_blocks tui_applied ${JSON.stringify({
+      reqId: event.reqId ?? null,
+      convId: event.convId,
+      // The request id ends in when it was asked.
+      elapsedMs: Date.now() - Number(event.reqId?.split("_").at(-1)),
+      blocks: event.ranges.reduce((sum, range) => sum + range.blocks.length, 0),
+      truncated: event.truncated === true,
+      applyMs: performance.now() - eventStartedAt,
     })}`);
   }
   if (PERFORMANCE_PROFILING_ENABLED && event.type === "conversation_history_loaded") {
@@ -1184,7 +1208,12 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   // the chat now and let its spinner cover the round trip.
   if (daemon.remoteAlias && !cached) beginConversationLoad(state, convId, daemon);
   maybePrewarmOpenAI();
-  const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state));
+  // Ask for the pages the copy has: with another number of them the answer would replace it. (A place kept
+  // as a percentage is one of both pages.)
+  const position = state.conversationScroll.positions.get(convId);
+  const backfillTurns = cached && !daemon.remoteAlias && (typeof position !== "number" || position === 1)
+    ? cached.backfill ? INITIAL_BUFFER_ADDITIONAL_TURNS : 0 : undefined;
+  const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state), backfillTurns);
   switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
   viewCache.opened(convId);

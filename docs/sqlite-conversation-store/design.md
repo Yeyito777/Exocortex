@@ -35,24 +35,38 @@ The main thread's side of it is `conversation-writer.ts`, and
   every model request and before it is reported as ended (`message_complete`).
   After that it waits for no save: a client may send the next prompt at once,
   so what changes later (a goal's count, unread) is only posted.
-- **Every other write blocks** until the worker has stored it.
+- **So are the writes nobody reads back**: folders, unread marks, the queue,
+  settings waiting for a conversation's next save, a rename, pin or move, and
+  the undo step each of those adds. Adding to the queue is the exception to
+  "nobody waits": `add` in `message-queue.ts`, the one way in, resolves once
+  the entry is stored, and only then is its sender told and do clients see it.
+  A turn may take it before that; what the turn saves is stored behind it.
+- **Every other write blocks** until the worker has stored it, behind all that
+  was posted before: deleting, restoring, cloning, taking an undo step, undoing
+  a prompt.
 - **Reads see every write made before them.** A read of something with a write
   under way blocks until that is stored; commands that open or page a
   conversation await its save first. Such waits of 50 ms or more are logged
-  (`sqlite: waited 120 ms: save: saveQueuedMessages`).
+  (`sqlite: waited 120 ms: save: cloneConversation`).
 - **A refused save** leaves the conversation in memory, where it cannot be
   evicted, tells its clients, and is tried again with growing pauses up to a
   minute. A prompt or queued message that could not be stored is taken out of
   the transcript again: its sender is told, a queued one stays queued.
+- **Another posted write that is refused** is sent again with growing pauses, by
+  its newest value where a newer one replaces it, and in any case before the
+  next write that blocks. A conversation that is loaded meanwhile takes the
+  rename or move that could not be stored, and is saved with it. A message that could not be added to the queue is not:
+  its sender is told.
 - **A lost worker** is replaced. Each save raises `storage_generation` by one,
   so the stored value tells which of the saves under way were still committed;
   the others count as refused.
 - **State files** that say something is over whose result a conversation has
   (Chrono sleeps, notifications) go through `disk-queue.ts`, which writes them
   only after the database writes made before them.
-- **Stopping** stores everything sent and then closes the database. Unlike
-  before, a daemon that is killed can lose saves that nobody had awaited yet: at
-  most what changed in the last commit's time.
+- **Stopping** stores everything sent, tries what was refused three more times,
+  and then closes the database. Unlike before, a daemon that is killed can lose
+  saves that nobody had awaited yet: at most what changed in the last commit's
+  time.
 
 `diagnostics.inlineSaves: true` in the config, read at start, makes the main
 thread write through one connection of its own instead, as other programs that

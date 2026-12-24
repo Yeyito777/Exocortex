@@ -90,7 +90,7 @@ function hello(overrides: Partial<RelayHello> = {}): RelayHello {
   };
 }
 
-configureClaudeCodeSessions({ tasksChanged: () => {}, wake: () => true, cancelWake: () => {}, backgroundFailed: () => {} });
+configureClaudeCodeSessions({ tasksChanged: () => {}, wake: async () => {}, cancelWake: () => {}, backgroundFailed: () => {} });
 
 beforeEach(() => setClaudeIdlePolicyForTest({ keepMs: 60_000, maxIdle: 10, maxRssBytes: 1e15 }, () => 0));
 afterEach(() => {

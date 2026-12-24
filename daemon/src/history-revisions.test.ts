@@ -60,7 +60,7 @@ test("conversation info returns current metadata and its own queue without openi
   markDirty(id, "messages");
   markUnread(id);
   pushQueuedMessage(other, "unrelated", "next-turn");
-  const queued = pushQueuedMessage(id, "next", "next-turn");
+  const queued = await pushQueuedMessage(id, "next", "next-turn");
   setActiveJob(id, new AbortController(), Date.now());
   const { run, server } = harness();
   const events = await run({ type: "get_conversation_info", convId: id, reqId: "info" });

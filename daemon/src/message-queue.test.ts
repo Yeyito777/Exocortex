@@ -53,10 +53,10 @@ describe("durable daemon message queue", () => {
     expect(changes).toBe(5);
   });
 
-  test("rolls back in-memory mutations when durable queue persistence fails", () => {
+  test("rolls back in-memory mutations when durable queue persistence fails", async () => {
     setMessageQueuePersistenceFailureForTest(new Error("queue disk unavailable"));
-    expect(() => pushQueuedMessage("conv-a", "not durable", "next-turn", undefined, undefined, undefined, "failed-id"))
-      .toThrow("queue disk unavailable");
+    await expect(pushQueuedMessage("conv-a", "not durable", "next-turn", undefined, undefined, undefined, "failed-id"))
+      .rejects.toThrow("queue disk unavailable");
     expect(getQueuedMessageById("failed-id")).toBeUndefined();
     expect(listQueuedMessages()).toEqual([]);
 

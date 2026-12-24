@@ -56,7 +56,7 @@ describe("subagent pending work", () => {
     expect(describeSubagentPendingWork(child)).toEqual(["1 scheduled wake (next in 1 min)"]);
   });
 
-  test("subagents, wakes and queued input will wake it; background work and detached subagents need not", () => {
+  test("subagents, wakes and queued input will wake it; background work and detached subagents need not", async () => {
     const child = conversation("wakers");
     expect(subagentAwaitsWake(child)).toBe(false);
     setBackgroundTaskActive(child, "server", true, { title: "dev server", startedAt: 1 });
@@ -69,7 +69,7 @@ describe("subagent pending work", () => {
     setSubagentActive(child, "lane", true, { title: "lane", startedAt: 1 });
     expect(subagentAwaitsWake(child)).toBe(true);
     setSubagentActive(child, "lane", false);
-    const entry = pushQueuedMessage(child, "next", "next-turn");
+    const entry = await pushQueuedMessage(child, "next", "next-turn");
     expect(subagentAwaitsWake(child)).toBe(true);
     removeQueuedMessagesById([entry.id]);
     expect(createChronoSchedule({ ownerConversationId: child, afterSeconds: 60, message: "check" }).error).toBeUndefined();

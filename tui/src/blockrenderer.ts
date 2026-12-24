@@ -393,6 +393,28 @@ function foldedToolCallRow(
   return { line, copy: { text: plain, displayStart: 2, source: full } };
 }
 
+/** When a layout within a deadline stops at the next block never laid out before, and whether it has laid one out. */
+let newLayoutLimit: { deadline: number; progressed: boolean } | null = null;
+const OUT_OF_TIME = new Error("layout out of time");
+
+/**
+ * Run a layout until `deadline`, or until its first new block if that is later.
+ * Returns whether it finished; if not, the blocks it laid out stay cached, so
+ * running it again gets further.
+ */
+export function layoutUntil(deadline: number, layout: () => void): boolean {
+  newLayoutLimit = { deadline, progressed: false };
+  try {
+    layout();
+    return true;
+  } catch (error) {
+    if (error === OUT_OF_TIME) return false;
+    throw error;
+  } finally {
+    newLayoutLimit = null;
+  }
+}
+
 export function renderBlockCached(
   block: Block,
   contentWidth: number,
@@ -447,6 +469,11 @@ export function renderBlockCached(
   const stream: MarkdownStream | undefined = streaming && block.type === "text"
     ? { previous: sameLayout(own) ? own : undefined }
     : undefined;
+  // What changes with every frame is never cached for the next run: it takes no part.
+  if (newLayoutLimit && !streaming && !chronoView.progress) {
+    if (newLayoutLimit.progressed && performance.now() >= newLayoutLimit.deadline) throw OUT_OF_TIME;
+    newLayoutLimit.progressed = true;
+  }
   const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream);
   const entry: BlockCacheEntry = {
     prefix: stream?.prefix,
