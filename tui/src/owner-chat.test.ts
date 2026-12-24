@@ -909,6 +909,7 @@ describe("switching views keeps the place", () => {
     layOutFoldedWork(state);
     topAt(state, "quiet result for quiet b3 q5");
     handleFocusedKey({ type: "ctrl-o" }, state);
+    layOutFoldedWork(state);
     expect(chatViewActive(state)).toBe(true);
     expect(topRow(state)).toContain("owner message #4");
   });
