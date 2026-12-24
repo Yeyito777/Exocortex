@@ -60,11 +60,11 @@ import { log } from "./log";
 import { copyToClipboard } from "./vim/clipboard";
 import { handleBtwKey } from "./btw/keys";
 import { omittedToolOutputIdsNearViewport } from "./events/tool-outputs";
-import { canUnfoldNow } from "./events/elided-blocks";
+import { canUnfoldNow, finishAllMessagesSwitch, switchAllMessages } from "./events/elided-blocks";
 import { restoreHistoryAboveView } from "./events/history-trim";
 import { activeHistorySurface, isAnyHistoryFocused, isBtwHistoryFocused } from "./historysurface";
 import type { InlineImageTarget } from "./inlineimages";
-import { saveAllMessagesPreference, saveTurnWorkPreference } from "./diagnostics";
+import { saveTurnWorkPreference } from "./diagnostics";
 import { sidebarActivityInputs } from "./sidebar/activityindicator";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -422,19 +422,15 @@ export function handleFocusedKey(
       if (!unfolded && !offersChatView(state)) return { type: "handled" };
       state.unfoldAfterElidedLoad = null;
       state.showToolOutputAfterLoad = false;
-      preserveViewportAcrossViewChange(state, () => {
-        state.showAllMessages = unfolded ? false : !state.showAllMessages;
-        state.showTurnWork = false;
-        state.showToolOutput = false;
-        if (unfolded) restoreHistoryAboveView(state);
-      });
-      if (unfolded) saveTurnWorkPreference(false);
-      saveAllMessagesPreference(state.showAllMessages);
+      // Again before it showed: stay.
+      if (state.allMessagesAfterLayout !== null) state.allMessagesAfterLayout = null;
+      else switchAllMessages(state, unfolded ? false : !state.showAllMessages);
       return { type: "handled" };
     }
     case "toggle_turn_work":
       // Ctrl+I flips between every turn's work shown and folded. From the
       // detailed view it folds everything back in one press.
+      finishAllMessagesSwitch(state);
       state.showToolOutputAfterLoad = false;
       // Folded pages leave out the work's content: show it once that is in
       // and, scrolled up, laid out.
@@ -456,6 +452,7 @@ export function handleFocusedKey(
       saveTurnWorkPreference(state.showTurnWork);
       return { type: "handled" };
     case "toggle_tool_output": {
+      finishAllMessagesSwitch(state);
       if (state.unfoldAfterElidedLoad !== null) {
         // Cancel an expansion still waiting for folded work's content.
         state.unfoldAfterElidedLoad = null;
