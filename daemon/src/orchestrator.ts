@@ -580,7 +580,7 @@ async function orchestrateAdmittedAssistantTurn(
   const older = whyOlderMessages(conv, manualCompaction, () => appTurnWorkingDirectory(convId) ?? readyWorkspace ?? conversationWorkspaceDir(convId));
   if (older) {
     try {
-      conv = await convStore.getWholeAsync(conv, older);
+      conv = await convStore.getWholeAsync(conv, older, acceptedHandoffToken);
       await prepareArchiveHashes(conv.messages);
     } catch (error) { return couldNotLoad(error); }
     if (handoffLost()) return refuse("Turn handoff cancelled.");

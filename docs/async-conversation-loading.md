@@ -116,8 +116,8 @@ What needs the older messages reads them then:
 | Who | How |
 |---|---|
 | A turn without a session to resume (another folder, another provider), a compaction asked for | `getWholeAsync` replaces the chat in memory before the turn starts |
-| An unwind to an older prompt | the same; a running turn is stopped only once the prompt is known to exist |
-| Trim, new instructions | `getFullAsync`, as for a compacted chat |
+| An unwind to an older prompt | the same; a running turn is stopped only once the prompt is known to exist; one that is starting is waited for, since it holds the object the load replaces |
+| Trim, new instructions | `getFullAsync`, as for a compacted chat, also for a copy of one, which begins at the summary |
 | During a turn: a lost session, a compaction; `/btw`; an older image; the end of an app conversation | `readOlderMessages`: a load of its own, nothing in memory changes |
 | A reply or reaction to an older message | `findChatMessage` in the worker, one row |
 
