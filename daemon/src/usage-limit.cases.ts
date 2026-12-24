@@ -103,13 +103,14 @@ test("all limited turns stay streaming and yellow until reset, without a complet
   const events: any[] = [];
   let calls = 0;
   let completed = 0;
-  const resetAt = Date.now() + 100;
+  // It ends once it was seen, not after a time a busy machine may let pass unseen.
+  let ready = false;
   const parent = conversation();
   beginPendingSubagentNotification({ convId: parent }, id, "wait for capacity", Date.now(), 0);
   const turn = orchestrateSendMessage(server(events) as never, null, undefined, id, "wait", Date.now(), {
     onHeaders() {}, onComplete() { completed++; },
     streamMessageFn: (async () => { calls++; return answer("resumed"); }) as typeof streamMessage,
-    usageAvailability: () => ({ ready: Date.now() >= resetAt, resetAt }),
+    usageAvailability: () => ({ ready, resetAt: Date.now() + 50 }),
   });
   await until(() => getSummary(id)?.providerWaiting === true);
   expect(isStreaming(id)).toBe(true);
@@ -117,6 +118,7 @@ test("all limited turns stay streaming and yellow until reset, without a complet
   expect(completed).toBe(0);
   expect(listPendingSubagentNotifications({ childConvId: id })[0].state).toBe("running");
   expect(events.some(event => event.label?.startsWith("Waiting for usage limit"))).toBe(true);
+  ready = true;
   expect((await turn).ok).toBe(true);
   expect(completed).toBe(1);
   expect(listPendingSubagentNotifications({ childConvId: id })[0].state).toBe("ready");
