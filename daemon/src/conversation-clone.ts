@@ -76,6 +76,7 @@ export function clonedConversationValue(
         if (message.contextCheckpoint.windowId === source.activeContext.windowId) {
           message.contextCheckpoint.windowId = activeContext.windowId;
           message.contextCheckpoint.transcriptHistoryCount = count;
+          delete message.contextCheckpoint.loadStart; // the rows it names are the source's
           message.contextCheckpoint.transcriptPrefixHash = hash.copy().digest("hex").slice(0, 24);
         } else {
           delete message.contextCheckpoint;

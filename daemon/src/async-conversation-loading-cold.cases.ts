@@ -297,7 +297,7 @@ test("commands on cold unwound conversations: delete_conversation and save_tool_
 test("cold instruction lookups honor persisted pending text and clears without admitting the chat", async () => {
   const first = seed();
   const second = seed();
-  await convStore.getFullAsync(second);
+  await convStore.getFullAsync(second, "test");
   expect(convStore.setSystemInstructions(second, "stored")).toBe(true);
   convStore.conversationCacheInternalsForTest.evictClean();
   persistence.savePendingConversationInstructions(new Map([[first, "pending"], [second, ""]]));
@@ -386,7 +386,7 @@ test("a loaded copy still takes messages after its original is edited, rewritten
   // Each of these deletes stored tool outputs the copies share.
   const edits: Array<[string, () => unknown]> = [
     ["edited", () => convStore.unwindTo(id, 2, "edit-original")],
-    ["trimmed", async () => { await convStore.getFullAsync(id); return convStore.trimConversation(id, "toolresults", 1)?.changed; }],
+    ["trimmed", async () => { await convStore.getFullAsync(id, "test"); return convStore.trimConversation(id, "toolresults", 1)?.changed; }],
     ["purged", () => convStore.purge(id)],
   ];
   for (const [text, edit] of edits) {

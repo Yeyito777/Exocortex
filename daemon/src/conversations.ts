@@ -39,6 +39,8 @@ import type { StoreQuestion } from "./conversation-load-protocol";
 import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
+import { recordLoadStarts } from "./load-start";
+import type { ConversationLoadResult } from "./conversation-load-protocol";
 import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
@@ -840,6 +842,14 @@ export function needsAsyncLoad(id: string): boolean {
   return asyncLoadingRequired && !conversations.has(id) && persistence.isSqliteConversationStore() && hasConversation(id);
 }
 
+/** One line per load: how much of the chat came into memory, and why all of it. */
+function logRuntimeLoad(result: ConversationLoadResult, started: number, more: { attempt?: number; why?: string }): void {
+  if (PROFILE_RUNTIME_LOADS) log("info", `perf: conversation_runtime_load ${JSON.stringify({
+    convId: result.conversation.id, durationMs: performance.now() - started, rows: result.conversation.messages.length,
+    ...result.loadDiagnostics, ...more, archivedHeaders: result.window?.prefixSequence ?? 0,
+  })}`);
+}
+
 /** Coalesce cold reads and adopt only the exact still-current durable generation. */
 export async function getAsync(id: string): Promise<Conversation | undefined> {
   const cached = conversations.get(id);
@@ -866,10 +876,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
       conv.effort = normalizeEffort(conv.provider, conv.model, conv.effort);
       retainConversation(conv);
       updateSummaryFromConversation(conv);
-      if (PROFILE_RUNTIME_LOADS) log("info", `perf: conversation_runtime_load ${JSON.stringify({
-        convId: id, durationMs: performance.now() - started, attempt,
-        ...result.loadDiagnostics, archivedHeaders: result.window?.prefixSequence ?? 0,
-      })}`);
+      logRuntimeLoad(result, started, { attempt });
       return conv;
     }
     throw new Error(`Conversation ${id} kept changing during asynchronous loading`);
@@ -880,7 +887,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
 }
 
 /** Explicit archive rewrites opt into full materialization; ordinary turns never do. */
-export async function getFullAsync(id: string): Promise<Conversation | undefined> {
+export async function getFullAsync(id: string, why: string): Promise<Conversation | undefined> {
   const current = await getAsync(id);
   if (!current) return undefined;
   if (streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id)) {
@@ -888,6 +895,7 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   }
   if (!archiveWindow(current.messages)?.prefixSequence) return current;
   flush(id);
+  const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
   await persistence.saved(id);
   const result = await loadConversationOffThread(id, true);
   if (!result || conversations.get(id) !== current || streaming.isStreaming(id)
@@ -897,6 +905,7 @@ export async function getFullAsync(id: string): Promise<Conversation | undefined
   }
   releaseArchiveWindow(current.messages);
   retainConversation(result.conversation);
+  logRuntimeLoad(result, started, { why });
   return result.conversation;
 }
 
@@ -1757,7 +1766,7 @@ export async function applyPendingSystemInstructions(id: string): Promise<boolea
   if (!pendingSystemInstructions.has(id) || systemInstructionsLocked(id)) return false;
   let conv: Conversation | undefined;
   try {
-    conv = await getFullAsync(id);
+    conv = await getFullAsync(id, "instructions edited");
   } catch (error) {
     // A turn started meanwhile; its end tries again.
     log("warn", `conversations: pending instructions for ${id} not applied yet: ${error instanceof Error ? error.message : String(error)}`);
@@ -2536,6 +2545,7 @@ export function appendMessages(
   const expectedStoredMessageCount = storedMessageCount(conv.messages);
   const previousUpdatedAt = conv.updatedAt;
   conv.messages.push(...messages);
+  if (conv.provider === "anthropic") recordLoadStarts(conv.messages, previousLocalCount);
   conv.updatedAt = Math.max(previousUpdatedAt, options.updatedAt ?? Date.now());
   invalidateRender(id);
   const ephemeral = isEphemeralConversation(id);

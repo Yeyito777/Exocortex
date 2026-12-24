@@ -84,6 +84,20 @@ that reset the window (`/trim`, an unwind) still build it at once.
   replay retains the original native SHA definition.
   Eviction/stale loads release handles; shutdown terminates the loader.
 
+### Where a load of a Claude chat may begin
+
+Claude Code compacts its own session, so such a chat gets no checkpoint of ours
+and each load reads all of it. Every prompt added to a Claude chat therefore
+records in its `contextCheckpoint.loadStart` which older rows a load beginning
+there needs: the system instructions, and the last notice of each kind
+(`load-start.ts`). Nothing begins there yet. With `diagnostics.performanceProfiling`
+the log line `perf: conversation_runtime_load` says for each load how many rows
+came into memory, and `why` it was the whole chat, or `couldBeginAt`.
+
+A record holds only while its rows are where it says. A reader compares the
+prompt's own sequence, the number of replayed messages before it and the kind
+of each named row, and reads the whole chat when anything differs.
+
 ### Cooperative loading and verified reuse
 
 - Two lazy readonly worker lanes each work on up to eight chats at once, a

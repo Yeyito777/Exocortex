@@ -2246,7 +2246,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // Instructions saved mid-turn wait for the turn to end (setSystemInstructions).
         } else {
           try {
-            await convStore.getFullAsync(cmd.convId);
+            await convStore.getFullAsync(cmd.convId, cmd.type === "trim_conversation" ? "trimmed" : "instructions edited");
           } catch (error) {
             // A turn started meanwhile: the instructions wait for it instead.
             if (cmd.type === "trim_conversation" || !convStore.isStreaming(cmd.convId)) throw error;
