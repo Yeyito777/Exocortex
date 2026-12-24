@@ -24,7 +24,7 @@ import { agentWorkingDirectory, inlineSaves } from "@exocortex/shared/config";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import { diskSettled } from "./disk-queue";
 import { log } from "./log";
-import { stopConversationLoader } from "./conversation-loader";
+import { askStoreOffThread, stopConversationLoader } from "./conversation-loader";
 import { getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials } from "./auth";
 import { DaemonServer } from "./server";
 import { createHandler } from "./handler";
@@ -355,7 +355,10 @@ async function startDaemon(): Promise<void> {
   convStore.requireAsyncConversationLoading();
   startBackgroundCheckpoints();
   if (isSqliteConversationStore()) startPageReader();
-  setTimeout(startDisplaySplitting, 10_000).unref?.();
+  if (isSqliteConversationStore()) setTimeout(async () => {
+    const unsplit = await askStoreOffThread("unsplitConversations", []).catch(() => []);
+    if (unsplit.length > 0 && !getDaemonShutdownMode()) startDisplaySplitting();
+  }, 10_000).unref?.();
   void commandHandler.startScratchpads();
   profileMark("conversations_loaded", conversationLoadStats);
   await recoverAppConversations().catch((err) => {

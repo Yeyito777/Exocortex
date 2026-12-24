@@ -35,7 +35,6 @@ import { externalIntegrationsByConversation, getConversationExternalIntegrations
 import * as displayPageStore from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
 import { pageFor, pageRequest, readPages, type PagesRequest, type StoredPages } from "./page-reads";
-import type { StoreQuestion } from "./conversation-load-protocol";
 import type { SqliteConversationStore } from "./sqlite-conversation-store";
 import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
@@ -947,7 +946,7 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
  * two above, with what only the store knows read in a worker: the prompts of a
  * chat not used lately come from disk. It does not see saves under way.
  */
-export async function askOffThread<Q extends StoreQuestion>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
+export async function askOffThread<Q extends keyof typeof inMemory>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
   type Answer = ReturnType<SqliteConversationStore[Q]>;
   const known = (inMemory[question] as (...args: unknown[]) => Answer | undefined)(...args);
   if (known !== undefined) return known;

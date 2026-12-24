@@ -232,9 +232,9 @@ export async function stopConversationPersistence(saveChats: () => void = () => 
 
 let stopDisplaySplitting: (() => void) | null = null;
 
-/** The daemon only: finish the display of conversations stored before schema v16; nothing waits for it. */
+/** The daemon only, when unsplitConversations has any: finish the display of conversations stored before schema v16; nothing waits for it. */
 export function startDisplaySplitting(): void {
-  if (backend !== "sqlite" || stopDisplaySplitting || !store().unsplitConversations().length) return;
+  if (backend !== "sqlite" || stopDisplaySplitting) return;
   stopDisplaySplitting = splitStoredDisplay(store(), undefined, written?.later);
 }
 
