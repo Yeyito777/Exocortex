@@ -24,8 +24,11 @@ export interface ConversationLoadResult {
   arrived?: ArrivedMessages;
   loadDiagnostics?: {
     cacheHit: boolean; archiveRowsRead: number; archivedBodiesRead?: number; archivedHeadersRead?: number;
-    loaded?: "whole"; /** Why all of it. */ why?: string; couldBeginAt?: number;
+    /** The recent part only (load-start.ts), or all rows in use, and then why. */
+    loaded?: "short" | "whole"; why?: string;
   };
+  /** Where a later load may begin, worked out by one that read everything: to be stored. */
+  leftLoadStart?: import("./load-start").LeftLoadStart;
   readRevision?: string;
 }
 
@@ -39,12 +42,12 @@ export interface ConversationInstructionsRead {
 }
 
 /** Small questions, most about a chat's stored prompts, answered by the store's method of that name. */
-export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskText" | "unsplitConversations";
+export type StoreQuestion = "hasMessageMetadata" | "hasUserTask" | "completedTaskText" | "unsplitConversations" | "findChatMessage";
 
 export type ConversationLoadRequest =
   | { type: "ask"; requestId: number; question: StoreQuestion; args: unknown[]; path: string }
   | { type: "instructions"; requestId: number; id: string; path: string }
-  | { type: "load"; requestId: number; id: string; full: boolean; path: string }
+  | { type: "load"; requestId: number; id: string; full: boolean; short: boolean; path: string }
   | { type: "prefetch"; requestId: number; id: string; path: string }
   | { type: "tools"; requestId: number; id: string; toolCallIds?: readonly string[]; path: string }
   | { type: "hash"; requestId: number; window: NonNullable<ConversationLoadResult["window"]>; path: string;

@@ -6,7 +6,9 @@
  * like-for-like performance baselines.
  */
 
-import { messageHasMetadata, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary } from "./messages";
+import { messageHasMetadata, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
+import type { LeftLoadStart } from "./load-start";
+import { log } from "./log";
 import type { ToolOutputInfo } from "./protocol";
 import type { StoredDisplayHistoryPage } from "./display-page-store";
 import type { DisplayBlockRange, HistoryWindowOptions } from "./history-pagination";
@@ -453,6 +455,17 @@ export function trashConversations(ids: string[], recordUndo: boolean, stored: (
   return moved;
 }
 
+/** Keep where a later load of a conversation may begin (load-start.ts). Losing it costs one whole load. */
+export function saveLoadStart(id: string, left: LeftLoadStart): void {
+  if (written) void written.later("saveLoadStart", [id, left]).catch(error => log("warn", `persistence: load start of ${id} not kept: ${error instanceof Error ? error.message : error}`));
+  else if (backend === "sqlite") store().saveLoadStart(id, left);
+}
+
+/** Only SQLite loads a part of a conversation, so only there can a message be stored and not in memory. */
+export function findChatMessage(id: string, chatId: string): StoredMessage | null {
+  return backend === "sqlite" ? store().findChatMessage(id, chatId) : null;
+}
+
 /** Delete a conversation for good (app conversations): no trash, no undo entry. `allStored` tells when it is stored. */
 export function purgeConversation(id: string): void {
   if (written) written.remove("purgeConversations", [[id]], [id]);
@@ -462,11 +475,6 @@ export function purgeConversation(id: string): void {
 
 /** Resolves once every write made so far is stored or refused. */
 export function allStored(): Promise<void> { return written?.writer.settled() ?? Promise.resolve(); }
-
-export function trashFile(id: string): void {
-  if (backend === "sqlite") store().trashConversations([id]);
-  else jsonPersistence.trashFile(id);
-}
 
 /** As trashConversations, for a folder and all in it. */
 export function trashFolderRecursive(entry: Extract<TrashStackEntry, { type: "folder_recursive" }>, recordUndo: boolean, stored: () => void): boolean {

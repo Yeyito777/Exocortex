@@ -112,12 +112,13 @@ export function releaseArchiveWindow(messages: StoredMessage[], handle?: string)
   if (lane !== undefined && workers[lane]) workers[lane]!.postMessage({ type: "release", handle: key } satisfies ConversationLoadRequest);
   owners.delete(key);
 }
-export async function loadConversationOffThread(id: string, full = false, path = sqliteConversationStorePath()): Promise<ConversationLoadResult | null> {
+/** `short`: a long Claude chat may come from a recent prompt on (load-start.ts). `full`: also the rows a checkpoint replaced. */
+export async function loadConversationOffThread(id: string, full = false, path = sqliteConversationStorePath(), short = false): Promise<ConversationLoadResult | null> {
   const key = keyFor(path, id), lane = chooseLane(key);
   rememberLane(key, lane);
   activeLoads.set(key, (activeLoads.get(key) ?? 0) + 1);
   try {
-    const response = await rpc({ type: "load", id, full, path }, lane);
+    const response = await rpc({ type: "load", id, full, short, path }, lane);
     if (!("result" in response)) throw new Error("Invalid conversation loader response");
     if (response.result?.window) owners.set(response.result.window.handle, lane);
     return response.result ?? null;

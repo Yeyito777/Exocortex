@@ -1,5 +1,5 @@
 import type { FastMode } from "@exocortex/shared/messages";
-import { performanceProfilingEnabled } from "@exocortex/shared/config";
+import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/config";
 /**
  * In-memory conversation store with persistence.
  *
@@ -20,7 +20,7 @@ import * as persistence from "./persistence";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { getConversationActivityCounts, getConversationTasks, stopBackgroundTasksForConversation } from "./conversation-activity";
 import { scratchpadSummaryFields } from "./scratchpad";
-import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, createConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
+import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, clearConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 import * as streaming from "./streaming";
 import * as messageQueue from "./message-queue";
 import { log } from "./log";
@@ -40,7 +40,7 @@ import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { recordLoadStarts } from "./load-start";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
-import { archiveWindow, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
+import { archiveWindow, isRecentPart, lacksOlderMessages, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
 import { ownerChatEnabled, ownerChatShape } from "./owner-chat";
@@ -234,10 +234,11 @@ function pruneConversationCache(protectedId?: string): void {
   }
 }
 
-function retainConversation(conv: Conversation): void {
+/** `isNew`: nothing of it is stored, so its size is not looked up: that would wait for the disk. */
+function retainConversation(conv: Conversation, isNew = false): void {
   conversations.set(conv.id, conv);
   touchCachedConversation(conv.id);
-  setCachedFileSize(conv.id, cachedFileSize(conv.id));
+  setCachedFileSize(conv.id, isNew ? 0 : cachedFileSize(conv.id));
   // Never evict the object being returned by the current synchronous operation.
   pruneConversationCache(conv.id);
 }
@@ -730,15 +731,15 @@ export function adoptEphemeralConversation({ conversation: conv, queued, pending
   if (Array.isArray(queued)) messageQueue.adoptQueuedMessages(queued.filter(entry => entry?.convId === conv.id));
 }
 
-export function create(id: string, provider: ProviderId, model: ModelId, title?: string, effort?: EffortLevel, fastMode: FastMode = false, folderId: string | null = null, adoptExistingWorkspace = false): Conversation {
+export function create(id: string, provider: ProviderId, model: ModelId, title?: string, effort?: EffortLevel, fastMode: FastMode = false, folderId: string | null = null): Conversation {
   if (hasConversation(id) || persistence.hasDeletedConversation(id)) {
     throw new Error(`Conversation ${id} already exists or is recoverable from trash`);
   }
   // An app's own cwd or an ephemeral temporary directory replaces the workspace.
-  if (!appWorkingDirectory(id)) createConversationWorkspace(id, { adoptExisting: adoptExistingWorkspace });
+  if (!appWorkingDirectory(id)) clearConversationWorkspace(id);
   const parentId = folderId && folders.has(folderId) ? folderId : null;
   const conv = createConversation(id, provider, model, nextUnpinnedOrderInFolder(parentId), title, effort, fastMode, parentId);
-  retainConversation(conv);
+  retainConversation(conv, true);
   markDirty(id);
   flush(id);
   return conv;
@@ -753,14 +754,13 @@ export function createWithInitialUserMessage(
   fastMode: FastMode,
   message: { text: string; startedAt: number; images?: ImageAttachment[]; automation?: UserMessageAutomation; messageId?: string },
   folderId: string | null = null,
-  adoptExistingWorkspace = false,
   /** Model-visible notices that precede the message, such as the client host notice. */
   leadingNotices: readonly StoredMessage[] = [],
 ): Conversation {
   if (hasConversation(id) || persistence.hasDeletedConversation(id)) {
     throw new Error(`Conversation ${id} already exists or is recoverable from trash`);
   }
-  if (!appWorkingDirectory(id)) createConversationWorkspace(id, { adoptExisting: adoptExistingWorkspace });
+  if (!appWorkingDirectory(id)) clearConversationWorkspace(id);
   const parentId = folderId && folders.has(folderId) ? folderId : null;
   const conv = createConversation(id, provider, model, nextUnpinnedOrderInFolder(parentId), title, effort, fastMode, parentId);
   conv.messages.push(...leadingNotices);
@@ -769,7 +769,7 @@ export function createWithInitialUserMessage(
     contextCheckpoint: createStoredUserContextCheckpoint(conv),
     ...(message.messageId ? { messageId: message.messageId } : {}),
   }));
-  retainConversation(conv);
+  retainConversation(conv, true);
   markDirty(id);
   flush(id);
   return conv;
@@ -803,7 +803,7 @@ export async function clone(id: string): Promise<ConversationSummary | null> {
   const now = Date.now();
   // Cloning copies transcript/configuration state, not potentially huge or
   // sensitive filesystem contents. Every clone starts with an empty workspace.
-  createConversationWorkspace(newId);
+  clearConversationWorkspace(newId);
 
   // Compute a sortOrder between the original and the item after it in the same folder.
   const siblings = sidebarEntries(source.folderId ?? null);
@@ -860,7 +860,7 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
     for (let attempt = 0; attempt < 8; attempt++) {
       const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
       await persistence.saved(id).catch(() => {});
-      const result = await loadConversationOffThread(id);
+      const result = await loadConversationOffThread(id, false, undefined, !wholeChatLoads());
       const newer = conversations.get(id);
       if (newer) {
         if (result) releaseArchiveWindow(result.conversation.messages, result.window?.handle);
@@ -875,7 +875,8 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
       conv.effort = normalizeEffort(conv.provider, conv.model, conv.effort);
       retainConversation(conv);
       updateSummaryFromConversation(conv);
-      logRuntimeLoad(result, started, { attempt });
+      logRuntimeLoad(result, started, { attempt, ...(wholeChatLoads() ? { why: "wholeChatLoads" } : {}) });
+      if (result.leftLoadStart) persistence.saveLoadStart(id, result.leftLoadStart);
       return conv;
     }
     throw new Error(`Conversation ${id} kept changing during asynchronous loading`);
@@ -889,27 +890,86 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
 export async function getFullAsync(id: string, why: string): Promise<Conversation | undefined> {
   const current = await getAsync(id);
   if (!current) return undefined;
-  if (streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id)) {
-    throw new Error("Cannot materialize a changing archive");
-  }
-  if (!archiveWindow(current.messages)?.prefixSequence) return current;
-  flush(id);
+  const busy = () => streaming.isStreaming(id) || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id);
+  if (busy()) throw new Error("Cannot materialize a changing archive");
+  const window = archiveWindow(current.messages);
+  // A copy of a compacted chat begins at its summary: nothing before it, and still not to be rewritten as it is.
+  return window?.prefixSequence || window?.sparse ? replaceByLoad(current, true, why, busy) : current;
+}
+
+/**
+ * All rows in use of a chat that is in memory from a recent prompt on
+ * (load-start.ts), for a turn that cannot go on from there, which gives its
+ * handoff token. No other may be running or starting: it holds the object that
+ * is replaced here.
+ */
+export async function getWholeAsync(conv: Conversation, why: string, turn?: symbol): Promise<Conversation> {
+  const busy = () => streaming.getActiveJob(conv.id) !== undefined
+    || (streaming.isStreamHandoffActive(conv.id) && streaming.getStreamHandoffToken(conv.id) !== turn);
+  return isRecentPart(conv.messages) ? replaceByLoad(conv, false, why, busy) : conv;
+}
+
+/** Until no turn is starting: it runs, or gave up. */
+async function startingTurnSettled(id: string, timeoutMs = 10_000): Promise<void> {
+  for (const deadline = Date.now() + timeoutMs; streaming.isStreamHandoffActive(id) && Date.now() < deadline;) await Bun.sleep(10);
+}
+
+/** The only place where an object in memory is replaced; `busy` says whether anyone else holds it. */
+async function replaceByLoad(current: Conversation, full: boolean, why: string, busy: () => boolean): Promise<Conversation> {
+  const id = current.id;
+  if (busy()) throw new Error("Cannot materialize a changing archive");
   const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
-  await persistence.saved(id);
-  const result = await loadConversationOffThread(id, true);
-  if (!result || conversations.get(id) !== current || streaming.isStreaming(id)
-      || streaming.isHistoryUnwindPending(id) || isHistoryPreparationPending(id) || !persistence.adoptLoadedConversation(result)) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    flush(id);
+    await persistence.saved(id);
+    const result = await loadConversationOffThread(id, full);
+    if (result && conversations.get(id) === current && !busy() && !dirty.has(id) && persistence.adoptLoadedConversation(result)) {
+      releaseArchiveWindow(current.messages);
+      // All of it is stored as it was in memory. A turn about to continue the goal knows it by the object (goalAtAdmission).
+      result.conversation.goal = current.goal;
+      result.conversation.effort = normalizeEffort(current.provider, current.model, result.conversation.effort);
+      retainConversation(result.conversation);
+      logRuntimeLoad(result, started, { why });
+      return result.conversation;
+    }
     if (result) releaseArchiveWindow(result.conversation.messages, result.window?.handle);
-    throw new Error("Conversation changed while materializing its archive");
+    // A rename or a mark meanwhile is no reason to give up; anything else is.
+    if (!result || conversations.get(id) !== current || busy()) break;
   }
-  releaseArchiveWindow(current.messages);
-  retainConversation(result.conversation);
-  logRuntimeLoad(result, started, { why });
-  return result.conversation;
+  throw new Error("Conversation changed while materializing its archive");
+}
+
+/**
+ * The messages in use before those in memory of a chat that begins at a recent
+ * prompt, for what needs them once while the conversation goes on. Nothing in
+ * memory changes: older rows are never rewritten while a recent part is held.
+ * None when a compaction since stands for them.
+ */
+export async function readOlderMessages(conv: Conversation, why: string): Promise<StoredMessage[]> {
+  const window = archiveWindow(conv.messages);
+  if (!window || !lacksOlderMessages(conv)) return [];
+  const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
+  await persistence.saved(conv.id).catch(() => {});
+  const result = await loadConversationOffThread(conv.id);
+  if (!result) throw new Error(`Conversation ${conv.id} is no longer stored`);
+  try {
+    const { messages } = result.conversation, from = result.window?.sparse?.userCount === undefined ? 0 : result.window.prefixSequence;
+    const older = messages.slice(0, window.prefixSequence - from);
+    const replayed = (from ? result.window!.prefixHistoryCount : 0) + older.filter(isReplayHistoryMessage).length;
+    if (from > window.prefixSequence || older.length !== window.prefixSequence - from || replayed !== window.prefixHistoryCount) {
+      throw new Error(`The older messages of ${conv.id} no longer fit those in memory`);
+    }
+    logRuntimeLoad(result, started, { why });
+    return older;
+  } finally { releaseArchiveWindow(result.conversation.messages, result.window?.handle); }
 }
 
 /** What a conversation in memory says of these; undefined where only the store knows. */
 const inMemory = {
+  findChatMessage(id: string): null | undefined {
+    const cached = conversations.get(id);
+    return cached && !archiveWindow(cached.messages)?.sparse ? null : undefined;
+  },
   hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, search: MetadataSearch = {}): boolean | undefined {
     const cached = conversations.get(id);
     if (cached?.messages.some(message => messageHasMetadata(message, fields, search.role))) return true;
@@ -943,7 +1003,7 @@ export function completedTaskText(id: string, startedAt: number): string[] | nul
 /**
  * hasMessageMetadata (whether a prompt with this metadata is stored; give
  * `since` where it is known, without it every prompt is read) or one of the
- * two above, with what only the store knows read in a worker: the prompts of a
+ * questions above, with what only the store knows read in a worker: the prompts of a
  * chat not used lately come from disk. It does not see saves under way.
  */
 export async function askOffThread<Q extends keyof typeof inMemory>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
@@ -1798,6 +1858,11 @@ export async function applyPendingSystemInstructions(id: string): Promise<boolea
   }
   const text = pendingSystemInstructions.get(id);
   if (text === undefined || systemInstructionsLocked(id)) return false;
+  if (archiveWindow(conv.messages)?.sparse) {
+    // Setting them would come back here at once, without end.
+    log("error", `conversations: pending instructions for ${id} not applied: its full load is still a part`);
+    return false;
+  }
   setSystemInstructions(id, text);
   log("info", `conversations: applied instructions saved mid-turn for ${id}`);
   return true;
@@ -1953,6 +2018,52 @@ export function unwindTo(
   return promise;
 }
 
+async function stopForUnwind(id: string, job: AbortController): Promise<boolean> {
+  job.abort();
+  const stopped = await waitForStreamStop(id);
+  if (!stopped) log("warn", `conversations: stream for ${id} did not stop within timeout; refusing unsafe unwind`);
+  return stopped;
+}
+
+/**
+ * The conversation with the prompt an unwind goes back to: one that begins at
+ * a later prompt has to be loaded whole. A running turn is stopped for that
+ * only once the prompt is known to be there.
+ */
+async function conversationReaching(
+  conv: Conversation, userMessageIndex: number, operationId: string, expectedStartedAt: number | undefined,
+): Promise<{ conv: Conversation; stopped: boolean } | null> {
+  const id = conv.id, before = archivedUserCount(conv.messages), why = "unwind to an older prompt";
+  if (!isRecentPart(conv.messages) || userMessageIndex >= before
+      || persistence.getLastUnwindReceipt(conv)?.operationId === operationId) return { conv, stopped: false };
+  if (streaming.getActiveJob(id)) {
+    const target = (await readOlderMessages(conv, why)).filter(isRealUserMessage).at(userMessageIndex - before);
+    if (!target || (expectedStartedAt !== undefined && target.metadata?.startedAt !== expectedStartedAt)) {
+      log("warn", `conversations: refusing unwind to a prompt not among the older ones of ${id}: user index ${userMessageIndex}`);
+      return null;
+    }
+  }
+  const job = streaming.getActiveJob(id);
+  if (!job) return { conv: await getWholeAsync(conv, why), stopped: false };
+  if (!streaming.requestHistoryUnwind(id, operationId, job)) return null;
+  messageQueue.suspendQueuedMessageDelivery(id);
+  const continueGoal = streaming.consumeGoalContinuationAfterStream(id);
+  try {
+    if (!await stopForUnwind(id, job)) return null;
+    // The lease made the stopped turn leave its last save out. It is needed if
+    // the unwind fails after all, and the load has to see it.
+    markDirty(id);
+    return { conv: await getWholeAsync(conv, why), stopped: true };
+  } catch (error) {
+    throw new HistoryUnwindRefreshRequiredError(error instanceof Error ? error.message : String(error), { cause: error });
+  } finally {
+    // Until the unwind takes its own, isHistoryPreparationPending keeps turns away.
+    messageQueue.resumeQueuedMessageDelivery(id);
+    streaming.clearHistoryUnwindPending(id, operationId);
+    if (streaming.consumeGoalContinuationAfterStream(id) || continueGoal) streaming.requestGoalContinuationAfterStream(id);
+  }
+}
+
 async function performUnwindTo(
   id: string,
   userMessageIndex: number,
@@ -1962,8 +2073,15 @@ async function performUnwindTo(
   deferLeaseRelease: boolean,
   onCommitted: ((result: ConversationUnwindResult) => void) | undefined,
 ): Promise<ConversationUnwindResult | null> {
-  const conv = conversations.get(id) ?? await getAsync(id);
-  if (!conv) return null;
+  let loaded = conversations.get(id) ?? await getAsync(id);
+  if (loaded && isRecentPart(loaded.messages)) {
+    // A turn that is starting may need the whole chat too, and replace what is in memory.
+    await startingTurnSettled(id);
+    loaded = conversations.get(id) ?? await getAsync(id);
+  }
+  const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt);
+  if (!reaching) return null;
+  const conv = reaching.conv;
   if (archiveWindow(conv.messages)) await prepareArchiveHashes(conv.messages);
   const receipt = persistence.getLastUnwindReceipt(conv);
   if (receipt?.operationId === operationId) {
@@ -2048,16 +2166,11 @@ async function performUnwindTo(
   messageQueue.suspendQueuedMessageDelivery(id);
   const goalContinuationBeforeAbort = streaming.consumeGoalContinuationAfterStream(id);
   let committed = false;
-  let stoppedAbortedStream = false;
+  let stoppedAbortedStream = reaching.stopped;
   try {
     // Abort any active stream and wait for that exact job to release the turn.
     if (ac) {
-      ac.abort();
-      const stopped = await waitForStreamStop(id);
-      if (!stopped) {
-        log("warn", `conversations: stream for ${id} did not stop within timeout; refusing unsafe unwind`);
-        return null;
-      }
+      if (!await stopForUnwind(id, ac)) return null;
       stoppedAbortedStream = true;
     }
 
@@ -2229,9 +2342,10 @@ function contextTokensAtUserCheckpoint(
       || checkpoint.contextTokens == null
       || !Number.isFinite(checkpoint.contextTokens)
       || checkpoint.contextTokens < 0
-      // Avoid serializing a large prefix when this legacy checkpoint has no
-      // usable token value anyway.
-      || checkpoint.transcriptPrefixHash !== (trustedPrefixHash ?? historyPrefixHash(conv.messages, targetHistoryCount))) return null;
+      // Without a compaction the prompt was stored for exactly the messages
+      // before it. Its hash also says where the load before it began, so it is
+      // no comparison (load-start.ts).
+      || (conv.activeContext && checkpoint.transcriptPrefixHash !== (trustedPrefixHash ?? historyPrefixHash(conv.messages, targetHistoryCount)))) return null;
   return checkpoint.contextTokens;
 }
 

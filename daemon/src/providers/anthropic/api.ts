@@ -576,6 +576,11 @@ async function runStreamMessage(
     // A network failure is not that: the same session resumes once the network is back.
     if (!startPlan.resume || signal?.aborted || hasOutput(state) || classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof ClaudeSubscriptionBlockedError) throw error;
     if (apiCredit && classifyApiCreditError(error)) throw error;
+    try { messages = await options.wholeHistory?.(messages) ?? messages; }
+    catch (loadError) {
+      log("error", `anthropic: could not load the whole history of ${convId} for a new session: ${loadError instanceof Error ? loadError.message : loadError}`);
+      throw error;
+    }
     if (tooLongToReplay(messages, model)) {
       // Any other failure may pass: the session keeps far more than a shortened history would.
       if (!isLostSessionError(`${error instanceof Error ? error.message : error}\n${stderr}`)) throw error;

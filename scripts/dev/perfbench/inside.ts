@@ -140,6 +140,26 @@ const typical = ids(`SELECT id FROM conversations WHERE ${has} AND message_count
 const working = ids(`SELECT id FROM conversations WHERE ${has} AND provider='anthropic' ORDER BY content_bytes DESC LIMIT 24`);
 db.close();
 
+/** A Claude chat of 12,000 rows, about 60 MB, as turns of a version without load records stored it. */
+const LONG_CHAT = "1700000000000-longch", namedLongChat = only.includes("bigchat");
+if (namedLongChat) {
+  const { SqliteConversationStore } = await import(join(repo, "daemon/src/sqlite-conversation-store.ts")), { createConversation } = await import(join(repo, "daemon/src/messages.ts"));
+  const { conversationWorkspaceDir } = await import(join(repo, "shared/src/paths.ts"));
+  const conv = createConversation(LONG_CHAT, "anthropic", "claude-opus-5-6", 0, "bench"), text = readFileSync(join(repo, "daemon/src/orchestrator.ts"), "utf8");
+  for (let row = 0; row < 12_000; row++) {
+    const content = text.slice(row * 13 % 90_000).slice(0, 5000), at = 1_700_000_000_000 + row;
+    conv.messages.push(row % 10 ? {
+      role: "assistant", content, metadata: { startedAt: at, endedAt: at, model: conv.model, tokens: 1 },
+      providerData: { anthropic: { sessionId: "00000000-0000-4000-8000-000000000000", resumeAt: `00000000-0000-4000-8000-${String(row).padStart(12, "0")}`, cwd: conversationWorkspaceDir(LONG_CHAT) } },
+    } : {
+      role: "user", content, metadata: { startedAt: at, endedAt: null, model: conv.model, tokens: 0 },
+      contextCheckpoint: { version: 1, provider: "anthropic", model: conv.model, windowId: null, transcriptHistoryCount: row, transcriptPrefixHash: "0".repeat(24), contextTokens: 1000 },
+    });
+  }
+  const store = new SqliteConversationStore({ path: process.env.BENCH_DB! });
+  store.save(conv); store.close();
+}
+
 const starts: Array<{ socketMs: number; listMs: number }> = [await startDaemon()];
 if (process.env.STALLS) Bun.spawn(["python3", new URL("../stall-watch.py", import.meta.url).pathname, String(daemon!.pid), "--seconds", "600", "--min-ms", "120"], { stdout: "inherit", stderr: "inherit" });
 const probe = new Worker(new URL("./probe.ts", import.meta.url).href);
@@ -397,6 +417,27 @@ if (want("long")) {
   rounds = 8; tokensPerS = 200;
 }
 put("memory · daemon MB", [rss()]);
+if (namedLongChat) {
+  // Each message comes to a daemon that does not have the chat in memory, nor its rows' pages.
+  rounds = 0;
+  const first: number[] = [], held: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    await stopDaemon(); await startDaemon();
+    const [c, p] = [await Client.open(), said()]; probe.postMessage({ path: socketPath() }); await p;
+    c.send({ type: "subscribe", convId: LONG_CHAT });
+    await Bun.sleep(3000);
+    forget();
+    const before = rss();
+    await stall(`long chat, message ${i + 1}`, async () => { first.push((await turn(c, LONG_CHAT)).first); });
+    await Bun.sleep(500);
+    held.push(rss() - before); c.socket.destroy();
+    // Its process would be taken over after the restart; the sandbox has process ids of its own.
+    for (const pid of readdirSync("/proc").filter(name => /^\d+$/.test(name))) try { if (readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("fake-claude")) process.kill(+pid); } catch {}
+    await Bun.sleep(500);
+  }
+  put("long chat · first message to model request ms", first.slice(0, 1)); put("long chat · later ones ms", first.slice(1));
+  put("long chat · memory after the first MB", held.slice(0, 1)); put("long chat · after later ones MB", held.slice(1));
+}
 if (want("restart") && claude) {
   // The live daemon restarts with 40 chats at work: their turns are cut off and saved before it may go.
   rounds = 1000;

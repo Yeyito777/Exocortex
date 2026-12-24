@@ -52,6 +52,11 @@ The main thread's side of it is `conversation-writer.ts`, and
   under way blocks until that is stored; commands that open or page a
   conversation await its save first. Such waits of 50 ms or more are logged
   (`sqlite: waited 120 ms: save: popUndoEntry`).
+- **A new conversation reads nothing** on the main thread. Its ID is checked
+  against the live list and the IDs in the trash, which are read with that list
+  and kept in memory. No write checks it again: a save under the ID of a deleted
+  conversation would bring that one back. An ID stays taken until the delete
+  that frees it is stored.
 - **A refused save** leaves the conversation in memory, where it cannot be
   evicted, tells its clients, and is tried again with growing pauses up to a
   minute. A prompt or queued message that could not be stored is taken out of
@@ -94,6 +99,8 @@ since Dec 23 2026). It can go once all of this holds:
 Then remove `inlineSaves` from `shared/src/config.ts` and `main.ts`, its case in
 `daemon-start.test.ts` and `INLINE=1` from perfbench. The store's own way of
 writing stays: the worker, scripts, tests and the migration use it.
+Remove `wholeChatLoads` with it, if nobody had to set it: it turns off the
+[short loads of Claude chats](../async-conversation-loading.md#the-recent-part-of-a-claude-chat).
 
 Connection policy:
 

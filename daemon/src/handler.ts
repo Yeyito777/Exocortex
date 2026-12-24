@@ -37,14 +37,14 @@ import { connectivity } from "./connectivity";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
 import { complete } from "./llm";
 import { buildClaudeCodeSystemAppend, buildSystemPrompt, getBaseInstructions, getUserAddendum, reloadUserAddendum, setUserAddendum } from "./system";
-import { createConversationWorkspace, ensureConversationWorkspace } from "./workspace-service";
+import { ensureConversationWorkspace, readyConversationWorkspace } from "./workspace-service";
 import { scopedSubagentPromptOptions } from "./subagent-policy";
 import { describeToolInstructions } from "./tool-instructions";
 import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instructions-save";
 import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } from "./delegation-models";
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
-import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type UserMessageAutomation } from "./messages";
+import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
@@ -113,7 +113,7 @@ import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
 import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { checkAppSandboxSurface } from "./app-sandbox";
-import { getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
+import { appWorkingDirectory, getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
 import { appToolBroker } from "./app-tools";
 import { addClaudeAccount, claudeLoginCommand, removeClaudeAccount } from "./providers/anthropic/accounts";
@@ -2231,6 +2231,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const queueId = cmd.type === "queue_message" && typeof cmd.queueId === "string" ? cmd.queueId.trim() : "";
     const lookup = storedLookup(cmd, queueId);
     let storedBefore = false;
+    let olderForAside: StoredMessage[] | undefined;
     // The database's writer has what these are about to read: let it finish without holding everyone up.
     const waitsForSave = () => convId !== null && READS_STORED.has(cmd.type) && convStore.saving(convId);
     let read: PageRead | null = null;
@@ -2260,7 +2261,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       } else if (cmd.type === "load_instructions" && convId) {
         conversationInstructions = await convStore.loadSystemInstructions(convId);
       } else if (warmCommands.has(cmd.type) && convId !== null) {
-        await convStore.getAsync(convId);
+        const conv = await convStore.getAsync(convId);
+        if (conv && (cmd.type === "btw_query" || cmd.type === "btw_followup")) olderForAside = await convStore.readOlderMessages(conv, "/btw");
       } else if (lookup) {
         storedBefore = await lookup();
       }
@@ -2754,7 +2756,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               ? { ...initialMessage, automation: { kind: "exo_send" } }
               : appSpec ? initialMessage : { ...initialMessage, ...ownerChatPrompt(id, { subagentPolicy: null }, initialMessage.text, undefined) },
             folderId,
-            false,
             turnNoticeMessages(notices, model, initialMessage.startedAt),
           );
         } else if (appSpec) {
@@ -2782,6 +2783,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         log("info", `handler: created conversation ${id} (provider=${provider}, model=${model}, fastMode=${fastMode}, ${appSpec ? `app=${appSpec.app}, lifetime=${appSpec.lifetime}` : `title="${title ?? ""}"`}, initialMessage=${Boolean(initialMessage)}, folderId=${folderId ?? "root"})`);
 
         const appRecord = appSpec ? getAppRecord(id) : undefined;
+        // An app may put files there before the first turn.
+        if (appRecord && !appWorkingDirectory(id)) await readyConversationWorkspace(id);
         server.sendTo(client, {
           type: "conversation_created",
           reqId: cmd.reqId,
@@ -3023,7 +3026,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.start(client, cmd);
+        btwManager.start(client, cmd, olderForAside);
         break;
       }
 
@@ -3032,7 +3035,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.followup(client, cmd);
+        btwManager.followup(client, cmd, olderForAside);
         break;
       }
 

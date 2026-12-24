@@ -8,7 +8,7 @@
  * Missing or changed proofs fail closed; archive references must never be
  * serialized as canonical messages or submitted to a provider.
  */
-import type { StoredMessage } from "./messages";
+import type { Conversation, StoredMessage } from "./messages";
 import type { ArchiveHashCursor } from "./conversation-load-protocol";
 import type { CheckpointHashAnchor } from "./checkpoint-tail-integrity";
 
@@ -34,6 +34,19 @@ export interface ArchiveWindow {
     userCount: number;
     messageCount: number;
     instructions: StoredMessage[];
+    /**
+     * Set when nothing in memory stands for the rows left out, unlike those a
+     * compaction summary replaced: a Claude chat loaded from a recent prompt on
+     * (load-start.ts). What a turn reads of them is here, and whatever needs
+     * more has to load them.
+     */
+    recent?: {
+      /** Sequences of the instructions among the rows left out that no checkpoint covers. */
+      instructions: number[];
+      /** The last notice of each kind and the last compaction among them, by sequence. */
+      notices: ReadonlyMap<number, StoredMessage>;
+      hasCheckpoint: boolean;
+    };
   };
   headers: StoredMessage[];
 }
@@ -163,6 +176,24 @@ export function archivedUserCount(messages: StoredMessage[]): number {
   return archiveWindow(messages)?.sparse?.userCount ?? 0;
 }
 
+/** Whether the transcript begins at a recent prompt, with no summary of what came before. */
+export function isRecentPart(messages: readonly StoredMessage[]): boolean {
+  return archiveWindow(messages as StoredMessage[])?.sparse?.recent !== undefined;
+}
+
+/** Whether a replay needs messages before those in memory: a recent part, and no compaction since that stands for the rest. */
+export function lacksOlderMessages(conv: Pick<Conversation, "messages" | "activeContext">): boolean {
+  const window = archiveWindow(conv.messages);
+  return window?.sparse?.recent !== undefined
+    && (conv.activeContext == null || conv.activeContext.transcriptHistoryCount < window.prefixHistoryCount);
+}
+
+/** The latest message that fits, among those in memory and the notices kept of the older ones. */
+export function findLatestNotice(messages: readonly StoredMessage[], fits: (message: StoredMessage) => boolean): StoredMessage | null {
+  return messages.findLast(fits)
+    ?? [...archiveWindow(messages as StoredMessage[])?.sparse?.recent?.notices.values() ?? []].findLast(fits) ?? null;
+}
+
 export function systemInstructionMessages(messages: StoredMessage[]): StoredMessage[] {
   return [...(archiveWindow(messages)?.sparse?.instructions ?? []),
     ...messages.filter(message => message.role === "system_instructions")];
@@ -179,6 +210,7 @@ export function adoptArchiveWindow(
       freezeJson(message);
     }
     Object.freeze(bound.sparse.instructions);
+    for (const message of bound.sparse.recent?.notices.values() ?? []) freezeJson(message);
     freezeJson(bound.sparse);
   }
   Object.freeze(bound.headers);

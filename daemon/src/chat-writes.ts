@@ -261,7 +261,8 @@ export class LoadedChats {
     const window = archiveWindow(conv.messages); // validate the immutable prefix before ANY write
     const state = this.states.get(conv);
     if (state && state.messageOffset !== messageSequenceOffset(conv.messages)) throw new Error("Sparse archive descriptor was changed");
-    if (window?.sparse && !contextIsValidated(conv)) {
+    // A recent part of a chat without a checkpoint has none to protect.
+    if (window?.sparse && (window.sparse.recent?.hasCheckpoint !== false || conv.activeContext) && !contextIsValidated(conv)) {
       throw new Error("Cannot discard or change the checkpoint of an unmaterialized archive");
     }
     return state;

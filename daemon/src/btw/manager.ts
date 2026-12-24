@@ -12,7 +12,7 @@ import { hasConfiguredCredentials } from "../auth";
 import * as convStore from "../conversations";
 import { onConversationRemoved, onConversationRemoving } from "../conversation-lifecycle";
 import { log } from "../log";
-import type { Block, Conversation, ConversationBtw, ConversationBtwTurn, ProviderId } from "../messages";
+import type { Block, Conversation, ConversationBtw, ConversationBtwTurn, ProviderId, StoredMessage } from "../messages";
 import * as persistence from "../persistence";
 import { BtwWorkspaceError, prepareBtwFollowupRun, prepareBtwRun, runBtw, type PreparedBtwRun } from "./runner";
 import { cloneBtw, ensureConversationBtwTurns, syncConversationBtwFromTurn, textFromBtwBlocks } from "./blocks";
@@ -144,7 +144,8 @@ export class BtwSessionManager {
     return "closed";
   }
 
-  start(client: ConnectedClient, command: BtwQueryCommand): void {
+  /** `older`: the messages before those in memory (readOlderMessages). */
+  start(client: ConnectedClient, command: BtwQueryCommand, older?: readonly StoredMessage[]): void {
     const conv = convStore.get(command.convId);
     const query = command.query.trim();
     if (!conv) {
@@ -196,7 +197,7 @@ export class BtwSessionManager {
     // work. The live conversation may continue streaming and mutating afterward.
     let prepared: ReturnType<typeof prepareBtwRun>;
     try {
-      prepared = prepareBtwRun(conv, command, query);
+      prepared = prepareBtwRun(conv, command, query, older);
     } catch (error) {
       if (!(error instanceof BtwWorkspaceError)) throw error;
       this.replaceWithError(client, command, conv, query, error.message);
@@ -278,7 +279,7 @@ export class BtwSessionManager {
   }
 
   /** Append a question to a retained BTW panel without replacing its identity/history. */
-  followup(client: ConnectedClient, command: BtwFollowupCommand): void {
+  followup(client: ConnectedClient, command: BtwFollowupCommand, older?: readonly StoredMessage[]): void {
     const conv = convStore.get(command.convId);
     const existing = this.stateStore.get(command.convId);
 
@@ -325,7 +326,7 @@ export class BtwSessionManager {
     ensureConversationBtwTurns(nextState);
     let prepared: PreparedBtwRun;
     try {
-      prepared = prepareBtwFollowupRun(conv, command, nextState, query);
+      prepared = prepareBtwFollowupRun(conv, command, nextState, query, older);
     } catch (error) {
       if (!(error instanceof BtwWorkspaceError)) throw error;
       this.appendFollowupError(client, command, existing, query, error.message);

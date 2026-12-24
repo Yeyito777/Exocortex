@@ -30,6 +30,9 @@ runs side by side.
   (`fake-claude`) in place of the OpenRouter-shaped model: what nearly every
   live chat does. Compare a turn's cost there; OpenRouter's rounds get dearer
   because each request carries the whole chat. `ROUNDS=480` lengthens the long turn.
+- `bigchat` (only when named, with `PROVIDER=claude`, half a minute) sends messages to
+  a Claude chat of 12,000 rows, each to a daemon just started that has nothing of
+  it in memory ([short loads](async-conversation-loading.md#the-recent-part-of-a-claude-chat)).
 - The database is `~/.cache/exo-perf/fixture-v16.sqlite3`, in the live one's
   format. A checkout that cannot open it (from before split display entries)
   gets `fixture.sqlite3`; `FIXTURE=` names another. Don't compare the two: in the old

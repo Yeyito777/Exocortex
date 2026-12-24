@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationWorkspacesDir, trashedConversationWorkspaceDir, trashedConversationWorkspacesDir } from "@exocortex/shared/paths";
-import { createConversationWorkspace, ensureConversationWorkspace, readyConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
+import { clearConversationWorkspace, ensureConversationWorkspace, readyConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 
 const ids: string[] = [];
 
@@ -10,6 +10,12 @@ function id(label: string): string {
   const value = `workspace-test-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   ids.push(value);
   return value;
+}
+
+/** As a new conversation with its first turn. */
+function createConversationWorkspace(conversationId: string): string {
+  clearConversationWorkspace(conversationId);
+  return ensureConversationWorkspace(conversationId);
 }
 
 afterEach(() => {
@@ -35,16 +41,20 @@ describe("conversation workspace service", () => {
     expect(existsSync(first)).toBe(true);
   });
 
-  test("is ready only when there is nothing to make or recover", async () => {
-    const conversationId = id("ready");
-    expect(await readyConversationWorkspace(conversationId)).toBeNull();
-    const live = ensureConversationWorkspace(conversationId);
+  test("is made off the main thread when nothing has to be recovered", async () => {
+    const conversationId = id("ready"), live = conversationWorkspaceDir(conversationId);
+    clearConversationWorkspace(conversationId);
+    expect(existsSync(live)).toBe(false);
+    expect(await Promise.all([readyConversationWorkspace(conversationId), readyConversationWorkspace(conversationId)])).toEqual([live, live]);
+    expect(statSync(live).mode & 0o777).toBe(0o700);
     expect(await readyConversationWorkspace(conversationId)).toBe(live);
     chmodSync(live, 0o755);
     expect(await readyConversationWorkspace(conversationId)).toBeNull();
     chmodSync(live, 0o700);
-    mkdirSync(trashedConversationWorkspaceDir(conversationId), { recursive: true });
+    // Its files are in the trash: not an empty one instead.
+    trashConversationWorkspace(conversationId);
     expect(await readyConversationWorkspace(conversationId)).toBeNull();
+    expect(existsSync(live)).toBe(false);
   });
 
   test("trashes and restores workspace contents", () => {

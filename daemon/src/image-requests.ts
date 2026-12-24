@@ -43,11 +43,14 @@ export async function resolveImageForPreview(imageId: string, convId?: string): 
   if (stored) return { bytes: await readFile(stored.path), mediaType: stored.mediaType };
   if (!convId) return null;
 
-  let found = findInMessages((await convStore.getAsync(convId))?.messages ?? [], imageId);
-  if (!found) {
+  const conv = await convStore.getAsync(convId);
+  let found = findInMessages(conv?.messages ?? [], imageId);
+  if (conv && !found) {
     // Older messages may be outside the loaded archive window.
     try {
-      found = findInMessages((await convStore.getFullAsync(convId, "older image shown"))?.messages ?? [], imageId);
+      const why = "older image shown";
+      found = findInMessages(await convStore.readOlderMessages(conv, why), imageId)
+        ?? findInMessages((await convStore.getFullAsync(convId, why))?.messages ?? [], imageId);
     } catch {
       return null;
     }

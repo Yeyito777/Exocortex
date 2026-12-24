@@ -7,9 +7,10 @@ instance and conversation ID:
 - linked worktree instance:
   `config/data/instances/<instance>/workspaces/<conversation-id>/`
 
-New conversations receive their directory when they are created. Existing
-conversations are migrated lazily on the first model/tool turn, so daemon startup
-does not create a directory for every archived conversation.
+The directory is made when it is first used, usually by the first model/tool
+turn, and off the main thread there: a `mkdir` can wait for the disk. An app's
+conversation has it by the time its creation is confirmed. Creating a
+conversation only moves away what an earlier one left under its ID.
 
 The daemon passes the absolute workspace path through the trusted tool execution
 context. Bash (including detached commands and external CLIs), read, write, edit,
@@ -18,12 +19,6 @@ resolve relative paths from the owning conversation's workspace. The daemon neve
 changes its process-wide cwd per turn, so concurrent conversations remain
 isolated. `agent.workingDirectory` remains only as a compatibility cwd for
 ownerless daemon operations.
-
-Blank drafts that configure custom internal tools reserve the eventual
-conversation workspace early. Relative module paths and toolset factory context
-use that directory, and successful conversation creation adopts the same
-reserved workspace. Only an in-memory daemon reservation permits adoption;
-arbitrary client fields cannot attach an orphaned workspace.
 
 Deleting a conversation first commits its soft deletion, then stops its
 active/background work and moves its workspace to

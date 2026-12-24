@@ -145,14 +145,14 @@ function takeTurn(job: Job): boolean {
     const token = store.runtimeCacheToken(request.id);
     const hit = full ? null : cached(key, token);
     if (hit) { finish(request, key, store, hit, true); return true; }
-    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full), token };
+    job.read = { rows: store.readRuntimeWindow(request.id, randomUUID(), full, false, request.type === "load" && request.short), token };
   }
   const step = job.read.rows.next();
   if (!step.done) return false;
   const loaded = step.value, { token } = job.read;
   // Never cache a snapshot changed during the read. Unrelated commits
   // do not invalidate it; trigger coverage is checked with schema changes.
-  if (loaded && !full && token && loaded.result.window?.prefixSequence
+  if (loaded && !full && token && loaded.result.window?.prefixSequence && !loaded.result.window.sparse?.recent
       && store.runtimeCacheToken(request.id) === token && store.runtimeArchiveFitsCache(request.id, MAX_CONTENT_BYTES)) {
     retain(key, token, loaded);
   }

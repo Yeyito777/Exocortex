@@ -325,6 +325,8 @@ export interface DiagnosticsConfig {
   performanceProfiling?: boolean;
   /** Write the conversation database on the daemon's main thread instead of in a worker. Read at start. */
   inlineSaves?: boolean;
+  /** Load long Claude chats whole for a turn, not from a recent prompt on. Read at each load. */
+  wholeChatLoads?: boolean;
   /** Preserve unknown future diagnostic settings. */
   [diagnostic: string]: unknown;
 }
@@ -474,6 +476,10 @@ export function performanceProfilingEnabled(config: ExocortexConfig = readExocor
 
 export function inlineSaves(config: ExocortexConfig = readExocortexConfig()): boolean {
   return config.diagnostics?.inlineSaves === true;
+}
+
+export function wholeChatLoads(config: ExocortexConfig = readExocortexConfig()): boolean {
+  return config.diagnostics?.wholeChatLoads === true;
 }
 
 function expandHome(path: string): string {
