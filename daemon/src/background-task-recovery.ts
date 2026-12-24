@@ -32,7 +32,7 @@ export interface BackgroundTaskRecoveryOptions {
   daemonPid?: number;
   pollMs?: number;
   hasConversation?: (convId: string) => boolean;
-  hasDeliveredCompletion?: (convId: string, taskId: string, taskStartedAt: number) => boolean;
+  hasDeliveredCompletion?: (convId: string, taskId: string, taskStartedAt: number) => Promise<boolean>;
 }
 
 interface AdoptedTask {
@@ -73,9 +73,12 @@ export class BackgroundTaskRecovery {
   private readonly daemonPid: number;
   private readonly pollMs: number;
   private readonly hasConversation: (convId: string) => boolean;
-  private readonly hasDeliveredCompletion: (convId: string, taskId: string, taskStartedAt: number) => boolean;
+  private readonly hasDeliveredCompletion: (convId: string, taskId: string, taskStartedAt: number) => Promise<boolean>;
   private readonly adopted = new Map<string, AdoptedTask>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Finished tasks whose conversations are being asked whether they know, in the order they were found. */
+  private readonly delivering = new Set<string>();
+  private deliveries = Promise.resolve();
   private deliveryEnabled = false;
   private scanning = false;
   private looking = false;
@@ -88,8 +91,8 @@ export class BackgroundTaskRecovery {
     this.daemonPid = options.daemonPid ?? process.pid;
     this.pollMs = options.pollMs ?? 250;
     this.hasConversation = options.hasConversation ?? ((convId) => convStore.hasConversation(convId));
-    this.hasDeliveredCompletion = options.hasDeliveredCompletion ?? ((convId, taskId, since) => {
-      if (convStore.hasMessageMetadata(convId, {
+    this.hasDeliveredCompletion = options.hasDeliveredCompletion ?? (async (convId, taskId, since) => {
+      if (await convStore.askOffThread("hasMessageMetadata", convId, {
         "automation.kind": "background_task_completion", "automation.sourceId": taskId,
       }, { since })) return true;
       return convStore.getQueuedMessages(convId).some(message => (
@@ -116,6 +119,7 @@ export class BackgroundTaskRecovery {
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    this.deliveryEnabled = false;
   }
 
   /** Look at the records without the main thread waiting for the disk, and scan only when one needs something done. */
@@ -134,7 +138,7 @@ export class BackgroundTaskRecovery {
   }
 
   private nothingToDo(recordPath: string, record: PersistedBackgroundTask): boolean {
-    if (this.leftToRunner(record)) return true;
+    if (this.leftToRunner(record) || this.delivering.has(recordPath)) return true;
     if (record.state === "completed") return !this.deliveryEnabled && !this.adopted.has(recordPath);
     return this.adopted.has(recordPath) && this.hasConversation(record.ownerConversationId)
       && processIdentityMatches(record.runnerPid, record.runnerStartTime);
@@ -251,6 +255,7 @@ export class BackgroundTaskRecovery {
   }
 
   private finish(recordPath: string, record: PersistedBackgroundTask): void {
+    if (this.delivering.has(recordPath)) return;
     const completion = backgroundTaskCompletion(record);
     if (completion) recordBackgroundTaskCompletion(record.ownerConversationId, completion);
     const adopted = this.adopted.get(recordPath);
@@ -264,10 +269,24 @@ export class BackgroundTaskRecovery {
     // catalog/waiter updates above, without converting recovery into a model wake.
     if (completion
         && completion.toolName !== "exec_command"
-        && !isBackgroundTaskNotificationSuppressed(recordPath)
-        && !this.hasDeliveredCompletion(record.ownerConversationId, record.taskId, record.startedAt)) {
-      this.callbacks.onComplete(record.ownerConversationId, completion);
-      log("info", `background-task-recovery: delivered completion for ${record.taskId} to ${record.ownerConversationId}`);
+        && !isBackgroundTaskNotificationSuppressed(recordPath)) {
+      this.delivering.add(recordPath);
+      this.deliveries = this.deliveries.then(() => this.deliver(recordPath, record, completion))
+        .catch(error => log("error", `background-task-recovery: delivering ${record.taskId} failed: ${error instanceof Error ? error.message : String(error)}`))
+        .finally(() => { this.delivering.delete(recordPath); });
+      return;
+    }
+    removeBackgroundTaskRecord(recordPath);
+  }
+
+  /** The record stays until its completion is queued, or known to have been: the next daemon does it otherwise. */
+  private async deliver(recordPath: string, record: PersistedBackgroundTask, completion: BackgroundTaskCompletion): Promise<void> {
+    const convId = record.ownerConversationId;
+    const delivered = await this.hasDeliveredCompletion(convId, record.taskId, record.startedAt);
+    if (!this.deliveryEnabled) return;
+    if (!delivered && this.hasConversation(convId) && !isBackgroundTaskNotificationSuppressed(recordPath)) {
+      this.callbacks.onComplete(convId, completion);
+      log("info", `background-task-recovery: delivered completion for ${record.taskId} to ${convId}`);
     }
     removeBackgroundTaskRecord(recordPath);
   }

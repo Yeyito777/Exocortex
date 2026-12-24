@@ -31,6 +31,12 @@ as it is by then: a push never reads here because of that. Leaving a chat is
 acknowledged at once, its copy's update follows. `load_display_blocks` is read
 on the main thread.
 
+`history_updated` (the newest turns, at the end of a turn and when a sleep or
+instructions change what is stored; `sendNewestHistory`) goes only to a chat
+somebody has open, after its save, from the same worker. It may come when the
+next turn is already running, and then carries that turn's live part. Rewrites
+that reset the window (`/trim`, an unwind) still build it at once.
+
 ## Read and integrity model
 
 - `conversation-load-worker.ts` owns readonly SQLite connections. A consistent
@@ -77,6 +83,20 @@ on the main thread.
   admitted checkpoint root, not its superseded canonical archive. Uncompacted
   replay retains the original native SHA definition.
   Eviction/stale loads release handles; shutdown terminates the loader.
+
+### Where a load of a Claude chat may begin
+
+Claude Code compacts its own session, so such a chat gets no checkpoint of ours
+and each load reads all of it. Every prompt added to a Claude chat therefore
+records in its `contextCheckpoint.loadStart` which older rows a load beginning
+there needs: the system instructions, and the last notice of each kind
+(`load-start.ts`). Nothing begins there yet. With `diagnostics.performanceProfiling`
+the log line `perf: conversation_runtime_load` says for each load how many rows
+came into memory, and `why` it was the whole chat, or `couldBeginAt`.
+
+A record holds only while its rows are where it says. A reader compares the
+prompt's own sequence, the number of replayed messages before it and the kind
+of each named row, and reads the whole chat when anything differs.
 
 ### Cooperative loading and verified reuse
 
@@ -160,12 +180,22 @@ as `.js`, while source installations use `.ts`.
   asynchronous loading, reserves a handoff first, and verifies its exact token
   again after awaits. Stop acknowledges without waiting for the worker.
 - Whether an old prompt is in a chat (`askOffThread`) is read in a loader worker:
-  its rows come from disk one by one, a second or more on a busy machine. A
-  queued message sent again after a restart is looked up this way, with the
-  chat's later commands waiting behind it; for one written since the start the
-  daemon remembers what it delivered (`queuedMessageDelivered`) and reads
-  nothing. At the start, how far each running subagent had come is read while
-  the running Claude Code processes are adopted, before turns are replayed.
+  its rows come from disk one by one, a second or more on a busy machine.
+  - A queued message or direct send sent again after a restart is looked up this
+    way, with the chat's later commands waiting behind it. For what was written
+    since the start the daemon remembers what it stored (`queuedMessageDelivered`,
+    `directSendStored`) and reads nothing.
+  - Chrono wakes, external wakes, restart notices and commands that ended while
+    the daemon was away: whoever asks looks again afterwards whether the chat
+    still exists and the wake still stands. A task's record goes only once its
+    report is queued.
+  - A subagent's report can have been delivered already only if it was on disk at
+    the start or its delivery failed. Those are not delivered until they are
+    looked up (`resolveUncertainNotifications`).
+  - At the start, the queue's entries, those reports and how far each running
+    subagent had come are read while the running Claude Code processes are
+    adopted, before turns are replayed. No turn takes a queued message of such a
+    chat before that.
 - Everything else on the way to a turn stays off the synchronous path too: a
   subagent's admission loads the conversations above it for its client notice
   (one that cannot load only ends that walk), and a deferred Chrono sleep loads

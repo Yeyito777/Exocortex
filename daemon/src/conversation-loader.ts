@@ -142,9 +142,9 @@ export async function loadInstructionsOffThread(id: string, path = sqliteConvers
   if (!("instructions" in response)) throw new Error("Invalid conversation instructions response");
   return response.instructions;
 }
-/** What the store's method answers. The rows of a chat not used lately come from disk, one wait each. */
+/** What the store's method answers. The rows of a chat not used lately come from disk, one wait each. Questions about one chat are answered in order. */
 export async function askStoreOffThread<Q extends StoreQuestion>(question: Q, args: Parameters<SqliteConversationStore[Q]>, path = sqliteConversationStorePath()): Promise<ReturnType<SqliteConversationStore[Q]>> {
-  const response = await rpc({ type: "ask", question, args, path }, chooseLane(keyFor(path, args[0])));
+  const response = await rpc({ type: "ask", question, args, path }, Bun.hash.crc32(args[0]) % workers.length);
   if (!("answer" in response)) throw new Error("Invalid conversation loader response");
   return response.answer as ReturnType<SqliteConversationStore[Q]>;
 }

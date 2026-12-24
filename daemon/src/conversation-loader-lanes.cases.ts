@@ -54,7 +54,7 @@ test("foreground loads use a free lane, while same-chat admission joins a prefet
     const sameChat = requests.find(item => item.request.type === "load" && item.request.id === conv.id)!;
     expect(foreground.worker).not.toBe(prefetch.worker);
     expect(sameChat.worker).toBe(prefetch.worker);
-    expect(joined!.loadDiagnostics).toEqual({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
+    expect(joined!.loadDiagnostics).toMatchObject({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
     expect(store.adoptLoadedConversation(joined!)).toBe(true);
     expect(currentReplayHistoryPrefix(joined!.conversation.messages)).toEqual(checkpointPrefix(conv));
   } finally { globalThis.Worker = NativeWorker; }

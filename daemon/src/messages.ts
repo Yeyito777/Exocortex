@@ -101,6 +101,17 @@ export interface StoredUserContextCheckpoint {
   transcriptPrefixHash: string;
   /** Context shown in the statusline after returning to this point. */
   contextTokens: number | null;
+  /** Claude chats: the older rows a load beginning at this message needs (load-start.ts). */
+  loadStart?: ConversationLoadStart;
+}
+
+/** Sequences of stored rows. They hold only while `sequence` is still the prompt's own. */
+export interface ConversationLoadStart {
+  sequence: number;
+  /** The system instructions before the prompt. */
+  instructions: number[];
+  /** The last notice of each kind before it, and the last compaction. */
+  notices: number[];
 }
 
 /**

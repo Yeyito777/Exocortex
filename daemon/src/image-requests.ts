@@ -47,7 +47,7 @@ export async function resolveImageForPreview(imageId: string, convId?: string): 
   if (!found) {
     // Older messages may be outside the loaded archive window.
     try {
-      found = findInMessages((await convStore.getFullAsync(convId))?.messages ?? [], imageId);
+      found = findInMessages((await convStore.getFullAsync(convId, "older image shown"))?.messages ?? [], imageId);
     } catch {
       return null;
     }

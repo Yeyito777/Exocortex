@@ -126,6 +126,13 @@ export interface SubagentNotificationRuntime {
 const notifications = new Map<string, PendingSubagentNotification>();
 const runtimeByServer = new WeakMap<object, SubagentNotificationRuntime>();
 let loaded = false;
+/**
+ * Ready records that may have been delivered already: those on disk when the
+ * daemon started (the last one can have stopped between the delivery and
+ * forgetting the record), and those whose delivery failed, maybe after the
+ * prompt was stored.
+ */
+const uncertain = new Set<string>();
 
 export function pendingSubagentNotificationsPath(): string {
   return join(dataDir(), "subagent-notifications.json");
@@ -178,6 +185,7 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
   const path = pendingSubagentNotificationsPath();
   flushDiskSync(path);
   notifications.clear();
+  uncertain.clear();
   loaded = true;
   if (!existsSync(path)) return [];
   try {
@@ -187,7 +195,9 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
     }
     for (const raw of parsed.notifications) {
       const record = normalizeRecord(raw);
-      if (record) notifications.set(record.id, record);
+      if (!record) continue;
+      notifications.set(record.id, record);
+      if (record.state === "ready") uncertain.add(record.id);
     }
   } catch (err) {
     log("error", `subagent notifications: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -634,22 +644,40 @@ function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
 /** How far each running subagent's task had come when the daemon stopped, by notification ID. */
 export type SubagentProgress = ReadonlyMap<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>;
 
-/** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, read in the loader's workers. */
+/** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, and what became of the ready ones, read in the loader's workers. */
 export async function readSubagentProgress(): Promise<SubagentProgress> {
   const progress = new Map<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>();
   const records = listPendingSubagentNotifications({ state: "running" }).values();
+  const ready = resolveUncertainNotifications();
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (const { id, childConvId, childStartedAt, task } of records) {
       const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
       progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt)) : null });
     }
   }));
+  await ready;
   return progress;
 }
 
-/** Crash-window dedupe: notification was accepted even if its sidecar ack was interrupted. */
-export function hasSubagentNotificationBeenDelivered(record: PendingSubagentNotification): boolean {
-  return convStore.hasMessageMetadata(record.parentConvId, { subagentNotificationId: record.id }, { since: record.childStartedAt });
+/** Not to be delivered before resolveUncertainNotifications has read its parent's transcript. */
+export function mayHaveBeenDelivered(notificationId: string): boolean {
+  return uncertain.has(notificationId);
+}
+
+export function notificationDeliveryFailed(notificationId: string): void {
+  if (notifications.has(notificationId)) uncertain.add(notificationId);
+}
+
+/** Read whether the uncertain ones are in their parents' transcripts: those are forgotten, the others can be delivered. */
+export async function resolveUncertainNotifications(): Promise<void> {
+  ensureLoaded();
+  await Promise.all([...uncertain].map(async id => {
+    const record = notifications.get(id);
+    if (record && await convStore.askOffThread("hasMessageMetadata", record.parentConvId, { subagentNotificationId: id }, { since: record.childStartedAt })) {
+      acknowledgeSubagentNotification(id);
+    }
+    uncertain.delete(id);
+  }));
 }
 
 export function registerSubagentNotificationRuntime(server: object, runtime: SubagentNotificationRuntime): void {
@@ -663,6 +691,7 @@ export function getSubagentNotificationRuntime(server: object): SubagentNotifica
 /** Test-only state reset. */
 export function resetPendingSubagentNotificationsForTest(): void {
   notifications.clear();
+  uncertain.clear();
   loaded = true;
   removeFileSoon(pendingSubagentNotificationsPath());
   flushDiskSync();
