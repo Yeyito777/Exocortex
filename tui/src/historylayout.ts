@@ -295,17 +295,22 @@ export function hasDeferredHistoryRenderWork(state: RenderState): boolean {
 
 /** What one slice of prepareLayout takes: a key pressed meanwhile waits no longer than this. */
 const PREPARE_SLICE_MS = 8;
-/** What prepareLayout has left of what a key object stands for, by view: a turn each. */
+/** Short turns are laid out together up to this many messages: each call has work of its own. */
+const PREPARE_MESSAGES = 24;
+/** What prepareLayout has left of what a key object stands for, by view: a turn or a few short ones each. */
 const prepared = new WeakMap<object, Map<string, Array<{ messages: Message[]; newest: boolean }>>>();
 
 /** Without those that still have their rows from when the view was last shown. */
 function turnsToLayOut(messages: Message[], kept: (message: Message) => boolean): Array<{ messages: Message[]; newest: boolean }> {
-  const turns = [];
+  const turns: Array<{ messages: Message[]; newest: boolean }> = [];
   for (let start = 0, end; start < messages.length; start = end) {
     end = start + 1;
     while (end < messages.length && messages[end]!.role !== "user") end++;
     const turn = messages.slice(start, end);
-    if (!turn.every(kept)) turns.push({ messages: turn, newest: end === messages.length });
+    if (turn.every(kept)) continue;
+    const newest = end === messages.length, last = turns.at(-1);
+    if (last && !newest && last.messages.length + turn.length <= PREPARE_MESSAGES) last.messages.push(...turn);
+    else turns.push({ messages: turn, newest });
   }
   return turns.reverse();
 }
@@ -324,7 +329,7 @@ export function prepareLayout(state: RenderState, view: Partial<RenderState>, ab
   let turns = views.get(key);
   if (!turns) views.set(key, turns = turnsToLayOut(messagesOf(), keptIn(state, view, width)));
   while (turns.length > 0) {
-    // A turn at a time (folding looks at all of it), on a copy: the rows on screen and what is cached for them stay.
+    // Whole turns (folding looks at all of one), on a copy: the rows on screen and what is cached for them stay.
     const { messages, newest } = turns.at(-1)!;
     const turn = { ...state, ...view, messages, pendingAI: newest ? state.pendingAI : null };
     if (!layoutUntil(deadline, () => { buildMessageLines(turn, width); })) return false;
