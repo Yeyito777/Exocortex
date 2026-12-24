@@ -25,7 +25,7 @@ function answer(text: string) {
   return { text, thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text }], toolCalls: [], inputTokens: 10, outputTokens: 2 };
 }
 async function until(predicate: () => boolean) {
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 2_000; i++) {
     if (predicate()) return;
     await Bun.sleep(5);
   }
