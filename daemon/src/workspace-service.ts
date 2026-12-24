@@ -14,7 +14,7 @@ import {
   statSync,
   type Dirent,
 } from "node:fs";
-import { stat } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
   conversationWorkspaceDir,
@@ -62,13 +62,15 @@ export class ConversationWorkspaceRestoreError extends Error {
 }
 
 /**
- * The conversation's live workspace when nothing has to be made or recovered
- * for it, which is nearly always, else null: call ensureConversationWorkspace.
+ * The conversation's live workspace, made if there is none yet; null when
+ * something has to be recovered for it: call ensureConversationWorkspace.
  */
 export async function readyConversationWorkspace(conversationId: string): Promise<string | null> {
   const live = conversationWorkspaceDir(conversationId);
   const [found, trashed] = await Promise.all([live, trashedConversationWorkspaceDir(conversationId)].map(path => stat(path).catch(error => (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined)));
-  return found?.isDirectory() && (found.mode & 0o777) === 0o700 && trashed === null ? live : null;
+  if (trashed !== null) return null;
+  if (found === null) return mkdir(live, { recursive: true, mode: 0o700 }).then(() => live, () => null);
+  return found?.isDirectory() && (found.mode & 0o777) === 0o700 ? live : null;
 }
 
 /** Create (or lazily recover) a conversation's live workspace and return it. */
@@ -95,18 +97,13 @@ export function ensureConversationWorkspace(conversationId: string): string {
   return live;
 }
 
-/** Create the workspace for a newly-created conversation without reviving trash. */
-export function createConversationWorkspace(
-  conversationId: string,
-  options: { adoptExisting?: boolean } = {},
-): string {
-  const live = conversationWorkspaceDir(conversationId);
-  ensureDirectory(conversationWorkspacesDir());
-  if (options.adoptExisting && existsSync(live)) {
-    ensureDirectory(live);
-    return live;
-  }
-  if (existsSync(live)) {
+/**
+ * Move away what an earlier conversation left under a new one's ID, so that it
+ * starts with an empty workspace. That is made when it is first used
+ * (readyConversationWorkspace): a mkdir can wait for the disk.
+ */
+export function clearConversationWorkspace(conversationId: string): void {
+  if (existsSync(conversationWorkspaceDir(conversationId))) {
     // A failed/crashed create or delete can leave an unindexed live workspace.
     // Preserve it as recoverable trash before assigning the ID a clean cwd.
     archiveOrphanedLiveWorkspace(conversationId);
@@ -117,8 +114,6 @@ export function createConversationWorkspace(
   // Archive it so the new live workspace does not form an ambiguous pair.
   const trashed = trashedConversationWorkspaceDir(conversationId);
   if (existsSync(trashed)) archiveConflictingTrash(trashed);
-  ensureDirectory(live);
-  return live;
 }
 
 /** Move a live workspace to recoverable trash. Missing workspaces are valid. */

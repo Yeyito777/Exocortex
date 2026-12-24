@@ -37,7 +37,7 @@ import { connectivity } from "./connectivity";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
 import { complete } from "./llm";
 import { buildClaudeCodeSystemAppend, buildSystemPrompt, getBaseInstructions, getUserAddendum, reloadUserAddendum, setUserAddendum } from "./system";
-import { createConversationWorkspace, ensureConversationWorkspace } from "./workspace-service";
+import { ensureConversationWorkspace, readyConversationWorkspace } from "./workspace-service";
 import { scopedSubagentPromptOptions } from "./subagent-policy";
 import { describeToolInstructions } from "./tool-instructions";
 import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instructions-save";
@@ -113,7 +113,7 @@ import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
 import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, holdAppCommandUntilReady, listAppConversations, markAppApiReady, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { checkAppSandboxSurface } from "./app-sandbox";
-import { getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
+import { appWorkingDirectory, getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
 import { appToolBroker } from "./app-tools";
 import { addClaudeAccount, claudeLoginCommand, removeClaudeAccount } from "./providers/anthropic/accounts";
@@ -2751,7 +2751,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               ? { ...initialMessage, automation: { kind: "exo_send" } }
               : appSpec ? initialMessage : { ...initialMessage, ...ownerChatPrompt(id, { subagentPolicy: null }, initialMessage.text, undefined) },
             folderId,
-            false,
             turnNoticeMessages(notices, model, initialMessage.startedAt),
           );
         } else if (appSpec) {
@@ -2779,6 +2778,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         log("info", `handler: created conversation ${id} (provider=${provider}, model=${model}, fastMode=${fastMode}, ${appSpec ? `app=${appSpec.app}, lifetime=${appSpec.lifetime}` : `title="${title ?? ""}"`}, initialMessage=${Boolean(initialMessage)}, folderId=${folderId ?? "root"})`);
 
         const appRecord = appSpec ? getAppRecord(id) : undefined;
+        // An app may put files there before the first turn.
+        if (appRecord && !appWorkingDirectory(id)) await readyConversationWorkspace(id);
         server.sendTo(client, {
           type: "conversation_created",
           reqId: cmd.reqId,

@@ -20,7 +20,7 @@ import * as persistence from "./persistence";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { getConversationActivityCounts, getConversationTasks, stopBackgroundTasksForConversation } from "./conversation-activity";
 import { scratchpadSummaryFields } from "./scratchpad";
-import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, createConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
+import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, clearConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 import * as streaming from "./streaming";
 import * as messageQueue from "./message-queue";
 import { log } from "./log";
@@ -234,10 +234,11 @@ function pruneConversationCache(protectedId?: string): void {
   }
 }
 
-function retainConversation(conv: Conversation): void {
+/** `isNew`: nothing of it is stored, so its size is not looked up: that would wait for the disk. */
+function retainConversation(conv: Conversation, isNew = false): void {
   conversations.set(conv.id, conv);
   touchCachedConversation(conv.id);
-  setCachedFileSize(conv.id, cachedFileSize(conv.id));
+  setCachedFileSize(conv.id, isNew ? 0 : cachedFileSize(conv.id));
   // Never evict the object being returned by the current synchronous operation.
   pruneConversationCache(conv.id);
 }
@@ -730,15 +731,15 @@ export function adoptEphemeralConversation({ conversation: conv, queued, pending
   if (Array.isArray(queued)) messageQueue.adoptQueuedMessages(queued.filter(entry => entry?.convId === conv.id));
 }
 
-export function create(id: string, provider: ProviderId, model: ModelId, title?: string, effort?: EffortLevel, fastMode: FastMode = false, folderId: string | null = null, adoptExistingWorkspace = false): Conversation {
+export function create(id: string, provider: ProviderId, model: ModelId, title?: string, effort?: EffortLevel, fastMode: FastMode = false, folderId: string | null = null): Conversation {
   if (hasConversation(id) || persistence.hasDeletedConversation(id)) {
     throw new Error(`Conversation ${id} already exists or is recoverable from trash`);
   }
   // An app's own cwd or an ephemeral temporary directory replaces the workspace.
-  if (!appWorkingDirectory(id)) createConversationWorkspace(id, { adoptExisting: adoptExistingWorkspace });
+  if (!appWorkingDirectory(id)) clearConversationWorkspace(id);
   const parentId = folderId && folders.has(folderId) ? folderId : null;
   const conv = createConversation(id, provider, model, nextUnpinnedOrderInFolder(parentId), title, effort, fastMode, parentId);
-  retainConversation(conv);
+  retainConversation(conv, true);
   markDirty(id);
   flush(id);
   return conv;
@@ -753,14 +754,13 @@ export function createWithInitialUserMessage(
   fastMode: FastMode,
   message: { text: string; startedAt: number; images?: ImageAttachment[]; automation?: UserMessageAutomation; messageId?: string },
   folderId: string | null = null,
-  adoptExistingWorkspace = false,
   /** Model-visible notices that precede the message, such as the client host notice. */
   leadingNotices: readonly StoredMessage[] = [],
 ): Conversation {
   if (hasConversation(id) || persistence.hasDeletedConversation(id)) {
     throw new Error(`Conversation ${id} already exists or is recoverable from trash`);
   }
-  if (!appWorkingDirectory(id)) createConversationWorkspace(id, { adoptExisting: adoptExistingWorkspace });
+  if (!appWorkingDirectory(id)) clearConversationWorkspace(id);
   const parentId = folderId && folders.has(folderId) ? folderId : null;
   const conv = createConversation(id, provider, model, nextUnpinnedOrderInFolder(parentId), title, effort, fastMode, parentId);
   conv.messages.push(...leadingNotices);
@@ -769,7 +769,7 @@ export function createWithInitialUserMessage(
     contextCheckpoint: createStoredUserContextCheckpoint(conv),
     ...(message.messageId ? { messageId: message.messageId } : {}),
   }));
-  retainConversation(conv);
+  retainConversation(conv, true);
   markDirty(id);
   flush(id);
   return conv;
@@ -803,7 +803,7 @@ export async function clone(id: string): Promise<ConversationSummary | null> {
   const now = Date.now();
   // Cloning copies transcript/configuration state, not potentially huge or
   // sensitive filesystem contents. Every clone starts with an empty workspace.
-  createConversationWorkspace(newId);
+  clearConversationWorkspace(newId);
 
   // Compute a sortOrder between the original and the item after it in the same folder.
   const siblings = sidebarEntries(source.folderId ?? null);
