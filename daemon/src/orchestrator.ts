@@ -21,7 +21,7 @@ import { planCodexThread } from "./providers/openai/codex/prompt";
 import { geminiUsageAvailability } from "./providers/gemini/usage";
 import { isDeepStrictEqual } from "node:util";
 import { prepareArchiveHashes } from "./conversation-loader";
-import { archiveWindow, inheritArchiveHashProof, isRecentPart, storedMessageCount } from "./conversation-window";
+import { archiveWindow, inheritArchiveHashProof, isRecentPart, lacksOlderMessages, storedMessageCount } from "./conversation-window";
 import { interruptedRunWorkTimer, sleptLong } from "./work-timer";
 import { appendGenerationRate, createGenerationThroughput } from "@exocortex/shared/generation-throughput";
 import { hasConfiguredCredentials } from "./auth";
@@ -525,8 +525,13 @@ async function orchestrateAssistantTurn(
 /** The chat message with this id, looked for among all stored when the one in memory begin at a recent prompt and do not have it. */
 async function findOlderChatTarget(conv: Conversation, id: string | undefined): Promise<ChatTarget | null> {
   if (!id || !isRecentPart(conv.messages) || findChatTarget(conv.messages, id)) return null;
-  const message = await convStore.askOffThread("findChatMessage", conv.id, id);
-  return message ? findChatTarget([message], id) : null;
+  try {
+    const message = await convStore.askOffThread("findChatMessage", conv.id, id);
+    return message ? findChatTarget([message], id) : null;
+  } catch (error) {
+    log("warn", `orchestrator: could not look up chat message ${id} of ${conv.id}: ${error instanceof Error ? error.message : error}`);
+    return null;
+  }
 }
 
 /** Why a turn needs the messages before those in memory of a chat that begins at a recent prompt; null when it does not. */
@@ -534,7 +539,9 @@ function whyOlderMessages(conv: Conversation, manualCompaction: boolean, working
   if (!isRecentPart(conv.messages)) return null;
   if (conv.provider !== "anthropic") return `switched to ${conv.provider}`;
   if (manualCompaction) return "compaction";
-  return planClaudePrompt(buildConversationApiContext(conv, undefined, "left out").messages, workingDirectory()).resume ? null : "no session to resume";
+  try {
+    return planClaudePrompt(buildConversationApiContext(conv, undefined, "left out").messages, workingDirectory()).resume ? null : "no session to resume";
+  } catch { return null; /* The turn meets the same error where it can show it. */ }
 }
 
 async function orchestrateAdmittedAssistantTurn(
@@ -955,10 +962,7 @@ async function orchestrateAdmittedAssistantTurn(
     if (!replyTo || olderTargets.has(replyTo) || !isRecentPart(liveConv.messages) || findChatTarget(transcriptSoFar(), replyTo)) return true;
     if (lookedUp.has(replyTo)) return false;
     lookedUp.add(replyTo);
-    void findOlderChatTarget(liveConv, replyTo).catch(error => {
-      log("warn", `orchestrator: could not look up the message ${convId}'s queued reply answers: ${error instanceof Error ? error.message : error}`);
-      return null;
-    }).then(target => {
+    void findOlderChatTarget(liveConv, replyTo).then(target => {
       olderTargets.set(replyTo, target);
       for (const listener of inputListeners) listener();
     });
@@ -1230,7 +1234,7 @@ async function orchestrateAdmittedAssistantTurn(
    * compaction's replacement begins with its summary and is complete.
    */
   const withOlder = async (messages: ApiMessage[]): Promise<ApiMessage[]> => {
-    if (!isRecentPart(liveConv.messages) || !firstMessage || messages[0] !== firstMessage) return messages;
+    if (!lacksOlderMessages(liveConv) || !firstMessage || messages[0] !== firstMessage) return messages;
     olderApiMessages ??= convStore.readOlderMessages(liveConv, "session lost or compaction during a turn")
       .then(older => {
         const whole = buildConversationApiContext(liveConv, accountScope, older).messages;
@@ -2117,7 +2121,7 @@ async function orchestrateAdmittedAssistantTurn(
           checkpointContextTokens,
         );
         const prompt = ownerChatPrompt(convId, liveConv, qm.text, qm.automation, qm.id, {
-          id: qm.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(qm.replyTo ?? "") ?? await findOlderChatTarget(liveConv, qm.replyTo).catch(() => null),
+          id: qm.replyTo, messages: () => transcriptSoFar(), older: olderTargets.get(qm.replyTo ?? "") ?? await findOlderChatTarget(liveConv, qm.replyTo),
         });
         const storedUser = createStoredUserMessage(prompt.text, conv.model, injectedStartedAt, qm.images, {
           subagentNotificationId: qm.subagentNotificationId,

@@ -23,7 +23,7 @@ import type { ProviderTurnSession, ServiceTier, StreamCallbacks, StreamOptions, 
 import { isNonRetryableProviderError, isContextWindowProviderError } from "./providers/errors";
 import { assistantProvider } from "./providers/handoff";
 import { getMaxContext } from "./providers/registry";
-import { assertCanonicalMessage, isArchivedMessage, archiveWindow } from "./conversation-window";
+import { assertCanonicalMessage, isArchivedMessage, archiveWindow, lacksOlderMessages } from "./conversation-window";
 
 export const AUTO_COMPACTION_FRACTION = 0.9;
 const OPENAI_RETAINED_USER_TOKENS = 64_000;
@@ -275,8 +275,7 @@ export function buildConversationApiContext(conv: Conversation, accountScope?: s
     );
   }
   const window = archiveWindow(conv.messages);
-  const partial = window?.sparse?.recent !== undefined
-    && (active == null || active.transcriptHistoryCount < window.prefixHistoryCount);
+  const partial = lacksOlderMessages(conv);
   if (partial && older === undefined) throw new Error("The older messages of this conversation are not loaded; refusing to replay a part of it");
   const before = partial && older !== "left out" ? older! : [];
   if (!active) {

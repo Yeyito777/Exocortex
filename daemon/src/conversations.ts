@@ -40,7 +40,7 @@ import { scheduleDisplayIndex } from "./display-index-backfill";
 import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, prepareArchiveHashes, releaseArchiveWindow } from "./conversation-loader";
 import { recordLoadStarts } from "./load-start";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
-import { archiveWindow, isRecentPart, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
+import { archiveWindow, isRecentPart, lacksOlderMessages, forgetFullArchiveWindow, inheritArchiveHashProof, isArchivedMessage, storedMessageCount, archivedUserCount, systemInstructionMessages } from "./conversation-window";
 import { workingFolderAgents, type FolderAgentCandidate } from "./folder-agents";
 import { appWorkingDirectory, ephemeralConversationsSurviveRestart, isAppConversation, isEphemeralConversation, isHiddenConversation } from "./app-registry";
 import { ownerChatEnabled, ownerChatShape } from "./owner-chat";
@@ -914,6 +914,8 @@ async function replaceByLoad(current: Conversation, full: boolean, why: string, 
     const result = await loadConversationOffThread(id, full);
     if (result && conversations.get(id) === current && !busy() && !dirty.has(id) && persistence.adoptLoadedConversation(result)) {
       releaseArchiveWindow(current.messages);
+      // All of it is stored as it was in memory. A turn about to continue the goal knows it by the object (goalAtAdmission).
+      result.conversation.goal = current.goal;
       retainConversation(result.conversation);
       logRuntimeLoad(result, started, { why });
       return result.conversation;
@@ -929,10 +931,11 @@ async function replaceByLoad(current: Conversation, full: boolean, why: string, 
  * The messages in use before those in memory of a chat that begins at a recent
  * prompt, for what needs them once while the conversation goes on. Nothing in
  * memory changes: older rows are never rewritten while a recent part is held.
+ * None when a compaction since stands for them.
  */
 export async function readOlderMessages(conv: Conversation, why: string): Promise<StoredMessage[]> {
   const window = archiveWindow(conv.messages);
-  if (!window?.sparse?.recent) return [];
+  if (!window || !lacksOlderMessages(conv)) return [];
   const started = PROFILE_RUNTIME_LOADS ? performance.now() : 0;
   await persistence.saved(conv.id).catch(() => {});
   const result = await loadConversationOffThread(conv.id);

@@ -10,7 +10,7 @@ import { isRecentPart, storedMessageCount } from "./conversation-window";
 import { loadConversationOffThread } from "./conversation-loader";
 import { SHORT_LOAD_MIN_ROWS } from "./load-start";
 import { GOAL_NOTICE_KIND, isRealUserMessage, type ApiMessage, type Conversation, type StoredMessage } from "./messages";
-import { orchestrateCompactConversation, orchestrateSendMessage } from "./orchestrator";
+import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateSendMessage } from "./orchestrator";
 import { planClaudePrompt } from "./providers/anthropic/prompt";
 import { sqliteConversationStorePath } from "./live-database";
 
@@ -173,6 +173,26 @@ test("a turn that cannot resume its session gets all of the chat first", async (
   expect(other.asked[0]!.messages.length).toBeGreaterThan(SHORT_LOAD_MIN_ROWS);
 }, 60_000);
 
+test("a goal goes on when its turn has to load the whole chat first", async () => {
+  const id = await longChat("goal");
+  await convStore.getAsync(id);
+  convStore.setGoal(id, "carry on");
+  expect(isRecentPart(cached(id).messages)).toBe(true);
+  convStore.setModel(id, "openai", "gpt-6.1-sol" as never, "high", false);
+  let asked = 0;
+  const outcome = await orchestrateGoalCycle(server(), id, {
+    onHeaders() {}, onComplete() {},
+    streamMessageFn: (async (_provider: unknown, messages: ApiMessage[]) => {
+      asked = messages.length;
+      convStore.updateGoalStatus(id, "complete");
+      return { ...reply(id, "goal work"), assistantProviderData: undefined };
+    }) as never,
+  });
+  expect(outcome.error).toBeUndefined();
+  expect(asked).toBeGreaterThan(SHORT_LOAD_MIN_ROWS);
+  expect(cached(id).goal!.status).toBe("complete");
+}, 60_000);
+
 test("a session lost during a turn is replaced from the whole history", async () => {
   const id = await longChat("lost");
   const total = SHORT_LOAD_MIN_ROWS;
@@ -213,6 +233,11 @@ test("a compaction, asked for or forced by a lost session, summarizes the whole 
   expect(result.asked[0]!.recent).toBe(true);
   expect(result.outcome.error).toBeUndefined();
   expect(oldest(requests[1]!)).toBe(true);
+  // The summary stands for all before it now, also for an aside.
+  const inMemory = cached(forced);
+  expect(isRecentPart(inMemory.messages)).toBe(true);
+  expect(await convStore.readOlderMessages(inMemory, "/btw")).toEqual([]);
+  expect(JSON.stringify(prepareBtwRun(inMemory, { type: "btw_query", convId: forced, sessionId: "s", query: "?", startedAt: 1 }, "?", []).messages)).toContain("the summary");
   const { conversation } = (await loadConversationOffThread(forced, false, sqliteConversationStorePath(), true))!;
   expect(conversation.activeContext).toBeDefined();
   // A short load wrote this checkpoint; the store takes it and later turns start from it.

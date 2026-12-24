@@ -8,7 +8,7 @@
  * Missing or changed proofs fail closed; archive references must never be
  * serialized as canonical messages or submitted to a provider.
  */
-import type { StoredMessage } from "./messages";
+import type { Conversation, StoredMessage } from "./messages";
 import type { ArchiveHashCursor } from "./conversation-load-protocol";
 import type { CheckpointHashAnchor } from "./checkpoint-tail-integrity";
 
@@ -179,6 +179,13 @@ export function archivedUserCount(messages: StoredMessage[]): number {
 /** Whether the transcript begins at a recent prompt, with no summary of what came before. */
 export function isRecentPart(messages: readonly StoredMessage[]): boolean {
   return archiveWindow(messages as StoredMessage[])?.sparse?.recent !== undefined;
+}
+
+/** Whether a replay needs messages before those in memory: a recent part, and no compaction since that stands for the rest. */
+export function lacksOlderMessages(conv: Pick<Conversation, "messages" | "activeContext">): boolean {
+  const window = archiveWindow(conv.messages);
+  return window?.sparse?.recent !== undefined
+    && (conv.activeContext == null || conv.activeContext.transcriptHistoryCount < window.prefixHistoryCount);
 }
 
 /** The latest message that fits, among those in memory and the notices kept of the older ones. */
