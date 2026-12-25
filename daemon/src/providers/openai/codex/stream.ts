@@ -235,6 +235,10 @@ export function commitRound(state: CodexStreamState): void {
   state.messages = [];
   state.committedOutputTokens = state.usage.outputTokens;
   onProviderRound(round);
+  // Committing clears the live tail. A background tool can end while the
+  // next reply is streaming, so restore the unfinished item for subscribers.
+  if (state.pendingText) state.callbacks.onBlocksUpdate?.([{ type: "text", text: state.pendingText }]);
+  if (state.pendingThinking) state.callbacks.onBlocksUpdate?.([{ type: "thinking", text: state.pendingThinking, signature: "" }]);
   state.onRoundCommitted?.();
 }
 
@@ -383,7 +387,6 @@ export function codexToolResult(item: Json, state?: Pick<CodexStreamState, "canc
 
 function openTool(state: CodexStreamState, id: string, name: string, input: Json): void {
   if (state.toolNames.has(id)) return;
-  flushPending(state);
   const { label, detail } = summarizeTool(name, input, state.conversationId);
   const summary = detail || label;
   // Commands that run a tool by path render as that tool.
@@ -401,8 +404,8 @@ function openTool(state: CodexStreamState, id: string, name: string, input: Json
 function closeTool(state: CodexStreamState, id: string, output: string, isError: boolean, attachmentId = id): void {
   if (!state.openToolUses.delete(id)) return;
   state.commandOutput.delete(id);
-  // Text written while the call ran comes before its result.
-  flushPending(state);
+  // Completed messages already precede this result. Leave any in-flight
+  // reply intact so a retry can still discard it or another delta extend it.
   const toolName = state.toolNames.get(id) ?? "";
   const images: ImageRef[] | undefined = takeHostToolAttachments(attachmentId);
   const shown = images?.length ? { images } : {};
@@ -438,6 +441,7 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
   noteRequestOutput(state);
   if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.yieldableTools.set(id, "command");
   if (item.type === "dynamicToolCall") state.yieldableTools.set(id, "host");
+  flushPending(state);
   openTool(state, id, call.name, call.input);
 }
 

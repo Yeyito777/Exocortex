@@ -546,6 +546,33 @@ describe("Codex turns on the app-server", () => {
     expect(result.text).toBe("Looking.\n\nThe answer is forty-two.");
   });
 
+  for (const retry of [false, true]) {
+    test(`a background command ending mid-reply leaves the answer intact (retry=${retry})`, async () => {
+      const command = { type: "commandExecution", id: "c1", command: "build", source: "unifiedExecStartup" };
+      const script: Notifications = [
+        ["item/started", { item: command }],
+        ["item/agentMessage/delta", { itemId: "m1", delta: "The answer is fo" }],
+        ["item/completed", { item: { ...command, status: "completed", exitCode: 0 } }],
+      ];
+      if (retry) script.push(["error", { willRetry: true, error: { message: "Reconnecting..." } }]);
+      const text = "The answer is forty-two.";
+      useScriptedServer([...script,
+        ["item/completed", { item: { type: "agentMessage", id: retry ? "m2" : "m1", text } }],
+        ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+      ]);
+      const rounds: ProviderRound[] = [];
+      const updates: unknown[] = [];
+      const result = await runCodexTurn("conv-overlap", [{ role: "user", content: "?" }], "gpt-6.3-astra",
+        turnCallbacks(rounds, { onBlocksUpdate: blocks => { updates.push(blocks); } }), { tools: toolDefs, workingDirectory: cwd },
+        { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      const blocks = [...rounds.flatMap(round => round.blocks), ...result.blocks];
+      expect(blocks.filter(block => block.type === "text")).toEqual([{ type: "text", text }]);
+      expect(updates).toEqual([[{ type: "text", text: "The answer is fo" }]]);
+      expect(result.text).toBe(text);
+      expect(result.transcriptMessages?.[0].content).toEqual([{ type: "text", text }]);
+    });
+  }
+
   test("a reconnect inside the turn does not count committed rounds' tokens twice", async () => {
     const usage = (outputTokens: number): [string, Record<string, unknown>] =>
       ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 1_000, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens } } }];
