@@ -272,12 +272,12 @@ export function probeSshProxyWithFallback(
   });
   const fallback = primaryProcess && fallbackFor ? fallbackFor(primaryProcess) : null;
   if (!fallback) return primary;
-  let secondary: SshProbe | null = null;
-  let settled = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel!: SshProbe["cancel"];
   const promise = new Promise<ProbedSshConnection>((resolve, reject) => {
+    let secondary: SshProbe | null = null;
+    let settled = false;
     let primaryFailed = false;
-    let secondaryFailed = false;
+    let secondaryFailure: { error: unknown } | undefined;
     const win = (connection: ProbedSshConnection, usedFallback: boolean) => {
       if (settled) {
         try { connection.process.kill(); } catch { /* already gone */ }
@@ -290,34 +290,36 @@ export function probeSshProxyWithFallback(
       resolve(connection);
     };
     // The fresh connection's failure explains itself best (DNS, auth, network).
-    const failIfBothFailed = (error: unknown) => {
-      if (settled || !primaryFailed || !secondaryFailed) return;
+    const failIfBothFailed = () => {
+      if (settled || !primaryFailed || !secondaryFailure) return;
       settled = true;
-      reject(error);
+      reject(secondaryFailure.error);
     };
     const startSecondary = () => {
       if (secondary || settled) return;
       clearTimeout(timer);
       secondary = probeSshProxy(alias, { ...probeOptions, spawnProcess: fallback.spawnProcess });
       secondary.promise.then(connection => win(connection, true), error => {
-        secondaryFailed = true;
-        failIfBothFailed(error);
+        secondaryFailure = { error };
+        failIfBothFailed();
       });
     };
-    primary.promise.then(connection => win(connection, false), error => {
+    primary.promise.then(connection => win(connection, false), () => {
       primaryFailed = true;
       if (!secondary) startSecondary();
-      else failIfBothFailed(error);
+      else failIfBothFailed();
     });
-    timer = setTimeout(startSecondary, fallback.afterMs);
+    const timer = setTimeout(startSecondary, fallback.afterMs);
     timer.unref?.();
-  });
-  return {
-    promise,
-    cancel: reason => {
+    cancel = reason => {
+      if (settled) return;
+      // Settle first so the primary's rejection cannot launch a fresh probe.
+      settled = true;
       clearTimeout(timer);
       primary.cancel(reason);
-      (secondary as SshProbe | null)?.cancel(reason);
-    },
-  };
+      secondary?.cancel(reason);
+      reject(new Error(reason));
+    };
+  });
+  return { promise, cancel };
 }

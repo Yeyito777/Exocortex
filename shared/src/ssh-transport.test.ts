@@ -199,6 +199,34 @@ describe("TUI SSH transport", () => {
       healthy.kill();
     });
 
+    test("cancelling before the fallback delay never opens a fresh SSH connection", async () => {
+      const first = new FakeProcess();
+      let spawned = 0;
+      const probe = probeSshProxyWithFallback("whale", {
+        spawnProcess: () => first,
+        fallback: () => ({ afterMs: 60_000, spawnProcess: () => { spawned++; return respondingProbe(); } }),
+      });
+      probe.cancel("switch cancelled");
+      await expect(probe.promise).rejects.toThrow("switch cancelled");
+      expect(first.killed).toBe(true);
+      expect(spawned).toBe(0);
+    });
+
+    test("reports the fresh connection error even when the shared connection fails last", async () => {
+      const first = new FakeProcess();
+      const second = new FakeProcess();
+      const started = Promise.withResolvers<void>();
+      const probe = probeSshProxyWithFallback("whale", {
+        spawnProcess: () => first,
+        fallback: () => ({ afterMs: 1, spawnProcess: () => { started.resolve(); return second; } }),
+      });
+      await started.promise;
+      second.stderr.write("Could not resolve hostname whale");
+      second.emit("close", 255, null);
+      first.emit("close", 255, null);
+      await expect(probe.promise).rejects.toThrow("Could not resolve hostname whale");
+    });
+
     test("cancelling stops both probes", async () => {
       const first = new FakeProcess();
       const second = new FakeProcess();
