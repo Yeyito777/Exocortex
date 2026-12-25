@@ -6,10 +6,12 @@ import {
   INITIAL_BUFFER_ADDITIONAL_TURNS,
   MAX_HISTORY_REQUEST_TURNS,
   olderHistoryDue,
+  olderHistoryDueAfterLayout,
   openingHistoryTurns,
   openingViewport,
   shouldLoadOlderHistory,
 } from "./historypagination";
+import { applyConversationUnwound, applyOptimisticEditMessageUnwind } from "./editmessage";
 import { handleEvent, type DaemonActions } from "./events";
 import { inlineImageCellSize, inlineImagesActive } from "./inlineimages";
 import { render } from "./render";
@@ -121,6 +123,23 @@ describe("conversation history pagination", () => {
       turns: 15,
     });
   });
+
+  for (const target of [195, 200, 201]) {
+    test(`unwind to prompt ${target} refills a shortened window without another key`, () => {
+      const state = openedWindow(40, shortTurns(30, false));
+      renderQuietly(state);
+      expect(olderHistoryDue(state)).toBe(false);
+      if (target === 200) expect(applyOptimisticEditMessageUnwind(state, target)).toBe(true);
+      applyConversationUnwound(state, {
+        type: "conversation_unwound", status: "applied", operationId: "cut", convId: "conv-1",
+        userMessageIndex: target, historyTotalEntries: target * 2, contextTokens: 0, summary: {} as never,
+      });
+      renderQuietly(state);
+      expect(state.messages.length).toBe(Math.max(0, target - 200) * 2);
+      expect(olderHistoryDueAfterLayout(state)).toBe(true);
+      expect(beginOlderHistoryLoad(state, 15)?.beforeEntryIndex).toBe(Math.min(400, target * 2));
+    });
+  }
 
   test("keeps paging through folded tools and compaction markers outside owner chat", () => {
     const state = openedWindow(40, [{

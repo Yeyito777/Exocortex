@@ -336,10 +336,15 @@ export function applyConversationUnwound(
   delete state.lastStreamSeqByConv[event.convId];
   state.contextTokens = event.contextTokens;
   state.historyTotalEntries = event.historyTotalEntries;
+  // The cut can leave a short page, or no loaded rows at all. Recheck
+  // pagination once the shortened transcript has been laid out.
+  state.deferredHistoryRender = null;
+  state.pendingHistoryNavigation = null;
   state.historyHasOlder = state.historyStartIndex > 0 || state.historyStartBlockIndex > 0;
   state.historyLoadingOlder = false;
   state.historyLoadingStartedAt = null;
   state.historyLoadingRequestId = null;
+  state.historyFillAwaitsLayout = state.historyHasOlder;
   state.scrollOffset = 0;
 }
 

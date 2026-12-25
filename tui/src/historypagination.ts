@@ -138,9 +138,10 @@ export function beginOlderHistoryLoad(state: RenderState, turns: number): OlderH
 function hasHistoryLayout(state: RenderState): boolean {
   // Folded tools and compaction markers can fill a page without rendering
   // a single row, even outside owner chat. Legacy agent messages can also
-  // be discarded on receipt, leaving only the absolute window bounds.
+  // be discarded on receipt. An unwind can leave all retained entries
+  // before the window, with no rows or messages until the next page.
   return state.layout.messageAreaHeight > 0 && (
-    state.layout.totalLines > 0 || state.messages.length > 0 || state.historyTotalEntries > state.historyStartIndex
+    state.layout.totalLines > 0 || state.messages.length > 0 || state.historyTotalEntries > 0
   );
 }
 
