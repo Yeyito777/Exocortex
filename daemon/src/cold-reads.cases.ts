@@ -125,11 +125,15 @@ test("at the start, how far the subagents had come is read in the workers", asyn
 
 test("a direct send sent again after a restart is acknowledged, not run again, and those behind it wait for that", async () => {
   const id = cold(prompt("sent once", LONG_AGO), prompt("later", LONG_AGO + 1));
+  // A readiness poll left over from an earlier test can start "behind"
+  // during its save. Only the direct send should be able to start a turn here.
+  convStore.suspendQueuedMessageDelivery(id);
   const again = handle(client, { type: "send_message", reqId: "again", convId: id, text: "sent once", startedAt: LONG_AGO, acceptAck: true } as Command);
   const behind = queue(id, "behind", Date.now() + 3_600_000);
   await Promise.all([again, behind]);
   expect(events.filter(event => event.type === "ack").map(event => event.reqId)).toEqual(["again", "behind"]);
   expect(convStore.isStreaming(id)).toBe(false);
+  expect(convStore.getQueuedMessageById("behind")?.convId).toBe(id);
   expect(convStore.getSummary(id)!.messageCount).toBe(2);
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
