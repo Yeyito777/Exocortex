@@ -1194,10 +1194,24 @@ export function quiesceChronoCommandsForConversation(conversationId: string): nu
   return stopped;
 }
 
-/** Whether this wake is still to be queued: not delivered before, and neither cancelled nor its conversation deleted while that was read. */
-async function wakeIsDue(occurrence: PendingOccurrence, conversationId: string, queueId: string): Promise<boolean> {
-  return !await convStore.queueEntryDelivered(conversationId, queueId, occurrence.dueAt)
-    && pending.has(occurrence.id) && convStore.hasConversation(conversationId) && !convStore.getQueuedMessageById(queueId);
+async function enqueueWake(occurrence: PendingOccurrence, conversationId: string, text: string): Promise<void> {
+  const hardWake = occurrence.target.kind === "command";
+  const queueId = hardWake ? `${occurrence.id}:hard-wake` : occurrence.id;
+  if (await convStore.queueEntryDelivered(conversationId, queueId, occurrence.dueAt)) return;
+  // Check and insert in one turn of the event loop. Cancellation either removes
+  // the pending occurrence before this check or finds the wake in the queue.
+  if (pending.get(occurrence.id) !== occurrence || !convStore.hasConversation(conversationId) || convStore.getQueuedMessageById(queueId)) return;
+  await convStore.pushQueuedMessage(
+    conversationId,
+    text,
+    "next-turn",
+    undefined,
+    null,
+    undefined,
+    queueId,
+    undefined,
+    { kind: hardWake ? "chrono_hard_wake" : "chrono_wake", sourceId: occurrence.scheduleId },
+  );
 }
 
 function capOutput(output: string): string {
@@ -1211,8 +1225,6 @@ async function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandH
     log("warn", `chrono: cannot hard-wake missing conversation ${hardWake.conversationId} for ${occurrence.id}`);
     return;
   }
-  const queueId = `${occurrence.id}:hard-wake`;
-  if (!await wakeIsDue(occurrence, hardWake.conversationId, queueId)) return;
   const status = failed ? "failed or reported an escalation condition" : "completed";
   const text = [
     `[chrono hard wake: ${occurrence.scheduleId}]`,
@@ -1222,17 +1234,7 @@ async function enqueueHardWake(occurrence: PendingOccurrence, hardWake: CommandH
     hardWake.message,
     ...(hardWake.includeOutput ? ["", "Command output:", capOutput(output || "(no output)")] : []),
   ].join("\n");
-  await convStore.pushQueuedMessage(
-    hardWake.conversationId,
-    text,
-    "next-turn",
-    undefined,
-    null,
-    undefined,
-    queueId,
-    undefined,
-    { kind: "chrono_hard_wake", sourceId: occurrence.scheduleId },
-  );
+  await enqueueWake(occurrence, hardWake.conversationId, text);
 }
 
 async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
@@ -1252,19 +1254,9 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
     if (occurrence.target.kind === "conversation") {
       if (!convStore.hasConversation(occurrence.target.conversationId)) {
         log("warn", `chrono: dropping wake ${occurrence.id}; conversation ${occurrence.target.conversationId} no longer exists`);
-      } else if (await wakeIsDue(occurrence, occurrence.target.conversationId, occurrence.id)) {
+      } else {
         const text = `[chrono wake: ${occurrence.scheduleId}]\n${occurrence.target.message}`;
-        await convStore.pushQueuedMessage(
-          occurrence.target.conversationId,
-          text,
-          "next-turn",
-          undefined,
-          null,
-          undefined,
-          occurrence.id,
-          undefined,
-          { kind: "chrono_wake", sourceId: occurrence.scheduleId },
-        );
+        await enqueueWake(occurrence, occurrence.target.conversationId, text);
       }
     } else {
       let { output, failed } = occurrence.commandResult ?? { output: "", failed: false };

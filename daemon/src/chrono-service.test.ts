@@ -931,6 +931,32 @@ describe("Chrono scheduler", () => {
     }
   });
 
+  test.each(["message", "command"] as const)("cancelling a %s wake as its delivery check finishes leaves nothing queued", async target => {
+    const owner = makeConversation("cancel-checked");
+    await startChronoService();
+    const check = Promise.withResolvers<boolean>();
+    const lookup = spyOn(conversations, "queueEntryDelivered").mockReturnValue(check.promise);
+    const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "attention", isError: true });
+    try {
+      const schedule = createChronoSchedule({
+        ownerConversationId: owner, afterSeconds: 60,
+        ...(target === "message" ? { message: "wake" } : { command: "fake-probe", hardWake: {} }),
+      }).schedule!;
+      await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      check.resolve(false);
+      // Let the scheduler read the answer, then cancel in the very next microtask.
+      await check.promise;
+      expect(cancelChronoSchedule(schedule.id, owner).cancelled?.id).toBe(schedule.id);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(getQueuedMessages(owner)).toHaveLength(0);
+      expect(listChronoSchedules(owner)).toHaveLength(0);
+    } finally {
+      lookup.mockRestore();
+      run.mockRestore();
+    }
+  });
+
   test("conversation deletion immediately cancels its owned schedules", async () => {
     const owner = makeConversation("delete-owner");
     await startChronoService();
