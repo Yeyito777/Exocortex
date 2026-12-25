@@ -314,9 +314,11 @@ function connectedClient(session: AppSession | undefined): ConnectedClient | nul
   return client && !client.socket.destroyed ? client : null;
 }
 
-/** A disconnected or superseded client must not acquire new work after waiting. */
-export function isCurrentAppClient(client: ConnectedClient): boolean {
-  return !client.socket.destroyed && (!client.app || clientSessions.get(client)?.client === client);
+/** Check after a wait that the same connection still holds the same app session. */
+export function appClientGuard(client: ConnectedClient): () => boolean {
+  if (!client.app) return () => !client.socket.destroyed && !client.app;
+  const session = clientSessions.get(client);
+  return () => !client.socket.destroyed && session?.client === client && clientSessions.get(client) === session;
 }
 
 export function appConversationOwner(convId: string): ConnectedClient | null {
@@ -713,10 +715,14 @@ export async function attachAppConversation(client: ConnectedClient, cmd: Attach
     return void fail(error instanceof Error ? error.message : String(error));
   }
   if (tools || cmd.route !== undefined) {
+    const stillCurrent = appClientGuard(client);
     await Promise.all([tools && setAppTools(cmd.convId, tools), cmd.route !== undefined && setAppRoute(cmd.convId, route)]);
-    // Ended meanwhile, or its client left.
+    // Its session may have moved to another connection during the save.
     if (getAppRecord(cmd.convId) !== record) return void fail(`App conversation ${cmd.convId} not found`);
-    if (client.socket.destroyed) return;
+    if (!stillCurrent()) {
+      if (!client.socket.destroyed) fail("App session changed during attachment");
+      return;
+    }
   }
   touchAppConversation(cmd.convId);
   setAppConversationOwner(cmd.convId, client);

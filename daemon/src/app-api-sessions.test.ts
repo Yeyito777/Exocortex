@@ -272,6 +272,21 @@ describe("sessions", () => {
     expect(await result).toMatchObject({ output: "answer", isError: false });
   });
 
+  test("an attach still saving tools cannot reclaim pending calls after takeover", async () => {
+    const { appToolBroker } = await import("./app-tools");
+    const { client, welcome } = await asApp();
+    const convId = await createApp(client, { lifetime: "temporary" });
+    const result = appToolBroker.call(convId, "pending", "lookup", {});
+    const attaching = run(client, { type: "attach_app_conversation", reqId: "saving", convId, tools: { app: [] } });
+    const { client: back } = await asApp({ session: welcome.session });
+    expect(await attaching).toContainEqual(expect.objectContaining({ type: "error", reqId: "saving" }));
+    const calls = (to: FakeClient) => to.events.filter(event => event.type === "app_tool_call").length;
+    expect([calls(client), calls(back)]).toEqual([1, 1]);
+    expect(appApi.appConversationOwner(convId)).toBe(back as never);
+    await run(back, { type: "app_tool_result", convId, callId: "pending", output: "answer" });
+    expect(await result).toMatchObject({ output: "answer", isError: false });
+  });
+
   test("a session that does not come back in time loses its ephemeral conversations, not the others", async () => {
     const { client, welcome } = await asApp({ reconnectGraceMs: 30 });
     const ephemeral = await createApp(client, { lifetime: "ephemeral" });
@@ -432,6 +447,19 @@ describe("app commands during startup", () => {
       expect(appApi.appConversationOwner(convId)).toBe(back as never);
     });
   }
+
+  test("a held app_run cannot migrate to a new session on the same socket", async () => {
+    await handle.stop();
+    handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+    const { client } = await asApp();
+    const convId = convStore.generateId();
+    created.push(convId);
+    const held = run(client, { type: "app_run", reqId: "old", convId, prompt: "Synthetic", provider: "openai", model: "gpt-5.4", keep: true });
+    await asApp({ name: "second" }, client);
+    handle.startQueueDelivery();
+    expect(await held).toContainEqual(expect.objectContaining({ type: "error", reqId: "old" }));
+    expect(registry.isAppConversation(convId)).toBe(false);
+  });
 
   test("a one-shot app_run naming its app waits before creating a workspace", async () => {
     await handle.stop();

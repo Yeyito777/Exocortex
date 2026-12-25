@@ -111,7 +111,7 @@ import { inlineLongSleepStartedAt } from "@exocortex/shared/chrono";
 import { configureClaudeCodeSessions, getClaudeCodeSession } from "./providers/anthropic/session";
 import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
-import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, isCurrentAppClient, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
+import { abandonAppCreate, announceAppConversation, appClientGuard, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { checkAppSandboxSurface } from "./app-sandbox";
 import { appWorkingDirectory, getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
@@ -2268,11 +2268,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     const recovery = startup.hold(client, cmd);
     if (recovery) {
-      const appCommand = isAppCommand(client, cmd);
+      const stillCurrent = isAppCommand(client, cmd) ? appClientGuard(client) : null;
       await recovery;
       // A replacement connection replays its requests. Running the old copy
       // now could create an ephemeral workspace with no session to end it.
-      if (appCommand && !isCurrentAppClient(client)) return;
+      if (stillCurrent && !stillCurrent()) {
+        if (!client.socket.destroyed && "reqId" in cmd && cmd.reqId) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "App session changed during startup" });
+        }
+        return;
+      }
     }
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
     // Any command on a temporary app conversation keeps it from expiring.
@@ -2764,14 +2769,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           }
         }
 
+        const stillCurrent = appSpec && appClientGuard(client);
         if (appSpec) {
           try { await registerAppCreate(id, appSpec); } catch (error) {
             abandonAppCreate(id);
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
             break;
           }
-          if (appSpec.lifetime === "ephemeral" && !isCurrentAppClient(client)) {
+          if (appSpec.lifetime === "ephemeral" && !stillCurrent?.()) {
             abandonAppCreate(id);
+            if (!client.socket.destroyed) server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "App session changed during creation" });
             break;
           }
         }
@@ -2828,7 +2835,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             throw error;
           }
           // It may have left while the record was stored.
-          if (!client.socket.destroyed) setAppConversationOwner(id, client);
+          if (stillCurrent?.()) setAppConversationOwner(id, client);
         } else {
           convStore.create(id, provider, model, title, effort, fastMode, folderId);
         }
