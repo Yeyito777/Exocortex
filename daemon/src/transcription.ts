@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { basename, extname } from "node:path";
+import type { TranscribeAudioCommand } from "./protocol";
 import { transcribeAudio as transcribeOpenAIAudio } from "./providers/openai/transcription";
 
 export const DEFAULT_AUDIO_MIME_TYPE = "audio/wav";
@@ -59,6 +60,33 @@ export async function transcribeAudioBytes(
     filename: options.filename,
     signal: options.signal,
   });
+}
+
+/**
+ * A TUI can reconnect and replay an upload before its provider call settles.
+ * Share only identical in-flight requests, never a completed transcript.
+ */
+export function createTranscriptionHandler(transcribe = transcribeAudioBytes) {
+  const pending = new Map<string, {
+    bytes: Buffer;
+    mimeType: string;
+    filename?: string;
+    result: Promise<string>;
+  }>();
+
+  return (bytes: Buffer, { reqId, mimeType, filename }: TranscribeAudioCommand): Promise<string> => {
+    const active = reqId ? pending.get(reqId) : undefined;
+    if (active && active.mimeType === mimeType && active.filename === filename && active.bytes.equals(bytes)) {
+      return active.result;
+    }
+
+    const result = transcribe(bytes, { mimeType, filename });
+    // Uncorrelated requests or a different upload reusing the same id stand alone.
+    if (!reqId || active) return result;
+    const tracked = result.finally(() => pending.delete(reqId));
+    pending.set(reqId, { bytes, mimeType, filename, result: tracked });
+    return tracked;
+  };
 }
 
 export async function transcribeAudioFile(

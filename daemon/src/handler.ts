@@ -47,7 +47,7 @@ import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tool
 import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, refreshProvidersAfterRouteChange, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
-import { transcribeAudioBytes } from "./transcription";
+import { createTranscriptionHandler } from "./transcription";
 import { generateImage } from "./providers/openai/image-generation";
 import { startTitleGeneration, isPendingTitle, PENDING_TITLE } from "./titlegen";
 import * as convStore from "./conversations";
@@ -258,6 +258,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const startup = new StartupGate();
   if (!options.holdQueueDeliveryUntilReady) startup.open();
   const stopAppApi = configureAppApi(server);
+  const transcribeRequest = createTranscriptionHandler();
   let videoPlayback: VideoPlayback | null = null;
   const videos = () => videoPlayback ??= new VideoPlayback({
     sendTo: (client, event) => server.sendTo(client, event),
@@ -4974,7 +4975,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         log("info", `handler: transcribe_audio (${audioBytes.length} bytes)`);
         server.sendTo(client, { type: "ack", reqId: cmd.reqId });
 
-        transcribeAudioBytes(audioBytes, { mimeType: cmd.mimeType, filename: cmd.filename })
+        transcribeRequest(audioBytes, cmd)
           .then((text) => {
             server.sendTo(client, { type: "transcription_result", reqId: cmd.reqId, text });
           })
