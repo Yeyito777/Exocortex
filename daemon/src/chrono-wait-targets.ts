@@ -43,10 +43,10 @@ export function chronoWaitTargetLabel(taskId: string): string | null {
 }
 
 /** The outcome of a target that already finished, or null while it runs. Rejects when it cannot be waited on. */
-export async function checkChronoWaitTarget(taskId: string, ownerConversationId?: string): Promise<ChronoWaitOutcome | null> {
+export async function checkChronoWaitTarget(taskId: string, ownerConversationId?: string, signal?: AbortSignal): Promise<ChronoWaitOutcome | null> {
   const unit = systemdUnitTargetName(taskId);
   if (unit !== null) {
-    const completion = await checkSystemdUnit(unit);
+    const completion = await checkSystemdUnit(unit, signal);
     return completion ? { output: systemdUnitWaitOutput(taskId, completion), endedAt: completion.endedAt } : null;
   }
   try {

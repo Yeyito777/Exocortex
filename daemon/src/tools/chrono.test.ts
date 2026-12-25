@@ -638,6 +638,25 @@ describe("Chrono tool", () => {
     expect(result.output).toContain('use task_id "unit:pm5-batch-foo"');
   });
 
+  test.each(["systemctl", "journalctl"] as const)("aborting a long wait during initial %s validation cancels its probe", async command => {
+    const fake = fakeSystemd(COLLECTED_UNIT);
+    const controller = new AbortController();
+    let cancelled = false;
+    systemdUnitWaitInternalsForTest.configure({
+      platform: "linux",
+      runner: async (program, args, signal) => {
+        if (program !== command) return fake.run(program, args);
+        controller.abort();
+        cancelled = signal?.aborted === true;
+        return { stdout: "", stderr: "killed", code: 1 };
+      },
+    });
+    const pending = chrono.execute({ action: "wait", task_id: "unit:job", max_wait: "1h" },
+      { conversationId: "parent", toolCallId: "unit-long", canDeferToolResult: true }, controller.signal);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    expect(cancelled).toBe(true);
+  });
+
   test("a long unit wait validates the unit, then suspends; a stopped unit returns at once", async () => {
     const conversationId = makeConversation("long-unit-wait");
     const fake = useFakeSystemd(RUNNING_UNIT);

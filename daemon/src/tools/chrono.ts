@@ -245,10 +245,10 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     if (maxWaitMs > LONG_CHRONO_SLEEP_THRESHOLD_MS) {
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       try {
-        const finished = await checkChronoWaitTarget(taskId, ownerConversationId);
-        if (finished) return { output: finished.output, isError: false };
+        const finished = await checkChronoWaitTarget(taskId, ownerConversationId, signal);
+        if (!signal?.aborted && finished) return { output: finished.output, isError: false };
       } catch (err) {
-        return { output: err instanceof Error ? err.message : String(err), isError: true };
+        if (!signal?.aborted) return { output: err instanceof Error ? err.message : String(err), isError: true };
       }
       if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
       if (context.toolCallId && context.canDeferToolResult) {

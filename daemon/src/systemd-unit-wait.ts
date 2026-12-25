@@ -176,9 +176,9 @@ async function unitState(name: string, invocationId?: string, signal?: AbortSign
 }
 
 /** The final state of a unit that already stopped, or null while it runs. Throws when it cannot be waited on. */
-export async function checkSystemdUnit(name: string): Promise<SystemdUnitCompletion | null> {
+export async function checkSystemdUnit(name: string, signal?: AbortSignal): Promise<SystemdUnitCompletion | null> {
   assertWaitableUnit(name);
-  const state = await unitState(name);
+  const state = await unitState(name, undefined, signal);
   return state.running ? null : state.completion;
 }
 
