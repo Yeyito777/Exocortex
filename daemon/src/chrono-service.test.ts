@@ -1,7 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conversationWorkspaceDir, dataDir, trashedConversationWorkspaceDir } from "@exocortex/shared/paths";
+import * as conversations from "./conversations";
+import * as bash from "./tools/bash";
+import type { ToolResult } from "./tools/types";
 import { appendMessages, clearActiveJob, create, get, getQueuedMessages, remove, setActiveJob } from "./conversations";
 import {
   adoptChronoSchedule,
@@ -884,6 +887,48 @@ describe("Chrono scheduler", () => {
     expect(cancelChronoSchedule(scheduleId, owner).cancelled?.id).toBe(scheduleId);
     await Bun.sleep(100);
     expect(getQueuedMessages(owner)).toHaveLength(0);
+  });
+
+  test.each(["timeout", "delivery check"] as const)("cancel during %s cannot revive a hard wake", async phase => {
+    const owner = makeConversation("cancel-outbox");
+    await startChronoService();
+    const command = Promise.withResolvers<ToolResult>();
+    const check = Promise.withResolvers<boolean>();
+    const run = spyOn(bash, "executeBashBackgroundable").mockReturnValue(command.promise);
+    const lookup = spyOn(conversations, "queueEntryDelivered").mockReturnValue(check.promise);
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const schedule = createChronoSchedule({
+        ownerConversationId: owner, afterSeconds: 60, command: "fake-probe",
+        timeoutSeconds: 42, hardWake: { when: "failure" },
+      }).schedule!;
+      await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
+      expect(run).toHaveBeenCalledTimes(1);
+      if (phase === "timeout") {
+        // The abort starts an asynchronous read of the command's final output.
+        const deadline = timers.mock.calls.find(([, ms]) => ms === 42_000);
+        (deadline![0] as () => void)();
+        expect(run.mock.calls[0]![1]?.aborted).toBe(true);
+        check.resolve(false);
+      } else {
+        command.resolve({ output: "attention", isError: true });
+        await command.promise;
+        expect(lookup).toHaveBeenCalledTimes(1);
+      }
+      expect(cancelChronoSchedule(schedule.id, owner).cancelled?.id).toBe(schedule.id);
+      if (phase === "timeout") command.resolve({ output: "partial", isError: false });
+      else check.reject(new Error("delivery history unavailable"));
+      // Drain the detached occurrence's continuations, then check its durable state.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await chronoSaved();
+      expect(listChronoSchedules(owner)).toHaveLength(0);
+      expect(getQueuedMessages(owner)).toHaveLength(0);
+      expect(JSON.parse(readFileSync(chronoInternalsForTest.statePath(), "utf8")).pending).toHaveLength(0);
+    } finally {
+      timers.mockRestore();
+      lookup.mockRestore();
+      run.mockRestore();
+    }
   });
 
   test("conversation deletion immediately cancels its owned schedules", async () => {

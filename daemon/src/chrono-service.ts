@@ -176,7 +176,6 @@ const runningCommands = new Map<string, number>();
 const processingSleeps = new Set<string>();
 const deferredWaitControllers = new Map<string, AbortController>();
 const activeCommandControllers = new Map<string, AbortController>();
-const cancelledOccurrences = new Set<string>();
 let changedListener: ConversationChanged | null = null;
 let deferredSleepReadyListener: DeferredSleepReady | null = null;
 let deferredSleepCancelledListener: ConversationChanged | null = null;
@@ -1156,11 +1155,7 @@ export function cancelChronoSchedule(id: string, ownerConversationId?: string): 
   if (schedule) schedules.delete(id);
   for (const occurrence of occurrences) {
     pending.delete(occurrence.id);
-    const controller = activeCommandControllers.get(occurrence.id);
-    if (controller) {
-      cancelledOccurrences.add(occurrence.id);
-      controller.abort("Chrono schedule cancelled");
-    }
+    activeCommandControllers.get(occurrence.id)?.abort("Chrono schedule cancelled");
   }
   persist();
   publishSchedule(schedule?.ownerConversationId ?? occurrences[0].ownerConversationId, id);
@@ -1304,6 +1299,8 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
             clearTimeout(timeout);
             activeCommandControllers.delete(occurrence.id);
           }
+          // Cancellation can arrive while an already timed-out command collects its output.
+          if (pending.get(occurrence.id) !== occurrence) return;
           if (controller.signal.aborted && !timedOut) {
             throw new Error("Scheduled command interrupted before completion");
           }
@@ -1312,7 +1309,6 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
         }
         occurrence.commandResult = { failed, output };
         delete occurrence.retryAt;
-        pending.set(occurrence.id, occurrence);
         persist();
       }
       if (failed) log("warn", `chrono: soft wake ${occurrence.scheduleId} failed: ${capOutput(output)}`);
@@ -1322,23 +1318,18 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
     pending.delete(occurrence.id);
     persist();
   } catch (err) {
+    // Cancellation removes the outbox entry, even during an async delivery check.
+    if (pending.get(occurrence.id) !== occurrence) return;
     // A shutdown interrupting a command is expected (it re-runs after boot), not an error.
     const interrupted = err instanceof Error && err.message === "Scheduled command interrupted before completion";
     log(interrupted ? "info" : "error", `chrono: occurrence ${occurrence.id} ${interrupted ? "interrupted; will run again" : "failed"}: ${err instanceof Error ? err.message : String(err)}`);
-    if (cancelledOccurrences.has(occurrence.id)) {
-      pending.delete(occurrence.id);
-      persist();
-    } else {
-      // Keep the durable outbox entry for retry after a short delay/restart.
-      occurrence.retryAt = Date.now() + 5_000;
-      pending.set(occurrence.id, occurrence);
-      persist();
-    }
+    // Keep the durable outbox entry for retry after a short delay/restart.
+    occurrence.retryAt = Date.now() + 5_000;
+    persist();
   } finally {
     processing.delete(occurrence.id);
     runningCommands.delete(occurrence.id);
     activeCommandControllers.delete(occurrence.id);
-    cancelledOccurrences.delete(occurrence.id);
     publishSchedule(occurrence.ownerConversationId, occurrence.scheduleId);
     armTimer();
   }
@@ -1573,7 +1564,6 @@ export const chronoInternalsForTest = {
     processing.clear();
     runningCommands.clear();
     processingSleeps.clear();
-    cancelledOccurrences.clear();
     failureBackoffUntil = 0;
     changedListener = null;
     deferredSleepReadyListener = null;
