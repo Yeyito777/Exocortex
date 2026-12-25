@@ -265,19 +265,19 @@ export function historyWithTurnWork(state: RenderState): RenderedHistory {
 
 export function preserveViewportAcrossResize(state: RenderState, nextCols: number, nextRows: number): void {
   markRelayout(state);
-  const oldCols = state.cols;
+  const oldMessageAreaHeight = state.layout.messageAreaHeight;
+  const sidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
+  // Thumbnail heights depend on terminal rows. Capture both dimensions
+  // of the old layout before updating either one.
+  const oldRender = oldMessageAreaHeight > 0 && state.layout.totalLines > 0
+    ? buildMessageLines(state, Math.max(1, state.cols - sidebarW))
+    : null;
   state.cols = nextCols;
   state.rows = nextRows;
+  if (!oldRender) return;
 
-  const oldMessageAreaHeight = state.layout.messageAreaHeight;
-  if (oldMessageAreaHeight <= 0 || state.layout.totalLines <= 0) return;
-
-  const sidebarW = state.sidebar.open ? SIDEBAR_WIDTH : 0;
-  const oldChatW = Math.max(1, oldCols - sidebarW);
   const newChatW = Math.max(1, nextCols - sidebarW);
   const { messageAreaHeight: newMessageAreaHeight } = computeBottomLayout(state, newChatW, nextRows);
-
-  const oldRender = buildMessageLines(state, oldChatW);
   const newRender = buildMessageLines(state, newChatW);
   const newAnchorIndex = buildAnchorIndex(newRender.lineAnchors);
   const newLineIndex = buildRenderedLineIndex(newRender.lines);

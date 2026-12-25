@@ -6,6 +6,7 @@ import { handleImageModalKey, renderImageModal } from "./imagemodal";
 import { handleFocusedKey } from "./focus";
 import { handleMouseEvent } from "./mouse";
 import { disposeHistoryImages, invalidateHistoryImagePlacements } from "./historyimages";
+import { getScrollOffsetForViewStart, getViewStart, preserveViewportAcrossResize } from "./chatscroll";
 import { buildMessageLines } from "./conversation";
 import { stripAnsi } from "./historycursor";
 import { cancelEditMessage, confirmEditMessage, handleEditMessageKey, openEditMessageModal } from "./editmessage";
@@ -75,6 +76,32 @@ function showImage(state: RenderState): void {
 const pngFetch = async (request: { width: number; height: number; format: string }) => request.format === "png"
   ? { format: "png" as const, width: Math.min(400, request.width), height: Math.min(200, Math.round(Math.min(400, request.width) / 2)), base64: "UE5H" }
   : { format: "rgba" as const, width: request.width, height: request.height, base64: Buffer.alloc(request.width * request.height * 4, 128).toString("base64") };
+
+test("resizing a thumbnail keeps the top message and history cursor on their original text", () => {
+  configureInlineImages({ fetch: pngFetch, onChange: () => {} });
+  setInlineImageMode("kitty");
+  const state = imageState();
+  state.chatFocus = "history";
+  const before = Array.from({ length: 10 }, (_, i) => ({ role: "system" as const, text: `before ${i}`, metadata: null }));
+  state.messages.unshift(...before);
+  capture(state);
+  const top = state.historyLines.findIndex(line => stripAnsi(line).includes("before 8"));
+  const cursor = state.historyLines.findIndex(line => stripAnsi(line).includes("filler 0"));
+  expect(top).toBeGreaterThan(0);
+  expect(cursor).toBeGreaterThan(top);
+  state.scrollOffset = getScrollOffsetForViewStart(state.layout.totalLines, state.layout.messageAreaHeight, top);
+  state.historyCursor = { row: cursor, col: 2 };
+  capture(state);
+  expect(getViewStart(state)).toBe(top);
+  expect(state.historyCursor.row).toBe(cursor);
+
+  preserveViewportAcrossResize(state, state.cols, 22);
+  capture(state);
+  expect([
+    stripAnsi(state.historyLines[getViewStart(state)]).trim(),
+    stripAnsi(state.historyLines[state.historyCursor.row]).trim(),
+  ]).toEqual(["before 8", "filler 0"]);
+});
 
 describe("image viewer", () => {
   test("Enter on a thumbnail opens a centered viewer over it; closing restores the thumbnail", async () => {
