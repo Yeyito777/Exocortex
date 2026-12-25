@@ -141,14 +141,31 @@ interface BlockPlace {
 
 /** What the first row in view belongs to, from message `first` on. */
 export function topInView(state: RenderState, first = 0): BlockPlace | undefined {
+  const anchors = state.historyLineAnchors;
+  const start = getViewStart(state);
+  const owner = anchors[start]?.owner;
+  if (!owner) return undefined;
+
+  // Each layout slice asks again. Usually the very first row belongs to
+  // history, so find that one owner without indexing every loaded block.
+  // Search backwards to keep the last occurrence, as the map below does.
+  for (let index = state.messages.length - 1; index >= first; index--) {
+    const message = state.messages[index]!;
+    if (message === owner) return { message: index, block: 0 };
+    if (message.role !== "assistant") continue;
+    const block = message.blocks.lastIndexOf(owner as Block);
+    if (block >= 0) return { message: index, block };
+  }
+
+  // A spinner or a live tail can leave many rows without a committed owner.
+  // Bound the remaining search to one pass over messages and rows.
   const owners = new Map<object, BlockPlace>();
   state.messages.forEach((message, index) => {
     if (index < first) return;
     owners.set(message, { message: index, block: 0 });
     if (message.role === "assistant") message.blocks.forEach((block, blockIndex) => owners.set(block, { message: index, block: blockIndex }));
   });
-  const anchors = state.historyLineAnchors;
-  for (let row = getViewStart(state); row < anchors.length; row++) {
+  for (let row = start + 1; row < anchors.length; row++) {
     const top = owners.get(anchors[row]!.owner);
     if (top) return top;
   }

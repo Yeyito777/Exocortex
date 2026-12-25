@@ -382,6 +382,28 @@ describe("elided history blocks", () => {
     expect([state.historyStartIndex, state.historyStartBlockIndex]).toEqual([ENTRY - 1, 0]);
   });
 
+  test("the top of a scrolled view skips loading and pinned rows to find the same block", () => {
+    const state = foldedState();
+    const message = state.messages[1]!;
+    if (message.role !== "assistant") throw new Error("missing reply");
+    const pinned = { role: "system_instructions" as const, text: "Pinned", metadata: null };
+    state.messages.unshift(pinned);
+    state.historyLineAnchors = [
+      { owner: state, segment: "history_loading", index: 0, subIndex: 0 },
+      { owner: pinned, segment: "system_message", index: 0, subIndex: 0 },
+      { owner: message.blocks[4]!, segment: "assistant_block", index: 0, subIndex: 0 },
+      { owner: message, segment: "assistant_metadata", index: 0, subIndex: 0 },
+    ];
+    state.layout.totalLines = 4;
+    state.layout.messageAreaHeight = 1;
+    for (const offset of [3, 2, 1]) {
+      state.scrollOffset = offset;
+      expect(topInView(state, 1)).toEqual({ message: 2, block: 4 });
+    }
+    state.scrollOffset = 0;
+    expect(topInView(state, 1)).toEqual({ message: 2, block: 0 });
+  });
+
   test("Ctrl+I far up in Chat asks for the first screen of the runs in view only, and shows it with the first row where it was", () => {
     const state = foldedState(), stored = fullBlocks(400);
     const run = (entry: number, end: number): Block => ({ type: "thinking", text: "", elided: { entry, block: 0, end, tool: true } });
