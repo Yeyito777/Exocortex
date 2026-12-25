@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PROVIDER_PROXY_ACCOUNT_MOVE_HEADER, PROVIDER_PROXY_API_CREDITS_HEADER, PROVIDER_PROXY_CONVERSATION_HEADER, type ProviderProxyAccountMove } from "@exocortex/shared/provider-proxy";
@@ -210,6 +211,31 @@ describe("provider proxy forwarder", () => {
       expect(response.status).toBe(200);
       expect(old.requests).toHaveLength(0);
       expect(next.requests).toHaveLength(1);
+    });
+  }
+
+  for (const off of [false, true]) {
+    test(`a held upload follows /proxy ${off ? "off" : "to another host"} before the body finishes`, async () => {
+      const next = fakeLink();
+      const old = fakeLink({ ready: async () => {
+        // The HTTP client is still uploading when the link recovers. Another
+        // provider keeps the old link alive even after this provider moves.
+        setImmediate(() => { route = off ? null : next; upload.end("}"); });
+      } });
+      let route: FakeLink | null = old;
+      const forwarder = start(() => route);
+      const upload = httpRequest(`${forwarder.baseUrl("anthropic")}/v1/messages`, {
+        method: "POST", headers: { authorization: `Bearer ${forwarder.secret}`, "content-length": "2" },
+      });
+      const status = new Promise<number | undefined>((resolve, reject) => {
+        upload.on("error", reject);
+        upload.on("response", res => { res.resume(); resolve(res.statusCode); });
+      });
+      upload.write("{");
+      const received = await status;
+      expect(old.requests).toHaveLength(0);
+      expect(received).toBe(off ? 503 : 200);
+      expect(next.requests).toHaveLength(off ? 0 : 1);
     });
   }
 

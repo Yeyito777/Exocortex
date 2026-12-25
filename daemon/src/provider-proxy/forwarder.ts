@@ -285,11 +285,16 @@ export class ProviderProxyForwarder {
     const fallbackInMs = this.options.fallbackInMs?.(provider) ?? null;
     const hasFallback = () => (fallbackInMs ?? this.options.fallbackInMs?.(provider) ?? null) !== null;
     const deadline = Date.now() + Math.min(this.options.linkHoldMs ?? LINK_HOLD_MS, fallbackInMs ?? Infinity);
-    let link: ProviderProxyLink;
+    let link = initialLink;
     try {
-      const ready = await this.holdForLink(provider, initialLink, deadline, request.signal);
-      if (!ready) return notProxied();
-      link = ready;
+      while (true) {
+        const ready = await this.holdForLink(provider, link, deadline, request.signal);
+        if (!ready) return notProxied();
+        const current = this.options.linkFor(provider);
+        if (!current) return notProxied();
+        link = current;
+        if (current === ready) break;
+      }
     } catch (error) {
       return linkError(provider, error, hasFallback());
     }
@@ -307,7 +312,23 @@ export class ProviderProxyForwarder {
         if (request.signal.aborted || isAbortLikeError(error)) return new Response(null, { status: 499 });
         return jsonError(provider, 502, `Exocortex /proxy: ${error instanceof Error ? error.message : String(error)}`);
       }
+      let retry = false;
       while (true) {
+        // The route may have changed during the upload or a retry. Check in
+        // the same turn that opens the stream, before sending any bytes.
+        const current = this.options.linkFor(provider);
+        if (!current) return notProxied();
+        if (retry || current !== link) {
+          try {
+            const ready = await this.holdForLink(provider, current, deadline, request.signal);
+            if (!ready) return notProxied();
+            link = ready;
+            retry = false;
+          } catch (error) {
+            return linkError(provider, error, hasFallback());
+          }
+          continue;
+        }
         let response: Awaited<ReturnType<ProviderProxyLink["openHttp"]>>;
         try {
           response = await link.openHttp({ provider, method: request.method, target, headers, body }, request.signal);
@@ -315,14 +336,8 @@ export class ProviderProxyForwarder {
           if (request.signal.aborted || isAbortLikeError(error)) return new Response(null, { status: 499 });
           if (!isTransientProviderProxyError(error)) return jsonError(provider, 502, `Exocortex /proxy: ${error instanceof Error ? error.message : String(error)}`);
           // The link dropped before the upstream answered: send it again once the link is back.
-          try {
-            if (Date.now() >= deadline) throw error;
-            const ready = await this.holdForLink(provider, link, deadline, request.signal);
-            if (!ready) return notProxied();
-            link = ready;
-          } catch (holdError) {
-            return linkError(provider, holdError, hasFallback());
-          }
+          if (Date.now() >= deadline) return linkError(provider, error, hasFallback());
+          retry = true;
           continue;
         }
         const responseHeaders = { ...response.headers };
