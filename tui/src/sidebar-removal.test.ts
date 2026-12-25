@@ -43,6 +43,19 @@ function folder(id: string, sortOrder: number, overrides: Partial<FolderSummary>
 }
 
 describe("sidebar focus after removing items", () => {
+  test("refreshing a selected tree uses the display indices without searching every summary per row", () => {
+    const sidebar = createSidebarState("tree");
+    let reads = 0;
+    const chats = Array.from({ length: 100 }, (_, index) => conversation(String(index), index));
+    sidebar.conversations = chats.map(chat => ({ ...chat, get id() { reads++; return chat.id; } }));
+    focusSidebarItem(sidebar, { type: "conversation", id: "50" });
+    buildDisplayRows(sidebar);
+    reads = 0;
+    updateConversationList(sidebar, chats.filter(chat => chat.id !== "50"));
+    expect(sidebar.selectedId).toBe("51");
+    expect(reads).toBeLessThan(5 * chats.length);
+  });
+
   test("deleting the first unpinned root conversation stays in the unpinned section", () => {
     const sidebar = createSidebarState();
     sidebar.conversations = [
