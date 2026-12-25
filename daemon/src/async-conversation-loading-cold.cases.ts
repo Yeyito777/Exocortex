@@ -95,36 +95,54 @@ test("undo and redo of a cold rename or mark apply without loading, and older en
 
 test("a deleted conversation's slow-to-stop turn never touches it after undo and a new turn", async () => {
   const id = seed();
-  // Turn 1 takes 300 ms to honor abort (a slow tool or provider teardown).
-  const slow = (async (_p: unknown, _m: unknown, _model: unknown, _cb: unknown, options: { signal: AbortSignal }) => {
-    await new Promise<void>(resolve => {
-      if (options.signal.aborted) setTimeout(resolve, 300);
-      else options.signal.addEventListener("abort", () => setTimeout(resolve, 300));
+  // The provider can finish a tool round while it is handling cancellation.
+  // Hold it until the next turn has begun streaming under the same id.
+  const started = Promise.withResolvers<void>();
+  const finishRound = Promise.withResolvers<void>();
+  const slow: typeof streamMessage = async (_p, _m, _model, cb) => {
+    started.resolve();
+    await finishRound.promise;
+    cb.onText("late output");
+    cb.onProviderRound?.({
+      blocks: [], outputTokens: 1,
+      messages: [
+        { role: "assistant", content: [{ type: "tool_use", id: "late", name: "bash", input: {} }] },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "late", content: "done" }] },
+      ],
     });
     throw Object.assign(new Error("aborted"), { name: "AbortError" });
-  }) as unknown as typeof streamMessage;
+  };
   const first = orchestrateSendMessage(server() as never, null, undefined, id, "first", Date.now(), callbacks(slow));
-  for (let i = 0; i < 600 && !convStore.getActiveJob(id); i++) await Bun.sleep(5);
-  expect(convStore.getActiveJob(id)).toBeDefined();
+  await started.promise;
   expect(convStore.remove(id)).toBe(true);
   expect((await convStore.undoDeleteAsync())?.type).toBe("conversation");
 
-  let release!: () => void;
-  const held = (async () => { await new Promise<void>(resolve => { release = resolve; }); return response("second answer"); }) as typeof streamMessage;
+  const streaming = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const held: typeof streamMessage = async (_p, _m, _model, cb) => {
+    cb.onText("second");
+    streaming.resolve();
+    await release.promise;
+    return response("second answer");
+  };
   const second = orchestrateSendMessage(server() as never, null, undefined, id, "second", Date.now(), callbacks(held));
-  for (let i = 0; i < 600 && !release; i++) await Bun.sleep(5);
+  await streaming.promise;
   const secondJob = convStore.getActiveJob(id);
   expect(secondJob).toBeDefined();
-
-  expect((await first).aborted).toBe(true);
-  // The old turn's end left the new turn's job and transcript alone.
-  expect(convStore.getActiveJob(id)).toBe(secondJob);
-  expect(convStore.isStreaming(id)).toBe(true);
-  release();
+  const seq = convStore.getStreamSeq(id);
+  finishRound.resolve();
+  const interrupted = await first;
+  const live = convStore.getTurnCatchup(id);
+  const job = convStore.getActiveJob(id);
+  release.resolve();
   expect((await second).ok).toBe(true);
+  expect(interrupted.aborted).toBe(true);
+  expect(job).toBe(secondJob);
   const tail = (await convStore.getAsync(id))!.messages.slice(-3).map(m => [m.role, typeof m.content === "string" ? withoutChatId(m.content) : "blocks"]);
   // "first" was saved before the delete; nothing of turn 1's was written after it.
   expect(tail).toEqual([["user", "first"], ["user", "second"], ["assistant", "blocks"]]);
+  expect(live?.blocks).toEqual([{ type: "text", text: "second" }]);
+  expect(live?.streamSeq).toBe(seq);
 });
 
 test("a turn in a subagent whose parent is cold loads the parent instead of failing", async () => {

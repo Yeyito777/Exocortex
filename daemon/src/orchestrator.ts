@@ -939,6 +939,11 @@ async function orchestrateAdmittedAssistantTurn(
   convStore.setStreamingCommittedMessageCount(convId, storedMessageCount(conv.messages));
   if (!manualCompaction) convStore.setStreamingTurn(convId, String(turnPromptStartedAt ?? ""), turnShownBefore);
 
+  // Delete releases the id immediately. A provider or tool can still report a
+  // final round after undo started a replacement turn. Check the controller,
+  // not signal.aborted: an ordinary Stop still owns its partial output.
+  const turnIsCurrent = () => convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac);
+
   // ── Instant steering ──────────────────────────────────────────────
   // Queued user steering should reach the model now rather than at the next
   // tool boundary. A steer preempts the provider request (or retry backoff)
@@ -1013,6 +1018,7 @@ async function orchestrateAdmittedAssistantTurn(
   let inlineSleepStartedAt = 0;
   const hasQueuedSteer = () => conv.provider === "openai" && convStore.hasQueuedUserSteer(convId);
   const steerTurn = () => {
+    if (!turnIsCurrent()) return;
     // A long sleep is a tool explicitly waiting for input. End the wait
     // without interrupting generation or pulling in message-end entries.
     if (inlineLongSleeps.size > 0 && convStore.hasQueuedNextTurn(convId)) {
@@ -1051,6 +1057,7 @@ async function orchestrateAdmittedAssistantTurn(
   let connectionLostAt: number | null = null;
   let connectionWaitShown = false;
   const syncConnectionWait = () => {
+    if (!turnIsCurrent()) return;
     const show = !connectivity.isOnline() && (awaitingConnectivity || providerNetworkTrouble);
     if (show) connectionLostAt ??= Date.now();
     if (show === connectionWaitShown) return;
@@ -1086,6 +1093,7 @@ async function orchestrateAdmittedAssistantTurn(
 
   /** A provider wait with its own label (usage limit, /proxy link): yellow in the sidebar, the label in the chat. */
   const showProviderWait = (label: string, detail: { reason: "network" | "proxy_link" | "usage_limit"; resetAt?: number | null } = { reason: "proxy_link" }) => {
+    if (!turnIsCurrent()) return;
     convStore.pauseActivity(convId);
     convStore.setConnectionWaitStartedAt(convId, Date.now(), label);
     broadcastConversationUpdated(server, convId);
@@ -1095,6 +1103,7 @@ async function orchestrateAdmittedAssistantTurn(
     });
   };
   const endProviderWait = () => {
+    if (!turnIsCurrent()) return;
     if (!compacting) convStore.resumeActivity(convId);
     convStore.setConnectionWaitStartedAt(convId, null);
     broadcastConversationUpdated(server, convId);
@@ -1124,12 +1133,14 @@ async function orchestrateAdmittedAssistantTurn(
       budgetMs: ext.proxyLinkWait?.budgetMs,
     }), {
       onWaitStart() {
+        if (!turnIsCurrent()) return;
         awaitingConnectivity = true;
         // A wait can last hours; it is not a stalled stream.
         convStore.pauseActivity(convId);
         syncConnectionWait();
       },
       onWaitEnd() {
+        if (!turnIsCurrent()) return;
         awaitingConnectivity = false;
         if (!compacting) convStore.resumeActivity(convId);
         syncConnectionWait();
@@ -1297,7 +1308,7 @@ async function orchestrateAdmittedAssistantTurn(
         workTimerStartedAt = sleptLong(inlineSleepStartedAt, wokeAt)
           ? wokeAt
           : workTimerStartedAt + wokeAt - inlineSleepStartedAt;
-        convStore.setStreamingWorkTimerStartedAt(convId, workTimerStartedAt);
+        if (turnIsCurrent()) convStore.setStreamingWorkTimerStartedAt(convId, workTimerStartedAt);
         // Before the task leaves the sidebar, which unfreezes the TUI clock.
         sendStreamingSnapshot();
       }
@@ -1311,6 +1322,7 @@ async function orchestrateAdmittedAssistantTurn(
       reactToMessage: (reaction) => reactToOwnerMessage(reaction),
     } : {}),
     registerBackgrounder: (backgrounder) => {
+      if (!turnIsCurrent()) return;
       if (!backgrounder) {
         convStore.clearActiveToolBackgrounder(convId);
         return;
@@ -1335,6 +1347,7 @@ async function orchestrateAdmittedAssistantTurn(
   };
   /** An informational provider notice: shown muted, live and after reload (display.ts). */
   const pushProviderNotice = (text: string, route?: import("./protocol").ConversationRouteNotice, reminder = false): void => {
+    if (!turnIsCurrent()) return;
     // Moves onto or off API credits show in the usage block: apps still get the
     // event, but chat views don't show it and history doesn't keep it.
     const hidden = route?.kind === "api_credits" || route?.kind === "subscription";
@@ -1365,6 +1378,7 @@ async function orchestrateAdmittedAssistantTurn(
    * not a new message: it only shows on his.
    */
   const addOwnerChatEntry = (text: string, metadata: import("./messages").MessageMetadata, message = true): void => {
+    if (!turnIsCurrent()) return;
     transcriptMarkers.push({
       afterIndex: agentState.completedMessages.length,
       message: { role: "system", content: text, metadata },
@@ -1439,7 +1453,6 @@ async function orchestrateAdmittedAssistantTurn(
   /** Blocks that survived persistence on abort/error — sent to TUI so it can trim display. */
   let abortPersistedBlocks: import("./messages").Block[] | undefined;
   let outcome: AssistantTurnOutcome | undefined;
-  const turnIsCurrent = () => convStore.getActiveJob(convId) === ac && !convStore.isHistoryUnwindPending(convId, ac);
   /** message_complete is out: the next prompt may come at once, so the conversation is freed without waiting for the disk. */
   let announced = false;
   /** Everything the turn left is stored before anyone is told that it ended. */
@@ -1574,6 +1587,7 @@ async function orchestrateAdmittedAssistantTurn(
           recordStreamRetry(attempt, maxAttempts, errorMessage, delaySec, metadata, true);
         },
         onPlaintextFallback: (warning) => {
+          if (!turnIsCurrent()) return;
           if (reason !== "manual") stopCompactionStatus();
           transcriptMarkers.push({
             afterIndex: agentState.completedMessages.length,
@@ -1647,7 +1661,7 @@ async function orchestrateAdmittedAssistantTurn(
     } finally {
       compacting = false;
       stopCompactionStatus();
-      convStore.resumeActivity(convId);
+      if (turnIsCurrent()) convStore.resumeActivity(convId);
     }
   }
 
@@ -1693,7 +1707,7 @@ async function orchestrateAdmittedAssistantTurn(
     } finally {
       compacting = false;
       setContextCompactionStatus(false);
-      convStore.resumeActivity(convId);
+      if (turnIsCurrent()) convStore.resumeActivity(convId);
     }
   }
 
@@ -1744,6 +1758,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
 
   function appendCompletedTurnSnapshot(completed: StoredMessage[], final = false): void {
+    if (!turnIsCurrent()) return;
     if (completed.length < persistedTurnMessageCount) {
       throw new Error(
         `Completed turn prefix regressed for ${convId}: ${completed.length}/${persistedTurnMessageCount}`,
@@ -1781,6 +1796,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
 
   function setContextCompactionStatus(active: boolean, completedAt?: number): void {
+    if (!turnIsCurrent()) return;
     const compactionStartedAt = active ? Date.now() : null;
     convStore.setContextCompactionStartedAt(convId, compactionStartedAt);
     server.sendToSubscribers(convId, {
@@ -1808,6 +1824,7 @@ async function orchestrateAdmittedAssistantTurn(
     metadata?: StreamRetryMetadata,
     _persistImmediately = false,
   ): void {
+    if (!turnIsCurrent()) return;
     convStore.touchActivity(convId);
     // Provider retry → clear partial state so the retry starts clean.
     // Completed rounds remain visible through canonical display entries.
@@ -1835,7 +1852,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
 
   function sendStreamingSnapshot(): void {
-    if (!server.hasSubscribers(convId) || !convStore.isStreaming(convId)) return;
+    if (!turnIsCurrent() || !server.hasSubscribers(convId)) return;
     const pendingAI = convStore.getPendingStreamSnapshot(convId);
     if (!pendingAI) return;
 
@@ -1907,9 +1924,11 @@ async function orchestrateAdmittedAssistantTurn(
 
   const callbacks: AgentCallbacks = jobs("turn", {
     onProviderActivity() {
+      if (!turnIsCurrent()) return;
       convStore.touchActivity(convId);
     },
     onBlockStart(blockType) {
+      if (!turnIsCurrent()) return;
       convStore.touchActivity(convId);
       noteProviderProgress();
       server.sendToSubscribers(convId, { type: "block_start", convId, streamSeq: convStore.nextStreamSeq(convId), blockType });
@@ -1927,6 +1946,7 @@ async function orchestrateAdmittedAssistantTurn(
       convStore.resetChunkCounter(convId);
     },
     onTextChunk(chunk) {
+      if (!turnIsCurrent()) return;
       server.sendToSubscribers(convId, { type: "text_chunk", convId, streamSeq: convStore.nextStreamSeq(convId), text: chunk });
       const block = ensurePartialContentTail("text");
       if (block.type === "text") block.text += chunk;
@@ -1936,6 +1956,7 @@ async function orchestrateAdmittedAssistantTurn(
       if (convStore.onChunk(convId)) convStore.touchActivity(convId);
     },
     onThinkingChunk(chunk) {
+      if (!turnIsCurrent()) return;
       server.sendToSubscribers(convId, { type: "thinking_chunk", convId, streamSeq: convStore.nextStreamSeq(convId), text: chunk });
       const block = ensurePartialContentTail("thinking");
       if (block.type === "thinking") block.thinking += chunk;
@@ -1943,6 +1964,7 @@ async function orchestrateAdmittedAssistantTurn(
       if (convStore.onChunk(convId)) convStore.touchActivity(convId);
     },
     onBlocksUpdate(blocks) {
+      if (!turnIsCurrent()) return;
       const syncedBlocks = toStreamingSyncBlocks(blocks);
       convStore.touchActivity(convId);
       replacePartialContentFromBlocks(blocks);
@@ -1959,6 +1981,7 @@ async function orchestrateAdmittedAssistantTurn(
       }
     },
     onToolCall(block) {
+      if (!turnIsCurrent()) return;
       convStore.touchActivity(convId);
       noteProviderProgress();
       openToolCallIds.add(block.toolCallId);
@@ -1981,6 +2004,7 @@ async function orchestrateAdmittedAssistantTurn(
       });
     },
     onToolResult(block) {
+      if (!turnIsCurrent()) return;
       convStore.touchActivity(convId);
       // Let the provider commit the tool results before handing back control.
       if (openToolCallIds.delete(block.toolCallId) && openToolCallIds.size === 0) queueMicrotask(toolRoundSettled);
@@ -2003,15 +2027,18 @@ async function orchestrateAdmittedAssistantTurn(
       });
     },
     onGenerationRate(rate) {
+      if (!turnIsCurrent()) return;
       generationThroughput = appendGenerationRate(generationThroughput, conv.provider, conv.model, rate) ?? generationThroughput;
       convStore.setStreamingGenerationThroughput(convId, generationThroughput);
     },
     onTokensUpdate(tokens) {
+      if (!turnIsCurrent()) return;
       noteProviderProgress();
       convStore.setStreamingTokens(convId, tokens);
       server.sendToSubscribers(convId, { type: "tokens_update", convId, streamSeq: convStore.nextStreamSeq(convId), tokens, generationThroughput });
     },
     onContextUpdate(contextTokens) {
+      if (!turnIsCurrent()) return;
       // Per-message attribution is deliberately not recalibrated here: it has no
       // reader, and rescaling every message hashed the whole transcript and
       // rewrote every stored row (and its overflow content) on each round.
@@ -2019,6 +2046,7 @@ async function orchestrateAdmittedAssistantTurn(
       server.sendToSubscribers(convId, { type: "context_update", convId, streamSeq: convStore.nextStreamSeq(convId), contextTokens });
     },
     onProviderCompaction({ trigger, preTokens, postTokens }) {
+      if (!turnIsCurrent()) return;
       const sizes = preTokens != null
         ? ` (${preTokens.toLocaleString("en-US")}${postTokens != null ? ` → ${postTokens.toLocaleString("en-US")}` : ""} tokens)`
         : "";
@@ -2042,15 +2070,18 @@ async function orchestrateAdmittedAssistantTurn(
       billing = next;
     },
     onHeaders(headers) {
+      if (!turnIsCurrent()) return;
       convStore.touchActivity(convId);
       noteProviderProgress();
       ext.onHeaders(headers);
     },
     onRetry(attempt, maxAttempts, errorMessage, delaySec, metadata) {
+      if (!turnIsCurrent()) return;
       if (classifyNetworkFailureMessage(errorMessage)) noteNetworkTrouble();
       recordStreamRetry(attempt, maxAttempts, errorMessage, delaySec, metadata);
     },
     onAttemptDiscarded() {
+      if (!turnIsCurrent()) return;
       const hadPartial = partialContent.length > 0;
       resetPartialStream();
       // An empty sync drops the client's live text/thinking tail.
@@ -2060,16 +2091,20 @@ async function orchestrateAdmittedAssistantTurn(
       }
     },
     onRetryWaitStart() {
+      if (!turnIsCurrent()) return;
       convStore.pauseActivity(convId);
     },
     onRetryWaitEnd() {
+      if (!turnIsCurrent()) return;
       convStore.resumeActivity(convId);
     },
     onNetworkTrouble() {
+      if (!turnIsCurrent()) return;
       noteNetworkTrouble();
     },
     historySaved: () => convStore.saved(convId),
     onRoundComplete() {
+      if (!turnIsCurrent()) return;
       // Clear partial content — completed rounds are tracked via agentState.completedMessages.
       // Without this, partialContent accumulates across rounds and abort would double-persist.
       partialContent.length = 0;
@@ -2243,18 +2278,19 @@ async function orchestrateAdmittedAssistantTurn(
   const rawExecutor = buildExecutor(toolContext, allowedToolNames);
   const executor: typeof rawExecutor = async (calls, signal?) => {
     const pauseWatchdog = toolCallsRequireWatchdogPause(calls, convId);
-    if (pauseWatchdog) convStore.pauseActivity(convId);
+    if (pauseWatchdog && turnIsCurrent()) convStore.pauseActivity(convId);
     try {
       const results = await rawExecutor(calls, signal);
-      if (calls.some(call => call.name === "goal")) {
+      if (turnIsCurrent() && calls.some(call => call.name === "goal")) {
         server.sendToSubscribers(convId, { type: "goal_updated", convId, goal: conv.goal ?? null });
         broadcastConversationUpdated(server, convId);
       }
       return results;
     } finally {
-    // ── Final cleanup/broadcast/queue drain ─────────────────────────
-      if (pauseWatchdog) convStore.resumeActivity(convId);
-      else convStore.touchActivity(convId);
+      if (turnIsCurrent()) {
+        if (pauseWatchdog) convStore.resumeActivity(convId);
+        else convStore.touchActivity(convId);
+      }
     }
   };
 
@@ -2586,7 +2622,7 @@ async function orchestrateAdmittedAssistantTurn(
           ? "✗ Interrupted"
           : `✗ ${err instanceof Error ? err.message : String(err)}`;
 
-    if (!historyUnwindPendingAtAbort) {
+    if (!historyUnwindPendingAtAbort && turnIsCurrent()) {
       const salvageTail: StoredMessage[] = [];
       if (hasContent) {
         salvageTail.push({
