@@ -577,6 +577,7 @@ export class ViewCache {
       reqId: `view_peek_${++this.nextReqId}_${Date.now()}`,
       convId,
       peek: true,
+      watch: true,
       ...(request.turns !== undefined ? { turns: request.turns } : {}),
       ...(request.viewport ? { viewport: request.viewport } : {}),
       ...(request.backfillTurns > 0 ? { initialBackfill: { reqId: `view_peek_${++this.nextReqId}_${Date.now()}`, turns: request.backfillTurns } } : {}),
@@ -630,10 +631,12 @@ export class ViewCache {
     const view = this.view(command.convId, command.viewport?.folded === true);
     const copySeq = view ? this.copySeqs.get(command.convId) : undefined;
     const { baseCopy: _base, liveBase: _live, ...plain } = command;
-    if (copySeq !== undefined) return { ...plain, watch: true, baseCopy: copySeq };
+    // The SSH transport prepares peeks again. Preserve the choice made by
+    // fetchUnwatched so sidebar browsing cannot evict watched opens.
+    if (!plain.peek) plain.watch = true;
+    if (copySeq !== undefined) return { ...plain, baseCopy: copySeq };
     return {
       ...plain,
-      watch: true,
       ...(view?.live?.blocks.length ? { liveBase: describeLiveBlocks(view.live.blocks) } : {}),
     };
   }

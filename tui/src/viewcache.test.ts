@@ -205,7 +205,8 @@ describe("view cache session", () => {
     await until(() => loads().length === 1);
     const peekY = loads()[0]!;
     expect(peekY).toMatchObject({ convId: "y", peek: true, viewport: { folded: true } });
-    expect(peekY).not.toHaveProperty("watch");
+    // DaemonClient.writeCommand prepares every SSH load again before sending.
+    expect(cache.prepare(peekY)).not.toHaveProperty("watch");
     // The next waits for the one in flight.
     cache.selected("z");
     await Bun.sleep(20);
@@ -256,7 +257,7 @@ describe("view cache session", () => {
     };
     await until(() => loads().length === 1);
     expect(loads()[0]).toMatchObject({ convId: "stale", peek: true });
-    expect(loads()[0]).not.toHaveProperty("watch");
+    expect(cache.prepare(loads()[0]!)).not.toHaveProperty("watch");
     cache.poke();
     await Bun.sleep(10);
     expect(loads()).toHaveLength(1);
