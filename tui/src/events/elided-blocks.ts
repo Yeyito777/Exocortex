@@ -64,15 +64,19 @@ function lastMessageInView(state: RenderState): number {
   const anchors = state.historyLineAnchors;
   const height = state.layout.messageAreaHeight;
   if (state.scrollOffset === 0 || height <= 0 || anchors.length === 0) return last;
-  const index = new Map<object, number>();
-  state.messages.forEach((message, at) => {
-    index.set(message, at);
-    if (message.role === "assistant") for (const block of message.blocks) index.set(block, at);
-  });
+  // This runs on every scrolled Messages frame. Index only the screen,
+  // then stop at its newest owner instead of indexing the entire history.
   const start = getViewStart(state);
-  let through = -1;
-  for (let row = start; row < Math.min(anchors.length, start + height); row++) through = Math.max(through, index.get(anchors[row]!.owner) ?? -1);
-  return through < 0 ? last : Math.min(last, through + 1);
+  const visible = new Set<object>();
+  for (let row = start; row < Math.min(anchors.length, start + height); row++) visible.add(anchors[row]!.owner);
+  for (let at = last; at >= 0; at--) {
+    const message = state.messages[at]!;
+    if (visible.has(message)) return Math.min(last, at + 1);
+    if (message.role === "assistant") {
+      for (const block of message.blocks) if (visible.has(block)) return Math.min(last, at + 1);
+    }
+  }
+  return last;
 }
 
 /** The view shows (or is about to show) folded work, so elided blocks are needed. */
