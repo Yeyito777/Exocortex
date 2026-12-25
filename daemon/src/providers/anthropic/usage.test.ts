@@ -526,6 +526,8 @@ describe("running out of Fable allowance limits Fable only", () => {
       expect(fableUsableAt(state, NOW)).toBe(retryAt);
       expect(fableAllowanceOpen([state], retryAt - 1)).toBe(false);
       expect(fableAllowanceOpen([state], retryAt)).toBe(true);
+      event({ status: "allowed" }, true, retryAt + 1);
+      expect(fableAllowanceOpen([{ ...state, usage: getAccountUsage(account) }], retryAt + 2)).toBe(true);
     } finally {
       clearUsage(account);
     }

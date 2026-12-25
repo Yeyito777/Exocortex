@@ -706,8 +706,11 @@ function noteRateLimitStatus(entry: AccountUsageEntry, info: Record<string, unkn
     entry.limitedUntil = null;
     // A Fable request went through: the allowance is back.
     if (fableTurn && entry.usage?.fable?.limitedUntil != null) {
+      const { fable: _held, ...usage } = entry.usage;
       const { limitedUntil: _ended, ...fable } = entry.usage.fable;
-      entry.usage = { ...entry.usage, fable };
+      // Drop the undated 100% placeholder with its hold. Keeping it alone
+      // would turn a successful probe into a permanent refusal.
+      entry.usage = fable.resetsAt === null && fable.utilization >= 100 ? usage : { ...usage, fable };
     }
   }
 }
