@@ -236,25 +236,29 @@ export class ProviderProxyForwarder {
   private async holdForLink(provider: ProxyableProviderId, link: ProviderProxyLink, deadline: number, signal: AbortSignal): Promise<ProviderProxyLink | null> {
     const delays = this.options.linkHoldRetryDelaysMs ?? LINK_HOLD_RETRY_DELAYS_MS;
     for (let attempt = 0; ; attempt++) {
+      let failure: { error: unknown } | undefined;
       try {
         await link.waitReady(Math.max(1, Math.min(deadline - Date.now(), LINK_READY_TIMEOUT_MS)), signal);
-        return link;
       } catch (error) {
         if (signal.aborted) throw error;
-        // /proxy switched to another host or off: the held link was retired.
-        const current = link.isClosed ? this.options.linkFor(provider) : link;
-        if (current !== link) {
-          if (!current) return null;
-          log("info", `provider-proxy: a held request moves from ${link.alias} to ${current.alias}`);
-          link = current;
-          continue;
-        }
-        if (!isTransientProviderProxyError(error)) throw error;
-        const delay = delays[Math.min(attempt, delays.length - 1)];
-        if (Date.now() + delay >= deadline) throw error;
-        if (attempt === 0) log("info", `provider-proxy: holding a request until ${link.alias} is back: ${error instanceof Error ? error.message : error}`);
-        await abortableDelay(delay, signal);
+        failure = { error };
       }
+      // A shared link can stay open for another provider after a switch.
+      // Check the route even if that old link came back successfully.
+      const current = this.options.linkFor(provider);
+      if (!current) return null;
+      if (current !== link) {
+        log("info", `provider-proxy: a held request moves from ${link.alias} to ${current.alias}`);
+        link = current;
+        continue;
+      }
+      if (!failure) return link;
+      const { error } = failure;
+      if (!isTransientProviderProxyError(error)) throw error;
+      const delay = delays[Math.min(attempt, delays.length - 1)];
+      if (Date.now() + delay >= deadline) throw error;
+      if (attempt === 0) log("info", `provider-proxy: holding a request until ${link.alias} is back: ${error instanceof Error ? error.message : error}`);
+      await abortableDelay(delay, signal);
     }
   }
 

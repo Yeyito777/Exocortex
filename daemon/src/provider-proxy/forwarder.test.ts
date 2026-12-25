@@ -81,7 +81,8 @@ describe("a request while the turn has somewhere else to run", () => {
   });
 
   test("a healthy link is not held to anything", async () => {
-    const forwarder = start(() => fakeLink(), undefined, { fallbackInMs: () => null });
+    const link = fakeLink();
+    const forwarder = start(() => link, undefined, { fallbackInMs: () => null });
     expect((await post(forwarder)).status).toBe(200);
   });
 });
@@ -135,7 +136,8 @@ describe("provider proxy forwarder", () => {
     expect(await off.text()).toContain("openai is no longer proxied");
 
     let attempts = 0;
-    const down = start(() => fakeLink({ ready: async () => { attempts++; throw new ProviderProxyUnavailableError("The SSH connection to whale was lost (exit 255)."); } }), undefined, { linkHoldMs: 200, linkHoldRetryDelaysMs: [20] });
+    const link = fakeLink({ ready: async () => { attempts++; throw new ProviderProxyUnavailableError("The SSH connection to whale was lost (exit 255)."); } });
+    const down = start(() => link, undefined, { linkHoldMs: 200, linkHoldRetryDelaysMs: [20] });
     const response = await fetch(`${down.baseUrl("anthropic")}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${down.secret}` }, body: "{}" });
     expect(response.status).toBe(503);
     // Held and retried first; then the client is told not to retry by itself: the turn waits instead.
@@ -192,12 +194,32 @@ describe("provider proxy forwarder", () => {
     expect(await off.text()).toContain("no longer proxied");
   });
 
+  for (const recovers of [true, false]) {
+    test(`a held request follows a new route when the shared old link ${recovers ? "recovers" : "fails"}`, async () => {
+      const next = fakeLink();
+      const old = fakeLink({ ready: async () => {
+        // The other provider still uses this link, so switching never closes it.
+        route = next;
+        if (!recovers) throw new ProviderProxyUnavailableError("Old host unavailable", false);
+      } });
+      let route = old;
+      const forwarder = start(() => route);
+      const response = await fetch(`${forwarder.baseUrl("anthropic")}/v1/messages`, {
+        method: "POST", headers: { authorization: `Bearer ${forwarder.secret}` }, body: "{}",
+      });
+      expect(response.status).toBe(200);
+      expect(old.requests).toHaveLength(0);
+      expect(next.requests).toHaveLength(1);
+    });
+  }
+
   test("fails at once, without a hold, when the link failure will not clear up", async () => {
     let attempts = 0;
-    const forwarder = start(() => fakeLink({ ready: async () => {
+    const link = fakeLink({ ready: async () => {
       attempts++;
       throw new ProviderProxyUnavailableError("Could not reach the Exocortex daemon on whale over SSH (exit 255): yeyito@whale: Permission denied (publickey).", false);
-    } }), undefined, { linkHoldMs: 60_000, linkHoldRetryDelaysMs: [20] });
+    } });
+    const forwarder = start(() => link, undefined, { linkHoldMs: 60_000, linkHoldRetryDelaysMs: [20] });
     const started = Date.now();
     const response = await fetch(`${forwarder.baseUrl("anthropic")}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${forwarder.secret}` }, body: "{}" });
     expect(Date.now() - started).toBeLessThan(2_000);
