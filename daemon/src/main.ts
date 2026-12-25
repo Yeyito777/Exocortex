@@ -484,7 +484,7 @@ async function startDaemon(): Promise<void> {
   profileMark("message_queue_checked", { deduplicated: await queueChecked });
   try {
     const requestedRestart = prepareRequestedRestartBoot();
-    const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, [...adoptedClaudeCodeTurns, ...turnsLeftByUncleanExit], progress));
+    const recoveredStreams = job("start: replay turns", () => recoverInterruptedStreams(server, adoptedClaudeCodeTurns, progress));
     if (recoveredStreams.length > 0) {
       console.log(`  replay: scheduled ${recoveredStreams.length} interrupted conversation(s): ${recoveredStreams.join(", ")}`);
       profileMark("interrupted_streams_recovered", { count: recoveredStreams.length });

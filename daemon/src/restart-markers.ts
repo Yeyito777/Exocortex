@@ -57,8 +57,8 @@ export function readInterruptedStreamIds(): string[] {
   if (!existsSync(path)) return [];
 
   const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<InterruptedStreamsFile>;
-  if (!Array.isArray(parsed.convIds)) {
-    throw new Error(`Malformed interrupted streams file at ${path}: missing convIds array`);
+  if (!Array.isArray(parsed?.convIds)) {
+    throw new SyntaxError(`Malformed interrupted streams file at ${path}: missing convIds array`);
   }
   return normalizeConvIds(parsed.convIds);
 }
@@ -185,20 +185,35 @@ export function writeLiveTurns(convIds: Iterable<string>): void {
   else writeFileSoon(liveTurnsPath(), () => JSON.stringify({ version: 1, pid: process.pid, convIds: ids }) + "\n");
 }
 
-/** Turns a previous daemon left running when it died uncleanly; removes the file. */
+/**
+ * Move crash-interrupted turns to the normal recovery file before reusing
+ * the live journal. Boot can itself be interrupted before it starts replay,
+ * and the restart requester's exclusion must apply to these turns too.
+ * The returned IDs are for startup diagnostics only.
+ */
 export function takeLiveTurnsLeftByUncleanExit(): string[] {
   const path = liveTurnsPath();
   flushDiskSync(path);
   if (!existsSync(path)) return [];
+  let ids: string[] = [];
   try {
     const parsed = JSON.parse(readFileSync(path, "utf-8")) as { convIds?: unknown };
-    return Array.isArray(parsed.convIds) ? normalizeConvIds(parsed.convIds as string[]) : [];
+    if (Array.isArray(parsed.convIds)) ids = normalizeConvIds(parsed.convIds as string[]);
   } catch (err) {
     log("warn", `restart-recovery: cannot read live turns left by the previous daemon: ${err instanceof Error ? err.message : String(err)}`);
-    return [];
-  } finally {
-    clearLiveTurns();
   }
+  if (ids.length > 0) {
+    let interrupted: string[] = [];
+    try {
+      interrupted = readInterruptedStreamIds();
+    } catch (err) {
+      if (!(err instanceof SyntaxError)) throw err;
+      log("warn", `restart-recovery: replacing malformed interrupted streams file: ${err}`);
+    }
+    writeInterruptedStreamIds([...interrupted, ...ids]);
+  }
+  clearLiveTurns();
+  return ids;
 }
 
 export function clearLiveTurns(): void {

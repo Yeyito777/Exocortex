@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
+import { flushDiskSync } from "./disk-queue";
+import { takeLiveTurnsLeftByUncleanExit, writeLiveTurns } from "./restart-markers";
+import { prepareRequestedRestartBoot, requestDaemonRestart, resetRequestedRestartForTest, RESTART_MIN_UPTIME_MS } from "./requested-restart";
 import { DEFAULT_EFFORT } from "./messages";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { beginStreamHandoff, clearStreamHandoff, setRestartRecoverableJobsListener } from "./streaming";
@@ -104,6 +107,42 @@ describe("restart recovery file", () => {
     writeInterruptedStreamIds([]);
     expect(existsSync(interruptedStreamsPath())).toBe(false);
     expect(readInterruptedStreamIds()).toEqual([]);
+  });
+
+  test("a second restart before startup recovery preserves turns from an unclean exit", async () => {
+    const live = makeConversation("crash"), prepared = makeConversation("prepared");
+    writeInterruptedStreamIds([prepared]);
+    writeLiveTurns([live, prepared]);
+    expect(takeLiveTurnsLeftByUncleanExit()).toEqual([live, prepared]);
+    flushDiskSync();
+    // The new process exits before loading its chat list and scheduling replays.
+    await prepareCatchableShutdownForReplay(0);
+    expect(takeLiveTurnsLeftByUncleanExit()).toEqual([]);
+    expect(recoverInterruptedStreams(makeServer())).toEqual([prepared, live]);
+  });
+
+  test("a malformed interrupted streams marker does not swallow a valid live journal", () => {
+    const live = makeConversation("valid-live");
+    writeLiveTurns([live]);
+    flushDiskSync();
+    writeFileSync(interruptedStreamsPath(), "null");
+    takeLiveTurnsLeftByUncleanExit();
+    expect(recoverInterruptedStreams(makeServer())).toEqual([live]);
+  });
+
+  test("the crash journal cannot reintroduce a still-running restart requester", () => {
+    const caller = makeConversation("requester"), other = makeConversation("other");
+    try {
+      requestDaemonRestart(caller, "deploy", {
+        pid: 4242, startedAt: Date.now() - RESTART_MIN_UPTIME_MS - 1000, target: "instance", schedule: () => "fake",
+      });
+      writeLiveTurns([caller, other]);
+      expect(takeLiveTurnsLeftByUncleanExit()).toEqual([caller, other]);
+      expect(prepareRequestedRestartBoot(4243)?.requestedBy).toBe(caller);
+      expect(recoverInterruptedStreams(makeServer())).toEqual([other]);
+    } finally {
+      resetRequestedRestartForTest();
+    }
   });
 
   test("interrupted active goals replay the interrupted turn before continuation", () => {
