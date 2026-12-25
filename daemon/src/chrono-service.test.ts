@@ -518,6 +518,27 @@ describe("Chrono scheduler", () => {
     expect(listDeferredChronoSleeps(owner)).toHaveLength(0);
   });
 
+  test("boot wakes a sleep for its own exec task completed during downtime", async () => {
+    const owner = makeConversation("sleep-finished-while-down");
+    const startedAt = Date.now() - 120_000;
+    sleepCall(owner);
+    deferChronoSleep({ conversationId: owner, toolCallId: "sleep-call", startedAt, durationMs: 600_000 });
+    resetConversationActivityForTest();
+    // Recovery restores finished tasks before starting Chrono. Poll-only exec
+    // sessions will never send a separate message to wake this turn.
+    const task = { taskId: "exec:7", toolName: "exec_command", title: "build", startedAt: startedAt - 2000,
+      endedAt: startedAt + 60_000, exitCode: 7, signal: null };
+    recordBackgroundTaskCompletion(owner, { ...task, taskId: "exec:old", endedAt: startedAt - 1000 });
+    recordBackgroundTaskCompletion("another", { ...task, taskId: "exec:other", endedAt: startedAt + 1000 });
+    recordBackgroundTaskCompletion(owner, task);
+    let replays = 0;
+    configureChronoService(null, () => { replays++; });
+    await startChronoService({ deferWaitSubscriptions: true });
+    expect(listDeferredChronoSleeps(owner)[0]?.taskWake?.id).toBe("exec:7");
+    await waitUntil(() => replays === 1);
+    expect(waitResult(owner).content).toContain("Sleep ended after 1m because background task exec:7 finished (exit code 7)");
+  });
+
   test("a background-task wake survives a restart before the suspended turn can replay", async () => {
     const owner = makeConversation("sleep-task-wake-restart");
     sleepCall(owner);

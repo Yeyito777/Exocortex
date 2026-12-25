@@ -19,7 +19,7 @@ import {
   type IntervalRecurrence,
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
-import { onBackgroundTaskEnded, setChronoTaskActive, type CompletedConversationTask } from "./conversation-activity";
+import { onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive, type CompletedConversationTask } from "./conversation-activity";
 import { checkChronoWaitTarget, waitForChronoWaitTarget } from "./chrono-wait-targets";
 import { onConversationRemoved, onConversationRemoving } from "./conversation-lifecycle";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
@@ -771,7 +771,8 @@ function wakeDeferredSleepsOnTaskEnd(conversationId: string, task: CompletedConv
   let woken = false;
   for (const sleep of deferredSleeps.values()) {
     if (sleep.conversationId !== conversationId || sleep.state !== "sleeping" || sleep.wait || sleep.taskWake) continue;
-    const endedAt = Math.max(sleep.startedAt, Math.min(task.endedAt, Date.now()));
+    if (task.endedAt < sleep.startedAt) continue;
+    const endedAt = Math.min(task.endedAt, Date.now());
     if (endedAt > sleep.dueAt) continue;
     sleep.taskWake = {
       id: task.id, title: task.title, endedAt,
@@ -1524,6 +1525,11 @@ export async function startChronoService(options: { deferWaitSubscriptions?: boo
   }
   publishAllSchedules();
   publishAllDeferredSleeps();
+  // Finished runners are restored before Chrono subscribes. In particular an
+  // exec session never sends a separate completion prompt to wake its owner.
+  if (deferredSleeps.size) {
+    for (const task of recentBackgroundTaskCompletions()) wakeDeferredSleepsOnTaskEnd(task.ownerConversationId, task);
+  }
   for (const sleep of deferredSleeps.values()) watchDeferredWait(sleep);
   armTimer();
   if (pending.size > 0

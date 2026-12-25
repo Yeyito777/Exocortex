@@ -60,6 +60,15 @@ export function getCompletedConversationTask(taskId: string): CompletedConversat
   return task ? { ...task } : undefined;
 }
 
+/** Completions already in the catalog when Chrono starts listening, in finish order. */
+export function recentBackgroundTaskCompletions(): CompletedConversationTask[] {
+  const cutoff = Date.now() - COMPLETED_TASK_TTL_MS;
+  return [...completedTasks.values()]
+    .filter(task => task.kind === "background" && task.endedAt >= cutoff)
+    .sort((a, b) => a.endedAt - b.endedAt)
+    .map(task => ({ ...task }));
+}
+
 export interface ConversationActivityCounts {
   subagentCount: number;
   backgroundTaskCount: number;
