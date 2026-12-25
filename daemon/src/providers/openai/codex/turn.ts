@@ -482,23 +482,17 @@ async function runTurn(
     }
   };
 
-  // A whole tool call can precede the turn/start response in one RPC batch.
-  // Background commands from the previous turn can also finish here. Wait
-  // for the new turn's id before treating any of them as a tool boundary.
-  const beforeStart: { method: string; params: Json }[] = [];
-  function identifyTurn(id: unknown): void {
-    if (turnId || typeof id !== "string") return;
-    turnId = id;
-    for (const event of beforeStart.splice(0)) onNotification(event.method, event.params);
-  }
-
+  // A resumed thread can still receive events and host requests from its
+  // previous turn. Only our own turn/start reply identifies this turn.
+  // Replay early frames in wire order, including a complete tool in one batch.
+  const beforeStart: Array<{ method: string; params: Json; reply?: (result: Json | Promise<Json>) => void }> = [];
   function onNotification(method: string, params: Json): void {
-    if (method === "turn/started") identifyTurn((params.turn as Json | undefined)?.id);
-    if (!turnId && method !== "exocortex/serverExited") {
+    if (!turnId) {
       beforeStart.push({ method, params });
       return;
     }
     if (typeof params.turnId === "string" && params.turnId !== turnId) return;
+    if (method === "turn/started" && (params.turn as Json | undefined)?.id !== turnId) return;
     // Release on the wire even while transcript notifications are held for
     // a previous dequeue. A tool may have only a completion notification.
     if (method === "item/started" || method === "item/completed") {
@@ -508,22 +502,22 @@ async function runTurn(
     route(method, params);
   }
 
-  const unlisten = server.listen(threadId, {
-    onNotification,
-    async onToolCall(params) {
-      // The host call can arrive before its item. Write steers before the
-      // tool reply lets Codex begin its next request.
-      const id = String(params.callId ?? "");
-      hostCalls.add(id);
-      try {
-        identifyTurn(params.turnId);
-        steerPending();
-        return await callHostTool(params);
-      } finally {
-        hostCalls.delete(id);
-      }
-    },
-  }, state.conversationId);
+  const inactiveTool = { success: false, contentItems: [{ type: "inputText", text: "This Codex turn is no longer active." }] };
+  async function onToolCall(params: Json): Promise<Json> {
+    if (!turnId) return new Promise(resolve => beforeStart.push({ method: "item/tool/call", params, reply: resolve }));
+    if (signal?.aborted || state.done || (typeof params.turnId === "string" && params.turnId !== turnId)) return inactiveTool;
+    // The host call can arrive before its item. Write steers before the
+    // tool reply lets Codex begin its next request.
+    const id = String(params.callId ?? "");
+    hostCalls.add(id);
+    try {
+      steerPending();
+      return await callHostTool(params);
+    } finally {
+      hostCalls.delete(id);
+    }
+  }
+  const unlisten = server.listen(threadId, { onNotification, onToolCall }, state.conversationId);
 
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | null = null;
@@ -567,7 +561,14 @@ async function runTurn(
     if (effort) params.effort = effort;
     if (tier.wire) params.serviceTierForTurn = tier.wire;
     const started = await server.request<Json>("turn/start", params);
-    identifyTurn((started.turn as Json | undefined)?.id);
+    const id = (started.turn as Json | undefined)?.id;
+    if (typeof id !== "string" || !id) throw new Error("Codex started no turn.");
+    turnId = id;
+    for (const event of beforeStart) {
+      if (event.reply) event.reply(onToolCall(event.params));
+      else onNotification(event.method, event.params);
+    }
+    beforeStart.length = 0;
     if (cancelled) onAbort();
     steerPending();
     const outcome = await completed;
@@ -595,6 +596,8 @@ async function runTurn(
     signal?.removeEventListener("abort", onAbort);
     unsubscribe?.();
     unlisten();
+    // If turn/start failed, release any host requests still waiting for it.
+    for (const event of beforeStart) event.reply?.(inactiveTool);
     if (steered.size > 0) log("info", `codex: ${steered.size} steered message(s) were not taken into ${convId}'s turn; they stay queued`);
     if (!server.closed) scheduleUnload(server, threadId);
   }

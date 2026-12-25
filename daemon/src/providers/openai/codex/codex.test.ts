@@ -69,7 +69,11 @@ function useScriptedServer(...turns: Notifications[]): { method: string; params:
       if (method === "thread/start") return { thread: { id: "t1" } };
       if (method !== "turn/start") return {};
       queueMicrotask(() => {
-        for (const [name, params] of turns.shift() ?? []) listener?.onNotification(name, { threadId: "t1", turnId: "turn-1", ...params });
+        for (const [name, params] of turns.shift() ?? []) {
+          const frame = name === "exocortex/serverExited" ? params : { threadId: "t1", turnId: "turn-1", ...params };
+          if (name === "item/tool/call") void listener?.onToolCall(frame);
+          else listener?.onNotification(name, frame);
+        }
       });
       return { turn: { id: "turn-1" } };
     },
@@ -826,6 +830,48 @@ describe("Codex turns on the app-server", () => {
       expect(result.text).toBe("Done.");
     });
   }
+
+  for (const early of [false, true]) {
+    test(`a late host tool request cannot claim the current turn or run against it (early=${early})`, async () => {
+      const start: Notifications[number] = ["turn/started", { turn: { id: "turn-1" } }];
+      const stale: Notifications[number] = ["item/tool/call", { turnId: "previous", callId: "old", tool: "chrono", arguments: {} }];
+      const sent = useScriptedServer([
+        early ? stale : start,
+        early ? start : stale,
+        ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+        ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+        ["exocortex/serverExited", { code: 0 }],
+      ]);
+      const executed: string[] = [];
+      const result = await runCodexTurn("conv-late-host", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([]), {
+        tools: toolDefs, workingDirectory: cwd,
+        toolExecutor: async calls => { executed.push(...calls.map(call => call.id)); return []; },
+        queuedInput: { pending: () => [{ id: "q", text: "report", timing: "next-turn" }], subscribe: () => () => {} },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      expect(executed).toEqual([]);
+      expect(sent.some(request => request.method === "turn/steer")).toBe(false);
+      expect(result.text).toBe("Done.");
+    });
+  }
+
+  test("the start response identifies the turn even if an earlier turn announces itself first", async () => {
+    const sent = useScriptedServer([
+      ["turn/started", { turnId: undefined, turn: { id: "previous" } }],
+      ["item/tool/call", { callId: "current", tool: "chrono", arguments: {} }],
+      ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+      ["exocortex/serverExited", { code: 0 }],
+    ]);
+    const executed: string[] = [];
+    const result = await runCodexTurn("conv-early-host", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([]), {
+      tools: toolDefs, workingDirectory: cwd,
+      toolExecutor: async calls => { executed.push(...calls.map(call => call.id)); return []; },
+      queuedInput: { pending: () => [{ id: "q", text: "report", timing: "next-turn" }], subscribe: () => () => {} },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(executed).toEqual(["current"]);
+    expect(sent.filter(request => request.method === "turn/steer").map(request => request.params.expectedTurnId)).toEqual(["turn-1"]);
+    expect(result.text).toBe("Done.");
+  });
 
   for (const status of ["completed", "failed", "interrupted"]) {
     test(`a failed dequeue deferred behind an open tool reaches the caller (${status})`, async () => {
