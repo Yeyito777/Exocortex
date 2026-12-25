@@ -80,9 +80,10 @@ export function moveCursorVerticalByRows(
   direction: -1 | 1,
   count: number = 1,
   normalMode: boolean = false,
+  cacheOwner?: object,
 ): VerticalCursorMove {
   maxWidth = Math.max(1, maxWidth);
-  const rows = promptDisplayRows(buffer, maxWidth);
+  const rows = promptRowsForCursor(buffer, maxWidth, cursor, cacheOwner);
   const cell = promptCursorCell(buffer, rows, cursor);
   // An insert cursor just past a full-width line is drawn at column 0 of its
   // own row below it, so moving up first lands on the line's own last row.
@@ -119,7 +120,7 @@ export function movePromptCursorVerticalWithCurswant(
   normalMode: boolean = false,
 ): boolean {
   const move = moveCursorVerticalByRows(
-    state.inputBuffer, state.cursorPos, state.promptCurswant, promptInputWidth(state), direction, count, normalMode,
+    state.inputBuffer, state.cursorPos, state.promptCurswant, promptInputWidth(state), direction, count, normalMode, state,
   );
   state.promptCurswant = move.curswant;
   state.cursorPos = move.cursor;
@@ -302,10 +303,11 @@ export interface PromptRow {
 export function promptDisplayRows(buffer: string, maxWidth: number): PromptRow[] {
   // Guard against zero/negative width — would cause infinite loop in hard-wrap
   if (maxWidth < 1) maxWidth = 1;
-  const rows: PromptRow[] = [];
-  let lineStart = 0;
+  return wrapPromptRows(buffer, maxWidth, 0, []);
+}
 
-  for (const line of buffer.split("\n")) {
+function wrapPromptRows(buffer: string, maxWidth: number, lineStart: number, rows: PromptRow[]): PromptRow[] {
+  for (const line of buffer.slice(lineStart).split("\n")) {
     let rel = 0;
     do {
       const [chunkEnd] = sliceByWidthFrom(line, rel, maxWidth);
@@ -316,6 +318,31 @@ export function promptDisplayRows(buffer: string, maxWidth: number): PromptRow[]
     lineStart += line.length + 1; // +1 for the \n
   }
 
+  return rows;
+}
+
+// The painter and vertical motions use the same hard wrap. Only keep the
+// latest one per composer. Cursor position and scroll never change these rows.
+const promptWraps = new WeakMap<object, { buffer: string; maxWidth: number; rows: PromptRow[] }>();
+
+function promptRowsForCursor(buffer: string, maxWidth: number, cursor: number, owner?: object): PromptRow[] {
+  if (!owner) return promptDisplayRows(buffer, maxWidth);
+  const cached = promptWraps.get(owner);
+  let start = 0;
+  let rows: PromptRow[] = [];
+  if (cached?.maxWidth === maxWidth) {
+    if (cached.buffer === buffer) return cached.rows;
+    // Typing below a paste usually leaves its preceding lines intact. Verify
+    // that prefix even for undo, draft replacement or a moved cursor. A hard
+    // newline is a safe restart point even if a grapheme changed at the edit.
+    const lineStart = cursor > 0 ? buffer.lastIndexOf("\n", cursor - 1) + 1 : 0;
+    if (lineStart && cached.buffer.startsWith(buffer.slice(0, lineStart))) {
+      start = lineStart;
+      rows = cached.rows.slice(0, cached.rows.findLastIndex(row => row.start === start));
+    }
+  }
+  wrapPromptRows(buffer, maxWidth, start, rows);
+  promptWraps.set(owner, { buffer, maxWidth, rows });
   return rows;
 }
 
@@ -365,12 +392,10 @@ export function getInputLines(
   maxWidth: number,
   maxRows: number,
   prevScrollOffset: number = 0,
+  cacheOwner?: object,
 ): InputLinesResult {
   if (maxWidth < 1) maxWidth = 1;
-  const rows = promptDisplayRows(buffer, maxWidth);
-  const wrapped = rows.map(row => buffer.slice(row.start, row.end));
-  const lineStarts = rows.map(row => row.start);
-  const isNewLineArr = rows.map(row => row.start > 0 && buffer[row.start - 1] === "\n");
+  let rows = promptRowsForCursor(buffer, maxWidth, cursorPos, cacheOwner);
   let { row: cursorWrappedLine, col: cursorColInLine } = promptCursorCell(buffer, rows, cursorPos);
 
   // Cursor at the right edge of a full-width line → its own empty
@@ -378,21 +403,8 @@ export function getInputLines(
   if (cursorColInLine >= maxWidth) {
     cursorWrappedLine++;
     cursorColInLine = 0;
-    wrapped.splice(cursorWrappedLine, 0, "");
-    lineStarts.splice(cursorWrappedLine, 0, cursorPos);
-    isNewLineArr.splice(cursorWrappedLine, 0, false);
-  }
-
-  // Scroll to keep cursor visible
-  if (wrapped.length <= maxRows) {
-    return {
-      lines: wrapped,
-      lineStarts,
-      isNewLine: isNewLineArr,
-      cursorLine: cursorWrappedLine,
-      cursorCol: cursorColInLine,
-      scrollOffset: 0,
-    };
+    // This temporary row belongs to the viewport, never to the cached wrap.
+    rows = rows.toSpliced(cursorWrappedLine, 0, { start: cursorPos, end: cursorPos });
   }
 
   // Vim-style scroll: keep previous offset, only adjust when cursor
@@ -400,7 +412,7 @@ export function getInputLines(
   let scrollStart = prevScrollOffset;
 
   // Clamp to valid range first
-  const maxScroll = wrapped.length - maxRows;
+  const maxScroll = rows.length - maxRows;
   scrollStart = Math.max(0, Math.min(scrollStart, maxScroll));
 
   // Cursor above viewport → scroll up so cursor is at the top
@@ -412,10 +424,11 @@ export function getInputLines(
     scrollStart = cursorWrappedLine - maxRows + 1;
   }
 
+  const visible = rows.slice(scrollStart, scrollStart + maxRows);
   return {
-    lines: wrapped.slice(scrollStart, scrollStart + maxRows),
-    lineStarts: lineStarts.slice(scrollStart, scrollStart + maxRows),
-    isNewLine: isNewLineArr.slice(scrollStart, scrollStart + maxRows),
+    lines: visible.map(row => buffer.slice(row.start, row.end)),
+    lineStarts: visible.map(row => row.start),
+    isNewLine: visible.map(row => row.start > 0 && buffer[row.start - 1] === "\n"),
     cursorLine: cursorWrappedLine - scrollStart,
     cursorCol: cursorColInLine,
     scrollOffset: scrollStart,

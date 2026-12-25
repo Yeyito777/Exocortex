@@ -45,6 +45,7 @@ export function computeBottomLayout(state: RenderState, chatW: number, rows: num
     maxInputWidth,
     maxInputRows,
     state.promptScrollOffset,
+    state,
   );
   const inputRowCount = input.lines.length;
   const status = renderStatusLine(state, chatW);

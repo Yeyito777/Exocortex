@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "./focus";
-import { handlePromptKey } from "./promptline";
+import { getInputLines, handlePromptKey } from "./promptline";
 import { createInitialState } from "./state";
 
 describe("prompt curswant", () => {
@@ -74,5 +74,39 @@ describe("prompt curswant", () => {
     expect(handleFocusedKey({ type: "char", char: "h" }, state)).toEqual({ type: "handled" });
     expect(state.cursorPos).toBe(3);
     expect(state.inputBuffer[state.cursorPos]).toBe("c");
+  });
+});
+
+describe("prompt wrap reuse", () => {
+  test("the cursor's extra row never becomes a navigation row", () => {
+    const state = createInitialState();
+    state.sidebar.open = false;
+    state.cols = 8; // four cells after the prompt prefix
+    state.inputBuffer = "abcd\nxyz";
+    state.cursorPos = 4;
+    const view = () => getInputLines(state.inputBuffer, state.cursorPos, 4, 3, 0, state);
+    expect(view().lines).toEqual(["abcd", "", "xyz"]);
+    expect(view().lines).toEqual(["abcd", "", "xyz"]);
+    handlePromptKey(state, { type: "down" });
+    expect(state.cursorPos).toBe(5);
+    expect(view().lines).toEqual(["abcd", "xyz"]);
+  });
+
+  test("a scrolled draft agrees with a fresh wrap across edits, replacement and resize", () => {
+    const state = createInitialState();
+    let scroll = 0;
+    function check(text: string, width: number) {
+      const view = getInputLines(text, text.length, width, 3, scroll, state);
+      expect(view).toEqual(getInputLines(text, text.length, width, 3, scroll));
+      scroll = view.scrollOffset;
+    }
+    const paste = "一二三\n\nabcdefghi\n";
+    check(paste, 4);
+    check(paste + "xy", 4);
+    check(paste + "xy\n", 4);
+    check(paste + "xy", 4);
+    check("一二三\n\na\nbcdefghixy", 4);
+    check("一二三\n\na\nbcdefghixy", 6);
+    check("", 6);
   });
 });
