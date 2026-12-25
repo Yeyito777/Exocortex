@@ -4,7 +4,6 @@ export const OPENAI_API_BASE_URL = (process.env.OPENAI_API_BASE_URL?.trim() || "
 export const OPENAI_API_RESPONSES_URL = `${OPENAI_API_BASE_URL}/responses`;
 export const OPENAI_API_MODELS_URL = `${OPENAI_API_BASE_URL}/models`;
 export const OPENAI_API_TRANSCRIPTIONS_URL = `${OPENAI_API_BASE_URL}/audio/transcriptions`;
-export const OPENAI_API_IMAGE_EDITS_URL = `${OPENAI_API_BASE_URL}/images/edits`;
 export const OPENAI_API_IMAGE_GENERATIONS_URL = `${OPENAI_API_BASE_URL}/images/generations`;
 export const OPENAI_AUTH_ISSUER = "https://auth.openai.com";
 

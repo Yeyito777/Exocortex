@@ -7,7 +7,6 @@ import { openAIApiKeyAccountKey } from "./api-key";
 import { apiKeyCredit, estimateApiKeyRequestCostUsd, recordApiKeyUsage, resetApiKeyUsageForTest, setApiKeyUsageRecordedListener } from "./api-key-usage";
 import {
   OPENAI_API_IMAGE_GENERATIONS_URL,
-  OPENAI_API_IMAGE_EDITS_URL,
   OPENAI_API_MODELS_URL,
   OPENAI_API_TRANSCRIPTIONS_URL,
   OPENAI_TRANSCRIBE_URL,
@@ -124,21 +123,6 @@ describe("transcription on an API key", () => {
 });
 
 describe("image generation on an API key", () => {
-  test("uses multipart edits for references and rejects remote image URLs", async () => {
-    mockFetch(async ({ url, init }) => {
-      expect(url).toBe(OPENAI_API_IMAGE_EDITS_URL);
-      const body = init?.body as FormData;
-      expect(body.get("prompt")).toBe("study");
-      const files = body.getAll("image[]") as File[];
-      expect(files.map(f => f.type)).toEqual(["image/png", "image/jpeg"]);
-      expect(await Promise.all(files.map(f => f.text()))).toEqual(["a", "b"]);
-      return Response.json({ data: [{ b64_json: "eA==" }] });
-    });
-    await loginWithKey();
-    await expect(generateImage("study", { references: ["https://example.org/a.png"] })).rejects.toThrow("Expected PNG");
-    await generateImage("study", { references: ["data:image/png;base64,YQ==", "data:image/jpeg;base64,Yg=="] });
-  });
-
   test("uses the best GPT Image model the key lists, and moves on when the organization cannot use one", async () => {
     const bodies: Array<Record<string, unknown>> = [];
     mockFetch(async ({ url, init }) => {

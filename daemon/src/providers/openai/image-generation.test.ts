@@ -34,18 +34,6 @@ describe("daemon image generation", () => {
     expect(JSON.parse(String(request!.init.body)).input[0].content[0].text).toBe("a red square");
   });
 
-  test("includes references in the same order as the user's prompt", async () => {
-    const references = ["data:image/png;base64,YQ==", "data:image/jpeg;base64,Yg=="];
-    const fetchImpl = (async (_url: string, init: RequestInit) => {
-      expect(JSON.parse(String(init.body)).input[0].content).toEqual([
-        { type: "input_text", text: "combine" },
-        ...references.map(image_url => ({ type: "input_image", image_url })),
-      ]);
-      return sse([{ type: "response.output_item.done", item: { type: "image_generation_call", result: "eA==" } }]);
-    }) as unknown as typeof fetch;
-    await generateImageWithSession({ accessToken: "t", accountId: null }, "combine", { references, fetchImpl });
-  });
-
   test("falls back to the completed response's output", async () => {
     const fetchImpl = (async () => sse([
       { type: "response.completed", response: { output: [{ type: "image_generation_call", result: "eA==" }] } },

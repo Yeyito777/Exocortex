@@ -1398,8 +1398,6 @@ export interface GenerateImageCommand {
   reqId?: string;
   /** Exact UTF-8 prompt. */
   prompt: string;
-  /** Ordered local reference images encoded as data URLs. */
-  references?: string[];
 }
 
 /** OpenAI OAuth flow selected by the user. Browser remains the default. */
