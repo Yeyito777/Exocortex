@@ -120,6 +120,8 @@ export class ProviderProxyManager {
   private gemini: ProviderProxyInfo | null = null;
   private geminiRevision = 0;
   private readonly proxies = new Map<ProxyableProviderId, string>();
+  /** Each pending switch owns its link until it fails, commits or is superseded. */
+  private readonly pending = new Map<ProxyableProviderId, { alias: string }>();
   private readonly links = new Map<string, ProviderProxyLink>();
   private readonly retiring = new Map<string, ReturnType<typeof setInterval>>();
   private readonly forwarder: ProviderProxyForwarder;
@@ -207,6 +209,7 @@ export class ProviderProxyManager {
     for (const provider of this.proxies.keys()) setProviderProxyRoute(provider, null);
     for (const timer of this.retiring.values()) clearInterval(timer);
     this.retiring.clear();
+    this.pending.clear();
     for (const link of this.links.values()) link.close("The daemon is shutting down.");
     this.links.clear();
     this.forwarder.stop();
@@ -307,31 +310,31 @@ export class ProviderProxyManager {
     const label = PROVIDER_LABELS[provider];
     const previous = this.proxies.get(provider);
 
-    const existed = this.links.has(alias);
-    const link = this.ensureLink(alias, provider);
-    const forget = () => {
-      if (!existed && !this.isAliasUsed(alias)) {
-        link.close();
-        this.links.delete(alias);
-        this.notify();
-      }
+    const change = { alias };
+    this.setPending(provider, change);
+    const link = this.ensureLink(alias);
+    const checkCurrent = () => {
+      if (this.pending.get(provider) !== change) throw new Error(`${label} proxy change superseded.`);
     };
     let status: ProviderProxyRemoteStatus;
     try {
       await link.waitReady(SET_TIMEOUT_MS);
+      checkCurrent();
       status = await link.status(provider);
+      checkCurrent();
+      if (!status.loggedIn) {
+        throw new Error(`${alias} cannot serve ${label}: ${status.error ?? "it is not logged in."}`);
+      }
+      this.forwarder.start();
+      this.updateConfig((config) => saveProviderProxy(config, provider, alias));
+      this.proxies.set(provider, alias);
     } catch (error) {
-      forget();
-      throw error instanceof Error ? error : new Error(String(error));
+      // Superseding the switch may itself have closed a now-unused link.
+      checkCurrent();
+      throw error;
+    } finally {
+      if (this.pending.get(provider) === change) this.setPending(provider, null);
     }
-    if (!status.loggedIn) {
-      forget();
-      throw new Error(`${alias} cannot serve ${label}: ${status.error ?? "it is not logged in."}`);
-    }
-
-    this.forwarder.start();
-    this.updateConfig((config) => saveProviderProxy(config, provider, alias));
-    this.proxies.set(provider, alias);
     this.applyRoute(provider);
     setProxiedUsage(provider, status.usage);
     if (provider === "anthropic") link.watchAccounts();
@@ -359,6 +362,8 @@ export class ProviderProxyManager {
       this.geminiRevision++;
       this.gemini = null;
       setGeminiProxy(null);
+    } else {
+      this.setPending(provider, null);
     }
     if (!alias) return `${label} is not proxied.`;
     if (provider !== "gemini") {
@@ -455,7 +460,16 @@ export class ProviderProxyManager {
     setProviderProxyRoute(provider, { provider, alias, baseUrl: this.forwarder.baseUrl(provider), token: this.forwarder.secret });
   }
 
-  private ensureLink(alias: string, pending?: ProxyableProviderId): ProviderProxyLink {
+  private setPending(provider: ProxyableProviderId, change: { alias: string } | null): void {
+    const previous = this.pending.get(provider);
+    if (change) this.pending.set(provider, change);
+    else this.pending.delete(provider);
+    if (!previous || previous.alias === change?.alias || previous.alias === this.proxies.get(provider)) return;
+    if (provider === "anthropic") this.links.get(previous.alias)?.watchAccounts(false);
+    this.retireIfUnused(previous.alias);
+  }
+
+  private ensureLink(alias: string): ProviderProxyLink {
     const retiring = this.retiring.get(alias);
     if (retiring) {
       clearInterval(retiring);
@@ -466,7 +480,10 @@ export class ProviderProxyManager {
     link = new ProviderProxyLink(alias, {
       providers: () => {
         const providers = [...this.proxies].filter(([, value]) => value === alias).map(([provider]) => provider);
-        return pending && !providers.includes(pending) ? [...providers, pending] : providers;
+        for (const [provider, change] of this.pending) {
+          if (change.alias === alias && !providers.includes(provider)) providers.push(provider);
+        }
+        return providers;
       },
       onAccounts: () => {
         if (this.proxies.get("anthropic") === alias) this.listeners.onAccountsChange?.();
@@ -490,7 +507,7 @@ export class ProviderProxyManager {
   }
 
   private isAliasUsed(alias: string): boolean {
-    return [...this.proxies.values()].includes(alias);
+    return [...this.proxies.values()].includes(alias) || [...this.pending.values()].some(change => change.alias === alias);
   }
 
   /** Close a link no provider uses once its in-flight streams end, so toggling does not cut a running turn. */

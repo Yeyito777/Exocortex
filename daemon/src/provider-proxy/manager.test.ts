@@ -120,6 +120,51 @@ describe("/proxy manager", () => {
     expect(manager.off("openai")).toBe("OpenAI is not proxied.");
   });
 
+  test("off supersedes an in-flight switch and keeps the route disabled", async () => {
+    const { manager, store } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn);
+    await manager.set("openai", "old");
+    const pending = manager.set("openai", "next");
+    manager.off("openai");
+    await expect(pending).rejects.toThrow("superseded");
+    expect(manager.aliasFor("openai")).toBeNull();
+    expect(store.config.providers).toBeUndefined();
+    expect(manager.linkForAlias("next")).toBeNull();
+  });
+
+  test("a slow probe cannot overwrite a later switch", async () => {
+    const slow = Promise.withResolvers<void>();
+    const first = fakeSsh({ deps: { auth: stubAuth({ status: async () => { await slow.promise; return loggedIn; } }) } });
+    const second = fakeSsh({ deps: { auth: stubAuth() } });
+    const { manager, store } = makeManager(alias => alias === "old" ? first.spawn() : second.spawn());
+    const pending = expect(manager.set("anthropic", "old")).rejects.toThrow("superseded");
+    await manager.set("anthropic", "next");
+    slow.resolve();
+    await pending;
+    expect(store.config.providers).toEqual({ anthropic: { proxy: { ssh: "next" } } });
+    expect(manager.linkForAlias("old")).toBeNull();
+  });
+
+  test("one failed probe leaves another provider checking the same alias connected", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ status: async provider => ({ ...loggedIn, loggedIn: provider === "openai" }) }) } });
+    const { manager } = makeManager(ssh.spawn);
+    const [claude, openai] = await Promise.allSettled([manager.set("anthropic", "box"), manager.set("openai", "box")]);
+    expect(claude.status).toBe("rejected");
+    expect(openai.status).toBe("fulfilled");
+    expect(manager.linkFor("openai")?.state).toBe("connected");
+  });
+
+  test("a shared link reconnects only for providers still using it", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("anthropic", "box");
+    await manager.set("openai", "box");
+    manager.off("anthropic");
+    ssh.spawned[0].kill();
+    await manager.ready("openai");
+    expect(ssh.spawned[1].commands.find(command => command.type === "provider_proxy_hello")?.providers).toEqual(["openai"]);
+    expect(ssh.spawned[1].commands.some(command => command.type === "provider_proxy_accounts")).toBe(false);
+  });
+
   test("a saved proxy is routed at start, before its link is up, so it never falls back to the direct API", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const config: ExocortexConfig = { providers: { openai: { proxy: { ssh: "whale" } } as never, anthropic: { proxy: { ssh: "bad alias!" } } as never } };
