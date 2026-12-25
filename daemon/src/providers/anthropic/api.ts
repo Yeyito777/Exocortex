@@ -26,7 +26,7 @@ import { claudeCodeSafetyHooks } from "./safety-hooks";
 import { claudeCodeSandboxSettings } from "../../app-sandbox";
 import { ensureAppSandboxTempDir } from "../../app-workspaces";
 import { claudeSdks, loadClaudeSdks } from "./sdk";
-import { classifyNetworkFailure, ContextWindowProviderError } from "../errors";
+import { classifyNetworkFailure, ContextWindowProviderError, isNonRetryableProviderError } from "../errors";
 import { getMaxContext } from "../registry";
 import { estimateContextTokens, exceedsReplayCeiling } from "../../context-compaction";
 import { createAbortError, isAbortLikeError } from "../../abort";
@@ -586,7 +586,8 @@ async function runStreamMessage(
     // strand the conversation: replay the whole history into a new session.
     // A network failure is not that: the same session resumes once the network is back.
     if (!startPlan.resume || signal?.aborted || isAbortLikeError(error) || dispatched || hasTurnProgress(state)) throw error;
-    if (classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof AuthError || error instanceof ClaudeSubscriptionBlockedError) throw error;
+    if (isNonRetryableProviderError(error) || classifyNetworkFailure(error) || isUsageLimitError(error)) throw error;
+    if (error instanceof AuthError || error instanceof ClaudeSubscriptionBlockedError) throw error;
     if (apiCredit && classifyApiCreditError(error)) throw error;
     try { messages = await options.wholeHistory?.(messages) ?? messages; }
     catch (loadError) {

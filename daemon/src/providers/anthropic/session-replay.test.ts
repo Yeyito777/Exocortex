@@ -44,6 +44,8 @@ beforeEach(() => {
   route = { account: "main", apiCredit: null, reason: "new", detail: "test" };
   spyOn(pool, "routeClaudeTurn").mockImplementation(async () => route);
   spyOn(pool, "multipleClaudeAccounts").mockReturnValue(false);
+  spyOn(pool, "apiCreditSwitchNotice").mockReturnValue(null);
+  spyOn(pool, "fableFallbackNotice").mockReturnValue(null);
   spyOn(pool, "touchConversationAccount").mockImplementation(() => {});
   spyOn(pool, "noteAccountAuthFailure").mockReturnValue(false);
   spyOn(auth, "requireSubscriptionAuth").mockResolvedValue({ loggedIn: true });
@@ -149,4 +151,61 @@ test("an abort while choosing the route does not open a session", async () => {
   });
   await expect(resume({ signal: controller.signal })).rejects.toMatchObject({ name: "AbortError" });
   expect(starts).toHaveLength(0);
+});
+
+// The suggestion to try another session is advice for the user. It does not
+// mean the session file was lost or that we should send the same prompt again.
+const refusal = "API Error: Opus 5.6's safeguards flagged this message. Try rephrasing the request in a new session or change your model.";
+for (const echo of [false, true]) {
+  test(`a safeguard refusal is terminal (assistant error echo: ${echo})`, async () => {
+    const assistant = { type: "assistant", error: "invalid_request", message: { content: [{ type: "text", text: refusal }] } };
+    replies = [[...(echo ? [assistant] : []), failure(refusal)], ok];
+    const load = mock(async () => messages);
+    await expect(resume({ wholeHistory: load })).rejects.toMatchObject({
+      name: "NonRetryableProviderError", message: "Claude Code: " + refusal,
+    });
+    expect(load).not.toHaveBeenCalled();
+    expect(starts).toHaveLength(1);
+  });
+}
+
+for (const routed of [false, true]) {
+  test(`a ${routed ? "routed" : "user-selected"} model change forks the last point, then replays a missing session once`, async () => {
+    replies = [ok, [failure("No conversation found with session ID: 123401ab-1278-4444-8222-123456789abc")], ok, ok];
+    const fable = "claude-fable-5-2" as ModelId;
+    const first = await streamMessage([{ role: "user", content: "previous request" }], fable, callbacks, options);
+    const history: ApiMessage[] = [
+      { role: "assistant", content: first.text, providerData: first.assistantProviderData },
+      { role: "user", content: "follow-up" },
+    ];
+    const load = mock(async (tail: ApiMessage[]): Promise<ApiMessage[]> => [{ role: "user", content: "early history" }, ...tail]);
+    if (routed) route.fableFallback = { reason: "allowance", resetAt: null };
+    const model = routed ? fable : "claude-sonnet-5-6" as ModelId;
+    const selected = routed ? "claude-opus-5-6" : model;
+    const second = await streamMessage(history, model, callbacks, { ...options, wholeHistory: load });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(starts).toHaveLength(3);
+    expect(starts[1]).toMatchObject({ model: selected, resume: "fork-1", at: "answer" });
+    expect(JSON.stringify(starts[1].prompts)).not.toContain("early history");
+    expect(starts[2].model).toBe(selected);
+    expect(starts[2].resume).toBeUndefined();
+    expect(JSON.stringify(starts[2].prompts)).toContain("early history");
+    expect(second.assistantProviderData?.anthropic?.sessionId).toBe("fork-3");
+    history.push({ role: "assistant", content: second.text, providerData: second.assistantProviderData }, { role: "user", content: "next" });
+    await streamMessage(history, model, callbacks, options);
+    expect(starts).toHaveLength(3);
+    expect(starts[2].prompts).toHaveLength(2);
+  });
+}
+
+test("a failure on the fresh attempt ends recovery", async () => {
+  replies = [[failure("No conversation found")], [failure("No message found")], ok];
+  await expect(resume()).rejects.toThrow("No message found");
+  expect(starts).toHaveLength(2);
+});
+
+test("a connection failure is left for network recovery", async () => {
+  replies = [[new Error("ECONNRESET")], ok];
+  await expect(resume()).rejects.toThrow("ECONNRESET");
+  expect(starts).toHaveLength(1);
 });

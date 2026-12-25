@@ -19,7 +19,7 @@ import type { ApiContentBlock, ApiMessage } from "../../messages";
 import { claudeCodeResultText, exocortexToolName, summarizeClaudeCodeTool } from "../../tools/claude-code";
 import { resolveToolCallPresentationFromCache } from "../../helper-tool-manifest";
 import { chronoCallPresentation } from "../../tools/chrono";
-import { AuthError } from "../errors";
+import { AuthError, NonRetryableProviderError } from "../errors";
 import { isUsageLimitError } from "../../usage-limit-wait";
 import { ApiCreditExhaustedError, isApiCreditRefusalText } from "./api-credits";
 import type { AccountedTokenCost, ContentBlock, ProviderRound, StreamCallbacks, StreamResult } from "../types";
@@ -658,6 +658,9 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
   const { apiCredit } = state;
   const errors = Array.isArray(message.errors) ? message.errors.filter((e): e is string => typeof e === "string") : [];
   const text = errors.join("\n") || str(message.result) || `Claude Code ended with ${str(message.subtype) ?? "an error"}`;
+  // Advice to rephrase in a new session or change models is for the user.
+  // The same request must not be retried as a failed session fork.
+  if (/\bsafeguards flagged this message\b/i.test(text)) return new NonRetryableProviderError(`Claude Code: ${text}`);
   // Out of Fable allowance: by what came before the result, or by its text alone.
   if (state.fableTurn && !state.planLimited && (state.fableLimit || FABLE_LIMIT_TEXT.test(text))) {
     if (!state.fableLimit) logFableLimit("a result's error text", { subtype: message.subtype, result: message.result, errors: message.errors });
@@ -672,7 +675,7 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
     const said = text || state.subscriptionBlock?.text || "";
     return new ClaudeSubscriptionBlockedError(`Claude Code: ${said}`, state.subscriptionBlock?.kind ?? null);
   }
-  if (/auth|login|401|oauth|credential/i.test(text)) {
+  if (/auth|login|\b401\b|oauth|credential/i.test(text)) {
     return new AuthError(`${text} Run \`claude auth login\` and try again.`);
   }
   return new Error(`Claude Code: ${text}`);
