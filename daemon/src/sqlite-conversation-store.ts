@@ -2420,7 +2420,7 @@ export class SqliteConversationStore implements ConversationRepository {
   /** The generation of a conversation's stored row. */
   storedGeneration(id: string): number | null { return this.row(id, true)?.storage_generation ?? null; }
 
-  /** Set columns of a conversation's row. `base` as for applyChatWrite, but a stale one only makes the next save fail. */
+  /** An older base still permits a targeted patch, but not a later save over someone else's changes. */
   updateChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): boolean {
     return this.applyChatColumns(id, fields, base) !== null;
   }
@@ -2432,6 +2432,11 @@ export class SqliteConversationStore implements ConversationRepository {
     const generation = this.db.transaction(() => {
       const row = this.row(id);
       if (!row) return null;
+      // A base ahead of storage depends on a refused save. Advancing the row
+      // here would make the retry stale; it already includes these columns.
+      if (base?.generation != null && base.generation > row.storage_generation) {
+        throw new Error(`Stale conversation generation for ${id}: loaded=${base.generation}, current=${row.storage_generation}`);
+      }
       const current = base !== null && this.staleReason(row, base) === null;
       this.db.query(`UPDATE conversations SET ${entries.map(([key]) => `${key}=?`).join(",")}, storage_generation=storage_generation+1 WHERE id=? AND deleted_at IS NULL`)
         .run(...entries.map(([, value]) => typeof value === "boolean" ? Number(value) : value!), id);
