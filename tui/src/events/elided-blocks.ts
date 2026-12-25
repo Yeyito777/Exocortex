@@ -189,6 +189,9 @@ export function finishAllMessagesSwitch(state: RenderState): void {
     state.showToolOutput = false;
     if (unfolded) restoreHistoryAboveView(state);
   });
+  // A deferred switch finishes after the key handler checked the old
+  // viewport. Chat may hide every turn that filled it.
+  state.historyFillAwaitsLayout = state.historyHasOlder;
   if (unfolded) saveTurnWorkPreference(false);
   saveAllMessagesPreference(shown);
 }

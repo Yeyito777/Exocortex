@@ -3,6 +3,7 @@ import { handleFocusedKey } from "../focus";
 import { handleEvent } from "../events";
 import { jumpToSearchMatch } from "../search";
 import { render } from "../render";
+import { olderHistoryDue, olderHistoryDueAfterLayout } from "../historypagination";
 import { getViewStart } from "../chatscroll";
 import { buildMessageLines } from "../conversation";
 import { layOutFoldedWork } from "../testhelpers/foldedwork";
@@ -583,6 +584,31 @@ describe("laying out work below a scrolled-up reader", () => {
       render(state);
       expect(state.historyLines.length).toBeGreaterThan(rows.length + 40);
       expect(topRow(state)).toBe(top!);
+    });
+
+    test("deferred Ctrl+O back to a short Chat requests older history after the switch", () => {
+      const state = chatFromTheTop();
+      state.messages = state.messages.slice(1, -1).map((message, i) => message.role === "assistant"
+        ? { ...message, metadata: { startedAt: i, endedAt: i + 1, model: state.model, tokens: 0, ownerReply: false } }
+        : { ...message });
+      state.messages.push({ role: "user", text: "latest prompt", metadata: null });
+      state.historyHasOlder = true;
+      state.historyStartIndex = 100;
+      state.historyStartUserIndex = 50;
+      state.historyTotalEntries = 100 + state.messages.length;
+      state.showAllMessages = true;
+      state.scrollOffset = 1;
+      render(state);
+      press(state);
+      // The key handler checks against the old, full Messages layout.
+      expect(state.preparingLayout).toBe(true);
+      expect(olderHistoryDue(state)).toBe(false);
+      layOutFoldedWork(state);
+      render(state);
+      expect(state.showAllMessages).toBe(false);
+      expect(state.layout.totalLines).toBeLessThan(state.layout.messageAreaHeight);
+      expect(olderHistoryDueAfterLayout(state)).toBe(true);
+      expect(olderHistoryDueAfterLayout(state)).toBe(false);
     });
 
     test("back to a view shown before is at once", () => {
