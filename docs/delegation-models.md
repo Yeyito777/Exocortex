@@ -213,8 +213,8 @@ whole daemon at any depth. Finished subagents stop counting.
   `daemon/src/folder-agents.ts`): a stored model-visible notice of kind
   `folder_agents` just before the message, whose `metadata.folderAgents` is
   the set it left the model with, repeated in full after a compaction. Every
-  provider gets it as text before the message. Clients fold it like an
-  informational notice; the TUI's `Ctrl+I`/`Ctrl+Shift+I` show it as an automated
+  provider gets it as text before the message. The chat view leaves
+  it out; `Ctrl+O`, `Ctrl+I` and `Ctrl+Shift+I` show it as an automated
   bubble labelled `⚙ Agents in this folder`. The exo hint asks agents to
   coordinate with them before shared-state actions; subagents may message
   them too (see Ownership).

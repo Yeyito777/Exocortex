@@ -74,7 +74,7 @@ import { applyUserGoalAction, setGoal as setConversationGoal } from "./goals";
 import { scheduleGoalTimeLimit } from "./goal-time-limit";
 import { createExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { attachClientHost, clientExecAlive, noteUserWroteFrom, settleClientExec } from "./client-hosts";
-import { pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
+import { announceTurnNotices, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
 import { ProviderProxyManager, setActiveProviderProxyManager } from "./provider-proxy/manager";
 import { ProviderProxyEndpoint } from "./provider-proxy/endpoint";
 import { remoteAccountsSource } from "./provider-proxy/remote-accounts";
@@ -2782,14 +2782,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Its first message is told about the client machines (and which one
         // it was written on) and the goal (set just below) like any other.
         if (initialMessage) noteUserWroteFrom(client, id);
-        const notices = initialMessage ? pendingTurnNotices({
+        const notices = initialMessage ? turnNoticeMessages(pendingTurnNotices({
           id,
           provider,
           messages: [],
           subagentPolicy: cmd.subagent ? { parentConversationId: null, allowEdits: false, parentSystemInstructions: "" } : null,
           goal: goalObjective ? { status: "active", objective: goalObjective } : null,
           folderAgents: convStore.currentFolderAgents(id, { folderId }),
-        }) : [];
+        }), model, initialMessage.startedAt) : [];
         if (initialMessage) {
           convStore.createWithInitialUserMessage(
             id,
@@ -2802,7 +2802,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               ? { ...initialMessage, automation: { kind: "exo_send" } }
               : appSpec ? initialMessage : { ...initialMessage, ...ownerChatPrompt(id, { subagentPolicy: null }, initialMessage.text, undefined) },
             folderId,
-            turnNoticeMessages(notices, model, initialMessage.startedAt),
+            notices,
           );
         } else if (appSpec) {
           try {
@@ -2862,6 +2862,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // Subscribe it before starting the turn so it receives the stream as
           // soon as it processes the preceding conversation_created event.
           server.subscribe(client, id);
+          announceTurnNotices(server, id, notices);
           const turn = orchestrateReplayConversation(
             server,
             client,

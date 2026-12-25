@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { isDetachedTurnError } from "../../abort";
 import { getConversationTasks, stopBackgroundTask } from "../../conversation-activity";
@@ -17,6 +20,7 @@ import {
 } from "./session";
 import type { ClaudeRelay } from "./relay-client";
 import type { RelayHello, RelayResumePoint } from "./relay-protocol";
+import { claudeSessionDir } from "./session-reminders";
 import { createClaudeStreamState } from "./stream";
 
 const SESSION = "22222222-2222-2222-2222-222222222222";
@@ -264,6 +268,32 @@ afterEach(() => {
   cancelled.length = 0;
   changed.length = 0;
   failedMoves.length = 0;
+});
+
+test("a reminder in the session file is passed on as the response to it starts, after the round it follows", async () => {
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(tmpdir(), "claude-config-"));
+  try {
+    const dir = claudeSessionDir("/work", "main");
+    mkdirSync(dir, { recursive: true });
+    const remind = (text: string) => appendFileSync(join(dir, `${SESSION}.jsonl`),
+      `${JSON.stringify({ type: "attachment", timestamp: new Date().toISOString(), attachment: { type: "silent_turn_reminder", text } })}\n`);
+    const seen: string[] = [];
+    const { session, runtime } = open();
+    const state = createClaudeStreamState({
+      ...callbacks(), onProviderRound: () => { seen.push("round"); }, onProviderReminder: text => { seen.push(text); },
+    }, "/work", "p1");
+    const turn = session.run(state, [{ type: "text", text: "go" }], undefined, undefined);
+    await tick();
+    runtime().emit(init, callStart, call("a1", "t1", "ls"), output("u1", "t1", "x"));
+    await tick();
+    remind("Say what you're doing.");
+    runtime().emit(callStart, text("a2", "done"), result("p1"));
+    await turn;
+    expect(seen).toEqual(["round", "Say what you're doing."]);
+  } finally {
+    if (configDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = configDir;
+  }
 });
 
 describe("Claude Code processes outliving a turn", () => {

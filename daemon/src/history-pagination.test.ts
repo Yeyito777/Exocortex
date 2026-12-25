@@ -359,15 +359,17 @@ describe("viewport-sized opening windows", () => {
     // An older fragment of the same turn shows nothing once a newer one holds the reply.
     expect(estimateFoldedEntryRows(toolTurn, viewport.cols, true)).toBe(0);
     const notification: DisplayEntry = { type: "user", text: "[notification] Subagent completed\n\nlong\nreport", metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "subagent_completion" } } };
-    // A notification has no row of its own (it leads its turn's work row); a parent conversation's prompt is a bubble.
-    expect(estimateFoldedEntryRows(notification, viewport.cols, false)).toBe(0);
+    // A notification shows its first lines; a parent conversation's prompt all of it.
+    expect(estimateFoldedEntryRows(notification, viewport.cols, false)).toBe(5);
+    expect(estimateFoldedEntryRows({ ...notification, text: "line\n".repeat(50) }, viewport.cols, false)).toBe(5);
+    expect(estimateFoldedEntryRows({ type: "system", text: "The user's machine mac is connected.", metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, system: true, kind: "client_host" } }, viewport.cols, false)).toBe(2);
     const delegation: DisplayEntry = { ...notification, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send" } } };
     expect(estimateFoldedEntryRows(delegation, viewport.cols, false)).toBe(estimateEntryRows(delegation, viewport.cols));
-    // A top-level conversation folds its own subagents' messages away; another sender's still reads as a prompt.
+    // A top-level conversation shows the start of its own subagents' messages; another sender's still reads as a prompt.
     const fromChild: DisplayEntry = { ...notification, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "child" } } };
     const fromOther: DisplayEntry = { ...notification, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "other" } } };
     const isOwnSubagent = (id: string) => id === "child";
-    expect(estimateFoldedEntryRows(fromChild, viewport.cols, false, isOwnSubagent)).toBe(0);
+    expect(estimateFoldedEntryRows({ ...fromChild, text: "line\n".repeat(50) }, viewport.cols, false, isOwnSubagent)).toBe(5);
     expect(estimateFoldedEntryRows(fromOther, viewport.cols, false, isOwnSubagent)).toBe(estimateEntryRows(fromOther, viewport.cols));
     expect(estimateFoldedEntryRows(fromChild, viewport.cols, false)).toBe(estimateEntryRows(fromChild, viewport.cols));
     const silent: DisplayEntry = { ...toolTurn, blocks: toolTurn.blocks.slice(0, -1) };
@@ -510,7 +512,7 @@ describe("viewport-sized opening windows", () => {
     const body = "Timeline feed done.";
     const headed: DisplayEntry = { type: "user", text: `[message from exo:child (Timeline), your subagent; woken by: feed]\n\n${body}`, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "child" } } };
     const plain: DisplayEntry = { type: "user", text: body, metadata: { startedAt: 1, endedAt: 1, model: "m", tokens: 0, automation: { kind: "exo_send", sourceId: "child" } } };
-    expect(estimateFoldedEntryRows(plain, 100, false, own)).toBe(0);
+    expect(estimateFoldedEntryRows(plain, 100, false, own)).toBe(2);
     expect(estimateFoldedEntryRows(headed, 100, false, own)).toBe(estimateBlockRows({ type: "text", text: body }, 100) + 1);
     // In the chat it stays out.
     expect(estimateChatEntryRows(headed, 100, false, false)).toBe(0);
@@ -701,10 +703,10 @@ describe("folded-work elision", () => {
     expect(lastCall(chat.entries[3])).toMatchObject({ elided: { entry: 3, block: 7 } });
   });
 
-  test("a conversation that delegates opens folded in one window: its subagents' messages and finished calls cost nothing", () => {
+  test("a conversation that delegates opens folded with the start of its subagents' messages; its finished calls cost nothing", () => {
     // A top-level conversation whose turns are split by its subagents' messages
     // (1793172749114-og7m06): each fragment ends on a big apply_patch and shows
-    // nothing folded; only the owner's prompt and the final reply have rows.
+    // nothing folded; the messages count only the few lines shown of them.
     const patch = "*** Begin Patch\n".padEnd(20_000, "+ line\n");
     const fragment = (n: number): DisplayEntry => ({ type: "ai", metadata: null, blocks: [
       { type: "tool_call", toolCallId: `read-${n}`, toolName: "exec_command", input: { cmd: "cat x" }, summary: "cat x" },
@@ -722,7 +724,8 @@ describe("folded-work elision", () => {
     const before = pageDisplayHistory(entries, 100, undefined, { byteBudget: 128 * 1024, viewport, elideFoldedWork: true, turnRunning: true });
     expect(before.hasOlder).toBe(true);
     const after = pageDisplayHistory(entries, 100, undefined, { byteBudget: 128 * 1024, viewport, elideFoldedWork: true, isOwnSubagent });
-    expect(after).toMatchObject({ startIndex: 0, hasOlder: false });
+    // 60 rows hold the reply and about 11 messages of 4 lines and a gap, not 5 of 11 rows.
+    expect(after.entries.filter(entry => entry.type === "user").length).toBeGreaterThan(before.entries.filter(entry => entry.type === "user").length);
     expect(JSON.stringify(after.entries).length).toBeLessThan(128 * 1024);
   });
 

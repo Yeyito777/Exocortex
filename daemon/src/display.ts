@@ -8,7 +8,7 @@ import { splitOwnerMessageId } from "@exocortex/shared/messages";
  * reach into the tool layer.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, isLegacyAgentMessage, SENT_MESSAGE_KIND, FOLDER_AGENTS_NOTICE_KIND, MODEL_ONLY_NOTICE_KINDS, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, combineMessageMetadata, type Block, type MessageMetadata, type ImageAttachment } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, isLegacyAgentMessage, SENT_MESSAGE_KIND, isModelNotice, LEGACY_CALL_STATUS_KIND, PROVIDER_NOTICE_KIND, combineMessageMetadata, type Block, type MessageMetadata, type ImageAttachment } from "./messages";
 import { isModelVisibleSystemNotice, isToolResultMessage, isReplayHistoryMessage, userMessageUnwindFingerprints, type StoredMessage, type ApiContentBlock } from "./messages";
 import type { ProviderId, ModelId, EffortLevel } from "./messages";
 import type { DisplayEntry, ToolOutputInfo } from "@exocortex/shared/protocol";
@@ -101,7 +101,6 @@ export function countDisplayEntries(messages: readonly StoredMessage[]): number 
     } else {
       open = null;
       if (msg.role === "system_instructions") continue;
-      if (isModelVisibleSystemNotice(msg) && MODEL_ONLY_NOTICE_KINDS.includes(msg.metadata?.kind ?? "")) continue;
       count++;
     }
   }
@@ -205,23 +204,22 @@ export function buildDisplayData(
     }
     if (isModelVisibleSystemNotice(msg)) {
       flushAI();
-      if (MODEL_ONLY_NOTICE_KINDS.includes(msg.metadata?.kind ?? "")) continue;
       const text = typeof msg.content === "string"
         ? msg.content
         : msg.content
             .filter((c) => c.type === "text")
             .map((c) => (c as { type: "text"; text: string }).text)
             .join("\n") || JSON.stringify(msg.content);
-      // The folder agents notice is shown only under Ctrl+I; clients fold it by its kind.
-      const folderAgents = msg.metadata?.kind === FOLDER_AGENTS_NOTICE_KIND;
+      // What only the model was told: clients leave it out of the chat by its kind.
+      const told = isModelNotice(msg.metadata);
       entries.push({
         type: "system",
         text,
-        ...(folderAgents ? { color: "muted" } : {}),
+        ...(told ? { color: "muted" } : {}),
         // Ordinary model-visible notices historically had no display metadata.
         // Preserve that projection while exposing the automation tag when one
         // is present so clients can distinguish externally generated notices.
-        ...(msg.metadata?.automation || folderAgents ? { metadata: msg.metadata } : {}),
+        ...(msg.metadata?.automation || told ? { metadata: msg.metadata } : {}),
       });
       continue;
     }

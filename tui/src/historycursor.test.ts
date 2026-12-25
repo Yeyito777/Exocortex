@@ -281,8 +281,7 @@ describe("history brace navigation", () => {
     const automatedBound = boundFor(automated);
     const secondHumanBound = boundFor(secondHuman);
     expect(firstHumanBound).toBeDefined();
-    // The notification has no row of its own: it leads its turn's work row.
-    expect(automatedBound).toBeUndefined();
+    expect(automatedBound).toBeDefined();
     expect(secondHumanBound).toBeDefined();
 
     state.historyCursor = { row: firstHumanBound!.contentStart, col: 0 };

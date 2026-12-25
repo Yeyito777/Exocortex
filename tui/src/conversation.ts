@@ -6,7 +6,7 @@
  * in blockrenderer.ts.
  */
 
-import { CONTEXT_COMPACTION_FINISHED_KIND, FOLDER_AGENTS_NOTICE_KIND, combineMessageMetadata, exoMessageOf, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, combineMessageMetadata, exoMessageOf, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
   historyImageLimits,
@@ -42,7 +42,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, modelNoticeProvenance, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -137,9 +137,6 @@ function relayProvenance(text: string, source: string): string {
   const parts = chat && kind && !/\bDM$/.test(kind) ? [app, chat] : [app, kind, ...rest];
   return `via ${parts.filter(Boolean).join(" | ")}`;
 }
-
-/** The line under a folder agents notice shown in full (Ctrl+I). */
-const FOLDER_AGENTS_PROVENANCE = "⚙ Agents in this folder";
 
 function automationProvenance(automation: UserMessageAutomation | undefined): string | null {
   return automation ? `⚙ ${automationLabel(automation)}` : null;
@@ -1660,9 +1657,9 @@ export function buildMessageLines(
       if (userMessageNeedsTopMargin(messages, messageIndex) && !followsBubble() && !joinsPrev(messageIndex)) pushLine("", msg, "user_margin_top");
       // The owner's own Discord/WhatsApp message reads as theirs: their words in their bubble.
       // Only the owner's words get that background; a parent conversation's prompt and a
-      // notification shown in full (Ctrl+I) are automated, with why they are there below.
+      // notification are automated, with why they are there below.
       const relay = ownerRelay(msg);
-      const text = relay ? relayBubbleText(relay.text) : messagePlan?.kind === "from" && messagePlan.text !== undefined ? messagePlan.text : msg.text;
+      const text = relay ? relayBubbleText(relay.text) : (messagePlan?.kind === "from" || messagePlan?.kind === "notification") && messagePlan.text !== undefined ? messagePlan.text : msg.text;
       const from = messagePlan?.kind === "from" ? messagePlan.label
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
@@ -1748,14 +1745,14 @@ export function buildMessageLines(
         pushLine(metadataLines[i], msg, "assistant_metadata", i);
       }
       pushMessageBound(msg.role, start, contentStart, contentEnd);
-    } else if (msg.role === "system" && msg.metadata?.kind === FOLDER_AGENTS_NOTICE_KIND) {
-      // The agents working in this folder, as told to the model: folded away
-      // (an informational notice), and under Ctrl+I an automated bubble, never the user's.
+    } else if (msg.role === "system" && isModelNotice(msg.metadata)) {
+      // What only the model was told: an automated bubble, its start in the messages view.
       if (userMessageNeedsTopMargin(messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
       const contentStart = lines.length;
-      pushBlock(msg, "system_message", renderUserMessageCached(msg, msg.text, availableWidth, undefined, theme.automatedUserBg, bubbleSide));
+      const text = messagePlan?.kind === "model_notice" ? messagePlan.text : msg.text;
+      pushBlock(msg, "system_message", renderUserMessageCached(msg, text, availableWidth, undefined, theme.automatedUserBg, bubbleSide));
       const contentEnd = lines.length;
-      pushLine(edgeProvenanceLabel(FOLDER_AGENTS_PROVENANCE, availableWidth, bubbleSide), msg, "automation_label");
+      pushLine(edgeProvenanceLabel(modelNoticeProvenance(msg.metadata)!, availableWidth, bubbleSide), msg, "automation_label");
       if (bubbleSide === "left") for (let row = contentStart; row < lineAnchors.length; row++) lineAnchors[row]!.bubbleLeft = true;
       pushLine("", msg, "user_margin_bottom");
       pushMessageBound(msg.role, start, contentStart, contentEnd);

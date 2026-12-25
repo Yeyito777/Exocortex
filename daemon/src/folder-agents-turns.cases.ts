@@ -21,11 +21,11 @@ function folder(name: string): string {
   return created.id;
 }
 
-function server() {
+function server(events: object[] = []) {
   return {
     sendTo: () => {},
     broadcast: () => {},
-    sendToSubscribers: () => {},
+    sendToSubscribers: (_convId: string, event: object) => { events.push(event); },
     sendToSubscribersExcept: () => {},
     subscribe: () => {},
     unsubscribe: () => {},
@@ -48,8 +48,8 @@ function recordingStream(requests: ApiMessage[][]): OrchestrationCallbacks {
   return { onHeaders() {}, onComplete() {}, streamMessageFn };
 }
 
-async function send(convId: string, text: string, requests: ApiMessage[][] = []): Promise<void> {
-  const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, text, Date.now(), recordingStream(requests));
+async function send(convId: string, text: string, requests: ApiMessage[][] = [], events: object[] = []): Promise<void> {
+  const outcome = await orchestrateSendMessage(server(events) as never, null, undefined, convId, text, Date.now(), recordingStream(requests));
   expect(outcome.ok).toBe(true);
 }
 
@@ -77,8 +77,9 @@ describe("agents working in the same folder", () => {
     const convId = id("me");
     create(convId, "openai", "gpt-5.6-sol", "Me", undefined, false, project);
     const requests: ApiMessage[][] = [];
+    const events: Array<{ type: string; text?: string; startedAt?: number; metadata?: { kind?: string; startedAt?: number } }> = [];
 
-    await send(convId, "hello", requests);
+    await send(convId, "hello", requests, events);
 
     const expected = `[info] There are other agents working in this project: {${peer}: Peer work}`;
     const stored = loadPersisted(convId)!.messages;
@@ -91,6 +92,12 @@ describe("agents working in the same folder", () => {
     const history = requests[0]!.map(text).map(withoutChatId);
     expect(history.indexOf(expected)).toBeGreaterThanOrEqual(0);
     expect(history.indexOf(expected)).toBeLessThan(history.indexOf("hello"));
+    // Clients viewing the chat get it live, ahead of the message it was told before.
+    const told = events.findIndex(event => event.type === "system_message" && event.text === expected);
+    const prompt = events.findIndex(event => event.type === "user_message");
+    expect(told).toBeGreaterThanOrEqual(0);
+    expect(told).toBeLessThan(prompt);
+    expect(events[told]!.metadata).toMatchObject({ kind: FOLDER_AGENTS_NOTICE_KIND, startedAt: events[prompt]!.startedAt });
     // The display keeps it apart from the user's words: a notice clients fold away.
     const entries = getDisplayData(convId)!.entries;
     expect(entries.filter(entry => entry.type === "user").map(entry => entry.text)).toEqual(["hello"]);

@@ -13,7 +13,7 @@ import {
 } from "../messages";
 import { syncChosenProvider } from "../providerselection";
 import type { Event } from "../protocol";
-import { isLegacyAgentMessage, type ImageAttachment } from "../messages";
+import { isLegacyAgentMessage, isModelNotice, type ImageAttachment, type MessageMetadata } from "../messages";
 import { removeLocalQueueEntry } from "../queue";
 import { confirmDirectSend, keepUnconfirmedSendsLast } from "../sendecho";
 import { formatStreamRetryNotice, pushInlineSystemNotice, shouldReconcileInlineSystemNoticeOnStop } from "./notices";
@@ -425,8 +425,16 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
   // already follows new output when the user is at the bottom.
 }
 
+/** What the model was told before a new message: it sits right above that message, which may be drawn already. */
+function addTurnNotice(text: string, metadata: MessageMetadata, state: RenderState): void {
+  if (state.messages.some(msg => msg.role === "system" && msg.metadata?.kind === metadata.kind && msg.metadata?.startedAt === metadata.startedAt)) return;
+  const prompt = state.messages.findLastIndex(msg => msg.role === "user" && msg.metadata?.startedAt === metadata.startedAt);
+  state.messages.splice(prompt < 0 ? state.messages.length : prompt, 0, { role: "system", text, color: theme.muted, metadata });
+}
+
 export function handleSystemMessage(event: Extract<Event, { type: "system_message" }>, state: RenderState): void {
   // A daemon from before Dec 12 2026 still sends an exo message's copy: the exo call shows it.
   if (isLegacyAgentMessage(event.metadata)) return;
+  if (isModelNotice(event.metadata) && !event.metadata!.reminder) return addTurnNotice(event.text, event.metadata!, state);
   pushInlineSystemNotice(state, event.text, event.color, shouldReconcileInlineSystemNoticeOnStop(event), event.metadata ?? null);
 }

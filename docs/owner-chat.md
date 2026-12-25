@@ -269,8 +269,8 @@ Four depths, each a superset of the one before:
 | View | Shows | Key |
 |---|---|---|
 | **Chat** (default) | his messages, replies to him, sent messages, errors | |
-| **Messages** | + quiet turns' final responses and folded notifications | Ctrl+O toggles Chat ↔ Messages |
-| **Work** | + thinking, tool calls, notifications in full | Ctrl+I toggles |
+| **Messages** | + quiet turns' final responses and what the agent was told: notifications, wakes, its subagents' messages, notices and reminders only the model gets, at most 4 lines and 320 characters of each | Ctrl+O toggles Chat ↔ Messages |
+| **Work** | + thinking, tool calls, automated messages in full | Ctrl+I toggles |
 | **Detail** | + tool output | Ctrl+Shift+I toggles |
 
 - In Chat the sidebar shows a blue ◉ while a conversation streams. A collapsed

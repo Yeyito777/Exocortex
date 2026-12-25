@@ -4,21 +4,36 @@
  * Folded (the default), the history reads like a plain chat: the user's
  * messages and the agent's final replies with their metadata. Everything else
  * leaves no row: a turn's thinking, tool calls and interim text (a reply split
- * by its last tool calls keeps its first part and those calls), notifications
- * (in a top-level conversation, its own subagents' messages too), background
+ * by its last tool calls keeps its first part and those calls), background
  * turns with no reply, and informational notices (an interrupt only once
- * something follows it). Ctrl+O shows all of it and
- * Ctrl+I the detail view, notifications as automated bubbles; nothing opens on
- * its own. The in-progress turn shows only its latest step under a Working row.
+ * something follows it). The chat view leaves out automated input too; the
+ * messages view (Ctrl+O) shows the start of all the agent was told: notifications,
+ * its own subagents' messages and the notices only the model gets
+ * (planAutomation). Ctrl+I shows everything in full; nothing opens on its own. The in-progress turn shows only its latest step under a Working row.
  *
  * planHistory is a cheap pass over block types only. Its per-message signatures
  * let the committed-row cache in conversation.ts rebuild exactly the messages
  * whose plan changed (a turn finishing, a reply arriving), not the whole history.
  */
 
-import { exoMessageOf, isAutomatedUserPrompt, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
+import { CLIENT_HOST_NOTICE_KIND, FOLDER_AGENTS_NOTICE_KIND, GOAL_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND, exoMessageOf, isAutomatedUserPrompt, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerAwaitsReply, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type AIMessage, type Block, type Message, type OwnerReplyMark, type UserMessage, type UserMessageAutomation } from "./messages";
 import { ownerSentAt } from "./chatorder";
 import { sanitizeUntrustedText } from "./terminaltext";
+
+/** What the line under a notice to the model says, by its kind (shared isModelNotice). */
+const MODEL_NOTICE_LABELS: Record<string, string> = {
+  [CLIENT_HOST_NOTICE_KIND]: "Your machines",
+  [REMOTE_HOST_NOTICE_KIND]: "/proxy",
+  [GOAL_NOTICE_KIND]: "Goal",
+  [SUBAGENT_PARENT_NOTICE_KIND]: "New parent",
+  [FOLDER_AGENTS_NOTICE_KIND]: "Agents in this folder",
+};
+
+/** The line under a notice only the model was told; null for any other message. */
+export function modelNoticeProvenance(metadata: Message["metadata"]): string | null {
+  if (!isModelNotice(metadata)) return null;
+  return `⚙ ${metadata!.reminder ? "Claude Code reminder" : MODEL_NOTICE_LABELS[metadata!.kind!]}`;
+}
 
 const AUTOMATION_LABELS: Record<UserMessageAutomation["kind"], string> = {
   external_notification: "Notification",
@@ -146,7 +161,7 @@ interface NotificationMemo {
   metadata: UserMessage["metadata"];
   label: string | null;
   plan: NotificationPlan | null;
-  /** Its plan shown in full (Ctrl+O), kept while its sender's title is. */
+  /** Its plan shown in full, kept while its sender's title is. */
   shown?: NotificationPlan;
   /** The sender its text names (an external notification's channel), once read. */
   textSource?: string | null;
@@ -162,6 +177,16 @@ function notificationMemo(msg: UserMessage): NotificationMemo {
     notificationMemos.set(msg, memo);
   }
   return memo;
+}
+
+/** The line under a notification's bubble. */
+function shownProvenance(msg: UserMessage, memo: NotificationMemo, conversationTitle: ((id: string) => string | null) | undefined): string {
+  const automation = msg.metadata?.automation;
+  // A sender named by the text is read once; a subagent's title can change.
+  const source = automation?.kind === "subagent_completion"
+    ? notificationSource(msg.text, automation, conversationTitle)
+    : memo.textSource !== undefined ? memo.textSource : (memo.textSource = notificationSource(msg.text, automation));
+  return notificationProvenance(memo.label!, source);
 }
 
 export interface AssistantPlan {
@@ -183,20 +208,29 @@ export interface HiddenPlan {
   spacer: boolean;
 }
 
-/** The notification that started the live turn: no row of its own; its label leads the Working row. */
+/** A notification that started a turn: no row of its own. */
 export interface MergedPlan {
   kind: "merged";
 }
 
 /**
- * A notification. Folded it leaves no row (planGutter); shown in full (Ctrl+O,
- * Ctrl+I) it is an automated bubble with `provenance` below it.
+ * A notification: an automated bubble with `provenance` below it, cut to its
+ * start in the messages view. The chat view leaves it out (planGutter).
  */
 export interface NotificationPlan {
   kind: "notification";
   label: string;
-  /** The line under its bubble, e.g. `⚙ Subagent completion · from <title>`; set when shown in full. */
+  /** The line under its bubble, e.g. `⚙ Subagent completion · from <title>`; set when shown. */
   provenance?: string;
+  /** Messages view: the start of its text, when that is not all of it. */
+  text?: string;
+}
+
+/** A notice only the model was told, in the messages view. */
+export interface ModelNoticePlan {
+  kind: "model_notice";
+  /** The start of its text. */
+  text: string;
 }
 
 /**
@@ -206,7 +240,7 @@ export interface NotificationPlan {
 export interface FromPlan {
   kind: "from";
   label: string;
-  /** Agent chat: the text its bubble shows (header off, its start: clampPrompt) when not the prompt's own. */
+  /** The text its bubble shows (agent chat, messages view: its start, clampPrompt) when not the prompt's own. */
   text?: string;
 }
 
@@ -224,12 +258,12 @@ export interface AgentMessagePlan {
   body: string;
 }
 
-export type MessagePlan = AssistantPlan | HiddenPlan | MergedPlan | NotificationPlan | FromPlan | AgentMessagePlan | null;
+export type MessagePlan = AssistantPlan | HiddenPlan | MergedPlan | NotificationPlan | FromPlan | AgentMessagePlan | ModelNoticePlan | null;
 
 export interface PendingPlan {
   /** Per pending block: true when folded behind the Working row. */
   hidden: readonly boolean[];
-  /** The live turn's folded work (and the notification that started it), e.g. `Subagent completion · 7 tool calls`. */
+  /** The live turn's folded work, e.g. `7 tool calls, 1 message`. */
   summary: string | null;
   /**
    * The newest step when it is already committed (a client joining mid-turn,
@@ -279,7 +313,7 @@ export interface PlanHistoryInput {
   messages: readonly Message[];
   start: number;
   pendingAI: AIMessage | null;
-  /** Folded (the default); false under Ctrl+O and Ctrl+I. */
+  /** Folded (the default); false under Ctrl+I and Ctrl+Shift+I. */
   collapse: boolean;
   /** Title of a conversation by id, for prompts other conversations sent. */
   conversationTitle?: (id: string) => string | null;
@@ -388,11 +422,7 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
       signatures[index - start] = "n";
       continue;
     }
-    // A sender named by the text is read once; a subagent's title can change.
-    const source = automation?.kind === "subagent_completion"
-      ? notificationSource(msg.text, automation, input.conversationTitle)
-      : memo.textSource !== undefined ? memo.textSource : (memo.textSource = notificationSource(msg.text, automation));
-    const provenance = notificationProvenance(memo.plan.label, source);
+    const provenance = shownProvenance(msg, memo, input.conversationTitle);
     if (memo.shown?.provenance !== provenance) memo.shown = { ...memo.plan, provenance };
     plans[index - start] = memo.shown;
     signatures[index - start] = `n${provenance}`;
@@ -404,14 +434,12 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   // Notifications delivered while another turn ran have no answer of their own
   // (the next message is another prompt): they join the next turn.
   let orphanStart = -1;
-  const orphanLabels: string[] = [];
   for (let index = start; index <= count; index++) {
     if (index < count && (index === start || messages[index].role !== "user")) continue;
     const inProgress = index === count && pendingContinues;
     const head = plans[turnStart - start];
     if (!inProgress && index < count && index - turnStart === 1 && head?.kind === "notification") {
       if (orphanStart < 0) orphanStart = turnStart;
-      orphanLabels.push(head.label);
       turnStart = index;
       continue;
     }
@@ -421,25 +449,63 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
     const pendingLatest = inProgress ? latestStep(pendingAI!.blocks) : -1;
     const runStart = inProgress ? liveRunStart(messages, start, turnStart, pendingAI!.metadata?.startedAt) : turnStart;
     const reveal = inProgress && pendingLatest < 0 ? latestCommittedStep(messages, runStart, turnStart, index) : null;
-    const turn = planTurn(messages, start, turnStart, index, inProgress, reveal, plans, signatures, orphanLabels);
-    if (turn.absorbed) {
+    const absorbed = planTurn(messages, start, turnStart, index, inProgress, reveal, plans, signatures, orphanStart >= 0);
+    if (absorbed) {
       for (let at = orphanStart; at < turnStart; at++) {
         plans[at - start] = MERGED;
         signatures[at - start] = "m";
       }
     }
-    if (inProgress) pending = planPending(messages, start, runStart, index, plans, pendingAI!, pendingLatest, reveal, turn.label);
+    if (inProgress) pending = planPending(messages, start, runStart, index, plans, pendingAI!, pendingLatest, reveal);
     orphanStart = -1;
-    orphanLabels.length = 0;
     turnStart = index;
   }
   revealActiveCall(messages, start, plans, signatures, input.active ?? null);
   planGutter(messages, start, pendingContinues ? liveTurnStart(messages, start) : count, plans, signatures, input.active ?? null);
   if (!pendingAI) revealStandingInterrupt(messages, start, plans, signatures);
+  if (!input.chat) planAutomation(messages, start, plans, signatures, input);
   if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true, pendingAI?.metadata?.startedAt);
   if (input.chat) revealOwnerInterrupts(messages, start, plans, signatures, input.startsTranscript === true);
   if (input.chat && input.agentChat) pending = planAgentChat(messages, start, plans, signatures, pending, input.agentChat, input.conversationTitle);
   return { collapse, messages: plans, signatures, pending };
+}
+
+// ── Messages view ───────────────────────────────────────────────────
+
+/** Lines and characters of automated input the messages view shows; Ctrl+I shows it whole. */
+const AUTOMATION_ROWS = 4;
+const AUTOMATION_CHARS = 320;
+
+/**
+ * The messages view shows what the agent was told besides his words, each as an
+ * automated bubble with its start: notifications, its own subagents' messages
+ * without a header (one with it reads as that agent's message) and the notices
+ * only the model gets. Applied after the passes that fold work, which read
+ * these as part of the work around them.
+ */
+function planAutomation(messages: readonly Message[], start: number, plans: MessagePlan[], signatures: string[], input: PlanHistoryInput): void {
+  for (let index = start; index < messages.length; index++) {
+    const msg = messages[index]!;
+    if (msg.role === "system" && isModelNotice(msg.metadata)) {
+      plans[index - start] = { kind: "model_notice", text: clampPrompt(msg.text, AUTOMATION_ROWS, AUTOMATION_CHARS) };
+      signatures[index - start] = "t";
+      continue;
+    }
+    if (msg.role !== "user") continue;
+    const memo = notificationMemo(msg);
+    if (memo.plan) {
+      const provenance = shownProvenance(msg, memo, input.conversationTitle);
+      plans[index - start] = { ...memo.plan, provenance, text: clampPrompt(msg.text, AUTOMATION_ROWS, AUTOMATION_CHARS) };
+      signatures[index - start] = `N${provenance}`;
+      continue;
+    }
+    const automation = msg.metadata?.automation;
+    if (automation?.kind !== "exo_send" || !automation.sourceId || !input.isOwnSubagent?.(automation.sourceId)
+        || agentMessagePlan(msg, input.conversationTitle)) continue;
+    const label = parentPromptLabel(automation, input.conversationTitle);
+    plans[index - start] = { kind: "from", label, text: clampPrompt(msg.text, AUTOMATION_ROWS, AUTOMATION_CHARS) };
+    signatures[index - start] = `F${label}`;
+  }
 }
 
 // ── Agent chat ──────────────────────────────────────────────────────
@@ -953,6 +1019,8 @@ function gutterSignature(plan: MessagePlan): string {
       return `f${plan.label}`;
     case "agent_message":
       return `g${plan.provenance}`;
+    case "model_notice":
+      return "t";
     case "merged":
       return "m";
   }
@@ -1015,23 +1083,22 @@ function planTurn(
   reveal: StepRef | null,
   plans: MessagePlan[],
   signatures: string[],
-  /** Labels of notifications before the turn that nothing answered on its own. */
-  orphanLabels: readonly string[],
-): { absorbed: boolean; label: string | null } {
-  if (from >= to) return { absorbed: false, label: null };
+  /** Notifications before the turn had no answer of their own. */
+  orphans: boolean,
+): boolean {
+  if (from >= to) return false;
   const key = turnKey(messages, from, messages[from]);
   const memo = turnMemos.get(key);
   const headPlan = plans[from - start];
-  const label = headPlan?.kind === "notification" ? headPlan.label : null;
-  const orphans = orphanLabels.join("\n");
-  if (memo && memo.label === label && memo.orphans === orphans && turnMemoValid(memo, messages, from, to, inProgress, reveal)) {
+  const notified = headPlan?.kind === "notification";
+  if (memo && memo.notified === notified && memo.orphans === orphans && turnMemoValid(memo, messages, from, to, inProgress, reveal)) {
     for (let index = from; index < to; index++) {
       const role = messages[index].role;
       if (role === "user" ? !(index === from && memo.merged) : role !== "assistant" && !isFoldedNotice(messages[index])) continue;
       plans[index - start] = memo.plans[index - from];
       signatures[index - start] = memo.signatures[index - from];
     }
-    return { absorbed: memo.absorbed, label: memo.rowLabel };
+    return memo.absorbed;
   }
 
   // The final reply is the text after the last tool block; everything before
@@ -1080,15 +1147,14 @@ function planTurn(
     signatures[index - start] = `a${hidden.map(value => value ? 1 : 0).join("")}|${metaHidden ? 1 : 0}`;
   }
 
-  // A notification that started the turn leads its Working row; one nothing answered yet folds on its own.
+  // A notification that started the turn folds with it; one nothing answered yet folds on its own.
   const answered = firstAssistant >= 0 || inProgress;
-  const merged = label !== null && answered;
+  const merged = notified && answered;
   if (merged) {
     plans[from - start] = MERGED;
     signatures[from - start] = "m";
   }
-  const absorbed = orphanLabels.length > 0 && answered;
-  const rowLabel = combineLabels([...(absorbed ? orphanLabels : []), ...(merged ? [label!] : [])]);
+  const absorbed = orphans && answered;
   // Informational notices (a daemon restart, a retry…) fold with the turn's work.
   for (let index = from; index < to; index++) {
     if (!isFoldedNotice(messages[index])) continue;
@@ -1096,11 +1162,10 @@ function planTurn(
     signatures[index - start] = "h0";
   }
   turnMemos.set(key, {
-    label,
+    notified,
     merged,
     orphans,
     absorbed,
-    rowLabel,
     messages: messages.slice(from, to),
     blockCodes: messages.slice(from, to).map(msg => msg.role === "assistant" ? msg.blocks.map(blockCode) : null),
     inProgress,
@@ -1108,24 +1173,16 @@ function planTurn(
     plans: plans.slice(from - start, to - start),
     signatures: signatures.slice(from - start, to - start),
   });
-  return { absorbed, label: rowLabel };
-}
-
-/** `Subagent completion`, `Chrono ×2`, or `3 notifications`. */
-function combineLabels(labels: readonly string[]): string | null {
-  if (labels.length === 0) return null;
-  if (labels.every(label => label === labels[0])) return labels.length === 1 ? labels[0] : `${labels[0]} ×${labels.length}`;
-  return `${labels.length} notifications`;
+  return absorbed;
 }
 
 interface TurnMemo {
-  /** The label of the notification that started the turn, and whether it leads the turn. */
-  label: string | null;
+  /** Whether a notification started the turn, and whether it folds with it. */
+  notified: boolean;
   merged: boolean;
-  /** Labels of unanswered notifications before the turn, whether they joined it, and the Working row's label. */
-  orphans: string;
+  /** Whether unanswered notifications came before the turn, and whether they joined it. */
+  orphans: boolean;
   absorbed: boolean;
-  rowLabel: string | null;
   messages: Message[];
   /** blockCode of every block of each assistant message. */
   blockCodes: Array<number[] | null>;
@@ -1182,8 +1239,6 @@ function planPending(
   pendingAI: AIMessage,
   latest: number,
   reveal: StepRef | null,
-  /** The notification that started the turn leads its Working row. */
-  label: string | null,
 ): PendingPlan {
   const stats: WorkStats = { toolCalls: 0, texts: 0 };
   // The whole run's folded work: a message delivered into it does not reset the count.
@@ -1205,7 +1260,6 @@ function planPending(
     }
     return isHidden;
   });
-  const summary = [label, workSummaryText(stats)].filter(Boolean).join(" · ");
   const revealed = reveal ? (messages[reveal.message] as Extract<Message, { role: "assistant" }>).blocks[reveal.block] ?? null : null;
-  return { hidden, summary: summary || null, revealed };
+  return { hidden, summary: workSummaryText(stats), revealed };
 }

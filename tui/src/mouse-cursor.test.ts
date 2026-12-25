@@ -219,7 +219,7 @@ describe("hand cursor over clickable history", () => {
     ];
     capture(state);
     const reply = screenCellOf(state, "It merged.");
-    expect(() => screenCellOf(state, "Subagent completion")).toThrow();
+    expect(() => screenCellOf(state, "git log -1")).toThrow();
     for (const col of [reply.col - 2, reply.col, reply.col + 4]) {
       hover(state, col, reply.row);
       expect(state.mouseCursor).not.toBe("hand");
@@ -229,7 +229,6 @@ describe("hand cursor over clickable history", () => {
       });
       capture(state);
       expect(() => screenCellOf(state, "git log -1")).toThrow();
-      expect(() => screenCellOf(state, "Task: build it")).toThrow();
     }
   });
 

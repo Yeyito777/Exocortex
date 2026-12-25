@@ -62,7 +62,7 @@ import { currentCodexThreadScope, getCurrentAccountScope as getCurrentOpenAIAcco
 import { buildCodexWindowId } from "./providers/openai/identity";
 import { resolveToolCallPresentation } from "./helper-tool-manifest";
 import { chronoCallPresentation } from "./tools/chrono";
-import { loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
+import { announceTurnNotices, loadClientOriginAncestors, pendingTurnNotices, turnNoticeMessages } from "./turn-notices";
 import { setBackgroundTaskActive as setConversationBackgroundTaskActive, setChronoTaskActive as setConversationChronoTaskActive } from "./conversation-activity";
 import { isScopedSubagent, remainingSubagentDepth } from "./subagent-policy";
 import { acknowledgeSubagentNotification, getSubagentNotificationRuntime, settlePendingSubagentNotifications } from "./subagent-notifications";
@@ -758,6 +758,8 @@ async function orchestrateAdmittedAssistantTurn(
   // ── Start stream and broadcast initial state ──────────────────────
 
   let acceptedUserMessage: StoredMessage | null = null;
+  /** What the model is told before the new message. */
+  let turnNotices: StoredMessage[] = [];
   // His typed message started or joined this turn (or the replayed turn was
   // his): a subagent may talk to him only then (owner-chat.ts ownerMaySend).
   let ownerInTurn = false;
@@ -780,7 +782,7 @@ async function orchestrateAdmittedAssistantTurn(
       const cancelled = handoffCancelled();
       if (cancelled) return cancelled;
       // Tell the model about state that changed since it was last told (the
-      // client machine, the goal, the agents in its folder). Clients do not show these notices. They
+      // client machine, the goal, the agents in its folder). They
       // precede the message's checkpoint, so unwinding the message keeps what
       // was true when it was sent.
       const conversationById = await loadClientOriginAncestors(conv, id => convStore.getAsync(id));
@@ -788,7 +790,8 @@ async function orchestrateAdmittedAssistantTurn(
       if (cancelledAfterAncestors) return cancelledAfterAncestors;
       const notices = pendingTurnNotices({ ...conv, conversationById, folderAgents: convStore.currentFolderAgents(convId) });
       if (notices.length > 0) {
-        convStore.appendMessages(convId, turnNoticeMessages(notices, conv.model, startedAt));
+        turnNotices = turnNoticeMessages(notices, conv.model, startedAt);
+        convStore.appendMessages(convId, turnNotices);
         await prepareArchiveHashes(conv.messages);
         const cancelledAfterNotice = handoffCancelled();
         if (cancelledAfterNotice) return cancelledAfterNotice;
@@ -881,6 +884,7 @@ async function orchestrateAdmittedAssistantTurn(
   }
 
   if (userMessage && !interruptedSleep) {
+    announceTurnNotices(server, convId, turnNotices);
     // Notify every subscriber, the sender included. Admission above can yield,
     // and a sender that reopened the conversation meanwhile (or reconnected)
     // holds a snapshot without its optimistic copy. A sender that kept its
@@ -1330,18 +1334,18 @@ async function orchestrateAdmittedAssistantTurn(
     tokens: 0,
   };
   /** An informational provider notice: shown muted, live and after reload (display.ts). */
-  const pushProviderNotice = (text: string, route?: import("./protocol").ConversationRouteNotice): void => {
+  const pushProviderNotice = (text: string, route?: import("./protocol").ConversationRouteNotice, reminder = false): void => {
     // Moves onto or off API credits show in the usage block: apps still get the
     // event, but chat views don't show it and history doesn't keep it.
     const hidden = route?.kind === "api_credits" || route?.kind === "subscription";
     const now = Date.now();
+    const metadata: import("./messages").MessageMetadata = {
+      ...createMessageMetadata(now, liveConv.model, { endedAt: now }), kind: PROVIDER_NOTICE_KIND, ...(reminder ? { reminder: true as const } : {}),
+    };
     if (!hidden) {
-      transcriptMarkers.push({
-        afterIndex: agentState.completedMessages.length,
-        message: { role: "system", content: text, metadata: { ...createMessageMetadata(now, liveConv.model, { endedAt: now }), kind: PROVIDER_NOTICE_KIND } },
-      });
+      transcriptMarkers.push({ afterIndex: agentState.completedMessages.length, message: { role: "system", content: text, metadata } });
     }
-    server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", ...(route ? { route } : {}), ...(hidden ? { hidden: true } : {}) });
+    server.sendToSubscribers(convId, { type: "system_message", convId, streamSeq: convStore.nextStreamSeq(convId), text, color: "muted", ...(reminder ? { metadata } : {}), ...(route ? { route } : {}), ...(hidden ? { hidden: true } : {}) });
   };
   /** The agent's own session is gone: the same messages when they can be sent again, else what is worth sending of them. */
   const shortenForLostSession = (messages: ApiMessage[], projectedTokens: number): ApiMessage[] =>
@@ -2029,6 +2033,10 @@ async function orchestrateAdmittedAssistantTurn(
     onProviderNotice(text, route) {
       log("info", `orchestrator: provider notice for ${convId}: ${text}`);
       pushProviderNotice(text, route);
+    },
+    onProviderReminder(text) {
+      // An app's own chat has no view for it.
+      if (!isAppConversation(convId)) pushProviderNotice(text, undefined, true);
     },
     onBilling(next) {
       billing = next;

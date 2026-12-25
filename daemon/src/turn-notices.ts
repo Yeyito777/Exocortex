@@ -8,8 +8,8 @@
  * wrote from; not to an app conversation without those tools), the conversation goal and the other agents working in its folder
  * (folder-agents.ts), and a subagent's new parent after exo reparent. A
  * compaction can summarize a notice
- * away, so one still in effect is repeated after it. Clients do not show these
- * notices (MODEL_ONLY_NOTICE_KINDS); the folder agents one only under Ctrl+I.
+ * away, so one still in effect is repeated after it. The chat view leaves
+ * them out; Ctrl+O and Ctrl+I show them (shared isModelNotice).
  */
 
 import {
@@ -22,7 +22,8 @@ import { findLatestNotice } from "./conversation-window";
 import { folderAgentsNotice } from "./folder-agents";
 import { CLIENT_HOST_DETACHED_NOTICE, clientHostNotice, userWroteFrom, type ClientOrigin } from "./client-hosts";
 import { log } from "./log";
-import { conversationReachesUserMachines } from "./app-registry";
+import { conversationReachesUserMachines, isAppConversation } from "./app-registry";
+import type { DaemonServer } from "./server";
 import { activeProviderProxyManager } from "./provider-proxy/manager";
 
 /** Told to a conversation whose provider stopped going through /proxy. */
@@ -72,6 +73,18 @@ export function turnNoticeMessages(notices: readonly TurnNotice[], model: ModelI
     const message = createModelVisibleSystemNotice(notice.text, model, notice.kind, startedAt);
     return notice.metadata ? { ...message, metadata: { ...message.metadata, ...notice.metadata } } : message;
   });
+}
+
+/**
+ * Show clients viewing the conversation the notices stored before its new
+ * message: they carry that message's start, so a client that already drew it
+ * puts them above it. An app's chat has no view for them.
+ */
+export function announceTurnNotices(server: Pick<DaemonServer, "sendToSubscribers">, convId: string, notices: readonly StoredMessage[]): void {
+  if (isAppConversation(convId)) return;
+  for (const { content, metadata } of notices) {
+    if (typeof content === "string" && metadata) server.sendToSubscribers(convId, { type: "system_message", convId, text: content, color: "muted", metadata });
+  }
 }
 
 /** The latest notice of a kind the model still sees: none from before the latest compaction. */

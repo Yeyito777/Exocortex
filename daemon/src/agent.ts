@@ -86,6 +86,8 @@ export interface AgentCallbacks {
   onProviderCompaction?(compaction: ProviderCompaction): void;
   /** A provider notice for the transcript (e.g. the turn moved to another Claude account). */
   onProviderNotice?(text: string, route?: import("./protocol").ConversationRouteNotice): void;
+  /** What the provider's own agent told the model mid-turn, in its words (Claude Code's reminders). */
+  onProviderReminder?(text: string): void;
   /** The turn runs on API credits instead of the provider's subscription. */
   onBilling?(billing: MessageBilling): void;
   /** Atomically replace active provider replay with an automatic checkpoint. */
@@ -380,6 +382,7 @@ export async function runAgentLoop(
           onProviderRound: commitProviderRound,
           onProviderCompaction: callbacks.onProviderCompaction,
           onProviderNotice: callbacks.onProviderNotice,
+          onProviderReminder: callbacks.onProviderReminder,
           onBilling: callbacks.onBilling,
           onGenerationRate: (rate) => {
             providerMeasuredRates = true;

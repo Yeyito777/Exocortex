@@ -156,6 +156,8 @@ export interface StreamCallbacks {
   /** Something the user should see in the transcript, such as the turn moving to another Claude account. */
   /** `route`: set when the notice is about where a Claude turn runs (an account move, API credits). */
   onProviderNotice?: (text: string, route?: import("../protocol").ConversationRouteNotice) => void;
+  /** What the provider's own agent told the model mid-turn, in its words (Claude Code's reminders). */
+  onProviderReminder?: (text: string) => void;
 }
 
 /** A provider-side context compaction, with the provider's own token counts. */

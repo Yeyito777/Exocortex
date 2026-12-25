@@ -38,7 +38,8 @@ import { requireSubscriptionAuth } from "./auth";
 import { claudeProcessOptions } from "./cli";
 import { AuthError, ClaudeAccountFailoverError } from "../errors";
 import { getClaudeAccount, MAIN_ACCOUNT_ID, mainClaudeConfigDir } from "./accounts";
-import { CLAUDE_SESSION_ALIASES_FILE, claudeProjectDirName, claudeSessionAlias } from "./session-prune";
+import { CLAUDE_SESSION_ALIASES_FILE, claudeSessionAlias } from "./session-prune";
+import { claudeSessionDir } from "./session-reminders";
 import { dataDir } from "@exocortex/shared/paths";
 import { apiCreditFallbackReason, apiCreditSwitchNotice, fableFallbackNotice, beginAccountTurn, beginApiCreditTurn, multipleClaudeAccounts, noteAccountAuthFailure, noteAccountSubscriptionBlock, routeClaudeTurn, subscriptionBlockedMessage, touchConversationAccount, touchConversationCredit, type ClaudeTurnRoute } from "./account-pool";
 import { ApiCreditExhaustedError, ApiCreditUsageMeter, classifyApiCreditError, noteApiCreditFailure, type ApiCreditKey } from "./api-credits";
@@ -241,9 +242,7 @@ export function spawnHelper({ command, args, cwd, env, signal }: SpawnOptions, s
 
 /** When a resume point's session file was pruned, the kept session that holds the same point (session-prune.ts). */
 export async function prunedSessionAlias(resume: NonNullable<ClaudePromptPlan["resume"]>, account: string): Promise<string | null> {
-  // Under /proxy the local Claude Code runs in the main configuration directory.
-  const configDir = isProviderProxied("anthropic") ? mainClaudeConfigDir() : getClaudeAccount(account)?.configDir ?? mainClaudeConfigDir();
-  const dir = join(configDir, "projects", claudeProjectDirName(resume.cwd));
+  const dir = claudeSessionDir(resume.cwd, account);
   const stored = (sessionId: string) => access(join(dir, `${sessionId}.jsonl`)).then(() => true, () => false);
   if (await stored(resume.sessionId)) return null;
   const alias = claudeSessionAlias(join(dataDir(), CLAUDE_SESSION_ALIASES_FILE), resume.sessionId);

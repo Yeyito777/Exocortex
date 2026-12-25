@@ -195,7 +195,6 @@ describe("automated user-message provenance", () => {
         automation: { kind: "background_task_completion" },
       },
     });
-    // Folded it has no row; Ctrl+O shows it with its label.
     state.showTurnWork = true;
     for (const width of [120, 24, 12, 1]) {
       const rendered = buildMessageLines(state, width);
@@ -223,10 +222,8 @@ describe("automated user-message provenance", () => {
     const folded = buildMessageLines(state, 100);
     const humanLine = folded.lines[folded.lineAnchors.findIndex(anchor => anchor.owner === human && anchor.segment === "user_content")];
     expect(humanLine).toContain(theme.userBg);
-    // Folded, it leaves no row at all.
-    expect(folded.lineAnchors.some(anchor => anchor.owner === automated)).toBe(false);
 
-    for (const detail of ["showTurnWork", "showToolOutput"] as const) {
+    for (const detail of ["messages", "showTurnWork", "showToolOutput"] as const) {
       state.showTurnWork = detail === "showTurnWork";
       state.showToolOutput = detail === "showToolOutput";
       const open = buildMessageLines(state, 100);
@@ -240,13 +237,15 @@ describe("automated user-message provenance", () => {
     }
   });
 
-  test("the folder agents block is hidden in the chat and shown under Ctrl+O as automated text, never the owner's", () => {
+  test("the folder agents block is hidden in the chat and shown elsewhere as automated text, never the owner's", () => {
     const text = "[info] There are other agents working in this project: {1795737888601-33vb1t: Fix the sidebar}";
     const saved = { userBg: theme.userBg, automatedUserBg: theme.automatedUserBg };
     Object.assign(theme, { userBg: "\x1b[48;2;9;13;53m", automatedUserBg: "\x1b[48;2;14;31;44m" });
     try {
       for (const first of [true, false]) {
         const state = createInitialState();
+        state.convId = "c";
+        state.sidebar.conversations = [{ id: "c", title: "c", ownerChat: true }] as never;
         const before = { role: "user" as const, text: "earlier", metadata: null };
         const notice = {
           role: "system" as const,
@@ -263,7 +262,8 @@ describe("automated user-message provenance", () => {
         const humanLine = folded.lines[folded.lineAnchors.findIndex(anchor => anchor.owner === human && anchor.segment === "user_content")];
         expect(stripAnsi(humanLine).trim()).toBe("I wrote this");
 
-        for (const detail of ["showTurnWork", "showToolOutput"] as const) {
+        for (const detail of ["showAllMessages", "showTurnWork", "showToolOutput"] as const) {
+          state.showAllMessages = detail === "showAllMessages";
           state.showTurnWork = detail === "showTurnWork";
           state.showToolOutput = detail === "showToolOutput";
           const open = buildMessageLines(state, 120);

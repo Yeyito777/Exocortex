@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, spyOn, test } from "b
 import { buildMessageLines, invalidateCommittedHistoryCache, type BuildMessageLinesResult } from "./conversation";
 import { createInitialState, focusHistory, resetToolOutputState, type RenderState } from "./state";
 import { createPendingAI, type Message } from "./messages";
-import { handleStreamingStarted, handleToolCall, handleToolResult } from "./events/streaming";
+import { handleStreamingStarted, handleSystemMessage, handleToolCall, handleToolResult } from "./events/streaming";
 import { handleEvent, type DaemonActions } from "./events";
 import type { Event } from "./protocol";
 import { notificationLabel, notificationPreview, ownerWords } from "./turncollapse";
@@ -171,7 +171,7 @@ describe("folded history", () => {
     expect(rows(state).filter(Boolean)).toEqual([expect.stringContaining("hi"), "  Hello.", expect.stringContaining("GPT-6-Astra")]);
   });
 
-  test("notifications and silent background turns vanish; one blank row separates the replies", () => {
+  test("notifications show, the silent background turns between them vanish", () => {
     const state = createInitialState();
     state.messages.push(
       user("start"), assistant([{ type: "text", text: "ok" }]),
@@ -180,32 +180,33 @@ describe("folded history", () => {
       wake(3), assistant([...call("r", "restart"), { type: "text", text: "Restarted live." }]),
     );
     const shown = rows(state);
-    expect(shown.filter(Boolean).slice(3)).toEqual(["  Restarted live.", expect.stringContaining("GPT-6-Astra")]);
-    expect(shown.some(row => /Subagent|Chrono|checking|look s/.test(row))).toBe(false);
-    const restarted = shown.indexOf("  Restarted live.");
-    expect(shown[restarted - 1]).toBe("");
-    expect(shown[restarted - 2]).toContain("GPT-6-Astra");
+    expect(shown.map(row => row.trim()).slice(shown.findIndex(row => row.includes("GPT-6-Astra")) + 1)).toEqual([
+      "", "[notification] Subagent completed: exo:1", "⚙ Subagent completion",
+      "", "[chrono hard wake: chrono:2] Scheduled command failed", "⚙ Chrono hard wake",
+      "", "[chrono hard wake: chrono:3] Scheduled command failed", "⚙ Chrono hard wake",
+      "", "Restarted live.", expect.stringContaining("GPT-6-Astra"),
+    ]);
     freshMatchesIncremental(state);
   });
 
-  test("with nothing answering them they leave no trace, also before the next prompt", () => {
+  test("a silent turn leaves no trace after its notification, also before the next prompt", () => {
     const state = createInitialState();
     state.messages.push(user("start"), assistant([{ type: "text", text: "ok" }]), wake(1), silent("s1"));
-    expect(rows(state).filter(Boolean)).toEqual([expect.stringContaining("start"), "  ok", expect.stringContaining("GPT-6-Astra")]);
+    expect(rows(state).filter(Boolean).slice(3).map(row => row.trim())).toEqual(["[chrono hard wake: chrono:1] Scheduled command failed", "⚙ Chrono hard wake"]);
     state.messages.push(user("next prompt"));
     const shown = rows(state);
     const prompt = shown.findIndex(row => row.includes("next prompt"));
-    // One blank row, as between any reply and the next prompt.
+    // One blank row, as between any two messages.
     expect(shown[prompt - 1]).toBe("");
-    expect(shown[prompt - 2]).toContain("GPT-6-Astra");
+    expect(shown[prompt - 2]).toContain("⚙ Chrono hard wake");
   });
 
-  test("a notification delivered mid-turn adds no blank row between the prompt and its reply", () => {
+  test("a notification delivered mid-turn sits between the prompt and its reply, one blank row from each", () => {
     const state = createInitialState();
     state.messages.push(user("run it"), assistant([...call("c", "sleep 75")]), note(1), assistant([{ type: "text", text: "done" }]));
     const shown = rows(state);
     const prompt = shown.findIndex(row => row.includes("run it"));
-    expect(shown.slice(prompt + 1, prompt + 3)).toEqual(["", "  done"]);
+    expect(shown.slice(prompt + 1, prompt + 6).map(row => row.trim())).toEqual(["", "[notification] Subagent completed: exo:1", "⚙ Subagent completion", "", "done"]);
   });
 
   test("a turn a notice split leaves no lone metadata line where its first part folded away", () => {
@@ -353,14 +354,14 @@ describe("the live turn", () => {
     expect(shown[2]).toBe("  All done");
   });
 
-  test("the notification that started it leads the Working row", () => {
+  test("the notification that started it sits above the Working row", () => {
     const state = createInitialState();
     state.messages.push(user("go"), assistant([{ type: "text", text: "ok" }]), note(1));
     state.pendingAI = createPendingAI(Date.now(), MODEL);
     state.pendingAI.blocks.push(...call("c1", "git log -1"), ...call("c2", "git push"));
     const shown = rows(state).filter(Boolean);
-    expect(shown.some(row => row.includes("exo:1"))).toBe(false);
-    expect(shown.at(-3)).toMatch(/Working · Subagent completion · 1 tool call$/);
+    expect(shown.at(-5)).toContain("[notification] Subagent completed: exo:1");
+    expect(shown.at(-3)).toMatch(/Working · 1 tool call$/);
   });
 
   test("keeps the newest committed step in view, under the Working row, until the next round streams", () => {
@@ -483,16 +484,17 @@ describe("a message delivered into the running turn", () => {
     expect(frame(text.state)).toEqual(["run the checks", "", "Now checking disk", "", "check memory instead", "", "* Working · 1 tool call", meta]);
   });
 
-  test("a notification delivered mid-turn: no row of its own, its label leads the Working row, the command stays", () => {
+  test("a notification delivered mid-turn goes above the Working row, the command stays", () => {
     const { state, send } = live();
     send(bash("t1", "git push"));
     send(ok("t1"));
     send({ type: "user_message", text: "[notification] Subagent completed: exo:1", startedAt: 5_000, queueId: "n1", automation: { kind: "subagent_completion" } });
-    expect(frame(state)).toEqual(["run the checks", "", "* Working · Subagent completion", "bash git push", meta]);
+    const note = ["[notification] Subagent completed: exo:1", "⚙ Subagent completion", ""];
+    expect(frame(state)).toEqual(["run the checks", "", ...note, "* Working", "bash git push", meta]);
     send({ type: "user_message", text: "and the tags", startedAt: 6_000, queueId: "q1" });
-    expect(frame(state)).toEqual(["run the checks", "", "and the tags", "", "* Working · Subagent completion", "bash git push", meta]);
+    expect(frame(state)).toEqual(["run the checks", "", ...note, "and the tags", "", "* Working", "bash git push", meta]);
     send(bash("t2", "git push --tags"));
-    expect(frame(state)).toEqual(["run the checks", "", "and the tags", "", "* Working · Subagent completion · 1 tool call", "bash git push --tags", meta]);
+    expect(frame(state)).toEqual(["run the checks", "", ...note, "and the tags", "", "* Working · 1 tool call", "bash git push --tags", meta]);
   });
 
   test("a client joining after the message went in shows the same rows", () => {
@@ -727,17 +729,22 @@ describe("a top-level conversation's subagents", () => {
   const completion = () => user("[notification] Subagent completed: exo:timeline\nTask: timeline\n\nResult:\nall done", { kind: "subagent_completion", sourceId: "timeline" });
   const shownRows = (built: BuildMessageLinesResult) => built.lines.map(line => stripAnsi(line).trim()).filter(Boolean);
 
-  test("folded, a subagent's message and its completion leave no row; the reply to them stays", () => {
-    for (const message of [report, completion]) {
+  test("the messages view shows a subagent's message and its completion, the chat view only the reply to them", () => {
+    const shownAs = [
+      [report, ["Timeline feed done; merged as 3f2a1c.", "⚙ Exo delegation · from You are the timeline feature agent"]],
+      [completion, ["[notification] Subagent completed: exo:timeline", "Task: timeline", "Result: …", "⚙ Subagent completion · from You are the timeline feature agent"]],
+    ] as const;
+    for (const [message, bubble] of shownAs) {
       const state = createInitialState();
       sidebar(state);
       const sent = message();
       state.messages.push(user("build the app"), assistant([{ type: "text", text: "Delegated." }]), sent, assistant([...call("c1", "git log"), { type: "text", text: "Timeline is in." }]));
       const built = buildMessageLines(state, 100);
-      expect(built.lineAnchors.some(anchor => anchor.owner === sent && !anchor.segment.includes("margin"))).toBe(false);
-      const shown = shownRows(built);
-      expect(shown.filter(row => !row.includes("GPT-6-Astra"))).toEqual(["build the app", "Delegated.", "Timeline is in."]);
+      expect(shownRows(built).filter(row => !row.includes("GPT-6-Astra"))).toEqual(["build the app", "Delegated.", ...bubble, "Timeline is in."]);
+      expect(new Set(bubbleBackgrounds(built, sent))).toEqual(new Set(["automated"]));
       freshMatchesIncremental(state);
+      state.sidebar.conversations[0]!.ownerChat = true;
+      expect(buildMessageLines(state, 100).lineAnchors.some(anchor => anchor.owner === sent && !anchor.segment.includes("margin"))).toBe(false);
     }
   });
 
@@ -772,30 +779,25 @@ describe("a top-level conversation's subagents", () => {
       open(state);
       const built = buildMessageLines(state, 100);
       const labels = built.lineAnchors.flatMap((anchor, row) => sent.includes(anchor.owner as never) && anchor.segment === "automation_label" ? [stripAnsi(built.lines[row]).trim()] : []);
-      if (view === "folded") {
-        expect(built.lineAnchors.some(anchor => sent.includes(anchor.owner as never) && !anchor.segment.includes("margin")), view).toBe(false);
-      } else {
-        expect(labels, view).toEqual([
-          "⚙ Subagent completion · from You are the timeline feature agent",
-          "⚙ Exo delegation · from You are the timeline feature agent",
-          "⚙ Subagent completion · from You are the timeline feature agent",
-          "⚙ Subagent completion · from You are the timeline feature agent",
-        ]);
-      }
+      expect(labels, view).toEqual([
+        "⚙ Subagent completion · from You are the timeline feature agent",
+        "⚙ Exo delegation · from You are the timeline feature agent",
+        "⚙ Subagent completion · from You are the timeline feature agent",
+        "⚙ Subagent completion · from You are the timeline feature agent",
+      ]);
       // The replies to them stay in every view.
       expect(shownRows(built).filter(row => row.startsWith("Read ")).length, view).toBe(4);
     }
   });
 
-  test("a message that starts the live turn leads its Working row", () => {
+  test("a message that starts the live turn sits above its Working row", () => {
     const state = createInitialState();
     sidebar(state);
     state.messages.push(user("build the app"), assistant([{ type: "text", text: "Delegated." }]), report());
     state.pendingAI = createPendingAI(Date.now(), MODEL);
     state.pendingAI.blocks.push(...call("c1", "git log"), ...call("c2", "git diff"));
     const shown = shownRows(buildMessageLines(state, 100));
-    expect(shown.some(row => row.includes("Timeline feed done"))).toBe(false);
-    expect(shown.some(row => /^\S Working · Exo delegation · 1 tool call$/.test(row))).toBe(true);
+    expect(shown.slice(-5, -2)).toEqual(["Timeline feed done; merged as 3f2a1c.", "⚙ Exo delegation · from You are the timeline feature agent", expect.stringMatching(/^\S Working · 1 tool call$/)]);
   });
 
   test("queued, they wait out of sight until Ctrl+I", () => {
@@ -825,15 +827,17 @@ describe("a top-level conversation's subagents", () => {
     expect(shownRows(buildMessageLines(state, 100)).slice(0, 2)).toEqual(["Heads up from the other manager.", "⚙ Exo delegation · from another manager"]);
   });
 
-  test("the sidebar learning a sender is a subagent folds its message on the next build", () => {
+  test("the sidebar learning a sender is a subagent cuts its long message on the next build", () => {
     const state = createInitialState();
     sidebar(state);
     state.sidebar.conversations = state.sidebar.conversations.map(conv => conv.id === "timeline" ? { ...conv, parentConversationId: undefined } : conv);
-    const sent = report();
+    const sent = user(["one", "two", "three", "four", "five"].join("\n"), { kind: "exo_send", sourceId: "timeline" });
     state.messages.push(user("build the app"), assistant([{ type: "text", text: "Delegated." }]), sent, assistant([{ type: "text", text: "Noted." }]));
-    expect(buildMessageLines(state, 100, { reuseArrays: true }).lineAnchors.some(anchor => anchor.owner === sent && !anchor.segment.includes("margin"))).toBe(true);
+    expect(shownRows(buildMessageLines(state, 100, { reuseArrays: true }))).toContain("five");
     sidebar(state);
-    expect(buildMessageLines(state, 100, { reuseArrays: true }).lineAnchors.some(anchor => anchor.owner === sent && !anchor.segment.includes("margin"))).toBe(false);
+    const shown = shownRows(buildMessageLines(state, 100, { reuseArrays: true }));
+    expect(shown).toContain("four …");
+    expect(shown).not.toContain("five");
     freshMatchesIncremental(state);
   });
 
@@ -865,16 +869,19 @@ describe("other notifications", () => {
     ["untagged", user("[notification] Subagent completed: exo:old"), "⚙ Notification"],
   ] as const;
 
-  test("folded they leave no row, in a top-level conversation and a subagent's alike", () => {
+  test("the messages view shows each with why it is there, in a top-level conversation and a subagent's alike; the chat view none", () => {
     for (const parent of [undefined, "paramount"]) {
-      for (const [name, note] of SOURCES) {
+      for (const [name, note, label] of SOURCES) {
         const state = createInitialState();
         state.convId = "conv-1";
         state.sidebar.conversations = [{ id: "conv-1", title: "conv", ...(parent ? { parentConversationId: parent } : {}) }] as never;
         state.messages.push(user("start"), assistant([{ type: "text", text: "ok" }]), note, assistant([{ type: "text", text: "Handled." }]));
         const built = buildMessageLines(state, 100);
-        expect(built.lineAnchors.some(anchor => anchor.owner === note && !anchor.segment.includes("margin")), `${name} ${parent ?? "top"}`).toBe(false);
+        const row = built.lineAnchors.findIndex(anchor => anchor.owner === note && anchor.segment === "automation_label");
+        expect(stripAnsi(built.lines[row]!).trim(), `${name} ${parent ?? "top"}`).toBe(label);
         expect(built.lines.some(line => stripAnsi(line).trim() === "Handled."), name).toBe(true);
+        state.sidebar.conversations[0]!.ownerChat = true;
+        expect(buildMessageLines(state, 100).lineAnchors.some(anchor => anchor.owner === note && !anchor.segment.includes("margin")), name).toBe(false);
       }
     }
   });
@@ -1022,10 +1029,10 @@ describe("the gap between consecutive user messages", () => {
     freshMatchesIncremental(state);
   });
 
-  test("stay one blank row apart when the work and notifications between them fold away", () => {
+  test("stay one blank row apart when the work between them folds away", () => {
     const state = createInitialState();
-    state.messages.push(user("first"), note(1), silent("s1"), wake(2), silent("s2"), user("second"));
-    expect(gapRows(state)).toEqual(["first", "", "second", ""]);
+    state.messages.push(user("first"), silent("s1"), note(1), silent("s2"), user("second"));
+    expect(gapRows(state)).toEqual(["first", "", "[notification] Subagent completed: exo:1", "⚙ Subagent completion", "", "second", ""]);
     freshMatchesIncremental(state);
   });
 
@@ -1154,17 +1161,14 @@ describe("the gap around a notification shown in full", () => {
     ]);
   });
 
-  test("the folded view still shows no notification, and one blank row between messages", () => {
+  test("the messages view keeps the same gaps", () => {
     const state = createInitialState();
     state.messages.push(user("first"), note(1), user("second"));
-    expect(gapRows(state)).toEqual(["first", "", "second", ""]);
+    expect(gapRows(state)).toEqual(["first", "", NOTE, label, "", "second", ""]);
   });
 
-  test("follow-up, still-working and stopped subagent notices fold like any other report", () => {
-    const state = createInitialState();
+  test("follow-up, still-working and stopped subagent notices read like any other report", () => {
     const report = (header: string) => user(`[notification] Subagent ${header}: exo:7\nTask: build\nWoken by: a message from exo:9`, { kind: "subagent_completion" });
-    state.messages.push(user("first"), report("replied (still working)"), report("completed"), report("stopped"), user("second"));
-    expect(gapRows(state)).toEqual(["first", "", "second", ""]);
     expect(notificationLabel(report("stopped"))).toBe("Subagent completion");
     expect(notificationPreview(report("replied (still working)").text)).toStartWith("Subagent replied (still working): exo:7");
   });
@@ -1237,7 +1241,7 @@ describe("images the attach tool added", () => {
       note(1),
       assistant([{ type: "text", text: "Done." }]),
     );
-    expect(layout(state)).toEqual(["user_content", "assistant_image", "assistant_block", "assistant_metadata"]);
+    expect(layout(state)).toEqual(["user_content", "assistant_image", "user_content", "automation_label", "assistant_block", "assistant_metadata"]);
   });
 
   test("a turn that only attached them keeps them, also before the next prompt", () => {
@@ -1485,5 +1489,56 @@ describe("agent messages (exo message with a header)", () => {
     state.messages.push(user("[notification] Subagent failed: exo:timeline\nTask: timeline\n\nError: boom", { kind: "subagent_completion", sourceId: "timeline" }), assistant([{ type: "text", text: "ok" }]));
     const shown = shownRows(buildMessageLines(state, 100));
     expect(shown).toContain("⚙ Subagent completion · from Timeline agent");
+  });
+});
+
+describe("what only the model was told", () => {
+  const told = (text: string, metadata: object) => ({ role: "system" as const, text, color: "", metadata: { startedAt: 2_000, endedAt: 2_000, model: MODEL, tokens: 0, ...metadata } });
+  const machines = told("The user's machine mac is connected.", { system: true, kind: "client_host" });
+  const long = ["one", "two", "three", "four", "five"].join("\n");
+  const goal = told(long, { system: true, kind: "conversation_goal" });
+  const reminder = told("The user hasn't heard from you in a while.", { kind: "provider_notice", reminder: true });
+  const chat = () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    state.sidebar.conversations = [{ id: "conv-1", title: "conv", ownerChat: true }] as never;
+    state.messages.push(machines, goal, user("start"), assistant(call("c1", "ls")), reminder, assistant([...call("c2", "pwd"), { type: "text", text: "Done." }]));
+    return state;
+  };
+  const shown = (state: RenderState) => rows(state).map(row => row.trim()).filter(row => row && !row.includes("GPT-6-Astra"));
+
+  test("stays out of the chat view", () => {
+    const state = chat();
+    expect(shown(state).filter(row => !/^─|Astra/.test(row))).toEqual(["start", "Done."]);
+  });
+
+  test("Ctrl+O shows each as a labelled automated bubble with its start, without the tool calls", () => {
+    const state = chat();
+    state.showAllMessages = true;
+    expect(shown(state)).toEqual([
+      machines.text, "⚙ Your machines", "one", "two", "three", "four …", "⚙ Goal", "start", reminder.text, "⚙ Claude Code reminder", "Done.",
+    ]);
+    freshMatchesIncremental(state);
+  });
+
+  test("arriving live, a notice goes above the message already drawn, once; a reminder below the work so far", () => {
+    const state = chat();
+    state.messages = [{ ...user("start"), metadata: { startedAt: 2_000, endedAt: 2_000, model: MODEL, tokens: 0 } }];
+    state.pendingAI = createPendingAI(2_000, MODEL);
+    state.showAllMessages = true;
+    const arrives = (msg: typeof machines) => handleSystemMessage({ type: "system_message", convId: "conv-1", text: msg.text, color: "muted", metadata: msg.metadata }, state);
+    arrives(machines);
+    arrives(machines);
+    state.pendingAI.blocks.push(...call("c1", "ls"));
+    arrives(reminder);
+    expect(shown(state).slice(0, 5)).toEqual([machines.text, "⚙ Your machines", "start", reminder.text, "⚙ Claude Code reminder"]);
+  });
+
+  test("Ctrl+I shows them whole, with the tool calls", () => {
+    const state = chat();
+    state.showTurnWork = true;
+    const all = shown(state);
+    expect(all.slice(0, 9)).toEqual([machines.text, "⚙ Your machines", ...long.split("\n"), "⚙ Goal", "start"]);
+    expect(all.indexOf(reminder.text)).toBeGreaterThan(all.findIndex(row => row.endsWith("ls")));
   });
 });

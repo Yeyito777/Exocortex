@@ -20,9 +20,9 @@ export function pushInlineSystemNotice(
   // A message the agent sent the owner (send_user_message) or a reaction
   // (react_to_message) comes while its tool call runs, so no block is half done: it splits the
   // turn there like a steered message does, and stays in time order above the
-  // live turn (as the daemon stores it).
-  const ownerChatEntry = metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND;
-  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && !ownerChatEntry) {
+  // live turn (as the daemon stores it). So does a reminder, which comes as a response starts.
+  const betweenBlocks = metadata?.kind === SENT_MESSAGE_KIND || metadata?.kind === REACTION_KIND || metadata?.reminder === true;
+  if (state.pendingAI && !reconcileOnStop && state.pendingAI.blocks.length > 0 && !betweenBlocks) {
     state.streamingTailMessages.push(notice);
     return;
   }

@@ -635,7 +635,7 @@ describe("tool-result folding", () => {
     expect(entries[2].type).toBe("ai");
   });
 
-  test("client host and goal notices are for the model alone and are not shown", () => {
+  test("client host and goal notices are muted system entries with their kind", () => {
     const { entries } = build([
       { role: "assistant", content: "Earlier answer", metadata: null },
       createModelVisibleSystemNotice("The user is connected over /ssh from laptop.", "gpt-5.5", CLIENT_HOST_NOTICE_KIND, 1_000),
@@ -643,7 +643,9 @@ describe("tool-result folding", () => {
       { role: "user", content: "what can you run?", metadata: { startedAt: 1_000, endedAt: 1_000, model: "gpt-5.5", tokens: 0 } },
     ]);
 
-    expect(entries.map(entry => entry.type)).toEqual(["ai", "user"]);
+    expect(entries.map(entry => entry.type)).toEqual(["ai", "system", "system", "user"]);
+    expect(entries.slice(1, 3)).toEqual([CLIENT_HOST_NOTICE_KIND, GOAL_NOTICE_KIND].map(kind =>
+      expect.objectContaining({ color: "muted", metadata: expect.objectContaining({ kind }) })));
   });
 
   test("the folder agents notice is a muted system entry with its kind, never a user entry", () => {

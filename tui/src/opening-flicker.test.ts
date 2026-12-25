@@ -378,7 +378,7 @@ describe("remote conversation open frames", () => {
     const entries = shortTurns(12, "visible");
     const meta = { startedAt: 1, endedAt: 2, model: "m", tokens: 0 };
     // The SSH copy can still contain Chat ranges until the daemon sends
-    // the Messages view. A whole quiet wake may have no rows in that copy.
+    // the Messages view. A quiet wake's work may have no rows in that copy.
     for (let i = 0; i < 100; i++) {
       entries.push(
         { type: "user", text: "[chrono wake: periodic]", metadata: { ...meta, automation: { kind: "chrono_wake" } } },
@@ -395,7 +395,7 @@ describe("remote conversation open frames", () => {
     } finally {
       layout.mockRestore();
     }
-    expect(visibleHistory(state).join(" ")).toContain("visible answer 11");
+    expect(visibleHistory(state).join(" ")).toContain("[chrono wake: periodic]");
   });
 
   test("a refresh cut inside the newest turn refills after layout without waiting for a key", () => {

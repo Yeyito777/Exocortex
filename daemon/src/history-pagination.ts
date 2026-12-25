@@ -3,7 +3,7 @@ import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
 export type { HistoryViewport } from "./protocol";
-import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -347,16 +347,21 @@ export function estimateEntryRows(entry: DisplayEntry, cols: number): number {
   }
 }
 
+/** Rows of automated input cut to its start (tui planAutomation: at most 4 lines and 320 characters). */
+function automatedBubbleRows(entry: Extract<DisplayEntry, { type: "user" | "system" }>, cols: number): number {
+  return Math.min(4, wrappedRows(entry.text, cols - 2 * CONTENT_MARGIN_COLS)) + USER_ENTRY_CHROME_ROWS;
+}
+
 /**
  * Rows of an entry in a client that folds turns (tui/src/turncollapse.ts).
  * Entries arrive newest first, so `newerInTurn` says whether a newer assistant
  * entry of the same turn was already counted (this one then shows nothing).
  * An assistant entry shows only the text after its last tool round; one with none is a silent
  * turn, which folds under one row or into a run of background turns with
- * others, so it counts nothing; a notification never has a row of its own, nor
- * does a message from one of a top-level conversation's own subagents
- * (`isOwnSubagent`) unless it carries the agent-message header (it then reads
- * as from that agent). Like the unfolded estimate it errs low: work and run rows
+ * others, so it counts nothing. What the agent was told besides his words (a
+ * notification, a message from one of a top-level conversation's own subagents
+ * (`isOwnSubagent`), a notice to the model) shows only its start, unless it
+ * carries the agent-message header (it then reads as from that agent). Like the unfolded estimate it errs low: work and run rows
  * and margins are not counted.
  */
 export function estimateFoldedEntryRows(
@@ -373,15 +378,14 @@ export function estimateFoldedEntryRows(
         // agent: a provenance row and its body as text (tui turncollapse.ts).
         const { header, body } = splitAgentMessageHeader(entry.text);
         if (header) return estimateBlockRows({ type: "text", text: body }, cols) + 1;
-        return automation.sourceId && isOwnSubagent?.(automation.sourceId) ? 0 : estimateEntryRows(entry, cols);
+        return automation.sourceId && isOwnSubagent?.(automation.sourceId) ? automatedBubbleRows(entry, cols) : estimateEntryRows(entry, cols);
       }
       // Prompts another conversation sent (above) read as prompts.
       if (!isAutomatedUserPrompt(entry.text, entry.metadata)) return estimateEntryRows(entry, cols);
-      // The owner's relayed message shows as their bubble; other notifications have
-      // no row of their own (they lead their turn's work row, which is not counted).
+      // The owner's relayed message shows as their bubble.
       const relayed = ownerRelayedText(entry.text, entry.metadata);
       if (relayed !== null) return estimateEntryRows({ ...entry, text: relayed }, cols);
-      return 0;
+      return automatedBubbleRows(entry, cols);
     }
     case "ai": {
       if (newerInTurn) return 0;
@@ -389,6 +393,7 @@ export function estimateFoldedEntryRows(
       return reply > 0 ? aiEntryChromeRows(entry) + reply : 0;
     }
     case "system":
+      if (isModelNotice(entry.metadata)) return automatedBubbleRows(entry, cols);
       return isInformationalNotice(entry) ? 0 : estimateEntryRows(entry, cols);
     default:
       return estimateEntryRows(entry, cols);

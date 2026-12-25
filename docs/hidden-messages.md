@@ -1,11 +1,12 @@
 # What agents are told that you don't see
 
 Everything an agent receives besides the words you typed, in the order it gets it.
+The chat view shows none of it. **Ctrl+O** shows parts 2, 4 and 6 as automated bubbles, at most 4 lines of each; **Ctrl+I** shows them whole, with the tool calls. `/system` prints Exocortex's share of part 1.
 Texts are quoted as sent; `<…>` is filled in. The file named under each part is the source of truth.
 
 ## 1. At the start of every chat
 
-Sent before the first message, never shown.
+Sent before the first message. Too long for the chat; `/system` prints what Exocortex adds.
 
 **All agents** (`daemon/src/system.ts`)
 - One paragraph per external tool (each tool's `manifest.json`).
@@ -39,7 +40,7 @@ Added in front of the next message when something changed, once per change, and 
 | The model runs through `/proxy` | `This conversation's <provider> model runs through /proxy on <machine>, using that machine's login. …`, and when that ends |
 | A goal is set, changed or cleared | `Conversation goal (<status>): "<goal>" …` and how to finish it, or `The conversation goal was cleared.` |
 | A subagent is moved | `You were moved under another parent: your parent conversation is now <id>. …` |
-| Other agents work in the same folder | `[info] There are other agents working in this project: {<id>: <title>, …}`, then who joined or went idle. Ctrl+I shows this one; the others appear nowhere. |
+| Other agents work in the same folder | `[info] There are other agents working in this project: {<id>: <title>, …}`, then who joined or went idle. |
 
 Writing from the phone app adds nothing.
 
@@ -52,7 +53,7 @@ Only in chats that talk to you with `send_user_message` (`daemon/src/owner-chat.
 
 ## 4. Messages Exocortex sends in your place
 
-They start or join a turn like a message from you. The chat keeps them, folded away with the turn's work.
+They start or join a turn like a message from you.
 
 | Starts with | Sent when |
 |---|---|
@@ -72,7 +73,7 @@ They start or join a turn like a message from you. The chat keeps them, folded a
 
 ## 6. Claude Code's own mid-task reminders
 
-Claude chats only. They come from Claude Code, not Exocortex, and Exocortex doesn't show them.
+Claude chats only. They come from Claude Code, not Exocortex, which reads them from Claude Code's session file as each response starts (`daemon/src/providers/anthropic/session-reminders.ts`).
 
 - `The user hasn't heard from you in a while — say in a few words what you're doing, then continue.`
 - `One of your commands was slow. From now on, make slow commands finish sooner. …`
@@ -80,4 +81,5 @@ Claude chats only. They come from Claude Code, not Exocortex, and Exocortex does
 ## Reading the real ones
 
 The notices in part 2 are stored with the chat: rows in `messages` of `config/data/exocortex.sqlite3` whose `metadata_json` has a `kind` of `client_host`, `remote_host`, `conversation_goal`, `subagent_parent` or `folder_agents`.
-For Claude chats, parts 1 and 6 are the `attachment` entries of the session file under `~/.claude/projects/`.
+Part 6 is stored as `provider_notice` with `reminder: true`. Notices from before Dec 24, 2026 are stored but not on screen.
+For Claude chats, parts 1 and 6 are also the `attachment` entries of the session file under `~/.claude/projects/`.

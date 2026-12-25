@@ -342,8 +342,7 @@ export const LEGACY_CALL_STATUS_KIND = "realtime_call_status";
 export const PROVIDER_NOTICE_KIND = "provider_notice";
 /**
  * Notices that keep the model up to date on conversation state (the machines
- * client_bash and remote_bash reach, the conversation goal). They are for the
- * model alone: clients do not show them.
+ * client_bash and remote_bash reach, the conversation goal). See isModelNotice.
  */
 export const CLIENT_HOST_NOTICE_KIND = "client_host";
 export const REMOTE_HOST_NOTICE_KIND = "remote_host";
@@ -529,13 +528,24 @@ export function isSentMessageEntry(msg: { role: string; metadata?: Pick<MessageM
 
 /** Tells a subagent moved with exo reparent who its parent is now. */
 export const SUBAGENT_PARENT_NOTICE_KIND = "subagent_parent";
-export const MODEL_ONLY_NOTICE_KINDS: readonly string[] = [CLIENT_HOST_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, GOAL_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND];
 /**
  * The other agents working in a conversation's folder (daemon/src/folder-agents.ts),
- * told to the model before a turn-starting message. Clients fold it away like an
- * informational notice; Ctrl+O shows it as automated text, never as the user's.
+ * told to the model before a turn-starting message.
  */
 export const FOLDER_AGENTS_NOTICE_KIND = "folder_agents";
+const MODEL_NOTICE_KINDS: readonly string[] = [
+  CLIENT_HOST_NOTICE_KIND, REMOTE_HOST_NOTICE_KIND, GOAL_NOTICE_KIND, SUBAGENT_PARENT_NOTICE_KIND, FOLDER_AGENTS_NOTICE_KIND,
+];
+
+/**
+ * Whether a system entry is what the model was told and the user was not: a
+ * notice before a message (daemon turn-notices.ts), or a reminder the
+ * provider's own agent gave it mid-turn. The chat view leaves it out; the
+ * messages view and the ones with the turn's work show it as an automated bubble.
+ */
+export function isModelNotice(metadata: Pick<MessageMetadata, "kind" | "reminder"> | null | undefined): boolean {
+  return metadata?.reminder === true || (metadata?.kind !== undefined && MODEL_NOTICE_KINDS.includes(metadata.kind));
+}
 
 /** One agent in a folder_agents notice: the set it left the model with. */
 export interface FolderAgentRef {
@@ -551,13 +561,13 @@ export interface FolderAgentRef {
  * Transcript notices that only report what happened and needed nothing from
  * the user: a daemon restart or a stop the user asked for (the turn resumes or
  * was meant to end), a retry in progress, a finished compaction, a provider
- * notice. Folded history hides them with the turn's work (Ctrl+O shows them);
- * the TUI keeps a stop in view until something follows it. Errors (any other `✗ …`), warnings (`⚠ …`) and a wait for a usage-limit
+ * notice. So is what only the model was told (isModelNotice). Folded
+ * history hides them with the turn's work (Ctrl+I shows them); the TUI keeps a stop in view until something follows it. Errors (any other `✗ …`), warnings (`⚠ …`) and a wait for a usage-limit
  * reset stay in view.
  */
-export function isInformationalNotice(notice: { text: string; metadata?: Pick<MessageMetadata, "kind"> | null }): boolean {
+export function isInformationalNotice(notice: { text: string; metadata?: Pick<MessageMetadata, "kind" | "reminder"> | null }): boolean {
   const kind = notice.metadata?.kind;
-  if (kind === CONTEXT_COMPACTION_FINISHED_KIND || kind === PROVIDER_NOTICE_KIND || kind === FOLDER_AGENTS_NOTICE_KIND) return true;
+  if (kind === CONTEXT_COMPACTION_FINISHED_KIND || kind === PROVIDER_NOTICE_KIND || isModelNotice(notice.metadata)) return true;
   const text = notice.text;
   return text === CONTEXT_COMPACTION_FINISHED_TEXT
     || text === "✗ Daemon restarted"
@@ -838,6 +848,12 @@ export interface MessageMetadata {
   clientOrigin?: string;
   /** On a folder_agents notice: the agents the model knows are working in its folder after it. */
   folderAgents?: FolderAgentRef[];
+  /**
+   * On a provider notice: a reminder the provider's own agent (Claude Code)
+   * gave the model mid-turn, in its words. Clients that don't know the field
+   * fold it like any provider notice.
+   */
+  reminder?: true;
   /** Set when the turn ran on API credits instead of a Claude subscription. */
   billing?: MessageBilling;
   /**

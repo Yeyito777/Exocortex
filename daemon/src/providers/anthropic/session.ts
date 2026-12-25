@@ -24,6 +24,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { totalmem } from "os";
+import { join } from "path";
 import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createAbortError, createDetachedTurnError } from "../../abort";
 import type { ToolExecutor } from "../../agent";
@@ -40,6 +41,7 @@ import type { ClaudeRelay } from "./relay-client";
 import { MAIN_ACCOUNT_ID } from "./accounts";
 import { ApiCreditUsageMeter, type ApiCreditKey } from "./api-credits";
 import { endsInterruptedTurn, REPLAYED_FIELD, startsClaudeTurn, type RelayHistoryMark, type RelayResumePoint } from "./relay-protocol";
+import { claudeSessionDir, SessionReminders } from "./session-reminders";
 import { agentTitlesInHistory, commitInterruptedRound, finalizeClaudeStream, pushClaudeMessage, takeQueuedInput, type ClaudeStreamState } from "./stream";
 import type { AnthropicAssistantProviderData } from "./types";
 
@@ -460,6 +462,7 @@ interface Turn {
   backlog: SdkRecord[] | null;
   /** The result that ended the turn, once it has. */
   through?: string;
+  reminders: SessionReminders;
   finish(result: StreamResult | null, error?: unknown): void;
 }
 
@@ -474,6 +477,11 @@ function str(value: unknown): string | undefined {
 function contentBlocks(message: SdkRecord): SdkRecord[] {
   const content = asRecord(message.message)?.content;
   return Array.isArray(content) ? content.map(asRecord).filter((block): block is SdkRecord => block !== null) : [];
+}
+
+/** The first frame of a response to the main thread. */
+function startsModelCall(message: SdkRecord): boolean {
+  return message.type === "stream_event" && !message.parent_tool_use_id && asRecord(message.event)?.type === "message_start";
 }
 
 function wakeIdOf(message: ApiMessage): string | null {
@@ -725,6 +733,7 @@ export class ClaudeCodeSession {
         source: queued ?? null,
         input: null,
         backlog: null,
+        reminders: new SessionReminders(),
         finish: (result, error) => {
           clearInterval(heartbeat);
           signal?.removeEventListener("abort", onAbort);
@@ -942,7 +951,7 @@ export class ClaudeCodeSession {
       this.callsSinceResult = 0;
     } else if (message.type === "system" && message.subtype === "task_notification") {
       this.noteTask(message);
-    } else if (message.type === "stream_event" && !message.parent_tool_use_id && asRecord(message.event)?.type === "message_start") {
+    } else if (startsModelCall(message)) {
       if (this.callsSinceResult++ > 0) this.takeInNotes();
     }
   }
@@ -969,6 +978,7 @@ export class ClaudeCodeSession {
     }
     try {
       this.noteProgress(message);
+      if (startsModelCall(message)) this.passReminders(turn);
       pushClaudeMessage(turn.state, message);
     } catch (error) {
       this.failTurn(turn, error);
@@ -976,6 +986,13 @@ export class ClaudeCodeSession {
     }
     if (message.type === "result" && turn.state.done) turn.through = str(message.uuid);
     this.complete(turn);
+  }
+
+  /** Show the reminders Claude Code added to the request being answered now. */
+  private passReminders(turn: Turn): void {
+    if (!this.sessionId) return;
+    const file = join(claudeSessionDir(turn.state.cwd, this.account), `${this.sessionId}.jsonl`);
+    for (const text of turn.reminders.take(file)) turn.state.callbacks.onProviderReminder?.(text);
   }
 
   /** End the turn at its result, unless Claude Code has queued input of it still to take in. */
