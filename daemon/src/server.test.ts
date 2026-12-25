@@ -1,4 +1,5 @@
 import { describe, expect, mock, test } from "bun:test";
+import { EventEmitter, once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -79,6 +80,75 @@ test("queue images travel once per socket, again on change or re-add, and always
   server.sendTo(connection, { type: "queue_updated", messages: [] });
   expect(connection.queueImages).toBeUndefined();
   expect(send(connection)).toBeGreaterThan(image.base64.length);
+});
+
+describe("daemon replies during disconnect", () => {
+  const event = { type: "tool_outputs_loaded" as const, reqId: "a", convId: "c", outputs: [] };
+
+  test.skipIf(process.platform === "win32")("a late event cannot truncate a queued reply after peer FIN", async () => {
+    const root = await mkdtemp(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "exo-fin-"));
+    const endpoint = join(root, "s.sock");
+    const joined = Promise.withResolvers<ConnectedClient>();
+    const server = new DaemonServer(endpoint, connection => joined.resolve(connection));
+    let peer: Socket | undefined;
+    try {
+      await server.start();
+      peer = connect(endpoint);
+      peer.write('{"type":"ping"}\n');
+      const connection = await joined.promise;
+      const reply = { type: "error" as const, message: "🍋".repeat(512 * 1024) };
+      const expected = server.sendTo(connection, reply, true);
+      const ended = once(connection.socket, "end");
+      peer.end();
+      await ended;
+      // net ends the writable side on the next turn. The peer still wants the queued reply.
+      await new Promise(resolve => setImmediate(resolve));
+      server.sendTo(connection, { type: "ack", reqId: "late" });
+      let bytes = 0;
+      const received = once(peer, "end");
+      peer.on("data", chunk => { bytes += chunk.length; });
+      await received;
+      expect(bytes).toBe(expected);
+    } finally {
+      peer?.destroy();
+      await server.stop();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("an ended socket takes no new multipart replies while previous writes flush", async () => {
+    const server = new DaemonServer("unused", () => {});
+    const connection = client();
+    const write = mock(() => true), next = mock(async () => null), close = mock(() => {});
+    connection.socket = { destroyed: false, writableEnded: true, write } as unknown as Socket;
+    server.sendWith(connection, event, "outputs", Buffer.from("1"));
+    await server.sendRead(connection, event, "outputs", { head: true, next, close });
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(next).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  test("close during backpressure releases both reads without fetching another piece or flushing held lines", async () => {
+    const server = new DaemonServer("unused", () => {});
+    const connection = client();
+    const write = mock((data: string | Uint8Array) => typeof data === "string");
+    const socket = Object.assign(new EventEmitter(), { destroyed: false, write });
+    connection.socket = socket as unknown as Socket;
+    const next = mock(async () => Buffer.from("1")), close = mock(() => {});
+    const first = server.sendRead(connection, event, "outputs", { head: true, next, close });
+    const second = server.sendRead(connection, event, "outputs", { head: true, next, close });
+    server.sendTo(connection, { type: "ack", reqId: "held" });
+    await Promise.resolve();
+    expect(socket.listenerCount("drain")).toBe(1);
+    socket.destroyed = true;
+    socket.emit("close");
+    await Promise.all([first, second]);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(2); // header and first piece
+    expect(connection.held).toBeUndefined();
+    expect(socket.listenerCount("drain")).toBe(0);
+  });
 });
 
 describe("daemon JSON-lines Unicode transport", () => {

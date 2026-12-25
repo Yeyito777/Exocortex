@@ -27,10 +27,16 @@ let clientIdCounter = 0;
 /** How long a client may take no byte of a sendRead before it is cut off: the read holds a database snapshot open. */
 const STALLED_CLIENT_MS = 60_000;
 
+// After peer FIN, net can still be flushing an earlier reply. Writing again
+// during that window can destroy the socket with EPIPE and truncate the reply.
+function canWrite(socket: Socket): boolean {
+  return !socket.destroyed && !socket.writableEnded;
+}
+
 /** The client took what was written, or is gone. */
 function drained(socket: Socket): Promise<void> {
   return new Promise(resolve => {
-    if (socket.destroyed) { resolve(); return; }
+    if (!canWrite(socket)) { resolve(); return; }
     const timer = setTimeout(() => socket.destroy(), STALLED_CLIENT_MS);
     const done = () => { clearTimeout(timer); socket.off("drain", done); socket.off("close", done); resolve(); };
     socket.once("drain", done);
@@ -303,7 +309,7 @@ export class DaemonServer {
   }
 
   private write(client: ConnectedClient, event: Event, measureBytes: boolean): number {
-    if (client.socket.destroyed) return 0;
+    if (!canWrite(client.socket)) return 0;
     if (event.type === "conversations_list") client.hasState = true;
     if (client.providerProxyLink && event.type !== "error" && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type)) return 0;
     try {
@@ -322,7 +328,7 @@ export class DaemonServer {
 
   /** Send an event whose array `field` holds `items`: JSON, comma-separated. */
   sendWith<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, items: Uint8Array): void {
-    if (client.socket.destroyed || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) return;
+    if (!canWrite(client.socket) || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) return;
     const { [field]: _empty, ...rest } = event;
     for (const data of [`${JSON.stringify(rest).slice(0, -1)},${JSON.stringify(field)}:[`, items, "]}\n"]) {
       if (client.held) client.held.push(data); else client.socket.write(data);
@@ -344,7 +350,7 @@ export class DaemonServer {
 
   private async writeRead<E extends Event>(client: ConnectedClient, event: E, field: keyof E & string, read: StoredRead): Promise<number> {
     const { socket } = client;
-    if (socket.destroyed || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) { read.close(); return 0; }
+    if (!canWrite(socket) || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) { read.close(); return 0; }
     if (event.type === "conversations_list") client.hasState = true;
     const held: Array<string | Uint8Array> = client.held = [];
     const { [field]: first, ...rest } = event;
@@ -354,22 +360,25 @@ export class DaemonServer {
     try {
       write(`${JSON.stringify(rest).slice(0, -1)},${JSON.stringify(field)}:[${items}`);
       let any = items !== "";
-      for (let piece = await read.next(); piece && !socket.destroyed; piece = await read.next()) {
+      // Both next() and a wait for drain can resume after the client left.
+      while (canWrite(socket)) {
+        const piece = await read.next();
+        if (!canWrite(socket)) break;
+        if (!piece) { write("]}\n"); break; }
         if (any) write(",");
         any = true;
         if (!write(piece) && !read.inMemory) await drained(socket);
       }
-      write("]}\n");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       log("error", `server: ${event.type} stopped: ${message}`);
       // The line stays broken, which clients skip; the error answers the request.
       const { reqId, convId } = event as { reqId?: string; convId?: string };
-      write(`\n${JSON.stringify({ type: "error", ...(reqId ? { reqId } : {}), ...(convId ? { convId } : {}), message })}\n`);
+      if (canWrite(socket)) write(`\n${JSON.stringify({ type: "error", ...(reqId ? { reqId } : {}), ...(convId ? { convId } : {}), message })}\n`);
     } finally {
       read.close();
       client.held = undefined;
-      for (const line of held) socket.write(line);
+      if (canWrite(socket)) for (const line of held) socket.write(line);
     }
     return bytes;
   }
