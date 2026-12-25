@@ -45,6 +45,24 @@ describe("usage reset status block", () => {
     expect(stripAnsi(block!.rows[1]).length).toBe(block!.width);
   });
 
+  test("a cached count is no longer reliable once its first grant expires", () => {
+    const now = 1_700_000_000_000;
+    const state = stateWithUsageResets();
+    state.provider = "anthropic";
+    state.authByProvider.anthropic = true;
+    const usage = {
+      fiveHour: null, sevenDay: null,
+      resetCredits: { availableCount: 2, nextExpiresAt: now },
+    };
+    state.usageByProvider.anthropic = usage;
+    Date.now = () => now - 1;
+    expect(usageResetsBlock(state)).not.toBeNull();
+    Date.now = () => now;
+    expect(usageResetsBlock(state)).toBeNull();
+    usage.resetCredits = { availableCount: 1, nextExpiresAt: now + 60_000 };
+    expect(stripAnsi(usageResetsBlock(state)!.rows[0])).toContain("Usage Resets: 1");
+  });
+
   test("does not appear when no usage resets are available", () => {
     const state = stateWithUsageResets();
     state.usageByProvider.openai!.resetCredits = { availableCount: 0, nextExpiresAt: null };

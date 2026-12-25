@@ -126,6 +126,14 @@ describe("OpenAI usage header parsing", () => {
       1_700_000_000_000,
     ).resetCredits).toEqual(previous.resetCredits);
 
+    // A fresh count can be unchanged even when an old grant expired.
+    expect(mergeRemoteUsageForTest(
+      previous,
+      { rate_limit_reset_credits: { available_count: 2 } },
+      null,
+      1_800_000_000_000,
+    ).resetCredits).toEqual({ availableCount: 2, nextExpiresAt: null });
+
     expect(mergeRemoteUsageForTest(
       previous,
       { rate_limit_reset_credits: { available_count: 1 } },

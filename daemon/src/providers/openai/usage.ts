@@ -309,7 +309,7 @@ function mergeRemoteUsage(
   now: number,
 ): UsageData {
   const windows = remoteWindows(payload, previous, now);
-  const resetCredits = remoteResetCredits(payload, details, previous?.resetCredits);
+  const resetCredits = remoteResetCredits(payload, details, previous?.resetCredits, now);
   return {
     fiveHour: windows.fiveHour,
     sevenDay: windows.sevenDay,
@@ -361,6 +361,7 @@ function remoteResetCredits(
   payload: OpenAIRemoteUsagePayload | null,
   details: OpenAIResetCreditDetailsPayload | null,
   previous: UsageResetCredits | null | undefined,
+  now: number,
 ): UsageResetCredits | null | undefined {
   const detailedCount = parseAvailableCount(details?.available_count);
   if (detailedCount !== null) {
@@ -376,6 +377,7 @@ function remoteResetCredits(
     return {
       availableCount: summaryCount,
       nextExpiresAt: summaryCount > 0 && previous?.availableCount === summaryCount
+        && previous.nextExpiresAt !== null && previous.nextExpiresAt > now
         ? previous.nextExpiresAt
         : null,
     };

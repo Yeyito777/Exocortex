@@ -29,10 +29,14 @@ export function usageResetsBlock(state: RenderState): StatusBlock | null {
   const resetCredits = state.usageByProvider[state.provider]?.resetCredits;
   if (!resetCredits || resetCredits.availableCount <= 0) return null;
 
+  const now = Date.now();
+  // The snapshot gives only the nearest expiry, so wait for a fresh count.
+  if (resetCredits.nextExpiresAt !== null && resetCredits.nextExpiresAt <= now) return null;
+
   const countLabel = "  Usage Resets: ";
   const count = String(resetCredits.availableCount);
   const expiryLabel = "  Next Expiry: ";
-  const expiry = formatTimeUntil(resetCredits.nextExpiresAt, Date.now());
+  const expiry = formatTimeUntil(resetCredits.nextExpiresAt, now);
   const countWidth = countLabel.length + count.length;
   const expiryWidth = expiryLabel.length + expiry.length;
   const width = Math.max(countWidth, expiryWidth);
