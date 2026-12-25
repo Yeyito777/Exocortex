@@ -5,8 +5,8 @@
  * point only. Each committed tool round and finished turn records the thread
  * and a fresh mark on its last message; `heads` remembers each thread's
  * newest mark. A turn whose latest recorded mark is still its thread's head
- * (same workspace, same instructions and host tools) continues that thread
- * and sends only what came after. After a rewind to a completed turn, fork
+ * (same workspace, same host tools) continues that thread and sends only what
+ * came after, with the new instructions first if they changed. After a rewind to a completed turn, fork
  * through that turn to preserve Codex's own compacted context. Otherwise
  * start a new thread: the earlier history goes in as native
  * Responses items (thread/inject_items), the trailing user messages as the
@@ -14,7 +14,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ApiContentBlock, ApiMessage } from "../../../messages";
@@ -24,6 +24,7 @@ import { isValidImagePayload } from "../../../image-validation";
 import { trailingUserMessages } from "../../anthropic/prompt";
 import type { ToolDef } from "../../anthropic/host-tools";
 import { buildOpenAIInput, type OpenAIInputItem } from "../request";
+import { codexHome } from "./binary";
 import type { CodexAssistantProviderData } from "./types";
 
 export type CodexResumePoint = CodexAssistantProviderData["codex"];
@@ -200,17 +201,85 @@ function matchesPastWording(fingerprint: string, system: string, tools: readonly
   return false;
 }
 
-/** planCodexPrompt, reusing a thread only if it was started with these instructions, tools and account. */
+/** What a thread cannot take on later: its host tools and its account. */
+export function codexToolShape(tools: readonly ToolDef[], scope?: string | null): string {
+  return codexShape("", tools, scope);
+}
+
+const HINTS_HEADING = "\n\n# Exocortex tools\n\n";
+
+/** The developer instructions of a thread. */
+export function codexDeveloperInstructions(system: string, toolHints: string | null | undefined): string {
+  return [system, toolHints ? HINTS_HEADING.trimStart() + toolHints : ""].filter(Boolean).join("\n\n");
+}
+
+/** Codex writes a thread's tools and instructions first; both are far smaller than this. */
+const ROLLOUT_HEAD_BYTES = 1024 * 1024;
+
+/**
+ * The Exocortex system prompt a thread was started with, from Codex's record
+ * of it. Only for marks without `toolShape` (before Dec 25 2026).
+ */
+function recordedSystem(threadId: string, home: string): string | null {
+  if (!/^[\w-]+$/.test(threadId)) return null;
+  try {
+    const [path] = new Bun.Glob(`sessions/*/*/*/rollout-*-${threadId}.jsonl`).scanSync({ cwd: home, absolute: true });
+    if (!path) return null;
+    const head = Buffer.alloc(ROLLOUT_HEAD_BYTES);
+    const file = openSync(path, "r");
+    let read: number;
+    try { read = readSync(file, head, 0, head.length, 0); } finally { closeSync(file); }
+    const lines = head.toString("utf8", 0, read).split("\n").slice(0, -1);
+    // Codex's own instructions, then Exocortex's.
+    const developer = lines.flatMap(line => {
+      const { type, payload } = JSON.parse(line) as { type?: string; payload?: { type?: string; role?: string; content?: { text?: string }[] } };
+      return type === "response_item" && payload?.type === "message" && payload.role === "developer" ? [payload.content?.[0]?.text ?? ""] : [];
+    });
+    const text = developer[1];
+    if (!text) return null;
+    const hints = text.lastIndexOf(HINTS_HEADING);
+    return hints < 0 ? text : text.slice(0, hints);
+  } catch (error) {
+    log("warn", `codex: could not read how thread ${threadId} started: ${error instanceof Error ? error.message : error}`);
+    return null;
+  }
+}
+
+export interface CodexThreadPlan extends CodexPromptPlan {
+  fingerprint: string;
+  shape: string;
+  toolShape: string;
+  /** The thread goes on, but was last told other instructions: give it the current ones. */
+  newInstructions: boolean;
+}
+
+/**
+ * planCodexPrompt, reusing a thread only if it has these tools and this
+ * account. The system prompt changes with every external tool, so other
+ * instructions must not cost every conversation its thread and the context
+ * Codex compacted in it (on Dec 25 2026 a new tool did).
+ */
 export function planCodexThread(
-  messages: ApiMessage[], cwd: string, system: string, tools: readonly ToolDef[], scope?: string | null,
-): CodexPromptPlan & { fingerprint: string; shape: string } {
-  const fingerprint = codexFingerprint(system, tools, scope);
-  const shape = codexShape(system, tools, scope);
+  messages: ApiMessage[], cwd: string, system: string, tools: readonly ToolDef[], scope?: string | null, home?: string,
+): CodexThreadPlan {
+  const current = { fingerprint: codexFingerprint(system, tools, scope), shape: codexShape(system, tools, scope), toolShape: codexToolShape(tools, scope) };
   const plan = planCodexPrompt(messages, cwd);
   const source = plan.resume ?? plan.fork?.source;
-  if (!source || source.fingerprint === fingerprint || source.shape === shape
-      || matchesPastWording(source.fingerprint, system, tools, scope)) return { ...plan, fingerprint, shape };
-  return { resume: null, pending: messages, fingerprint, shape };
+  if (!source || source.fingerprint === current.fingerprint || source.shape === current.shape
+      || matchesPastWording(source.fingerprint, system, tools, scope)) return { ...plan, ...current, newInstructions: false };
+  let sameTools = source.toolShape === current.toolShape;
+  if (source.toolShape === undefined) {
+    // The recorded instructions reproduce the mark only with the same tools and account.
+    const before = recordedSystem(source.threadId, home ?? codexHome());
+    sameTools = before !== null && (source.shape === codexShape(before, tools, scope) || source.fingerprint === codexFingerprint(before, tools, scope));
+  }
+  if (sameTools) return { ...plan, ...current, newInstructions: true };
+  return { resume: null, pending: messages, ...current, newInstructions: false };
+}
+
+/** Tells a thread that goes on what its instructions are now. Codex itself uses them from its next compaction. */
+export function codexInstructionsItem(instructions: string): Record<string, unknown> {
+  return { type: "message", role: "developer", content: [{ type: "input_text", text: `The instructions from Exocortex have changed. These replace the earlier ones:\n\n${instructions}` }] };
 }
 
 /**

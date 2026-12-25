@@ -608,6 +608,8 @@ describe("automatic context compaction state", () => {
           responseCompleted: true,
         };
       }
+      // The text comes only once all of it is written, after minutes of silence.
+      expect(options?.maxSilenceMs).toBeGreaterThan(10 * 60_000);
       return {
         text: "faithful plaintext fallback",
         thinking: "",

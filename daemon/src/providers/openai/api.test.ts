@@ -63,7 +63,7 @@ function mockOpenAIWebSocket(
     events?: Array<Record<string, unknown>>;
     error?: Error;
     headers?: HeadersInit;
-    nextMessage?: (signal?: AbortSignal) => Promise<MockWebSocketMessage>;
+    nextMessage?: (signal?: AbortSignal, timeoutMs?: number) => Promise<MockWebSocketMessage>;
   }>,
 ): MockWebSocketCall[] {
   const calls: MockWebSocketCall[] = [];
@@ -79,8 +79,8 @@ function mockOpenAIWebSocket(
       async sendText(text: string) {
         call.sent.push(text);
       },
-      async nextMessage(_timeoutMs: number, nextSignal?: AbortSignal) {
-        if (config.nextMessage) return config.nextMessage(nextSignal ?? signal);
+      async nextMessage(timeoutMs: number, nextSignal?: AbortSignal) {
+        if (config.nextMessage) return config.nextMessage(nextSignal ?? signal, timeoutMs);
         return queued.shift() ?? { type: "close" as const };
       },
       close() { closed = true; },
@@ -147,6 +147,15 @@ describe("OpenAI HTTP/SSE tool-input activity", () => {
       );
     });
   }
+});
+
+test("a request may allow a longer silence, and then tries only three times", async () => {
+  const waited: number[] = [];
+  const silent = { nextMessage: async (_signal?: AbortSignal, ms?: number) => { waited.push(ms!); throw new Error("No websocket data"); } };
+  mockOpenAIWebSocket([silent, silent, silent]);
+  await expect(streamMessageWithSession({ accessToken: "test-token", accountId: "acct" }, [{ role: "user", content: "summarize" }], "gpt-6-astra",
+    { onText: () => {}, onThinking: () => {} }, { maxSilenceMs: 900_000 })).rejects.toThrow("No websocket data");
+  expect(waited).toEqual([900_000, 900_000, 900_000]);
 });
 
 describe("OpenAI automatic HTTPS fallback", () => {

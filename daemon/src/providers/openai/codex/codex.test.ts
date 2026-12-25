@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defaultExocortexConfig, writeExocortexConfig, type SafetyConfig } from "@exocortex/shared/config";
@@ -18,7 +18,7 @@ import { getMaxContext } from "../../registry";
 import { codexHandlesRequest, streamCodexMessage } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
-import { codexFingerprint, codexHistoryItems, codexShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
+import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape, codexToolShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
@@ -286,6 +286,33 @@ describe("Codex prompt planning", () => {
     const plan = planCodexThread(at(before), cwd, "system", tools);
     expect(plan.resume?.threadId).toBe("worded");
     expect(plan.shape).toBe(codexShape("system", tools));
+  });
+
+  test("other instructions keep a thread with the same tools and account", () => {
+    const at = (extra: object): ApiMessage[] => [
+      { role: "assistant", content: "done", providerData: { codex: { threadId: "told-before", mark: "head", cwd, fingerprint: codexFingerprint("before", toolDefs, "one"), ...extra } } },
+      { role: "user", content: "go" },
+    ];
+    setThreadHead("told-before", "head");
+    const marked = at({ shape: codexShape("before", toolDefs, "one"), toolShape: codexToolShape(toolDefs, "one") });
+    expect(planCodexThread(marked, cwd, "before", toolDefs, "one").newInstructions).toBe(false);
+    expect(planCodexThread(marked, cwd, "after", toolDefs, "one")).toMatchObject({ resume: { threadId: "told-before" }, pending: [marked[1]], newInstructions: true });
+    expect(planCodexThread(marked, cwd, "after", toolDefs, "two")).toMatchObject({ resume: null, pending: marked, newInstructions: false });
+    expect(planCodexThread(marked, cwd, "after", [], "one").resume).toBeNull();
+
+    // A mark without toolShape is checked against what Codex recorded when the thread started.
+    const home = join(dir, "recorded");
+    const plan = (messages: ApiMessage[], tools = toolDefs) => planCodexThread(messages, cwd, "after", tools, "one", home);
+    const old = at({ shape: codexShape("before", toolDefs, "one") });
+    expect(plan(old).resume).toBeNull();
+    mkdirSync(join(home, "sessions/2026/12/24"), { recursive: true });
+    const said = (text: string) => ({ type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text }] } });
+    writeFileSync(join(home, "sessions/2026/12/24/rollout-2026-12-24T20-51-53-told-before.jsonl"),
+      [{ type: "session_meta", payload: {} }, said("You are Codex."), said("before\n\n# Exocortex tools\n\nHints."), said("later")].map(line => JSON.stringify(line)).join("\n") + "\n");
+    expect(plan(old)).toMatchObject({ resume: { threadId: "told-before" }, newInstructions: true });
+    expect(plan(at({}))).toMatchObject({ resume: { threadId: "told-before" }, newInstructions: true });
+    expect(plan(old, []).resume).toBeNull();
+    expect(plan(at({ shape: codexShape("something else", toolDefs, "one"), fingerprint: "x" })).resume).toBeNull();
   });
 
   test("recognizes structured and wrapped remote compact overflow errors", () => {
@@ -635,7 +662,7 @@ describe("Codex turns on the app-server", () => {
     expect(shouldAutoCompact(244_800, limit)).toBe(true);
     expect(planCodexThread(messages, cwd, "", toolDefs, "chatgpt:other").pending).toBe(messages);
     expect(planCodexThread(messages, "/other", "", toolDefs).pending).toBe(messages);
-    expect(planCodexThread(messages, cwd, "changed", toolDefs).pending).toBe(messages);
+    expect(planCodexThread(messages, cwd, "changed", toolDefs).pending).toEqual([edit]);
     const result = await runCodexTurn("edit", messages, model, turnCallbacks([]), options, auth);
     const sent = requests();
     const fork = result.assistantProviderData!.codex!.threadId;
@@ -648,6 +675,36 @@ describe("Codex turns on the app-server", () => {
     });
     expect(sent.some(r => r.method === "thread/inject_items")).toBe(false);
     expect(planCodexThread([...messages, ...result.transcriptMessages!], cwd, "", toolDefs).resume?.threadId).toBe(fork);
+  });
+
+  test("changed instructions reach a thread that goes on, and the ones it compacts with", async () => {
+    useFakeServer();
+    const auth = { auth: { type: "apiKey" as const, apiKey: "sk-test" }, accountKey: null };
+    const run = async (messages: ApiMessage[], system: string) => {
+      const from = requests().length;
+      const result = await runCodexTurn("told", messages, "gpt-6.3-astra", turnCallbacks([]), { tools: toolDefs, system, workingDirectory: cwd, toolExecutor: executor }, auth);
+      return { sent: requests().slice(from).filter(r => /^(thread|turn)\/(start|resume|fork|inject_items)$/.test(r.method)), point: result.assistantProviderData!.codex! };
+    };
+    const go: ApiMessage = { role: "user", content: "go" };
+    const told = (instructions: string) => ({ items: [codexInstructionsItem(instructions)] });
+    const mark = { threadId: "kept-thread", mark: "m1", cwd, fingerprint: codexFingerprint("one", toolDefs), shape: codexShape("one", toolDefs), toolShape: codexToolShape(toolDefs) };
+    setThreadHead("kept-thread", "m1");
+    const at = (codex: typeof mark | Awaited<ReturnType<typeof run>>["point"]): ApiMessage[] => [{ role: "user", content: "x".repeat(2_000_000) }, { role: "assistant", content: "done", providerData: { codex } }, go];
+
+    const resumed = await run(at(mark), "two");
+    expect(resumed.sent.map(r => r.method)).toEqual(["thread/resume", "thread/inject_items", "turn/start"]);
+    expect(resumed.sent[0].params).toMatchObject({ threadId: "kept-thread", developerInstructions: expect.stringMatching(/^two/) });
+    expect(resumed.sent[1].params).toMatchObject(told(resumed.sent[0].params.developerInstructions as string));
+    expect(resumed.point).toMatchObject({ threadId: "kept-thread", shape: codexShape("two", toolDefs), fingerprint: codexFingerprint("two", toolDefs) });
+
+    expect((await run(at(resumed.point), "two")).sent.map(r => r.method)).toEqual(["turn/start"]);
+
+    // The thread is loaded now: only a fork takes instructions to compact with.
+    setThreadHead("kept-thread", resumed.point.mark);
+    const forked = await run(at(resumed.point), "three");
+    expect(forked.sent.map(r => r.method)).toEqual(["thread/fork", "thread/inject_items", "turn/start"]);
+    expect(forked.sent[0].params).toMatchObject({ threadId: "kept-thread", developerInstructions: expect.stringMatching(/^three/) });
+    expect(forked.point.threadId).toMatch(/^fork-/);
   });
 
   function legacyEdit(): ApiMessage[] {

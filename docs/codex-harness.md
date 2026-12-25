@@ -65,11 +65,18 @@ app-server protocol changes between them are additive).
 ## What runs where
 
 - **Conversation turns** with tools go to Codex. Each conversation keeps one
-  Codex thread. The next turn continues it while the system prompt, tool names
-  and schemas, cwd and the transcript up to the last turn are unchanged.
-  Rewording a tool description or a parameter's description keeps existing
-  threads (`codexShape`); they go on with the wording they started with.
-  Anything else drops the thread of every OpenAI conversation. After an edit or
+  Codex thread. The next turn continues it while tool names and schemas, the
+  account, cwd and the transcript up to the last turn are unchanged. When the
+  system prompt has changed (every new external tool does that), the thread is
+  resumed with the new one as its developer instructions, which Codex uses from
+  its next compaction, and is told it at once in a developer message
+  (`codexInstructionsItem`). Codex cannot change those of a thread it has
+  loaded, so that one is forked first. Marks from before Dec 25, 2026 don't
+  have the tools' own hash (`toolShape`): Codex's record of the thread shows
+  what it started with. Rewording a tool description or a parameter's
+  description also keeps existing threads (`codexShape`); they go on with the
+  wording they started with. Other tool changes drop the thread of every OpenAI
+  conversation. After an edit or
   undo, Exocortex forks through the last retained completed turn and checks
   the fork ends there before sending new input. Codex keeps its existing
   checkpoints and applies the selected model's window to the branch. Only

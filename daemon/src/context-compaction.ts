@@ -29,6 +29,9 @@ export const AUTO_COMPACTION_FRACTION = 0.9;
 const OPENAI_RETAINED_USER_TOKENS = 64_000;
 const PLAINTEXT_RETAINED_USER_TOKENS = 20_000;
 const SUMMARY_MAX_OUTPUT_TOKENS = 12_000;
+// OpenAI sends a summary's text only once all of it is written: 3-4 minutes of
+// silence for one segment, over 5 for the merge at high effort (Dec 25 2026).
+const SUMMARY_MAX_SILENCE_MS = 15 * 60_000;
 // OpenAI's normal transient-error loop allows eight retries after the initial
 // request. Native compaction shares one operation-wide budget with that loop.
 const NATIVE_REQUEST_MAX_ATTEMPTS = 9;
@@ -743,6 +746,7 @@ async function requestPlaintextSummary(
     // adopted and can be invalidated when the replacement window is installed.
     turnSession: options.provider === "openai" ? options.turnSession : undefined,
     maxTokens: SUMMARY_MAX_OUTPUT_TOKENS,
+    maxSilenceMs: SUMMARY_MAX_SILENCE_MS,
     preferHttp: true,
     compaction: false,
     promptCacheKey: options.provider === "openai" && options.turnSession

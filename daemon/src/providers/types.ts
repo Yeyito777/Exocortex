@@ -272,6 +272,8 @@ export interface StreamOptions {
   tracking?: TokenTrackingContext;
   /** Prefer a simple HTTP/SSE request for one-shot, tool-free calls when the provider supports it. */
   preferHttp?: boolean;
+  /** How long the answer may send nothing before the request counts as dead, where the provider's usual limit is too short. */
+  maxSilenceMs?: number;
   /** Provider-created state shared by all model rounds within one assistant turn. */
   turnSession?: ProviderTurnSession;
   /** Conversation workspace. Providers that run their own agent (Claude Code) execute there. */

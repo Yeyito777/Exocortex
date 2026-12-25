@@ -8,9 +8,11 @@ export interface CodexAssistantProviderData {
     completedTurnId?: string;
     /** Threads run in their workspace. */
     cwd: string;
-    /** Instructions and host tools the thread was started with (a thread keeps them). */
+    /** Instructions and host tools the thread was started with, or the instructions it was given since. */
     fingerprint: string;
     /** The same without the wording of tool descriptions (codexShape). Absent on marks from before Dec 21 2026. */
     shape?: string;
+    /** The host tools and account alone (codexToolShape). Absent on marks from before Dec 25 2026. */
+    toolShape?: string;
   };
 }

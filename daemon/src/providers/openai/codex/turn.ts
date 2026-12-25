@@ -21,7 +21,7 @@ import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachmen
 import { needsHardwareKey, AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
-import { codexHistoryItems, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
+import { codexDeveloperInstructions, codexHistoryItems, codexInstructionsItem, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
 import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
@@ -89,8 +89,7 @@ export function codexServiceTier(tier: StreamOptions["serviceTier"], model: Mode
 }
 
 function developerInstructions(system: string, tools: readonly ToolDef[]): string {
-  const hints = hostToolServerInstructions(tools);
-  return [system, hints ? `# Exocortex tools\n\n${hints}` : ""].filter(Boolean).join("\n\n");
+  return codexDeveloperInstructions(system, hostToolServerInstructions(tools));
 }
 
 function dynamicTools(tools: readonly ToolDef[]): Json[] {
@@ -159,6 +158,9 @@ function scheduleUnload(server: CodexAppServer, threadId: string): void {
 interface ThreadChoice {
   fingerprint: string;
   shape: string;
+  toolShape: string;
+  /** Instructions the thread has not been told yet. */
+  newInstructions?: string;
   threadId: string;
   pending: ApiMessage[];
   mode: "continued" | "forked" | "new thread";
@@ -192,14 +194,30 @@ async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan)
 
 async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null): Promise<ThreadChoice> {
   const plan = planCodexThread(messages, cwd, system, tools, scope);
+  const { shape, toolShape } = plan;
+  const instructions = developerInstructions(system, tools);
+  const changed = plan.newInstructions ? { newInstructions: instructions } : {};
   if (plan.resume) {
-    const { threadId, fingerprint } = plan.resume;
-    const { shape } = plan;
-    if (server.loadedThreads.has(threadId)) return { threadId, fingerprint, shape, pending: plan.pending, mode: "continued" };
+    const { threadId } = plan.resume;
+    // A thread that was told the current instructions is marked with them.
+    const fingerprint = plan.newInstructions ? plan.fingerprint : plan.resume.fingerprint;
+    if (server.loadedThreads.has(threadId) && !plan.newInstructions) return { threadId, fingerprint, shape, toolShape, pending: plan.pending, mode: "continued" };
     try {
-      await server.request("thread/resume", { threadId, model, ...threadSettings(cwd), excludeTurns: true });
-      server.loadedThreads.add(threadId);
-      return { threadId, fingerprint, shape, pending: plan.pending, mode: "continued" };
+      let current = threadId;
+      if (server.loadedThreads.has(threadId)) {
+        // A loaded thread keeps the instructions it compacts with; a fork takes new ones.
+        const { thread } = await server.request<{ thread: { id: string } }>("thread/fork", {
+          threadId, model, ...threadSettings(cwd), developerInstructions: instructions || null, excludeTurns: true,
+        });
+        if (!thread?.id || thread.id === threadId) throw new Error("Codex did not create a separate thread");
+        current = thread.id;
+      } else {
+        await server.request("thread/resume", {
+          threadId, model, ...threadSettings(cwd), ...(plan.newInstructions ? { developerInstructions: instructions || null } : {}), excludeTurns: true,
+        });
+      }
+      server.loadedThreads.add(current);
+      return { threadId: current, fingerprint, shape, toolShape, ...changed, pending: plan.pending, mode: current === threadId ? "continued" : "forked" };
     } catch (error) {
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
@@ -210,7 +228,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
       const lastTurnId = await forkTurnId(server, plan.fork);
       const { thread } = await server.request<{ thread: { id: string } }>("thread/fork", {
         threadId: source.threadId, lastTurnId, model, ...threadSettings(cwd),
-        developerInstructions: developerInstructions(system, tools) || null, excludeTurns: true,
+        developerInstructions: instructions || null, excludeTurns: true,
       });
       const threadId = thread.id;
       if (!threadId || threadId === source.threadId) throw new Error("Codex did not create a separate thread");
@@ -226,7 +244,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
         throw error;
       }
       server.loadedThreads.add(threadId);
-      return { threadId, fingerprint: source.fingerprint, shape: plan.shape, pending: plan.pending, mode: "forked" };
+      return { threadId, fingerprint: plan.newInstructions ? plan.fingerprint : source.fingerprint, shape, toolShape, ...changed, pending: plan.pending, mode: "forked" };
     } catch (error) {
       log("warn", `codex: forking thread ${source.threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
@@ -240,7 +258,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const started = await server.request<Json>("thread/start", {
     model,
     ...threadSettings(cwd),
-    developerInstructions: developerInstructions(system, tools) || null,
+    developerInstructions: instructions || null,
     dynamicTools: dynamicTools(tools),
     ephemeral: false,
     serviceName: "exocortex",
@@ -248,7 +266,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   const threadId = (started.thread as Json | undefined)?.id;
   if (typeof threadId !== "string") throw new Error("Codex started no thread.");
   server.loadedThreads.add(threadId);
-  return { threadId, fingerprint: plan.fingerprint, shape: plan.shape, pending: messages, mode: "new thread" };
+  return { threadId, fingerprint: plan.fingerprint, shape, toolShape, pending: messages, mode: "new thread" };
 }
 
 async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
@@ -298,17 +316,18 @@ async function runTurn(
   const server = await getCodexServer(auth.auth, auth.refresher);
   if (signal?.aborted) throw createAbortError();
   const choice = await openThread(server, messages, model, cwd, system, tools, auth.threadScope);
-  const { threadId, fingerprint, shape } = choice;
+  const { threadId, fingerprint, shape, toolShape } = choice;
   clearTimeout(idleTimers.get(threadId));
   const { history, input } = splitCodexPending(choice.pending);
+  if (choice.newInstructions) await server.request("thread/inject_items", { threadId, items: [codexInstructionsItem(choice.newInstructions)] });
   await injectHistory(server, threadId, history);
   if (signal?.aborted) throw createAbortError();
 
   const tier = codexServiceTier(options.serviceTier, model);
   const state = createCodexStreamState(callbacks, {
-    cwd, threadId, fingerprint, shape, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
+    cwd, threadId, fingerprint, shape, toolShape, model, accountKey: auth.accountKey, billingTier: tier.billing, conversationId: convId,
   });
-  log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.mode}, pending=${choice.pending.length}, history items=${history.length})`);
+  log("info", `codex: turn for ${convId} (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, thread=${threadId}, ${choice.mode}${choice.newInstructions ? " with new instructions" : ""}, pending=${choice.pending.length}, history items=${history.length})`);
 
   let turnId: string | null = null;
   let settle!: (value: { status: string; error: Json | null }) => void;

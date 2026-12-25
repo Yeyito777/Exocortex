@@ -1121,7 +1121,7 @@ export async function streamMessageWithSession(
   }
   let silentStaleReconnects = 0;
   let retriedWithoutIncremental = false;
-  const maxRetries = options.compaction ? Math.min(MAX_RETRIES, 2) : MAX_RETRIES;
+  const maxRetries = options.compaction || options.maxSilenceMs ? Math.min(MAX_RETRIES, 2) : MAX_RETRIES;
   // Native compaction uses at most two WebSocket retries before switching to
   // HTTPS, but every transport draws from the operation-wide shared budget.
   const retryDisplayMaxAttempts = options.compaction ? maxRetries + 1 : maxRetries;
@@ -1175,7 +1175,7 @@ export async function streamMessageWithSession(
       const requestBody = turnSession?.prepareRequestBody(fullRequestBody) ?? fullRequestBody;
       attemptedIncremental = typeof requestBody.previous_response_id === "string";
       const result = await readOpenAIResponsesWebSocket(socket, requestBody, requestCallbacks, {
-        stallTimeoutMs: STREAM_STALL_TIMEOUT,
+        stallTimeoutMs: options.maxSilenceMs ?? STREAM_STALL_TIMEOUT,
         connectionReused,
         signal,
         onTurnState: turnSession ? (turnState) => turnSession.recordTurnState(turnState) : undefined,
