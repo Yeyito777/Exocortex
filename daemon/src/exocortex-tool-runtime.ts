@@ -291,7 +291,8 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     return { toId, plans, newDepth, depthLimit, required };
   };
 
-  const reparent = async (callerId: string, ids: string[], newParentId: string) => {
+  const reparent = async (callerId: string, ids: string[], newParentId: string, signal?: AbortSignal) => {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     let plan = planReparent(callerId, ids, newParentId);
     // Instructions and policy writes need the live conversations. Load them
     // before the first mutation and revalidate after yielding to other turns.
@@ -300,6 +301,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       const cold = plan.required.filter(convStore.needsAsyncLoad);
       if (cold.length) {
         await Promise.all(cold.map(id => convStore.getAsync(id)));
+        // The turn may have stopped during the off-thread loads. Once
+        // applyReparent starts the tree and notifications must move together.
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
         const pinned = new Set(plan.required);
         plan = planReparent(callerId, ids, newParentId);
         if (plan.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
@@ -423,7 +427,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         if (input.reparent !== undefined) {
           if (!parentId || !parent) throw new Error("reparent requires an active conversation.");
           const request = input.reparent as { conversations: string[]; parent: string };
-          return result(await reparent(parentId, request.conversations, request.parent));
+          return result(await reparent(parentId, request.conversations, request.parent, signal));
         }
 
         if (input.message !== undefined) {

@@ -44,3 +44,45 @@ test("reparent loads the entire move before applying it, even under cache pressu
     for (const id of [lane, lead, first, manager, caller]) conversations.remove(id);
   }
 });
+
+for (const interruption of ["abort", "new child"] as const) {
+  test(`reparent leaves the tree untouched on ${interruption} during a cold load`, async () => {
+    const runtime = createExocortexToolRuntime({
+      server: { broadcast() {}, sendToSubscribers() {} } as never,
+      runTurn: async () => { throw new Error("unexpected turn"); },
+    });
+    const cache = conversations.conversationCacheInternalsForTest;
+    const controller = new AbortController();
+    const tag = interruption === "abort" ? "abort" : "join";
+    const root = `root-${tag}`, target = `target-${tag}`, destination = `destination-${tag}`;
+    const policy = { parentConversationId: root, allowEdits: true, parentSystemInstructions: "", depth: 1 };
+    try {
+      for (const id of [root, target, destination]) conversations.create(id, "openai", "gpt-6.3-astra");
+      conversations.setSubagentPolicy(target, policy);
+      conversations.flushAll();
+      cache.evictClean();
+      await conversations.getAsync(root);
+      await conversations.getAsync(destination);
+      const move = runtime.execute({ reparent: { conversations: [target], parent: destination } }, root, controller.signal);
+      // Let execute resume after reading the warm caller. The destination
+      // is now pinned and target still needs an off-thread SQLite read.
+      await Promise.resolve();
+      cache.evictClean();
+      expect(conversations.needsAsyncLoad(destination)).toBe(false);
+      expect(conversations.needsAsyncLoad(target)).toBe(true);
+      if (interruption === "abort") {
+        controller.abort();
+        await expect(move).rejects.toMatchObject({ name: "AbortError" });
+      } else {
+        conversations.create("new-child", "openai", "gpt-6.3-astra");
+        conversations.setSubagentPolicy("new-child", { ...policy, parentConversationId: target, depth: 2 });
+        expect((await move).output).toContain("tree changed");
+      }
+      expect(conversations.getPolicyMetadata(target)?.subagentPolicy?.parentConversationId).toBe(root);
+      cache.evictClean();
+      expect(conversations.needsAsyncLoad(destination)).toBe(true);
+    } finally {
+      for (const id of ["new-child", target, destination, root]) conversations.remove(id);
+    }
+  });
+}

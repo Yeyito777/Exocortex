@@ -676,7 +676,7 @@ describe("minimal native exo", () => {
     });
 
     test("moves cold children and descendants together", () =>
-      runSqliteCases(join(import.meta.dir, "exo-reparent.cases.ts"), 1), 60_000);
+      runSqliteCases(join(import.meta.dir, "exo-reparent.cases.ts"), 3), 60_000);
 
     for (const nestedParent of [false, true]) {
       test(`a child and its parent moved together become siblings under a ${nestedParent ? "nested" : "top-level"} parent`, async () => {
