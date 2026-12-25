@@ -10,7 +10,7 @@
 
 import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
-import { macroList, getMacroArgs, macroEnvironmentForState } from "./macros";
+import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
 
 // ── Types ───────────────────────────────────────────────────────────
@@ -69,14 +69,6 @@ interface RankedCompletion {
 
 export function completionInsertText(item: CompletionItem): string {
   return item.insertText ?? item.name;
-}
-
-function hasArgumentPrefix(raw: string): boolean {
-  return /\s/.test(raw);
-}
-
-function slashBase(raw: string): string {
-  return raw.split(/\s+/, 1)[0] ?? raw;
 }
 
 function parseSlashQuery(text: string): SlashQuery {
@@ -295,35 +287,30 @@ function searchAnchoredArgs(raw: string, registry: ArgRegistry): RankedCompletio
   return null;
 }
 
-/**
- * Search slash roots by substring. The first word must match the root name;
- * any further words search that root's nested arguments.
- */
-function searchRoots(raw: string, roots: readonly CompletionItem[], argsFor: ArgRegistryFor): SlashCompletion[] {
-  const body = raw.slice(1);
-  if (body === "") return [...roots];
-  if (/^\s/.test(body)) return [];
+/** A fully typed command path anchors the search; otherwise roots are searched by substring. */
+function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], argsFor: ArgRegistryFor): SlashCompletion[] {
+  if (!raw.startsWith("/")) return [];
+  if (raw === "/") return [...roots];
+  const space = raw.search(/\s/);
+  if (space === 1) return [];
+  const base = space < 0 ? raw : raw.slice(0, space);
+  if (space >= 0) {
+    const anchored = searchAnchoredArgs(raw, argsFor(base));
+    if (anchored) return anchored.map(ranked => ranked.completion);
+  }
 
-  const query = parseSlashQuery(body);
-  const [rootWord] = query.words;
-  const searchArgs = query.words.length > 1 || query.trailingSpace;
+  // An absolute path can be followed by an entire pasted paragraph. Only
+  // split it into query words once its first word can actually match a root.
+  const rootWord = base.slice(1).toLowerCase();
   const paths: CompletionItem[][] = [];
   for (const root of roots) {
     if (!segmentForms(root, true)[0].includes(rootWord)) continue;
     paths.push([root]);
-    if (searchArgs) paths.push(...completionPaths(argsFor(root.name), root.name, [root]));
+    if (space >= 0) paths.push(...completionPaths(argsFor(root.name), root.name, [root]));
   }
+  if (!paths.length) return [];
+  const query = space < 0 ? { words: [rootWord], trailingSpace: false } : parseSlashQuery(raw.slice(1));
   return rankPaths(paths, query, true).map(ranked => ranked.completion);
-}
-
-/** A fully typed command path anchors the search; otherwise roots are searched by substring. */
-function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], argsFor: ArgRegistryFor): SlashCompletion[] {
-  if (!raw.startsWith("/")) return [];
-  if (hasArgumentPrefix(raw)) {
-    const anchored = searchAnchoredArgs(raw, argsFor(slashBase(raw)));
-    if (anchored) return anchored.map(ranked => ranked.completion);
-  }
-  return searchRoots(raw, roots, argsFor);
 }
 
 /** Merge macro arguments with one command registry; macros are discovered at most once per search. */
@@ -333,6 +320,9 @@ function slashArgRegistry(
 ): ArgRegistryFor {
   let macroArgs: ArgRegistry | undefined;
   return (rootName) => {
+    // Only built-in macros have nested arguments. Avoid tool discovery for
+    // unrelated roots, including file paths and commands such as /model.
+    if (!isBuiltInMacroName(rootName.toLowerCase())) return commandArgs(state, rootName);
     macroArgs ??= getMacroArgs(undefined, macroEnvironmentForState(state));
     return { ...macroArgs, ...commandArgs(state, rootName) };
   };

@@ -148,6 +148,26 @@ describe("slash shorthand highlighting", () => {
   });
 });
 
+describe("slash argument discovery", () => {
+  test("paths and unrelated commands skip the tool catalog, but mixed-case macros still use it", () => {
+    const state = fixture();
+    let reads = 0;
+    state.macroEnvironment = {
+      repoRoot: "/fixture", storageDir: "/fixture/storage", pathStyle: "posix",
+      externalToolsDir: "/fixture/tools", externalToolsTrashDir: "/fixture/trash",
+      get installedToolDirs() { reads++; return ["sample-cli"]; },
+    };
+    expect(commandCompletions(state, "/src/lib " + "notes ".repeat(5000))).toEqual([]);
+    expect(inlineSlashCompletions(state, "/tmp/input.txt review this")).toEqual([]);
+    expect(commandCompletions(state, "/model opus")[0]?.name).toContain("opus");
+    expect(inlineSlashCompletions(state, "/effort h")[0]?.name).toBe("high");
+    expect(reads).toBe(0);
+
+    expect(commandCompletions(state, "/ToOl uninstall sam")[0]?.name).toBe("sample");
+    expect(reads).toBe(1);
+  });
+});
+
 describe("slash completion match ranges", () => {
   test("mark matched words in nested completion names", () => {
     const state = fixture();
