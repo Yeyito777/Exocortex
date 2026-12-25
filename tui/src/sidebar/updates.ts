@@ -230,9 +230,9 @@ export function updateConversation(sidebar: SidebarState, summary: ConversationS
     insertConversation(sidebar, 0, summary);
   }
   overlayPendingSidebarMoves(sidebar);
-  sortSidebarCollections(sidebar);
   const pendingFocusItem = sidebar.pendingFocusItem;
   if (pendingFocusItem?.type === "conversation" && pendingFocusItem.id === summary.id) {
+    sortSidebarCollections(sidebar);
     sidebar.pendingFocusItem = null;
     sidebar.currentFolderId = summary.folderId ?? null;
     focusSidebarItem(sidebar, pendingFocusItem);
@@ -252,7 +252,8 @@ function resolveSelectedItem(sidebar: SidebarState): void {
   sortSidebarCollections(sidebar);
   const item = sidebar.selectedItem;
   if (item?.type === "conversation") {
-    const idx = sidebar.conversations.findIndex(c => c.id === item.id);
+    const idx = sidebar.conversations[sidebar.selectedIndex]?.id === item.id
+      ? sidebar.selectedIndex : sidebar.conversations.findIndex(c => c.id === item.id);
     if (idx !== -1) {
       sidebar.selectedIndex = idx;
       sidebar.selectedId = item.id;

@@ -1,5 +1,5 @@
 import { conversationActivityState, unreadMessageCount, sidebarConversationActivityContext, type SidebarActivityInputs } from "./activityindicator";
-import { sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
+import { sidebarItemKey as itemKey, sameSidebarItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import { focusSidebarItem } from "./selection";
 import type { SidebarState } from "./state";
@@ -7,33 +7,18 @@ import { isTreeFolderView } from "./tree";
 import { getActiveSidebarSearchQuery } from "../sidebarsearch";
 
 export function moveSelection(sidebar: SidebarState, delta: number): void {
-  const displayRows = buildDisplayRows(sidebar);
-  const currentKey = itemKey(sidebar.selectedItem);
-  let firstEntry: SidebarSelectableItem | null = null;
-  let previousEntry: SidebarSelectableItem | null = null;
-  let lastEntry: SidebarSelectableItem | null = null;
-  let foundCurrent = false;
-  for (const row of displayRows) {
-    if (row.type !== "entry") continue;
-    const item = row.item ?? null;
-    firstEntry ??= item;
-    if (foundCurrent && delta > 0) {
-      focusSidebarItem(sidebar, item);
-      return;
-    }
-    if (itemKey(item) === currentKey) {
-      foundCurrent = true;
-      if (delta < 0) {
-        focusSidebarItem(sidebar, previousEntry ?? item);
-        return;
-      }
-    }
-    previousEntry = item;
-    lastEntry = item;
+  const rows = buildDisplayRows(sidebar);
+  const current = rows.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem));
+  if (current !== -1 && delta === 0) return;
+  const step = delta < 0 ? -1 : 1;
+  const start = current === -1 ? (step > 0 ? 0 : rows.length - 1) : current + step;
+  for (let i = start; i >= 0 && i < rows.length; i += step) {
+    const row = rows[i];
+    if (!row.item) continue;
+    focusSidebarItem(sidebar, row.item, row.convIdx);
+    return;
   }
-  if (!firstEntry) return;
-  if (!foundCurrent) focusSidebarItem(sidebar, delta >= 0 ? firstEntry : lastEntry);
-  else if (delta > 0) focusSidebarItem(sidebar, lastEntry);
+  if (current !== -1) focusSidebarItem(sidebar, rows[current].item ?? null, rows[current].convIdx);
 }
 
 /**

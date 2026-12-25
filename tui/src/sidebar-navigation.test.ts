@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildDisplayRows, createSidebarState, handleSidebarAction } from "./sidebar";
+import { buildDisplayRows, createSidebarState, handleSidebarAction, moveSelection } from "./sidebar";
 import type { SidebarActivityInputs } from "./sidebar/activityindicator";
 import type { SidebarState } from "./sidebar/state";
 import type { ConversationSummary, FolderSummary } from "./messages";
@@ -57,6 +57,23 @@ function visibleOrder(sidebar: SidebarState): string[] {
 }
 
 const longSleep = { id: "chrono:sleep:long", kind: "chrono" as const, title: "Sleeping", startedAt: 1, chronoMode: "sleep" as const };
+
+test("stepping down uses the chat index on the displayed row", () => {
+  const sidebar = createSidebarState("tree");
+  let reads = 0;
+  sidebar.conversations = Array.from({ length: 100 }, (_, index) => {
+    const chat = conversation(String(index), index);
+    return { ...chat, get id() { reads++; return chat.id; } };
+  });
+  select(sidebar, "98");
+  buildDisplayRows(sidebar);
+  reads = 0;
+  moveSelection(sidebar, 1);
+  expect(sidebar.selectedId).toBe("99");
+  expect(sidebar.selectedIndex).toBe(99);
+  // The version checker reads each id once on a layout cache hit.
+  expect(reads).toBeLessThan(2 * sidebar.conversations.length);
+});
 
 describe("sidebar folder jumps ([ and ])", () => {
   /** Tree view: pinned folder, then work (open) holding nested client (open) and archive (closed). */

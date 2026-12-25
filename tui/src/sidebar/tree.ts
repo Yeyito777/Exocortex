@@ -16,6 +16,7 @@ export type SidebarFolderView = "navigate" | "tree";
 export interface SidebarTreeState {
   conversations: ConversationSummary[];
   folders: FolderSummary[];
+  selectedIndex?: number;
   folderView?: SidebarFolderView;
   expandedFolderIds?: Set<string>;
 }
@@ -33,7 +34,8 @@ export function isTreeFolderView(state: { folderView?: SidebarFolderView }): boo
 export function sidebarItemContainer(state: SidebarTreeState, item: SidebarSelectableItem): string | null | undefined {
   switch (item.type) {
     case "conversation": {
-      const conversation = state.conversations.find(candidate => candidate.id === item.id);
+      const selected = state.conversations[state.selectedIndex ?? -1];
+      const conversation = selected?.id === item.id ? selected : state.conversations.find(candidate => candidate.id === item.id);
       return conversation ? conversation.folderId ?? null : undefined;
     }
     case "folder": {

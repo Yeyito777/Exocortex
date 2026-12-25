@@ -1,5 +1,5 @@
 import type { ConversationSummary, SidebarItemRef } from "../messages";
-import { isMovableSidebarItem, sidebarItemKey as itemKey, sameSidebarItem as sameItem, type SidebarSelectableItem } from "./items";
+import { isMovableSidebarItem, sameSidebarItem as sameItem, type SidebarSelectableItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import type { SidebarState } from "./state";
 import { isSidebarItemVisibleInTree, isTreeFolderView, revealFolderInTree, sidebarItemContainer, syncTreeFolderContext } from "./tree";
@@ -8,10 +8,15 @@ import {
   getVisibleConversationIndicesForQuery,
 } from "../sidebarsearch";
 
-export function focusSidebarItem(sidebar: SidebarState, item: SidebarSelectableItem | null): void {
+export function focusSidebarItem(
+  sidebar: SidebarState,
+  item: SidebarSelectableItem | null,
+  conversationIndex = sidebar.selectedIndex,
+): void {
   sidebar.selectedItem = item;
   if (item?.type === "conversation") {
-    const idx = sidebar.conversations.findIndex(c => c.id === item.id);
+    const idx = sidebar.conversations[conversationIndex]?.id === item.id
+      ? conversationIndex : sidebar.conversations.findIndex(c => c.id === item.id);
     sidebar.selectedIndex = idx === -1 ? 0 : idx;
     sidebar.selectedId = idx === -1 ? null : item.id;
   } else {
@@ -35,7 +40,7 @@ export function focusConversationAt(sidebar: SidebarState, index: number): void 
   }
   const nextIndex = Math.max(0, Math.min(index, sidebar.conversations.length - 1));
   const conv = sidebar.conversations[nextIndex];
-  focusSidebarItem(sidebar, { type: "conversation", id: conv.id });
+  focusSidebarItem(sidebar, { type: "conversation", id: conv.id }, nextIndex);
 }
 
 export function focusConversationById(sidebar: SidebarState, convId: string): boolean {
@@ -75,8 +80,7 @@ export function selectedDisplayRow(displayRows: readonly DisplayRow[], sidebar: 
       : sidebar.conversations[sidebar.selectedIndex];
     if (legacyConv) focusSidebarItem(sidebar, { type: "conversation", id: legacyConv.id });
   }
-  const selectedKey = itemKey(sidebar.selectedItem);
-  const row = displayRows.findIndex((dr) => dr.type === "entry" && itemKey(dr.item ?? null) === selectedKey);
+  const row = displayRows.findIndex(dr => sameItem(dr.item ?? null, sidebar.selectedItem));
   if (row !== -1) return row;
   const firstEntry = displayRows.findIndex((dr) => dr.type === "entry");
   return firstEntry === -1 ? 0 : firstEntry;
