@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -205,6 +206,39 @@ describe("Claude Code relay", () => {
     expect(relay.exitCode).toBe(3);
     await new Promise(resolve => setTimeout(resolve, 100));
     expect(await reconnectRelays()).toEqual([]);
+  });
+});
+
+describe("relay disconnects", () => {
+  test("keeps a buffered result and exit when the peer closes with input still in flight", async () => {
+    const path = join(dir, "closing.sock");
+    let peer!: Socket;
+    const server = createServer(socket => {
+      peer = socket;
+      socket.write(relayLine({ event: "hello", version: RELAY_PROTOCOL_VERSION, pid: process.pid, meta, resume: null, delivered: [], pending: true, taskStarts: {} }));
+    });
+    await new Promise<void>(resolve => server.listen(path, resolve));
+    try {
+      const relay = await ClaudeRelay.reconnect(path);
+      // Don't read either end yet. The replay fills stdout and pauses the client.
+      const ready = once(relay.stdout, "readable");
+      peer.write(JSON.stringify({ type: "assistant", uuid: "large", text: "x".repeat(128 * 1024) }) + "\n");
+      await ready;
+      expect(relay.stdout.writableNeedDrain).toBe(true);
+      write(relay, { type: "user", content: "y".repeat(1024 * 1024) });
+      const last = result("done", "p1");
+      peer.end(JSON.stringify(last) + "\n" + relayLine({ event: "exit", code: 23, signal: null }), () => peer.destroy());
+
+      await relay.exited;
+      const ended = once(relay.stdout, "end");
+      const output = reader(relay);
+      await ended;
+      expect(output.received.map(message => message.uuid)).toEqual(["large", "done"]);
+      expect(relay.exitCode).toBe(23);
+    } finally {
+      peer?.destroy();
+      server.close();
+    }
   });
 });
 

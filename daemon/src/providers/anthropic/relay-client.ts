@@ -247,9 +247,16 @@ export class ClaudeRelay extends EventEmitter implements SpawnedProcess {
     }
     this.socket = socket;
     socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => job("Claude Code output", () => this.read(chunk)));
+    const onData = (chunk: string) => job("Claude Code output", () => this.read(chunk));
+    socket.on("data", onData);
     socket.on("error", () => { /* close follows */ });
     socket.on("close", () => {
+      if (this.socket !== socket) return;
+      // A write error can close a paused socket before its last data events.
+      // Read any buffered result and exit before treating this as a lost relay.
+      socket.off("data", onData);
+      const tail = socket.read();
+      if (tail) onData(tail);
       if (this.socket === socket) this.fail("The Claude Code relay closed unexpectedly.");
     });
     for (const text of this.outbox.splice(0)) socket.write(text);
