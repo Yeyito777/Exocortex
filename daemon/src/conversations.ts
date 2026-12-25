@@ -573,9 +573,8 @@ function recordSidebarUndo(entry: persistence.TrashStackEntry): void {
   }
 }
 
-function restoreSidebarItemSnapshots(snapshots: persistence.TrashSidebarItemSnapshot[]): boolean {
+function restoreSidebarItemSnapshots(snapshots: persistence.TrashSidebarItemSnapshot[], folderChanged = false): boolean {
   let conversationChanged = false;
-  let folderChanged = false;
   const changedConversationIds: string[] = [];
 
   for (const snapshot of snapshots) {
@@ -1413,25 +1412,9 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
 
   if (entry.type === "folder_unwrap") {
     folders.set(entry.folder.id, { ...entry.folder });
-    for (const child of entry.children) {
-      if (child.item.type === "conversation") {
-        const conv = get(child.item.id);
-        if (!conv) continue;
-        conv.folderId = child.parentId;
-        conv.pinned = child.pinned;
-        conv.sortOrder = child.sortOrder;
-        markDirty(conv.id);
-        flush(conv.id);
-      } else {
-        const folder = folders.get(child.item.id);
-        if (!folder) continue;
-        folder.parentId = child.parentId;
-        folder.pinned = child.pinned;
-        folder.sortOrder = child.sortOrder;
-        folder.updatedAt = Date.now();
-      }
-    }
-    saveFolderState();
+    // Apply the whole undo before a later move can interleave. Restoring
+    // sidebar columns needs no transcript, even for a cold child.
+    restoreSidebarItemSnapshots(entry.children, true);
     restoreFolderInstructions(entry.instructions);
     saveSummaryIndex();
     pushOppositeSidebarEntry(direction, { type: "folder_unwrapped", folderId: entry.folder.id });
@@ -1565,7 +1548,7 @@ export type AsyncUndoDeleteResult = Exclude<UndoDeleteResult, { type: "conversat
 
 let sidebarHistoryTail: Promise<unknown> = Promise.resolve();
 function applySidebarHistoryAsync(direction: SidebarUndoDirection): Promise<AsyncUndoDeleteResult | null> {
-  const operation = sidebarHistoryTail.catch(() => {}).then(async () => {
+  const operation = sidebarHistoryTail.catch(() => {}).then(() => {
     if (!persistence.isSqliteConversationStore()) return direction === "undo" ? undoDelete() : redoDelete();
     const entry = direction === "undo" ? persistence.popUndoEntry() : persistence.popRedoEntry();
     if (!entry) return null;
@@ -1596,20 +1579,6 @@ function applySidebarHistoryAsync(direction: SidebarUndoDirection): Promise<Asyn
         return entry.type === "conversation"
           ? { type: "conversation" as const, conversation: restored[0] }
           : { type: "conversations" as const, conversations: restored };
-      }
-      if (entry.type === "folder_unwrap") {
-        // Loading a later child must not evict an earlier one before the entry applies.
-        const releases: (() => void)[] = [];
-        try {
-          for (const child of entry.children) {
-            if (child.item.type !== "conversation") continue;
-            releases.push(pinConversationCache(child.item.id));
-            await getAsync(child.item.id);
-          }
-          return applySidebarStackEntry(entry, direction);
-        } finally {
-          for (const release of releases) release();
-        }
       }
       return applySidebarStackEntry(entry, direction);
     } catch (error) {

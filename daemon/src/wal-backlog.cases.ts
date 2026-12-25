@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import * as chats from "./conversations";
 import * as persistence from "./persistence";
 import { refuseWrites, stopDisk, storedTexts } from "./slow-disk-test-helper";
@@ -40,4 +40,29 @@ test("a folder move behind a refused append allows the append to be saved again"
   cache.evictClean();
   expect((await chats.getAsync(id))?.folderId).toBe(target.id);
   drop();
+});
+
+test("a move after an unwrap undo starts wins even when the child is cold", async () => {
+  const id = "undo-move";
+  const source = chats.createFolder("source")!;
+  const destination = chats.createFolder("other")!;
+  chats.create(id, "openai", "gpt-6.1-sol", "cold", undefined, false, source.id);
+  expect(chats.deleteFolder(source.id, "unwrap")).toBe(true);
+  cache.evictClean();
+
+  // A second client issues a move as soon as the undo has taken its entry.
+  const pop = persistence.popUndoEntry;
+  const hook = spyOn(persistence, "popUndoEntry").mockImplementationOnce(() => {
+    const entry = pop();
+    queueMicrotask(() => chats.moveConversationToFolder(id, destination.id));
+    return entry;
+  });
+  try {
+    expect((await chats.undoDeleteAsync())?.type).toBe("sidebar_state");
+    await chats.allStored();
+    expect(chats.getIndexedSummary(id)?.folderId).toBe(destination.id);
+    expect(chats.getCached(id)).toBeUndefined();
+    expect(await chats.redoDeleteAsync()).toBeNull();
+    expect((await chats.getAsync(id))?.folderId).toBe(destination.id);
+  } finally { hook.mockRestore(); }
 });

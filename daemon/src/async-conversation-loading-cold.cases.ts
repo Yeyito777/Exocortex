@@ -37,7 +37,7 @@ test("an unwound conversation gone cold is deleted, alone or with its folder, wi
   expect(persistence.load(alone)!.messages).toEqual(kept);
 });
 
-test("undoing a folder unwrap keeps every cold child loaded under cache pressure", async () => {
+test("undoing a folder unwrap restores every child without warming the cache", async () => {
   const first = seed();
   const second = seed();
   const folder = convStore.createFolder("unwrap fixture")!;
@@ -50,6 +50,8 @@ test("undoing a folder unwrap keeps every cold child loaded under cache pressure
     expect(await convStore.undoDeleteAsync()).not.toBeNull();
     expect(convStore.getIndexedSummary(first)?.folderId).toBe(folder.id);
     expect(convStore.getIndexedSummary(second)?.folderId).toBe(folder.id);
+    expect(convStore.getCached(first)).toBeUndefined();
+    expect(convStore.getCached(second)).toBeUndefined();
   } finally {
     convStore.conversationCacheInternalsForTest.resetLimits();
     convStore.deleteFolder(folder.id, "unwrap", false);

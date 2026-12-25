@@ -3,4 +3,4 @@ import { join } from "node:path";
 import { runSqliteCases } from "./sqlite-cases-test-helper";
 
 test("folder changes while the SQLite writer is backlogged", () =>
-  runSqliteCases(join(import.meta.dir, "wal-backlog.cases.ts"), 1, { stores: ["writer"] }), 60_000);
+  runSqliteCases(join(import.meta.dir, "wal-backlog.cases.ts"), 2, { stores: ["writer"] }), 60_000);
