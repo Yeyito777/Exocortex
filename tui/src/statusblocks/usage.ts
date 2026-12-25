@@ -523,9 +523,17 @@ function usageForDisplay(state: RenderState, now: number): UsageData | null {
   let current = usage;
   for (const key of ["fiveHour", "sevenDay", "fable"] as const) {
     const window = usage[key];
-    if (!window || window.resetsAt === null || window.resetsAt > now || window.utilization === 0) continue;
-    if (current === usage) current = { ...usage };
-    current[key] = { ...window, utilization: 0 };
+    if (!window || window.resetsAt === null) continue;
+    // A refusal may extend past the previous reading's reset. Keep the
+    // measured percentage while routing still holds the account off Fable.
+    const hold = key === "fable" ? usage.fable?.limitedUntil : null;
+    if (hold != null && hold > now && hold > window.resetsAt) {
+      if (current === usage) current = { ...usage };
+      current.fable = { ...window, resetsAt: hold };
+    } else if (window.resetsAt <= now && window.utilization !== 0) {
+      if (current === usage) current = { ...usage };
+      current[key] = { ...window, utilization: 0 };
+    }
   }
   return current;
 }

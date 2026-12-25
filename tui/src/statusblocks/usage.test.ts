@@ -129,6 +129,23 @@ describe("usage status block", () => {
     expect(usage.sevenDay.utilization).toBe(95);
   });
 
+  test("a Fable refusal can outlast the last reported reset without changing measured usage", () => {
+    const now = 1_800_000_000_000;
+    Date.now = () => now;
+    const state = createInitialState();
+    state.provider = "anthropic";
+    state.authByProvider.anthropic = true;
+    const fable = { utilization: 80, resetsAt: now, limitedUntil: now + 3_600_000 };
+    state.usageByProvider.anthropic = {
+      fiveHour: null, noFiveHourLimit: true,
+      sevenDay: { utilization: 40, resetsAt: now + 18_000_000 }, fable,
+    };
+    expect(usageSummary(state, now)).toContain("Fable 80% (resets in 1h:00m)");
+    expect(stripAnsi(usageBlock(state)!.rows[0])).toContain("80% resets in 1h:00m");
+    expect(usageSummary(state, fable.limitedUntil)).toContain("Fable 0% (resets in now)");
+    expect(fable.resetsAt).toBe(now);
+  });
+
   test("the first pooled reset cannot zero every account, and OpenAI keeps observed usage", () => {
     const now = 1_700_000_000_000;
     const state = createInitialState();
