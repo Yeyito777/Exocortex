@@ -573,7 +573,9 @@ export class DaemonClient {
         finish(`SSH proxy closed (${result})`);
       });
       process.stdin.once("error", error => finish(`SSH stdin error: ${error.message}`));
-      activate();
+      const handoffError = probed.takeHandoffError();
+      if (handoffError !== null) finish(handoffError);
+      else activate();
     });
   }
 

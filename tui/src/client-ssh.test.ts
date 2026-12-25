@@ -417,6 +417,55 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test("a proxy lost after pong but before adoption never consumes offline commands", async () => {
+    const lost = respondingProbe();
+    const next = respondingProbe();
+    const processes = [lost, next];
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, {
+      spawnSshProcess: () => processes.shift()!,
+    });
+    try {
+      client.ssh("connect", "mock");
+      await waitFor(() => client.remoteAlias === "mock");
+      // Adoption waits for the previous transport to close or its retry timer to fire.
+      lost.emit("close", 255, null);
+      client.subscribe("open");
+      await expect(client.connect()).rejects.toThrow(/closed/);
+      expect(client.connected).toBe(false);
+      expect(lost.input).not.toContain('"type":"subscribe"');
+      const result = await client.connect();
+      result.releaseBootstrapEvents?.();
+      expect(result.replayedCommands).toEqual([{ type: "subscribe", convId: "open" }]);
+      expect(next.input.match(/"type":"subscribe"/g)).toHaveLength(1);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  test("a write failure in the reconnect pong's turn reaches the reconnect loop", async () => {
+    const first = respondingProbe();
+    const lost = new FakeProcess();
+    const processes = [first, lost];
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, {
+      spawnSshProcess: () => processes.shift()!,
+    });
+    try {
+      client.ssh("connect", "mock");
+      await waitFor(() => client.remoteAlias === "mock");
+      (await client.connect()).releaseBootstrapEvents?.();
+      first.emit("close", 255, null);
+      const connecting = client.connect();
+      const ping = probePing(lost)!;
+      lost.stdout.write(JSON.stringify({ type: "pong", reqId: ping.reqId }) + "\n");
+      lost.stdin.emit("error", new Error("broken pipe"));
+      await expect(connecting).rejects.toThrow(/broken pipe/);
+      expect(client.connected).toBe(false);
+      expect(lost.killed).toBe(true);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("a blackholed reconnect times out without consuming queued commands and can retry", async () => {
     const first = respondingProbe();
     const stalled = new FakeProcess();

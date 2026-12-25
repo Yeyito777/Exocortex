@@ -102,6 +102,25 @@ export interface ProbedSshConnection {
    */
   bufferedStdout: Buffer;
   stderr: string;
+  /** After installing the new owner's listeners, check for loss since pong. */
+  takeHandoffError(): string | null;
+}
+
+// Pausing stdout does not pause child-process events. Adoption may have to
+// wait for the previous route to close, or even for a reconnect timer.
+function watchHandoff(process: SshProcess): ProbedSshConnection["takeHandoffError"] {
+  let failure: string | null = null;
+  const onClose = () => { failure ??= "SSH proxy closed before adoption"; };
+  const onError = (error: Error) => { failure ??= error.message; };
+  process.once("close", onClose);
+  process.on("error", onError);
+  process.stdin.on("error", onError);
+  return () => {
+    process.off("close", onClose);
+    process.off("error", onError);
+    process.stdin.off("error", onError);
+    return failure;
+  };
 }
 
 export interface SshProbe {
@@ -216,7 +235,12 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
       }
       process.stdout.pause();
       process.stderr.pause();
-      resolve({ process, bufferedStdout: retained.length > 0 ? Buffer.concat([...retained, stdout]) : stdout, stderr });
+      resolve({
+        process,
+        bufferedStdout: retained.length > 0 ? Buffer.concat([...retained, stdout]) : stdout,
+        stderr,
+        takeHandoffError: watchHandoff(process),
+      });
     };
 
     cancelProbe = reason => finish(new Error(reason));
