@@ -492,7 +492,7 @@ export function handleConversationLoaded(
   }
 
   // A send made while this load was in flight is not in it yet.
-  restoreUnconfirmedSends(state, event.convId);
+  restoreUnconfirmedSends(state, event.convId, Date.now(), daemon);
   restoreFailedSends(state, event.convId);
 
   const preservedToolOutputResult = preservedToolOutputs.size > 0

@@ -5,6 +5,7 @@ import type { UserMacro } from "@exocortex/shared/user-macros";
 export interface DaemonActions {
   subscribe(convId: string): void;
   unsubscribe(convId: string): void;
+  hasUnresolvedSend?(convId: string, startedAt: number): boolean;
   sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[]): void;
   /** Re-queues a direct send that lost the race to a daemon-started turn. */
   queueMessage?(convId: string, text: string, timing: "message-end", images: ImageAttachment[] | undefined, options: { queueId: string }): void;

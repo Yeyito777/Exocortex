@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { DaemonClient } from "./client";
 import { handleEvent, type DaemonActions } from "./events";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
 import type { DisplayEntry, Event } from "./protocol";
@@ -186,6 +187,46 @@ describe("optimistic direct sends", () => {
     expect(state.messages).toContain(echo);
     expect(state.pendingAI?.metadata?.startedAt).toBe(1_000);
     expect(state.unconfirmedSends).toHaveLength(1);
+  });
+
+  test("a slow admission still restores the refused prompt after a history refresh", () => {
+    const state = openState();
+    const client = new DaemonClient(event => handleEvent(event, state, client));
+    const wire = client as any;
+    const writes: { reqId: string }[] = [];
+    wire.socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+    wire._connected = true;
+    client.sendMessage(CONV, "still waiting", 1_000);
+    send(state, "still waiting", 1_000);
+    state.unconfirmedSends[0]!.sentAt -= UNCONFIRMED_SEND_TTL_MS + 1;
+    state.inputBuffer = "new draft";
+    handleEvent(historyUpdated([earlierAnswer]), state, client);
+    expect(userTexts(state)).toEqual(["still waiting"]);
+    expect(state.pendingAI?.metadata?.startedAt).toBe(1_000);
+    wire.onData(JSON.stringify({ type: "error", convId: CONV, reqId: writes[0]!.reqId, message: "Refused" }) + "\n");
+
+    expect(state.inputBuffer).toBe("new draft\nstill waiting");
+    expect(state.unconfirmedSends).toEqual([]);
+    expect(wire.flushPendingCommands()).toEqual([]);
+  });
+
+  test("loading another conversation cannot expire a still replayable background send", () => {
+    const state = openState();
+    const client = new DaemonClient(event => handleEvent(event, state, client));
+    const wire = client as any;
+    wire.socket = { write() {} };
+    wire._connected = true;
+    client.sendMessage(CONV, "slow", 1_000);
+    send(state, "slow", 1_000);
+    state.unconfirmedSends[0]!.sentAt -= UNCONFIRMED_SEND_TTL_MS + 1;
+    handleEvent({ ...conversationLoaded([]), convId: "other" } as Event, state, client);
+    const [replayed] = wire.flushPendingCommands();
+    wire.onData(JSON.stringify({ type: "error", convId: CONV, reqId: replayed.reqId, message: "Already streaming" }) + "\n");
+
+    expect(state.queuedMessages).toMatchObject([{ convId: CONV, text: "slow" }]);
+    expect(state.convId).toBe("other");
+    expect(userTexts(state)).toEqual([]);
+    expect(state.unconfirmedSends).toEqual([]);
   });
 
   test("a send with no verdict for a minute yields to the snapshot", () => {

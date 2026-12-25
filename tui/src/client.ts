@@ -738,6 +738,14 @@ export class DaemonClient {
     this.send({ type: "unsubscribe", convId });
   }
 
+  /** A slow admission is still replayable even after the UI's fallback timeout. */
+  hasUnresolvedSend(convId: string, startedAt: number): boolean {
+    for (const { command } of this.unresolvedSendCommands.values()) {
+      if (command.convId === convId && command.startedAt === startedAt) return true;
+    }
+    return false;
+  }
+
   sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): void {
     this.send({ type: "send_message", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
   }

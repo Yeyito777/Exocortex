@@ -23,6 +23,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
+import type { DaemonActions } from "./events/types";
 import type { Command } from "./protocol";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
@@ -44,7 +45,7 @@ export interface UnconfirmedSend {
   offline?: true;
 }
 
-/** A snapshot this much later than the send is authoritative even without a verdict. */
+/** Fallback for orphaned echoes the transport no longer tracks. */
 export const UNCONFIRMED_SEND_TTL_MS = 60_000;
 
 /** The daemon's answer when a turn was already running at admission. */
@@ -174,7 +175,12 @@ function restoreToPrompt(state: RenderState, message: UserMessage): void {
  * it already contains are confirmed; the rest are put back at the tail, with
  * the pending response of the newest one when no turn is live.
  */
-export function restoreUnconfirmedSends(state: RenderState, convId: string, now = Date.now()): boolean {
+export function restoreUnconfirmedSends(
+  state: RenderState,
+  convId: string,
+  now = Date.now(),
+  daemon?: Pick<DaemonActions, "hasUnresolvedSend">,
+): boolean {
   if (state.unconfirmedSends.length === 0) return false;
   const canonicalStarts = new Set<number>();
   for (const message of state.messages) {
@@ -182,10 +188,12 @@ export function restoreUnconfirmedSends(state: RenderState, convId: string, now 
   }
   let restored: UnconfirmedSend | null = null;
   state.unconfirmedSends = state.unconfirmedSends.filter((send) => {
-    // One held for the link was never sent: no snapshot can answer it, however late.
-    if (send.convId !== convId) return send.offline === true || now - send.sentAt < UNCONFIRMED_SEND_TTL_MS;
+    // A slow admission can still be refused or replayed. Keep its text for
+    // that answer even if this snapshot belongs to a different conversation.
+    if (!send.offline && now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS
+        && !daemon?.hasUnresolvedSend?.(send.convId, send.startedAt)) return false;
+    if (send.convId !== convId) return true;
     if (canonicalStarts.has(send.startedAt) && !state.messages.includes(send.message)) return false;
-    if (send.offline !== true && now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS) return false;
     if (!state.messages.includes(send.message)) state.messages.push(send.message);
     if (send.offline !== true) restored = send;
     return true;

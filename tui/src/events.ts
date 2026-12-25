@@ -540,7 +540,7 @@ export function handleEvent(
           if (event.resetHistoryWindow) state.scrollOffset = 0;
         }
         // A send the daemon has not seen yet is not in this snapshot.
-        restoreUnconfirmedSends(state, event.convId);
+        restoreUnconfirmedSends(state, event.convId, Date.now(), daemon);
         restoreFailedSends(state, event.convId);
         // A call-status/history refresh can race a locally echoed direct send.
         // If pagination preserves that optimistic row while the incoming window
