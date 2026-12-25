@@ -22,6 +22,11 @@ const QUEUE_COMMANDS: ReadonlySet<Command["type"]> = new Set(["queue_message", "
 /** All an app client may send: an attach right after a restart is to see the replayed turn, not a conversation that seems idle or missing. */
 const APP_PASSES: ReadonlySet<Command["type"]> = new Set(["client_capabilities", "ping", "app_tool_result"]);
 
+/** Inline creates have no declared app, but also use the registry and workspaces being recovered. */
+export function isAppCommand(client: ConnectedClient, cmd: Command): boolean {
+  return !!client.app || cmd.type === "app_run" || (cmd.type === "new_conversation" && cmd.app !== undefined);
+}
+
 export class StartupGate {
   /** Startup recovery is done. */
   recovered = false;
@@ -32,7 +37,7 @@ export class StartupGate {
   /** What to wait for before running `cmd`; null when it need not wait. */
   hold(client: ConnectedClient, cmd: Command): Promise<void> | null {
     if (this.recovered) return null;
-    if (client.app) return APP_PASSES.has(cmd.type) ? null : this.recovery.promise;
+    if (isAppCommand(client, cmd)) return APP_PASSES.has(cmd.type) ? null : this.recovery.promise;
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
     if (!WAITS.has(cmd.type) && !(QUEUE_COMMANDS.has(cmd.type) && convId !== null && this.waiting.has(convId))) return null;
     if (convId !== null) this.waiting.add(convId);

@@ -313,6 +313,11 @@ function connectedClient(session: AppSession | undefined): ConnectedClient | nul
   return client && !client.socket.destroyed ? client : null;
 }
 
+/** A disconnected or superseded client must not acquire new work after waiting. */
+export function isCurrentAppClient(client: ConnectedClient): boolean {
+  return !client.socket.destroyed && (!client.app || clientSessions.get(client)?.client === client);
+}
+
 export function appConversationOwner(convId: string): ConnectedClient | null {
   return connectedClient(owners.get(convId));
 }

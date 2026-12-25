@@ -111,7 +111,7 @@ import { inlineLongSleepStartedAt } from "@exocortex/shared/chrono";
 import { configureClaudeCodeSessions, getClaudeCodeSession } from "./providers/anthropic/session";
 import { configureGeminiSessions } from "./providers/gemini/session";
 import { setGeminiUsageListener } from "./providers/gemini/usage";
-import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
+import { abandonAppCreate, announceAppConversation, appConversationInfo, appConversationOwner, appTurnSentByAnother, noteAppTurnSender, appTitleFromPrompt, attachAppConversation, checkAppToolsForModel, configureAppApi, dropTurnAwait, endAppConversation, endAppSession, ensureAppFolder, finishAppRun, isCurrentAppClient, listAppConversations, parseAppCreate, registerAppCreate, registerTurnAwait, repeatedTurnResult, setAppConversationOwner, shutdownAppConversations, welcomeAppClient, type AppCreateSpec } from "./app-api";
 import { checkAppSandboxSurface } from "./app-sandbox";
 import { appWorkingDirectory, getAppRecord, isAppConversation, isEphemeralConversation, isHiddenConversation, touchAppConversation } from "./app-registry";
 import { appWorkingDirectoryGone } from "./app-workspaces";
@@ -126,7 +126,7 @@ import { createResourcesBreakdownWatch, readRelayRecords } from "./resources-bre
 import { relaysDir } from "./providers/anthropic/relay-client";
 import { shellRunnerOwners } from "./tools/shell-runner";
 import { currentCodexServer } from "./providers/openai/codex/server";
-import { StartupGate } from "./startup-gate";
+import { isAppCommand, StartupGate } from "./startup-gate";
 import { createScratchpadIndex, setActiveScratchpadIndex } from "./scratchpad";
 import { conversationWorkspacesDir } from "@exocortex/shared/paths";
 import { DISPLAY_BLOCKS_RESPONSE_BYTES, HISTORY_PAGE_BYTE_BUDGET, INITIAL_HISTORY_TURNS, MAX_DISPLAY_BLOCK_RANGES, MAX_HISTORY_REQUEST_TURNS, buildHistoryUpdatedEvents, isValidHistoryViewport, isValidInitialBackfill, compactHistoryImages, pageDisplayHistory, type HistoryViewport, type HistoryWindowOptions } from "./history-pagination";
@@ -2267,7 +2267,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     const recovery = startup.hold(client, cmd);
-    if (recovery) await recovery;
+    if (recovery) {
+      const appCommand = isAppCommand(client, cmd);
+      await recovery;
+      // A replacement connection replays its requests. Running the old copy
+      // now could create an ephemeral workspace with no session to end it.
+      if (appCommand && !isCurrentAppClient(client)) return;
+    }
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
     // Any command on a temporary app conversation keeps it from expiring.
     if (convId !== null && isAppConversation(convId)) touchAppConversation(convId);
@@ -2762,6 +2768,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           try { await registerAppCreate(id, appSpec); } catch (error) {
             abandonAppCreate(id);
             server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: error instanceof Error ? error.message : String(error) });
+            break;
+          }
+          if (appSpec.lifetime === "ephemeral" && !isCurrentAppClient(client)) {
+            abandonAppCreate(id);
             break;
           }
         }

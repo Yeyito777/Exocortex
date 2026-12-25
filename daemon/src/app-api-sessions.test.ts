@@ -375,6 +375,61 @@ describe("routes", () => {
   });
 });
 
+describe("app commands during startup", () => {
+  for (const loss of ["disconnect", "takeover"] as const) {
+    test(`a held app_run does not start for a stale client after ${loss}`, async () => {
+      await handle.stop();
+      handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+      const { client, welcome } = await asApp();
+      const convId = convStore.generateId();
+      created.push(convId);
+      const command = { type: "app_run", reqId: "held", convId, prompt: "Synthetic", startedAt: 7001, provider: "openai", model: "gpt-5.4", keep: true };
+      const held = run(client, command);
+      if (loss === "disconnect") disconnect(client);
+      const { client: back } = await asApp({ session: welcome.session });
+      handle.startQueueDelivery();
+      await held;
+      const { orchestrateSendMessage } = await import("./orchestrator");
+      const starts = () => (orchestrateSendMessage as ReturnType<typeof mock>).mock.calls.filter(call => call[3] === convId).length;
+      expect(starts()).toBe(0);
+      expect(registry.isAppConversation(convId)).toBe(false);
+      expect(existsSync(join(workspaces.ephemeralWorkspaceRoot(), convId))).toBe(false);
+      await run(back, command);
+      expect(starts()).toBe(1);
+      expect(appApi.appConversationOwner(convId)).toBe(back as never);
+    });
+  }
+
+  test("a one-shot app_run naming its app waits before creating a workspace", async () => {
+    await handle.stop();
+    handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+    const client = fakeClient();
+    const convId = convStore.generateId();
+    created.push(convId);
+    const held = run(client, { type: "app_run", reqId: "inline", app: "demo", convId, prompt: "Synthetic", startedAt: 7001, provider: "openai", model: "gpt-5.4", keep: true });
+    const createdEarly = registry.isAppConversation(convId);
+    await appApi.recoverAppConversations();
+    handle.startQueueDelivery();
+    await held;
+    expect(createdEarly).toBe(false);
+    expect(existsSync(join(workspaces.ephemeralWorkspaceRoot(), convId))).toBe(true);
+    expect(appApi.appConversationOwner(convId)).toBe(client as never);
+  });
+
+  test("a disconnect while registering an ephemeral create leaves no ownerless workspace", async () => {
+    const { client } = await asApp();
+    const convId = convStore.generateId();
+    created.push(convId);
+    const creating = run(client, { type: "new_conversation", convId, lifetime: "ephemeral", provider: "openai", model: "gpt-5.4" });
+    expect(registry.isAppConversation(convId)).toBe(true);
+    disconnect(client);
+    await creating;
+    expect(registry.isAppConversation(convId)).toBe(false);
+    expect(convStore.hasConversation(convId)).toBe(false);
+    expect(existsSync(join(workspaces.ephemeralWorkspaceRoot(), convId))).toBe(false);
+  });
+});
+
 describe("graceful restarts", () => {
   test("the next daemon takes over sessions and ephemeral conversations; app commands wait for recovery", async () => {
     const { client, welcome } = await asApp({ reconnectGraceMs: 60_000 });
