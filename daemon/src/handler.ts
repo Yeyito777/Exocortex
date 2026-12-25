@@ -5282,6 +5282,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           break;
         }
         // Validation answers `error` with this reqId before anything is created.
+        const stillCurrent = appClientGuard(client);
         await handleCommand(client, {
           type: "new_conversation",
           reqId: cmd.reqId,
@@ -5303,6 +5304,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Ends with its turn, also one the next daemon replays after a restart.
         const runRecord = getAppRecord(id);
         if (runRecord && lifetime === "ephemeral" && cmd.keep !== true) runRecord.endAfterTurn = true;
+        // The store or workspace may have taken long enough for a reconnect.
+        // Leave the new conversation for that client's replay to attach and send.
+        if (!stillCurrent()) {
+          if (!client.socket.destroyed) fail("App session changed during creation");
+          break;
+        }
         try {
           await handleCommand(client, {
             type: "send_message",

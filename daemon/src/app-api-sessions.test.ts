@@ -363,6 +363,26 @@ describe("resending after a reconnect", () => {
     expect(replay).toEqual([expect.objectContaining({ type: "turn_result", reqId: "replay", turnId: "6001", text: "Done." })]);
   });
 
+  test("a temporary app_run taken over during creation leaves its turn to the replay", async () => {
+    const { orchestrateSendMessage } = await import("./orchestrator");
+    const { client, welcome } = await asApp();
+    const convId = convStore.generateId();
+    created.push(convId);
+    const starts = () => (orchestrateSendMessage as ReturnType<typeof mock>).mock.calls.filter(call => call[3] === convId).length;
+    const command = { type: "app_run", reqId: "first", convId, prompt: "Synthetic", lifetime: "temporary", startedAt: 6501, provider: "openai", model: "gpt-5.4" };
+    const creating = run(client, command);
+    expect(registry.isAppConversation(convId)).toBe(true);
+    expect(convStore.hasConversation(convId)).toBe(false);
+    const back = await asApp({ session: welcome.session });
+    const original = await creating;
+    expect(convStore.hasConversation(convId)).toBe(true);
+    expect(starts()).toBe(0);
+    await run(back.client, command);
+    expect(starts()).toBe(1);
+    expect(original).toContainEqual(expect.objectContaining({ type: "error", reqId: "first" }));
+    expect(appApi.appConversationOwner(convId)).toBe(back.client as never);
+  });
+
   test("an app_run sent again with its own convId carries on with that conversation", async () => {
     const { client } = await asApp();
     const convId = `${Date.now()}-rerun1`;
