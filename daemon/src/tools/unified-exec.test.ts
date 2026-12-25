@@ -9,13 +9,21 @@ import type { ActiveToolBackgrounder, BackgroundTaskCompletion, ToolExecutionCon
 import { waitForConversationTask } from "../conversation-activity";
 
 const context: ToolExecutionContext = { conversationId: "unified-exec-test", provider: "openai", cwd: tmpdir() };
+const outputPaths = new Set<string>();
 // A yield ends as soon as the command exits, so waits for an exit are long: under load a shell can take over a second.
-const run = (cmd: string, extra: Record<string, unknown> = {}, ctx = context, signal?: AbortSignal) => execCommand.execute({ cmd, shell: "/bin/bash", login: false, yield_time_ms: 10_000, ...extra }, ctx, signal);
+const run = (cmd: string, extra: Record<string, unknown> = {}, ctx = context, signal?: AbortSignal) => {
+  const result = execCommand.execute({ cmd, shell: "/bin/bash", login: false, yield_time_ms: 10_000, ...extra }, ctx, signal);
+  // Foreground sessions leave the map before their result (or abort) reaches the test.
+  for (const session of internals.sessions.values()) {
+    if (session.owner === ctx.conversationId) outputPaths.add(session.outputPath);
+  }
+  return result;
+};
 
 afterAll(async () => {
   internals.stopAll();
   await Promise.all([...internals.sessions.values()].map(s => s.done));
-  await Promise.all([...internals.sessions.values()].map(s => rm(s.outputPath, { force: true })));
+  await Promise.all([...outputPaths].map(path => rm(path, { force: true })));
 });
 
 describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
