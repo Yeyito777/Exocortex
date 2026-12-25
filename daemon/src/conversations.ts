@@ -867,6 +867,12 @@ export async function getAsync(id: string): Promise<Conversation | undefined> {
         return newer;
       }
       if (!result) return undefined;
+      // A delete that the writer will retry still has a readable live row.
+      // Do not bring it back into the cache and block its eventual undo.
+      if (!summaries.has(id) && persistence.hasDeletedConversation(id)) {
+        releaseArchiveWindow(result.conversation.messages, result.window?.handle);
+        return undefined;
+      }
       if (!persistence.adoptLoadedConversation(result)) {
         releaseArchiveWindow(result.conversation.messages, result.window?.handle);
         continue;
@@ -2488,7 +2494,10 @@ export function reloadStoreChanges(changedIds: string[], removedIds: string[]): 
   for (const id of changedIds) {
     const summary = stored.get(id);
     if (!summary) continue;
-    if (!canEvictCachedConversation(id)) { result.skipped.push(id); continue; }
+    if (!canEvictCachedConversation(id) || (!summaries.has(id) && persistence.hasDeletedConversation(id))) {
+      result.skipped.push(id);
+      continue;
+    }
     evictCachedConversation(id);
     renderSnapshotCache.delete(id);
     normalizeStoredSummary(summary);

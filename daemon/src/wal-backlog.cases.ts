@@ -66,3 +66,24 @@ test("a move after an unwrap undo starts wins even when the child is cold", asyn
     expect((await chats.getAsync(id))?.folderId).toBe(destination.id);
   } finally { hook.mockRestore(); }
 });
+
+test("a refused recursive delete stays deleted during cold loading and explicit reload until undo", async () => {
+  const folder = chats.createFolder("pending removal")!;
+  const reading = "folder-loading", reloading = "folder-reloading";
+  for (const id of [reading, reloading]) chats.create(id, "openai", "gpt-6.1-sol", "child", undefined, false, folder.id);
+  cache.evictClean();
+  persistence.loadConversationIndex(); // Initialize the writer's trash index as at startup.
+  const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NOT NULL");
+  const pending = chats.getAsync(reading);
+  expect(chats.deleteFolder(folder.id)).toBe(true);
+  await chats.allStored();
+  const loaded = await pending;
+  const result = chats.reloadStoreChanges([reloading], []);
+  allow();
+  expect(loaded).toBeUndefined();
+  expect(chats.hasConversation(reading)).toBe(false);
+  expect(chats.hasConversation(reloading)).toBe(false);
+  expect(result).toEqual({ changed: [], removed: [], skipped: [reloading] });
+  expect((await chats.undoDeleteAsync())?.type).toBe("sidebar_state");
+  for (const id of [reading, reloading]) expect((await chats.getAsync(id))?.folderId).toBe(folder.id);
+});
