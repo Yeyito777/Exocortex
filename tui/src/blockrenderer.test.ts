@@ -94,6 +94,19 @@ describe("rehydrated block render caching", () => {
     expect(paint({ ...result }, 80, true).lines.length).toBeGreaterThan(paint(result).lines.length);
   });
 
+  test("toggling tool output reuses unchanged Markdown and thinking rows across reloads", () => {
+    const blocks: Block[] = [
+      { type: "text", text: "See [details](https://example.org)\n\n```ts\nconst answer = 42;\n```" },
+      { type: "thinking", text: "An unchanged thought." },
+    ];
+    for (const block of blocks) {
+      const collapsed = paint(block);
+      expect(paint(block, 80, true)).toBe(collapsed);
+      expect(paint({ ...block }, 80, true)).toBe(collapsed);
+      expect(paint(block)).toBe(collapsed);
+    }
+  });
+
   test("includes tool name and error status in content identity", () => {
     const block: Block = { type: "tool_call", toolCallId: "call-cache", toolName: "bash", input: {}, summary: "cached command" };
     const rendered = paint(block);

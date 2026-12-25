@@ -43,7 +43,7 @@ interface BlockCacheEntry {
   sourceRefs: BlockSourceRefs;
   /** Terminal content width used for wrapping. */
   width: number;
-  /** Whether tool output was shown (affects tool_result blocks). */
+  /** Whether a tool call or result is expanded. */
   showToolOutput: boolean;
   /** Whether this tool_call has a matching errored tool_result. */
   toolCallErrored: boolean;
@@ -454,6 +454,8 @@ export function renderBlockCached(
 ): WrapResult {
   // Hidden results render nothing; do not key a cache on a possibly huge body.
   if (block.type === "tool_result" && !showToolOutput) return NOTHING;
+  // Toggling tool output leaves prose, code, math and thinking rows unchanged.
+  if (block.type === "text" || block.type === "thinking") showToolOutput = false;
   const mathKey = mathImages && block.type === "text" ? mathImageCacheKey() : "";
   const chronoView = isChronoCallBlock(block) ? chrono : {};
   const chronoKey = `${chronoView.progress ? formatChronoProgress(chronoView.progress) : ""}|${chronoView.showTarget ? 1 : 0}`;
