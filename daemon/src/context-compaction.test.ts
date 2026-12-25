@@ -829,6 +829,26 @@ describe("automatic context compaction state", () => {
     expect(String(result.messages.at(-1)?.content)).toContain("LATE_REQUIRED_MARKER");
   });
 
+  test("segmented compaction preserves tool data tagged as image without embedded pixels", async () => {
+    const requests: string[] = [];
+    const input = { type: "image", source: "diagram.svg", caption: "CURRENT_CAPTION" };
+    await compactContextMessages([
+      { role: "user", content: "a".repeat(40_000) },
+      { role: "assistant", content: [{ type: "tool_use", id: "a", name: "search", input }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: [
+        { type: "image", image_id: "stored-diagram", path: "result.png" },
+      ] }] },
+    ], {
+      provider: "deepseek", model: "deepseek-v4-pro", contextLimit: 10_000,
+      streamMessageFn: async (_provider, messages) => {
+        requests.push(String(messages[0].content));
+        return { text: "checkpoint", thinking: "", stopReason: "stop", blocks: [], toolCalls: [] };
+      },
+    });
+    expect(requests.some(text => text.includes(JSON.stringify(input)))).toBe(true);
+    expect(requests.some(text => text.includes("stored-diagram"))).toBe(true);
+  });
+
   test("segmented compaction leaves out another family's thinking and keeps the model's own", async () => {
     const requests: string[] = [];
     const fakeStream: typeof streamMessage = async (_provider, requestMessages) => {

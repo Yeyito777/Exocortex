@@ -656,10 +656,11 @@ function summarySafeUnknown(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(summarySafeUnknown);
   if (!value || typeof value !== "object") return value;
   const record = value as Record<string, unknown>;
-  if (record.type === "image") {
-    return summaryImageReference(record.source && typeof record.source === "object"
-      ? record.source as Record<string, unknown>
-      : {});
+  // Tool arguments and results can also use type "image" for a search
+  // filter or stored reference. Only replace an embedded image payload.
+  if (record.type === "image" && record.source && typeof record.source === "object") {
+    const source = record.source as Record<string, unknown>;
+    if (typeof source.data === "string" && source.data) return summaryImageReference(source);
   }
   return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, summarySafeUnknown(item)]));
 }
