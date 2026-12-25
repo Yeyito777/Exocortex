@@ -397,6 +397,8 @@ async function executeBashImpl(
   const timeoutMs = timeoutSeconds * 1000;
   const cwd = context?.cwd ?? process.cwd();
 
+  // An earlier tool in the same batch may have been interrupted.
+  if (signal?.aborted) return { output: formatToolAbortMessage(signal, "0.0"), isError: false };
   const intentionalStops = markIntentionalBackgroundTaskStops(command, context?.conversationId);
 
   const startTime = Date.now();
@@ -783,6 +785,9 @@ async function executeBashImpl(
     function handleRunnerEvent(event: RunnerEvent): void {
       if (event.type === "started" && event.pid) {
         commandPid = event.pid;
+        // A stop during startup already cleared this call's backgrounder.
+        // Keep the PID for cleanup without installing new controls or timers.
+        if (settled || timedOut) return;
         if (context?.registerBackgrounder) {
           context.registerBackgrounder({
             toolName: "bash",

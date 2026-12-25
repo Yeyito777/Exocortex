@@ -35,6 +35,55 @@ async function waitUntil(done: () => boolean, timeoutMs = 3_000): Promise<void> 
   for (const deadline = Date.now() + timeoutMs; !done() && Date.now() < deadline;) await Bun.sleep(5);
 }
 
+function mockRunner() {
+  const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+  const runner = Object.assign(new EventEmitter(), { stdin, stdout, stderr, kill: () => true });
+  const requests: string[] = [];
+  stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString()).type));
+  const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
+  const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
+  return {
+    stdin, stdout, requests,
+    dispose() {
+      runner.emit("close", 0, null);
+      kill.mockRestore();
+      spawn.mockRestore();
+    },
+  };
+}
+
+describe("bash cancellation during startup", () => {
+  test("a queued command already interrupted never starts a runner", async () => {
+    const spawn = spyOn(shellRunner, "spawnShellRunner").mockImplementation(() => { throw new Error("unexpected launch"); });
+    try {
+      const result = await executeBashBackgroundable({ command: "true" }, AbortSignal.abort());
+      expect(spawn.mock.calls.length).toBe(0);
+      expect(result.output).toContain("interrupted");
+    } finally {
+      spawn.mockRestore();
+    }
+  });
+
+  test("a late started event cannot install a backgrounder after cancellation", async () => {
+    const { stdout, requests, dispose } = mockRunner();
+    const controller = new AbortController();
+    const registered: boolean[] = [];
+    try {
+      const pending = executeBashBackgroundable({ command: "true" }, controller.signal, 60_000, {
+        registerBackgrounder: handler => registered.push(Boolean(handler)),
+      });
+      controller.abort();
+      stdout.write('{"type":"started","pid":2147483647}\n');
+      stdout.write('{"type":"close","code":null,"signal":"SIGTERM"}\n');
+      await pending;
+      expect(requests).toEqual(["start", "stop"]);
+      expect(registered).toEqual([false]);
+    } finally {
+      dispose();
+    }
+  });
+});
+
 describe("bash manual backgrounding", () => {
   test.skipIf(isWindows)("runner failure settles even while another process holds the pipes", async () => {
     const held = gate();
@@ -203,12 +252,7 @@ describe("bash explicit backgrounding", () => {
     test.skipIf(isWindows)(connected
       ? "a managed stop reaches the runner when the shell group is gone but output is held open"
       : "a failed managed stop keeps the task completion notification", async () => {
-      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
-      const runner = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
-      const requests: string[] = [];
-      stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString()).type));
-      const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
-      const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
+      const { stdin, stdout, requests, dispose } = mockRunner();
       const completions: BackgroundTaskCompletion[] = [];
       let stop: ((suppress: boolean) => boolean) | undefined;
       let taskId = "";
@@ -230,9 +274,7 @@ describe("bash explicit backgrounding", () => {
         expect(isBackgroundTaskNotificationSuppressed(backgroundTaskRecordPath(taskId))).toBe(connected);
         stdout.write('{"type":"close","code":0,"signal":null}\n');
       } finally {
-        runner.emit("close", 0, null);
-        kill.mockRestore();
-        spawn.mockRestore();
+        dispose();
       }
       expect(completions).toHaveLength(connected ? 0 : 1);
     });
