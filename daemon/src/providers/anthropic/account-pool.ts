@@ -452,10 +452,11 @@ function subscriptionsExhausted(states: AccountRouteState[], now: number): boole
 }
 
 /** The API-credit key a turn routed as `decision` runs on instead of the subscription, if it should, and why. */
-function apiCreditFor(decision: RouteDecision, states: AccountRouteState[], now: number, live: LiveProcessState | null, convId?: string): CreditChoice {
+function apiCreditFor(decision: RouteDecision, states: AccountRouteState[], now: number, live: LiveProcessState | null, convId: string | undefined, owner: string | undefined): CreditChoice {
   if (!apiCreditFallbackEnabled()) return NO_CREDIT;
-  // An app conversation may forbid credits (route.credits "never"): it waits or fails like any limit.
-  if (!conversationAllowsApiCredits(convId)) return NO_CREDIT;
+  // Helpers inherit their owner's credit policy, but have no conversation
+  // of their own for key stickiness or switch notices.
+  if (!conversationAllowsApiCredits(convId ?? owner)) return NO_CREDIT;
   // Moving a process with background tasks would stop them: it keeps how it bills, as it keeps its account.
   if (live?.backgroundWork) return live.apiCredit ? { apiCredit: live.apiCredit, apiCreditDetail: "its process has background tasks" } : NO_CREDIT;
   const chosen = states.find(state => state.id === decision.account);
@@ -568,7 +569,7 @@ export async function routeClaudeTurn(
     if (fallback) await refreshClaudeAccountStatuses({ signal });
     const now = Date.now();
     const states = claudeRoutingView(now).states;
-    const route = { ...decision, ...(fallback ? apiCreditFor(decision, states, now, live, convId) : NO_CREDIT) };
+    const route = { ...decision, ...(fallback ? apiCreditFor(decision, states, now, live, convId, owner) : NO_CREDIT) };
     // Unchecked yet, `main` counts as signed in here, as it does for the turn itself.
     const main = states.map(state => state.id === MAIN_ACCOUNT_ID ? { ...state, available: true } : state);
     return fable ? withFableFallback(route, fableFallbackFor(route, main, now)) : route;
@@ -591,7 +592,7 @@ export async function routeClaudeTurn(
       backgroundWork: live?.backgroundWork ?? false,
     }, accounts, now, policy, byFable);
   }
-  const route = { ...decision, ...apiCreditFor(decision, accounts, now, live, convId) };
+  const route = { ...decision, ...apiCreditFor(decision, accounts, now, live, convId, owner) };
   return fable ? withFableFallback(route, fableFallbackFor(route, accounts, now)) : route;
 }
 

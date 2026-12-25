@@ -177,6 +177,23 @@ describe("API-credit fallback routing", () => {
     }
   });
 
+  test("a helper respects its owning app's subscription-only route with one or several limited accounts", async () => {
+    const { registerAppConversation, removeAppConversationRecord } = await import("../../app-registry");
+    const owner = "app-helper";
+    await registerAppConversation({ convId: owner, app: "batch", lifetime: "ephemeral", createdAt: 0, lastActivityAt: 0, system: { text: "", base: "none" }, builtin: [], appTools: [], route: { credits: "never" } });
+    try {
+      report("main", 100, 60);
+      const helper = async () => (await routeClaudeTurn(undefined, null, undefined, null, owner)).apiCredit !== null;
+      const single = await helper();
+      addClaudeAccount("max2", join(dir, "max2"));
+      report("max2", 100, 60);
+      expect([single, await helper()]).toEqual([false, false]);
+      expect((await routeClaudeTurn(undefined, null)).apiCredit?.id).toBe(MAIN_KEY);
+    } finally {
+      removeAppConversationRecord(owner);
+    }
+  });
+
   test("a process with background tasks keeps how it bills", async () => {
     report("main", 100, 60);
     const live = { account: "main", open: true, backgroundWork: true, apiCredit: null };
