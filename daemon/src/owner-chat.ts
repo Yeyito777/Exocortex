@@ -242,8 +242,12 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
   if (!command || command.length === 0) return null;
   if (pushRunnerForTest) return pushRunnerForTest(command, request);
   const timeoutMs = typeof push?.timeoutMs === "number" && push.timeoutMs > 0 ? push.timeoutMs : DEFAULT_PUSH_TIMEOUT_MS;
+  // A sender's child can keep its output pipes open after the sender exits.
+  // Bound the wait for the result too, so the local chat entry can still be saved.
+  const deadline = Promise.withResolvers<null>();
+  const timer = setTimeout(() => deadline.resolve(null), timeoutMs);
   try {
-    const { exitCode, stderr } = await runCommand(command, {
+    const sending = runCommand(command, {
       stdin: Buffer.from(request.message),
       timeoutMs,
       env: {
@@ -253,13 +257,18 @@ export async function pushToOwner(request: PushRequest): Promise<PushOutcome> {
         EXOCORTEX_ATTACHMENTS: request.attachmentPaths.join("\n"),
       },
     });
-    if (exitCode === 0) return { ok: true };
-    const reason = stderr.toString().trim().split("\n").at(-1)?.slice(0, 200) || `exit ${exitCode}`;
+    const result = await Promise.race([sending, deadline.promise]);
+    if (result?.exitCode === 0) return { ok: true };
+    const reason = result
+      ? result.stderr.toString().trim().split("\n").at(-1)?.slice(0, 200) || `exit ${result.exitCode}`
+      : "push timed out, delivery unknown";
     log("warn", `owner-chat: push command failed for ${request.convId}: ${reason}`);
     return { ok: false, reason };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     log("warn", `owner-chat: push command could not start: ${reason}`);
     return { ok: false, reason };
+  } finally {
+    clearTimeout(timer);
   }
 }

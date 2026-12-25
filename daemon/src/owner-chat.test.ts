@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import * as commands from "./commands";
 import { exocortexConfigPath } from "@exocortex/shared/config";
 import { combineMessageMetadata, createMessageMetadata, type StoredMessage } from "./messages";
 import { findChatTarget, isSingleEmoji, ownerPresent, pushToOwner, resetOwnerPresenceForTest, setClientPresence, turnAnswersOwner } from "./owner-chat";
@@ -110,6 +111,29 @@ describe("push", () => {
       expect(readFileSync(out, "utf8")).toBe("hello **there**\nc1|Paramount|/a.png\n/b.png");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("push returns at its deadline even when stopping the sender does not close its pipes", async () => {
+    const timeoutMs = 48_765;
+    mkdirSync(dirname(exocortexConfigPath()), { recursive: true });
+    writeFileSync(exocortexConfigPath(), JSON.stringify({ ownerMessages: { push: { command: ["fake-push"], timeoutMs } } }));
+    const sender = Promise.withResolvers<commands.CommandResult>();
+    const run = spyOn(commands, "runCommand").mockReturnValue(sender.promise);
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const push = pushToOwner({ convId: "c", title: "", message: "m", attachmentPaths: [] });
+      const deadline = timers.mock.calls.find(([, ms]) => ms === timeoutMs);
+      expect(deadline).toBeDefined();
+      (deadline![0] as () => void)();
+      const result = await Promise.race([push, new Promise(resolve => setImmediate(() => resolve("still waiting")))]);
+      expect(result).toMatchObject({ ok: false, reason: expect.stringContaining("timed out") });
+      expect(run.mock.calls[0]![1]?.timeoutMs).toBe(timeoutMs);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      sender.resolve({ exitCode: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), signal: null, timedOut: false });
+      timers.mockRestore();
+      run.mockRestore();
     }
   });
 
