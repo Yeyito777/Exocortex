@@ -199,6 +199,21 @@ describe("sidebar streaming/waiting jumps ({ and })", () => {
     expect(jump(sidebar, "nav_next_streaming")).toEqual({ type: "conversation", id: "a" });
   });
 
+  test("checking many active rows under a muted folder does not rescan every folder per chat", () => {
+    const sidebar = createSidebarState("tree");
+    let reads = 0;
+    sidebar.folders = Array.from({ length: 100 }, (_, index) => {
+      const entry = folder(String(index), index, { muted: index === 99 });
+      return { ...entry, get id() { reads++; return entry.id; } };
+    });
+    sidebar.conversations = Array.from({ length: 100 }, (_, index) =>
+      conversation(String(index), index, { folderId: "99", streaming: true }));
+    sidebar.conversations.push(conversation("active", 101, { streaming: true }));
+    sidebar.selectedItem = { type: "folder", id: "0" };
+    expect(jump(sidebar, "nav_next_streaming")).toEqual({ type: "conversation", id: "active" });
+    expect(reads).toBeLessThan(10 * sidebar.folders.length);
+  });
+
   test("no other streaming or waiting conversation: nothing happens", () => {
     const sidebar = createSidebarState("tree");
     sidebar.conversations = [

@@ -1,5 +1,6 @@
 /** Folder/path helpers for the conversations sidebar. */
 
+import { folderById } from "./state";
 import { touchSidebar } from "./version";
 import type { ConversationSummary, FolderSummary, SidebarItemRef } from "../messages";
 import type { CompletionItem } from "../commands";
@@ -16,7 +17,7 @@ export interface MovePromptContext extends SidebarFolderViewState {
 }
 
 export function currentFolder(state: SidebarFolderViewState): FolderSummary | null {
-  return state.currentFolderId ? state.folders.find(f => f.id === state.currentFolderId) ?? null : null;
+  return state.currentFolderId ? folderById(state, state.currentFolderId) ?? null : null;
 }
 
 export function parentOfCurrentFolder(state: SidebarFolderViewState): string | null {
@@ -27,11 +28,11 @@ export function folderPath(state: SidebarFolderViewState, folderId: string | nul
   if (!folderId) return "";
   const names: string[] = [];
   const seen = new Set<string>();
-  let folder = state.folders.find(f => f.id === folderId);
+  let folder = folderById(state, folderId);
   while (folder && !seen.has(folder.id)) {
     seen.add(folder.id);
     names.unshift(folder.name);
-    folder = folder.parentId ? state.folders.find(f => f.id === folder?.parentId) : undefined;
+    folder = folder.parentId ? folderById(state, folder.parentId) : undefined;
   }
   return names.join("/");
 }
@@ -62,7 +63,7 @@ export function areFolderNotificationsMuted(state: SidebarFolderViewState, folde
   const seen = new Set<string>();
   while (currentId && !seen.has(currentId)) {
     seen.add(currentId);
-    const folder = state.folders.find(candidate => candidate.id === currentId);
+    const folder = folderById(state, currentId);
     if (!folder) return false;
     if (folder.muted === true) return true;
     currentId = folder.parentId ?? null;
@@ -109,14 +110,14 @@ function currentFolderDescendantDepth(state: SidebarFolderViewState, folderId: s
 
   const seen = new Set<string>();
   let depth = 0;
-  let folder = state.folders.find(f => f.id === folderId);
+  let folder = folderById(state, folderId);
   while (folder && !seen.has(folder.id)) {
     seen.add(folder.id);
     const parentId = folder.parentId ?? null;
     depth++;
     if (parentId === currentFolderId) return depth;
     if (!parentId) return null;
-    folder = state.folders.find(f => f.id === parentId);
+    folder = folderById(state, parentId);
   }
   return null;
 }
@@ -163,7 +164,7 @@ export function findFolderDestination(state: SidebarFolderViewState, input: stri
   if (!raw || raw === "/") return null;
   if (raw === "..") {
     const parentId = parentOfCurrentFolder(state);
-    return parentId ? state.folders.find(f => f.id === parentId) : null;
+    return parentId ? folderById(state, parentId) : null;
   }
   const normalized = normalizeMoveDestinationInput(raw).toLowerCase();
   const byPath = state.folders.find(f => folderPath(state, f.id).toLowerCase() === normalized);

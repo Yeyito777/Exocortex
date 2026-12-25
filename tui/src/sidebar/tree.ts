@@ -8,6 +8,7 @@
  */
 
 import type { ConversationSummary, FolderSummary } from "../messages";
+import { folderById } from "./state";
 import type { SidebarSelectableItem } from "./items";
 
 export type SidebarFolderView = "navigate" | "tree";
@@ -36,7 +37,7 @@ export function sidebarItemContainer(state: SidebarTreeState, item: SidebarSelec
       return conversation ? conversation.folderId ?? null : undefined;
     }
     case "folder": {
-      const folder = state.folders.find(candidate => candidate.id === item.id);
+      const folder = folderById(state, item.id);
       return folder ? folder.parentId ?? null : undefined;
     }
     case "up":
@@ -51,7 +52,7 @@ export function isFolderOpenInTree(state: SidebarTreeState, folderId: string | n
   while (currentId) {
     if (seen.has(currentId) || !state.expandedFolderIds?.has(currentId)) return false;
     seen.add(currentId);
-    const folder = state.folders.find(candidate => candidate.id === currentId);
+    const folder = folderById(state, currentId);
     if (!folder) return false;
     currentId = folder.parentId ?? null;
   }
@@ -72,7 +73,7 @@ export function revealFolderInTree(state: SidebarTreeState, folderId: string | n
   while (currentId && !seen.has(currentId)) {
     seen.add(currentId);
     expanded.add(currentId);
-    currentId = state.folders.find(candidate => candidate.id === currentId)?.parentId ?? null;
+    currentId = folderById(state, currentId)?.parentId ?? null;
   }
 }
 

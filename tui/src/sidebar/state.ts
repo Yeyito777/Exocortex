@@ -44,6 +44,22 @@ export interface SidebarState {
   actionMenu: SidebarActionMenuState | null;
 }
 
+// Folder membership changes arrive as new lists (updates.ts). Sorting a list
+// or editing a folder's parent or mute flag preserves the indexed objects.
+// Inherited mutes are checked for every chat during a move or activity jump.
+const folderIndexes = new WeakMap<FolderSummary[], Map<string, FolderSummary>>();
+
+export function folderById(sidebar: { folders: FolderSummary[] }, id: string): FolderSummary | undefined {
+  const list = sidebar.folders;
+  let index = folderIndexes.get(list);
+  if (!index || index.size !== list.length) {
+    index = new Map();
+    for (const folder of list) index.set(folder.id, folder);
+    folderIndexes.set(list, index);
+  }
+  return index.get(id);
+}
+
 /** id → summary for each conversation list, kept with it (conversationById). */
 const conversationIndexes = new WeakMap<ConversationSummary[], Map<string, ConversationSummary>>();
 
