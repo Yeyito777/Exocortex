@@ -119,8 +119,9 @@ export function detachClientHost(client: ConnectedClient): void {
   hosts.delete(client);
   const stops = host.via === "daemon" ? "its daemon stops the command when that happens" : "the TUI stops its commands when that happens";
   for (const exec of [...pending.values()]) {
-    if (exec.host === host) {
-      exec.settle({ failure: `The connection to ${describeVia(host, exec.clientId)} was lost before the command finished; ${stops}.` });
+    // Re-announcing capabilities replaces the host record, not the connection.
+    if (exec.host.client === client) {
+      exec.settle({ failure: `The connection to ${describeVia(exec.host, exec.clientId)} was lost before the command finished; ${stops}.` });
     }
   }
 }

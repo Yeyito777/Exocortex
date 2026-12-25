@@ -178,6 +178,18 @@ describe("client hosts", () => {
     expect(connectedClientHosts()).toEqual([]);
   });
 
+  test("a repeated host announcement does not strand older calls on disconnect", async () => {
+    const fake = attach();
+    const controller = new AbortController();
+    const running = runOnClientHost(TORONTO, { command: "ls", timeoutMs: 600_000 }, controller.signal);
+    attachClientHost(fake.client, laptop, event => fake.sent.push(event));
+    fake.close();
+    // A disconnect settles all requests on that socket before any later abort.
+    controller.abort();
+    expect(await running).toEqual({ failure: expect.stringContaining("was lost") });
+    expect(fake.sent.map(event => event.type)).toEqual(["client_exec_request"]);
+  });
+
   test("aborting cancels the command on the client", async () => {
     const { sent } = attach();
     const controller = new AbortController();
