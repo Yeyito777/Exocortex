@@ -122,3 +122,29 @@ test("a read that fails answers its request; one whose client leaves is given up
   await sending;
   expect(closed).toBe(2);
 }, 15_000);
+
+test("worker shutdown between pieces cannot turn a partial reply into success", async () => {
+  const conv = chat(120);
+  const read = (await openAllToolOutputs(conv.id, path))!;
+  const { client, lines, socket } = await connected();
+  try {
+    const sending = server!.sendRead(client, { type: "tool_outputs_loaded", reqId: "tools", convId: conv.id, outputs: [] }, "outputs", {
+      ...read,
+      async next() {
+        const piece = await read.next();
+        if (piece) stopStoredReads("worker stopped between pieces");
+        return piece;
+      },
+    });
+    server!.sendTo(client, { type: "ack", reqId: "after" });
+    await sending;
+    await until(() => lines().at(-1)?.includes('"after"') === true);
+    const replies = lines();
+    expect(replies.length).toBe(3);
+    expect(() => JSON.parse(replies[0]!)).toThrow();
+    expect(JSON.parse(replies[1]!)).toEqual({ type: "error", reqId: "tools", convId: conv.id, message: "worker stopped between pieces" });
+    expect(JSON.parse(replies[2]!)).toEqual({ type: "ack", reqId: "after" });
+  } finally {
+    socket.destroy();
+  }
+});

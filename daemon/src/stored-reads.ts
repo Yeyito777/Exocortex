@@ -33,13 +33,16 @@ const IDLE_MS = 60_000;
 let worker: Worker | null = null;
 let nextRead = 0;
 let idle: ReturnType<typeof setTimeout> | undefined;
-const open = new Set<number>();
+const open = new Map<number, { failure?: string }>();
 const waiting = new Map<number, { resolve(response: StoredReadResponse): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
 
 export function stopStoredReads(reason = "Stored reads stopped"): void {
   clearTimeout(idle);
   worker?.terminate();
   worker = null;
+  // A read paused for socket drain (or queued behind another reply) has no
+  // pending worker request. Its next piece must fail too, never look like EOF.
+  for (const state of open.values()) state.failure = reason;
   open.clear();
   for (const { reject, timer } of waiting.values()) { clearTimeout(timer); reject(new Error(reason)); }
   waiting.clear();
@@ -84,12 +87,14 @@ function ask(request: Extract<StoredReadRequest, { type: "open" | "next" }>): Pr
 
 async function openRead<Head>(what: "display" | "tools", id: string, path: string): Promise<StoredRead<Head> | null> {
   const read = ++nextRead;
-  open.add(read);
+  const state: { failure?: string } = {};
+  open.set(read, state);
   const answer = await ask({ type: "open", read, what, path, id });
   if (answer.type !== "head" || answer.head === null) { ended(read); return null; }
   return {
     head: answer.head as Head,
     next: async () => {
+      if (state.failure !== undefined) throw new Error(state.failure);
       if (!open.has(read)) return null;
       const piece = await ask({ type: "next", read });
       const bytes = piece.type === "piece" ? piece.bytes : null;
