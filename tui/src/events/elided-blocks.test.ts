@@ -213,6 +213,32 @@ describe("elided history blocks", () => {
     expect(state.showTurnWork).toBe(true);
   });
 
+  test("a changed tool at the same history position cannot keep Ctrl+I fetching forever", () => {
+    const state = foldedState();
+    const { daemon, requests } = fakeDaemon();
+    handleFocusedKey({ type: "ctrl-i" }, state);
+    requestElidedBlocksIfNeeded(state, daemon);
+    // A rewrite can leave every requested index in range but change its contents.
+    const blocks = fullBlocks(3).slice(0, 7);
+    blocks[1] = { type: "tool_call", toolCallId: "different", toolName: "bash", input: {}, summary: "changed" };
+    blocks[3] = { type: "text", text: "replaced" };
+    // Only the current answer can establish that these blocks are gone.
+    handleEvent({ type: "display_blocks_loaded", reqId: "superseded", convId: "conv-1",
+      ranges: [{ entry: ENTRY, start: 1, blocks: [blocks[1]!] }] }, state, daemon);
+    expect(state.elidedBlocksUnavailable.size).toBe(0);
+    handleEvent({ type: "display_blocks_loaded", reqId: "blocks-1", convId: "conv-1",
+      ranges: [{ entry: ENTRY, start: 0, blocks }] }, state, daemon);
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(1);
+    expect(state.showTurnWork).toBe(true);
+    expect(hasElidedBlocks(state)).toBe(false);
+    const message = state.messages[1]!;
+    if (message.role !== "assistant") throw new Error("missing reply");
+    expect(message.blocks[1]).toEqual(elidedBlocks(3)[1]);
+    expect(message.blocks[3]).toEqual(elidedBlocks(3)[3]);
+    expect(message.blocks[4]).toEqual(fullBlocks(3)[4]);
+  });
+
   test("a failed fetch shows the work with what is loaded", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();

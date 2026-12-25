@@ -411,7 +411,11 @@ export function prefetchBottomScreen(state: RenderState, daemon: Pick<DaemonActi
 }
 
 /** Put fetched blocks in place of the elided ones they answer. */
-export function applyDisplayBlocks(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): number {
+export function applyDisplayBlocks(
+  state: RenderState,
+  ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"],
+  unavailable?: Set<string>,
+): number {
   const loaded = new Map<number, Map<number, Block>>();
   for (const { entry, start, blocks } of ranges) {
     let of = loaded.get(entry);
@@ -431,8 +435,14 @@ export function applyDisplayBlocks(state: RenderState, ranges: Extract<Event, { 
       let replacement: Block[];
       if (ref.end === undefined) {
         const full = of.get(ref.block);
-        if (!full || full.type !== block.type || elidedRef(full)
-          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId)) continue;
+        if (!full || elidedRef(full)) continue;
+        if (full.type !== block.type
+          || (full.type === "tool_call" && block.type === "tool_call" && full.toolCallId !== block.toolCallId)) {
+          // The position still exists but the requested block is gone. A
+          // full-length answer would otherwise trigger the same request again.
+          unavailable?.add(refKey(ref));
+          continue;
+        }
         replacement = [full];
         patched++;
       } else {
@@ -482,7 +492,7 @@ export function handleDisplayBlocksLoaded(
   const requested = state.elidedBlocksRequestRanges;
   state.elidedBlocksRequestId = null;
   state.elidedBlocksRequestRanges = [];
-  patchPreservingView(state, event.ranges);
+  patchPreservingView(state, event.ranges, state.elidedBlocksUnavailable);
   // Blocks the daemon no longer has (the history changed) are not asked for
   // again; a reply cut at its size limit is continued by the next request.
   if (!event.truncated) {
@@ -505,9 +515,14 @@ function withDisplayBlocks(state: RenderState, ranges: Extract<Event, { type: "d
   return next.messages.filter((message, index) => message.role === "assistant" && message.blocks !== (state.messages[index] as typeof message).blocks);
 }
 
-function patchPreservingView(state: RenderState, ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"]): void {
-  if (showsWork(state)) preserveViewportAcrossHistoryMutation(state, () => applyDisplayBlocks(state, ranges));
-  else applyDisplayBlocks(state, ranges);
+function patchPreservingView(
+  state: RenderState,
+  ranges: Extract<Event, { type: "display_blocks_loaded" }>["ranges"],
+  unavailable?: Set<string>,
+): void {
+  const apply = () => applyDisplayBlocks(state, ranges, unavailable);
+  if (showsWork(state)) preserveViewportAcrossHistoryMutation(state, apply);
+  else apply();
 }
 
 /** A failed fetch: what was waiting for it goes ahead with what is loaded. */
