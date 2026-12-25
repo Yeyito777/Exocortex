@@ -2383,10 +2383,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         let result: { macro: UserMacro; macros: UserMacro[]; action: "created" | "updated" | "deleted" };
         try {
           if (cmd.type === "save_user_macro") {
-            const saved = saveUserMacro(cmd.macro, { create: cmd.create === true });
+            const saved = await saveUserMacro(cmd.macro, { create: cmd.create === true });
             result = { ...saved, action: saved.replaced ? "updated" : "created" };
           } else {
-            result = { ...deleteUserMacro(cmd.name), action: "deleted" };
+            result = { ...await deleteUserMacro(cmd.name), action: "deleted" };
           }
         } catch (error) {
           server.sendTo(client, { type: "error", reqId, message: error instanceof Error ? error.message : String(error) });
@@ -2432,7 +2432,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(externalStyles.length > 0 ? { externalToolStyles: externalStyles } : {}),
           providerProxies: providerProxies.list(),
         });
-        server.sendTo(client, { type: "user_macros", macros: listUserMacros() });
+        // Let the sidebar and usage updates through while the macro file is read.
+        const macros = listUserMacros();
         for (const provider of getProviders()) {
           const lastUsage = getLastUsage(provider.id);
           server.sendTo(client, { type: "usage_update", provider: provider.id, usage: lastUsage });
@@ -2459,6 +2460,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }).catch((err) => {
           log("warn", `handler: provider refresh failed: ${err instanceof Error ? err.message : err}`);
         });
+        server.sendTo(client, { type: "user_macros", macros: await macros });
         break;
       }
 

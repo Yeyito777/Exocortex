@@ -479,11 +479,14 @@ describe("user macro IPC", () => {
     sent.length = 0;
     await handle({} as never, { type: "ping" });
     expect(sent.find(event => event.type === "user_macros")).toEqual({ type: "user_macros", macros: [edited] });
+    const bootstrap = sent.map(event => event.type);
+    expect(bootstrap).toContain("queue_updated");
+    expect(bootstrap.indexOf("queue_updated")).toBeLessThan(bootstrap.indexOf("user_macros"));
 
     await handle({} as never, { type: "delete_user_macro", reqId: "rm", name: "/standup" });
     expect(broadcasts.at(-1)).toEqual({ type: "user_macros", macros: [] });
     expect(sent.at(-1)).toEqual({ type: "user_macros", reqId: "rm", macros: [], change: { action: "deleted", macro: edited } });
-    expect(listUserMacros()).toEqual([]);
+    expect(await listUserMacros()).toEqual([]);
   });
 
   test("rejected changes answer the requester only", async () => {
@@ -496,7 +499,7 @@ describe("user macro IPC", () => {
     await handle({} as never, { type: "delete_user_macro", reqId: "missing", name: "/nope" });
     expect(sent.at(-1)).toMatchObject({ type: "error", reqId: "missing", message: "No macro named /nope." });
     expect(broadcasts).toHaveLength(1);
-    expect(listUserMacros()).toEqual([{ name: "/a", expansion: "x" }]);
+    expect(await listUserMacros()).toEqual([{ name: "/a", expansion: "x" }]);
   });
 });
 
