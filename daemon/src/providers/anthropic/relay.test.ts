@@ -232,27 +232,30 @@ describe("relay disconnects", () => {
     }
   }
 
-  test("keeps a buffered result and exit when the peer closes with input still in flight", async () => {
-    await withPausedRelay(async (relay, peer) => {
-      write(relay, { type: "user", content: "y".repeat(1024 * 1024) });
-      const last = result("done", "p1");
-      peer.end(JSON.stringify(last) + "\n" + relayLine({ event: "exit", code: 23, signal: null }), () => peer.destroy());
+  const exit = relayLine({ event: "exit", code: 23, signal: null });
+  for (const [kind, tail, code] of [["complete", exit, 23], ["truncated", exit.slice(0, -4), 1]] as const) {
+    test(`keeps a buffered result before a ${kind} exit with input still in flight`, async () => {
+      await withPausedRelay(async (relay, peer) => {
+        // Closing with unread input forces a write error while output is paused.
+        write(relay, { type: "user", content: "y".repeat(1024 * 1024) });
+        peer.end(JSON.stringify(result("done", "p1")) + "\n" + tail, () => peer.destroy());
 
-      await relay.exited;
-      const ended = once(relay.stdout, "end");
-      const output = reader(relay);
-      await ended;
-      expect(output.received.map(message => message.uuid)).toEqual(["large", "done"]);
-      expect(relay.exitCode).toBe(23);
+        await relay.exited;
+        const ended = once(relay.stdout, "end");
+        const output = reader(relay);
+        await ended;
+        expect(output.received.map(message => message.uuid)).toEqual(["large", "done"]);
+        expect(relay.exitCode).toBe(code);
+      });
     });
-  });
+  }
 
   test("terminating a stale relay with no reader still receives its exit", async () => {
     await withPausedRelay(async (relay, peer) => {
-      const request = once(peer, "data");
+      const request = once(createInterface({ input: peer }), "line");
       const stopped = relay.terminate();
-      const [data] = await request;
-      expect(data.toString()).toBe(relayLine({ op: "kill", signal: "SIGTERM" }));
+      const [line] = await request;
+      expect(JSON.parse(line)).toMatchObject({ op: "kill", signal: "SIGTERM" });
       peer.end(relayLine({ event: "exit", code: null, signal: "SIGTERM" }));
       await stopped;
       expect(relay.signalCode).toBe("SIGTERM");
