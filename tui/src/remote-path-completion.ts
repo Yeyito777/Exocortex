@@ -122,7 +122,13 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     const directoryMatches = matches.filter(match => match.desc === "dir");
     if (directoryMatches.length === 1) {
       // The unique candidate is the overwhelmingly likely next path segment.
-      this.requestToken(route, directoryMatches[0]!.name);
+      const child = directoryMatches[0]!.name;
+      // Every response re-observes the prompt, including the response to this
+      // very prefetch. A fresh listing (even an empty one) must end the chain.
+      const cached = this.findCachedListing(route, child);
+      if (!cached || this.now() - cached.receivedAt > FRESH_CACHE_MS) {
+        this.requestToken(route, child);
+      }
     }
   }
 

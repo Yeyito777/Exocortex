@@ -104,6 +104,48 @@ describe("remote prompt path completion", () => {
     ]);
   });
 
+  test("a bare tilde stops prefetching once home arrives", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "~");
+    controller.observePrompt(state);
+    response(controller, state, "req-1", [{ directory: "~/", prefix: "", entries: [] }]);
+    expect(requests).toHaveLength(1);
+  });
+
+  test("reuses fresh lookahead and refreshes a unique child only once when stale", () => {
+    let time = 0;
+    const { state, controller, requests } = setup(() => time);
+    prompt(state, "~/W");
+    controller.observePrompt(state);
+    const parent: PathDirectoryListing = {
+      directory: "~/", prefix: "W", entries: [{ name: "Workspace", type: "dir" }],
+    };
+    const child = { directory: "~/Workspace/", prefix: "", entries: [] };
+    response(controller, state, "req-1", [parent, child]);
+    prompt(state, "~/Wo");
+    controller.observePrompt(state);
+    expect(requests).toHaveLength(1);
+
+    time += 20_000;
+    controller.observePrompt(state);
+    expect(requests.slice(1).map(r => r.directory)).toEqual(["~/", "~/Workspace/"]);
+    response(controller, state, "req-2", [{ ...parent, prefix: "Wo" }]);
+    response(controller, state, "req-3", [child]);
+    expect(requests).toHaveLength(3);
+  });
+
+  test("a unique child missing from lookahead is fetched once even on error", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "~/W");
+    controller.observePrompt(state);
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "W", entries: [{ name: "Workspace", type: "dir" }],
+    }]);
+    expect(requests[1]?.directory).toBe("~/Workspace/");
+    controller.handleEvent({ type: "error", reqId: "req-2", message: "Unavailable" }, state);
+    expect(requests).toHaveLength(2);
+  });
+
   test("partitions cache and pending completions by SSH alias", () => {
     const { state, controller, requests } = setup();
     prompt(state, "~/W");
