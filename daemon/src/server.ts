@@ -226,7 +226,7 @@ export class DaemonServer {
   private notifyClosed(client: ConnectedClient): void {
     if (this.closed.has(client)) return;
     this.closed.add(client);
-    for (const convId of client.subscriptions) this.notifySubscription(client, convId, false);
+    for (const convId of client.subscriptions) this.unsubscribe(client, convId);
     for (const listener of this.closeListeners) {
       try { listener(client); } catch (err) {
         log("error", `server: close listener failed for ${client.id}: ${err instanceof Error ? err.message : String(err)}`);
@@ -384,19 +384,22 @@ export class DaemonServer {
   }
 
   broadcast(event: Event): void {
-    const convId = eventConversationId(event);
-    const hidden = convId !== undefined && this.isHiddenConversation(convId);
-    for (const client of this.clients.values()) {
-      if (this.receivesBroadcast(client, event, convId, hidden)) this.sendTo(client, event);
-    }
+    this.broadcastToClients(event);
   }
 
   /** broadcast() to everyone but `except`. */
   broadcastExcept(event: Event, except: ConnectedClient): void {
+    this.broadcastToClients(event, except);
+  }
+
+  private broadcastToClients(event: Event, except?: ConnectedClient): void {
     const convId = eventConversationId(event);
     const hidden = convId !== undefined && this.isHiddenConversation(convId);
     for (const client of this.clients.values()) {
       if (client !== except && this.receivesBroadcast(client, event, convId, hidden)) this.sendTo(client, event);
+      // Hidden deletions need the subscription for delivery. Afterwards even
+      // a requester answered separately has left the deleted conversation.
+      if (event.type === "conversation_deleted") this.unsubscribe(client, event.convId);
     }
   }
 
@@ -557,6 +560,8 @@ export class DaemonServer {
   // ── Subscriptions ───────────────────────────────────────────────
 
   subscribe(client: ConnectedClient, convId: string, folded?: boolean, chat?: boolean): void {
+    // A pending load can finish after the connection's final unsubscribe.
+    if (this.closed.has(client)) return;
     if (chat) (client.chatSubscriptions ??= new Set()).add(convId);
     else if (folded !== undefined) client.chatSubscriptions?.delete(convId);
     if (folded) (client.foldedSubscriptions ??= new Set()).add(convId);

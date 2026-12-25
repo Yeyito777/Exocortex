@@ -15,6 +15,68 @@ function client(): ConnectedClient {
   };
 }
 
+describe("subscription lifetime", () => {
+  test("deleting an open conversation releases all views before undo can restore it", () => {
+    const server = new DaemonServer("unused", () => {});
+    const viewer = client();
+    (server as any).clients.set(viewer.id, viewer);
+    const changes: boolean[] = [];
+    server.onSubscriptionChanged((_, id, subscribed) => {
+      if (id === "gone") changes.push(subscribed);
+    });
+    server.subscribe(viewer, "kept", true, true);
+    server.subscribe(viewer, "gone", true, true);
+    server.broadcast({ type: "conversation_deleted", convId: "gone" });
+
+    expect(server.hasSubscribers("gone")).toBe(false);
+    expect([...viewer.foldedSubscriptions!]).toEqual(["kept"]);
+    expect([...viewer.chatSubscriptions!]).toEqual(["kept"]);
+    server.unsubscribe(viewer, "gone"); // A client can also leave explicitly.
+    server.subscribe(viewer, "gone");
+    expect(changes).toEqual([true, false, true]);
+  });
+
+  test("a hidden deletion reaches subscribers once and releases even the separately answered requester", () => {
+    const server = new DaemonServer("unused", () => {});
+    server.setHiddenConversationFilter(() => true);
+    const received: string[] = [];
+    function add(id: string) {
+      const connection = client();
+      connection.id = id;
+      connection.socket.write = () => { received.push(id); return true; };
+      (server as any).clients.set(id, connection);
+      return connection;
+    }
+    const owner = add("owner");
+    owner.app = { name: "demo" };
+    server.subscribe(owner, "hidden");
+    server.subscribe(add("watcher"), "hidden");
+    add("other");
+    const event = { type: "conversation_deleted", convId: "hidden" } as const;
+    server.sendTo(owner, { ...event, reqId: "request" });
+    server.broadcastExcept(event, owner);
+    expect(received).toEqual(["owner", "watcher"]);
+    expect(server.hasSubscribers("hidden")).toBe(false);
+  });
+
+  test("commands completing after disconnect cannot restart a watch or release it twice", () => {
+    const server = new DaemonServer("unused", () => {});
+    const socket = new EventEmitter();
+    (server as any).onConnection(socket);
+    const viewer = server.clientList()[0]!;
+    const changes: string[] = [];
+    server.onSubscriptionChanged((_, id, subscribed) => changes.push((subscribed ? "+" : "-") + id));
+    server.subscribe(viewer, "open", true, true);
+    socket.emit("close");
+    server.unsubscribe(viewer, "open");
+    server.subscribe(viewer, "late", true, true);
+    expect(changes).toEqual(["+open", "-open"]);
+    expect(viewer.subscriptions.size).toBe(0);
+    expect(viewer.foldedSubscriptions?.size).toBe(0);
+    expect(viewer.chatSubscriptions?.size).toBe(0);
+  });
+});
+
 test("refresh elision follows the subscription on each client, including a same-chat reload", () => {
   const server = new DaemonServer("unused", () => {});
   const event: HistoryUpdatedEvent = {
