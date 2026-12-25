@@ -16,7 +16,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { conversationWorkspaceDir, conversationWorkspacesDir, dataDir } from "@exocortex/shared/paths";
@@ -255,6 +255,10 @@ function listDirs(path: string): string[] {
 
 function removePath(path: string): boolean {
   if (!existsSync(path)) return false;
+  return removeEntry(path);
+}
+
+function removeEntry(path: string): boolean {
   try {
     rmSync(path, { recursive: true, force: true });
     return true;
@@ -262,6 +266,29 @@ function removePath(path: string): boolean {
     log("warn", `app-workspaces: could not remove ${path}: ${error instanceof Error ? error.message : String(error)}`);
     return false;
   }
+}
+
+/** One inaccessible workspace must not strand its siblings or count as removed. */
+function sweepWorkspaces(root: string, kept: ReadonlySet<string>): number {
+  let removed = 0;
+  try {
+    // Never traverse a link in place of the instance's directory.
+    if (!lstatSync(root).isDirectory()) return 0;
+    let failed = false;
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      const path = join(root, entry.name);
+      if (kept.has(resolve(path))) continue;
+      // Include partial handoff files, but count only workspace directories.
+      if (!removeEntry(path)) failed = true;
+      else if (entry.isDirectory()) removed++;
+    }
+    if (!failed && kept.size === 0) rmdirSync(root);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      log("warn", `app-workspaces: could not sweep ${root}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+  return removed;
 }
 
 /**
@@ -273,16 +300,7 @@ function removePath(path: string): boolean {
 export function sweepEphemeralLeftovers(keep: ReadonlySet<string> = new Set()): { workspaces: number; claudeProjects: number } {
   const root = ephemeralWorkspaceRoot();
   const kept = new Set([...keep].map(path => resolve(path)));
-  let workspaces = 0;
-  if (kept.size === 0) {
-    workspaces = listDirs(root).length;
-    removePath(root);
-  } else {
-    for (const dir of listDirs(root)) {
-      if (kept.has(resolve(dir))) continue;
-      if (removePath(dir)) workspaces++;
-    }
-  }
+  const workspaces = sweepWorkspaces(root, kept);
   const prefix = claudeProjectDirName(resolve(root));
   const keptProjects = new Set([...kept].map(path => claudeProjectDirName(path)));
   let claudeProjects = 0;

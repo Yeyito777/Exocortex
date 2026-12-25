@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appSandboxTempDir, appWorkingDirectoryGone, ensureAppSandboxTempDir, removeAppSandboxTempDir, setAppWorkspaceRootsForTests, sweepSandboxTempLeftovers } from "./app-workspaces";
+import { appSandboxTempDir, appWorkingDirectoryGone, ensureAppSandboxTempDir, removeAppSandboxTempDir, setAppWorkspaceRootsForTests, sweepEphemeralLeftovers, sweepSandboxTempLeftovers } from "./app-workspaces";
 import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 
 let scratch: string;
@@ -11,10 +11,10 @@ let root: string;
 beforeEach(() => {
   scratch = realpathSync(mkdtempSync(join(tmpdir(), "exo-app-ws-")));
   root = join(scratch, "sbx");
-  setAppWorkspaceRootsForTests({ sandboxTemp: root });
+  setAppWorkspaceRootsForTests({ sandboxTemp: root, ephemeral: join(scratch, "ephemeral"), claudeConfig: join(scratch, "claude") });
 });
 afterEach(() => {
-  setAppWorkspaceRootsForTests({ sandboxTemp: null });
+  setAppWorkspaceRootsForTests({ sandboxTemp: null, ephemeral: null, claudeConfig: null });
   rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -73,5 +73,30 @@ describe("appWorkingDirectoryGone", () => {
     expect(appWorkingDirectoryGone("1796544288894-j7vg4h")).toBe(true);
     expect(appWorkingDirectoryGone("1796544288894-nocwd1")).toBe(false);
     expect(appWorkingDirectoryGone("not-an-app-conversation")).toBe(false);
+  });
+});
+
+describe("crashed ephemeral workspace cleanup", () => {
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a denied workspace is not counted and siblings are still swept", () => {
+    const ephemeral = join(scratch, "ephemeral");
+    const locked = join(ephemeral, "blocked");
+    const other = join(ephemeral, "other");
+    mkdirSync(locked, { recursive: true });
+    writeFileSync(join(locked, "file"), "x");
+    mkdirSync(other);
+    writeFileSync(join(ephemeral, "handoff.json.1.tmp"), "partial");
+    symlinkSync(join(scratch, "gone"), join(ephemeral, "dangling"));
+    chmodSync(locked, 0o500);
+    try {
+      expect(sweepEphemeralLeftovers()).toEqual({ workspaces: 1, claudeProjects: 0 });
+      expect(existsSync(locked)).toBe(true);
+      expect(existsSync(other)).toBe(false);
+      expect(existsSync(join(ephemeral, "handoff.json.1.tmp"))).toBe(false);
+      expect(sweepEphemeralLeftovers().workspaces).toBe(0);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+    expect(sweepEphemeralLeftovers().workspaces).toBe(1);
+    expect(existsSync(ephemeral)).toBe(false);
   });
 });
