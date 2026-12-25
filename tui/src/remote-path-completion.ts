@@ -115,7 +115,10 @@ export class RemotePathCompletionController implements PathCompletionProvider {
   observePrompt(state: RenderState): void {
     const route = this.remoteAlias;
     if (!route) return;
-    const extracted = state.panelFocus === "chat" && state.chatFocus === "prompt"
+    // Tab cycles slash suggestions while that popup is active. Start path
+    // prefetch only if further typing rules them out (e.g. /us → /usr).
+    const slashPopup = state.autocomplete && state.autocomplete.type !== "path";
+    const extracted = !slashPopup && state.panelFocus === "chat" && state.chatFocus === "prompt"
       ? extractPathToken(state.inputBuffer, state.cursorPos)
       : null;
     // A subsequent edit can return to the same token before the reply arrives.

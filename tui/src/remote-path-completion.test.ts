@@ -104,6 +104,34 @@ describe("remote prompt path completion", () => {
     ]);
   });
 
+  test("only prefetches a slash path once it stops matching the command popup", () => {
+    const { state, controller, requests } = setup();
+    for (const char of "/model") {
+      handlePromptKey(state, { type: "char", char }, controller);
+      controller.observePrompt(state);
+    }
+    expect(state.autocomplete?.type).toBe("command");
+    expect(requests).toHaveLength(0);
+
+    handlePromptKey(state, { type: "char", char: "." }, controller);
+    controller.observePrompt(state);
+    expect(state.autocomplete).toBeNull();
+    expect(requests).toEqual([{ reqId: "req-1", directory: "/", prefix: "model." }]);
+  });
+
+  test("inline macro Tab cycling does not read the remote root", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "please ");
+    for (const char of "/worktree") {
+      handlePromptKey(state, { type: "char", char }, controller);
+      controller.observePrompt(state);
+    }
+    expect(state.autocomplete?.type).toBe("macro");
+    handlePromptKey(state, { type: "tab" }, controller);
+    controller.observePrompt(state);
+    expect(requests).toHaveLength(0);
+  });
+
   test("a bare tilde stops prefetching once home arrives", () => {
     const { state, controller, requests } = setup();
     prompt(state, "~");
