@@ -1150,6 +1150,18 @@ describe("Claude Code processes outliving the daemon", () => {
     return { ...next, queue, uuid };
   }
 
+  test("a buffered acknowledgment keeps replay open past the prompt result that precedes it", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue("sent");
+    runtime().emit(text("a2", "Built."), result("p1"), lifecycle(uuid, "queued"),
+      lifecycle(uuid, "started"), init, text("a3", "Tested."), result(uuid));
+    await runtime().flush();
+    const events: string[] = [];
+    const done = await session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    expect(done.text).toBe("Tested.");
+    expect(events).toEqual(["round:assistant", "input:and test it"]);
+    expect(sentInput(runtime())).toHaveLength(0);
+  });
+
   test("a sent command first acknowledged after adoption still joins its turn", async () => {
     const { session, runtime, queue, uuid } = await detachWithQueue("sent");
     const events: string[] = [];

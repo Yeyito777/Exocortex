@@ -515,12 +515,19 @@ interface RestoredInput {
   started?: SdkRecord;
 }
 
-function restoredInputs(delivered: Set<string>): Map<string, RestoredInput> {
+function restoredInputs(delivered: Set<string>, buffer: SdkRecord[]): Map<string, RestoredInput> {
   const restored = new Map<string, RestoredInput>();
   for (const key of delivered) {
     if (!key.startsWith("queued:") && !key.startsWith("sent:")) continue;
     const [state, digest, uuid] = key.split(":");
     restored.set(uuid, { digest, acknowledged: state === "queued" });
+  }
+  // The prompt's result can precede the first acknowledgment in the same
+  // replay. Keep the turn open for that command, still applying frames in order.
+  if (restored.size) for (const frame of buffer) {
+    if (frame.type !== "command_lifecycle") continue;
+    const input = restored.get(str(frame.command_uuid) ?? "");
+    if (input && (frame.state === "queued" || frame.state === "started" || frame.state === "cancelled")) input.acknowledged = true;
   }
   return restored;
 }
@@ -851,7 +858,7 @@ export class ClaudeCodeSession {
         // Reconnect the old UUIDs before processing even the first buffered
         // result or lifecycle frame. Edits are distinct versions of an entry.
         if (content === null && turn.source) {
-          const restored = restoredInputs(this.delivered);
+          const restored = restoredInputs(this.delivered, this.buffer);
           if (restored.size) {
             this.reportsLifecycle = true;
             this.startInput(turn, restored);
