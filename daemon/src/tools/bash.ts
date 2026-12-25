@@ -138,9 +138,11 @@ export function intentionalBackgroundTaskStopPidsForTest(command: string): numbe
   return [...pids];
 }
 
-function markIntentionalBackgroundTaskStops(command: string, conversationId?: string): number[] {
+type IntentionalStop = { pid: number; tracked: TrackedBackgroundProcess };
+
+function markIntentionalBackgroundTaskStops(command: string, conversationId?: string): IntentionalStop[] {
   if (!conversationId) return [];
-  const marked: number[] = [];
+  const marked: IntentionalStop[] = [];
   for (const pid of intentionalBackgroundTaskStopPidsForTest(command)) {
     const tracked = trackedBackgroundProcesses.get(pid);
     if (tracked?.conversationId === conversationId) {
@@ -149,32 +151,27 @@ function markIntentionalBackgroundTaskStops(command: string, conversationId?: st
       if (tracked.recordPath) {
         try { suppressBackgroundTaskNotification(tracked.recordPath); } catch { /* in-memory suppression still applies */ }
       }
-      marked.push(pid);
+      marked.push({ pid, tracked });
       log("info", `bash: suppressing redundant completion notification for intentionally stopped background task bash:${pid}`);
     }
   }
   return marked;
 }
 
-function restoreBackgroundTaskNotifications(pids: number[]): void {
-  for (const pid of pids.splice(0)) {
-    const tracked = trackedBackgroundProcesses.get(pid);
-    if (tracked) {
-      tracked.stopsInFlight = Math.max(0, (tracked.stopsInFlight ?? 1) - 1);
-      tracked.suppressCompletionNotification = false;
-      if (tracked.recordPath) {
-        try { restoreBackgroundTaskNotification(tracked.recordPath); } catch { /* best effort */ }
-      }
-      releaseHeldCompletion(pid, tracked);
+function restoreBackgroundTaskNotifications(stops: IntentionalStop[]): void {
+  for (const { pid, tracked } of stops.splice(0)) {
+    tracked.stopsInFlight = Math.max(0, (tracked.stopsInFlight ?? 1) - 1);
+    tracked.suppressCompletionNotification = false;
+    if (tracked.recordPath) {
+      try { restoreBackgroundTaskNotification(tracked.recordPath); } catch { /* best effort */ }
     }
+    releaseHeldCompletion(pid, tracked);
   }
 }
 
 /** The stop commands for these processes succeeded: a completion held for them stays suppressed. */
-function settleBackgroundTaskStops(pids: number[]): void {
-  for (const pid of pids.splice(0)) {
-    const tracked = trackedBackgroundProcesses.get(pid);
-    if (!tracked) continue;
+function settleBackgroundTaskStops(stops: IntentionalStop[]): void {
+  for (const { pid, tracked } of stops.splice(0)) {
     tracked.stopsInFlight = Math.max(0, (tracked.stopsInFlight ?? 1) - 1);
     releaseHeldCompletion(pid, tracked);
   }
@@ -184,7 +181,7 @@ function releaseHeldCompletion(pid: number, tracked: TrackedBackgroundProcess): 
   if (!tracked.heldCompletion || tracked.stopsInFlight) return;
   const held = tracked.heldCompletion;
   tracked.heldCompletion = undefined;
-  trackedBackgroundProcesses.delete(pid);
+  if (trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
   held(tracked.suppressCompletionNotification);
 }
 
@@ -450,6 +447,9 @@ async function executeBashImpl(
     let helperKillTimer: ReturnType<typeof setTimeout> | undefined;
     let backgrounderCleared = false;
     let backgroundTaskTracked = false;
+    // The runner can outlive its shell and the PID can be reused. The PID
+    // index names the latest task, while completion belongs to this one.
+    let ownTracking: TrackedBackgroundProcess | undefined;
     let backgroundRequested = false;
     let backgroundTrigger: "timeout" | "manual" | "steer" | "explicit" = "timeout";
     let wasBackgrounded = false;
@@ -518,14 +518,14 @@ async function executeBashImpl(
         ...(processFailure ? { failure: processFailure } : { outputPath: capturePath }),
       });
       const endedAt = Date.now();
-      const tracked = trackedBackgroundProcesses.get(commandPid);
+      const tracked = ownTracking;
       // A kill of this task is still running (it may be what ended it): whether
       // the model hears of the completion depends on that kill's outcome.
       if (tracked?.suppressCompletionNotification && tracked.stopsInFlight) {
         tracked.heldCompletion = suppressed => deliverBackgroundTaskCompletion(code, signal, endedAt, suppressed);
         return;
       }
-      trackedBackgroundProcesses.delete(commandPid);
+      if (trackedBackgroundProcesses.get(commandPid) === tracked) trackedBackgroundProcesses.delete(commandPid);
       deliverBackgroundTaskCompletion(code, signal, endedAt, tracked?.suppressCompletionNotification === true);
     }
 
@@ -730,12 +730,13 @@ async function executeBashImpl(
       settled = true;
       removeAbortListener();
       if (outputError) processFailure ??= outputError;
-      trackedBackgroundProcesses.set(commandPid, {
+      ownTracking = {
         conversationId: context?.conversationId,
         taskId: backgroundTaskId(),
         ...(recoveryRecordPath ? { recordPath: recoveryRecordPath } : {}),
         suppressCompletionNotification: false,
-      });
+      };
+      trackedBackgroundProcesses.set(commandPid, ownTracking);
       const backgroundedAt = backgroundRequestedAt ?? Date.now();
       setBackgroundTaskTracked(true, backgroundedAt);
 

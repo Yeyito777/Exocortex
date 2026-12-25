@@ -248,37 +248,82 @@ describe("bash manual backgrounding", () => {
 });
 
 describe("bash explicit backgrounding", () => {
+  async function mockTask(conversationId: string) {
+    const runner = mockRunner();
+    const completions: BackgroundTaskCompletion[] = [];
+    let stop!: (suppress: boolean) => boolean;
+    let taskId = "";
+    const pending = executeBashBackgroundable({ command: "true", background: true }, undefined, undefined, {
+      conversationId,
+      setBackgroundTaskActive: (id, active, details) => {
+        if (active) { stop = details!.stop!; taskId = id; }
+      },
+      onBackgroundTaskComplete: completion => completions.push(completion),
+    });
+    runner.stdout.write('{"type":"started","pid":2147483647}\n');
+    await waitUntil(() => runner.requests.includes("background"));
+    runner.stdout.write('{"type":"backgrounded"}\n');
+    await pending;
+    const finish = () => runner.stdout.write('{"type":"close","code":0,"signal":null}\n');
+    return { ...runner, stop, taskId, completions, finish };
+  }
+
   for (const connected of [true, false]) {
     test.skipIf(isWindows)(connected
       ? "a managed stop reaches the runner when the shell group is gone but output is held open"
       : "a failed managed stop keeps the task completion notification", async () => {
-      const { stdin, stdout, requests, dispose } = mockRunner();
-      const completions: BackgroundTaskCompletion[] = [];
-      let stop: ((suppress: boolean) => boolean) | undefined;
-      let taskId = "";
+      const task = await mockTask("managed-stop");
       try {
-        const pending = executeBashBackgroundable({ command: "true", background: true }, undefined, undefined, {
-          conversationId: "managed-stop",
-          setBackgroundTaskActive: (id, active, details) => {
-            if (active) { stop = details?.stop; taskId = id; }
-          },
-          onBackgroundTaskComplete: completion => completions.push(completion),
-        });
-        stdout.write('{"type":"started","pid":2147483647}\n');
-        await waitUntil(() => requests.includes("background"));
-        stdout.write('{"type":"backgrounded"}\n');
-        await pending;
-        if (!connected) stdin.destroy();
-        expect(stop!(true)).toBe(connected);
-        expect(requests.includes("stop")).toBe(connected);
-        expect(isBackgroundTaskNotificationSuppressed(backgroundTaskRecordPath(taskId))).toBe(connected);
-        stdout.write('{"type":"close","code":0,"signal":null}\n');
+        if (!connected) task.stdin.destroy();
+        expect(task.stop(true)).toBe(connected);
+        expect(task.requests.includes("stop")).toBe(connected);
+        expect(isBackgroundTaskNotificationSuppressed(backgroundTaskRecordPath(task.taskId))).toBe(connected);
+        task.finish();
       } finally {
-        dispose();
+        task.dispose();
       }
-      expect(completions).toHaveLength(connected ? 0 : 1);
+      expect(task.completions).toHaveLength(connected ? 0 : 1);
     });
   }
+
+  for (const before of [true, false]) {
+    test(`PID reuse preserves managed stop and suppression when the old runner finishes ${before ? "before" : "after"} stop`, async () => {
+      const old = await mockTask("old");
+      const current = await mockTask("current");
+      try {
+        expect(old.taskId).not.toBe(current.taskId);
+        expect(old.stop(true)).toBe(false);
+        if (before) old.finish();
+        const accepted = current.stop(true);
+        if (!before) old.finish();
+        current.finish();
+        expect(accepted).toBe(true);
+        expect(current.requests).toContain("stop");
+        expect([old.completions.length, current.completions.length]).toEqual([1, 0]);
+      } finally {
+        current.dispose();
+        old.dispose();
+      }
+    });
+  }
+
+  test("PID reuse keeps an in-flight kill tied to its original completion", async () => {
+    const old = await mockTask("earlier");
+    const attempt = mockRunner();
+    const pending = executeBashBackgroundable({ command: "kill 2147483647" }, undefined, undefined, { conversationId: "earlier" });
+    old.finish();
+    const current = await mockTask("later");
+    try {
+      attempt.stdout.write('{"type":"close","code":1,"signal":null}\n');
+      await pending;
+      current.finish();
+      expect([old.completions.length, current.completions.length]).toEqual([1, 1]);
+    } finally {
+      current.dispose();
+      attempt.dispose();
+      old.dispose();
+    }
+  });
 
   test("background=true returns immediately while output continues into the spill file", async () => {
     const markerPath = join(tmpdir(), `exocortex-bash-background-marker-${process.pid}-${Date.now()}`);
