@@ -27,7 +27,7 @@ interface InlineStyle {
 }
 
 interface StyledToken {
-  ch: string;
+  text: string;
   chunk: number;
   style: InlineStyle;
 }
@@ -61,8 +61,8 @@ function hasValidEmphasisContent(src: string, from: number, close: number, marke
 // lockstep so they always consume the exact same characters.
 function scan(src: string, bgRestore: string): { text: string; plain: string } {
   const tokens: StyledToken[] = [];
-  scanStyledTokens(src, 0, src.length, Array(src.length).fill(0), PLAIN_STYLE, tokens);
-  return { text: renderStyledTokens(tokens, bgRestore), plain: tokens.map(token => token.ch).join("") };
+  scanStyledTokens(src, 0, src.length, null, PLAIN_STYLE, tokens);
+  return { text: renderStyledTokens(tokens, bgRestore), plain: tokens.map(token => token.text).join("") };
 }
 
 function findClosingInRange(src: string, from: number, marker: string, end: number): number {
@@ -94,18 +94,33 @@ function findCodeSpanCloseInRange(src: string, from: number, ticks: number, end:
   return -1;
 }
 
+/** Emit a run per visual row, skipping separators used only for parsing. */
+function emitText(src: string, start: number, end: number, owner: Int32Array | null, style: InlineStyle, out: StyledToken[]): void {
+  if (!owner) {
+    out.push({ text: src.slice(start, end), chunk: 0, style });
+    return;
+  }
+  while (start < end) {
+    const chunk = owner[start];
+    let next = start + 1;
+    while (next < end && owner[next] === chunk) next++;
+    if (chunk >= 0) out.push({ text: src.slice(start, next), chunk, style });
+    start = next;
+  }
+}
+
 function scanStyledTokens(
   src: string,
   start: number,
   end: number,
-  owner: number[],
+  owner: Int32Array | null,
   style: InlineStyle,
   out: StyledToken[],
 ): void {
   let i = start;
-
+  // Between possible emphasis, code and link openers the style cannot change.
+  const opener = /[*`\[<]|https?:\/\//gi;
   while (i < end) {
-    // Try bold+italic: ***...***
     const link = !style.link ? inlineLinkAt(src, i, end) : null;
     if (link) {
       const linkStyle = withStyle(style, { link: link.target });
@@ -113,9 +128,7 @@ function scanStyledTokens(
         scanStyledTokens(src, link.labelStart, link.labelEnd, owner, linkStyle, out);
       } else {
         // URL punctuation is data, not emphasis syntax.
-        for (let j = link.labelStart; j < link.labelEnd; j++) {
-          if (owner[j] >= 0) out.push({ ch: src[j], chunk: owner[j], style: linkStyle });
-        }
+        emitText(src, link.labelStart, link.labelEnd, owner, linkStyle, out);
       }
       i = link.end;
       continue;
@@ -155,20 +168,16 @@ function scanStyledTokens(
       const ticks = countRun(src, i, '`');
       const close = findCodeSpanCloseInRange(src, i + ticks, ticks, end);
       if (close >= 0) {
-        for (let j = i + ticks; j < close; j++) {
-          const chunk = owner[j];
-          if (chunk >= 0) out.push({ ch: src[j], chunk, style: withStyle(style, { code: true }) });
-        }
+        emitText(src, i + ticks, close, owner, withStyle(style, { code: true }), out);
         i = close + ticks;
         continue;
       }
     }
 
-    // Regular character. Separators inserted only for parsing (owner -1) are
-    // deliberately not emitted into any rendered visual line.
-    const chunk = owner[i];
-    if (chunk >= 0) out.push({ ch: src[i], chunk, style });
-    i++;
+    opener.lastIndex = i + 1;
+    const next = Math.min(end, opener.exec(src)?.index ?? end);
+    emitText(src, i, next, owner, style, out);
+    i = next;
   }
 }
 
@@ -199,28 +208,24 @@ function renderStyledTokens(tokens: StyledToken[], bgRestore: string): string {
 
   for (const token of tokens) {
     setStyle(token.style);
-    text += token.ch;
+    text += token.text;
   }
   setStyle(PLAIN_STYLE);
   return text;
 }
 
-function buildChunkSource(chunks: string[], joins: string[]): { src: string; owner: number[] } {
-  let src = "";
-  const owner: number[] = [];
-
-  for (let chunk = 0; chunk < chunks.length; chunk++) {
-    const join = chunk === 0 ? "" : (joins[chunk] ?? "");
-    for (let i = 0; i < join.length; i++) {
-      src += join[i];
-      owner.push(-1);
-    }
-    for (let i = 0; i < chunks[chunk].length; i++) {
-      src += chunks[chunk][i];
-      owner.push(chunk);
-    }
+function buildChunkSource(chunks: string[], joins: string[]): { src: string; owner: Int32Array } {
+  const parts: string[] = [];
+  for (let i = 0; i < chunks.length; i++) parts.push(i === 0 ? "" : joins[i] ?? "", chunks[i]);
+  const src = parts.join("");
+  const owner = new Int32Array(src.length);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    const start = offset + parts[2 * i].length;
+    owner.fill(-1, offset, start);
+    offset = start + chunks[i].length;
+    owner.fill(i, start, offset);
   }
-
   return { src, owner };
 }
 
@@ -259,10 +264,10 @@ export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[],
     for (const token of chunkTokens) {
       const previous = spans.at(-1);
       if (token.style.link) {
-        if (previous?.target === token.style.link && previous.end === offset) previous.end += token.ch.length;
-        else spans.push({ start: offset, end: offset + token.ch.length, target: token.style.link });
+        if (previous?.target === token.style.link && previous.end === offset) previous.end += token.text.length;
+        else spans.push({ start: offset, end: offset + token.text.length, target: token.style.link });
       }
-      offset += token.ch.length;
+      offset += token.text.length;
     }
     return spans;
   });
