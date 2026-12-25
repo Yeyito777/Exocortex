@@ -828,7 +828,13 @@ async function orchestrateAdmittedAssistantTurn(
     }
   }
 
+  // Stop pauses the goal before aborting. A resume or replacement can arrive
+  // while the provider winds down. Only pause a goal still active at abort.
+  let activeGoalAtAbort: typeof goalAtTurnStart = null;
   const startJob = () => {
+    ac.signal.addEventListener("abort", () => {
+      if (conv.goal?.status === "active") activeGoalAtAbort = conv.goal;
+    }, { once: true });
     // A standalone compaction has no unfinished assistant turn to replay after a
     // daemon restart. It is still an active job so abort, queueing, and shutdown
     // can coordinate with it normally.
@@ -2537,7 +2543,8 @@ async function orchestrateAdmittedAssistantTurn(
     // turn no longer owns it and must write nothing into it.
     const supersededAtAbort = convStore.getActiveJob(convId) !== ac;
     const historyUnwindPendingAtAbort = supersededAtAbort || convStore.isHistoryUnwindPending(convId, ac);
-    if (conv.goal?.status === "active" && (conv.goal === goalAtTurnStart || (isAbort && !isWatchdog))
+    const affectedGoal = isAbort && !isWatchdog ? activeGoalAtAbort : goalAtTurnStart;
+    if (conv.goal?.status === "active" && conv.goal === affectedGoal
         && !isDaemonRestart && !getDaemonShutdownMode() && !historyUnwindPendingAtAbort) {
       updateGoalStatus(convId, isAbort && !isWatchdog ? "paused" : "blocked",
         isAbort && !isWatchdog ? "Goal paused." : "Goal blocked by a turn error.",

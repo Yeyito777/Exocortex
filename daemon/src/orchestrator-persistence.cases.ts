@@ -2970,6 +2970,27 @@ describe("turns the daemon starts by itself, through the real handler", () => {
 
   const sleeps = { text: "", blocks: [], stopReason: "tool_use", toolCalls: [{ id: "long-sleep", name: "chrono", input: { action: "sleep", duration: "10m" } }] };
 
+  test("resume while a stopped turn winds down starts exactly one continuation", async () => {
+    const convId = id("resume-during-abort");
+    create(convId, "openai", "gpt-5.6-sol", "goal");
+    setGoal(convId, "finish the work");
+    let requests = 0;
+    const fakeStream: typeof streamMessage = async () => {
+      if (++requests === 1) {
+        await handle({} as never, { type: "abort", convId, reqId: "stop" });
+        await handle({} as never, { type: "set_goal", action: "resume", convId, reqId: "resume" });
+        throw new Error("interrupted");
+      }
+      updateGoalStatus(convId, "complete");
+      return { text: "done", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "done" }], toolCalls: [], inputTokens: 10, outputTokens: 1 };
+    };
+    const first = await orchestrateGoalCycle(daemon as never, convId, callbacks(fakeStream));
+    expect(first.aborted).toBe(true);
+    await until(() => !isStreaming(convId));
+    expect(get(convId)?.goal).toMatchObject({ status: "complete", turns: 2 });
+    expect(requests).toBe(2);
+  });
+
   test("an active goal goes on after the turn its long sleep resumed", async () => {
     const convId = id("goal-after-sleep");
     create(convId, "openai", "gpt-5.6-sol", "goal");

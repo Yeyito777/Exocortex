@@ -22,12 +22,12 @@ describe("DB-first orchestrator persistence", () => {
     });
     const output = `${child.stdout.toString()}${child.stderr.toString()}`;
     expect(child.exitCode, output).toBe(0);
-    expect(output).toContain("114 pass");
+    expect(output).toContain("115 pass");
     expect(output).toContain("0 fail");
-    // 114 cases in one child, each with its own 5 s limit: the default 5 s for
+    // 115 cases in one child, each with its own 5 s limit: the default 5 s for
     // all of them ran out under a loaded check.
   }, 30_000);
 
   test("passes them with the daemon's store", () =>
-    runSqliteCases(join(import.meta.dir, "orchestrator-persistence.cases.ts"), 114, { stores: ["writer"], timeout: 40_000 }), 45_000);
+    runSqliteCases(join(import.meta.dir, "orchestrator-persistence.cases.ts"), 115, { stores: ["writer"], timeout: 40_000 }), 45_000);
 });
