@@ -737,7 +737,11 @@ export function clearToolOutputRequests(state: RenderState): void {
   state.toolOutputsRequestId = null;
   state.requestedToolOutputIds.clear();
   state.showToolOutputAfterLoad = false;
-  // Elided blocks are fetched for the transcript in view, like tool outputs.
+  clearElidedBlockRequests(state);
+}
+
+/** Elided references name positions in a particular snapshot of history. */
+export function clearElidedBlockRequests(state: RenderState): void {
   state.elidedBlocksRequestId = null;
   state.elidedBlocksRequestRanges = [];
   state.elidedBlocksUnavailable.clear();

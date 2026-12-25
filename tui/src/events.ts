@@ -8,7 +8,7 @@
 
 import { editConversation } from "./sidebar/version";
 import type { RenderState } from "./state";
-import { clearPendingAI, clearStreamingTailMessages, isLocalOnlyMessage, pushSystemMessage, releaseLocalStop } from "./state";
+import { clearElidedBlockRequests, clearPendingAI, clearStreamingTailMessages, isLocalOnlyMessage, pushSystemMessage, releaseLocalStop } from "./state";
 import { handleInstructionsEvent } from "./instructions/controller";
 import { buildTokenStatsViewMessage } from "./commands/tokens";
 import { theme } from "./theme";
@@ -447,6 +447,9 @@ export function handleEvent(
         state.requestedToolOutputIds.clear();
         state.historyTrimmedAboveView = null;
       }
+      // A replacement can reuse the same entry and block coordinates. Neither
+      // a previous miss nor a late answer should suppress the new request.
+      clearElidedBlockRequests(state);
       const previousHistoryStartIndex = state.historyStartIndex;
       const previousHistoryStartBlockIndex = state.historyStartBlockIndex;
       const previousHistoryStartUserIndex = state.historyStartUserIndex;

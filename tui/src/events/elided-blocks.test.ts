@@ -239,6 +239,38 @@ describe("elided history blocks", () => {
     expect(message.blocks[4]).toEqual(fullBlocks(3)[4]);
   });
 
+  for (const late of [false, true]) {
+    test(`a replacement tool is fetchable when the old reply arrives ${late ? "after" : "before"} a history refresh`, () => {
+      const state = createInitialState();
+      state.convId = "conv-1";
+      state.showTurnWork = true;
+      const { daemon, requests } = fakeDaemon();
+      const tool = (id: string): Block => ({ type: "tool_call", toolCallId: id, toolName: "bash", input: {}, summary: "loaded" });
+      const refresh = (id: string) => handleEvent({
+        type: "history_updated", convId: "conv-1", contextTokens: 0, pendingAI: null, toolOutputsIncluded: false,
+        entries: [{ type: "user", text: "Do it." }, { type: "ai", metadata: null, blocks: [
+          { type: "tool_call", toolCallId: id, toolName: "bash", input: {}, summary: "", elided: { entry: 1, block: 0 } },
+          { type: "tool_result", toolCallId: id, toolName: "bash", output: "", isError: false },
+          { type: "text", text: "Done." },
+        ] }],
+      }, state, daemon);
+      const reply = (reqId: string, id: string) => handleEvent({
+        type: "display_blocks_loaded", reqId, convId: "conv-1", ranges: [{ entry: 1, start: 0, blocks: [tool(id)] }],
+      }, state, daemon);
+      refresh("old");
+      requestElidedBlocksIfNeeded(state, daemon);
+      expect(requests).toHaveLength(1);
+      if (!late) reply("blocks-1", "new");
+      refresh("new");
+      if (late) reply("blocks-1", "old");
+      requestElidedBlocksIfNeeded(state, daemon);
+      expect(requests).toHaveLength(2);
+      reply("blocks-2", "new");
+      expect(state.messages[1]).toMatchObject({ blocks: [tool("new"), expect.anything(), expect.anything()] });
+      expect(hasElidedBlocks(state)).toBe(false);
+    });
+  }
+
   test("a failed fetch shows the work with what is loaded", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
