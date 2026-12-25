@@ -101,9 +101,24 @@ function mutateAndCommit<T>(mutation: () => T, memoryOnly = false): T {
   return result;
 }
 
+// Queue saves replace the whole snapshot. A repeated cancellation (already
+// absent in memory) must wait for the first one's write as well. Null means
+// the latest snapshot was refused and needs a fresh write before an ack.
+let pendingSnapshot: Promise<void> | null | undefined;
+
 function saveQueue(): Promise<void> | undefined {
   if (persistenceFailureForTest) throw persistenceFailureForTest;
-  return persistence.saveQueuedMessages(durableMessages(messages));
+  const saving = pendingSnapshot = persistence.saveQueuedMessages(durableMessages(messages));
+  if (saving) void saving.then(
+    () => { if (pendingSnapshot === saving) pendingSnapshot = undefined; },
+    () => { if (pendingSnapshot === saving) pendingSnapshot = null; },
+  );
+  return saving;
+}
+
+/** Capture the current save without waiting on unrelated future changes. */
+export function queuedChangesStored(): Promise<void> | undefined {
+  return pendingSnapshot === null ? saveQueue() : pendingSnapshot;
 }
 
 function changed(): void {

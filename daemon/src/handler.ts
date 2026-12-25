@@ -4230,6 +4230,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const ok = cmd.queueId
           ? convStore.removeQueuedMessageById(cmd.queueId)
           : (cmd.convId && cmd.text ? convStore.removeQueuedMessage(cmd.convId, cmd.text) : false);
+        await convStore.queuedChangesStored();
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, ...(cmd.convId ? { convId: cmd.convId } : {}) });
         if (cmd.queueId) {
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [cmd.queueId] });
@@ -4260,17 +4261,21 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           (existing.automation || convStore.getPolicyMetadata(existing.convId)?.provider !== "openai")
           ? "next-turn" : cmd.timing;
         const ok = !!existing && convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images);
-        if (ok) server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-        else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
-        if (ok && timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
+        if (ok) {
+          if (timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
+          await convStore.queuedChangesStored();
+          server.sendTo(client, { type: "ack", reqId: cmd.reqId });
+        } else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
         break;
       }
 
       case "move_queued_message": {
         const exists = !!convStore.getQueuedMessageById(cmd.queueId);
         const moved = convStore.moveQueuedMessage(cmd.queueId, cmd.direction);
-        if (moved || exists) server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-        else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
+        if (moved || exists) {
+          await convStore.queuedChangesStored();
+          server.sendTo(client, { type: "ack", reqId: cmd.reqId });
+        } else server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Queued message ${cmd.queueId} not found` });
         break;
       }
 

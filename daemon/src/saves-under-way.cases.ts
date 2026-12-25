@@ -539,3 +539,48 @@ test("while a large chat is copied, prompts elsewhere are stored and answered; t
   await until(() => !convStore.hasConversation(summary.id), "the copy to be taken back");
   expect(convStore.hasConversation(id)).toBe(true);
 });
+
+test("queue edits, moves and repeated cancellation only settle once stored", async () => {
+  const { id, client, queue, finish } = await busy();
+  for (const text of ["a", "b", "c", "d"]) queue(text);
+  await until(() => client.events.filter(e => e.type === "ack").length === 4, "initial queue");
+  client.events.length = 0;
+  const disk = await stopDisk(path);
+  let early: Json[] = [];
+  try {
+    client.send({ type: "unqueue_message", reqId: "cancel", queueId: id + ":a" });
+    client.send({ type: "unqueue_message", reqId: "retry", queueId: id + ":a" });
+    client.send({ type: "update_queued_message", reqId: "edit", queueId: id + ":b", text: "edited", timing: "message-end" });
+    client.send({ type: "move_queued_message", reqId: "move", queueId: id + ":d", direction: "up" });
+    await until(() => convStore.getQueuedMessages(id).map(message => message.text).join() === "edited,d,c", "edits in memory");
+    client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await client.wait(e => e.reqId === "barrier", "an unrelated answer");
+    early = client.events.filter(e => e.type === "ack" || e.settledQueueIds?.includes(id + ":a"));
+  } finally {
+    disk.release();
+  }
+  await until(() => client.events.filter(e => e.type === "ack").length === 4, "durable acknowledgements");
+  expect([...queued()]).toEqual(["edited", "d", "c"]);
+  await finish();
+  expect(early.map(e => e.reqId ?? e.type)).toEqual([]);
+});
+
+test("a refused cancellation is not acknowledged on retry just because the prompt left memory", async () => {
+  const { id, client, queue, finish } = await busy();
+  queue("cancel");
+  await client.wait(e => e.reqId === "cancel", "the queue save");
+  const cancel = (reqId: string) => {
+    client.send({ type: "unqueue_message", reqId, queueId: id + ":cancel" });
+    return client.wait(e => e.reqId === reqId, "the cancellation result");
+  };
+  const allow = refuseWrites(path, "DELETE ON queued_messages", "1");
+  try {
+    expect((await cancel("first cancel")).type).toBe("error");
+    expect((await cancel("retry")).type).toBe("error");
+  } finally {
+    allow();
+  }
+  expect((await cancel("retry after recovery")).type).toBe("ack");
+  expect([...queued()]).toEqual([]);
+  await finish();
+});
