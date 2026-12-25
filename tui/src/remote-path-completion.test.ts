@@ -186,6 +186,40 @@ describe("remote prompt path completion", () => {
     expect(requests).toHaveLength(2);
   });
 
+  test("editing away and back cancels an outstanding Tab without losing the listing", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "~/pr");
+    handlePromptKey(state, { type: "tab" }, controller);
+    controller.observePrompt(state);
+    handlePromptKey(state, { type: "char", char: "o" }, controller);
+    controller.observePrompt(state);
+    handlePromptKey(state, { type: "backspace" }, controller);
+    controller.observePrompt(state);
+    expect(state.inputBuffer).toBe("~/pr");
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "pr", entries: [{ name: "project.txt", type: "file" }],
+    }]);
+    expect(state.inputBuffer).toBe("~/pr");
+    handlePromptKey(state, { type: "tab" }, controller);
+    expect(state.inputBuffer).toBe("~/project.txt");
+    expect(requests).toHaveLength(1);
+  });
+
+  for (const change of ["conversation", "focus"] as const) {
+    test(`a delayed Tab cannot change a prompt after a ${change} switch`, () => {
+      const { state, controller } = setup();
+      state.convId = "first";
+      prompt(state, "~/pr");
+      handlePromptKey(state, { type: "tab" }, controller);
+      if (change === "conversation") state.convId = "second";
+      else state.chatFocus = "history";
+      response(controller, state, "req-1", [{
+        directory: "~/", prefix: "pr", entries: [{ name: "project.txt", type: "file" }],
+      }]);
+      expect(state.inputBuffer).toBe("~/pr");
+    });
+  }
+
   test("partitions cache and pending completions by SSH alias", () => {
     const { state, controller, requests } = setup();
     prompt(state, "~/W");

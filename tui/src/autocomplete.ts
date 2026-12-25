@@ -270,10 +270,13 @@ export function tryPathComplete(
   if (fsMatches === null) {
     // Never fall back to the TUI host while routed through SSH. Finish this Tab
     // asynchronously only if the prompt is still exactly where the user left it.
+    const expectedConversation = state.convId;
     const expectedBuffer = state.inputBuffer;
     const expectedCursorPos = state.cursorPos;
     provider!.requestFilesystemMatches(token, () => {
-      if (state.inputBuffer !== expectedBuffer
+      if (state.convId !== expectedConversation
+          || state.panelFocus !== "chat" || state.chatFocus !== "prompt"
+          || state.inputBuffer !== expectedBuffer
           || state.cursorPos !== expectedCursorPos
           || state.autocomplete !== null) return;
       tryPathComplete(state, provider);

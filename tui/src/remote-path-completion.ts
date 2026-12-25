@@ -114,8 +114,15 @@ export class RemotePathCompletionController implements PathCompletionProvider {
    */
   observePrompt(state: RenderState): void {
     const route = this.remoteAlias;
-    if (!route || state.panelFocus !== "chat" || state.chatFocus !== "prompt") return;
-    const extracted = extractPathToken(state.inputBuffer, state.cursorPos);
+    if (!route) return;
+    const extracted = state.panelFocus === "chat" && state.chatFocus === "prompt"
+      ? extractPathToken(state.inputBuffer, state.cursorPos)
+      : null;
+    // A subsequent edit can return to the same token before the reply arrives.
+    // Keep the request for caching, but don't resurrect a superseded Tab.
+    if (this.completionIntent && this.completionIntent.pathToken !== extracted?.token) {
+      this.completionIntent = null;
+    }
     if (!extracted) return;
 
     const { token } = extracted;
