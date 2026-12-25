@@ -537,6 +537,9 @@ async function streamMessageHttpWithSession(
     method: "POST",
     headers,
     body: requestText,
+    // A summary may be silent beyond Bun's default five-minute socket
+    // timeout, including when a rejected WebSocket handshake led us here.
+    ...(options.maxSilenceMs != null ? { timeout: options.maxSilenceMs } : {}),
     signal: options.signal,
   });
 

@@ -235,6 +235,20 @@ describe("OpenAI automatic HTTPS fallback", () => {
     }
   });
 
+  test("HTTPS fallback preserves a summary's longer silence allowance only for that request", async () => {
+    mockOpenAIWebSocket([{ error: new OpenAIWebSocketHttpError(503, new Headers(), "unavailable") }]);
+    const timeouts: BunFetchRequestInit["timeout"][] = [];
+    globalThis.fetch = mock(async (_input: string | URL | Request, init?: BunFetchRequestInit) => {
+      timeouts.push(init?.timeout);
+      return httpCompletion();
+    }) as unknown as typeof fetch;
+
+    await streamMessageWithSession(session, messages, "gpt-6-astra", callbacks, { maxSilenceMs: 900_000 });
+    // The cooldown sends ordinary requests over the same HTTP path.
+    await streamMessageWithSession(session, messages, "gpt-6-astra", callbacks);
+    expect(timeouts).toEqual([900_000, undefined]);
+  });
+
   test("HTTPS failures retain normal transient retries", async () => {
     mockOpenAIWebSocket([{ error: new OpenAIWebSocketHttpError(503, new Headers(), "unavailable") }]);
     let httpCalls = 0;
