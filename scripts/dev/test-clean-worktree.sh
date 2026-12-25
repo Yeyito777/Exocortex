@@ -2,6 +2,10 @@
 # A long worktree list must not turn an early match into a failed pipeline.
 set -euo pipefail
 
+# A Git hook can point git init or git commit at the caller's repository.
+repo_vars="$(git rev-parse --local-env-vars)"
+while read -r var; do unset "$var"; done <<< "$repo_vars"
+
 root="$(mktemp -d)"
 trap 'rm -rf "$root"' EXIT
 export HOME="$root/home"
