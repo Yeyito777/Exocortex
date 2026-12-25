@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
-import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest } from "./bash";
+import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, setIsolatedBashRunnerPathForTest } from "./bash";
+import { shellRunnerOwners } from "./shell-runner";
 import type { BackgroundTaskCompletion } from "./types";
 import { backgroundTaskRecordPath, isBackgroundTaskNotificationSuppressed } from "../background-task-state";
 
@@ -32,6 +33,36 @@ async function waitUntil(done: () => boolean, timeoutMs = 3_000): Promise<void> 
 }
 
 describe("bash manual backgrounding", () => {
+  test.skipIf(isWindows)("runner failure settles even while another process holds the pipes", async () => {
+    const held = gate();
+    const stub = join(dirname(held.path), "runner.ts");
+    const released = join(dirname(held.path), "released");
+    const owner = "failed-runner-with-open-pipes";
+    const holdPipes = `${held.wait}; touch '${released}'`;
+    writeFileSync(stub, `
+      Bun.spawn(["bash", "-c", ${JSON.stringify(holdPipes)}], { stdout: "inherit", stderr: "inherit" });
+      process.exit(17);
+    `);
+    setIsolatedBashRunnerPathForTest(stub);
+    try {
+      let settled = false;
+      const pending = executeBashBackgroundable({ command: "true" }, undefined, undefined, {
+        conversationId: owner, cwd: tmpdir(),
+      }).then(result => { settled = true; return result; });
+      await waitUntil(() => settled);
+      expect(settled).toBe(true);
+      expect(await pending).toMatchObject({ isError: true, failureKind: "infrastructure" });
+      expect(shellRunnerOwners().some(entry => entry.convId === owner)).toBe(false);
+    } finally {
+      setIsolatedBashRunnerPathForTest(null);
+      held.release();
+      await waitUntil(() => existsSync(released));
+      const exited = existsSync(released);
+      held.cleanup();
+      expect(exited).toBe(true);
+    }
+  });
+
   test("a user steer backgrounds a running command with a steer-specific notice", async () => {
     let background: ((reason?: "manual" | "steer") => boolean) | null = null;
     const held = gate();

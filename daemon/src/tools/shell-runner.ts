@@ -38,6 +38,18 @@ export function spawnShellRunner(options: {
   ] : args, {
     cwd: options.cwd, env: options.env, stdio: ["pipe", "pipe", "pipe"], windowsHide: windows,
   }));
+  // A failed launcher can leave another process holding the protocol pipes.
+  // Give buffered events (especially the command PID) time to drain, but
+  // don't wait indefinitely for EOF before the tool can handle "close".
+  child.once("exit", (code, signal) => {
+    if (code === 0 && !signal) return;
+    const drain = setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, 250);
+    drain.unref();
+    child.once("close", () => clearTimeout(drain));
+  });
   const convId = options.env.EXOCORTEX_PARENT_CONV_ID;
   if (convId) {
     const owner = transient ? { convId, unit: `${unit}.service` } : { convId, pid: child.pid };
