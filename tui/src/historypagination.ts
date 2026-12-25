@@ -136,6 +136,10 @@ export function beginOlderHistoryLoad(state: RenderState, turns: number): OlderH
 }
 
 function hasHistoryLayout(state: RenderState): boolean {
+  // A scroll during opening will finish laying out the loaded rows. Recheck
+  // prefetch then, before treating the top of the suffix as the page edge.
+  const deferred = state.deferredHistoryRender;
+  if (state.scrollOffset > 0 && deferred?.convId === state.convId && !deferred.complete && chatViewActive(state)) return false;
   // Folded tools and compaction markers can fill a page without rendering
   // a single row, even outside owner chat. Legacy agent messages can also
   // be discarded on receipt. An unwind can leave all retained entries

@@ -3,7 +3,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import * as conversation from "./conversation";
 import { advanceDeferredHistoryRender } from "./historylayout";
 import { render } from "./render";
-import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
+import { beginOlderHistoryLoad, olderHistoryDue, olderHistoryDueAfterLayout } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";
 import type { Message, MessageMetadata } from "./messages";
@@ -37,6 +37,8 @@ function chat(ownerChat = true): RenderState {
   state.cols = 100;
   state.rows = 30;
   state.sidebar.open = false;
+  state.showTurnWork = false;
+  state.showAllMessages = false;
   state.convId = "conv-open";
   state.sidebar.conversations = [{
     id: state.convId, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
@@ -186,6 +188,62 @@ describe("opening a chat", () => {
     renderSilently(state);
     expect(state.historyLines.some(line => line.includes("older report"))).toBe(true);
     expect(visibleRows(state)).toEqual(before);
+  });
+
+  test.each([8, 120])("an unread open lays out a needed or short leading reply in one pass (%i rows)", rows => {
+    const state = chat();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 41;
+    state.messages = [reply("earlier answer\n".repeat(rows), true), ...older().slice(0, rows === 8 ? 16 : 4)];
+    state.conversationScroll.pendingRestore = {
+      convId: state.convId!, mode: "unread-response", waitForInitialBackfill: false,
+    };
+    const layout = spyOn(conversation, "buildMessageLines");
+    try {
+      renderSilently(state);
+      expect(layout).toHaveBeenCalledTimes(1);
+      expect(state.historyLines.some(line => line.includes("earlier answer"))).toBe(true);
+    } finally {
+      layout.mockRestore();
+    }
+  });
+
+  test.each([false, true])("a quiet wake leaves a long report offscreen (prompt loaded: %s)", withPrompt => {
+    const state = chat();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 90;
+    state.messages = [reply("older report\n".repeat(480), true)];
+    if (withPrompt) state.messages.unshift(user("earlier question"));
+    for (let i = 0; i < 4; i++) {
+      const prompt = user(`q${i}`);
+      if (i === 1) prompt.metadata!.automation = { kind: "chrono_hard_wake" };
+      state.messages.push(prompt, i === 1
+        ? reply("quiet\n".repeat(20), false)
+        : reply(`a${i}\n`.repeat(13).trim(), true));
+    }
+    renderSilently(state);
+    expect(state.historyLines.length).toBeGreaterThanOrEqual(state.layout.messageAreaHeight * 2);
+    expect(state.historyLines.some(line => line.includes("older report"))).toBe(false);
+    expect(rowOf(state, "a3")).toBeGreaterThan(0);
+  });
+
+  test.each([30, 120])("a first wheel tick counts the %i loaded rows above the opening suffix before prefetch", rows => {
+    const state = chat();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 41;
+    state.messages = [reply("older report\n".repeat(rows), true)];
+    for (let i = 0; i < 5; i++) {
+      state.messages.push(user(`question ${i}`), reply(`answer ${i}\n`.repeat(5).trim(), true));
+    }
+    renderSilently(state);
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    scrollBy(state, 3);
+    expect(olderHistoryDue(state)).toBe(false);
+    expect(advanceDeferredHistoryRender(state)).toBe(true);
+    renderSilently(state);
+    expect(state.deferredHistoryRender?.complete).toBe(true);
+    expect(olderHistoryDueAfterLayout(state)).toBe(rows === 30);
+    expect(olderHistoryDue(state)).toBe(rows === 30);
   });
 
   test("an overflowing unread reply still opens at its prompt with the loaded scrollback above it", () => {

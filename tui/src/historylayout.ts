@@ -150,29 +150,36 @@ function previousHistoryTurnStart(state: RenderState, beforeIndex: number): numb
  * Leave a long reply at the top of the page out until we know we need it.
  * This is only a guess for batching: actual rendered rows decide when to stop.
  */
-function initialChatStart(messages: Message[], width: number, targetLines: number): number {
+function initialChatStart(messages: Message[], width: number, targetLines: number, unreadHeight: number): number {
   let start = messages.length;
   let budget = targetLines;
   function textRows(text: string): number {
     const wrapped = Math.ceil(text.length / width);
-    if (wrapped > budget) return wrapped;
+    if (wrapped > targetLines) return wrapped;
     let rows = 1;
-    for (let at = text.indexOf("\n"); at >= 0 && rows <= budget; at = text.indexOf("\n", at + 1)) rows++;
+    for (let at = text.indexOf("\n"); at >= 0 && rows <= targetLines; at = text.indexOf("\n", at + 1)) rows++;
     return Math.max(wrapped, rows);
   }
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!;
+    let rows = 0;
     if (message.role === "assistant") {
       for (const block of message.blocks) {
-        if (block.type === "text") budget -= textRows(block.text);
-        if (budget < 0) break;
+        if (block.type === "text") rows += textRows(block.text);
+        if (rows > targetLines) break;
       }
     } else {
-      budget -= textRows(message.text);
+      // Allow for the bubble margins and metadata.
+      rows = textRows(message.text) + (message.role === "user" ? 3 : 0);
     }
-    // Allow for the bubble margins, metadata and a gap between turns.
-    if (message.role === "user") budget -= 3;
-    if (budget < 0) break;
+    if (rows > budget) {
+      // Unread opens need the prompt as well as the reply. Stick with a
+      // single full pass unless we can leave a screen-sized message above
+      // what looks like at least a screen of newer content.
+      if (rows < unreadHeight || targetLines - budget < unreadHeight) return 0;
+      break;
+    }
+    budget -= rows;
     if (message.role === "user" || i === 0) start = i;
   }
   return start;
@@ -187,7 +194,7 @@ function buildDeferredHistorySuffix(
   const chat = chatViewActive(state);
   const unread = state.conversationScroll.pendingRestore?.mode === "unread-response";
   let startMessageIndex = chat && !state.pendingAI
-    ? initialChatStart(state.messages, width, targetLines)
+    ? initialChatStart(state.messages, width, targetLines, unread ? messageAreaHeight : 0)
     : state.messages.length;
   if (startMessageIndex === state.messages.length) {
     // A single oversized turn is likely to anchor an unread open above the bottom.
@@ -203,7 +210,12 @@ function buildDeferredHistorySuffix(
   while (startMessageIndex > 0 && result.lines.length < targetLines) {
     let nextStartMessageIndex = startMessageIndex;
     for (let i = 0; i < batch && nextStartMessageIndex > 0; i++) {
-      nextStartMessageIndex = previousHistoryTurnStart(state, nextStartMessageIndex);
+      const previous = previousHistoryTurnStart(state, nextStartMessageIndex);
+      // A folded wake can shift where a batch ends. Before taking the
+      // oldest turn (often just a long reply), check the turns added so
+      // far. Take it next pass if the viewport still needs those rows.
+      if (chat && i > 0 && (previous === 0 || state.messages[previous - 1]?.role === "system_instructions")) break;
+      nextStartMessageIndex = previous;
     }
     if (growBatch) batch *= 2;
     if (nextStartMessageIndex === startMessageIndex) break;
