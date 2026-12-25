@@ -6,11 +6,16 @@
 // --turns bounds the loaded window like an opened conversation (default: the
 // whole conversation, i.e. a session scrolled all the way to the top).
 // --sidebar FILE opens the sidebar with a saved conversations_list event line.
+// prompt-* scenarios time handleFocusedKey through render on a synthetic draft.
+// Other scenarios time render only.
 // --tasks N gives the open conversation N synthetic running tasks (Tasks panel).
 import { SqliteConversationStore } from "../../daemon/src/sqlite-conversation-store";
 import { createInitialState, type RenderState } from "../../tui/src/state";
 import { pushDisplayEntries } from "../../tui/src/events/display";
-import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, render, invalidateHistoryRenderCache } from "../../tui/src/render";
+import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "../../tui/src/historylayout";
+import { render } from "../../tui/src/render";
+import { handleFocusedKey } from "../../tui/src/focus";
+import type { KeyEvent } from "../../tui/src/input";
 import { createPendingAI } from "../../tui/src/messages";
 import { handleEvent } from "../../tui/src/events";
 import type { Event } from "../../tui/src/protocol";
@@ -73,7 +78,12 @@ function freshState(): RenderState {
   return state;
 }
 
-function measure(name: string, iterations: number, setup: (state: RenderState) => void, step: (state: RenderState, i: number) => void) {
+function measure(
+  name: string,
+  iterations: number,
+  setup: (state: RenderState) => void,
+  step: (state: RenderState, i: number) => KeyEvent | void,
+) {
   if (only && !only.includes(name)) return;
   const state = freshState();
   setup(state);
@@ -82,8 +92,9 @@ function measure(name: string, iterations: number, setup: (state: RenderState) =
   bytes = 0;
   const heapBefore = process.memoryUsage().heapUsed;
   for (let i = 0; i < iterations; i++) {
-    step(state, i);
+    const key = step(state, i);
     const t = performance.now();
+    if (key) handleFocusedKey(key, state);
     render(state);
     times.push(performance.now() - t);
   }
@@ -135,6 +146,21 @@ out({ sidebarConversations: sidebarEvent ? freshState().sidebar.conversations.le
 measure("idle-rerender", 50, () => {}, () => {});
 measure("type-idle", Number(process.env.BENCH_TYPE_N ?? 100), () => {}, typeChar);
 measure("type-while-streaming", Number(process.env.BENCH_TYPE_N ?? 100), startStream, typeChar);
+// Edit near the end of pasted text, with a live response on screen. Alternating
+// directions keep navigation in the same viewport throughout the sample.
+const promptIterations = Number(process.env.BENCH_TYPE_N ?? 100);
+function setupDraft(state: RenderState, buffer: string) {
+  startStream(state);
+  for (let i = 0; i < 24; i++) streamDelta(state, i);
+  state.vim.mode = "insert";
+  state.inputBuffer = buffer;
+  state.cursorPos = buffer.length - 190;
+}
+const pastedCode = (state: RenderState) => setupDraft(state, "    const result = await runTask(input, options);\n".repeat(600));
+const wrappedText = (state: RenderState) => setupDraft(state, "在屏幕上输入一段文字，在终端测试光标移动。".repeat(530));
+measure("prompt-type", promptIterations, pastedCode, () => ({ type: "char", char: "x" }));
+measure("prompt-up-down", promptIterations, pastedCode, (_, i) => ({ type: i % 2 ? "down" : "up" }));
+measure("prompt-left-right", promptIterations, wrappedText, (_, i) => ({ type: i % 2 ? "right" : "left" }));
 measure("stream-delta", Number(process.env.BENCH_STREAM_N ?? 200), startStream, streamDelta);
 measure("scroll-up-1", 100, state => { state.scrollOffset = 1; }, state => { state.scrollOffset += 1; });
 measure("history-cursor-j", 100, state => {
