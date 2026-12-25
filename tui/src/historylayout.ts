@@ -4,7 +4,7 @@
  */
 
 import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
-import { hasReadyConversationScrollRestore } from "./conversationscroll";
+import { hasReadyConversationScrollRestore, latestAssistantFinalTextRows } from "./conversationscroll";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import { buildMessageLines, keptIn, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
 import { layoutUntil } from "./blockrenderer";
@@ -115,7 +115,8 @@ function shouldForceFullHistoryRender(state: RenderState): boolean {
   // A remembered bottom is width/history independent. It can be restored from
   // the viewport-sized suffix; wrapping all fifteen buffered turns buys nothing.
   const restoreNeedsFullHistory = hasReadyConversationScrollRestore(state)
-    && !(restore?.mode === "percentage" && restore.percentage === 1);
+    && !(restore?.mode === "percentage" && restore.percentage === 1)
+    && !(restore?.mode === "unread-response" && chatViewActive(state) && !state.pendingAI && !state.deferredHistoryRender);
   return restoreNeedsFullHistory
     || state.scrollOffset > 0
     || state.showToolOutput
@@ -143,22 +144,61 @@ function previousHistoryTurnStart(state: RenderState, beforeIndex: number): numb
   return Math.max(0, safeBeforeIndex - DEFERRED_HISTORY_FALLBACK_MESSAGE_BATCH);
 }
 
+/**
+ * Batch short chat turns on the first pass. A typical page is only two
+ * screens, so rebuilding at 1, 2, 4, 8… turns repeats most of the layout.
+ * Leave a long reply at the top of the page out until we know we need it.
+ * This is only a guess for batching: actual rendered rows decide when to stop.
+ */
+function initialChatStart(messages: Message[], width: number, targetLines: number): number {
+  let start = messages.length;
+  let budget = targetLines;
+  function textRows(text: string): number {
+    const wrapped = Math.ceil(text.length / width);
+    if (wrapped > budget) return wrapped;
+    let rows = 1;
+    for (let at = text.indexOf("\n"); at >= 0 && rows <= budget; at = text.indexOf("\n", at + 1)) rows++;
+    return Math.max(wrapped, rows);
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.role === "assistant") {
+      for (const block of message.blocks) {
+        if (block.type === "text") budget -= textRows(block.text);
+        if (budget < 0) break;
+      }
+    } else {
+      budget -= textRows(message.text);
+    }
+    // Allow for the bubble margins, metadata and a gap between turns.
+    if (message.role === "user") budget -= 3;
+    if (budget < 0) break;
+    if (message.role === "user" || i === 0) start = i;
+  }
+  return start;
+}
+
 function buildDeferredHistorySuffix(
   state: RenderState,
   width: number,
-  targetLines: number,
+  messageAreaHeight: number,
 ): BuildMessageLinesResult {
-  // Start with one complete newest turn, then add older turns only until the
-  // suffix fills the visible viewport and its scrollback buffer. Turn sizes vary
-  // wildly (a single tool-heavy turn can be hundreds of terminal rows), so fixed
-  // message/turn counts either leave the screen sparse or do excessive work.
-  let startMessageIndex = previousHistoryTurnStart(state, state.messages.length);
+  const targetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
+  const chat = chatViewActive(state);
+  const unread = state.conversationScroll.pendingRestore?.mode === "unread-response";
+  let startMessageIndex = chat && !state.pendingAI
+    ? initialChatStart(state.messages, width, targetLines)
+    : state.messages.length;
+  if (startMessageIndex === state.messages.length) {
+    // A single oversized turn is likely to anchor an unread open above the bottom.
+    startMessageIndex = unread ? 0 : previousHistoryTurnStart(state, state.messages.length);
+  }
   let result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
 
   // A cached Chat page can also open under Ctrl+O. Until the missing
   // replies arrive, hundreds of compact turns may contribute no rows in
   // either view. Doubling the batch avoids rebuilding every suffix.
-  const growBatch = chatViewActive(state) || (state.showAllMessages && !state.showTurnWork);
+  const growBatch = chat || (state.showAllMessages && !state.showTurnWork);
   let batch = 1;
   while (startMessageIndex > 0 && result.lines.length < targetLines) {
     let nextStartMessageIndex = startMessageIndex;
@@ -169,6 +209,19 @@ function buildDeferredHistorySuffix(
     if (nextStartMessageIndex === startMessageIndex) break;
     startMessageIndex = nextStartMessageIndex;
     result = buildMessageLines(state, width, { startMessageIndex, partial: startMessageIndex > 0, reuseArrays: true });
+  }
+
+  // Unread opens anchor an overflowing reply at its prompt. Only keep
+  // the suffix if the last prompt and its reply both fit at the bottom.
+  // Otherwise placement and the decision to fetch older pages need all rows.
+  if (startMessageIndex > 0 && unread) {
+    const reply = latestAssistantFinalTextRows(result.lineAnchors, result.messageBounds);
+    const prompt = result.messageBounds.findLast(bound => bound.role === "user");
+    if (!reply || !prompt || prompt.contentStart >= prompt.contentEnd || prompt.contentEnd > reply.start
+      || result.lines.length - prompt.contentStart > messageAreaHeight) {
+      startMessageIndex = 0;
+      result = buildMessageLines(state, width, { reuseArrays: true });
+    }
   }
 
   state.deferredHistoryRender = {
@@ -203,7 +256,7 @@ function markHistoryRenderComplete(state: RenderState, width: number): void {
 function getHistoryRender(
   state: RenderState,
   width: number,
-  targetLines: number,
+  messageAreaHeight: number,
 ): BuildMessageLinesResult {
   // A streaming frame is never reused whole, but a chat opened while it
   // streams still starts with the suffix that fills the screen.
@@ -229,7 +282,7 @@ function getHistoryRender(
     && canUseDeferredHistoryRender(state, width)) {
     result = buildMessageLines(state, width, { startMessageIndex: deferred.startMessageIndex, partial: deferred.startMessageIndex > 0, reuseArrays: true });
   } else if (canUseDeferredHistoryRender(state, width)) {
-    result = buildDeferredHistorySuffix(state, width, targetLines);
+    result = buildDeferredHistorySuffix(state, width, messageAreaHeight);
   } else {
     markHistoryRenderComplete(state, width);
     result = buildMessageLines(state, width, { reuseArrays: true });
@@ -274,7 +327,7 @@ function getHistoryRender(
 
 /** Lay the history out (its newest rows first, where that is enough) and keep the rows for scrolling and the cursor. */
 export function layoutHistory(state: RenderState, width: number, messageAreaHeight: number): BuildMessageLinesResult {
-  const result = getHistoryRender(state, width, Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS));
+  const result = getHistoryRender(state, width, messageAreaHeight);
   state.historyLines = result.lines;
   state.historyWrapContinuation = result.wrapContinuation;
   state.historyWrapJoiners = result.wrapJoiners;

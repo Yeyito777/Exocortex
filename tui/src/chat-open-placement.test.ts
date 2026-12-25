@@ -1,5 +1,6 @@
 import { formatDividerDate } from "./metadata";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as conversation from "./conversation";
 import { advanceDeferredHistoryRender } from "./historylayout";
 import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
@@ -148,6 +149,62 @@ describe("scrolling through chat pages", () => {
 });
 
 describe("opening a chat", () => {
+  test("lays out a page of short exchanges in one pass", () => {
+    const state = chat();
+    state.messages = older().slice(0, 16);
+    const layout = spyOn(conversation, "buildMessageLines");
+    try {
+      renderSilently(state);
+      expect(layout).toHaveBeenCalledTimes(1);
+      expect(rowOf(state, "older answer 7")).toBeGreaterThan(0);
+    } finally {
+      layout.mockRestore();
+    }
+  });
+
+  test.each([false, true])("leaves a long answer above two screens for later (unread: %s)", unread => {
+    const state = chat();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 41;
+    state.messages = [reply("older report\n".repeat(120), true)];
+    // The opening page ends partway through an older turn. Doubling a
+    // four-turn batch crosses the five complete turns and takes that too.
+    for (let i = 0; i < 5; i++) {
+      state.messages.push(user(`question ${i}`), reply(`answer ${i}\n`.repeat(5).trim(), true));
+    }
+    if (unread) state.conversationScroll.pendingRestore = {
+      convId: state.convId!, mode: "unread-response", waitForInitialBackfill: false,
+    };
+    renderSilently(state);
+    expect(state.historyLines.length).toBeGreaterThanOrEqual(2 * state.layout.messageAreaHeight);
+    expect(state.historyLines.some(line => line.includes("older report"))).toBe(false);
+    expect(state.scrollOffset).toBe(0);
+    expect(olderHistoryDue(state)).toBe(false);
+    expect(rowOf(state, "answer 4")).toBeGreaterThan(0);
+    const before = visibleRows(state);
+    expect(advanceDeferredHistoryRender(state)).toBe(true);
+    renderSilently(state);
+    expect(state.historyLines.some(line => line.includes("older report"))).toBe(true);
+    expect(visibleRows(state)).toEqual(before);
+  });
+
+  test("an overflowing unread reply still opens at its prompt with the loaded scrollback above it", () => {
+    const state = chat();
+    state.historyHasOlder = true;
+    state.historyStartIndex = 41;
+    state.messages = [
+      reply("older report\n".repeat(120), true),
+      user("earlier question"), reply("earlier answer\n".repeat(20), true),
+      user("last question"), reply("long answer\n".repeat(30), true),
+    ];
+    state.conversationScroll.pendingRestore = {
+      convId: state.convId!, mode: "unread-response", waitForInitialBackfill: false,
+    };
+    renderSilently(state);
+    expect(rowOf(state, "last question")).toBe(0);
+    expect(olderHistoryDue(state)).toBe(false);
+  });
+
   test("a short newest window sits above the prompt and stays put while older pages come in", () => {
     const state = chat();
     state.messages = [user("what's the balance?"), reply("About $2,319.", true)];
