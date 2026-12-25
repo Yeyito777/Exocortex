@@ -19,7 +19,7 @@ if [[ -d "$WORKTREE_DIR" ]]; then
   BRANCH="$(git -C "$WORKTREE_DIR" branch --show-current 2>/dev/null || true)"
 fi
 
-if git -C "$EXOCORTEX_ROOT" worktree list --porcelain | grep -Fqx "worktree $WORKTREE_DIR"; then
+if git -C "$EXOCORTEX_ROOT" worktree list --porcelain | grep -Fx "worktree $WORKTREE_DIR" >/dev/null; then
   git -C "$EXOCORTEX_ROOT" worktree remove "$WORKTREE_DIR"
 fi
 
