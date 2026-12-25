@@ -2,6 +2,14 @@ import type { QueueTiming } from "./protocol";
 import type { ConversationSummary, ConversationTaskSummary } from "./messages";
 import { parseDurationMs } from "./duration";
 
+/** Date.parse silently rolls e.g. February 30 into March. Check the written date before applying the offset. */
+export function validChronoIsoDate(value: string): boolean {
+  const date = /^(\d{4}-\d{2}-\d{2})T/i.exec(value)?.[1];
+  if (!date) return false;
+  const midnight = Date.parse(date + "T00:00:00Z");
+  return Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(date);
+}
+
 /** A fixed-period Chrono repeat (minutes or hours). */
 export interface IntervalRecurrence {
   kind: "interval";

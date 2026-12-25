@@ -3,7 +3,7 @@
  * in this TUI's local timezone, which day/week/month repeats keep.
  */
 
-import { chronoShortId, type ChronoRecurrence } from "@exocortex/shared/chrono";
+import { chronoShortId, validChronoIsoDate, type ChronoRecurrence } from "@exocortex/shared/chrono";
 import { parseDurationMs } from "@exocortex/shared/duration";
 import { formatGoalDuration } from "@exocortex/shared/goals";
 import type { ChronoRepeat, ChronoResultEvent, ChronoScheduleSummary } from "./protocol";
@@ -108,7 +108,7 @@ function readWhen(tokens: Token[], i: number): { when: When; next: number } | nu
   if (/^\d{4}-\d{2}-\d{2}t\d{1,2}:\d{2}/.test(token)) {
     // Without an offset, ISO-8601 date-times are local.
     const instant = Date.parse(token.toUpperCase());
-    if (!Number.isFinite(instant)) fail(`Not a date/time: ${token}`);
+    if (!validChronoIsoDate(token) || !Number.isFinite(instant)) fail(`Not a date/time: ${token}`);
     return { when: { instant }, next: i + 1 };
   }
   const day = readDay(tokens, i);

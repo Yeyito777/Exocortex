@@ -472,6 +472,46 @@ describe("Chrono tool", () => {
     for (const line of lines.slice(1)) expect(listed).toContain(line.replace("scheduled: ", ""));
   });
 
+  test("an impossible ISO date invalidates the whole batch instead of rolling into March", async () => {
+    const result = await chrono.execute({ action: "wake", wakes: [
+      { after_seconds: 60, message: "valid" },
+      { at: "2099-02-29T23:00:00-05:00", message: "invalid" },
+    ] }, { conversationId: "parent" });
+    expect(result.output).toContain("wakes[1]");
+    expect(result.isError).toBe(true);
+    expect((await chrono.execute({ action: "list" }, { conversationId: "parent" })).output).toBe("No Chrono schedules for this conversation.");
+  });
+
+  test("malformed batch options cannot silently drop recurrence, escalation or timeout", async () => {
+    const result = await chrono.execute({ action: "wake", wakes: [
+      { after_seconds: 60, command: "true", hard_wake: "always" },
+      { after_seconds: 60, message: "daily", repeat: "daily" },
+      { after_seconds: 60, command: "true", timeout_seconds: "5" },
+    ] }, { conversationId: "parent" });
+    expect(result.isError).toBe(true);
+    for (const index of [0, 1, 2]) expect(result.output).toContain(`wakes[${index}]`);
+    expect((await chrono.execute({ action: "list" }, { conversationId: "parent" })).output).toBe("No Chrono schedules for this conversation.");
+  });
+
+  test("invalid nested wake options produce indexed errors instead of throwing", async () => {
+    const result = await chrono.execute({ action: "wake", wakes: [
+      { after_seconds: 60, message: "test", repeat: { unit: "week", weekdays: [1] } },
+      { after_seconds: 60, command: "true", hard_wake: { message: 1 } },
+    ] }, { conversationId: "parent" });
+    expect(result.isError).toBe(true);
+    for (const index of [0, 1]) expect(result.output).toContain(`wakes[${index}]`);
+  });
+
+  test("creation and list report the configured interval and weekdays", async () => {
+    const context = { conversationId: "parent" };
+    const created = await chrono.execute({
+      action: "wake", after_seconds: 60, message: "standup", timezone: "UTC",
+      repeat: { unit: "week", interval: 2, weekdays: ["mon", "wed"] },
+    }, context);
+    const listed = await chrono.execute({ action: "list" }, context);
+    for (const result of [created, listed]) expect(result.output).toContain("every 2 weeks on Mon, Wed in UTC");
+  });
+
   test("an invalid wake in a batch schedules nothing and names every bad index", async () => {
     const result = await chrono.execute({
       action: "wake",

@@ -13,6 +13,7 @@ import { dataDir } from "@exocortex/shared/paths";
 import { agentWorkingDirectory } from "@exocortex/shared/config";
 import {
   LONG_CHRONO_SLEEP_THRESHOLD_MS,
+  validChronoIsoDate,
   type CalendarRecurrence,
   type ChronoRecurrence,
   type CronRecurrence,
@@ -601,7 +602,7 @@ function parseAt(at: string | undefined, afterSeconds: number | undefined, now: 
     return { error: "'at' must be an ISO-8601 date/time with an explicit offset." };
   }
   const value = Date.parse(normalized);
-  if (!Number.isFinite(value)) return { error: "'at' must be an ISO-8601 date/time with an explicit offset." };
+  if (!validChronoIsoDate(normalized) || !Number.isFinite(value)) return { error: "'at' must be an ISO-8601 date/time with an explicit offset." };
   if (value <= now) return { error: "Wake time must be in the future." };
   return { value };
 }
@@ -1040,10 +1041,10 @@ export async function savedSchedule<T extends { schedule?: ChronoSchedule; error
  * Pass each result to savedSchedule before reporting it.
  */
 export function createChronoSchedules(
-  inputs: CreateScheduleInput[],
+  inputs: (CreateScheduleInput | { error: string })[],
   now = Date.now(),
 ): { invalid: { index: number; error: string }[] } | { results: { schedule?: ChronoSchedule; error?: string }[] } {
-  const built = inputs.map(input => buildChronoSchedule(input, now));
+  const built = inputs.map((input): ReturnType<typeof buildChronoSchedule> => "error" in input ? input : buildChronoSchedule(input, now));
   const invalid = built.flatMap((result, index) => result.schedule ? [] : [{ index, error: result.error ?? "Could not create Chrono schedule." }]);
   if (invalid.length) return { invalid };
   const results = built.map(({ schedule }) => {

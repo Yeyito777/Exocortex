@@ -62,6 +62,11 @@ describe("/chrono syntax", () => {
     expect(error("tomorrow call mom")).toContain("Add a time");
   });
 
+  test("rejects impossible ISO dates even with a time and offset", () => {
+    expect(error("at 2027-02-29T23:00:00-05:00 x")).toContain("Not a date");
+    expect(create("at 2028-02-29T23:00:00-05:00 x").at).toBe(Date.parse("2028-03-01T04:00:00Z"));
+  });
+
   test("repeats on fixed periods", () => {
     expect(create("every 2h check")).toEqual({ action: "create", at: NOW + 2 * 3_600_000, repeat: { unit: "hour", interval: 2 }, message: "check" });
     expect(create("every 1h x").repeat).toEqual({ unit: "hour" });

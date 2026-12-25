@@ -139,7 +139,28 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-function wakeScheduleInput(fields: Record<string, unknown>, ownerConversationId: string): CreateScheduleInput {
+function wakeScheduleInput(fields: Record<string, unknown>, ownerConversationId: string): CreateScheduleInput | { error: string } {
+  // A mistyped option must not silently turn a repeated wake into a one-shot
+  // or drop a command's escalation. Check nested objects before narrowing.
+  for (const field of WAKE_FIELDS) {
+    const value = fields[field];
+    const type = WAKE_PROPERTIES[field].type;
+    if (value !== undefined && (type === "object" ? !isPlainObject(value) : typeof value !== type)) {
+      return { error: `${field} must be a ${type}.` };
+    }
+  }
+  if (isPlainObject(fields.repeat)) {
+    const { weekdays } = fields.repeat;
+    if (weekdays !== undefined && (!Array.isArray(weekdays) || weekdays.some(day => typeof day !== "string"))) {
+      return { error: "repeat.weekdays must be an array of weekday names." };
+    }
+  }
+  if (isPlainObject(fields.hard_wake)) {
+    const { message, include_output, when } = fields.hard_wake;
+    if (message !== undefined && typeof message !== "string") return { error: "hard_wake.message must be a string." };
+    if (include_output !== undefined && typeof include_output !== "boolean") return { error: "hard_wake.include_output must be a boolean." };
+    if (when !== undefined && when !== "always" && when !== "failure") return { error: "hard_wake.when must be failure or always." };
+  }
   const repeat = isPlainObject(fields.repeat) ? fields.repeat as unknown as RepeatInput : undefined;
   const hardWake = isPlainObject(fields.hard_wake)
     ? fields.hard_wake as { when?: "failure" | "always"; message?: string; include_output?: boolean }
@@ -188,7 +209,17 @@ function scheduledWakeOutput(schedule: NonNullable<ReturnType<typeof createChron
 
 function formatSchedule(schedule: ReturnType<typeof listChronoSchedules>[number]): string {
   const target = schedule.target.kind === "conversation" ? "hard wake" : schedule.target.hardWake ? "soft wake → hard wake" : "soft wake";
-  const repeat = schedule.recurrence ? `, repeats ${schedule.recurrence.kind === "interval" ? `every ${schedule.recurrence.everyMs / 1000}s` : schedule.recurrence.kind === "calendar" ? `${schedule.recurrence.unit === "day" ? "daily" : schedule.recurrence.unit === "week" ? "weekly" : "monthly"} in ${schedule.recurrence.timezone}` : schedule.recurrence.expression}` : "";
+  const recurrence = schedule.recurrence;
+  let repeat = "";
+  if (recurrence?.kind === "interval") repeat = `, repeats every ${recurrence.everyMs / 1000}s`;
+  if (recurrence?.kind === "cron") repeat = `, repeats ${recurrence.expression}`;
+  if (recurrence?.kind === "calendar") {
+    const { unit, interval, weekdays, timezone } = recurrence;
+    const cadence = interval === 1 ? { day: "daily", week: "weekly", month: "monthly" }[unit] : `every ${interval} ${unit}s`;
+    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const days = weekdays?.length ? ` on ${weekdays.map(day => names[day]).join(", ")}` : "";
+    repeat = `, repeats ${cadence}${days} in ${timezone}`;
+  }
   const status = schedule.status && schedule.status !== "scheduled" ? `${schedule.status} ` : "";
   return `${schedule.id} — ${schedule.title} — ${status}${target} at ${new Date(schedule.nextAt).toISOString()}${repeat}`;
 }
@@ -391,7 +422,9 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
 
   if (selected === "wake") {
     if (input.wakes === undefined) {
-      const result = await savedSchedule(createChronoSchedule(wakeScheduleInput(input, convId)));
+      const fields = wakeScheduleInput(input, convId);
+      if ("error" in fields) return { output: fields.error, isError: true };
+      const result = await savedSchedule(createChronoSchedule(fields));
       if (!result.schedule) return { output: result.error ?? "Could not create Chrono schedule.", isError: true };
       return { output: scheduledWakeOutput(result.schedule), isError: false };
     }
