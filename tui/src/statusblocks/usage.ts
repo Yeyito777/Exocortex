@@ -515,10 +515,25 @@ export function apiKeyRows(apiKey: ApiKeyUsage, now = Date.now()): StatusBlock {
   };
 }
 
+/** Match Accounts while a single Claude snapshot waits for its next report.
+ * Only the daemon knows how much of a pooled total belongs to each reset. */
+function usageForDisplay(state: RenderState, now: number): UsageData | null {
+  const usage = state.usageByProvider[state.provider];
+  if (!usage || state.provider !== "anthropic" || (usage.capacity ?? 100) > 100) return usage;
+  let current = usage;
+  for (const key of ["fiveHour", "sevenDay", "fable"] as const) {
+    const window = usage[key];
+    if (!window || window.resetsAt === null || window.resetsAt > now || window.utilization === 0) continue;
+    if (current === usage) current = { ...usage };
+    current[key] = { ...window, utilization: 0 };
+  }
+  return current;
+}
+
 /** The status bar's usage windows for the current provider as one plain line; null when it shows none. */
 export function usageSummary(state: RenderState, now = Date.now()): string | null {
   if (!state.authByProvider[state.provider]) return null;
-  const usage = state.usageByProvider[state.provider];
+  const usage = usageForDisplay(state, now);
   if (usage?.apiKey) return apiKeySummary(usage.apiKey);
   if (!usage?.fiveHour && !usage?.sevenDay) return null;
   const capacity = usage.capacity && usage.capacity > 0 ? usage.capacity : 100;
@@ -626,8 +641,8 @@ export function usageBlock(state: RenderState): StatusBlock | null {
 }
 
 function usageBars(state: RenderState): StatusBlock | null {
-  const usage = state.usageByProvider[state.provider];
   const now = Date.now();
+  const usage = usageForDisplay(state, now);
   if (usage?.apiKey) return apiKeyRows(usage.apiKey, now);
   const pool = creditPool(usage?.apiCredits);
   if (pool) return claudeCreditBlock(pool, now);

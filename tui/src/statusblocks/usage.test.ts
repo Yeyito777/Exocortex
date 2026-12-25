@@ -108,6 +108,43 @@ describe("usage status block", () => {
     expect(weekly.length).toBe(block.width);
   });
 
+  test("cached Claude bars and /tokens start over at each single-account reset", () => {
+    const now = 1_700_000_000_000;
+    Date.now = () => now;
+    const state = createInitialState();
+    state.provider = "anthropic";
+    state.authByProvider.anthropic = true;
+    const usage = {
+      fiveHour: { utilization: 100, resetsAt: now - 1 },
+      sevenDay: { utilization: 95, resetsAt: now },
+      fable: { utilization: 90, resetsAt: now },
+    };
+    state.usageByProvider.anthropic = usage;
+    expect(usageSummary(state, now - 2)).toContain("weekly 95%");
+    const rows = usageBlock(state)!.rows.map(stripAnsi);
+    expect(rows[0]).toContain("] 0% resets in now");
+    expect(rows[0]).toContain("Fable 0%");
+    expect(rows[1]).toContain("] 0% resets in now");
+    expect(usageSummary(state, now)).toBe("5-hour 0% (resets in now) · weekly 0% (resets in now) · Fable 0% (resets in now)");
+    expect(usage.sevenDay.utilization).toBe(95);
+  });
+
+  test("the first pooled reset cannot zero every account, and OpenAI keeps observed usage", () => {
+    const now = 1_700_000_000_000;
+    const state = createInitialState();
+    state.provider = "anthropic";
+    state.authByProvider.anthropic = true;
+    state.usageByProvider.anthropic = {
+      capacity: 200, fiveHour: null,
+      sevenDay: { utilization: 150, resetsAt: now, resets: [now, now + 3_600_000] },
+    };
+    expect(usageSummary(state, now)).toContain("weekly 150/200% (resets in 1h00m)");
+    state.provider = "openai";
+    state.authByProvider.openai = true;
+    state.usageByProvider.openai = { fiveHour: null, sevenDay: { utilization: 97, resetsAt: now } };
+    expect(usageSummary(state, now)).toContain("weekly 97% (resets in now)");
+  });
+
   test("one Claude account keeps the plain 0-100% bar", () => {
     const now = 1_700_000_000_000;
     Date.now = () => now;
