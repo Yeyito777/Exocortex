@@ -22,7 +22,7 @@ import { toolTextSource } from "./tool-text";
 interface Session {
   id: number;
   owner: string;
-  runner: ChildProcessWithoutNullStreams;
+  runner?: ChildProcessWithoutNullStreams;
   pid: number;
   outputPath: string;
   cursor: number;
@@ -69,7 +69,7 @@ function integer(input: Record<string, unknown>, key: string, fallback: number, 
 }
 
 function stop(session: Session): boolean {
-  if (session.closed) return false;
+  if (!session.runner) return false;
   // Signal the runner through its control channel even when systemd-run is the
   // direct child. The runner owns process-group termination/startup races.
   try {
@@ -87,6 +87,9 @@ function stop(session: Session): boolean {
 function complete(session: Session): void {
   if (session.closed) return;
   session.closed = true;
+  // Runner listeners can retain the whole tool invocation and its turn.
+  // Polls of a finished task use only the output file and exit metadata.
+  session.runner = undefined;
   session.started();
   session.didDetach();
   session.finish();
@@ -106,6 +109,11 @@ function complete(session: Session): void {
   // merely because its runner died.
   if (session.recordPath && !handoff && !session.runnerFailed) removeBackgroundTaskRecord(session.recordPath);
   session.context = undefined;
+  // A foreground exit never handed out a session id.
+  if (!session.backgrounded) {
+    sessions.delete(session.id);
+    return;
+  }
   const cleanup = setTimeout(() => sessions.delete(session.id), SESSION_TTL_MS);
   cleanup.unref();
 }
@@ -138,7 +146,7 @@ async function waitFor(session: Session, promise: Promise<void>, ms: number, sig
 }
 
 async function detach(session: Session, signal?: AbortSignal): Promise<void> {
-  if (session.closed || session.backgrounded) return;
+  if (!session.runner || session.backgrounded) return;
   const now = Date.now();
   session.recordPath = session.owner ? backgroundTaskRecordPath(session.taskId) : undefined;
   session.runner.stdin.write(jsonLine({
@@ -272,7 +280,7 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
           active.backgrounded = true;
           active.truncated ||= event.byteTruncated === true;
           active.didDetach();
-          if (!active.closed) context?.setBackgroundTaskActive?.(active.taskId, true, {
+          if (!active.closed) active.context?.setBackgroundTaskActive?.(active.taskId, true, {
             title: active.title, startedAt, toolName: "exec_command", pid: active.pid,
             backgroundedAt: Date.now(), outputPath, cwd, stop: () => stop(active),
           });
@@ -319,9 +327,11 @@ async function executeStdin(input: Record<string, unknown>, context?: ToolExecut
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     session = candidate;
     session.busy = true;
-    if (chars && session.closed) throw new Error("Session has already exited; input was not sent. Poll without chars for its final output.");
     const startedAt = Date.now();
-    if (chars) session.runner.stdin.write(jsonLine({ type: "input", chars }));
+    if (chars) {
+      if (!session.runner) throw new Error("Session has already exited; input was not sent. Poll without chars for its final output.");
+      session.runner.stdin.write(jsonLine({ type: "input", chars }));
+    }
     // The command already runs detached: the background key or a steer only ends this wait.
     const manual = deferred();
     context?.registerBackgrounder?.({ toolName: "write_stdin", toolCallId: context.toolCallId, background: () => { manual.resolve(); return !candidate.closed; } });

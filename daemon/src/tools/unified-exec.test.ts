@@ -29,6 +29,7 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
       expect(body.session_id).toBeUndefined();
       expect(body.output).toContain(dir);
       expect(body.output).toContain("problem");
+      expect([...internals.sessions.values()].some(session => session.outputPath === body.output_path)).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -57,6 +58,8 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     expect(final.exit_code).toBe(0);
     expect(final.output).toContain("second:two");
     expect(final.output).not.toContain("first:one");
+    expect(session.context === undefined).toBe(true);
+    expect(session.runner === undefined).toBe(true);
     expect(completions).toHaveLength(0);
     expect(await waitForConversationTask(body.task_id)).toMatchObject({
       status: "completed", exitCode: 0, outputPath: session.outputPath,
@@ -180,7 +183,7 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     const session = internals.sessions.get(initial.session_id)!;
     try {
       beginDaemonShutdown("restart");
-      session.runner.stdin.write(JSON.stringify({ type: "input", chars: "finish\n" }) + "\n");
+      session.runner!.stdin.write(JSON.stringify({ type: "input", chars: "finish\n" }) + "\n");
       await session.done;
       expect(completions).toHaveLength(0);
       expect(readBackgroundTaskRecord(session.recordPath!)?.state).toBe("completed");
@@ -197,7 +200,7 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     const initial = JSON.parse((await run(`${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'`, { yield_time_ms: 100 }, ctx)).output);
     const session = internals.sessions.get(initial.session_id)!;
     try {
-      session.runner.kill("SIGKILL");
+      session.runner!.kill("SIGKILL");
       await session.done;
       expect(session.runnerFailed).toBe(true);
       expect(completions).toHaveLength(0);
@@ -263,9 +266,9 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
   test("abort stops an active process rather than leaving it waiting for input", async () => {
     const controller = new AbortController();
     const pending = run("read -r forever", { yield_time_ms: 30_000 }, context, controller.signal);
+    const session = [...internals.sessions.values()].at(-1)!;
     const timer = setTimeout(() => controller.abort(), 100);
     try { expect((await pending).isError).toBe(true); } finally { clearTimeout(timer); }
-    const session = [...internals.sessions.values()].at(-1)!;
     await session.done;
     expect(session.closed).toBe(true);
   });
