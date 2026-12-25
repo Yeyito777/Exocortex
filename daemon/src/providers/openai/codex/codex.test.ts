@@ -45,10 +45,14 @@ afterEach(() => {
   delete process.env.FAKE_CODEX_RESUME_FAIL;
 });
 
-function useFakeServer(scenario = "tools"): void {
+function useFakeServer(scenario = "tools", afterRestart = scenario): void {
   requestLog = join(dir, `requests-${Math.random().toString(36).slice(2)}.jsonl`);
   process.env.FAKE_CODEX_SCENARIO = scenario;
-  setCodexServerFactoryForTest(() => new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } }));
+  setCodexServerFactoryForTest(() => {
+    const server = new CodexAppServer({ binary: wrapper, home: join(dir, "home"), env: { FAKE_CODEX_LOG: requestLog, FAKE_CODEX_SCENARIO: scenario, FAKE_CODEX_HOOK_COMMAND: codexHookCommand() } });
+    scenario = afterRestart;
+    return server;
+  });
 }
 
 type Notifications = [method: string, params: Record<string, unknown>][];
@@ -154,7 +158,7 @@ describe("Codex turn translation", () => {
     }, { cwd: "/work", threadId: "host", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
     const item = { type: "dynamicToolCall", id: "host-1", tool: "client_bash", arguments: {} };
     pushCodexNotification(state, "item/started", { item });
-    state.hostResults.set(item.id, { output: "failed", isError: true });
+    state.hostResults.set(item.id, { name: item.tool, input: item.arguments, output: "failed", isError: true });
     noteQueuedInputTaken(state);
     expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: item.id, content: "failed", is_error: true }]);
     pushCodexNotification(state, "item/completed", { item });
@@ -950,6 +954,65 @@ describe("Codex turns on the app-server", () => {
         expect(sent).toEqual([...direct, "waiting"]);
         expect(order).toEqual([...direct, "round", "waiting"]);
       }
+    });
+  }
+
+  test("an app-server exit before the tool item keeps the completed host RPC", async () => {
+    useFakeServer("exit-before-item");
+    const rounds: ProviderRound[] = [];
+    await expect(runCodexTurn("conv-rpc", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), {
+      tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toThrow("app-server exited mid-turn");
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages[0].content).toMatchObject([{ type: "tool_use", id: "rpc-only", name: "chrono", input: { action: "list" } }]);
+    expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "rpc-only", content: "ran chrono" }]);
+  });
+
+  for (const scenario of ["exit-after-reply", "exit-during-call"]) {
+    test(`an app-server exit after steering preserves host work and releases the turn (${scenario})`, async () => {
+      useFakeServer(scenario, "tools");
+      const queue: QueuedInput[] = ["first", "second"].map(id => ({ id, text: id, timing: "next-turn" }));
+      const history: ApiMessage[] = [{ role: "user", content: "start" }];
+      const progress = Promise.withResolvers<void>();
+      const image = { id: "plot", mediaType: "image/png" as const, width: 1, height: 1, sizeBytes: 1 };
+      const tools = [{ ...toolDefs[0], name: "client_bash" }];
+      const auth = { auth: { type: "apiKey" as const, apiKey: "sk-test" }, accountKey: null };
+      let executions = 0;
+      let toolSignal: AbortSignal | undefined;
+      const turn = runCodexTurn("conv-exit", history, "gpt-6.3-astra", turnCallbacks([], {
+        onProviderRound: round => { history.push(...round.messages); },
+        onText: () => { if (scenario === "exit-after-reply") progress.resolve(); },
+        onQueuedInput: async inputs => {
+          const messages = inputs.map(input => ({ role: "user" as const, content: input.text }));
+          history.push(...messages);
+          return messages;
+        },
+      }), {
+        tools, workingDirectory: cwd,
+        toolExecutor: async ([call], signal) => {
+          executions++;
+          toolSignal = signal;
+          signal?.addEventListener("abort", () => progress.resolve(), { once: true });
+          await progress.promise;
+          return [{ toolCallId: call.id, toolName: call.name, output: "measured", isError: false, attachments: [image] }];
+        },
+        queuedInput: { pending: () => queue, subscribe: () => () => {} },
+      }, auth);
+      await expect(turn).rejects.toThrow("app-server exited mid-turn");
+      expect(executions).toBe(1);
+      if (scenario === "exit-after-reply") {
+        expect(history.at(-1)?.content).toMatchObject([{ tool_use_id: "d1-completion", content: "measured", attachments: [image] }]);
+      } else {
+        expect(toolSignal?.aborted).toBe(true);
+      }
+      history.push({ role: "user", content: "continue" });
+      await runCodexTurn("conv-exit", history, "gpt-6.3-astra", turnCallbacks([]), { tools, workingDirectory: cwd }, auth);
+      const sent = requests();
+      expect(sent.filter(r => r.method === "initialize")).toHaveLength(2);
+      expect(sent.filter(r => r.method === "thread/start")).toHaveLength(1);
+      expect(sent.filter(r => r.method === "thread/resume").map(r => r.params.threadId)).toEqual(["thread-1"]);
+      expect(sent.filter(r => r.method === "turn/steer")).toHaveLength(2);
+      expect(sent.filter(r => r.method === "turn/start").map(r => r.params.input)).toMatchObject([[{ text: "start" }], [{ text: "continue" }]]);
     });
   }
 

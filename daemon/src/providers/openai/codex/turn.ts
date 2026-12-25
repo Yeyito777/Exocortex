@@ -341,6 +341,9 @@ async function runTurn(
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
   const hostCalls = new Set<string>();
+  // A subprocess exit can end the turn without aborting the caller's signal.
+  const hostLifetime = new AbortController();
+  const hostSignal = signal ? AbortSignal.any([signal, hostLifetime.signal]) : hostLifetime.signal;
   let sawUserMessage = false;
   /** Notifications held while a taken queued message is committed. */
   let backlog: { method: string; params: Json }[] | null = null;
@@ -449,16 +452,18 @@ async function runTurn(
     const execute = options.toolExecutor;
     if (!execute) return fail("No Exocortex turn is running to execute this tool.");
     try {
-      const [result] = await execute([{ id: callId, name, input: args }], signal);
+      const [result] = await execute([{ id: callId, name, input: args }], hostSignal);
+      if (state.done) return inactiveTool;
       if (!result) return fail(`${name} returned no result.`);
       if (result.attachments?.length) rememberHostToolAttachments(callId, result.attachments);
-      state.hostResults.set(callId, { output: result.output, isError: result.isError });
+      state.hostResults.set(callId, { name, input: args, output: result.output, isError: result.isError });
       const contentItems: Json[] = [{ type: "inputText", text: result.output }];
       if (result.image) contentItems.push({ type: "inputImage", imageUrl: `data:${result.image.mediaType};base64,${result.image.base64}` });
       return { success: !result.isError, contentItems };
     } catch (error) {
+      if (state.done) return inactiveTool;
       const text = signal?.aborted ? "Interrupted before this tool call finished." : `${name} failed: ${error instanceof Error ? error.message : String(error)}`;
-      state.hostResults.set(callId, { output: text, isError: true });
+      state.hostResults.set(callId, { name, input: args, output: text, isError: true });
       return fail(text);
     }
   };
@@ -591,6 +596,7 @@ async function runTurn(
     }
     throw error;
   } finally {
+    hostLifetime.abort();
     clearInterval(ticker);
     if (cancelTimer) clearTimeout(cancelTimer);
     signal?.removeEventListener("abort", onAbort);

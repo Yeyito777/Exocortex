@@ -64,7 +64,7 @@ export interface CodexStreamState {
   /** Partial command output, by item. */
   commandOutput: Map<string, string>;
   /** Host tool results Exocortex produced, by call id, for the item that closes them. */
-  hostResults: Map<string, { output: string; isError: boolean }>;
+  hostResults: Map<string, { name: string; input: Json; output: string; isError: boolean }>;
   usage: { inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens: number; outputTokens: number; requests: number };
   committedOutputTokens: number;
   /** Prompt size of the latest model request. */
@@ -565,13 +565,18 @@ export function pushCodexNotification(state: CodexStreamState, method: string, p
  */
 export function closeOpenTools(state: CodexStreamState, reason: "interrupted" | "ended"): void {
   flushPending(state);
+  // A host RPC can finish before its item arrives, or after a steer
+  // backgrounded it. If Codex exits without item/completed, close the
+  // result through the same path, including attachments and completion ids.
+  for (const [id, host] of state.hostResults) {
+    handleItemCompleted(state, { type: "dynamicToolCall", id, tool: host.name, arguments: host.input });
+  }
   for (const id of [...state.openToolUses]) {
     const partial = state.commandOutput.get(id) ?? "";
-    const host = state.hostResults.get(id);
-    const output = host?.output ?? (reason === "interrupted"
+    const output = reason === "interrupted"
       ? (partial ? `${partial}\n${INTERRUPTED_TOOL_OUTPUT}` : INTERRUPTED_TOOL_OUTPUT)
-      : (partial ? `${partial}\n${STILL_RUNNING_NOTE}` : STILL_RUNNING_NOTE));
-    closeTool(state, id, output, host?.isError ?? reason === "interrupted");
+      : (partial ? `${partial}\n${STILL_RUNNING_NOTE}` : STILL_RUNNING_NOTE);
+    closeTool(state, id, output, reason === "interrupted");
   }
 }
 

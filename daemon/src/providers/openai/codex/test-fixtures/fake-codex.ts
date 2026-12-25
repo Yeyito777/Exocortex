@@ -8,6 +8,9 @@
  * - steer: a command that runs until a turn/steer arrives, then the steered
  *   message is taken and the turn ends;
  * - host-steer: two reports arrive while a host tool continues in the background;
+ * - exit-before-item: exit with only the host RPC exchanged;
+ * - exit-after-reply: exit after receiving a yielded tool result, before item/completed;
+ * - exit-during-call: exit while the yielded tool is still running;
  * - mixed-steer: wait for an immediate steer before starting the command;
  * - early-tool: a whole command before the turn id arrives;
  * - rejected-steer: reject the immediate steer and end without any tools;
@@ -71,7 +74,11 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   notify("turn/started", { threadId, turn: { id: turnId, status: "inProgress" } });
   item("item/started", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
   item("item/completed", threadId, turnId, { type: "userMessage", id: "u1", clientId: null, content: input });
-  if (scenario === "host-steer") {
+  if (scenario === "exit-before-item") {
+    await request("item/tool/call", { threadId, turnId, callId: "rpc-only", tool: "chrono", arguments: { action: "list" } });
+    process.exit(1);
+  }
+  if (scenario === "host-steer" || scenario === "exit-after-reply" || scenario === "exit-during-call") {
     const tool = { type: "dynamicToolCall", id: "d1", tool: "client_bash", arguments: { command: "benchmark" } };
     item("item/started", threadId, turnId, { ...tool, status: "inProgress" });
     const answer = request("item/tool/call", { threadId, turnId, callId: tool.id, tool: tool.tool, arguments: tool.arguments });
@@ -80,7 +87,9 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
       item("item/started", threadId, turnId, { type: "userMessage", id: String(nextId++), clientId: report.clientUserMessageId, content: report.input });
     }
     item("item/completed", threadId, turnId, { type: "agentMessage", id: "progress", text: "Still running." });
+    if (scenario === "exit-during-call") process.exit(1);
     const result = await answer;
+    if (scenario === "exit-after-reply") process.exit(0);
     item("item/completed", threadId, turnId, { ...tool, status: "completed", contentItems: result.contentItems, success: result.success });
     notify("turn/completed", { threadId, turn: { id: turnId, status: "completed" } });
     return;
