@@ -449,6 +449,44 @@ describe("conversation-owned BTW sessions", () => {
     }
   });
 
+  test("a provider AbortError leaves a failed BTW available for follow-up", async () => {
+    const convId = `test-btw-abort-${crypto.randomUUID()}`;
+    convStore.create(convId, "deepseek", "deepseek-v4-pro", "aside", "high", false);
+    const client = testClient("btw-abort");
+    const events = new Map<string, Event[]>();
+    const done = Promise.withResolvers<void>();
+    let runs = 0;
+    let persisted = emptyPersistenceState();
+    const manager = new BtwSessionManager(testServer([client], events), {
+      onHeaders() {},
+      onComplete() { done.resolve(); },
+    }, {
+      async runAgentLoop() {
+        runs++;
+        throw new DOMException("Provider interrupted", "AbortError");
+      },
+      hasConfiguredCredentials: () => true,
+      loadConversationBtwState: emptyPersistenceState,
+      saveConversationBtwState: state => { persisted = clonePersistenceState(state); },
+    });
+    try {
+      manager.start(client, { type: "btw_query", sessionId: "aside", convId, query: "first", startedAt: 1 });
+      await done.promise;
+      expect(manager.hasRunningProvider("deepseek")).toBe(false);
+      expect(manager.getSnapshot(convId)?.phase).toBe("error");
+      expect(persisted.btws.get(convId)?.phase).toBe("error");
+      expect(events.get(client.id)?.at(-1)).toMatchObject({ type: "btw_error", message: "Provider interrupted" });
+      expect(client.socket.listenerCount("close")).toBe(0);
+      manager.followup(client, {
+        type: "btw_followup", sessionId: "aside", turnId: "retry", convId, query: "again", startedAt: 2,
+      });
+      expect(runs).toBe(2);
+    } finally {
+      manager.dispose();
+      convStore.remove(convId);
+    }
+  });
+
   test("continues a completed BTW in the same durable panel with prior aside context", async () => {
     const convId = `test-btw-followup-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const conv = convStore.create(convId, "openai", "gpt-5.6-sol", "follow-up", "high", false);

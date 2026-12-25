@@ -25,10 +25,6 @@ import type {
   BtwSessionDependencies,
 } from "./types";
 
-function abortIsSessionClose(error: unknown, signal: AbortSignal): boolean {
-  return signal.aborted || (error instanceof DOMException && error.name === "AbortError");
-}
-
 export class BtwSessionManager {
   private readonly runtime = new BtwRuntime();
   private readonly stateStore: BtwStateStore;
@@ -537,7 +533,8 @@ export class BtwSessionManager {
       this.runtime.clearRequesters(session);
       log("info", `btw: completed turn ${session.turnId} in session ${session.id} for ${convId}`);
     }).catch(error => {
-      if (!isCurrent() || abortIsSessionClose(error, session.abort.signal)) return;
+      // Providers may raise AbortError without this session being closed.
+      if (!isCurrent() || session.abort.signal.aborted) return;
       session.running = false;
       const message = error instanceof Error ? error.message : String(error);
       const endedAt = Date.now();
