@@ -1286,6 +1286,48 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(events).toEqual(["input:and benchmark it"]);
   });
 
+  test.each(["buffered", "live"] as const)("a %s cancellation on adoption retries the old input ahead of a new one", async phase => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    queue.set({ id: "q1", text: "and test it" }, { id: "q2", text: "then publish" });
+    const cancelled = lifecycle(uuid, "cancelled");
+    if (phase === "buffered") {
+      runtime().emit(cancelled);
+      await runtime().flush();
+    }
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    if (phase === "live") {
+      // An unrelated queue refresh must keep the same order.
+      queue.set(...queue.pending());
+      await runtime().flush();
+      runtime().emit(cancelled);
+    }
+    for (let i = 0; i < 50 && sentInput(runtime()).length < 2; i++) await tick();
+    const sent = sentInput(runtime()).map(message => String(message.uuid));
+    runtime().emit(...sent.map(id => lifecycle(id, "started")), text("a2", "Done."), answered("p1", ...sent));
+    await turn;
+    expect(events).toEqual(["input:and test it", "input:then publish"]);
+    expect(sent).toHaveLength(2);
+    expect(sent).not.toContain(uuid);
+  });
+
+  test("a restored command starting releases a new input behind it without a queue refresh", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    queue.set({ id: "q1", text: "and test it" }, { id: "q2", text: "then publish" });
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    await runtime().flush();
+    const before = sentInput(runtime()).length;
+    runtime().emit(lifecycle(uuid, "started"));
+    for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+    const next = String(sentInput(runtime())[0].uuid);
+    runtime().emit(lifecycle(next, "started"), text("a2", "Done."), answered("p1", uuid, next));
+    await turn;
+    expect(before).toBe(0);
+    expect(sentInput(runtime())).toHaveLength(1);
+    expect(events).toEqual(["input:and test it", "input:then publish"]);
+  });
+
   test("an adopted turn resends a cancelled input exactly once after detach", async () => {
     const { session, runtime, queue, uuid } = await detachWithQueue();
     runtime().emit({ ...lifecycle(uuid, "cancelled"), exocortex_replayed: true },

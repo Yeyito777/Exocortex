@@ -431,6 +431,7 @@ class TurnInput {
     if (input) {
       this.taken.add(input.id);
       this.acknowledged.set(uuid, input);
+      if (this.restored?.has(uuid)) this.scheduleSync();
       this.forget(uuid);
     } else {
       // Looking up an older reply target can delay the offer until after replay.
@@ -482,10 +483,17 @@ class TurnInput {
         else this.withdrawing.delete(uuid);
       });
     }
+    // A restored command may have been cancelled at detach. Keep its place
+    // for a retry, but still bind later UUIDs so we can process their replay.
+    let behindRestored = false;
     for (const input of pending) {
       if (this.taken.has(input.id)) continue;
       // Sent already, or an earlier version is still being withdrawn: Claude Code may take that in instead.
-      if ([...this.sent.values()].some(sent => sent.id === input.id)) continue;
+      const previous = [...this.sent].find(([, sent]) => sent.id === input.id);
+      if (previous) {
+        if (this.restored?.has(previous[0])) behindRestored = true;
+        continue;
+      }
       if (this.restored?.size) {
         const digest = queuedDigest(input.id, buildUserContent(input.text, input.images));
         const prior = [...this.restored].find(([, entry]) => entry.digest === digest);
@@ -493,10 +501,12 @@ class TurnInput {
           const [uuid, entry] = prior;
           this.sent.set(uuid, input);
           if (entry.acknowledged) this.acknowledged.set(uuid, input);
+          behindRestored = true;
           if (entry.started) this.replayStarted(entry.started);
           continue;
         }
       }
+      if (behindRestored) continue;
       const uuid = randomUUID();
       this.sent.set(uuid, input);
       this.send(uuid, input);
