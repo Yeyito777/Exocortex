@@ -341,6 +341,49 @@ describe("view cache session", () => {
     expect(store.has("missing")).toBe(false);
   });
 
+  test("a sidebar peek finishing after deletion cannot repopulate the cache or notify the screen", async () => {
+    const { cache, store, context, send, sent } = session();
+    const landed: string[] = [];
+    context.onScreen = () => ["gone"];
+    context.prefetched = id => landed.push(id);
+    cache.connected(send);
+    cache.receive({ type: "history_revisions", revs: {} });
+    await until(() => sent.length === 2);
+    const peek = sent[1] as Extract<Command, { type: "load_conversation" }>;
+    const backfill = peek.initialBackfill!.reqId;
+    cache.receive(loaded("gone", peek.reqId!, "e.1", undefined, { initialBackfillReqId: backfill }));
+    cache.receive({ type: "conversation_deleted", convId: "gone" });
+    context.onScreen = () => [];
+    expect(cache.receive(page("gone", backfill, "e.1"))).toBe(true);
+    expect(store.has("gone")).toBe(false);
+    expect(landed).toEqual([]);
+    cache.disconnected();
+  });
+
+  test("an old backfill failure after undo cannot replace the restored conversation's copy", () => {
+    const { cache, send } = session();
+    send(open("c", "old"));
+    cache.receive(loaded("c", "old", "e.1", undefined, { initialBackfillReqId: "old-b", copySeq: 1 }));
+    cache.receive({ type: "conversation_deleted", convId: "c" });
+    send(open("c", "again"));
+    cache.receive(loaded("c", "again", "e.2", undefined, { copySeq: 2 }));
+    const handled = cache.receive({ type: "error", reqId: "old-b", convId: "c", message: "Conversation c not found" });
+    expect(cache.view("c", true)?.rev).toBe("e.2");
+    expect(cache.prepare(open("c", "next")).baseCopy).toBe(2);
+    expect(handled).toBe(true);
+  });
+
+  test("deleting a chat cancels an outstanding load without affecting other chats", () => {
+    const { cache, store, send } = session();
+    send(open("gone", "r1"));
+    send(open("kept", "r2"));
+    cache.receive({ type: "conversation_deleted", convId: "gone" });
+    const handled = cache.receive(loaded("gone", "r1", "e.1"));
+    expect(cache.receive(loaded("kept", "r2", "e.2"))).toBe(false);
+    expect(store.ids()).toEqual(["kept"]);
+    expect(handled).toBe(true);
+  });
+
   test("seeds the transport cache, so a fresh TUI's open still gets a delta", () => {
     const history = new HistoryCache();
     const kept = view("c", "e.1", [entry("a"), entry("b")]);
@@ -429,6 +472,16 @@ describe("copies kept current by pushes", () => {
     expect(cache.receive(answer)).toBe(false);
     expect(answer.pendingAI!.blocks.map(block => block.type)).toEqual(["thinking", "tool_result", "thinking"]);
     expect(answer.pendingAI).not.toHaveProperty("blocksBase");
+  });
+
+  test("an answer based on a deleted copy cannot trigger a retry", () => {
+    const { cache, send } = watched(1);
+    send(cache.prepare(open("c", "r3")));
+    cache.receive({ type: "conversation_deleted", convId: "c" });
+    const retried: Command[] = [];
+    expect(cache.decodeCopyAnswer({ ...loaded("c", "r3", "e.1", []), entryOrder: [-9], baseCopy: 1 },
+      command => retried.push(command))).toBeNull();
+    expect(retried).toEqual([]);
   });
 
   test("an open names a watched copy by number, and its answer is rebuilt from that copy first", () => {

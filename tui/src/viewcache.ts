@@ -454,6 +454,8 @@ export class ViewCache {
   /** The copies that request asked about: only they can be missing from its answer. */
   private revisionsAsked = new Set<string>();
   private loads = new Map<string, TrackedLoad>();
+  /** Late replies to loads cancelled by deletion, even if undo has restored the same id. */
+  private cancelled = new Set<string>();
   /** A load's answer waiting for its backfill page, by the backfill's reqId. */
   private awaitingBackfill = new Map<string, { loadReqId: string; view: CachedView; copySeq: number | undefined }>();
   /** Peeks in flight: conversation → request id and when it was sent. */
@@ -510,6 +512,7 @@ export class ViewCache {
   disconnected(): void {
     this.reset();
     this.loads.clear();
+    this.cancelled.clear();
     this.awaitingBackfill.clear();
   }
 
@@ -665,6 +668,7 @@ export class ViewCache {
    */
   decodeCopyAnswer(event: Event, retry?: (command: Command) => void): Event | null {
     if ((event.type !== "conversation_loaded" && event.type !== "conversation_history_loaded") || event.baseCopy === undefined || !event.reqId) return event;
+    if (this.cancelled.delete(event.reqId)) return null;
     const loaded = event.type === "conversation_loaded";
     const load = loaded ? this.loads.get(event.reqId) : [...this.loads.values()].find(candidate => candidate.backfillReqId === event.reqId);
     // Its load named no copy: this answers the one before it, dropped and asked for again; the new one's pages follow.
@@ -710,6 +714,8 @@ export class ViewCache {
    * one that cannot be is asked for again with `retry`.
    */
   receive(event: Event, retry?: (command: Command) => void): boolean {
+    if ((event.type === "conversation_loaded" || event.type === "conversation_history_loaded" || event.type === "error")
+        && event.reqId && this.cancelled.delete(event.reqId)) return true;
     switch (event.type) {
       case "history_revisions": {
         if (event.reqId && event.reqId === this.revisionsReqId) {
@@ -808,13 +814,38 @@ export class ViewCache {
         return false;
       }
       case "conversation_deleted":
-        this.store.remove(event.convId);
-        this.latest.delete(event.convId);
-        this.copySeqs.delete(event.convId);
+        this.forget(event.convId);
         return false;
       default:
         return false;
     }
+  }
+
+  private forget(convId: string): void {
+    this.store.remove(convId);
+    this.latest.delete(convId);
+    this.copySeqs.delete(convId);
+    this.revisionsAsked.delete(convId);
+    this.awaitingPush.delete(convId);
+    this.forced.delete(convId);
+    this.onScreenFetched.delete(convId);
+    // An initial backfill can still be reading when another client deletes the
+    // chat. Neither its page nor its error may put the opening page back.
+    for (const [id, load] of this.loads) {
+      if (load.convId !== convId) continue;
+      this.loads.delete(id);
+      this.cancelled.add(id);
+      if (load.backfillReqId) this.cancelled.add(load.backfillReqId);
+    }
+    for (const [id, pending] of this.awaitingBackfill) {
+      if (pending.view.convId !== convId) continue;
+      this.awaitingBackfill.delete(id);
+      this.cancelled.add(id);
+    }
+    // Like loads, bound even when answers never arrive (two ids per load).
+    while (this.cancelled.size > 128) this.cancelled.delete(this.cancelled.keys().next().value!);
+    if (this.prefetchWanted === convId) this.selected(null);
+    if (this.peeks.has(convId)) this.peekDone(convId);
   }
 
   /** Apply a push to the copy it was built against; any other copy is refreshed instead. */
