@@ -219,7 +219,8 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     if (!routeCache) return null;
 
     const now = this.now();
-    let best: CachedListing | null = null;
+    let fresh: CachedListing | null = null;
+    let stale: CachedListing | null = null;
     for (const [key, cached] of routeCache) {
       if (now - cached.receivedAt > STALE_CACHE_MS) {
         routeCache.delete(key);
@@ -230,9 +231,15 @@ export class RemotePathCompletionController implements PathCompletionProvider {
       // A truncated broad query cannot prove it includes every narrower match.
       // Its exact-prefix subset is still useful as a bounded optimistic result.
       if (listing.truncated && listing.prefix !== parts.prefix) continue;
-      if (!best || listing.prefix.length > best.listing.prefix.length) best = cached;
+      // Prefer targeted results among fresh, possibly concurrent replies.
+      // For optimistic fallback keep the latest known view of the directory.
+      if (now - cached.receivedAt <= FRESH_CACHE_MS) {
+        if (!fresh || listing.prefix.length > fresh.listing.prefix.length) fresh = cached;
+      } else if (!stale || cached.receivedAt > stale.receivedAt) {
+        stale = cached;
+      }
     }
-    return best;
+    return fresh ?? stale;
   }
 
   private storeListing(route: string, listing: PathDirectoryListing): void {

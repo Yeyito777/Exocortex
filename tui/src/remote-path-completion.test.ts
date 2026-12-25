@@ -252,6 +252,53 @@ describe("remote prompt path completion", () => {
     expect(requests).toHaveLength(beforeRehydrate);
   });
 
+  test("a refreshed directory supersedes stale results for a narrower prefix", () => {
+    let time = 0;
+    const { state, controller, requests } = setup(() => time);
+    prompt(state, "~/pro");
+    controller.observePrompt(state);
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "pro", entries: [{ name: "project-old", type: "file" }],
+    }]);
+
+    time += 20_000;
+    prompt(state, "~/");
+    controller.observePrompt(state);
+    response(controller, state, "req-2", [{
+      directory: "~/", prefix: "", entries: [{ name: "project-new", type: "file" }],
+    }]);
+    prompt(state, "~/pro");
+    handlePromptKey(state, { type: "tab" }, controller);
+    expect(state.inputBuffer).toBe("~/project-new");
+    expect(requests).toHaveLength(2);
+
+    // Expiring the refresh must not resurrect the older result.
+    time += 20_000;
+    prompt(state, "~/pro");
+    handlePromptKey(state, { type: "tab" }, controller);
+    expect(state.inputBuffer).toBe("~/project-new");
+    expect(requests).toHaveLength(3);
+  });
+
+  test("a newer truncated directory cannot replace targeted results for a narrower prefix", () => {
+    let time = 0;
+    const { state, controller } = setup(() => time);
+    prompt(state, "~/pro");
+    controller.observePrompt(state);
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "pro", entries: [{ name: "project", type: "file" }],
+    }]);
+    time++;
+    prompt(state, "~/");
+    controller.observePrompt(state);
+    response(controller, state, "req-2", [{
+      directory: "~/", prefix: "", truncated: true, entries: [{ name: "another", type: "file" }],
+    }]);
+    prompt(state, "~/pro");
+    handlePromptKey(state, { type: "tab" }, controller);
+    expect(state.inputBuffer).toBe("~/project");
+  });
+
   test("completes optimistically from stale cache while refreshing it", () => {
     let time = 1_000;
     const { state, controller, requests } = setup(() => time);
