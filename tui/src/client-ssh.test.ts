@@ -353,6 +353,44 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test("closing the previous SSH route preserves the next probe's streamed conversation", async () => {
+    const first = respondingProbe();
+    const other = respondingProbe();
+    const back = new FakeProcess();
+    const processes = [first, other, back];
+    const loaded: Extract<HistoryResponse, { type: "conversation_loaded" }>[] = [];
+    const client = new DaemonClient(event => {
+      if (event.type === "conversation_loaded") loaded.push(event);
+    }, "/tmp/local.sock", false, { spawnSshProcess: () => processes.shift()! });
+    const open = (reqId: string, pendingAI: object) => JSON.stringify({
+      type: "conversation_loaded", reqId, convId: "chat", entries: [], historyRev: "e.1", copySeq: 1,
+      pendingAI: { metadata: null, ...pendingAI },
+    }) + "\n";
+    try {
+      client.ssh("connect", "streaming");
+      await waitFor(() => client.remoteAlias === "streaming");
+      (await client.connect()).releaseBootstrapEvents?.();
+      first.stdout.write(open(client.loadConversation("chat"), { blocks: [{ type: "thinking", text: "Plan" }] }));
+      await waitFor(() => loaded.length === 1);
+      first.emit("close", 255, null);
+      client.ssh("connect", "other");
+      await waitFor(() => client.remoteAlias === "other");
+      (await client.connect()).releaseBootstrapEvents?.();
+
+      client.setSshProbeRequests(() => [client.conversationLoadCommand("chat")]);
+      client.ssh("connect", "streaming");
+      const [, load, ping] = back.input.trim().split("\n").map(line => JSON.parse(line));
+      expect(load.liveBase).toBeDefined();
+      back.stdout.write(open(load.reqId, { blocks: [], blocksBase: { keep: 0, extend: "ning" } })
+        + JSON.stringify({ type: "pong", reqId: ping.reqId }) + "\n");
+      await waitFor(() => client.remoteAlias === "streaming" && other.killed);
+      (await client.connect()).releaseBootstrapEvents?.();
+      expect(loaded[1]?.pendingAI?.blocks).toEqual([{ type: "thinking", text: "Planning" }]);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("an incremental bootstrap shows its first page, then the whole list rebuilt with the rest", async () => {
     const summary = (id: string) => ({ id, title: id, pinned: false, sortOrder: Number(id.slice(1)), folderId: null });
     const child = respondingProbe();
@@ -832,6 +870,52 @@ describe("DaemonClient SSH routing", () => {
       switched: true,
     });
     await waitFor(() => spawned[0].killed);
+  });
+
+  test("old SSH frames arriving during a switch are discarded before delivery", async () => {
+    const first = respondingProbe();
+    // Delay close until the last old frame has drained.
+    first.kill = () => true;
+    const second = respondingProbe();
+    const processes = [first, second];
+    const deleted: string[] = [];
+    const client = new DaemonClient(event => {
+      if (event.type === "conversation_deleted") deleted.push(event.convId);
+    }, "/tmp/local.sock", false, { spawnSshProcess: () => processes.shift()! });
+    try {
+      client.ssh("connect", "old");
+      await waitFor(() => client.remoteAlias === "old");
+      (await client.connect()).releaseBootstrapEvents?.();
+      client.ssh("connect", "new");
+      await waitFor(() => client.remoteAlias === "new");
+      first.stdout.write('{"type":"conversation_deleted","convId":"chat"}\n');
+      first.emit("close", 0, null);
+      (await client.connect()).releaseBootstrapEvents?.();
+      expect(deleted).toEqual([]);
+    } finally {
+      client.disconnect();
+    }
+  });
+
+  test("a subscription issued on switched status waits for the new route", async () => {
+    const first = respondingProbe();
+    const second = respondingProbe();
+    const processes = [first, second];
+    const client = new DaemonClient(event => {
+      if (event.type === "ssh_status" && event.switched && event.alias === "new") client.subscribe("chat");
+    }, "/tmp/local.sock", false, { spawnSshProcess: () => processes.shift()! });
+    try {
+      client.ssh("connect", "old");
+      await waitFor(() => client.remoteAlias === "old");
+      (await client.connect()).releaseBootstrapEvents?.();
+      client.ssh("connect", "new");
+      await waitFor(() => client.remoteAlias === "new");
+      (await client.connect()).releaseBootstrapEvents?.();
+      expect(first.input.includes('"type":"subscribe"')).toBe(false);
+      expect(second.input.match(/"type":"subscribe"/g)).toHaveLength(1);
+    } finally {
+      client.disconnect();
+    }
   });
 
   test("never replays commands queued for the previous endpoint after /ssh switches routes", async () => {

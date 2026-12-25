@@ -158,6 +158,8 @@ export class DaemonClient {
   private readonly viewCaches = new Map<string, ViewCache>();
   private handler: EventHandler;
   private _connected = false;
+  /** Belongs to the live transport, even when a probe has already selected the next route. */
+  private connectedViewCache: ViewCache | null = null;
   private socketPath: string;
   private onDisconnect: ((shutdownMode: DaemonShutdownMode | null) => void) | null = null;
   private announcedShutdownMode: DaemonShutdownMode | null = null;
@@ -324,7 +326,8 @@ export class DaemonClient {
         resolved = true;
         const sidebarView = this.sidebarViewHint?.(null);
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, localTerminal: true, ...(sidebarView ? { sidebarView } : {}), ...this.scratchpadHashesField() });
-        this.localViewCache.connected(command => this.writeCommand(command));
+        this.connectedViewCache = this.localViewCache;
+        this.connectedViewCache.connected(command => this.writeCommand(command));
         // Report the queue state atomically with the flush. Input can enqueue a
         // command while the socket attempt is still in flight, so a pre-connect
         // queue snapshot would already be stale here.
@@ -332,7 +335,7 @@ export class DaemonClient {
         resolve({ replayedCommands });
       });
       socket.on("data", (data) => {
-        if (this.socket === socket) this.onData(data);
+        if (this.socket === socket && this._connected) this.onData(data);
       });
       socket.on("close", () => {
         this.handleSocketClose(socket, resolved);
@@ -530,7 +533,7 @@ export class DaemonClient {
         active.stderr = appendSshStderr(active.stderr, chunk);
       });
       process.stdout.on("data", chunk => {
-        if (!active.finished && this.socket === transport) this.onData(chunk);
+        if (!active.finished && this.socket === transport && this._connected) this.onData(chunk);
       });
       // Adding a data listener normally resumes a Readable. Keep an adopted
       // probe paused until the reconnect continuation explicitly clears
@@ -542,7 +545,7 @@ export class DaemonClient {
       const releaseBootstrapEvents = () => {
         if (bootstrapEventsReleased) return;
         bootstrapEventsReleased = true;
-        if (active.finished || this.socket !== transport) return;
+        if (active.finished || this.socket !== transport || !this._connected) return;
         if (probed.bufferedStdout) this.onData(probed.bufferedStdout);
         process.stdout.resume();
       };
@@ -559,7 +562,8 @@ export class DaemonClient {
         this.loggedProbeFailure = null;
         this.handler(this.connectedRouteStatus(false, true));
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, clientHost: this.clientHostInfo() });
-        this.viewCacheFor(alias).connected(command => this.writeCommand(command));
+        this.connectedViewCache = this.viewCacheFor(alias);
+        this.connectedViewCache.connected(command => this.writeCommand(command));
         const replayedCommands = this.flushPendingCommands();
         resolve({
           replayedCommands,
@@ -583,22 +587,25 @@ export class DaemonClient {
     this.onDisconnect = handler;
   }
 
+  private retireConnection(): void {
+    this._connected = false;
+    this.connectedViewCache?.disconnected();
+    this.connectedViewCache = null;
+  }
+
   private handleSocketClose(socket: ClientTransport, connected: boolean): void {
     const wasCurrentSocket = this.socket === socket;
     const shutdownMode = wasCurrentSocket ? this.announcedShutdownMode : null;
     if (wasCurrentSocket) {
-      if (!this.sshAlias) this.localViewCache.disconnected();
+      this.retireConnection();
       this.clientExecutor.cancelAll();
       this.clearUpdateRequests();
       // A preview request dies with its daemon; fail it now so it is asked again after reconnecting.
       for (const callbacks of this.imageCallbacks.values()) callbacks.reject(new Error("image request interrupted: daemon disconnected"));
       this.imageCallbacks.clear();
-      this._connected = false;
       this.socket = null;
       if (this.activeSshConnection?.transport === socket) {
         this.activeSshConnection = null;
-        // Not the local socket a route switch closes: its probe's open is still on the way.
-        if (this.sshAlias) this.viewCaches.get(this.sshAlias)?.disconnected();
         this.sidebarCache.save();
       }
       this.buffer = "";
@@ -620,7 +627,7 @@ export class DaemonClient {
     this.socket?.destroy();
     this.socket = null;
     this.activeSshConnection = null;
-    this._connected = false;
+    this.retireConnection();
     this.buffer = "";
     this.decoder = new StringDecoder("utf8");
     this.announcedShutdownMode = null;
@@ -939,7 +946,7 @@ export class DaemonClient {
     }
     this.cancelSshProbe = null;
     this.sshSwitchingTo = null;
-    this.discardOldEndpointCommands();
+    this.leaveEndpoint();
     this.sshAlias = alias;
     this.historyCache.clear();
     log("info", `ssh transport: selected remote daemon via ${alias}`);
@@ -964,7 +971,7 @@ export class DaemonClient {
     }
 
     const previous = this.sshAlias;
-    this.discardOldEndpointCommands();
+    this.leaveEndpoint();
     this.sshAlias = null;
     this.historyCache.clear();
     this.discardPendingSshConnection();
@@ -999,7 +1006,10 @@ export class DaemonClient {
    * The switched status that follows makes main.ts reset the optimistic UI
    * these commands created. Commands issued after that target the new route.
    */
-  private discardOldEndpointCommands(): void {
+  private leaveEndpoint(): void {
+    // Keep the socket for its close callback, but stop accepting its frames
+    // and queue any new commands before announcing the switch.
+    this.retireConnection();
     const dropped = this.pendingCommands.length + this.unresolvedQueueCommands.size
       + this.unresolvedUnwindCommands.size + this.unresolvedSendCommands.size + this.btwMutationReplay.size;
     this.pendingCommands = [];
