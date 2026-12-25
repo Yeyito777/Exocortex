@@ -351,6 +351,9 @@ async function runTurn(
   let retries = 0;
 
   const route = (method: string, params: Json): void => {
+    // Stop host work immediately on exit. Transcript notifications still
+    // wait for any pending queue commit so they stay in order.
+    if (method === "exocortex/serverExited") hostLifetime.abort();
     if (backlog) {
       backlog.push({ method, params });
       return;
@@ -453,7 +456,7 @@ async function runTurn(
     if (!execute) return fail("No Exocortex turn is running to execute this tool.");
     try {
       const [result] = await execute([{ id: callId, name, input: args }], hostSignal);
-      if (state.done) return inactiveTool;
+      if (state.done || hostLifetime.signal.aborted) return inactiveTool;
       if (!result) return fail(`${name} returned no result.`);
       if (result.attachments?.length) rememberHostToolAttachments(callId, result.attachments);
       state.hostResults.set(callId, { name, input: args, output: result.output, isError: result.isError });
@@ -461,7 +464,7 @@ async function runTurn(
       if (result.image) contentItems.push({ type: "inputImage", imageUrl: `data:${result.image.mediaType};base64,${result.image.base64}` });
       return { success: !result.isError, contentItems };
     } catch (error) {
-      if (state.done) return inactiveTool;
+      if (state.done || hostLifetime.signal.aborted) return inactiveTool;
       const text = signal?.aborted ? "Interrupted before this tool call finished." : `${name} failed: ${error instanceof Error ? error.message : String(error)}`;
       state.hostResults.set(callId, { name, input: args, output: text, isError: true });
       return fail(text);
@@ -510,14 +513,23 @@ async function runTurn(
   const inactiveTool = { success: false, contentItems: [{ type: "inputText", text: "This Codex turn is no longer active." }] };
   async function onToolCall(params: Json): Promise<Json> {
     if (!turnId) return new Promise(resolve => beforeStart.push({ method: "item/tool/call", params, reply: resolve }));
-    if (signal?.aborted || state.done || (typeof params.turnId === "string" && params.turnId !== turnId)) return inactiveTool;
+    if (hostSignal.aborted || state.done || (typeof params.turnId === "string" && params.turnId !== turnId)) return inactiveTool;
     // The host call can arrive before its item. Write steers before the
     // tool reply lets Codex begin its next request.
     const id = String(params.callId ?? "");
     hostCalls.add(id);
     try {
       steerPending();
-      return await callHostTool(params);
+      const reply = await callHostTool(params);
+      const host = state.hostResults.get(id);
+      if (host && !state.toolNames.has(id)) {
+        // The RPC finished before either tool item. Record its pair before
+        // replying, so subsequent assistant output stays in the next round.
+        const item = { type: "dynamicToolCall", id, tool: host.name, arguments: host.input };
+        route("item/started", { item });
+        route("item/completed", { item });
+      }
+      return reply;
     } finally {
       hostCalls.delete(id);
     }

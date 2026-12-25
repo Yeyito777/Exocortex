@@ -438,6 +438,9 @@ function handleItemStarted(state: CodexStreamState, item: Json): void {
     state.callbacks.onActivity?.();
     return;
   }
+  // A late start must not mark a tool already closed by its RPC as
+  // backgrounded and create a second result on item/completed.
+  if (item.type === "dynamicToolCall" && state.toolNames.has(id)) return;
   noteRequestOutput(state);
   if (item.type === "commandExecution" && item.source === "unifiedExecStartup") state.yieldableTools.set(id, "command");
   if (item.type === "dynamicToolCall") state.yieldableTools.set(id, "host");

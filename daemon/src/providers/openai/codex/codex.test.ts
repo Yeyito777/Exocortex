@@ -56,9 +56,10 @@ function useFakeServer(scenario = "tools", afterRestart = scenario): void {
 }
 
 type Notifications = [method: string, params: Record<string, unknown>][];
+type ScriptedTurn = Notifications | ((listener: CodexThreadListener) => Promise<void>);
 
-/** An in-process app-server whose turns send these notifications, one list per turn. Returns the requests it gets. */
-function useScriptedServer(...turns: Notifications[]): { method: string; params: Record<string, unknown> }[] {
+/** An in-process app-server with one notification list or script per turn. Returns the requests it gets. */
+function useScriptedServer(...turns: ScriptedTurn[]): { method: string; params: Record<string, unknown> }[] {
   const received: { method: string; params: Record<string, unknown> }[] = [];
   let listener: CodexThreadListener | null = null;
   setCodexServerFactoryForTest(() => ({
@@ -73,7 +74,9 @@ function useScriptedServer(...turns: Notifications[]): { method: string; params:
       if (method === "thread/start") return { thread: { id: "t1" } };
       if (method !== "turn/start") return {};
       queueMicrotask(() => {
-        for (const [name, params] of turns.shift() ?? []) {
+        const frames = turns.shift() ?? [];
+        if (typeof frames === "function") return void frames(listener!);
+        for (const [name, params] of frames) {
           const frame = name === "exocortex/serverExited" ? params : { threadId: "t1", turnId: "turn-1", ...params };
           if (name === "item/tool/call") void listener?.onToolCall(frame);
           else listener?.onNotification(name, frame);
@@ -957,6 +960,60 @@ describe("Codex turns on the app-server", () => {
     });
   }
 
+  test("exit aborts a host tool even while committing a taken steer", async () => {
+    const releaseTool = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const committing = Promise.withResolvers<void>();
+    const releaseCommit = Promise.withResolvers<void>();
+    const observations = Promise.withResolvers<{ aborted: boolean; accepted: boolean }>();
+    useScriptedServer(async listener => {
+      const pending = listener.onToolCall({ turnId: "turn-1", callId: "held", tool: "chrono", arguments: {} });
+      const signal = await started.promise;
+      listener.onNotification("item/started", { item: { type: "userMessage", clientId: "q" } });
+      await committing.promise;
+      listener.onNotification("exocortex/serverExited", { code: 1 });
+      const aborted = signal?.aborted === true;
+      releaseTool.resolve();
+      const reply = await pending;
+      observations.resolve({ aborted, accepted: reply.success === true });
+      releaseCommit.resolve();
+    });
+    const rounds: ProviderRound[] = [];
+    const turn = runCodexTurn("conv-held", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds, {
+      onQueuedInput: async () => { committing.resolve(); await releaseCommit.promise; return []; },
+    }), {
+      tools: toolDefs, workingDirectory: cwd,
+      queuedInput: { pending: () => [{ id: "q", text: "report", timing: "next-turn" }], subscribe: () => () => {} },
+      toolExecutor: async (calls, signal) => { started.resolve(signal); await releaseTool.promise; return executor(calls, signal); },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    await expect(turn).rejects.toThrow("app-server exited mid-turn");
+    expect(await observations.promise).toEqual({ aborted: true, accepted: false });
+    expect(rounds).toHaveLength(0);
+  });
+
+  for (const lateItem of [false, true]) {
+    test(`a completed host RPC precedes the final answer even without timely tool items (late=${lateItem})`, async () => {
+      const rounds: ProviderRound[] = [];
+      useScriptedServer(async listener => {
+        const item = { type: "dynamicToolCall", id: "rpc", tool: "chrono", arguments: { action: "list" } };
+        await listener.onToolCall({ turnId: "turn-1", callId: item.id, tool: item.tool, arguments: item.arguments });
+        listener.onNotification("item/completed", { item: { type: "agentMessage", id: "m", text: "Finished" } });
+        if (lateItem) {
+          listener.onNotification("item/started", { item });
+          listener.onNotification("item/completed", { item });
+        }
+        listener.onNotification("turn/completed", { turn: { id: "turn-1", status: "completed" } });
+      });
+      const result = await runCodexTurn("conv-finish", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), {
+        tools: toolDefs, workingDirectory: cwd, toolExecutor: executor,
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      expect(result.text).toBe("Finished");
+      expect(result.transcriptMessages?.[0].content).toEqual([{ type: "text", text: "Finished" }]);
+      expect([...rounds.flatMap(round => round.blocks), ...result.blocks].map(block => block.type)).toEqual(["tool_call", "tool_result", "text"]);
+      expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "rpc", content: "ran chrono" }]);
+    });
+  }
+
   test("an app-server exit before the tool item keeps the completed host RPC", async () => {
     useFakeServer("exit-before-item");
     const rounds: ProviderRound[] = [];
@@ -1120,16 +1177,9 @@ describe("Codex turns on the app-server", () => {
     useFakeServer("hang");
     const rounds: ProviderRound[] = [];
     const controller = new AbortController();
-    const turn = runCodexTurn("conv-4", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds), {
+    const turn = runCodexTurn("conv-4", [{ role: "user", content: "go" }], "gpt-6.2-astra", turnCallbacks(rounds, { onToolCall: () => controller.abort() }), {
       tools: toolDefs, workingDirectory: cwd, toolExecutor: executor, signal: controller.signal,
     }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
-    const deadline = Date.now() + 3000;
-    while (!requests().some(r => r.method === "turn/start")) {
-      if (Date.now() > deadline) throw new Error("turn never started");
-      await Bun.sleep(5);
-    }
-    await Bun.sleep(30);
-    controller.abort();
     await expect(turn).rejects.toThrow();
     const methods = requests().map(r => r.method);
     expect(methods).toContain("turn/interrupt");

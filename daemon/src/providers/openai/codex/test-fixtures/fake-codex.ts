@@ -120,7 +120,7 @@ async function runTurn(threadId: string, turnId: string, input: Json[]): Promise
   if (scenario === "background-steer") Object.assign(command, { source: "unifiedExecStartup", processId: "123" });
   item("item/started", threadId, turnId, command);
   if (scenario === "hang") {
-    await waitFor("turn/interrupt");
+    await Promise.all([waitFor("turn/interrupt"), waitFor("thread/backgroundTerminals/clean")]);
     item("item/completed", threadId, turnId, { ...command, status: "failed", aggregatedOutput: "partial\n" });
     notify("turn/completed", { threadId, turn: { id: turnId, status: "interrupted", error: null } });
     return;
