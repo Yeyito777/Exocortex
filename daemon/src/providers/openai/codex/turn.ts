@@ -526,10 +526,13 @@ async function runTurn(
 
   let cancelled = false;
   let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+  const interrupt = (id: string): void => {
+    void server.request("turn/interrupt", { threadId, turnId: id }).catch(() => {});
+  };
   const onAbort = (): void => {
     cancelled = true;
     state.cancelling = true;
-    if (turnId) void server.request("turn/interrupt", { threadId, turnId }).catch(() => {});
+    if (turnId) interrupt(turnId);
     // As Exocortex's own tools do, an interrupted turn stops what it started (Codex leaves yielded commands running).
     void server.request("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
     cancelTimer ??= setTimeout(() => settle({ status: "interrupted", error: null }), watch.cancelGraceMs);
@@ -565,16 +568,29 @@ async function runTurn(
     const effort = codexEffort(options.effort, model);
     if (effort) params.effort = effort;
     if (tier.wire) params.serviceTierForTurn = tier.wire;
-    const started = await server.request<Json>("turn/start", params);
+    const start = server.request<Json>("turn/start", params);
+    // Before the start reply, all wire notifications are buffered. Only
+    // cancellation can settle completed here. Respect its grace deadline
+    // even if Codex is waiting for one of our buffered host tool replies.
+    const started = await Promise.race([start, completed.then(() => null)]);
+    if (!started) {
+      // The start may still succeed after we release those requests in
+      // finally. Interrupt only its own id, never a newer turn on the thread.
+      void start.then(reply => {
+        const id = (reply.turn as Json | undefined)?.id;
+        if (typeof id === "string" && id) interrupt(id);
+      }, () => {});
+      throw createAbortError();
+    }
     const id = (started.turn as Json | undefined)?.id;
     if (typeof id !== "string" || !id) throw new Error("Codex started no turn.");
     turnId = id;
+    if (cancelled) interrupt(turnId);
     for (const event of beforeStart) {
       if (event.reply) event.reply(onToolCall(event.params));
       else onNotification(event.method, event.params);
     }
     beforeStart.length = 0;
-    if (cancelled) onAbort();
     steerPending();
     const outcome = await completed;
     if (cancelled || signal?.aborted) throw createAbortError();

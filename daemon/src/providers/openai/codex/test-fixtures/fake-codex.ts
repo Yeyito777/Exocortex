@@ -12,6 +12,7 @@
  * - exit-after-reply: exit after receiving a yielded tool result, before item/completed;
  * - exit-during-call: exit while the yielded tool is still running;
  * - mixed-steer: wait for an immediate steer before starting the command;
+ * - blocked-start: hold turn/start until the client answers an early tool request;
  * - early-tool: a whole command before the turn id arrives;
  * - rejected-steer: reject the immediate steer and end without any tools;
  * - hang: a command that runs until turn/interrupt;
@@ -204,6 +205,12 @@ async function handle(message: Json): Promise<void> {
       return reply({});
     case "turn/start": {
       const turnId = `turn-${nextId++}`;
+      if (scenario === "blocked-start" && turnId === "turn-1000") {
+        const threadId = String(params.threadId);
+        notify("turn/started", { threadId, turn: { id: "previous" } });
+        await request("item/tool/call", { threadId, turnId, callId: "early", tool: "chrono", arguments: {} });
+        return reply({ turn: { id: turnId, status: "inProgress" } });
+      }
       if (scenario === "early-tool") {
         const threadId = String(params.threadId);
         const command = { type: "commandExecution", id: "early", command: "true" };

@@ -22,7 +22,7 @@ import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape,
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
-import { codexEffort, codexServiceTier, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
+import { codexEffort, codexServiceTier, codexTurnRunning, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
 const FIXTURES = join(import.meta.dir, "test-fixtures");
 let dir: string;
@@ -1076,6 +1076,45 @@ describe("Codex turns on the app-server", () => {
     expect(rounds[0].messages[1].content).toMatchObject([{ content: "hi\n[Command continues in the background.]" }]);
     expect(rounds[1].messages[1].content).toMatchObject([{ tool_use_id: "c1-completion", content: "hi\n" }]);
   }, 5000);
+
+  test("offline cancellation releases a blocked turn/start and interrupts the late reply by id", async () => {
+    useFakeServer("blocked-start");
+    setCodexTurnWatchForTest({ isOnline: () => false, tickMs: 5, silentMs: 0, cancelGraceMs: 20 });
+    const controller = new AbortController();
+    let executions = 0;
+    const turn = runCodexTurn("conv-blocked", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+      onActivity: () => { if (requests().some(r => r.method === "turn/start")) controller.abort(); },
+    }), {
+      signal: controller.signal, workingDirectory: cwd, tools: toolDefs,
+      toolExecutor: async () => { executions++; return []; },
+    }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    await expect(turn).rejects.toMatchObject({ name: "AbortError" });
+    expect(codexTurnRunning("conv-blocked")).toBe(false);
+    const deadline = Date.now() + 1000;
+    while (!requests().some(r => r.method === "turn/interrupt")) {
+      if (Date.now() > deadline) throw new Error("late turn was never interrupted");
+      await Bun.sleep(5);
+    }
+    const sent = requests();
+    expect(executions).toBe(0);
+    expect(sent.filter(r => r.method === "turn/start")).toHaveLength(1);
+    expect(sent.filter(r => r.method === "turn/interrupt").map(r => r.params)).toEqual([{ threadId: "thread-1", turnId: "turn-1000" }]);
+    expect(sent.filter(r => r.method === "thread/backgroundTerminals/clean")).toHaveLength(1);
+  }, 2500);
+
+  test("cancelling during early notifications sends a single interrupt and cleanup", async () => {
+    const controller = new AbortController();
+    const sent = useScriptedServer([
+      ["item/agentMessage/delta", { itemId: "m1", delta: "working" }],
+      ["turn/completed", { turn: { id: "turn-1", status: "interrupted" } }],
+    ]);
+    await expect(runCodexTurn("conv-cancel", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+      onText: () => controller.abort(),
+    }), { signal: controller.signal, workingDirectory: cwd, tools: toolDefs },
+    { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toMatchObject({ name: "AbortError" });
+    expect(sent.filter(r => r.method === "turn/interrupt")).toHaveLength(1);
+    expect(sent.filter(r => r.method === "thread/backgroundTerminals/clean")).toHaveLength(1);
+  });
 
   test("aborting interrupts the turn, stops its commands and keeps what it did", async () => {
     useFakeServer("hang");
