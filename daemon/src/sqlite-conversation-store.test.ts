@@ -846,6 +846,27 @@ describe("SQLite maintenance", () => {
     store.close();
   });
 
+  test("restore includes committed messages still in the source WAL", () => {
+    const { root, path } = pathFor("restore-wal");
+    const source = new SqliteConversationStore({ path });
+    const admin = new SqliteConversationStore({ inMemory: true });
+    try {
+      savedFixture(source, "checkpointed");
+      source.checkpoint("TRUNCATE");
+      savedFixture(source, "recent");
+      expect(statSync(`${path}-wal`).size).toBeGreaterThan(0);
+      const restored = admin.restoreToNewFile(path, join(root, "restored.sqlite3"));
+      const snapshot = new SqliteConversationStore({ path: restored, readonly: true });
+      try {
+        expect(snapshot.load("checkpointed")?.messages).toHaveLength(2);
+        expect(snapshot.load("recent")?.messages.map(message => message.content)).toEqual(["keep", "answer"]);
+      } finally { snapshot.close(); }
+    } finally {
+      admin.close();
+      source.close();
+    }
+  });
+
   test("backs up, checks, restores to a new file, and exports normalized JSON", () => {
     const { root, path } = pathFor("maintenance");
     const store = new SqliteConversationStore({ path });

@@ -1514,21 +1514,21 @@ export class SqliteConversationStore implements ConversationRepository {
     const dest = resolve(destination);
     if (dest === this.path) throw new Error("Restore refuses to overwrite the active database");
     if (existsSync(dest)) throw new Error(`Restore destination already exists: ${dest}`);
+    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+    const tmp = `${dest}.${randomUUID()}.tmp`;
     const sourceDb = new Database(src, { readonly: true });
     try {
       const result = sourceDb.query<Record<string, string>, []>("PRAGMA quick_check").all().flatMap((row) => Object.values(row));
       if (result.length !== 1 || result[0] !== "ok") throw new Error(`Restore source integrity check failed: ${result.join(", ")}`);
-    } finally {
-      sourceDb.close();
-    }
-    mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
-    const tmp = `${dest}.${randomUUID()}.tmp`;
-    try {
-      copyFileSync(src, tmp);
+      // A WAL snapshot can have commits outside the main file that quick_check saw.
+      const mode = sourceDb.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get();
+      if (mode?.journal_mode === "wal") sourceDb.query("VACUUM INTO ?").run(tmp);
+      else copyFileSync(src, tmp);
       renameSync(tmp, dest);
       try { chmodSync(dest, 0o600); } catch { /* best effort */ }
       return dest;
     } finally {
+      sourceDb.close();
       rmSync(tmp, { force: true });
     }
   }
