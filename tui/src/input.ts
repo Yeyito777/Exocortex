@@ -189,6 +189,13 @@ function isPrivateUseCodepoint(cp: number): boolean {
   return cp >= 0xE000 && cp <= 0xF8FF;
 }
 
+// Kitty reports 1 + a bit mask, including Caps Lock (64) and Num Lock
+// (128). Locks can affect associated text, but don't change key bindings.
+function keyModifiers(field: string | undefined): number {
+  const value = parseInt(field || "1", 10);
+  return value >= 1 && value <= 256 ? ((value - 1) & ~(64 | 128)) + 1 : value;
+}
+
 function parseCsiU(params: string): KeyEvent | null {
   const legacyType = CSI_U_MAP[params];
   if (legacyType) return { type: legacyType };
@@ -198,7 +205,7 @@ function parseCsiU(params: string): KeyEvent | null {
   if (!Number.isFinite(keyCode)) return null;
 
   const modifierParts = (fields[1] ?? "1").split(":");
-  const modifiers = parseInt(modifierParts[0] || "1", 10);
+  const modifiers = keyModifiers(modifierParts[0]);
   if (!Number.isFinite(modifiers)) return null;
   const event = KITTY_EVENT_TYPES[modifierParts[1] ?? "1"] ?? "press";
 
@@ -228,7 +235,7 @@ function parseCsiKey(params: string, final: string): KeyEvent | null {
   const match = /^(\d*)(?:;(\d*)(?::(\d+))?)?$/.exec(params);
   if (!match) return null;
   const number = match[1] ? parseInt(match[1], 10) : 1;
-  const modifiers = match[2] ? parseInt(match[2], 10) : 1;
+  const modifiers = keyModifiers(match[2]);
   const event = match[3] === undefined ? undefined : KITTY_EVENT_TYPES[match[3]];
   if (match[3] !== undefined && !event) return null;
   const type = csiKeyType(number, modifiers, final);

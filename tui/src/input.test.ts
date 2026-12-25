@@ -11,6 +11,21 @@ describe("kitty keyboard protocol parsing", () => {
     ]);
   });
 
+  test("Num Lock and Caps Lock leave functional keys and shortcuts usable", () => {
+    expect(parseInput("\x1b[13;129u\x1b[127;65:2u\x1b[105;197:3u")).toEqual([
+      { type: "enter", event: "press" },
+      { type: "backspace", event: "repeat" },
+      { type: "ctrl-i", event: "release" },
+    ]);
+    expect(parseInput("\x1b[97;65;65u")).toEqual([{ type: "char", char: "A", event: "press" }]);
+  });
+
+  test("lock bits preserve arrow and Delete events while Ctrl+Left stays unmapped", () => {
+    expect(parseInput("\x1b[1;129:2D\x1b[1;66A\x1b[3;193~\x1b[1;133D")).toEqual([
+      { type: "left", event: "repeat" }, { type: "shift-up" }, { type: "delete" },
+    ]);
+  });
+
   test("keeps legacy CSI u mappings working", () => {
     expect(parseInput("\x1b[13u")).toEqual([{ type: "enter" }]);
   });
