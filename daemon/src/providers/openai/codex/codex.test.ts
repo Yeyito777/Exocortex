@@ -775,6 +775,28 @@ describe("Codex turns on the app-server", () => {
     expect(sent.find(r => r.method === "turn/start")?.params.input).toEqual([{ type: "text", text: "what number?", text_elements: [] }]);
   }, 10_000);
 
+  for (const status of ["completed", "failed", "interrupted"]) {
+    test(`a failed dequeue deferred behind an open tool reaches the caller (${status})`, async () => {
+      const queued: QueuedInput = { id: "q", text: "report", timing: "next-turn" };
+      useScriptedServer([
+        ["turn/started", { turn: { id: "turn-1" } }],
+        ["item/started", { item: { type: "commandExecution", id: "c1", command: "ls" } }],
+        ["item/started", { item: { type: "userMessage", id: "u2", clientId: queued.id } }],
+        ["turn/completed", { turn: { id: "turn-1", status } }],
+      ]);
+      const rounds: ProviderRound[] = [];
+      const turn = runCodexTurn("conv-dequeue", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds, {
+        onQueuedInput: async () => { throw new Error("dequeue failed"); },
+      }), {
+        tools: toolDefs, workingDirectory: cwd,
+        queuedInput: { pending: () => [queued], subscribe: () => () => {} },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      await expect(turn).rejects.toThrow("dequeue failed");
+      expect(rounds).toHaveLength(1);
+      expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "c1", is_error: status !== "completed" }]);
+    });
+  }
+
   test("a next-turn message arriving during a command joins after its results", async () => {
     useFakeServer("steer");
     const queue: QueuedInput[] = [];

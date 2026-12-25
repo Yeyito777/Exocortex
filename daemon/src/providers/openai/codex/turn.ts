@@ -411,7 +411,10 @@ async function runTurn(
       const held = backlog ?? [];
       backlog = null;
       for (const next of held) route(next.method, next.params);
-    }, (error) => {
+    });
+    // Wake a turn still awaiting completion. If it has already settled,
+    // awaiting delivery itself must still surface the failure.
+    delivery.catch((error) => {
       backlog = null;
       fail(error instanceof Error ? error : new Error(String(error)));
     });
@@ -565,20 +568,23 @@ async function runTurn(
     if (cancelled) onAbort();
     steerPending();
     const outcome = await completed;
-    // Close what is still open (committing its round and any message taken during it), then let deliveries land.
-    if (outcome.status === "completed" && !cancelled && !signal?.aborted) closeOpenTools(state, "ended");
-    await delivery;
-    if (cancelled || signal?.aborted) {
-      commitInterruptedTurn(state);
-      throw createAbortError();
+    if (cancelled || signal?.aborted) throw createAbortError();
+    if (outcome.status === "completed") {
+      closeOpenTools(state, "ended");
+      await delivery;
+      if (cancelled || signal?.aborted) throw createAbortError();
+      return finishCodexTurn(state, turnId);
     }
-    if (outcome.status === "completed") return finishCodexTurn(state, turnId);
-    commitInterruptedTurn(state);
     if (outcome.status === "interrupted") throw new Error("Codex interrupted the turn.");
     throw translateCodexError(outcome.error, auth.auth.type);
   } catch (error) {
+    // Closing an interrupted tool can release a deferred dequeue too.
     if (!state.done) commitInterruptedTurn(state);
-    if (cancelled || signal?.aborted) throw createAbortError();
+    try {
+      await delivery;
+    } finally {
+      if (cancelled || signal?.aborted) throw createAbortError();
+    }
     throw error;
   } finally {
     clearInterval(ticker);
