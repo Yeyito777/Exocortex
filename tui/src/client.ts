@@ -1441,14 +1441,22 @@ export class DaemonClient {
   getImage(request: Omit<GetImageCommand, "type" | "reqId">): Promise<ImageDataEvent> {
     const reqId = `image_${++this.nextReqId}_${Date.now()}`;
     return new Promise<ImageDataEvent>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const fail = (error: Error) => {
+        clearTimeout(timer);
         this.imageCallbacks.delete(reqId);
-        reject(new Error("image request timed out"));
-      }, 30_000);
+        // A timeout or failed reconnect can settle a preview before upload.
+        // The preview cache retries it, so discard the abandoned request.
+        if (this.pendingCommands.length) {
+          this.pendingCommands = this.pendingCommands.filter(command =>
+            command.type !== "get_image" || command.reqId !== reqId);
+        }
+        reject(error);
+      };
+      const timer = setTimeout(() => fail(new Error("image request timed out")), 30_000);
       timer.unref?.();
       this.imageCallbacks.set(reqId, {
         resolve: event => { clearTimeout(timer); resolve(event); },
-        reject: error => { clearTimeout(timer); reject(error); },
+        reject: fail,
       });
       this.send({ type: "get_image", reqId, ...request });
     });

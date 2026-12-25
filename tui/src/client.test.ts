@@ -216,6 +216,29 @@ describe("DaemonClient request-scoped events", () => {
 });
 
 describe("DaemonClient commands", () => {
+  test("failed reconnects don't replay abandoned image previews alongside their retry", async () => {
+    const client = new DaemonClient(() => {});
+    const internal = client as any;
+    const writes: Command[] = [];
+    const socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+    const request = { imageId: "a".repeat(64), format: "png" as const, width: 10, height: 10 };
+    client.send({ type: "ping" });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      internal.socket = socket;
+      const preview = client.getImage(request);
+      internal.handleSocketClose(socket, false);
+      await expect(preview).rejects.toThrow("disconnected");
+    }
+    const retry = client.getImage(request);
+    internal.socket = socket;
+    internal._connected = true;
+    internal.flushPendingCommands();
+    expect(writes.map(command => command.type)).toEqual(["ping", "get_image"]);
+    const reqId = (writes[1] as Extract<Command, { type: "get_image" }>).reqId;
+    internal.onData(JSON.stringify({ type: "image_data", reqId, ...request, base64: "AQID" }) + "\n");
+    await expect(retry).resolves.toMatchObject({ reqId, base64: "AQID" });
+  });
+
   test("an image preview in flight fails when its daemon disconnects, so it is asked again", async () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;
