@@ -1,11 +1,12 @@
 # Tests
 
 ```bash
-bun run check                      # everything, ~15 s on whale (12 cores), more when it's busy
+bun run check                      # everything, including all three typechecks
 bun run check --changed            # only what this branch's changes can reach
 bun run check daemon tui           # some steps: typecheck, shared, daemon, tui
 scripts/dev/test-select.ts --explain FILE   # which change picked FILE, and through what
-bun run check --jobs 4             # workers per suite (default: 7/6 of the cores for the daemon, half for the others)
+bun run check --jobs 4             # workers per suite
+EXOCORTEX_TYPECHECK=tsgo bun run check typecheck  # compare with tsgo
 bun run typecheck                  # the three typechecks with tsc
 bun run check --update-timings     # also rewrite test/timings/*.json
 cd daemon && bun test src/foo.test.ts   # one file
@@ -21,15 +22,28 @@ While iterating, run `bun run check --changed`; before merging, run the full
 
 ## What it does
 
-- **Typechecks use tsgo and are incremental.** tsgo is TypeScript's native
-  compiler (`@typescript/native-preview`, pinned in `package.json`). Each
-  `tsconfig.json` sets `incremental`; the check keeps tsgo's build info in
-  `node_modules/.cache/tsgo/` (per checkout), beside tsc's. A warm daemon
-  typecheck takes ~1.7 s (tsc ~6 s), a cold one ~5 s (tsc ~28 s).
-  `bun run typecheck` still runs tsc. If the two ever disagree on a real
-  error, note it here.
+- **Incremental typechecks.** On Bun 1.5 or newer the runner calls
+  `bun check --no-script -i -p <package>`. The flag `--no-script` prevents the
+  package's own check script from calling itself. Bun keeps separate
+  `*.bun-check.tsbuildinfo` files under `node_modules/.cache/tsc/`. On older
+  Bun versions, or with `EXOCORTEX_TYPECHECK=tsgo`, the runner uses the pinned
+  TypeScript native preview in `node_modules/.bin/tsgo` with its own cache,
+  falling back to tsc if absent. A diagnostic or crash fails the check.
+- **Sharing a checkout.** When agents work together, have one run the broad
+  check after their edits. Concurrent `bun run check --changed` calls in the
+  same checkout wait for the active run. A waiter can use its success if
+  the Git refs, tracked and untracked file metadata (contents for snapshots),
+  Bun revision and environment (except launcher identity) match before and
+  after the run.
+  Otherwise it selects again and runs. The coordination file under
+  `node_modules/.cache/exocortex-check/` stores only a digest. A crash
+  releases the SQLite lock. Later invocations always run afresh, as do
+  explicit steps, additional options and the full pre-merge command.
 - **Suites run `bun test --parallel`.** Each test file runs in a fresh global
-  in one of N worker processes. Files start slowest first, ordered by
+  in one of N worker processes. The daemon gets 7/6 of the CPU count and
+  the others half, rounded and with a minimum of two. At a one-minute load
+  above three per CPU, the runner halves these targets. Files start slowest
+  first, ordered by
   `test/timings/<suite>.json` (tracked) and by this checkout's last run
   (`node_modules/.cache/exocortex-check/`). `FIRST_IN_FRESH_WORKER` in check.ts starts
   `tui/src/updatecheck.test.ts` first in a fresh worker: after other files,
@@ -62,9 +76,10 @@ While iterating, run `bun run check --changed`; before merging, run the full
   says why, for package, lock, bunfig or tsconfig files, `test/`, the check
   scripts, a file deleted or renamed in a package, or a package file no code
   names. Files outside the packages that no code names (docs) pick nothing.
-- **Nothing hangs.** Each test has bun's 5 s timeout. Each step runs in its own
-  session; one still running after `--timeout` (default 90 s) is listed with
-  what it was running and killed with all of its processes.
+- **Nothing hangs.** Each test has a 5 s timeout by default. Each step runs in its own
+  session. A step still running after `--timeout` (default 90 s) is listed
+  with its processes and killed along with them. Under load, both default
+  timeouts grow up to sixfold.
 
 ## Writing tests that stay fast
 

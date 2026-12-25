@@ -204,7 +204,7 @@ export function reach(graph: Graph, file: string): Set<string> {
 const RUN_ALL: [RegExp, string][] = [
   [/(^|\/)(package\.json|bun\.lockb?|bunfig\.toml|tsconfig[^/]*\.json)$/, "a package, lock, bunfig or tsconfig file changed"],
   [/^test\/(?!timings\/)/, "the test setup (test/) changed"],
-  [/^scripts\/dev\/(check|test-select)\.ts$/, "check.ts or test-select.ts changed"],
+  [/^scripts\/dev\/(check|check-coordination|test-select)\.ts$/, "check runner or test selector changed"],
 ];
 const NO_TESTS = [/^test\/timings\//];
 

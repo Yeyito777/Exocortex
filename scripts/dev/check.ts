@@ -12,9 +12,8 @@
  * changes since it left origin/main (or REF), uncommitted and untracked files
  * included, can affect; everything when it can't tell (scripts/dev/test-select.ts).
  *
- * - Typechecks use tsgo and are incremental (tsconfig `incremental`, build
- *   info under node_modules/.cache/tsgo), so an unchanged package checks in a
- *   second or two.
+ * - Bun 1.5+ typechecks incrementally. Older runtimes use tsgo or tsc.
+ * - Concurrent default --changed runs coordinate within this checkout.
  * - Each suite runs as `bun test --parallel`: every test file in a fresh global
  *   (per-file test config dir, see test/setup-config.ts), slowest files first
  *   by test/timings/<suite>.json and this checkout's last measured durations
@@ -32,6 +31,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os, { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { checkInputs, coordinateChecks } from "./check-coordination";
 import { select, SUITES, workingChanges, workingTree, type Selection } from "./test-select";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -171,23 +171,25 @@ interface Result { label: string; ok: boolean; ms: number; summary: string; deta
 
 const TSGO = join(ROOT, "node_modules/.bin/tsgo");
 
-/**
- * tsgo, TypeScript's native compiler (@typescript/native-preview, pinned in
- * package.json): ~4x faster than tsc here. Its build info goes beside tsc's,
- * not over it, so `bun run typecheck` (tsc) stays incremental too. Without
- * tsgo installed it falls back to tsc.
- */
+// --no-script is essential: this repo has a "check" script (this one).
+// Each checker keeps separate build info. Never retry a diagnostic with
+// another checker: an error or a crash must fail the check.
 function typecheckCommand(pkg: string): string[] {
+  if (process.env.EXOCORTEX_TYPECHECK !== "tsgo" && Bun.semver.satisfies(Bun.version, ">=1.5.0")) {
+    return [process.execPath, "check", "--no-script", "-i", "-p", pkg];
+  }
   if (!existsSync(TSGO)) return ["bunx", "tsc", "--noEmit", "-p", pkg];
   return [TSGO, "--noEmit", "-p", pkg, "--tsBuildInfoFile", join(ROOT, "node_modules/.cache/tsgo", `${pkg}.tsbuildinfo`)];
 }
 
 async function typecheck(pkg: string, env: NodeJS.ProcessEnv, timeoutMs: number): Promise<Result> {
-  const result = await run(`typecheck ${pkg}`, typecheckCommand(pkg), ROOT, env, timeoutMs);
+  const cmd = typecheckCommand(pkg);
+  const result = await run(`typecheck ${pkg}`, cmd, ROOT, env, timeoutMs);
+  const checker = cmd[0] === TSGO ? "tsgo" : cmd[0] === "bunx" ? "tsc" : "bun check";
   const errors = result.output.match(/error TS\d+/g)?.length ?? 0;
   return {
     label: result.label, ok: result.ok, ms: result.ms,
-    summary: result.ok ? "ok" : errors ? `${errors} error${errors === 1 ? "" : "s"}` : "failed",
+    summary: result.ok ? checker : errors ? `${errors} error${errors === 1 ? "" : "s"}` : "failed",
     details: result.ok ? "" : result.output.trim(),
   };
 }
@@ -418,6 +420,17 @@ delete env.EXOCORTEX_CONFIG_DIR;
 delete env[IN_SCOPE];
 delete env.EXOCORTEX_TEST_CONFIG_READY;
 
+// Only bare --changed invocations can share work. Explicit steps, flags and
+// the pre-merge check always run independently.
+const coordination = process.argv.length === 3 && process.argv[2] === "--changed"
+  ? await coordinateChecks(CACHE, () => checkInputs(ROOT), options.timeoutMs)
+  : undefined;
+if (coordination?.joined) {
+  cleanup();
+  console.log("✓ check passed in the concurrent run (same inputs)");
+  process.exit(0);
+}
+
 const started = performance.now();
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 const report = (result: Result) => {
@@ -459,6 +472,7 @@ try {
 }
 
 const failed = results.filter(result => !result.ok);
+coordination?.finish(failed.length === 0);
 for (const result of failed) {
   console.log(`\n━━ ${result.label}: ${result.summary} ━━\n${result.details}`);
 }

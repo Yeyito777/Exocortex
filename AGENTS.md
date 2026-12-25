@@ -11,6 +11,7 @@
   worktree's `config/secrets` back at the main directory.
 - While iterating, run `bun run check --changed` (only the tests and
   typechecks your changes can reach); before a merge, run `bun run check` at
-  the repo root (all typechecks and test suites in parallel, ~15 s on whale).
+  the repo root (all typechecks and test suites in parallel). When several
+  agents share a checkout, coordinate one broad run after their edits.
   Not three separate `bun test` and typecheck runs. Tests must poll, not sleep, and fail fast; they must pass in parallel
   with every other file. See [docs/testing.md](docs/testing.md).

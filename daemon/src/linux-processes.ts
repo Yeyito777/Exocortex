@@ -7,8 +7,8 @@
  * in the command worker (readLinuxProcesses in commands.ts).
  */
 
-import { readdirSync, readFileSync } from "fs";
-import { join } from "path";
+import { readdirSync, readFileSync, readlinkSync } from "fs";
+import { basename, join } from "path";
 
 /** One process as read from the system. */
 export interface RawProcess {
@@ -51,6 +51,10 @@ const PLAIN_DIRS = new Set(["src", "dist", "bin", "lib", "build", "out", "script
 
 /** "bun relay.ts" from an interpreter's argv; the interpreter's own name without a script. */
 export function interpreterLabel(command: string, argv: readonly string[]): string {
+  if (command === "bun" && argv[1] === "check" && argv.includes("-p")) {
+    const pkg = argv[argv.indexOf("-p") + 1];
+    if (pkg && /^[a-zA-Z0-9_-]+$/.test(pkg)) return `bun check ${pkg}`;
+  }
   let script: string | null = null;
   for (let i = 1; i < argv.length; i++) {
     const arg = argv[i];
@@ -154,6 +158,14 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
           if (!kernel && INTERPRETERS.test(stat.comm)) {
             const argv = (read(join(procDir, name, "cmdline")) ?? "").split("\0");
             label = interpreterLabel(stat.comm, argv);
+            // Parallel workers have no current test file in argv. Each suite
+            // runs from its package directory, even for nested bun tests.
+            if (label === "bun test") {
+              try {
+                const pkg = basename(readlinkSync(join(procDir, name, "cwd")));
+                if (/^[a-zA-Z0-9_.-]+$/.test(pkg)) label += ` ${pkg}`;
+              } catch { /* exited, or another user's process */ }
+            }
           }
           // A shell command a previous daemon started is not in its registry: the
           // conversation is in the command's environment (only that one variable is kept).

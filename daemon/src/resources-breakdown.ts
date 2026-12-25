@@ -14,8 +14,8 @@
  *    environment's three units are one group; other units by a readable name.
  *    Login sessions, init.scope, anonymous systemd-run units (run-…) and the
  *    root fall through.
- * 2. Its ancestry: a descendant of a relay, a shell runner or the daemon
- *    (macOS, and Linux without systemd).
+ * 2. Its ancestry: a descendant of a conversation command, a relay, a
+ *    shell runner or the daemon. Includes checks in anonymous systemd scopes.
  * 3. macOS: the outermost .app bundle in its executable's path.
  * 4. Its name.
  *
@@ -208,6 +208,17 @@ export function resolveOwners(processes: readonly RawProcess[], context: OwnerCo
   const unitOwners = new Map<string, Owner | null>();
   const cgroupConvIds = new Map<string, string>();
   for (const process of processes) if (process.cgroup && process.envConvId) cgroupConvIds.set(process.cgroup, process.envConvId);
+  // systemd-run --scope moves a check and all its workers out of the
+  // command's cgroup. The launcher stays in it, and is still their ancestor.
+  for (const process of processes) {
+    if (!process.cgroup) continue;
+    if (CODEX_SCOPE.test(process.cgroup)) {
+      const convId = process.codexThreadId && context.codexConversation?.(process.codexThreadId);
+      roots.set(process.pid, convId ? conversationOwner(convId, context) : CODEX_OWNER);
+    } else if (process.envConvId && !roots.has(process.pid)) {
+      roots.set(process.pid, conversationOwner(process.envConvId, context));
+    }
+  }
   const ancestryMemo = new Map<number, Owner | null>();
 
   const ancestryOwner = (pid: number): Owner | null => {
@@ -239,8 +250,7 @@ export function resolveOwners(processes: readonly RawProcess[], context: OwnerCo
     }
     if (process.cgroup && CODEX_SCOPE.test(process.cgroup)) {
       // Counted process by process: the scope's CPU counter covers several owners.
-      const convId = process.codexThreadId && context.codexConversation?.(process.codexThreadId);
-      owners.set(process.key, { owner: convId ? conversationOwner(convId, context) : CODEX_OWNER, viaCgroup: null });
+      owners.set(process.key, { owner: roots.get(process.pid)!, viaCgroup: null });
       continue;
     }
     if (process.cgroup) {

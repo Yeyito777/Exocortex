@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -47,6 +47,7 @@ describe("parsing", () => {
   test("interpreters are named by their script; generic script names keep their directory", () => {
     expect(interpreterLabel("bun", ["/usr/bin/bun", "/x/daemon/src/providers/anthropic/relay.ts", "/x/start.json"])).toBe("bun relay.ts");
     expect(interpreterLabel("bun", ["bun", "run", "/x/exocortex/daemon/src/main.ts"])).toBe("bun daemon/main.ts");
+    expect(interpreterLabel("bun", ["bun", "check", "--no-script", "-i", "-p", "daemon"])).toBe("bun check daemon");
     expect(interpreterLabel("python3", ["python3", "-u", "-m", "http.server"])).toBe("python3 http.server");
     expect(interpreterLabel("node", ["node"])).toBe("node");
   });
@@ -100,6 +101,19 @@ describe("owners", () => {
     expect([...owners.values()].map(entry => entry.owner.name)).toEqual(["Codex", "PMV5 manager", "Codex"]);
     // The scope's counter covers several owners, so nobody's CPU comes from it.
     expect([...owners.values()].every(entry => entry.viaCgroup === null)).toBe(true);
+  });
+
+  test("checks in anonymous scopes inherit the launching conversation even when workers are read first", () => {
+    const scope = `${USER}/app.slice/run-p711-i1234.scope`;
+    const owners = resolveOwners([
+      proc(712, { ppid: 711, cgroup: scope, name: "bun test tui" }),
+      proc(711, { ppid: 710, cgroup: scope, name: "bun check.ts" }),
+      proc(710, { ppid: 100, cgroup: `${USER}/app.slice/exocortex-codex-abcd.scope`, codexThreadId: "thread-b" }),
+      proc(720, { ppid: 100, cgroup: `${USER}/app.slice/exocortex-bash-15-old.service`, envConvId: "conv-a" }),
+      proc(721, { ppid: 720, cgroup: `${USER}/app.slice/run-p721-i5678.scope` }),
+    ], context({ codexConversation: id => id === "thread-b" ? "conv-b" : undefined }));
+    expect(owners.get("712:0")?.owner.name).toBe("PMV5 manager");
+    expect(owners.get("721:0")?.owner.name).toBe("Resources breakdown");
   });
 
   test("a conversation without a title shows its id", () => {
@@ -243,6 +257,16 @@ describe("readers", () => {
     reads.length = 0;
     await reader.read(new Set());
     expect(reads.filter(path => /cgroup$|cmdline$|environ$/.test(path))).toEqual([]);
+  });
+
+  test.skipIf(process.platform !== "linux")("parallel Bun workers show their suite directory", async () => {
+    dir = mkdtempSync(join(tmpdir(), "rb-worker-"));
+    mkdirSync(join(dir, "53"));
+    writeFileSync(join(dir, "53/stat"), "53 (bun) S 1 42 42 0 -1 0 0 0 0 0 150 50 0 0 20 0 1 0 777 0 256 0");
+    writeFileSync(join(dir, "53/cmdline"), "bun\0test\0--test-worker\0--isolate\0");
+    symlinkSync("/workspace/tui", join(dir, "53/cwd"));
+    const reading = await createLinuxReader({ procDir: dir }).read(new Set());
+    expect(reading.processes[0]?.name).toBe("bun test tui");
   });
 
   test("macOS: ps once, and again only for interpreters' scripts", async () => {
