@@ -39,6 +39,7 @@ export function isBoxDrawingLine(line: string): boolean {
  * (also inside code spans) and is unescaped in the cell text.
  */
 function splitTableRow(row: string): string[] {
+  if (!row.includes("\\|")) return row.split("|");
   const cells: string[] = [];
   let cell = "";
   for (let i = 0; i < row.length; i++) {
@@ -153,10 +154,12 @@ function seedLongWord(
  * Returns at least one line (empty string for empty content), plus invisible
  * joins used to parse inline markdown across wrapped cell lines.
  */
-function wrapCellContent(text: string, width: number): CellWrapResult {
+function wrapCellContent(text: string, width: number, naturalColumnWidth: number): CellWrapResult {
   if (!text) return { lines: [""], join: [""] };
-  if (width < 1) return { lines: [text], join: [""] };
-  if (termWidth(stripMarkdown(text)) <= width) return { lines: [text], join: [""] };
+  // A column that kept its measured width already fits every cell.
+  if (width < 1 || naturalColumnWidth <= width || termWidth(stripMarkdown(text)) <= width) {
+    return { lines: [text], join: [""] };
+  }
 
   const words = text.split(/\s+/);
   const result: string[] = [];
@@ -278,10 +281,13 @@ export function renderTableBlock(
       const cells = dataRows[i];
       const linked = colWidths.map((w, c) => bgRestore && /\]\(|https?:\/\//i.test(cells[c] || "")
         ? wrapLinkedParagraphs([cells[c]], w, bgRestore) : null);
-      const wrapped = colWidths.map((w, c) => linked[c] ?? wrapCellContent(cells[c] || "", w));
-      const formatted = bgRestore
-        ? wrapped.map((wc, c) => linked[c]?.lines ?? formatMarkdownChunks(wc.lines, wc.join, bgRestore))
-        : wrapped.map(wc => wc.lines);
+      const wrapped = colWidths.map((w, c) => linked[c] ?? wrapCellContent(cells[c] || "", w, naturalWidths[c]));
+      // Links have already been formatted by wrapLinkedParagraphs. Only
+      // emphasis and code markers can change the other cells' styling.
+      const formatted = wrapped.map((wc, c) => bgRestore && !linked[c] && /[*`]/.test(cells[c] ?? "")
+        ? formatMarkdownChunks(wc.lines, wc.join, bgRestore)
+        : wc.lines);
+      const hasLinks = linked.some(Boolean);
       const rowHeight = Math.max(1, ...wrapped.map(wc => wc.lines.length));
 
       for (let ln = 0; ln < rowHeight; ln++) {
@@ -294,7 +300,7 @@ export function renderTableBlock(
           const pad = " ".repeat(Math.max(0, w - visLen));
           for (const span of linked[c]?.links[ln] ?? []) rowLinks.push({ ...span, start: span.start + offset + 1, end: span.end + offset + 1 });
           const part = " " + renderedCellLine + pad + " ";
-          offset += stripAnsi(part).length + 1;
+          if (hasLinks) offset += stripAnsi(part).length + 1;
           return part;
         });
         links[result.length] = rowLinks;
