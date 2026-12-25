@@ -473,7 +473,7 @@ export class DaemonServer {
   /** Send capability-appropriate canonical history without breaking older clients. */
   sendHistoryUpdatedToSubscribers(
     convId: string,
-    legacyEvent: Extract<Event, { type: "history_updated" }>,
+    legacyEvent: Extract<Event, { type: "history_updated" }> | null,
     paginatedEvent: Extract<Event, { type: "history_updated" }>,
   ): void {
     let budgetedEvent: Extract<Event, { type: "history_updated" }> | undefined;
@@ -491,7 +491,8 @@ export class DaemonServer {
         }
         continue;
       }
-      this.sendTo(client, client.capabilities.has("history-pagination") ? paginatedEvent : legacyEvent);
+      const event = client.capabilities.has("history-pagination") ? paginatedEvent : legacyEvent;
+      if (event) this.sendTo(client, event); // Whole histories may already be streaming.
     }
   }
 

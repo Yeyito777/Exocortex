@@ -11,6 +11,7 @@ import { BUFFERED_HISTORY_TURNS, buildHistoryUpdatedEvents, buildStoredHistoryUp
 import { log } from "./log";
 import { pageRequest } from "./page-reads";
 import type { DaemonServer } from "./server";
+import { openWholeDisplay } from "./stored-reads";
 import type { StreamingStopReason } from "./protocol";
 
 /**
@@ -49,6 +50,34 @@ export function broadcastConversationHistoryUpdated(server: DaemonServer, convId
 }
 
 /**
+ * A subscriber that never asked for pages (such as a CLI following a turn)
+ * gets the entire history. Open a worker snapshot per socket so a slow reader
+ * doesn't stall another. Check the subscribers and revisions again before
+ * sending anything, or leave the normal snapshot fallback to send it once.
+ */
+async function streamWholeHistories(server: DaemonServer, id: string): Promise<boolean> {
+  const legacy = () => server.clientList().filter(client => client.subscriptions.has(id) && !client.capabilities.has("history-pagination"));
+  const clients = legacy();
+  const reads = await Promise.all(clients.map(() => openWholeDisplay(id).catch(() => null)));
+  try {
+    const current = legacy();
+    if (!current.length) return true;
+    if (convStore.saving(id) || current.some(client => !clients.includes(client) || client.sendingRead)) return false;
+    const snapshots = reads.map(read => read && convStore.wholeDisplaySnapshot(id, read.head));
+    if (snapshots.some(snapshot => !snapshot)) return false;
+    for (const [i, client] of clients.entries()) {
+      if (!current.includes(client)) continue;
+      const event = buildHistoryUpdatedEvents(snapshots[i]!).legacy;
+      void server.sendRead(client, event, "entries", reads[i]!);
+      reads[i] = null; // The socket owns it now.
+    }
+    return true;
+  } finally {
+    for (const read of reads) read?.close();
+  }
+}
+
+/**
  * The newest turns for everyone who has the conversation open, once its last
  * save is stored. The page reader reads them; a daemon that is stopping reads
  * them here. A turn may be running by then: its live part goes along.
@@ -57,20 +86,23 @@ export async function sendNewestHistory(server: DaemonServer, convId: string, st
   if (!server.hasSubscribers(convId)) return;
   try {
     if (!stopping) await convStore.saved(convId).catch(() => {});
-    const paged = !server.hasLegacyHistorySubscribers(convId);
+    const legacy = server.hasLegacyHistorySubscribers(convId);
+    const streamed = legacy && !stopping && convStore.displayIsStored(convId) && await streamWholeHistories(server, convId);
+    if (streamed && !server.clientList().some(client => client.subscriptions.has(convId) && client.capabilities.has("history-pagination"))) return;
+    const paged = !legacy || streamed;
     const read = paged && !stopping ? await convStore.readPagesAhead({ id: convId, first: pageRequest(BUFFERED_HISTORY_TURNS, undefined) }) : null;
     const page = paged ? convStore.getStoredDisplayPage(convId, BUFFERED_HISTORY_TURNS, undefined, undefined, undefined, read ?? undefined) : null;
     if (page) {
       const pending = convStore.getPendingStreamSnapshot(convId);
       const event = buildStoredHistoryUpdatedEvent(page, pending && { blocks: pending.blocks, metadata: pending.metadata, blockOffset: pending.blockOffset });
-      server.sendHistoryUpdatedToSubscribers(convId, event, event);
+      server.sendHistoryUpdatedToSubscribers(convId, streamed ? null : event, event);
       return;
     }
     // A client from before pages, or a chat the store does not have as memory has it: all of it.
     const snapshot = convStore.getRenderSnapshot(convId, false);
     if (!snapshot) return;
     const events = buildHistoryUpdatedEvents(snapshot);
-    server.sendHistoryUpdatedToSubscribers(convId, events.legacy, events.paginated);
+    server.sendHistoryUpdatedToSubscribers(convId, streamed ? null : events.legacy, events.paginated);
   } catch (error) {
     log("warn", `conversation-events: sending the newest history of ${convId} failed: ${error instanceof Error ? error.message : String(error)}`);
   }

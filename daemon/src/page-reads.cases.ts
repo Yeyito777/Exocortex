@@ -1,4 +1,7 @@
 import { afterAll, afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { DaemonServer, type ConnectedClient } from "./server";
+import { stopStoredReads } from "./stored-reads";
+import { buildHistoryUpdatedEvents } from "./history-pagination";
 import { sendNewestHistory } from "./conversation-events";
 import * as convStore from "./conversations";
 import { createHandler, setHistoryPushDelayForTest } from "./handler";
@@ -351,5 +354,38 @@ test("the history sent when a turn ends waits for its save without holding anyon
   convStore.clearActiveJob(id);
   expect(events).toMatchObject([{ type: "history_updated", pendingAI: { blocks: [{ type: "text", text: "already answering" }] } }]);
   expect(JSON.stringify(events[0])).toContain("the turn's end");
+  expect(readHere.mock.calls.length).toBe(0);
+});
+
+afterAll(() => stopStoredReads());
+
+test("a legacy refresh streams the whole stored display without making paginated subscribers or the daemon read it all", async () => {
+  const server = new DaemonServer("unused", () => {});
+  const subscribe = (name: string, paged: boolean) => {
+    const chunks: Buffer[] = [];
+    const client = {
+      id: name, subscriptions: new Set([id]), capabilities: new Set(paged ? ["history-pagination"] : []),
+      socket: { destroyed: false, write(piece: Uint8Array | string) { chunks.push(Buffer.from(piece)); return true; } },
+    } as unknown as ConnectedClient;
+    (server as any).clients.set(name, client);
+    return {
+      client,
+      events: async () => {
+        await client.sendingRead;
+        return Buffer.concat(chunks).toString().trim().split("\n").map(line => JSON.parse(line));
+      },
+    };
+  };
+  const a = subscribe("legacy-a", false), b = subscribe("legacy-b", false), c = subscribe("paged", true);
+  convStore.conversationCacheInternalsForTest.evictClean();
+  expect(convStore.getCached(id)).toBeUndefined();
+  const expected = buildHistoryUpdatedEvents(convStore.getRenderSnapshot(id, false)!);
+  readHere.mockClear();
+  await sendNewestHistory(server, id);
+  server.sendToSubscribers(id, { type: "streaming_stopped", convId: id });
+  const stopped = { type: "streaming_stopped", convId: id };
+  expect(await a.events()).toEqual([expected.legacy, stopped]);
+  expect(await b.events()).toEqual([expected.legacy, stopped]);
+  expect(await c.events()).toEqual([expected.paginated, stopped]);
   expect(readHere.mock.calls.length).toBe(0);
 });
