@@ -576,13 +576,17 @@ async function executeBashImpl(
           cwd,
           stop: (suppressCompletionNotification) => {
             const tracked = trackedBackgroundProcesses.get(commandPid!);
-            if (tracked && suppressCompletionNotification) {
+            if (!backgroundTaskTracked || tracked?.taskId !== backgroundTaskId()) return false;
+            // The shell may have exited while a descendant still holds the
+            // output pipes. Only the runner can release those pipes on stop.
+            if (!writeRunnerRequest({ type: "stop" }) && !killProcessGroup(commandPid!)) return false;
+            if (suppressCompletionNotification) {
               tracked.suppressCompletionNotification = true;
               if (tracked.recordPath) {
                 try { suppressBackgroundTaskNotification(tracked.recordPath); } catch { /* best effort */ }
               }
             }
-            return killProcessGroup(commandPid!);
+            return true;
           },
         } : undefined,
       );
@@ -595,7 +599,7 @@ async function executeBashImpl(
     }
 
     function writeRunnerRequest(request: object): boolean {
-      if (runner.stdin.destroyed) return false;
+      if (!runner.stdin.writable || runner.stdin.destroyed) return false;
       try {
         runner.stdin.write(jsonLine(request));
         return true;

@@ -1,9 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import type { ChildProcessWithoutNullStreams } from "child_process";
+import { EventEmitter } from "events";
+import { PassThrough } from "stream";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
 import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, setIsolatedBashRunnerPathForTest } from "./bash";
-import { shellRunnerOwners } from "./shell-runner";
+import * as shellRunner from "./shell-runner";
 import type { BackgroundTaskCompletion } from "./types";
 import { backgroundTaskRecordPath, isBackgroundTaskNotificationSuppressed } from "../background-task-state";
 
@@ -52,7 +55,7 @@ describe("bash manual backgrounding", () => {
       await waitUntil(() => settled);
       expect(settled).toBe(true);
       expect(await pending).toMatchObject({ isError: true, failureKind: "infrastructure" });
-      expect(shellRunnerOwners().some(entry => entry.convId === owner)).toBe(false);
+      expect(shellRunner.shellRunnerOwners().some(entry => entry.convId === owner)).toBe(false);
     } finally {
       setIsolatedBashRunnerPathForTest(null);
       held.release();
@@ -196,6 +199,45 @@ describe("bash manual backgrounding", () => {
 });
 
 describe("bash explicit backgrounding", () => {
+  for (const connected of [true, false]) {
+    test.skipIf(isWindows)(connected
+      ? "a managed stop reaches the runner when the shell group is gone but output is held open"
+      : "a failed managed stop keeps the task completion notification", async () => {
+      const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
+      const runner = Object.assign(new EventEmitter(), { stdin, stdout, stderr });
+      const requests: string[] = [];
+      stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString()).type));
+      const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
+      const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
+      const completions: BackgroundTaskCompletion[] = [];
+      let stop: ((suppress: boolean) => boolean) | undefined;
+      let taskId = "";
+      try {
+        const pending = executeBashBackgroundable({ command: "true", background: true }, undefined, undefined, {
+          conversationId: "managed-stop",
+          setBackgroundTaskActive: (id, active, details) => {
+            if (active) { stop = details?.stop; taskId = id; }
+          },
+          onBackgroundTaskComplete: completion => completions.push(completion),
+        });
+        stdout.write('{"type":"started","pid":2147483647}\n');
+        await waitUntil(() => requests.includes("background"));
+        stdout.write('{"type":"backgrounded"}\n');
+        await pending;
+        if (!connected) stdin.destroy();
+        expect(stop!(true)).toBe(connected);
+        expect(requests.includes("stop")).toBe(connected);
+        expect(isBackgroundTaskNotificationSuppressed(backgroundTaskRecordPath(taskId))).toBe(connected);
+        stdout.write('{"type":"close","code":0,"signal":null}\n');
+      } finally {
+        runner.emit("close", 0, null);
+        kill.mockRestore();
+        spawn.mockRestore();
+      }
+      expect(completions).toHaveLength(connected ? 0 : 1);
+    });
+  }
+
   test("background=true returns immediately while output continues into the spill file", async () => {
     const markerPath = join(tmpdir(), `exocortex-bash-background-marker-${process.pid}-${Date.now()}`);
     const promise = executeBashBackgroundable({
