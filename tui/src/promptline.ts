@@ -95,7 +95,10 @@ export function moveCursorVerticalByRows(
   if (target === cell.row && !upFromPhantomRow) return { cursor, curswant: desiredCol, moved: false };
 
   const row = rows[target];
-  let pos = row.start + offsetForPromptVCol(buffer.slice(row.start, row.end), desiredCol);
+  // End keeps an infinite preferred column. On a full row, the offset
+  // past the last cell would put the cursor back on the phantom row.
+  const targetCol = Math.min(desiredCol, maxWidth - 1);
+  let pos = row.start + offsetForPromptVCol(buffer.slice(row.start, row.end), targetCol);
   // A wrapped row's end offset is drawn at the start of its continuation row,
   // and normal mode never rests past a line's last character.
   const continues = target + 1 < rows.length && rows[target + 1].start === row.end;

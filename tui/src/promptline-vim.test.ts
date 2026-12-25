@@ -114,6 +114,24 @@ describe("prompt j/k move by display rows", () => {
     expect(down.cursorPos).toBe(11);
   });
 
+  test("End then Up can leave the extra cursor row of a full-width line", () => {
+    const state = prompt("abc\n0123456789", 4, "insert", 10);
+    keys(state, "<end>");
+    expect(state.cursorPos).toBe(14);
+    keys(state, "<up>");
+    expect(state.cursorPos).toBe(13);
+    keys(state, "<up>");
+    expect(state.cursorPos).toBe(3);
+  });
+
+  test("moving to a full-width line after End lands on its last display cell", () => {
+    const state = prompt("abc\n01234567界\nxyz", 0, "insert", 10);
+    keys(state, "<end><down>");
+    expect(state.cursorPos).toBe(12);
+    keys(state, "<down>");
+    expect(state.cursorPos).toBe(state.inputBuffer.length);
+  });
+
   test("$ makes j/k stick to the end of each line", () => {
     expect(vim("abcdef\nab\nabcdefgh", 0, "$jj").cursor).toBe(17);
   });
