@@ -1,9 +1,9 @@
 /**
  * Entries kept by the caches (viewcache.ts, history-cache.ts) are immutable;
  * what is on screen is not (tool output filled in, live text appended). So the
- * caches hand the UI its own block objects, the same ones each time the same
- * entry is shown: a reopened conversation finds its rendered blocks again
- * (the renderer's caches are keyed by block object) instead of drawing them anew.
+ * caches hand the UI its own block objects, reusing them where possible
+ * so a reopened conversation finds its rendered blocks again in the
+ * renderer's caches keyed by block object.
  */
 import type { Block } from "./messages";
 import type { DisplayEntry } from "./protocol";
@@ -19,8 +19,11 @@ function sameFields(a: Block, b: Block): boolean {
 }
 
 function shownBlock(kept: Block): Block {
+  // A compact result may acquire a large body and rendered rows in the UI.
+  // Keeping that copy here would pin both for the lifetime of the empty
+  // placeholder, even though a filled copy cannot be reused on reopen.
+  if (kept.type === "tool_result" && kept.output === "") return { ...kept };
   const shown = shownBlocks.get(kept);
-  // One the UI changed since (tool output loaded into it) stays the UI's.
   if (shown && sameFields(kept, shown)) return shown;
   const copy = { ...kept };
   shownBlocks.set(kept, copy);

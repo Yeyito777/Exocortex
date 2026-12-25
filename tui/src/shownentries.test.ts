@@ -21,6 +21,16 @@ describe("entries the UI shows", () => {
     expect(first.blocks[0]).not.toBe((entries[1] as AI).blocks[0]!);
   });
 
+  test("each view owns its empty tool results even when it reuses rendered text", () => {
+    const entries = kept();
+    const first = shownEntries(entries)[1] as AI;
+    const next = shownEntries(entries)[1] as AI;
+    (first.blocks[1] as { output: string }).output = "loaded after the switch";
+    expect(next.blocks[1]).toEqual((entries[1] as AI).blocks[1]!);
+    expect(next.blocks[0]).toBe(first.blocks[0]!);
+    expect(sameEntries([first], [next])).toBe(true);
+  });
+
   test("start over from the kept ones where the UI changed a block", () => {
     const entries = kept();
     const first = shownEntries(entries)[1] as AI;
