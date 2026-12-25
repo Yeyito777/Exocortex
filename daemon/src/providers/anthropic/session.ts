@@ -363,6 +363,8 @@ class TurnInput {
   /** Sent and neither taken in nor dropped yet, by uuid. */
   private readonly sent = new Map<string, QueuedInput>();
   private readonly withdrawing = new Set<string>();
+  /** Commands Claude Code acknowledged. A prompt still in PromptQueue may never reach it. */
+  private readonly acknowledged = new Map<string, QueuedInput>();
   /**
    * Queue entries Claude Code took in, by entry id. The entry stays queued
    * until its user message is committed, which can take seconds; a sync in
@@ -378,7 +380,17 @@ class TurnInput {
     private readonly send: (uuid: string, input: QueuedInput) => void,
     private readonly withdraw: (uuid: string) => Promise<boolean>,
     private readonly dropped: () => void,
+    restored?: Map<string, string>,
   ) {
+    // The daemon that detached requested withdrawal. A replayed "cancelled"
+    // retries the entry, while "started" takes the original send.
+    if (restored) for (const input of source.pending()) {
+      const uuid = restored.get(queuedDigest(input));
+      if (!uuid) continue;
+      this.sent.set(uuid, input);
+      this.acknowledged.set(uuid, input);
+      this.withdrawing.add(uuid);
+    }
     this.unsubscribe = source.subscribe(() => this.scheduleSync());
     this.sync();
   }
@@ -392,11 +404,30 @@ class TurnInput {
     return [...this.sent.keys()];
   }
 
+  acknowledge(uuid: string): void {
+    const input = this.sent.get(uuid);
+    if (input) this.acknowledged.set(uuid, input);
+  }
+
+  /** Include the input whose started frame is still being committed. */
+  relayKeys(): string[] {
+    const outstanding = new Map([...this.sent, ...this.acknowledged]);
+    return [...outstanding].map(([uuid, input]) =>
+      `${this.acknowledged.has(uuid) ? "queued" : "sent"}:${queuedDigest(input)}:${uuid}`);
+  }
+
+  committed(uuid: string): void {
+    this.acknowledged.delete(uuid);
+  }
+
   /** Claude Code took in the message sent as `uuid`; null if it is not one of this turn's. */
   take(uuid: string): QueuedInput | null {
     const input = this.sent.get(uuid) ?? null;
-    if (input) this.taken.add(input.id);
-    this.forget(uuid);
+    if (input) {
+      this.taken.add(input.id);
+      this.acknowledged.set(uuid, input);
+      this.forget(uuid);
+    }
     return input;
   }
 
@@ -404,6 +435,7 @@ class TurnInput {
   drop(uuid: string): void {
     const withdrawing = this.withdrawing.has(uuid);
     if (!this.forget(uuid) || this.ended) return;
+    this.acknowledged.delete(uuid);
     // Either the cancelled frame or the withdrawal reply can arrive first.
     // Send an edit once, before dropping the old version can end the turn.
     if (withdrawing) this.sync();
@@ -449,6 +481,25 @@ class TurnInput {
       this.send(uuid, input);
     }
   }
+}
+
+/** The relay keeps delivery keys through detach. Never copy text or images into its hello. */
+function queuedDigest(input: QueuedInput): string {
+  return createHash("sha256").update(JSON.stringify([input.id, input.text, input.images ?? []])).digest("hex");
+}
+
+/** A send still in the old daemon may never reach Claude Code. Only wait
+ * for its outcome if one daemon or the other saw a lifecycle frame for it. */
+function restoredInputs(delivered: Set<string>, buffer: SdkRecord[]): Map<string, string> {
+  const restored = new Map<string, string>();
+  for (const key of delivered) {
+    if (!key.startsWith("queued:") && !key.startsWith("sent:")) continue;
+    const [state, digest, uuid] = key.split(":");
+    if (state === "queued" || buffer.some(frame => frame.type === "command_lifecycle" && frame.command_uuid === uuid)) {
+      restored.set(digest, uuid);
+    }
+  }
+  return restored;
 }
 
 function sameInput(a: QueuedInput, b: QueuedInput): boolean {
@@ -770,6 +821,15 @@ export class ClaudeCodeSession {
       if (this.held) {
         // This turn shows the adopted process's turn: wakes an earlier daemon queued for it are moot.
         this.held = false;
+        // Reconnect the old UUIDs before processing even the first buffered
+        // result or lifecycle frame. Edits are distinct versions of an entry.
+        if (content === null && turn.source) {
+          const restored = restoredInputs(this.delivered, this.buffer);
+          if (restored.size) {
+            this.reportsLifecycle = true;
+            this.startInput(turn, restored);
+          }
+        }
         for (const deliveredKey of this.delivered) {
           if (deliveredKey.startsWith(WAKE_KEY_PREFIX)) hooks?.cancelWake(this.convId ?? "", deliveredKey.slice(WAKE_KEY_PREFIX.length));
         }
@@ -779,7 +839,7 @@ export class ClaudeCodeSession {
         hooks?.cancelWake(this.convId ?? "", this.wakeId);
       }
       this.wakeId = null;
-      while (this.turn === turn && this.buffer.length > 0) this.deliver(turn, this.buffer.shift()!);
+      while (this.turn === turn && this.buffer.length > 0) this.route(this.buffer.shift()!);
       // The shown turn ended with more buffered: another turn Claude Code started.
       for (const message of this.buffer.splice(0)) this.route(message);
       if (content !== null && this.turn === turn) {
@@ -822,7 +882,10 @@ export class ClaudeCodeSession {
     if (this.discard) clearTimeout(this.discard.deadline);
     log("info", `anthropic: ${detaching ? "detaching from" : "closing"} the Claude Code process for ${this.convId ?? "a turn"} (${reason})`);
     // Queued messages it was sent stay queued for the next daemon's turn to send.
-    if (detaching) for (const uuid of this.turn?.input?.untaken ?? []) void this.withdrawInput(uuid);
+    if (detaching && this.turn?.input) {
+      this.relay!.delivered(this.turn.input.relayKeys());
+      for (const uuid of this.turn.input.untaken) void this.withdrawInput(uuid);
+    }
     this.turn?.input?.end();
     // Detached first, so closing the SDK side neither ends its input nor kills it.
     if (detaching) this.relay!.detach();
@@ -870,7 +933,10 @@ export class ClaudeCodeSession {
   }
 
   private dispatch(message: SdkRecord): void {
-    if (message.type === "command_lifecycle") this.reportsLifecycle = true;
+    if (message.type === "command_lifecycle") {
+      this.reportsLifecycle = true;
+      if (message.state === "queued" || message.state === "started") this.turn?.input?.acknowledge(str(message.command_uuid) ?? "");
+    }
     const sessionId = str(message.session_id);
     if (sessionId) this.sessionId = sessionId;
     const uuid = str(message.uuid);
@@ -1063,13 +1129,14 @@ export class ClaudeCodeSession {
     }
   }
 
-  private startInput(turn: Turn): void {
+  private startInput(turn: Turn, restored?: Map<string, string>): void {
     if (turn.input || !turn.source || !this.reportsLifecycle || this.turn !== turn) return;
     turn.input = new TurnInput(
       turn.source,
       (uuid, input) => this.input.push({ type: "user", uuid, priority: "next", message: { role: "user", content: buildQueuedInputContent(input) }, parent_tool_use_id: null } as SDKUserMessage),
       (uuid) => this.withdrawInput(uuid),
       () => this.complete(turn),
+      restored,
     );
   }
 
@@ -1088,9 +1155,10 @@ export class ClaudeCodeSession {
   private takeInput(turn: Turn, uuid: string, input: QueuedInput): void {
     const onQueuedInput = turn.state.callbacks.onQueuedInput;
     takeQueuedInput(turn.state, uuid);
-    if (!onQueuedInput) return;
+    if (!onQueuedInput) return turn.input?.committed(uuid);
     turn.backlog = [];
     onQueuedInput([input]).then((messages) => {
+      turn.input?.committed(uuid);
       this.markDelivered(messages.map(deliveryKey));
       const backlog = turn.backlog ?? [];
       turn.backlog = null;

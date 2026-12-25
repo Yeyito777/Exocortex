@@ -50,6 +50,11 @@ class FakeRuntime implements AsyncIterable<unknown> {
     this.notify?.();
   }
 
+  /** Resolve once the session asks for another frame after this batch. */
+  async flush(): Promise<void> {
+    return new Promise<void>(resolve => this.emit(resolve));
+  }
+
   async interrupt(options?: unknown) {
     this.interrupts++;
     this.interruptOptions.push(options);
@@ -90,7 +95,9 @@ class FakeRuntime implements AsyncIterable<unknown> {
   async *[Symbol.asyncIterator]() {
     while (!this.closed) {
       if (this.queue.length > 0) {
-        yield this.queue.shift();
+        const frame = this.queue.shift();
+        if (typeof frame === "function") frame();
+        else yield frame;
         continue;
       }
       await new Promise<void>((resolve) => { this.notify = resolve; });
@@ -1103,6 +1110,127 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(relay.detached).toBe(true);
     expect(session.isClosed).toBe(true);
     expect(getClaudeCodeSession(convId)).toBeUndefined();
+  });
+
+  async function detachWithQueue(phase: "queued" | "committing" | "sent" = "queued") {
+    const relay = new FakeRelay();
+    const old = openWithRelay(relay);
+    const queue = new FakeQueue();
+    queue.set({ id: "q1", text: "and test it" });
+    const events: string[] = [];
+    const committing = Promise.withResolvers<ApiMessage[]>();
+    const callbacks = takingCallbacks(events);
+    if (phase === "committing") callbacks.onQueuedInput = () => committing.promise;
+    const turn = old.session.run(createClaudeStreamState(callbacks, "/work", "p1"),
+      [{ type: "text", text: "build" }], undefined, undefined, [], queue);
+    old.runtime().emit(lifecycle("p1", "started"), init, call("a1", "t1", "make"));
+    for (let i = 0; i < 50 && !sentInput(old.runtime()).length; i++) await tick();
+    const uuid = String(sentInput(old.runtime())[0].uuid);
+    // The tool round's commit trims even the "queued" frame from relay replay.
+    if (phase !== "sent") old.runtime().emit(lifecycle(uuid, "queued"));
+    old.runtime().emit(output("u1", "t1", "built"));
+    if (phase === "committing") old.runtime().emit(lifecycle(uuid, "started"));
+    await old.runtime().flush();
+    expect(relay.commits.at(-1)?.through).toBe("u1");
+    const reply = Promise.withResolvers<boolean>();
+    old.runtime().cancelAsyncMessage = id => {
+      old.runtime().withdrawn.push(id);
+      return reply.promise;
+    };
+    old.session.detach("restart");
+    if (phase === "committing") committing.resolve([]); // Aborted before saving.
+    else reply.reject(new Error("closed before reply"));
+    expect(isDetachedTurnError(await turn.catch(error => error))).toBe(true);
+    expect(old.runtime().withdrawn).toEqual(phase === "committing" ? [] : [uuid]);
+    expect(queue.subscribed).toBe(false);
+    const next = openWithRelay(new FakeRelay(adoptedHello({ delivered: relay.deliveredKeys })));
+    return { ...next, queue, uuid };
+  }
+
+  test.each(["queued", "sent"] as const)("an adopted turn commits a %s input started during detach without sending it twice", async phase => {
+    const { session, runtime, queue, uuid } = await detachWithQueue(phase);
+    // The cancellation lost the race to the tool boundary.
+    runtime().emit({ ...lifecycle(uuid, "started"), exocortex_replayed: true },
+      { ...call("a2", "t2", "make test"), exocortex_replayed: true });
+    await runtime().flush();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(output("u2", "t2", "passed"));
+    for (let i = 0; i < 50 && !events.includes("round:assistant,user"); i++) await tick();
+    expect(sentInput(runtime())).toHaveLength(0);
+    expect(events).toEqual(["input:and test it", "round:assistant,user"]);
+    runtime().emit(text("a3", "Done."), answered("p1", uuid));
+    expect((await turn).text).toBe("Done.");
+  });
+
+  test("an adopted turn waits for a queued input even if the original result arrives first", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(text("a2", "Built."), result("p1"), lifecycle(uuid, "started"), init, text("a3", "Tested."), result(uuid));
+    expect((await turn).text).toBe("Tested.");
+    expect(events).toEqual(["round:assistant", "input:and test it"]);
+    expect(sentInput(runtime())).toHaveLength(0);
+  });
+
+  test("an adopted turn retries committing an already started input before showing its buffered answer", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue("committing");
+    runtime().emit(lifecycle(uuid, "started"), call("a2", "t2", "make test"),
+      output("u2", "t2", "passed"), text("a3", "Tested."), answered("p1", uuid));
+    await runtime().flush();
+    const saved = Promise.withResolvers<ApiMessage[]>();
+    const events: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(),
+      onQueuedInput: ([input]) => { events.push(input.text); return saved.promise; },
+      onProviderRound: () => events.push("test round"),
+    }, "/work");
+    const turn = session.run(state, null, undefined, undefined, [], queue);
+    const beforeSave = events.slice();
+    saved.resolve([{ role: "user", content: "and test it" }]);
+    expect((await turn).text).toBe("Tested.");
+    expect(beforeSave).toEqual(["and test it"]);
+    expect(events).toEqual(["and test it", "test round"]);
+    expect(sentInput(runtime())).toHaveLength(0);
+  });
+
+  test("an adopted turn does not wait for a send Claude Code never acknowledged", async () => {
+    const { session, runtime, queue } = await detachWithQueue("sent");
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(text("a2", "Built."), result("p1"));
+    expect((await turn).text).toBe("Built.");
+    expect(queue.pending()).toHaveLength(1);
+  });
+
+  test("an adopted turn never credits a new edit to the old command", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    queue.set({ id: "q1", text: "and benchmark it" });
+    runtime().emit(lifecycle(uuid, "cancelled"));
+    await runtime().flush();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+    expect(sentInput(runtime()).map(input => input.message.content)).toEqual([[{ type: "text", text: "and benchmark it" }]]);
+    const replacement = String(sentInput(runtime())[0].uuid);
+    runtime().emit(lifecycle(replacement, "started"), text("a3", "Done."), answered("p1", replacement));
+    await turn;
+    expect(events).toEqual(["input:and benchmark it"]);
+  });
+
+  test("an adopted turn resends a cancelled input exactly once after detach", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    runtime().emit({ ...lifecycle(uuid, "cancelled"), exocortex_replayed: true },
+      { ...call("a2", "t2", "make test"), exocortex_replayed: true });
+    await runtime().flush();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+    expect(sentInput(runtime())).toHaveLength(1);
+    const replacement = String(sentInput(runtime())[0].uuid);
+    expect(replacement).not.toBe(uuid);
+    runtime().emit(output("u2", "t2", "done"), lifecycle(replacement, "started"), text("a3", "Done."), answered("p1", replacement));
+    expect((await turn).text).toBe("Done.");
+    expect(events).toEqual(["round:assistant,user", "input:and test it"]);
   });
 
   test("reports each saved round and turn to the relay, with the messages it was sent", async () => {
