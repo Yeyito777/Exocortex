@@ -67,6 +67,19 @@ function claudeCleanEnv(base: NodeJS.ProcessEnv): Record<string, string | undefi
   return env;
 }
 
+/**
+ * Turns off two reminders Claude Code writes to the model mid-turn: "The user
+ * hasn't heard from you in a while…" (its thresholds, where 0 would mean the
+ * default) and "One of your commands was slow…". Undocumented: if a Claude Code
+ * version drops one of these names, that reminder comes back, visible in the
+ * Messages view (docs/hidden-messages.md). A value the daemon was started with wins.
+ */
+const REMINDERS_OFF_ENV = {
+  CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS: "1000000000",
+  CLAUDE_CODE_SILENT_TURN_REMINDER_TURNS: "1000000000",
+  CLAUDE_CODE_MODEL_CAPABILITIES: "-slow_command_note",
+} as const;
+
 /** Process environment for Claude Code on the subscription. */
 export function claudeSubscriptionEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string | undefined> {
   return { ...claudeCleanEnv(base), ...claudeEntrypointEnv() };
@@ -127,7 +140,7 @@ export function claudeProcessOptions(cwd: string, account?: string, convId?: str
     ...(settings ? { settings } : {}),
     pathToClaudeCodeExecutable: getClaudeBinary(),
     env: {
-      ...base, ...accountEnv, ...proxy, CLAUDE_AGENT_SDK_CLIENT_APP: "exocortex-daemon",
+      ...REMINDERS_OFF_ENV, ...base, ...accountEnv, ...proxy, CLAUDE_AGENT_SDK_CLIENT_APP: "exocortex-daemon",
       // What every Exocortex shell promises its tools (TOOL_STANDARD.md), as
       // the daemon's own bash sets per call: e.g. exo-cli detaches and reports
       // to the invoking conversation from it.

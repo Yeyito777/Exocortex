@@ -118,3 +118,16 @@ describe("API credits", () => {
     expect(agentSdkUserAgent("claude-cli/2.1.303 (external, cli)")).toBe("claude-cli/2.1.303 (external, cli)");
   });
 });
+
+describe("Claude Code's mid-turn reminders", () => {
+  test("are off, on the subscription and on API credits", () => {
+    setApiCreditSecretsForTests({ names: async () => ["KEY"], value: async () => "k", helperCommand: () => "print-key" });
+    const key: ApiCreditKey = { id: "KEY", label: "main", renewsOnDay: null };
+    for (const options of [claudeProcessOptions("/tmp"), claudeProcessOptions("/tmp", undefined, undefined, key)]) {
+      // 0 would mean Claude Code's default threshold.
+      expect(Number(options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER_SECONDS)).toBeGreaterThan(1e8);
+      expect(Number(options.env?.CLAUDE_CODE_SILENT_TURN_REMINDER_TURNS)).toBeGreaterThan(1e8);
+      expect(options.env?.CLAUDE_CODE_MODEL_CAPABILITIES).toBe("-slow_command_note");
+    }
+  });
+});

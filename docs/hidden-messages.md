@@ -75,8 +75,12 @@ They start or join a turn like a message from you.
 
 Claude chats only. They come from Claude Code, not Exocortex, which reads them from Claude Code's session file as each response starts (`daemon/src/providers/anthropic/session-reminders.ts`).
 
-- `The user hasn't heard from you in a while — say in a few words what you're doing, then continue.`
-- `One of your commands was slow. From now on, make slow commands finish sooner. …`
+Two are turned off since Dec 24, 2026, by undocumented settings in the environment Exocortex gives Claude Code (`REMINDERS_OFF_ENV` in `daemon/src/providers/anthropic/cli.ts`, tested on 2.1.358):
+
+- `The user hasn't heard from you in a while — say in a few words what you're doing, then continue.` It asked for text the user doesn't see: agents talk with `send_user_message`.
+- `One of your commands was slow. From now on, make slow commands finish sooner. …` On a busy machine every command is slow, and it asks for more work at once.
+
+Any other, or one of these if a Claude Code update brings it back, shows in the Messages view.
 
 ## Reading the real ones
 
