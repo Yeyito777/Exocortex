@@ -229,6 +229,8 @@ export interface AssistantTurnOutcome {
   watchdog?: boolean;
   /** The abort intentionally handed this stream to restart recovery. */
   daemonRestart?: boolean;
+  /** Shutdown refused admission before the turn could install a job. */
+  shutdownRefused?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
   suspended?: boolean;
   /** No route it may use could run it, and it may not wait (an app's `route.whenLimited: "error"`). */
@@ -682,7 +684,7 @@ async function orchestrateAdmittedAssistantTurn(
   if (shutdownModeAtStart) {
     const message = `Daemon is shutting down (${shutdownModeAtStart}); refusing to start another turn.`;
     if (client) server.sendTo(client, { type: "error", reqId, convId, message, reason: "daemon_shutting_down" });
-    return buildErrorOutcome(message);
+    return { ...buildErrorOutcome(message), shutdownRefused: true };
   }
 
   if (!ext.streamMessageFn && !hasConfiguredCredentials(conv.provider)) {

@@ -14,7 +14,6 @@ import {
   writeInterruptedStreamIds,
 } from "./restart-markers";
 import { orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
-import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import { broadcastUsageUpdate, type DaemonServer } from "./server";
 import * as convStore from "./conversations";
 import { handleUsageHeaders, refreshUsage } from "./usage";
@@ -62,18 +61,16 @@ const SHUTDOWN_SETTLE_POLL_MS = 10;
  * Conversations this daemon is to replay whose turn has not begun: a big one
  * takes seconds to load. Stopped again before that, it leaves them to the next.
  */
-const notReplayedYet = new Set<string>();
+const notReplayedYet = new Map<string, { handoff?: symbol; notificationId?: string }>();
 
-// Preflight can finish loading after shutdown begins. That refusal has no
-// active job to abort and no turn finalizer. Leave it for the next daemon.
-function refusedDuringShutdown(outcome: AssistantTurnOutcome): boolean {
-  return !outcome.ok && !outcome.aborted && !outcome.notificationsSettled && !!getDaemonShutdownMode();
-}
-
-function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>): Promise<T> {
-  notReplayedYet.add(convId);
+function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>, notificationId?: string): Promise<T> {
+  // The orchestrator reserves the handoff synchronously before loading.
+  const pending = { handoff: convStore.getStreamHandoffToken(convId), notificationId };
+  notReplayedYet.set(convId, pending);
   turn.then((outcome) => {
-    if (!refusedDuringShutdown(outcome)) notReplayedYet.delete(convId);
+    // A shutdown refusal releases the reservation itself. It still needs replay.
+    if (outcome.shutdownRefused) pending.handoff = undefined;
+    else notReplayedYet.delete(convId);
   }, () => { notReplayedYet.delete(convId); });
   return turn;
 }
@@ -127,10 +124,23 @@ export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_REST
 
   // A replay still being loaded has nothing to save, and is refused once it is: not waited for.
   const running = () => convStore.listRunningConversationIds().filter(id => convStore.getActiveJob(id) || !notReplayedYet.has(id));
+  const loading: string[] = [];
+  for (const [id, pending] of notReplayedYet) {
+    // An active job alone decides recoverability, including during user Stop.
+    if (!convStore.hasConversation(id) || convStore.getActiveJob(id)) continue;
+    if (pending.handoff && pending.handoff !== convStore.getStreamHandoffToken(id)) {
+      // Stop cancelled this admission. Shutdown need not wait for the load
+      // to return, so close its durable task before the next boot can send it.
+      notReplayedYet.delete(id);
+      if (pending.notificationId && listPendingSubagentNotifications({ childConvId: id, state: "running" })
+        .some(record => record.id === pending.notificationId)) {
+        settlePendingSubagentNotifications(id, { ok: false, aborted: true, blocks: [] });
+      }
+      continue;
+    }
+    loading.push(id);
+  }
   let stillStreaming = running();
-  // Once a replay has an active job, that job alone decides recoverability:
-  // its promise can still be pending while a user cancellation unwinds.
-  const loading = [...notReplayedYet].filter(id => convStore.hasConversation(id) && !convStore.getActiveJob(id));
   record([...convStore.listRestartRecoverableConversationIds(), ...loading]);
   abortRunning(stillStreaming);
 
@@ -323,7 +333,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     if (pendingNotification) {
       const taskAlreadyStarted = progress.get(pendingNotification.id)?.started || hasSubagentTaskStarted(pendingNotification);
       log("info", `restart-recovery: ${taskAlreadyStarted ? "replaying" : "restoring"} interrupted subagent ${convId} for parent ${pendingNotification.parentConvId}`);
-      const turn = trackReplay(convId, taskAlreadyStarted
+      const turn = taskAlreadyStarted
         ? orchestrateReplayConversation(
             server,
             null,
@@ -349,11 +359,11 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
                 sourceId: pendingNotification.parentConvId,
               },
             },
-          ));
-      void turn.then((outcome) => {
+          );
+      void trackReplay(convId, turn, pendingNotification.id).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
-        if (refusedDuringShutdown(outcome)) return;
+        if (outcome.shutdownRefused) return;
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
           log("info", `restart-recovery: subagent replay completed for ${convId}`);

@@ -12,7 +12,7 @@ import { DEFAULT_EFFORT } from "./messages";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { beginStreamHandoff, clearStreamHandoff, setRestartRecoverableJobsListener } from "./streaming";
 
-const orchestrateReplayConversation = mock(async () => ({ ok: true }));
+const orchestrateReplayConversation = mock(async (): Promise<{ ok: boolean; shutdownRefused?: boolean }> => ({ ok: true }));
 const orchestrateGoalCycle = mock(async () => ({ ok: true }));
 const orchestrateSendMessage = mock(async () => ({
   ok: true,
@@ -238,7 +238,7 @@ describe("restart recovery file", () => {
 
   test("a daemon restarted before a replay began leaves it to the next one", async () => {
     const [loading, refused, done] = ["loading", "refused", "done"].map(makeConversation);
-    let refuse!: (outcome: { ok: boolean }) => void;
+    let refuse!: (outcome: { ok: boolean; shutdownRefused?: boolean }) => void;
     orchestrateReplayConversation
       .mockImplementationOnce(() => new Promise(() => {}))
       .mockImplementationOnce(() => new Promise(resolve => { refuse = resolve; }))
@@ -250,7 +250,7 @@ describe("restart recovery file", () => {
     beginStreamHandoff(loading!); // as the orchestrator does while it loads the chat
     beginDaemonShutdown("restart");
     try {
-      refuse({ ok: false });
+      refuse({ ok: false, shutdownRefused: true });
       await Bun.sleep(0);
       expect(await prepareCatchableShutdownForReplay(30)).toEqual({ convIds: [loading!, refused!], stillStreaming: [] });
       expect(readInterruptedStreamIds()).toEqual([loading!, refused!]);
@@ -431,7 +431,8 @@ describe("restart recovery file", () => {
     // The orchestrator refuses a turn that finishes loading after shutdown
     // begins. No active job, prompt, or restart abort exists in that case.
     for (let restart = 0; restart < 2; restart++) {
-      orchestrateSendMessage.mockResolvedValueOnce({ ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() });
+      const refusal = { ok: false, shutdownRefused: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() };
+      orchestrateSendMessage.mockResolvedValueOnce(refusal);
       expect(recoverInterruptedStreams(server)).toEqual([child]);
       beginDaemonShutdown("restart");
       try {
