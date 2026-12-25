@@ -250,7 +250,13 @@ export async function refreshProviders(force = false): Promise<boolean> {
   inflightRefresh = (async () => {
     const fallbackProvidersById = getFallbackProvidersById();
     const currentProviders = getProviderCache();
-    const next = await Promise.all(getProviderAdapters().map((provider) => refreshProviderInfo(fallbackProvidersById[provider.id])));
+    const next = await Promise.all(getProviderAdapters().map(({ id }) => {
+      // OpenCode's public preview can disappear. Keep a confirmed empty
+      // catalog through outages, without carrying account-specific models
+      // across a login or route change on other providers.
+      const fallback = id === "opencode" ? cachedProvider(id) : null;
+      return refreshProviderInfo(fallback ?? fallbackProvidersById[id]);
+    }));
     const changed = JSON.stringify(currentProviders) !== JSON.stringify(next);
     providerCache = next;
     lastRefreshAt = Date.now();
