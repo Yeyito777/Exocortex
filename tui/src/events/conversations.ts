@@ -264,6 +264,8 @@ export function handleConversationRestored(event: Extract<Event, { type: "conver
 
 export function handleConversationDeleted(event: Extract<Event, { type: "conversation_deleted" }>, state: RenderState): void {
   forgetConversationScroll(state, event.convId);
+  // A cancelled load may never answer. Undo must not inherit its read overlay.
+  state.pendingReads.delete(event.convId);
   // A local open can still be in flight while another conversation is visible.
   if (state.conversationOpenRequest?.convId === event.convId) state.conversationOpenRequest = noConversationOpen();
   // Remove from sidebar (in case another client deleted it).

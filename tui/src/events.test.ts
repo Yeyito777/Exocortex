@@ -478,6 +478,17 @@ describe("remote conversation open placeholder", () => {
     expect(state.conversationLoading?.convId).toBe("target");
   });
 
+  test("deleting a pending open releases its unread badge after undo", () => {
+    const { state, actions } = openedState();
+    noteConversationOpenRequest(state, "target", "cancelled");
+    noteConversationOpenRequest(state, "other", "wanted");
+    handleEvent({ type: "conversation_deleted", convId: "target" }, state, actions);
+    handleEvent({ type: "conversation_restored", summary: summary({ id: "target" }) }, state, actions);
+    handleEvent({ type: "conversation_updated", summary: summary({ id: "target", unread: true }) }, state, actions);
+    expect(state.sidebar.conversations.find(conv => conv.id === "target")?.unread).toBe(true);
+    expect(state.pendingReads.get("other")).toBe("wanted");
+  });
+
   test("a late reply cannot reopen a conversation deleted during the load", () => {
     const { state, actions } = openedState();
     beginConversationLoad(state, "target", actions);
