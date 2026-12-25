@@ -136,8 +136,12 @@ export class PageReader {
   private watch(): void {
     clearTimeout(this.limit);
     if (this.waiting.size) this.limit = setTimeout(() => {
-      if (performance.now() >= this.startsUntil) this.end(`no answer in ${this.answerMs} ms`);
-      else this.giveUp("starting");
+      // After a main-thread stall this timer can run before worker replies
+      // already in the queue. Give them a turn to cancel the timeout.
+      this.limit = setTimeout(() => {
+        if (performance.now() >= this.startsUntil) this.end(`no answer in ${this.answerMs} ms`);
+        else this.giveUp("starting");
+      }, 0);
     }, this.answerMs);
   }
 
