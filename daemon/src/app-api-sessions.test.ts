@@ -330,6 +330,24 @@ describe("resending after a reconnect", () => {
       .toEqual([expect.objectContaining({ type: "error", reqId: "lost", message: expect.stringMatching(/sent before/) })]);
   });
 
+  test("a temporary conversation does not rerun a prompt when its session token returns after grace", async () => {
+    const { client, welcome } = await asApp({ reconnectGraceMs: 0 });
+    const convId = await createApp(client, { lifetime: "temporary" });
+    const command = { type: "send_message", reqId: "first", convId, text: "Synthetic", startedAt: 6001, awaitResult: true };
+    await run(client, command);
+    // The prompt is stored but the result arrives after the socket closes.
+    convStore.appendMessages(convId, [{ role: "user", content: command.text, metadata: { startedAt: 6001, endedAt: 6001, model: "gpt-5.4", tokens: 0 } }]);
+    disconnect(client);
+    endTurn(convId, 6001);
+    const back = await asApp({ session: welcome.session });
+    expect(back.welcome.resumed).toBe(false);
+    await run(back.client, { type: "attach_app_conversation", convId });
+    const replay = await run(back.client, { ...command, reqId: "replay" });
+    const { orchestrateSendMessage } = await import("./orchestrator");
+    expect((orchestrateSendMessage as ReturnType<typeof mock>).mock.calls.filter(call => call[3] === convId)).toHaveLength(1);
+    expect(replay).toEqual([expect.objectContaining({ type: "turn_result", reqId: "replay", turnId: "6001", text: "Done." })]);
+  });
+
   test("an app_run sent again with its own convId carries on with that conversation", async () => {
     const { client } = await asApp();
     const convId = `${Date.now()}-rerun1`;

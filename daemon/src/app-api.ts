@@ -262,9 +262,10 @@ const followers = new Map<string, Set<AppSession>>();
 /**
  * Who sent each conversation's latest turn (memory only): a prompt with its
  * startedAt is the sender's, sent again after a reconnect, or another client's
- * in the same millisecond.
+ * in the same millisecond. A saved or temporary conversation can outlive
+ * the session object, so match the returning app and token.
  */
-const turnSenders = new Map<string, { startedAt: number; session: AppSession }>();
+const turnSenders = new Map<string, { startedAt: number; app: string; sessionId: string }>();
 interface PendingAwait { client: ConnectedClient; reqId: string | undefined; turnId: string }
 const awaits = new Map<string, PendingAwait[]>();
 /** Each app conversation's latest turn's blocks (memory only; lastTurnResult keeps none), for a send again answered from it. */
@@ -655,12 +656,15 @@ export function listAppConversations(client: ConnectedClient, cmd: ListAppConver
 }
 
 export function noteAppTurnSender(convId: string, startedAt: number, client: ConnectedClient): void {
-  turnSenders.set(convId, { startedAt, session: sessionOf(client) });
+  const session = sessionOf(client);
+  turnSenders.set(convId, { startedAt, app: session.app, sessionId: session.id });
 }
 
 export function appTurnSentByAnother(convId: string, startedAt: number, client: ConnectedClient): boolean {
   const sender = turnSenders.get(convId);
-  return sender?.startedAt === startedAt && sender.session !== sessionOf(client);
+  if (sender?.startedAt !== startedAt) return false;
+  const session = sessionOf(client);
+  return sender.app !== session.app || sender.sessionId !== session.id;
 }
 
 /** A new conversation other connections of the app can follow, for them: ephemeral ones are their owner's alone. */
