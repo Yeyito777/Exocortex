@@ -123,15 +123,17 @@ function isPlain(buffer: string, pos: number): boolean {
 }
 
 /**
- * The graphemes of the line around `pos` and of the end of the one before it.
- * A grapheme never reaches past "\n", and segmenting a long prompt from its
- * start made every key cost as much as the whole prompt.
+ * Only segment the line containing this UTF-16 code unit. A grapheme never
+ * reaches past "\n". Ask for the enclosing cluster directly so a key near
+ * the end of a long wrapped paragraph doesn't visit every preceding cluster.
  */
-function* graphemesAround(segmenter: Intl.Segmenter, buffer: string, pos: number): Generator<{ start: number; end: number }> {
-  const from = pos < 2 ? 0 : buffer.lastIndexOf("\n", pos - 2) + 1;
-  const newline = buffer.indexOf("\n", pos);
+function graphemeContaining(segmenter: Intl.Segmenter, buffer: string, index: number): { start: number; end: number } {
+  const from = index === 0 ? 0 : buffer.lastIndexOf("\n", index - 1) + 1;
+  const newline = buffer.indexOf("\n", index);
   const line = buffer.slice(from, newline === -1 ? buffer.length : newline + 1);
-  for (const { index, segment } of segmenter.segment(line)) yield { start: from + index, end: from + index + segment.length };
+  const part = segmenter.segment(line).containing(index - from)!;
+  const start = from + part.index;
+  return { start, end: start + part.segment.length };
 }
 
 export function previousGraphemeStart(buffer: string, pos: number): number {
@@ -140,13 +142,7 @@ export function previousGraphemeStart(buffer: string, pos: number): number {
   if (isPlain(buffer, clamped - 1) && (clamped === 1 || isPlain(buffer, clamped - 2))) return clamped - 1;
   if (!graphemeSegmenter) return previousGraphemeStartFallback(buffer, clamped);
 
-  let previous = 0;
-  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
-    if (start >= clamped) return previous;
-    if (end >= clamped) return start;
-    previous = start;
-  }
-  return previous;
+  return graphemeContaining(graphemeSegmenter, buffer, clamped - 1).start;
 }
 
 export function nextGraphemeEnd(buffer: string, pos: number): number {
@@ -155,11 +151,7 @@ export function nextGraphemeEnd(buffer: string, pos: number): number {
   if (isPlain(buffer, clamped) && (clamped + 1 === buffer.length || isPlain(buffer, clamped + 1))) return clamped + 1;
   if (!graphemeSegmenter) return nextGraphemeEndFallback(buffer, clamped);
 
-  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
-    if (start <= clamped && clamped < end) return end;
-    if (start >= clamped) return end;
-  }
-  return buffer.length;
+  return graphemeContaining(graphemeSegmenter, buffer, clamped).end;
 }
 
 /** Return the start offset of the grapheme containing `pos`, or the next start. */
@@ -169,11 +161,7 @@ export function graphemeStartAtOrAfter(buffer: string, pos: number): number {
   if (isPlain(buffer, clamped - 1) && isPlain(buffer, clamped)) return clamped;
   if (!graphemeSegmenter) return graphemeStartAtOrAfterFallback(buffer, clamped);
 
-  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
-    if (start >= clamped) return start;
-    if (end > clamped) return start;
-  }
-  return clamped;
+  return graphemeContaining(graphemeSegmenter, buffer, clamped).start;
 }
 
 /** Return a safe insertion boundary at `pos`, or the end of the containing grapheme. */
@@ -183,12 +171,8 @@ export function graphemeBoundaryAtOrAfter(buffer: string, pos: number): number {
   if (isPlain(buffer, clamped - 1) && isPlain(buffer, clamped)) return clamped;
   if (!graphemeSegmenter) return graphemeBoundaryAtOrAfterFallback(buffer, clamped);
 
-  for (const { start, end } of graphemesAround(graphemeSegmenter, buffer, clamped)) {
-    if (start === clamped) return clamped;
-    if (start > clamped) return start;
-    if (end > clamped) return end;
-  }
-  return clamped;
+  const { start, end } = graphemeContaining(graphemeSegmenter, buffer, clamped);
+  return start === clamped ? start : end;
 }
 
 export function graphemeAt(buffer: string, pos: number): string {
