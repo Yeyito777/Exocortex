@@ -572,6 +572,8 @@ export class ClaudeCodeSession {
   private callsSinceResult = 0;
   /** Running tool calls Claude Code can move to the background, by tool use id. */
   private readonly foregroundCalls = new Map<string, ForegroundCall>();
+  /** A task can register before its tool_use identifies the tool and thread. */
+  private readonly earlyTaskIds = new Map<string, string | undefined>();
   private tasks = new Map<string, LiveTask>();
   /** Every task seen, kept after it ends: its notification can arrive after it left `tasks`. */
   private readonly seenTasks = new Map<string, LiveTask>();
@@ -868,15 +870,24 @@ export class ClaudeCodeSession {
   private trackForegroundCalls(message: SdkRecord): void {
     if (message.type === "result") {
       this.foregroundCalls.clear();
+      this.earlyTaskIds.clear();
     } else if (message.type === "assistant" && !message.parent_tool_use_id) {
       for (const block of contentBlocks(message)) {
         const id = str(block.id);
         if (block.type !== "tool_use" || !id || !SHELL_TOOLS.has(str(block.name) ?? "") || asRecord(block.input)?.run_in_background === true) continue;
-        if (!this.foregroundCalls.has(id)) this.foregroundCalls.set(id, { startedAt: Date.now(), taskStarted: false, moving: false });
+        if (this.foregroundCalls.has(id)) continue;
+        const startedAt = Date.now();
+        this.foregroundCalls.set(id, { startedAt, taskStarted: this.earlyTaskIds.has(id), moving: false });
+        const taskId = this.earlyTaskIds.get(id);
+        if (taskId) this.taskStarts[taskId] ??= startedAt;
+        this.earlyTaskIds.delete(id);
       }
     } else if (message.type === "user") {
       for (const block of contentBlocks(message)) {
-        if (block.type === "tool_result") this.foregroundCalls.delete(str(block.tool_use_id) ?? "");
+        if (block.type !== "tool_result") continue;
+        const id = str(block.tool_use_id) ?? "";
+        this.foregroundCalls.delete(id);
+        this.earlyTaskIds.delete(id);
       }
     } else if (message.type === "system" && message.subtype === "task_started" && message.is_backgrounded === false) {
       const id = str(message.tool_use_id);
@@ -884,7 +895,10 @@ export class ClaudeCodeSession {
       // task_started also registers agents and their commands. Only the
       // main thread's shell tool_use above makes a call eligible to move.
       const call = this.foregroundCalls.get(id);
-      if (!call) return;
+      if (!call) {
+        this.earlyTaskIds.set(id, str(message.task_id));
+        return;
+      }
       call.taskStarted = true;
       // Once moved, its clock keeps counting from when the call started.
       const taskId = str(message.task_id);

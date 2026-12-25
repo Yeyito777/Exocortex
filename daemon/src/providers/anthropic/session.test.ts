@@ -770,6 +770,18 @@ describe("moving a running tool call to the background", () => {
     await turn;
   });
 
+  test("a task registered before its main-thread shell call moves once the call is known", async () => {
+    const { session, runtime } = open();
+    const { turn } = await runningTurn(session, runtime, foregroundTask("b1", "t1"));
+    expect(session.backgroundForegroundCalls()).toBe(false);
+    runtime().emit(call("a1", "t1", "sleep 60"));
+    await tick();
+    expect(session.backgroundForegroundCalls()).toBe(true);
+    runtime().emit(output("u1", "t1", "moved"), text("a2", "done"), result("p1"));
+    await turn;
+    expect(runtime().moved).toEqual(["t1"]);
+  });
+
   test("task registration cannot make a subagent's command or the agent itself a foreground shell call", async () => {
     const { session, runtime } = open();
     const { turn } = await runningTurn(
