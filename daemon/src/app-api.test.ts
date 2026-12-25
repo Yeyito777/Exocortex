@@ -507,6 +507,25 @@ describe("deleting and expiring", () => {
     expect(existsSync(cwd)).toBe(true);
   });
 
+  test("expiry preserves a temporary conversation that starts running during the history read", async () => {
+    const client = await asApp();
+    const id = await createApp(client, { lifetime: "temporary", idleTtlMs: 1000 });
+    const sweeping = appApi.sweepExpiredAppConversations(Date.now() + 2000);
+    setActiveJob(id, new AbortController(), Date.now());
+    expect(await sweeping).toEqual([]);
+    expect(convStore.hasConversation(id)).toBe(true);
+  });
+
+  test("expiry rechecks activity during the history read", async () => {
+    const client = await asApp();
+    const id = await createApp(client, { lifetime: "temporary", idleTtlMs: 1000 });
+    const now = Date.now() + 2000;
+    const sweeping = appApi.sweepExpiredAppConversations(now);
+    registry.touchAppConversation(id, now);
+    expect(await sweeping).toEqual([]);
+    expect(convStore.hasConversation(id)).toBe(true);
+  });
+
   test("temporary conversations expire after their idle time, never while running", async () => {
     const client = await asApp();
     const idle = await createApp(client, { lifetime: "temporary", idleTtlMs: 1000 });

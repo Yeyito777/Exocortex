@@ -741,6 +741,7 @@ function claudeSessions(messages: readonly (StoredMessage | undefined)[]): { ses
 export async function endAppConversation(convId: string, reason: AppConversationEndReason, requester?: { client: ConnectedClient; reqId?: string }): Promise<boolean> {
   const record = getAppRecord(convId);
   if (!record) return false;
+  const lastActivityAt = record.lastActivityAt;
   let messages: readonly (StoredMessage | undefined)[] = [];
   try {
     const conv = await convStore.getAsync(convId);
@@ -749,6 +750,9 @@ export async function endAppConversation(convId: string, reason: AppConversation
     log("warn", `app-api: could not read ${convId} before deleting it: ${error instanceof Error ? error.message : String(error)}`);
   }
   if (getAppRecord(convId) !== record) return false;
+  // Loading history yields to commands and turn starts. Only purge if still idle.
+  if (reason === "expired" && (record.lastActivityAt !== lastActivityAt ||
+      convStore.isStreaming(convId) || appToolBroker.pendingCount(convId) > 0)) return false;
   appToolBroker.conversationEnded(convId);
   const live = getClaudeCodeSession(convId);
   const claude = claudeSessions(messages);
