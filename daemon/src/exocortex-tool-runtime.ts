@@ -300,8 +300,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       const cold = plan.required.filter(convStore.needsAsyncLoad);
       if (cold.length) {
         await Promise.all(cold.map(id => convStore.getAsync(id)));
+        const pinned = new Set(plan.required);
         plan = planReparent(callerId, ids, newParentId);
-        if (plan.required.some(convStore.needsAsyncLoad)) throw new Error("Subagent tree changed while loading. Retry the move.");
+        if (plan.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
+          throw new Error("Subagent tree changed while loading. Retry the move.");
+        }
       }
       return applyReparent(callerId, plan);
     } finally {
