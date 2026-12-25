@@ -2646,10 +2646,9 @@ function handleDaemonConnectionLost(shutdownMode: DaemonShutdownMode | null): vo
   localVideo?.stopAll();
   resetVideoPlayer();
   updateMonitor?.disconnected(daemon.remoteAlias);
-  // SSH outages do not interrupt local capture/ASR. Keep prompt jobs and
-  // optimistic submissions alive; their final text can queue until reconnect.
-  // An explicit endpoint switch still resets them in resetForDaemonRouteSwitch.
-  if (!daemon.remoteAlias || daemonRouteSwitchPending) voiceInput?.cleanup();
+  // Same-route reconnects replay unresolved uploads on local and SSH sockets.
+  // Keep the voice jobs that will receive those callbacks. Explicit endpoint
+  // switches already clear them in resetForDaemonRouteSwitch.
   // The client retains an ambiguous unwind with its operation UUID and replays
   // it after reconnect. Keep the optimistic gate until that correlated result;
   // the normal reconnect load may still reveal the canonical state meanwhile.

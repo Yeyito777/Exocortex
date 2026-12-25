@@ -4,6 +4,28 @@ import { delay, isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoice
 describe("voice recall real TUI flow", () => {
   const launchVoiceTui = useVoiceTui();
 
+  test("local reconnect delivers a submitted clip once after replaying its upload", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon } = await launchVoiceTui("local");
+    fakeDaemon.broadcast({
+      type: "conversation_created", convId: "local-voice", provider: "openai", model: "gpt-5.5",
+      effort: "high", fastMode: false,
+    });
+    await waitFor(() => fakeDaemon.commands.some(command => command.type === "subscribe" && command.convId === "local-voice"));
+    await holdSpace();
+    proc.stdin.write("\r");
+    const upload = await waitFor(() => fakeDaemon.commands.find(isTranscribeAudioCommand));
+    fakeDaemon.dropConnections();
+    await waitFor(() => fakeDaemon.commands.filter(isTranscribeAudioCommand).length === 2);
+    expect(fakeDaemon.commands.filter(isTranscribeAudioCommand)[1]).toEqual(upload);
+    fakeDaemon.broadcast({ type: "transcription_result", reqId: upload.reqId, text: "replayed voice" });
+    await waitFor(() => fakeDaemon.commands.some(isUserMessageDispatchCommand));
+    expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([
+      expect.objectContaining({ type: "send_message", convId: "local-voice", text: "replayed voice" }),
+    ]);
+    await waitFor(() => !screen.plainRows().some(row => row.includes("Transcribing…")));
+  }, 20_000);
+
   for (const route of ["local", "ssh"] as const) {
     test(`${route}: Enter-recalling a submitted transcription ignores the Enter release and keeps completion in the prompt`, async () => {
       if (process.platform === "win32") return; // fake recorder is a POSIX shell fixture
