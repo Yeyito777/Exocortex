@@ -1,4 +1,5 @@
 import { log } from "../log";
+import { isLocalRestore } from "../request-ids";
 import type { ConversationSummary } from "../messages";
 import type { Event } from "../protocol";
 import { syncChosenProvider } from "../providerselection";
@@ -257,7 +258,7 @@ export function handleConversationRestored(event: Extract<Event, { type: "conver
   if (!summary) return;
 
   updateConversation(state.sidebar, summary);
-  // Select the restored conversation in the sidebar.
+  if (!isLocalRestore(event.reqId)) return;
   focusConversationById(state.sidebar, summary.id);
   syncSelectedIndex(state.sidebar);
 }

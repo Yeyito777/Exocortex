@@ -8,8 +8,9 @@ import { requestVisibleToolOutputs } from "./events/tool-outputs";
 import { subtractLoadedAssistantPrefix } from "./events/streaming-snapshot";
 import { prepareConversationOpen } from "./conversationscroll";
 import { beginConversationLoad, beginOptimisticConversation } from "./events/conversations";
-import { focusConversationById, isOptimisticConversation } from "./sidebar";
-import type { Event } from "./protocol";
+import { focusConversationById, handleSidebarAction, isOptimisticConversation } from "./sidebar";
+import type { Command, Event } from "./protocol";
+import { DaemonClient } from "./client";
 import { createStartingBtw } from "./btw/state";
 import { createGenerationThroughput, generationTokensPerSecond } from "@exocortex/shared/generation-throughput";
 
@@ -1239,6 +1240,47 @@ function summary(overrides: Partial<ConversationSummary> = {}): ConversationSumm
     ...overrides,
   };
 }
+
+describe("restored conversation sidebar selection", () => {
+  function browsing() {
+    const state = createInitialState();
+    state.sidebar.open = true;
+    state.sidebar.listLoaded = true;
+    state.sidebar.folders = [{ id: "work", name: "work", parentId: null, createdAt: 1, updatedAt: 1, pinned: false, sortOrder: 0 }];
+    state.sidebar.conversations = [summary({ id: "reading" })];
+    focusConversationById(state.sidebar, "reading");
+    return state;
+  }
+
+  const restored = summary({ id: "restored", folderId: "work" });
+  for (const reqId of [undefined, "restore_other_1"]) {
+    test(`another client's restore leaves Enter on the selected conversation (request ${reqId})`, () => {
+      const state = browsing();
+      handleEvent({ type: "conversation_restored", reqId, summary: restored }, state, daemon);
+      handleEvent({ type: "sidebar_state_patched", conversations: [restored] }, state, daemon);
+      expect(state.sidebar.conversations.some(row => row.id === "restored")).toBe(true);
+      expect(handleSidebarAction("nav_select", state.sidebar)).toEqual({ type: "select", convId: "reading" });
+      expect(state.sidebar.currentFolderId).toBeNull();
+    });
+  }
+
+  test("the requesting TUI still selects its clone, undo and redo results", () => {
+    const client = new DaemonClient(() => {}, "mock", false);
+    const commands: Command[] = [];
+    client.send = command => { commands.push(command); };
+    client.cloneConversation("reading");
+    client.undoDelete();
+    client.redoDelete();
+    expect(commands).toHaveLength(3);
+    for (const command of commands) {
+      const state = browsing();
+      const reqId = "reqId" in command ? command.reqId : undefined;
+      handleEvent({ type: "conversation_restored", reqId, summary: restored }, state, client);
+      expect(handleSidebarAction("nav_select", state.sidebar)).toEqual({ type: "select", convId: "restored" });
+      expect(state.sidebar.currentFolderId).toBe("work");
+    }
+  });
+});
 
 describe("conversation creation sidebar selection", () => {
   for (const panelFocus of ["chat", "sidebar"] as const) {

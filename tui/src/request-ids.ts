@@ -53,3 +53,15 @@ export function btwTurnFromRequestId(reqId: string | undefined): { sessionId: st
   if ((mutation !== "query" && mutation !== "followup") || !sessionId || !turnId) return null;
   return { sessionId, turnId };
 }
+
+// Clone and undo/redo broadcast every restored row to every TUI. Only the
+// process that asked should move its sidebar cursor, including for a batch.
+const RESTORE_PREFIX = `restore_${crypto.randomUUID()}_`;
+
+export function restoreRequestId(sequence: number): string {
+  return RESTORE_PREFIX + sequence;
+}
+
+export function isLocalRestore(reqId: string | undefined): boolean {
+  return reqId?.startsWith(RESTORE_PREFIX) === true;
+}

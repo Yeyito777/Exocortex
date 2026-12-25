@@ -22,7 +22,7 @@ import type { UpdateStatus } from "@exocortex/shared/updatecheck";
 import { BtwMutationReplay, isBtwMutation } from "./btw/replay";
 import { shownPage } from "./cachedopen";
 import { HistoryCache, type AnchorFill } from "./history-cache";
-import { btwRequestId, queueRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
+import { btwRequestId, queueRequestId, restoreRequestId, turnRequestId, unqueueRequestId } from "./request-ids";
 import { SidebarCache } from "./sidebar-cache";
 import { ViewCache, ViewCacheStore, viewCacheDir } from "./viewcache";
 import { transcribeLocally } from "./local-transcription";
@@ -1095,11 +1095,11 @@ export class DaemonClient {
   }
 
   undoDelete(): void {
-    this.send({ type: "undo_delete" });
+    this.send({ type: "undo_delete", reqId: restoreRequestId(++this.nextReqId) });
   }
 
   redoDelete(): void {
-    this.send({ type: "redo_delete" });
+    this.send({ type: "redo_delete", reqId: restoreRequestId(++this.nextReqId) });
   }
 
   markConversation(convId: string, marked: boolean): void {
@@ -1123,7 +1123,7 @@ export class DaemonClient {
   }
 
   cloneConversation(convId: string): void {
-    this.send({ type: "clone_conversation", convId });
+    this.send({ type: "clone_conversation", reqId: restoreRequestId(++this.nextReqId), convId });
   }
 
   renameConversation(convId: string, title: string): void {
