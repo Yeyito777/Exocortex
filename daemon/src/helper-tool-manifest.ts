@@ -52,7 +52,8 @@ interface ExecutableCandidate {
   executablePath: string;
 }
 
-let activeManifestReads = 0;
+type ManifestResult = ParsedManifest | null | undefined;
+const manifestReads = new Map<string, { deadline: number; result: Promise<ManifestResult> }>();
 const manifestCache = new Map<string, { manifest: ParsedManifest | null; readAt: number }>();
 const manifestRefreshes = new Set<string>();
 
@@ -709,25 +710,37 @@ function cacheManifest(manifestPath: string, manifest: ParsedManifest | null): v
   }
 }
 
-/** Read one manifest within the lookup deadline; undefined means unknown (busy or timed out). */
-async function readManifestWithinDeadline(manifestPath: string): Promise<ParsedManifest | null | undefined> {
-  // Timed-out filesystem operations cannot be portably cancelled on every
-  // supported filesystem. Keep them globally bounded so repeated commands can
-  // never exhaust the daemon's filesystem workers or descriptors.
-  if (activeManifestReads >= MAX_CONCURRENT_MANIFEST_READS) return undefined;
-  activeManifestReads++;
+/** Share a physical read until it actually settles, even if the deadline expires first. */
+function readManifestWithinDeadline(manifestPath: string, deadline: number): Promise<ManifestResult> | undefined {
+  const remaining = deadline - performance.now();
+  if (remaining <= 0) return undefined;
+  const pending = manifestReads.get(manifestPath);
+  if (pending) {
+    // A caller already partway through its fallback chain may have less time left.
+    return pending.deadline <= deadline ? pending.result : waitForManifest(manifestPath, pending.result, remaining);
+  }
+
+  // Timed-out filesystem operations cannot be portably cancelled. They still
+  // occupy a slot, but a repeat lookup will get the already settled timeout.
+  if (manifestReads.size >= MAX_CONCURRENT_MANIFEST_READS) return undefined;
   const read = parseManifest(manifestPath)
     .then((manifest) => {
       cacheManifest(manifestPath, manifest);
       return manifest;
     })
-    .finally(() => { activeManifestReads--; });
+    .finally(() => manifestReads.delete(manifestPath));
+  const result = waitForManifest(manifestPath, read, remaining);
+  manifestReads.set(manifestPath, { deadline, result });
+  return result;
+}
+
+async function waitForManifest(manifestPath: string, read: Promise<ManifestResult>, remaining: number): Promise<ManifestResult> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<undefined>((resolveTimeout) => {
     timer = setTimeout(() => {
       log("warn", `helper-tool-manifest: lookup timed out at ${manifestPath} — ignoring`);
       resolveTimeout(undefined);
-    }, MANIFEST_LOOKUP_TIMEOUT_MS);
+    }, Math.ceil(remaining));
     timer.unref?.();
   });
   try {
@@ -752,9 +765,14 @@ function displayFor(manifest: ParsedManifest | null | undefined, executablePath:
   return { label: manifest.label, color: manifest.color };
 }
 
-async function lookupDisplay(executablePath: string): Promise<ManifestDisplay | null> {
+async function lookupDisplay(executablePath: string, useCache = false): Promise<ManifestDisplay | null> {
+  // One budget across all fallback paths, below the agent's batch timeout.
+  const deadline = performance.now() + MANIFEST_LOOKUP_TIMEOUT_MS;
   for (const manifestPath of manifestPathsFor(executablePath)) {
-    const manifest = await readManifestWithinDeadline(manifestPath);
+    const cached = useCache ? manifestCache.get(manifestPath) : undefined;
+    const manifest = cached && Date.now() - cached.readAt <= MANIFEST_CACHE_TTL_MS
+      ? cached.manifest
+      : await readManifestWithinDeadline(manifestPath, deadline);
     // An unknown manifest might have styled the tool: never fall through past it.
     if (manifest === undefined) return null;
     const display = displayFor(manifest, executablePath);
@@ -763,17 +781,17 @@ async function lookupDisplay(executablePath: string): Promise<ManifestDisplay | 
   return null;
 }
 
-function refreshManifestInBackground(manifestPath: string): void {
-  if (manifestRefreshes.has(manifestPath)) return;
-  manifestRefreshes.add(manifestPath);
-  void readManifestWithinDeadline(manifestPath).finally(() => manifestRefreshes.delete(manifestPath));
+function refreshManifestInBackground(executablePath: string): void {
+  if (manifestRefreshes.has(executablePath)) return;
+  manifestRefreshes.add(executablePath);
+  void lookupDisplay(executablePath, true).finally(() => manifestRefreshes.delete(executablePath));
 }
 
 /** Cached-only lookup; misses and stale entries are read in the background for later calls. */
 function lookupCachedDisplay(executablePath: string): ManifestDisplay | null {
   for (const manifestPath of manifestPathsFor(executablePath)) {
     const cached = manifestCache.get(manifestPath);
-    if (!cached || Date.now() - cached.readAt > MANIFEST_CACHE_TTL_MS) refreshManifestInBackground(manifestPath);
+    if (!cached || Date.now() - cached.readAt > MANIFEST_CACHE_TTL_MS) refreshManifestInBackground(executablePath);
     if (!cached) return null;
     const display = displayFor(cached.manifest, executablePath);
     if (display) return display;
