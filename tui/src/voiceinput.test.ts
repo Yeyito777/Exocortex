@@ -892,6 +892,55 @@ describe("voice input controller", () => {
     }
   });
 
+  for (const failure of ["transcription", "start", "stop"] as const) {
+    test(`a recorder or ASR failure keeps the other clip intact (${failure})`, async () => {
+      const state = createInitialState();
+      state.panelFocus = "chat";
+      state.chatFocus = "prompt";
+      state.vim.mode = "normal";
+      let clock = 0;
+      let starts = 0;
+      let rejectStop!: (error: Error) => void;
+      const requests: Array<{ succeed: (text: string) => void; fail: (message: string) => void }> = [];
+      const controller = createVoiceInputController(state, {
+        transcribeAudio(_audio, _mime, succeed, fail) {
+          requests.push({ succeed, fail: fail! });
+        },
+      }, () => {}, {
+        startRecorder() {
+          const index = starts++;
+          if (failure === "start" && index === 1) throw new Error("Device busy");
+          return {
+            stop: () => {
+              if (failure === "stop" && index === 0) return new Promise<never>((_, reject) => { rejectStop = reject; });
+              return Promise.resolve({ bytes: Buffer.from([1]), mimeType: "audio/wav" });
+            },
+            abort() {},
+          };
+        },
+        now: () => clock,
+      });
+      try {
+        for (let i = 0; i < 2; i++) {
+          controller.handleKey({ type: "char", char: " ", event: "press" });
+          clock += 600;
+          controller.handleKey({ type: "char", char: " ", event: "release" });
+          await Promise.resolve();
+        }
+        requests.at(-1)!.succeed("keep me");
+        if (failure === "transcription") requests[0]!.fail("Voice transcription failed (500)");
+        if (failure === "stop") {
+          rejectStop(new Error("Capture interrupted"));
+          await Promise.resolve();
+        }
+        expect(state.inputBuffer).toBe("keep me");
+        expect(state.voicePromptJobs).toHaveLength(0);
+      } finally {
+        controller.cleanup();
+      }
+    });
+  }
+
   test("separates adjacent prompt transcription jobs with no surrounding text", async () => {
     const state = createInitialState();
     state.panelFocus = "chat";

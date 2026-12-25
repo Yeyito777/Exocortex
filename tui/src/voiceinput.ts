@@ -401,6 +401,11 @@ export function createVoiceInputController(
       failSubmittedJob(jobId, message);
       return;
     }
+    if (removed) {
+      // A later transcript may already be waiting for this slot to clear.
+      refreshVoiceSpacingAt(removed.insertionPos);
+      flushCompletedPromptJobs();
+    }
     pushSystemMessage(state, `✗ ${message}`, theme.error);
     scheduleRender();
   }
@@ -435,7 +440,6 @@ export function createVoiceInputController(
       failSubmittedTranscription(`${prefix}: ${message}`);
       return;
     }
-    resetVoiceOverlay();
     pushSystemMessage(state, `✗ ${prefix}: ${message}`, theme.error);
     scheduleRender();
   }
