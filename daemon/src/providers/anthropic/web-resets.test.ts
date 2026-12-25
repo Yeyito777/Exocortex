@@ -7,7 +7,7 @@ import { runtimeDir } from "@exocortex/shared/paths";
 import { log } from "../../log";
 import { clearProviderAuth, saveProviderAuth } from "../../store";
 import { addClaudeAccount, setClaudeAccountsFileForTests } from "./accounts";
-import { claudeAccountsInfo, getCombinedUsage, refreshCombinedUsage, setAssignmentsFileForTests } from "./account-pool";
+import { claudeAccountsInfo, clearUsage as clearProviderUsage, getCombinedUsage, refreshCombinedUsage, setAssignmentsFileForTests } from "./account-pool";
 import { onClaudeAccountsChanged } from "./account-events";
 import { cachedClaudeAuthStatus, setClaudeAuthProbeForTests } from "./auth-cache";
 import { applyPlanRateLimits, clearUsage } from "./usage";
@@ -164,6 +164,33 @@ describe("polling", () => {
     enable();
     await Promise.all([refreshWebResets([main], NOW), refreshWebResets([main], NOW)]);
     expect(requests).toHaveLength(1);
+  });
+
+  test("clearing provider usage discards cached and pending resets without advancing the next poll", async () => {
+    enable();
+    const second = { id: "second", org: MAX2_ORG, ownResets: false };
+    replies.set(MAX2_ORG, EXPIRED);
+    await refreshWebResets([main, second], NOW);
+    expect(webResetCredits(main.id, NOW)?.availableCount).toBe(2);
+    expect(webSessionProblem(second.id)).toBe("expired");
+
+    const at = NOW + WEB_RESETS_POLL_MS;
+    replies.set(MAIN_ORG, json({ cedar_ember: { grants: [grant("old", 3)] } }));
+    const pending = refreshWebResets([main], at);
+    expect(requests).toHaveLength(3);
+    clearProviderUsage();
+    const cached = webResetCredits(main.id, at);
+    expect(await pending).toBe(false);
+    expect(cached).toBeNull();
+    expect(webSessionProblem(second.id)).toBeNull();
+    expect(webResetCredits(main.id, at)).toBeNull();
+
+    await refreshWebResets([main], at + WEB_RESETS_POLL_MS - 1);
+    expect(requests).toHaveLength(3);
+    replies.set(MAIN_ORG, json(USAGE_BODY));
+    expect(await refreshWebResets([main], at + WEB_RESETS_POLL_MS)).toBe(true);
+    expect(requests).toHaveLength(4);
+    expect(webResetCredits(main.id, at + WEB_RESETS_POLL_MS)?.availableCount).toBe(2);
   });
 
   test("Claude Code's own report wins: not polled, and its resets show", async () => {

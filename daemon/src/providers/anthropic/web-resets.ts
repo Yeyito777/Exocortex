@@ -222,6 +222,14 @@ function stateFor(account: string): AccountWebState {
   return state;
 }
 
+/** Forget provider usage without letting a clear shorten the polling interval. */
+export function clearWebResets(): void {
+  for (const [id, state] of states) {
+    // Replace the object so a poll already in flight cannot restore its result.
+    states.set(id, { ...state, credits: null, problem: null });
+  }
+}
+
 /** Whether this account's poll is due. */
 export function webResetsDue(account: string, now = Date.now()): boolean {
   const state = states.get(account);
@@ -244,6 +252,7 @@ async function poll(account: WebResetsAccount, org: string, now: number): Promis
   const state = stateFor(account.id);
   state.checkedAt = now;
   const result = await fetchWebResets(account.id, org, now);
+  if (states.get(account.id) !== state) return false;
   const before = { credits: state.credits, problem: state.problem };
   if (result.ok) {
     if (state.warned.size > 0) log("info", `anthropic: claude.ai limit resets for "${account.id}" readable again`);

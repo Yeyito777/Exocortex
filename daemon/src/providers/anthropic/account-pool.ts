@@ -72,7 +72,7 @@ import {
   PROXIED_FABLE_HOLD_MS,
   refreshAccountUsage,
 } from "./usage";
-import { refreshWebResets, webResetsConfig, webResetsDue, webSessionProblem, withWebResets } from "./web-resets";
+import { clearWebResets, refreshWebResets, webResetsConfig, webResetsDue, webSessionProblem, withWebResets } from "./web-resets";
 
 const ASSIGNMENTS_FILE_NAME = "anthropic-conversation-accounts.json";
 const CREDITS_FILE_NAME = "anthropic-conversation-credits.json";
@@ -758,6 +758,7 @@ export function handleUsageHeaders(headers: Headers, onUpdate: (usage: UsageData
 
 export function clearUsage(): void {
   clearAccountUsage();
+  clearWebResets();
 }
 
 export interface ClaudeAccountReport {
