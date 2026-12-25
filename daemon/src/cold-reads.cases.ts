@@ -53,12 +53,13 @@ const prompt = (text: string, startedAt: number, queueEntryId?: string) => creat
 const queuedIn = (convId: string) => convStore.getQueuedMessages(convId).map(entry => entry.id);
 const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
 /** What happens to a chat once the worker has read the answer about it, just before the one who asked gets it. */
-const whileRead = new Map<string, () => void>();
+const whileRead = new Map<string, () => unknown>();
 const ask = loader.askStoreOffThread;
 spyOn(loader, "askStoreOffThread").mockImplementation((async (question: never, args: [string]) => {
   const answer = await ask(question, args as never);
-  whileRead.get(args[0])?.();
+  const action = whileRead.get(args[0]);
   whileRead.delete(args[0]);
+  if (action) await action();
   return answer;
 }) as never);
 const queue = (convId: string, queueId: string, createdAt = LONG_AGO) =>
@@ -81,6 +82,20 @@ test("while one is looked up, those behind it keep their order, and taking it ba
   expect(convStore.getQueuedMessages(id).map(entry => entry.id)).toEqual(["first", "last"]);
   expect(events.filter(event => event.type === "ack").map(event => event.reqId).sort()).toEqual(["first", "first", "last", "taken", "unqueue"]);
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+});
+
+test("taking back an entry while its reconnect retry is still being looked up", async () => {
+  const id = cold(prompt("before", LONG_AGO - 1));
+  const retry = Promise.withResolvers<void>();
+  whileRead.set(id, () => { whileRead.set(id, () => retry.promise); });
+  const first = queue(id, "duplicate"), again = queue(id, "duplicate");
+  await first;
+  const cancel = handle(client, { type: "unqueue_message", reqId: "cancel", queueId: "duplicate" } as Command);
+  retry.resolve();
+  await Promise.all([again, cancel]);
+  expect(events.filter(e => e.type === "ack").map(e => e.reqId).sort()).toEqual(["cancel", "duplicate", "duplicate"]);
+  expect(queuedIn(id)).toEqual([]);
+  expect(persistence.loadQueuedMessages().map(entry => entry.id)).not.toContain("duplicate");
 });
 
 test("without its worker the main thread looks it up itself", async () => {

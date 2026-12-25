@@ -2230,7 +2230,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   /** A turn that is storing this entry has taken it, and removes it from the queue once it has. One just added may still be on its way in. */
   const queueEntryTaken = async (queueId: string | undefined) => {
     const joining = queueId && joiningQueue.get(queueId);
-    if (joining) await startingConversationCommands.get(joining);
+    if (joining) await joining;
     const arriving = queueId && convStore.queuedMessageSettled(queueId);
     if (arriving) await arriving;
     const convId = queueId && convStore.getQueuedMessageById(queueId)?.convId;
@@ -2245,8 +2245,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const deliveringNotifications = new Map<string, Promise<void>>();
   /** Per client, the opens and older pages asked for that are not answered yet. */
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
-  /** The queue entries of those commands, with their conversations: not in the queue yet. */
-  const joiningQueue = new Map<string, string>();
+  /** Latest command looking up each entry, including a retry that arrived during the first lookup. */
+  const joiningQueue = new Map<string, Promise<void>>();
   /** How to read whether this command's prompt is stored already; null when that needs no reading or doesn't matter. */
   const storedLookup = (cmd: Command, queueId: string): (() => Promise<boolean>) | null => {
     if (cmd.type === "queue_message") {
@@ -2297,10 +2297,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (convId !== null && (earlier || warms || lookup || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
+      if (queueId) joiningQueue.set(queueId, started);
       void started.then(() => {
         if (startingConversationCommands.get(convId) === started) startingConversationCommands.delete(convId);
+        if (queueId && joiningQueue.get(queueId) === started) joiningQueue.delete(queueId);
       });
-      if (queueId) joiningQueue.set(queueId, convId);
     }
     try {
       if (earlier) await earlier;
@@ -2342,7 +2343,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     } finally {
       // Waiters resume in a microtask, after this command's synchronous body.
       if (!read?.stored?.older) markStarted?.();
-      if (queueId) joiningQueue.delete(queueId);
     }
     try { switch (cmd.type) {
 
