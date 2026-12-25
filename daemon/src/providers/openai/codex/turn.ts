@@ -340,8 +340,6 @@ async function runTurn(
   // Acknowledgement can precede durable dequeue. Queue observers fire for
   // other conversations too, so reserve each id for this entire turn.
   const submitted = new Set<string>();
-  // A whole tool call can precede the turn/start response in one RPC batch.
-  const releasedBeforeStart = new Set<string>();
   const hostCalls = new Set<string>();
   let sawUserMessage = false;
   /** Notifications held while a taken queued message is committed. */
@@ -355,14 +353,9 @@ async function runTurn(
       return;
     }
     switch (method) {
-      case "turn/started": {
-        const id = (params.turn as Json | undefined)?.id;
-        if (typeof id === "string") {
-          turnId ??= id;
-          steerPending();
-        }
+      case "turn/started":
+        steerPending();
         return;
-      }
       case "turn/completed": {
         const turn = (params.turn as Json | undefined) ?? {};
         if (turnId && turn.id !== turnId) return;
@@ -472,15 +465,11 @@ async function runTurn(
 
   const steerPending = (atTool = false): void => {
     const source = options.queuedInput;
-    if (!source || state.done || signal?.aborted) return;
+    if (!source || !turnId || state.done || signal?.aborted) return;
     const inTool = atTool || state.openToolUses.size > 0 || hostCalls.size > 0;
     for (const queued of source.pending()) {
       if (submitted.has(queued.id)) continue;
-      if (queued.timing !== "steer" && !inTool && !releasedBeforeStart.has(queued.id)) continue;
-      if (!turnId) {
-        if (inTool) releasedBeforeStart.add(queued.id);
-        continue;
-      }
+      if (queued.timing !== "steer" && !inTool) continue;
       const steerInput: CodexUserInput[] = queuedCodexInput(queued.text, queued.images ?? []);
       if (steerInput.length === 0) continue;
       submitted.add(queued.id);
@@ -493,26 +482,41 @@ async function runTurn(
     }
   };
 
+  // A whole tool call can precede the turn/start response in one RPC batch.
+  // Background commands from the previous turn can also finish here. Wait
+  // for the new turn's id before treating any of them as a tool boundary.
+  const beforeStart: { method: string; params: Json }[] = [];
+  function identifyTurn(id: unknown): void {
+    if (turnId || typeof id !== "string") return;
+    turnId = id;
+    for (const event of beforeStart.splice(0)) onNotification(event.method, event.params);
+  }
+
+  function onNotification(method: string, params: Json): void {
+    if (method === "turn/started") identifyTurn((params.turn as Json | undefined)?.id);
+    if (!turnId && method !== "exocortex/serverExited") {
+      beforeStart.push({ method, params });
+      return;
+    }
+    if (typeof params.turnId === "string" && params.turnId !== turnId) return;
+    // Release on the wire even while transcript notifications are held for
+    // a previous dequeue. A tool may have only a completion notification.
+    if (method === "item/started" || method === "item/completed") {
+      const item = params.item as Json | undefined;
+      if (item && !state.toolNames.has(String(item.id ?? "")) && codexToolCall(item)) steerPending(true);
+    }
+    route(method, params);
+  }
+
   const unlisten = server.listen(threadId, {
-    onNotification(method, params) {
-      // Release on the wire even while transcript notifications are held for
-      // a previous dequeue. A tool may have only a completion notification.
-      if (method === "item/started" || method === "item/completed") {
-        const item = params.item as Json | undefined;
-        if (item && !state.toolNames.has(String(item.id ?? "")) && codexToolCall(item)) {
-          if (typeof params.turnId === "string") turnId ??= params.turnId;
-          steerPending(true);
-        }
-      }
-      route(method, params);
-    },
+    onNotification,
     async onToolCall(params) {
       // The host call can arrive before its item. Write steers before the
       // tool reply lets Codex begin its next request.
       const id = String(params.callId ?? "");
       hostCalls.add(id);
       try {
-        if (typeof params.turnId === "string") turnId ??= params.turnId;
+        identifyTurn(params.turnId);
         steerPending();
         return await callHostTool(params);
       } finally {
@@ -563,8 +567,7 @@ async function runTurn(
     if (effort) params.effort = effort;
     if (tier.wire) params.serviceTierForTurn = tier.wire;
     const started = await server.request<Json>("turn/start", params);
-    const id = (started.turn as Json | undefined)?.id;
-    if (typeof id === "string") turnId ??= id;
+    identifyTurn((started.turn as Json | undefined)?.id);
     if (cancelled) onAbort();
     steerPending();
     const outcome = await completed;

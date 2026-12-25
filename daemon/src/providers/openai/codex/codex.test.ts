@@ -802,6 +802,31 @@ describe("Codex turns on the app-server", () => {
     expect(sent.find(r => r.method === "turn/start")?.params.input).toEqual([{ type: "text", text: "what number?", text_elements: [] }]);
   }, 10_000);
 
+  for (const early of [false, true]) {
+    test(`a late command from a previous turn cannot take over or release queued input (early=${early})`, async () => {
+      const start: Notifications[number] = ["turn/started", { turn: { id: "turn-1" } }];
+      const late: Notifications[number] = ["item/completed", { turnId: "previous", item: {
+        type: "commandExecution", id: "old", command: "build", source: "unifiedExecStartup", exitCode: 0,
+      } }];
+      const sent = useScriptedServer([
+        early ? late : start,
+        early ? start : late,
+        ["item/completed", { item: { type: "agentMessage", id: "m1", text: "Done." } }],
+        ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+        // Fail fast if the wrong turn id caused the actual completion to be ignored.
+        ["exocortex/serverExited", { code: 0 }],
+      ]);
+      const rounds: ProviderRound[] = [];
+      const result = await runCodexTurn("conv-late", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds), {
+        tools: toolDefs, workingDirectory: cwd,
+        queuedInput: { pending: () => [{ id: "q", text: "report", timing: "next-turn" }], subscribe: () => () => {} },
+      }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+      expect(sent.some(request => request.method === "turn/steer")).toBe(false);
+      expect(rounds).toEqual([]);
+      expect(result.text).toBe("Done.");
+    });
+  }
+
   for (const status of ["completed", "failed", "interrupted"]) {
     test(`a failed dequeue deferred behind an open tool reaches the caller (${status})`, async () => {
       const queued: QueuedInput = { id: "q", text: "report", timing: "next-turn" };
