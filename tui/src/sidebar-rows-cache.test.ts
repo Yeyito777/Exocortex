@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { buildDisplayRows, createSidebarState } from "./sidebar";
+import { buildDisplayRows, createSidebarState, renderSidebar } from "./sidebar";
 import type { ConversationSummary, FolderSummary } from "./messages";
+import { updateConversation } from "./sidebar/updates";
+import { focusConversationById } from "./sidebar/selection";
 import { insertConversation, type SidebarState } from "./sidebar/state";
 import { editConversation, editFolder } from "./sidebar/version";
 
@@ -38,6 +40,37 @@ describe("sidebar display rows cache", () => {
     sidebar.conversations[0]!.title = "renamed";
     sidebar.conversations[1]!.streaming = true;
     expect(buildDisplayRows(sidebar)).toBe(first);
+  });
+
+  test("moving the tree cursor across expanded levels keeps the layout", () => {
+    const sidebar = sidebarWith("tree");
+    sidebar.expandedFolderIds.add("box");
+    focusConversationById(sidebar, "a");
+    const rows = buildDisplayRows(sidebar);
+    focusConversationById(sidebar, "c");
+    expect(sidebar.currentFolderId).toBe("box");
+    expect(buildDisplayRows(sidebar)).toBe(rows);
+  });
+
+  test("a summary update keeps its layout until placement changes", () => {
+    const sidebar = sidebarWith("tree");
+    const rows = buildDisplayRows(sidebar);
+    updateConversation(sidebar, conversation("a", 1, { title: "new", streaming: true }));
+    expect(sidebar.conversations[0]?.streaming).toBe(true);
+    expect(buildDisplayRows(sidebar)).toBe(rows);
+    updateConversation(sidebar, conversation("a", 1, { folderId: "box" }));
+    expect(ids(sidebar)).toEqual(["box", "b"]);
+    updateConversation(sidebar, conversation("a", 1, { pinned: true }));
+    expect(ids(sidebar)).toEqual(["label", "a", "delimiter", "box", "b"]);
+  });
+
+  test("a cached layout still refreshes activity in a collapsed folder", () => {
+    const sidebar = sidebarWith("tree");
+    const rows = buildDisplayRows(sidebar);
+    expect(renderSidebar(sidebar, 10, true, null).join("")).not.toContain("◉");
+    updateConversation(sidebar, conversation("c", 3, { folderId: "box", streaming: true }));
+    expect(buildDisplayRows(sidebar)).toBe(rows);
+    expect(renderSidebar(sidebar, 10, true, null).join("")).toContain("◉");
   });
 
   test("summaries edited in place relayout the rows", () => {

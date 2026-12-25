@@ -3,7 +3,7 @@ import type { SidebarSelectableItem } from "./items";
 import type { SidebarPromptState } from "./prompt";
 import { sidebarPromptAutocompleteVisibleRows } from "./prompt";
 import { compareSidebarOrder } from "./order";
-import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarListVersion } from "./version";
+import { assertNoUnversionedEdit, SIDEBAR_VERSION_CHECK, sidebarLayoutVersion } from "./version";
 import { isTreeFolderView, type SidebarFolderView } from "./tree";
 import {
   getActiveSidebarSearchQuery,
@@ -77,9 +77,15 @@ function buildTreeDisplayRows(sidebar: SidebarRowsState): DisplayRow[] {
   return rows;
 }
 
+// In the tree the current folder follows the cursor. Only navigate mode
+// filters rows by it. Search bypasses this cache in both modes.
+function layoutFolder(sidebar: SidebarRowsState): string | null {
+  return isTreeFolderView(sidebar) ? null : sidebar.currentFolderId;
+}
+
 /** Every input the layout without a search reads, in order. */
 function collectDisplayRowInputs(sidebar: SidebarRowsState, out: unknown[]): void {
-  out.push(sidebar.folderView, sidebar.currentFolderId, sidebar.folders.length);
+  out.push(sidebar.folderView, layoutFolder(sidebar), sidebar.folders.length);
   for (const folder of sidebar.folders) out.push(folder.id, folder.parentId ?? null, folder.pinned, folder.sortOrder);
   out.push(sidebar.conversations.length);
   for (const conv of sidebar.conversations) out.push(conv.id, conv.folderId ?? null, conv.pinned, conv.sortOrder);
@@ -135,7 +141,7 @@ function collectAll(sidebar: SidebarRowsState): unknown[] {
 export function buildDisplayRows(sidebar: SidebarRowsState): readonly DisplayRow[] {
   const activeQuery = getActiveSidebarSearchQuery(sidebar);
   if (activeQuery) return buildUncachedDisplayRows(sidebar, activeQuery);
-  const version = sidebarListVersion(sidebar);
+  const version = sidebarLayoutVersion(sidebar);
   const expanded = expandedIds(sidebar);
   const cached = displayRowsCaches.get(sidebar);
   if (cached
@@ -143,7 +149,7 @@ export function buildDisplayRows(sidebar: SidebarRowsState): readonly DisplayRow
     && cached.folders === sidebar.folders
     && cached.version === version
     && cached.folderView === sidebar.folderView
-    && cached.currentFolderId === sidebar.currentFolderId
+    && cached.currentFolderId === layoutFolder(sidebar)
     && sameInputs(cached.expanded, expanded)) {
     if (cached.inputs) assertNoUnversionedEdit("rows", cached.inputs, collectAll(sidebar));
     return cached.rows;
@@ -151,7 +157,7 @@ export function buildDisplayRows(sidebar: SidebarRowsState): readonly DisplayRow
   const rows = buildUncachedDisplayRows(sidebar, null);
   displayRowsCaches.set(sidebar, {
     conversations: sidebar.conversations, folders: sidebar.folders, version,
-    folderView: sidebar.folderView, currentFolderId: sidebar.currentFolderId, expanded, rows,
+    folderView: sidebar.folderView, currentFolderId: layoutFolder(sidebar), expanded, rows,
     inputs: SIDEBAR_VERSION_CHECK ? collectAll(sidebar) : null,
   });
   return rows;

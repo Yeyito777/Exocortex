@@ -92,7 +92,8 @@ export function replaceConversationAt(sidebar: SidebarState, at: number, summary
   if (index && old && index.get(old.id) === old) index.delete(old.id);
   sidebar.conversations[at] = summary;
   index?.set(summary.id, summary);
-  touchSidebar(sidebar);
+  touchSidebar(sidebar, !old || old.id !== summary.id || old.folderId !== summary.folderId
+    || old.pinned !== summary.pinned || old.sortOrder !== summary.sortOrder);
 }
 
 export function insertConversation(sidebar: SidebarState, at: number, summary: ConversationSummary): void {
