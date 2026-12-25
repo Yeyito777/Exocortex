@@ -25,6 +25,8 @@ export interface QueuedMessage extends QueuedMessageInfo {
 export interface GlobalIdleQueueOptions {
   id?: string;
   command?: QueuedMessageInfo["command"];
+  automation?: UserMessageAutomation;
+  replyTo?: string;
   target?: "conversation" | "new-conversation";
   provider?: QueuedMessageInfo["provider"];
   model?: QueuedMessageInfo["model"];
@@ -293,6 +295,8 @@ export function pushGlobalIdleQueuedMessage(
     id: options.id ?? randomUUID(),
     convId,
     text,
+    ...(options.automation ? { automation: { ...options.automation } } : {}),
+    ...(options.replyTo ? { replyTo: options.replyTo } : {}),
     ...(options.command ? { command: { ...options.command } } : {}),
     timing: "message-end",
     images,
@@ -361,12 +365,13 @@ export function removeQueuedMessage(convId: string, text: string): boolean {
 export function steerGlobalIdleQueuedMessage(id: string): boolean {
   const index = messages.findIndex(entry => entry.id === id && entry.source === "global-idle" && !entry.command);
   if (index === -1) return false;
-  const { convId, text, images, createdAt, automation } = messages[index];
+  const { convId, text, images, createdAt, automation, replyTo } = messages[index];
   mutateAndCommit(() => {
     messages[index] = {
       id, convId, text, timing: "next-turn", source: "daemon", createdAt,
       ...(images ? { images } : {}),
       ...(automation ? { automation } : {}),
+      ...(replyTo ? { replyTo } : {}),
     };
   }, isEphemeralConversation(convId));
   return true;

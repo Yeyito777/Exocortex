@@ -1908,7 +1908,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
     if (waitTarget.type === "global") {
       if (convStore.listRunningConversationIds().some(convId => isListed(convId) && isWorking(convId))) return "waiting";
-      if (convStore.listInternalQueuedMessages().some(message => message.source === "daemon")) return "waiting";
+      if (convStore.listInternalQueuedMessages().some(message => message.source === "daemon" && isListed(message.convId))) return "waiting";
       return "ready";
     }
     if (waitTarget.type === "conversation") {
@@ -4161,6 +4161,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           await convStore.pushGlobalIdleQueuedMessage(cmd.convId, cmd.text, cmd.images, {
             id: queueId,
             command: queuedCommand,
+            automation: cliDelegationAutomation(cmd),
+            replyTo: chatReplyId(cmd.replyTo),
             target: cmd.target ?? "conversation",
             provider: queuedDraftSettings?.provider ?? cmd.provider,
             model: queuedDraftSettings?.model ?? cmd.model,
@@ -4231,7 +4233,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const definition = queuedCommandDefinitions.get(existing.command.name);
           const validationError = cmd.images?.length
             ? `Queued ${existing.command.name} cannot have attachments`
-            : definition?.validate(cmd.text) ?? `Unsupported queued command: ${existing.command.name}`;
+            : definition ? definition.validate(cmd.text) : `Unsupported queued command: ${existing.command.name}`;
           if (validationError) {
             server.sendTo(client, { type: "error", reqId: cmd.reqId, message: validationError });
             break;

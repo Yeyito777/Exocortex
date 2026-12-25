@@ -4,10 +4,11 @@ import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { listUserMacros, userMacrosPath } from "./user-macros";
 import { join } from "node:path";
+import { registerAppConversation, removeAppConversationRecord } from "./app-registry";
 import { resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./message-queue";
 import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
 import { DaemonServer, type ConnectedClient } from "./server";
-import { listSummaries, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
+import { purge, listSummaries, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
 import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
 import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedMessageCount } from "./streaming";
 import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
@@ -1140,6 +1141,30 @@ describe("handler daemon-owned queue", () => {
     }
   });
 
+  test("global /queue ignores queued input in a hidden app conversation", async () => {
+    const target = mkId("queue-visible");
+    const hidden = mkId("queue-hidden");
+    create(target, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    await registerAppConversation({
+      convId: hidden, app: "queue-test", lifetime: "ephemeral", createdAt: Date.now(), lastActivityAt: Date.now(),
+      system: { text: "", base: "none" }, builtin: [], appTools: [],
+    });
+    try {
+      create(hidden, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+      setActiveJob(hidden, new AbortController(), Date.now());
+      createHandler({ sendTo() {}, broadcast() {}, sendToSubscribers() {} } as never);
+      await pushQueuedMessage(hidden, "after app turn", "message-end");
+      const visible = await pushGlobalIdleQueuedMessage(target, "when idle");
+      await queueSettles(() => !getQueuedMessageById(visible.id));
+      expect(orchestrateSendMessage.mock.calls.some(call => call[3] === target)).toBe(true);
+      expect(getQueuedMessages(hidden)).toHaveLength(1);
+    } finally {
+      clearActiveJob(hidden);
+      purge(hidden);
+      removeAppConversationRecord(hidden);
+    }
+  });
+
   test("waits in the daemon for a targeted conversation to become idle", async () => {
     const targetId = mkId("queue-target");
     const dependencyId = mkId("queue-dependency");
@@ -1218,6 +1243,23 @@ describe("handler daemon-owned queue", () => {
     }
   });
 
+  test("scheduled queue entries retain reply targets and delegation provenance", async () => {
+    const id = mkId("queue-attribution");
+    const sender = mkId("queue-sender");
+    create(id, "openai", "gpt-6.3-astra");
+    create(sender, "openai", "gpt-6.3-astra");
+    const handle = createHandler({ sendTo() {}, broadcast() {}, sendToSubscribers() {} } as never);
+    const base = {
+      type: "queue_message", convId: id, timing: "message-end", source: "global-idle",
+      waitTarget: { type: "delay", delayMs: 60_000, label: "1m" },
+    } as const;
+    await handle({} as never, { ...base, queueId: "delayed-reply", text: "yes", replyTo: "m1" });
+    await handle({} as never, { ...base, queueId: "delayed-agent", text: "done", delegation: true, sender });
+    expect(getQueuedMessageById("delayed-agent")).toBeDefined();
+    expect([getQueuedMessageById("delayed-reply")?.replyTo, getQueuedMessageById("delayed-agent")?.automation])
+      .toEqual(["m1", { kind: "exo_send", sourceId: sender }]);
+  });
+
   test("a due /queue entry steers a Claude Code turn sleeping inside a long chrono call", async () => {
     const id = mkId("queue-delay-sleeping");
     create(id, "anthropic", DEFAULT_MODEL_BY_PROVIDER.anthropic);
@@ -1241,7 +1283,7 @@ describe("handler daemon-owned queue", () => {
           queueId,
           convId: id,
           text,
-          ...(queueId === "delayed-command" ? { command: { name: "/replay" } } : {}),
+          ...(queueId === "delayed-command" ? { command: { name: "/replay" } } : { replyTo: "m2" }),
           timing: "message-end",
           source: "global-idle",
           target: "conversation",
@@ -1251,7 +1293,7 @@ describe("handler daemon-owned queue", () => {
       await queueSettles(() => steer.mock.calls.length > 0 && getQueuedMessageById("delayed-text")?.timing === "next-turn");
       expect(steer).toHaveBeenCalled();
       expect(getQueuedMessageById("delayed-text")).toEqual(expect.objectContaining({
-        convId: id, text: "check the build", timing: "next-turn", source: "daemon",
+        convId: id, text: "check the build", timing: "next-turn", source: "daemon", replyTo: "m2",
       }));
       expect(getQueuedMessageById("delayed-text")?.waitTarget).toBeUndefined();
       // A command cannot run inside the sleeping turn; it waits for the turn to end.
@@ -1664,6 +1706,15 @@ describe("handler daemon-owned queue", () => {
       message: "Usage: /compact",
     }));
     expect(getQueuedMessageById("editable-command-id")?.text).toBe("/compact");
+    await handle({} as never, {
+      type: "update_queued_message",
+      reqId: "valid-command-edit",
+      queueId: "editable-command-id",
+      text: "/compact ",
+      timing: "message-end",
+    });
+    expect(sent.at(-1)).toMatchObject({ type: "ack", reqId: "valid-command-edit" });
+    expect(getQueuedMessageById("editable-command-id")).toMatchObject({ text: "/compact ", command: { name: "/compact" } });
     removeQueuedMessageById("editable-command-id");
   });
 
