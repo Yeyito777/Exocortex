@@ -208,8 +208,17 @@ export function setActiveJob(
   activeJobs.set(convId, ac);
   activeJobKinds.set(convId, kind);
   const wasRecoverable = restartRecoverableJobs.has(convId);
-  if (restartRecoverable) restartRecoverableJobs.add(convId);
-  else restartRecoverableJobs.delete(convId);
+  // Stop takes effect before a provider finishes unwinding. Keep waiting for
+  // cleanup, but neither the live journal nor graceful restart may revive it.
+  if (ac.signal.aborted && ac.signal.reason !== "daemon-restart") restartRecoverable = false;
+  if (restartRecoverable) {
+    restartRecoverableJobs.add(convId);
+    ac.signal.addEventListener("abort", () => {
+      if (ac.signal.reason !== "daemon-restart" && activeJobs.get(convId) === ac) {
+        noteRestartRecoverableJobs(restartRecoverableJobs.delete(convId));
+      }
+    }, { once: true });
+  } else restartRecoverableJobs.delete(convId);
   noteRestartRecoverableJobs(wasRecoverable !== restartRecoverable);
   streamingStartedAt.set(convId, startedAt);
   if (kind === "assistant") {

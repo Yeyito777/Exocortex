@@ -6,7 +6,7 @@ import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathFo
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
 import { DEFAULT_EFFORT } from "./messages";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
-import { beginStreamHandoff, clearStreamHandoff } from "./streaming";
+import { beginStreamHandoff, clearStreamHandoff, setRestartRecoverableJobsListener } from "./streaming";
 
 const orchestrateReplayConversation = mock(async () => ({ ok: true }));
 const orchestrateGoalCycle = mock(async () => ({ ok: true }));
@@ -146,6 +146,35 @@ describe("restart recovery file", () => {
       resetAppRegistryForTests();
       setAppRegistryPathForTests(null);
       rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  test("user Stop during teardown excludes both new and replayed turns from restart", async () => {
+    const ordinary = makeConversation("stopped");
+    const replay = makeConversation("stopped-replay");
+    const live = makeConversation("still-running");
+    let finish!: (outcome: { ok: boolean }) => void;
+    orchestrateReplayConversation.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    expect(recoverInterruptedStreams(makeServer(), [replay])).toEqual([replay]);
+    const journal: string[][] = [];
+    setRestartRecoverableJobsListener(ids => journal.push(ids));
+    try {
+      const a = new AbortController(), b = new AbortController();
+      setActiveJob(ordinary, a, Date.now());
+      setActiveJob(replay, b, Date.now());
+      setActiveJob(live, new AbortController(), Date.now());
+      // The handler acknowledges Stop before provider cleanup clears the job.
+      a.abort();
+      b.abort();
+      const prepared = await prepareCatchableShutdownForReplay(0);
+      expect(prepared.stillStreaming).toHaveLength(3);
+      expect(prepared.convIds).toEqual([live]);
+      expect(readInterruptedStreamIds()).toEqual([live]);
+      expect(journal.at(-1)).toEqual([live]);
+    } finally {
+      setRestartRecoverableJobsListener(null);
+      finish({ ok: false });
+      for (const id of [ordinary, replay, live]) clearActiveJob(id);
     }
   });
 

@@ -121,7 +121,10 @@ export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_REST
   // A replay still being loaded has nothing to save, and is refused once it is: not waited for.
   const running = () => convStore.listRunningConversationIds().filter(id => convStore.getActiveJob(id) || !notReplayedYet.has(id));
   let stillStreaming = running();
-  record([...convStore.listRestartRecoverableConversationIds(), ...[...notReplayedYet].filter(id => convStore.hasConversation(id))]);
+  // Once a replay has an active job, that job alone decides recoverability:
+  // its promise can still be pending while a user cancellation unwinds.
+  const loading = [...notReplayedYet].filter(id => convStore.hasConversation(id) && !convStore.getActiveJob(id));
+  record([...convStore.listRestartRecoverableConversationIds(), ...loading]);
   abortRunning(stillStreaming);
 
   const deadline = Date.now() + timeoutMs;
