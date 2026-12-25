@@ -4,7 +4,7 @@
  * so the access token never reaches a shell, argv or a tool process.
  */
 import { getVerifiedSession, type VerifiedOpenAISession } from "./auth";
-import { CHATGPT_BASE_URL, OPENAI_API_IMAGE_GENERATIONS_URL, OPENAI_CODEX_RESPONSES_URL } from "./constants";
+import { CHATGPT_BASE_URL, OPENAI_API_IMAGE_EDITS_URL, OPENAI_API_IMAGE_GENERATIONS_URL, OPENAI_CODEX_RESPONSES_URL } from "./constants";
 import { AuthError } from "../errors";
 import { loadOpenAIApiKey } from "./api-key";
 import { recordApiKeyUsage } from "./api-key-usage";
@@ -120,7 +120,7 @@ function isModelRejection(status: number, body: string): boolean {
 export async function generateImageWithSession(
   session: ImageGenerationSession,
   prompt: string,
-  options: { signal?: AbortSignal; fetchImpl?: typeof fetch; stallTimeoutMs?: number; models?: readonly string[] } = {},
+  options: { references?: readonly string[]; signal?: AbortSignal; fetchImpl?: typeof fetch; stallTimeoutMs?: number; models?: readonly string[] } = {},
 ): Promise<GeneratedImage> {
   if (!prompt.trim()) throw new Error("Image prompt is empty");
   const models = options.models?.length ? options.models : [IMAGE_GENERATION_FALLBACK_MODEL];
@@ -141,7 +141,7 @@ async function requestImage(
   session: ImageGenerationSession,
   model: string,
   prompt: string,
-  options: { signal?: AbortSignal; fetchImpl?: typeof fetch },
+  options: { references?: readonly string[]; signal?: AbortSignal; fetchImpl?: typeof fetch },
 ): Promise<Response> {
   const headers = buildOpenAIHeaders({
     Authorization: `Bearer ${session.accessToken}`,
@@ -155,7 +155,10 @@ async function requestImage(
     body: JSON.stringify({
       model,
       instructions: IMAGE_GENERATION_INSTRUCTIONS,
-      input: [{ role: "user", content: [{ type: "input_text", text: prompt }] }],
+      input: [{ role: "user", content: [
+        { type: "input_text", text: prompt },
+        ...(options.references ?? []).map(image_url => ({ type: "input_image", image_url })),
+      ] }],
       tool_choice: "auto",
       parallel_tool_calls: false,
       tools: [{ type: "image_generation" }],
@@ -198,19 +201,30 @@ function isApiImageModelRejection(status: number, body: string): boolean {
 export async function generateImageWithApiKey(
   session: Pick<VerifiedOpenAISession, "accessToken" | "accountKey">,
   prompt: string,
-  options: { signal?: AbortSignal; fetchImpl?: typeof fetch; models?: readonly string[] } = {},
+  options: { references?: readonly string[]; signal?: AbortSignal; fetchImpl?: typeof fetch; models?: readonly string[] } = {},
 ): Promise<GeneratedImage> {
   if (!prompt.trim()) throw new Error("Image prompt is empty");
   const models = options.models?.length ? options.models : [API_IMAGE_MODELS[0]];
   const timeout = AbortSignal.timeout(API_IMAGE_TIMEOUT_MS);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   for (const [index, model] of models.entries()) {
-    const res = await (options.fetchImpl ?? fetch)(OPENAI_API_IMAGE_GENERATIONS_URL, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${session.accessToken}`, "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ model, prompt, n: 1 }),
-      signal,
-    });
+    const headers: Record<string, string> = { Authorization: `Bearer ${session.accessToken}`, Accept: "application/json" };
+    let body: FormData | string;
+    if (options.references?.length) {
+      body = new FormData();
+      body.set("model", model);
+      body.set("prompt", prompt);
+      for (const [i, url] of options.references.entries()) {
+        const [prefix, data] = url.split(",");
+        const type = prefix!.slice("data:".length, -";base64".length);
+        body.append("image[]", new Blob([Buffer.from(data!, "base64")], { type }), `ref-${i}.${type.slice("image/".length)}`);
+      }
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify({ model, prompt, n: 1 });
+    }
+    const url = options.references?.length ? OPENAI_API_IMAGE_EDITS_URL : OPENAI_API_IMAGE_GENERATIONS_URL;
+    const res = await (options.fetchImpl ?? fetch)(url, { method: "POST", headers, body, signal });
     const text = await res.text();
     if (!res.ok) {
       if (res.status === 401) throw new AuthError("The OpenAI API key was rejected (HTTP 401). Log in again with `/login openai key <api-key>`.");
@@ -248,7 +262,11 @@ export async function generateImageWithApiKey(
  * the public Images API when OpenAI runs on an API key (logged in with one,
  * or the ChatGPT session expired).
  */
-export async function generateImage(prompt: string, options: { signal?: AbortSignal } = {}): Promise<GeneratedImage> {
+export async function generateImage(prompt: string, options: { references?: readonly string[]; signal?: AbortSignal } = {}): Promise<GeneratedImage> {
+  if (options.references !== undefined && (!Array.isArray(options.references) ||
+      options.references.some(url => typeof url !== "string" || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+=*$/.test(url)))) {
+    throw new Error("Expected PNG, JPEG or WebP reference image data");
+  }
   const session = await getVerifiedSession();
   if (session.kind === "api_key") {
     return generateImageWithApiKey(session, prompt, { ...options, models: apiImageModels(loadOpenAIApiKey()?.models ?? []) });

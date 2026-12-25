@@ -4977,7 +4977,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // OpenAI login so no credential is handed to the tool's process.
         log("info", `handler: generate_image (${cmd.prompt.length} chars)`);
         server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-        generateImage(cmd.prompt)
+        generateImage(cmd.prompt, { references: cmd.references })
           .then((image) => {
             server.sendTo(client, { type: "image_generation_result", reqId: cmd.reqId, ...image });
           })

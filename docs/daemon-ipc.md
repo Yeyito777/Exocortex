@@ -95,7 +95,10 @@ accounts are unknown.
 daemon's own OpenAI login and answer `transcription_result` /
 `image_generation_result`. The `transcribe` and `image` tools use them, so no
 provider credential is ever handed to a tool process, its argv, environment or
-command text.
+command text. `generate_image` takes a `prompt` and optional `references`, an
+ordered array of base64 data URLs for PNG, JPEG or WebP images. The CLI reads
+each `--ref PATH` locally. The daemon receives no paths and forwards the
+images in argument order.
 
 For an idle conversation ending in repeated errors, `trim_conversation` with
 `mode: "duplicate-errors"` and a positive `count` removes up to that many
