@@ -5,6 +5,7 @@ import type { ConversationSummary, FolderSummary } from "./messages";
 import type { Event } from "./protocol";
 import { buildDisplayRows } from "./sidebar";
 import { createSidebarState } from "./sidebar";
+import { applyPendingSidebarItemsMove } from "./sidebar/optimisticmove";
 import { overlayPendingSidebarMoves } from "./sidebar/pendingmoves";
 import type { SidebarFolderView } from "./sidebar/tree";
 import { createInitialState, type RenderState } from "./state";
@@ -272,6 +273,31 @@ for (const view of ["navigate", "tree"] as const) {
 }
 
 describe("optimistic sidebar moves", () => {
+  test("a folder move can also patch its newly muted children", () => {
+    const state = setup("tree");
+    const sidebar = state.sidebar;
+    sidebar.folders[0]!.muted = true;
+    const original = { ...sidebar.folders[1]! };
+    const item = { type: "folder", id: "beta" } as const;
+    expect(applyPendingSidebarItemsMove(sidebar, [item], "alpha", undefined, {})).not.toBeNull();
+    const moved = sidebar.folders.find(row => row.id === "beta")!;
+    const child = sidebar.conversations.find(row => row.id === "b-child")!;
+    handleEvent({
+      type: "sidebar_state_patched",
+      folders: [{ ...moved }],
+      conversations: [{ ...child, notificationsMuted: true, title: "updated" }],
+    }, state, daemon);
+    expect(sidebar.conversations.find(row => row.id === "b-child")?.title).toBe("updated");
+    const pending = sidebar.pendingMoves.length;
+    handleEvent({
+      type: "sidebar_state_patched",
+      folders: [original],
+      conversations: [{ ...child, notificationsMuted: false }],
+    }, state, daemon);
+    expect(sidebar.folders.find(row => row.id === "beta")?.parentId).toBeNull();
+    expect(pending).toBe(0);
+  });
+
   test("a conversation still swaps immediately", () => {
     const state = setup("navigate");
     state.sidebar.conversations = [conversation("c1", 0), conversation("c2", 1), conversation("c3", 2)];

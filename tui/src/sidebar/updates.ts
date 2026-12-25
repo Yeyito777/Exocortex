@@ -65,7 +65,7 @@ export function applySidebarStatePatch(sidebar: SidebarState, patch: SidebarStat
     sidebar,
     [...conversations.values()].sort(compareSidebarOrder),
     [...folders.values()].sort(compareSidebarOrder),
-    "delta",
+    patch,
   );
 }
 
@@ -165,7 +165,7 @@ export function updateConversationList(
   sidebar: SidebarState,
   conversations: ConversationSummary[],
   folders: FolderSummary[] = sidebar.folders,
-  source: "snapshot" | "delta" = "snapshot",
+  source: "snapshot" | SidebarStatePatchedEvent = "snapshot",
 ): void {
   conversations = keepOptimisticConversations(sidebar, conversations);
   sidebar.listLoaded = true;
