@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "fs/promises";
 import { mkdtemp, readFile, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -76,6 +77,33 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     expect((await writeStdin.execute({ session_id: body.session_id, chars: "late\n" }, ctx)).isError).toBe(true);
     const finished = await writeStdin.execute({ session_id: body.session_id, yield_time_ms: 0 }, ctx);
     expect(JSON.parse(finished.output).exit_code).toBe(0);
+  });
+
+  test("a poll racing completion includes the last output with the exit code", async () => {
+    const initial = await run("read -r value; printf last-line; exit 7", { yield_time_ms: 0 });
+    const { session_id } = JSON.parse(initial.output);
+    const session = internals.sessions.get(session_id)!;
+    // Return the size as of the poll, but let the runner finish before the
+    // daemon gets that snapshot back from the filesystem.
+    const file = await fs.open(session.outputPath, "r");
+    const snapshot = await file.stat();
+    const open = spyOn(fs, "open").mockResolvedValueOnce(file);
+    file.stat = (async () => {
+      session.runner!.stdin.write(JSON.stringify({ type: "input", chars: "go\n" }) + "\n");
+      await session.done;
+      return snapshot;
+    }) as typeof file.stat;
+    try {
+      const poll = await writeStdin.execute({ session_id, yield_time_ms: 0 }, context);
+      const body = JSON.parse(poll.output);
+      expect(body.exit_code).toBe(7);
+      expect(body.output).toContain("last-line");
+      const again = await writeStdin.execute({ session_id, yield_time_ms: 0 }, context);
+      expect(JSON.parse(again.output).output).toBe("");
+    } finally {
+      open.mockRestore();
+      await file.close();
+    }
   });
 
   test("allocates a real PTY and supports interactive input", async () => {

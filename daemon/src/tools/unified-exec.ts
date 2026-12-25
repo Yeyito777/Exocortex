@@ -178,6 +178,8 @@ function decodeOutput(bytes: Buffer): { text: string; length: number } {
 }
 
 async function result(session: Session, startedAt: number, tokens: number): Promise<ToolResult> {
+  const closed = session.closed;
+  let cursor = session.cursor;
   let output = "";
   let originalBytes = 0;
   let clipped = false;
@@ -185,20 +187,24 @@ async function result(session: Session, startedAt: number, tokens: number): Prom
     const file = await open(session.outputPath, "r");
     try {
       const size = (await file.stat()).size;
-      originalBytes = Math.max(0, size - session.cursor);
+      originalBytes = Math.max(0, size - cursor);
       // Approximate token budgets deliberately have a hard byte ceiling too.
       const bytes = Buffer.alloc(Math.min(originalBytes, tokens * 4 + 4));
-      const { bytesRead } = await file.read(bytes, 0, bytes.length, session.cursor);
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, cursor);
       const decoded = decodeOutput(bytes.subarray(0, bytesRead));
       output = safeSlice(decoded.text, tokens * 4);
       clipped = originalBytes > bytesRead || output.length < decoded.text.length;
       // Keep an incomplete UTF-8 tail for the next poll. Budget-clipped output
       // remains available in the output artifact instead of being replayed.
-      session.cursor = clipped ? size : session.cursor + decoded.length;
+      cursor = clipped ? size : cursor + decoded.length;
     } finally { await file.close(); }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") session.error = String(error);
   }
+  // A runner may flush its last bytes and exit during stat/read/close. Only
+  // return an exit code with a final snapshot. Retry once from the same cursor.
+  if (!closed && session.closed) return result(session, startedAt, tokens);
+  session.cursor = cursor;
   const truncated = session.truncated || clipped;
   return {
     output: JSON.stringify({
