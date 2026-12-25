@@ -281,16 +281,18 @@ test("a reminder in the session file is passed on as the response to it starts, 
     const seen: string[] = [];
     const { session, runtime } = open();
     const state = createClaudeStreamState({
-      ...callbacks(), onProviderRound: () => { seen.push("round"); }, onProviderReminder: text => { seen.push(text); },
+      ...callbacks(), onProviderRound: () => { seen.push("round"); }, onProviderReminder: text => { seen.push(text); }, onText: text => { seen.push(text); },
     }, "/work", "p1");
     const turn = session.run(state, [{ type: "text", text: "go" }], undefined, undefined);
     await tick();
     runtime().emit(init, callStart, call("a1", "t1", "ls"), output("u1", "t1", "x"));
-    await tick();
+    // The first response waits for its own look at the file.
+    for (let i = 0; i < 400 && !seen.includes("round"); i++) await Bun.sleep(5);
     remind("Say what you're doing.");
-    runtime().emit(callStart, text("a2", "done"), result("p1"));
+    const textDelta = { type: "stream_event", session_id: SESSION, parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "done" } } };
+    runtime().emit(callStart, textDelta, text("a2", "done"), result("p1"));
     await turn;
-    expect(seen).toEqual(["round", "Say what you're doing."]);
+    expect(seen).toEqual(["round", "Say what you're doing.", "done"]);
   } finally {
     if (configDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = configDir;
   }

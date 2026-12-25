@@ -24,7 +24,6 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { totalmem } from "os";
-import { join } from "path";
 import type { Query, SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { createAbortError, createDetachedTurnError } from "../../abort";
 import type { ToolExecutor } from "../../agent";
@@ -572,6 +571,8 @@ export class ClaudeCodeSession {
   private readonly taskStarts: Record<string, number>;
   /** Finished tasks Claude Code has yet to answer, each with a turn of its own, in order. */
   private notes: TaskNote[] = [];
+  /** The reminders found for a response, by the message that starts it. */
+  private readonly reminders = new WeakMap<SdkRecord, string[]>();
   /** Main-thread model calls Claude Code has made since its last result. */
   private callsSinceResult = 0;
   /** Running tool calls Claude Code can move to the background, by tool use id. */
@@ -739,7 +740,7 @@ export class ClaudeCodeSession {
         source: queued ?? null,
         input: null,
         backlog: null,
-        reminders: new SessionReminders(),
+        reminders: new SessionReminders(claudeSessionDir(state.cwd, this.account)),
         finish: (result, error) => {
           clearInterval(heartbeat);
           signal?.removeEventListener("abort", onAbort);
@@ -834,11 +835,24 @@ export class ClaudeCodeSession {
     for (const waiter of this.bindingWaiters.splice(0)) waiter.reject(new Error("The Claude Code process closed."));
   }
 
+  /**
+   * Find the reminders Claude Code added to the request `message` starts to
+   * answer. What it sends next waits meanwhile, so they are shown before it.
+   */
+  private async readReminders(turn: Turn, message: SdkRecord): Promise<void> {
+    const sessionId = str(message.session_id) ?? this.sessionId;
+    if (!sessionId) return;
+    const found = await turn.reminders.take(sessionId);
+    if (found.length > 0) this.reminders.set(message, found);
+  }
+
   private async read(): Promise<void> {
     try {
       for await (const message of this.runtime) {
         const record = asRecord(message);
-        if (record) this.dispatch(record);
+        if (!record) continue;
+        if (this.turn && startsModelCall(record)) await this.readReminders(this.turn, record);
+        this.dispatch(record);
       }
       this.fail(new Error("Claude Code exited before finishing the turn."));
     } catch (error) {
@@ -998,7 +1012,7 @@ export class ClaudeCodeSession {
     }
     try {
       this.noteProgress(message);
-      if (startsModelCall(message)) this.passReminders(turn);
+      for (const text of this.reminders.get(message) ?? []) turn.state.callbacks.onProviderReminder?.(text);
       pushClaudeMessage(turn.state, message);
     } catch (error) {
       this.failTurn(turn, error);
@@ -1006,13 +1020,6 @@ export class ClaudeCodeSession {
     }
     if (message.type === "result" && turn.state.done) turn.through = str(message.uuid);
     this.complete(turn);
-  }
-
-  /** Show the reminders Claude Code added to the request being answered now. */
-  private passReminders(turn: Turn): void {
-    if (!this.sessionId) return;
-    const file = join(claudeSessionDir(turn.state.cwd, this.account), `${this.sessionId}.jsonl`);
-    for (const text of turn.reminders.take(file)) turn.state.callbacks.onProviderReminder?.(text);
   }
 
   /** End the turn at its result, unless Claude Code has queued input of it still to take in. */
