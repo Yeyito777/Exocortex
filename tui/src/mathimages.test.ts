@@ -252,6 +252,31 @@ describe("markdown and block rendering", () => {
     expect(renderBlockCached(block, 60, tools, styles, false).images).toBeUndefined();
   });
 
+  test("the shared block cache budgets each math PNG once across its rows", async () => {
+    // One image fits the 4 MiB per-block limit, two distinct images exceed it.
+    mathImagesInternalsForTest.reset({
+      setting: "image",
+      rasterize: async ({ id }) => ({
+        id, ok: true, base64: String(id).padEnd(3 * 1024 * 1024, "A"),
+        pixelWidth: 80, pixelHeight: 32, cols: 10, rows: 2,
+      }),
+    });
+    const tools: never[] = [];
+    const styles: never[] = [];
+    const render = (text: string) => renderBlockCached({ type: "text", text }, 60, tools, styles, false, false, true);
+    const one = "$$x^2$$";
+    const two = one + "\n\n$$y^2$$";
+    expect(render(two).mathPending).toBe(true);
+    await Promise.resolve();
+    const repeated = one + "\n\n" + one;
+    const small = render(repeated);
+    expect(small.images?.filter(Boolean)).toHaveLength(4);
+    expect(render(repeated) === small).toBe(true);
+    const large = render(two);
+    expect(large.images?.filter(Boolean)).toHaveLength(4);
+    expect(render(two) === large).toBe(false);
+  });
+
   test("history anchors place the image, and a trailing equation is not trimmed", async () => {
     const fake = fakeRasterizer();
     mathImagesInternalsForTest.reset({ setting: "image", rasterize: fake.rasterize });

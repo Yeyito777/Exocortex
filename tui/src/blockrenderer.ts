@@ -86,6 +86,16 @@ function wrapResultBytes(result: WrapResult): number {
   for (const spans of result.links ?? []) {
     for (const span of spans ?? []) bytes += 128 + span.target.length * 2;
   }
+  // The result keeps PNGs alive even after the math cache evicts them.
+  // Each base64 string is ASCII and shared across all rows of the image.
+  if (result.images) {
+    const seen = new Set<WrapImage["kitty"]>();
+    for (const row of result.images) {
+      if (!row || seen.has(row.image.kitty)) continue;
+      seen.add(row.image.kitty);
+      bytes += row.image.kitty.base64.length;
+    }
+  }
   return bytes;
 }
 
