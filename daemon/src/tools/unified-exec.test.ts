@@ -12,6 +12,7 @@ import { readBackgroundTaskRecord, removeBackgroundTaskRecord } from "../backgro
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "../daemon-lifecycle";
 import type { ActiveToolBackgrounder, BackgroundTaskCompletion, ToolExecutionContext } from "./types";
 import { waitForConversationTask } from "../conversation-activity";
+import { raceAbort } from "../abort";
 
 const context: ToolExecutionContext = { conversationId: "unified-exec-test", provider: "openai", cwd: tmpdir() };
 const outputPaths = new Set<string>();
@@ -312,6 +313,40 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     const second = JSON.parse((await writeStdin.execute({ session_id: first.session_id, chars: "go\n", yield_time_ms: 10_000 }, context)).output);
     expect(second.exit_code).toBe(0);
     expect(second.output).toStartWith("€ RESULT=42\n");
+  });
+
+  test("an interrupted poll cannot consume unread output while the capture is being read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "exec-poll-"));
+    const outputPath = join(dir, "capture");
+    let id = 2 ** 31 - 1;
+    while (internals.sessions.has(id)) id--;
+    const done = Promise.resolve();
+    const noop = () => {};
+    const controller = new AbortController();
+    const input = { session_id: id };
+    try {
+      await Bun.write(outputPath, "seen-final output");
+      internals.sessions.set(id, {
+        id, owner: context.conversationId!, pid: 0, outputPath, cursor: 5, startedAt: Date.now(),
+        taskId: "exec:interrupted-poll", cwd: dir, title: "test", backgrounded: true, busy: false,
+        closed: true, code: 7, signal: null, truncated: false,
+        done, finish: noop, ready: done, started: noop, detached: done, didDetach: noop,
+      });
+      // Clearing the wait control precedes the async capture read. Abort after
+      // the read has started, so the registry discards the in-flight response.
+      const interrupted = writeStdin.execute({ ...input, max_output_tokens: 1 }, {
+        ...context,
+        registerBackgrounder: handler => { if (!handler) queueMicrotask(() => controller.abort()); },
+      }, controller.signal);
+      await expect(raceAbort(interrupted, controller.signal)).rejects.toThrow("Aborted");
+      await interrupted;
+      const retry = JSON.parse((await writeStdin.execute(input, context)).output);
+      expect(retry).toMatchObject({ output: "final output", exit_code: 7 });
+      expect(JSON.parse((await writeStdin.execute(input, context)).output).output).toBe("");
+    } finally {
+      internals.sessions.delete(id);
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("output budget spills without discarding the full captured output", async () => {

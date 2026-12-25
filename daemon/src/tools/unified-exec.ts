@@ -342,7 +342,15 @@ async function executeStdin(input: Record<string, unknown>, context?: ToolExecut
     context?.registerBackgrounder?.({ toolName: "write_stdin", toolCallId: context.toolCallId, background: () => { manual.resolve(); return !candidate.closed; } });
     try { await waitFor(session, Promise.race([session.done, manual.promise]), yieldMs, signal); }
     finally { context?.registerBackgrounder?.(null); }
-    return await result(session, startedAt, tokens);
+    // The registry discards an interrupted poll even if it was already reading
+    // the capture. Keep its unread bytes available before releasing busy.
+    const cursor = session.cursor;
+    const response = await result(session, startedAt, tokens);
+    if (signal?.aborted) {
+      session.cursor = cursor;
+      throw new DOMException("Aborted", "AbortError");
+    }
+    return response;
   } catch (error) {
     return { output: `write_stdin: ${error instanceof Error ? error.message : String(error)}`, isError: true };
   } finally { if (session) session.busy = false; }
