@@ -982,6 +982,37 @@ describe("queued next-turn messages", () => {
     expect(events).toEqual(["round:assistant,user"]);
   });
 
+  test("an edited input rejoins the running turn when cancellation arrives before the withdrawal reply", async () => {
+    const { session, runtime } = open();
+    const queue = new FakeQueue();
+    queue.set({ id: "q1", text: "use clang" });
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work", "p1"), [{ type: "text", text: "build" }], undefined, undefined, [], queue);
+    runtime().emit(lifecycle("p1", "started"), init, call("a1", "t1", "make"));
+    for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+
+    const reply = Promise.withResolvers<boolean>();
+    runtime().cancelAsyncMessage = uuid => {
+      runtime().emit(lifecycle(uuid, "cancelled"), output("u1", "t1", "built"));
+      return reply.promise;
+    };
+    queue.set({ id: "q1", text: "use gcc" });
+    // The tool result confirms that the preceding cancellation was processed.
+    for (let i = 0; i < 50 && !events.length; i++) await tick();
+    expect(events).toEqual(["round:assistant,user"]);
+    reply.resolve(true);
+    for (let i = 0; i < 50 && sentInput(runtime()).length < 2; i++) await tick();
+    const sent = sentInput(runtime());
+    const replacements = sent.slice(1).map(input => String(input.uuid));
+    runtime().emit(...replacements.map(id => lifecycle(id, "started")), text("a2", "done"), answered("p1", ...replacements));
+    await turn;
+    expect(sent.map(input => input.message.content)).toEqual([
+      [{ type: "text", text: "use clang" }],
+      [{ type: "text", text: "use gcc" }],
+    ]);
+    expect(events).toEqual(["round:assistant,user", "input:use gcc"]);
+  });
+
   test("one Claude Code took in before it could be withdrawn still joins the turn as it was sent", async () => {
     const { session, runtime } = open();
     const queue = new FakeQueue();

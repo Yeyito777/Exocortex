@@ -403,7 +403,12 @@ class TurnInput {
 
   /** Claude Code dropped the message sent as `uuid`. */
   drop(uuid: string): void {
-    if (this.forget(uuid)) this.dropped();
+    const withdrawing = this.withdrawing.has(uuid);
+    if (!this.forget(uuid) || this.ended) return;
+    // Either the cancelled frame or the withdrawal reply can arrive first.
+    // Send an edit once, before dropping the old version can end the turn.
+    if (withdrawing) this.sync();
+    this.dropped();
   }
 
   end(): void {
@@ -432,9 +437,8 @@ class TurnInput {
       if (this.withdrawing.has(uuid) || pending.some(input => sameInput(input, sent))) continue;
       this.withdrawing.add(uuid);
       void this.withdraw(uuid).then((withdrawn) => {
-        if (!this.withdrawing.delete(uuid) || !withdrawn) return;
-        this.drop(uuid);
-        this.scheduleSync();
+        if (withdrawn) this.drop(uuid);
+        else this.withdrawing.delete(uuid);
       });
     }
     for (const input of pending) {
