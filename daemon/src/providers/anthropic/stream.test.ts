@@ -64,6 +64,37 @@ describe("Claude Code stream translation", () => {
     expect(state.pendingText).toBe("");
   });
 
+  for (const [kind, refusal] of [
+    ["rate_limit", "You've hit your session limit"],
+    ["billing_error", "Your credit balance is too low to access the API."],
+  ] as const) {
+    test(`a synthetic ${kind} refusal cannot replace partial output in the retry history`, () => {
+      const rounds: ProviderRound[] = [];
+      const state = createClaudeStreamState({ ...recorder().callbacks, onProviderRound: round => rounds.push(round) }, "/work");
+      state.apiCredit = kind === "billing_error";
+      pushClaudeMessage(state, se({ type: "content_block_delta", delta: { type: "text_delta", text: "Work so far." } }));
+      pushClaudeMessage(state, {
+        type: "assistant", uuid: "error", session_id: SESSION, error: kind,
+        message: { model: "<synthetic>", content: [{ type: "text", text: refusal }] },
+      });
+      expect(() => pushClaudeMessage(state, { type: "result", subtype: "success", is_error: true, result: refusal })).toThrow(refusal);
+      expect(rounds.map(round => round.messages)).toEqual([[{ role: "assistant", content: [{ type: "text", text: "Work so far." }] }]]);
+    });
+  }
+
+  test("an immediate overage stop keeps an in-flight tool call for the retry", () => {
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({ ...recorder().callbacks, onProviderRound: round => rounds.push(round) }, "/work");
+    for (const frame of TOOL_TURN.slice(0, 6)) pushClaudeMessage(state, frame);
+    expect(() => pushClaudeMessage(state, { type: "rate_limit_event", rate_limit_info: { status: "allowed", isUsingOverage: true } })).toThrow(ClaudeOverageError);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages).toMatchObject([
+      { role: "assistant", content: [{ type: "tool_use", id: "toolu_1" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", is_error: true }] },
+    ]);
+    expect(rounds[0].messages[1].providerData).toBeUndefined();
+  });
+
   test("reports Claude Code's own context compaction with its token counts", () => {
     const { callbacks } = recorder();
     const compactions: unknown[] = [];
@@ -547,18 +578,22 @@ describe("a Fable turn that runs out of Fable allowance", () => {
     // Even when its wording speaks of usage credits (the plan ran out and extra usage has none).
     const { state: spent } = fableState();
     pushClaudeMessage(spent, { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "seven_day", resetsAt: RESET, overageStatus: "rejected", overageDisabledReason: "out_of_credits" } });
-    expect(thrown(() => pushClaudeMessage(spent, result("You're out of usage credits · resets Nov 14, 3am")))).not.toBeInstanceOf(ClaudeFableLimitError);
+    const outOfCredits = thrown(() => pushClaudeMessage(spent, result("You're out of usage credits · resets Nov 14, 3am")));
+    expect(outOfCredits).not.toBeInstanceOf(ClaudeFableLimitError);
+    expect(isUsageLimitError(outOfCredits)).toBe(true);
     // The 1M context window needing usage credits is about the window, not Fable's allowance.
     expect(thrown(() => pushClaudeMessage(fableState().state, result("API Error: Usage credits required for 1M context · run /usage-credits to turn them on")))).not.toBeInstanceOf(ClaudeFableLimitError);
   });
 
   test("Fable billed to paid extra usage stops the turn as a Fable limit; any other overage as a plan limit", () => {
-    const { state, headers } = fableState();
+    const { state, headers, rounds } = fableState();
     try {
+      pushClaudeMessage(state, se({ type: "content_block_delta", delta: { type: "text_delta", text: "Started." } }));
       const overage = { ...REFUSAL, overageStatus: "allowed", isUsingOverage: true };
       const error = thrown(() => pushClaudeMessage(state, { type: "rate_limit_event", rate_limit_info: overage }));
       expect(error).toBeInstanceOf(ClaudeFableLimitError);
       expect((error as ClaudeFableLimitError).resetAt).toBe(RESET * 1000);
+      expect(rounds.map(round => round.messages)).toEqual([[{ role: "assistant", content: [{ type: "text", text: "Started." }] }]]);
       applyUsageHeaders(headers[0]);
       expect(getAccountLimitedUntil("test-fable-stream")).toBeNull();
       // The whole plan on overage: not Fable's doing.
@@ -573,9 +608,11 @@ describe("a Fable turn that runs out of Fable allowance", () => {
   });
 
   test("Claude Code switching the session off Fable by itself restarts the turn under Exocortex's routing", () => {
-    const { state } = fableState();
+    const { state, rounds } = fableState();
+    pushClaudeMessage(state, se({ type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Started." } }));
     const switched = { type: "system", subtype: "model_consent_fallback", choice: "cancelled", original_model: "claude-fable-5-2", fallback_model: "claude-opus-5-5", content: "Switched to Opus 5.5 for this session · Fable 5.2 requires usage credits · /model to change", session_id: SESSION };
     expect(thrown(() => pushClaudeMessage(state, switched))).toBeInstanceOf(ClaudeFableLimitError);
+    expect(rounds.map(round => round.messages)).toEqual([[{ role: "assistant", content: [{ type: "thinking", thinking: "Started.", signature: "" }] }]]);
     // Another model's session is left alone.
     const { callbacks } = recorder();
     expect(thrown(() => pushClaudeMessage(createClaudeStreamState(callbacks, "/work"), switched))).toBeNull();

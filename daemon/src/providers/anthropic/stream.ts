@@ -604,14 +604,14 @@ function handleRateLimit(state: ClaudeStreamState, info: SdkRecord): void {
     logFableLimit(overage ? "a rate limit event moving the turn onto extra usage" : "a rejecting rate limit event", info);
     state.fableLimit = { resetAt: epochSecondsToMs(info.resetsAt) };
     // Past the allowance Claude Code bills Fable to paid extra usage without asking: stop before it runs on.
-    if (overage) throw new ClaudeFableLimitError("Claude Code started billing Fable to extra usage: this account's Fable allowance has run out.", state.fableLimit.resetAt);
+    if (overage) failTurn(state, new ClaudeFableLimitError("Claude Code started billing Fable to extra usage: this account's Fable allowance has run out.", state.fableLimit.resetAt));
     return;
   }
   if (info.status === "rejected") state.planLimited = true;
   // Exocortex only draws on the Claude subscription: stop instead of running
   // on paid extra usage. The turn runs again elsewhere, as at a usage limit.
   if (overage) {
-    throw new ClaudeOverageError("Claude Code moved this turn onto extra usage: the account's Claude subscription is at a usage limit.", epochSecondsToMs(info.resetsAt));
+    failTurn(state, new ClaudeOverageError("Claude Code moved this turn onto extra usage: the account's Claude subscription is at a usage limit.", epochSecondsToMs(info.resetsAt)));
   }
 }
 
@@ -663,6 +663,8 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
     if (!state.fableLimit) logFableLimit("a result's error text", { subtype: message.subtype, result: message.result, errors: message.errors });
     return new ClaudeFableLimitError(`Claude Code: ${text}`, state.fableLimit?.resetAt ?? null);
   }
+  // A plan rejection can name only the depleted extra usage in its result.
+  if (state.planLimited && /\bout of usage credits\b/i.test(text)) return new Error(`Claude Code usage limit: ${text}`);
   // Out of API credits (or refused by billing): waits for another key or a subscription, like a usage limit.
   if (apiCredit && isApiCreditRefusalText(text)) return new ApiCreditExhaustedError(`Claude Code: ${text}`);
   // The account's subscription is paused or switched off: another account or API credits take the turn.
@@ -674,6 +676,27 @@ function resultError(message: SdkRecord, state: Pick<ClaudeStreamState, "apiCred
     return new AuthError(`${text} Run \`claude auth login\` and try again.`);
   }
   return new Error(`Claude Code: ${text}`);
+}
+
+/** Immediate usage stops and error results must preserve the same work for a retry. */
+function failTurn(state: ClaudeStreamState, error: Error): never {
+  if (isUsageLimitError(error)) {
+    // Keep any complete assistant payload before the refusal. No resume
+    // marker: replay this tail after the last committed session boundary.
+    if (state.pendingThinking) {
+      state.blocks.push({ type: "thinking", text: state.pendingThinking, signature: "" });
+      pushMessageContent(state, "assistant", { type: "thinking", thinking: state.pendingThinking, signature: "" });
+      state.pendingThinking = "";
+    }
+    if (state.pendingText) {
+      state.blocks.push({ type: "text", text: state.pendingText });
+      pushMessageContent(state, "assistant", { type: "text", text: state.pendingText });
+      state.pendingText = "";
+    }
+    commitInterruptedRound(state);
+    commitRound(state, false);
+  }
+  throw error;
 }
 
 /** Feed one SDK message into the state. Throws on terminal errors. */
@@ -706,6 +729,9 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       if (message.uuid) state.lastChainUuid = String(message.uuid);
       if (noteSubscriptionBlock(state, message)) return;
       if (noteFableApiError(state, message)) return;
+      // A refusal echoed by the CLI isn't the completed text block for a
+      // pending delta. The following result reports the error to the caller.
+      if (message.error === "rate_limit" || message.error === "billing_error") return;
       handleAssistantMessage(state, message);
       return;
     }
@@ -727,24 +753,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
         return;
       }
       if (message.subtype !== "success" || message.is_error === true) {
-        const error = resultError(message, state);
-        if (isUsageLimitError(error)) {
-          // Keep any complete assistant payload before the refusal. No resume
-          // marker: replay this tail after the last committed session boundary.
-          if (state.pendingThinking) {
-            state.blocks.push({ type: "thinking", text: state.pendingThinking, signature: "" });
-            pushMessageContent(state, "assistant", { type: "thinking", thinking: state.pendingThinking, signature: "" });
-            state.pendingThinking = "";
-          }
-          if (state.pendingText) {
-            state.blocks.push({ type: "text", text: state.pendingText });
-            pushMessageContent(state, "assistant", { type: "text", text: state.pendingText });
-            state.pendingText = "";
-          }
-          commitInterruptedRound(state);
-          commitRound(state, false);
-        }
-        throw error;
+        failTurn(state, resultError(message, state));
       }
       state.done = true;
       state.stopReason = str(message.stop_reason) ?? "end_turn";
@@ -767,7 +776,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       // picks the account and model instead, so the turn starts over under its routing.
       if (message.subtype === "model_consent_fallback" && state.fableTurn) {
         logFableLimit("Claude Code switched the session's model itself", message);
-        throw new ClaudeFableLimitError(`Claude Code: ${str(message.content) ?? "Fable requires usage credits"}`, state.fableLimit?.resetAt ?? null);
+        failTurn(state, new ClaudeFableLimitError(`Claude Code: ${str(message.content) ?? "Fable requires usage credits"}`, state.fableLimit?.resetAt ?? null));
       }
       if (message.subtype === "api_retry") {
         state.callRetried = true;
