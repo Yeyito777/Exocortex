@@ -2241,6 +2241,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // warm-up let the turn be admitted first, under the old model. A command
   // waits only behind an earlier one that is still warming.
   const startingConversationCommands = new Map<string, Promise<void>>();
+  // Only the creation phase. Replays must be able to attach during the turn.
+  const appRunCreates = new Map<string, Promise<void>>();
   // Retries can arrive before the first publisher has a durable delivery receipt.
   const deliveringNotifications = new Map<string, Promise<void>>();
   /** Per client, the opens and older pages asked for that are not answered yet. */
@@ -5265,6 +5267,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         while (!cmd.convId && (convStore.hasConversation(id) || convStore.hasDeletedConversation(id))) id = convStore.generateId();
         const lifetime = cmd.lifetime ?? "ephemeral";
         const startedAt = typeof cmd.startedAt === "number" && Number.isFinite(cmd.startedAt) ? cmd.startedAt : Date.now();
+        const stillCurrent = appClientGuard(client);
+        // A reconnect may see the app record before the conversation exists.
+        // Wait for that create to settle before deciding whether to attach.
+        while (appRunCreates.has(id) && stillCurrent()) await appRunCreates.get(id);
+        if (!stillCurrent()) {
+          if (!client.socket.destroyed) fail("App session changed during creation");
+          break;
+        }
         // The same app_run sent again after a reconnect (its own convId): carry on with it instead of creating it twice.
         const resumedRun = cmd.convId !== undefined ? getAppRecord(cmd.convId) : undefined;
         if (resumedRun && convStore.hasConversation(id)) {
@@ -5282,8 +5292,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           break;
         }
         // Validation answers `error` with this reqId before anything is created.
-        const stillCurrent = appClientGuard(client);
-        await handleCommand(client, {
+        const creating = handleCommand(client, {
           type: "new_conversation",
           reqId: cmd.reqId,
           convId: id,
@@ -5300,6 +5309,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(cmd.route !== undefined ? { route: cmd.route } : {}),
           ...(cmd.sandbox !== undefined ? { sandbox: cmd.sandbox } : {}),
         });
+        appRunCreates.set(id, creating);
+        try {
+          await creating;
+        } finally {
+          appRunCreates.delete(id);
+        }
         if (!isAppConversation(id) || !convStore.hasConversation(id)) break;
         // Ends with its turn, also one the next daemon replays after a restart.
         const runRecord = getAppRecord(id);
