@@ -292,6 +292,36 @@ function longTurn(id: string, rounds: number): Conversation {
 }
 const blocksOf = (entry: DisplayEntry) => (entry as { blocks: unknown[] }).blocks;
 
+test("a folded split reply fetches each revealed display part only once per page", () => {
+  const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
+  conv.messages.push({ role: "user", content: "go", metadata: null });
+  // A long reply followed by calls and a short finish keeps the calls visible.
+  for (let i = 0; i < 40; i++) {
+    const id = `call-${i}`;
+    conv.messages.push(
+      { role: "assistant", metadata: null, content: [
+        ...(i === 0 ? [{ type: "text" as const, text: "progress ".repeat(40) }] : []),
+        { type: "tool_use", name: "Bash", id, input: { command: `echo ${i} ` + "x".repeat(900) } },
+      ] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "done" }], metadata: null },
+    );
+  }
+  conv.messages.push({ role: "assistant", content: "ok", metadata: null });
+  store.save(conv);
+  const count = parts();
+  expect(count).toBeGreaterThan(1);
+  const options = { byteBudget: 128 * 1024, elideFoldedWork: true, viewport: { ...viewport, folded: true } };
+  const memory = pageDisplayHistory(expected(conv), 5, undefined, options);
+  const queries = spyOn(store.db, "query");
+  try {
+    const page = store.loadDisplayPage(conv.id, 5, undefined, options)!;
+    expect(page.entries).toEqual(memory.entries);
+    expect(queries.mock.calls.filter(([sql]) => /full_json.*FROM display_parts/is.test(sql)).length).toBe(count);
+  } finally {
+    queries.mockRestore();
+  }
+});
+
 test("blocks by reference come a stored part at a time, none read twice", () => {
   const conv = longTurn("blocks", 100), all = blocksOf(expected(conv)[1]!);
   expect(parts()).toBeGreaterThan(8);

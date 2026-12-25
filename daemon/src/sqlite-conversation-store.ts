@@ -1240,18 +1240,21 @@ export class SqliteConversationStore implements ConversationRepository {
       full = tail !== undefined && bytes > tail.bytes;
     }
     if (blockCount > 0 && !full && next !== 0) throw broken("parts are missing");
-    const wholeParts = new Map<number, Block[]>();
+    // elideFoldedWork reveals blocks in order. Check the last part before
+    // asking SQLite: even a cached parse would fetch its full JSON every time.
+    let first = 0, whole: Block[] = [];
     return {
       entry: { ...entry, blocks },
       ...(options.folded ? { wholeBlock: (block: number) => {
+        if (block >= first && block < first + whole.length) return whole[block - first]!;
         const part = this.db.query<PartRow, [string, number, number, number]>(`
           SELECT part, first_block, full_json AS json, full_hash AS hash FROM display_parts
           WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<=? ORDER BY part DESC LIMIT 1
         `).get(id, row.pinned, row.entry_index, block);
         if (!part) throw broken("parts are missing");
-        let read = wholeParts.get(part.part);
-        if (!read) wholeParts.set(part.part, read = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part)));
-        return read[block - part.first_block]!;
+        whole = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part));
+        first = part.first_block;
+        return whole[block - first]!;
       } } : {}),
     };
   }
