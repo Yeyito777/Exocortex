@@ -228,12 +228,16 @@ async function refreshRemoteUsageForSession(
 
   const generation = usageGeneration;
   const refresh = (async () => {
+    // A summary can predate an expiry even when slow credit details finish
+    // after it. Only a new request can confirm the count past that expiry.
+    const requestedAt = Date.now();
     const responses = await fetchRemoteUsage(session);
     const usage = mergeRemoteUsage(
       usageForAccount(accountKey),
       responses.usage,
       responses.details,
       Date.now(),
+      requestedAt,
     );
     if (generation !== usageGeneration) return usageForAccount(accountKey);
     saveUsageForAccount(accountKey, usage);
@@ -307,9 +311,10 @@ function mergeRemoteUsage(
   payload: OpenAIRemoteUsagePayload | null,
   details: OpenAIResetCreditDetailsPayload | null,
   now: number,
+  requestedAt = now,
 ): UsageData {
   const windows = remoteWindows(payload, previous, now);
-  const resetCredits = remoteResetCredits(payload, details, previous?.resetCredits, now);
+  const resetCredits = remoteResetCredits(payload, details, previous?.resetCredits, requestedAt);
   return {
     fiveHour: windows.fiveHour,
     sevenDay: windows.sevenDay,

@@ -5,11 +5,13 @@ import { clearProviderAuth, saveProviderAuth } from "../../store";
 import {
   clearUsage,
   consumeUsageResetForSessionForTest,
+  getLastUsage,
   handleUsageHeaders,
   mergeRemoteUsageForTest,
   OPENAI_USAGE_ACCOUNT_KEY_HEADER,
   refreshUsage,
   setOpenAIUsageFetchForTest,
+  usageLimitResetAt,
 } from "./usage";
 import type { UsageData } from "../../messages";
 import type { StoredOpenAIAuthPool } from "./auth";
@@ -140,6 +142,44 @@ describe("OpenAI usage header parsing", () => {
       null,
       1_700_000_000_000,
     ).resetCredits).toEqual({ availableCount: 1, nextExpiresAt: null });
+  });
+
+  test("waiting for credit details cannot make a pre-expiry summary fresh again", async () => {
+    const clock = Date.now;
+    const expiry = 1_800_000_000_000;
+    let now = expiry - 1000;
+    const session = { accessToken: "", accountId: null, accountKey: null };
+    const slowDetails = Promise.withResolvers<Response>();
+    let calls = 0;
+    setOpenAIUsageFetchForTest(async input => {
+      if (String(input).endsWith("/wham/usage")) {
+        return Response.json({ rate_limit_reset_credits: { available_count: 2 } });
+      }
+      calls++;
+      if (calls === 2) return slowDetails.promise;
+      if (calls > 2) throw new Error("details unavailable");
+      return Response.json({ available_count: 2, credits: [expiry, expiry + 100_000].map(expires_at => ({ status: "available", expires_at })) });
+    });
+    try {
+      Date.now = () => now;
+      await usageLimitResetAt(session);
+      const original = { availableCount: 2, nextExpiresAt: expiry };
+      expect(getLastUsage()?.resetCredits).toEqual(original);
+
+      const refresh = usageLimitResetAt(session);
+      // Let the immediate summary finish while the details request is pending.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      now = expiry + 1;
+      slowDetails.reject(new Error("slow details failed"));
+      await refresh;
+      expect(getLastUsage()?.resetCredits).toEqual(original);
+
+      await usageLimitResetAt(session);
+      expect(getLastUsage()?.resetCredits).toEqual({ availableCount: 2, nextExpiresAt: null });
+      expect(calls).toBe(3);
+    } finally {
+      Date.now = clock;
+    }
   });
 
   test("uses the Codex WHAM reset endpoints and redeem request contract", async () => {
