@@ -13,13 +13,15 @@
  * replace it in place; the daemon's first one has no CPU yet, so the known
  * figures stay until it does.
  *
- * A group with several processes opens to its heaviest (click, Enter, l/h).
+ * Projects expand into rounds and conversations, then into the heaviest
+ * processes (click, Enter, l/h). CPU is averaged while the card is open.
  * The CPU and RAM headings choose the order (click, or Tab). The card owns
  * the keyboard: j/k move, Esc, q or g p close. A click on the block or anywhere
  * outside the card closes it too.
  */
 
-import type { ResourceGroup, ResourceProcess, ResourcesBreakdown, ResourcesBreakdownEvent, Event } from "./protocol";
+import { byUsage, resourceTree, smoothCpu, type ResourceRow } from "./resourcegroups";
+import type { ResourceProcess, ResourcesBreakdown, ResourcesBreakdownEvent, Event } from "./protocol";
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
 import type { ScreenRect } from "./historyimages";
@@ -44,6 +46,10 @@ export interface ResourcesPanelLayout {
 
 export interface ResourcesPanelState {
   breakdown: ResourcesBreakdown | null;
+  /** Display tree in stable CPU order. RAM order is derived without disturbing it. */
+  roots: ResourceRow[];
+  /** Only blend samples from the current watch, never a cached preview. */
+  live: boolean;
   /** The watch request; an error answering it means the daemon has no breakdown. */
   reqId: string;
   unavailable: boolean;
@@ -114,6 +120,8 @@ export function openResourcesPanel(state: RenderState, daemon: ResourcesRequeste
   cache.prefetchReqId = null;
   state.resourcesPanel = {
     breakdown: cache.breakdown,
+    roots: resourceTree(cache.breakdown?.groups ?? [], state.sidebar),
+    live: false,
     reqId: daemon.resourcesBreakdown(true),
     unavailable: false,
     sort: "cpu",
@@ -144,6 +152,7 @@ export function resourcesPanelReconnected(state: RenderState, daemon: ResourcesR
     return;
   }
   panel.reqId = daemon.resourcesBreakdown(true);
+  panel.live = false;
   panel.unavailable = false;
 }
 
@@ -182,8 +191,7 @@ const hasCpu = (breakdown: ResourcesBreakdown) => breakdown.groups.some(group =>
 export function handleResourcesBreakdownEvent(state: RenderState, event: ResourcesBreakdownEvent, daemon?: Partial<ResourcesRequester> | null, now = Date.now()): void {
   const cache = state.resourcesBreakdownCache;
   const panel = state.resourcesPanel;
-  const breakdown = keepKnownCpu(event.breakdown, panel?.breakdown ?? cache.breakdown);
-  cache.breakdown = breakdown;
+  cache.breakdown = keepKnownCpu(event.breakdown, cache.breakdown);
   cache.receivedAt = now;
   cache.unsupported = false;
   // A prefetch is done once it has CPU figures.
@@ -192,9 +200,28 @@ export function handleResourcesBreakdownEvent(state: RenderState, event: Resourc
     daemon?.resourcesBreakdown?.(false);
   }
   if (!panel) return;
-  panel.breakdown = breakdown;
+  const current = hasCpu(event.breakdown);
+  const prior = panel.live && panel.breakdown && current ? panel.breakdown : null;
+  panel.breakdown = prior ? smoothCpu(event.breakdown, prior) : cache.breakdown;
+  panel.roots = resourceTree(panel.breakdown.groups, state.sidebar, prior ? panel.roots : []);
+  panel.live = current;
   panel.unavailable = false;
-  const keys = new Set(breakdown.groups.map(group => group.key));
+  const keys = new Set<string>();
+  // A formerly standalone conversation can gain siblings during the watch.
+  // Open its new ancestors so the selection stays visible.
+  const collect = (rows: ResourceRow[]): boolean => {
+    let containsSelection = false;
+    for (const row of rows) {
+      keys.add(row.key);
+      if (row.key === panel.selected) containsSelection = true;
+      if ("children" in row && collect(row.children)) {
+        panel.expanded.add(row.key);
+        containsSelection = true;
+      }
+    }
+    return containsSelection;
+  };
+  collect(panel.roots);
   for (const key of panel.expanded) if (!keys.has(key)) panel.expanded.delete(key);
   if (panel.selected && !keys.has(panel.selected)) panel.selected = null;
 }
@@ -217,32 +244,35 @@ export function isResourcesBreakdownError(state: RenderState, event: Event): boo
 
 // ── Rows ─────────────────────────────────────────────────────────────
 
-export function sortedGroups(breakdown: ResourcesBreakdown, sort: ResourcesSort): ResourceGroup[] {
-  const cpu = (group: ResourceGroup) => group.cpuPercent ?? 0;
-  return [...breakdown.groups].sort((a, b) => sort === "cpu"
-    ? cpu(b) - cpu(a) || b.memoryBytes - a.memoryBytes || a.key.localeCompare(b.key)
-    : b.memoryBytes - a.memoryBytes || cpu(b) - cpu(a) || a.key.localeCompare(b.key));
-}
-
+type GroupRow = { type: "group"; group: ResourceRow; depth: number; parent?: string; expandable: boolean; expanded: boolean };
 type ContentRow =
-  | { type: "group"; group: ResourceGroup; expandable: boolean; expanded: boolean }
-  | { type: "process"; key: string; process: ResourceProcess }
-  | { type: "more"; key: string; count: number }
+  | GroupRow
+  | { type: "process"; key: string; depth: number; process: ResourceProcess }
+  | { type: "more"; key: string; depth: number; count: number }
   | { type: "note"; text: string };
 
 function contentRows(panel: ResourcesPanelState): ContentRow[] {
   if (panel.unavailable) return [{ type: "note", text: "Not available from this daemon" }];
   if (!panel.breakdown) return [];
   const rows: ContentRow[] = [];
-  for (const group of sortedGroups(panel.breakdown, panel.sort)) {
-    const expandable = group.processCount > 1;
-    const expanded = expandable && panel.expanded.has(group.key);
-    rows.push({ type: "group", group, expandable, expanded });
-    if (!expanded) continue;
-    for (const process of group.processes) rows.push({ type: "process", key: group.key, process });
-    const more = group.processCount - group.processes.length;
-    if (more > 0) rows.push({ type: "more", key: group.key, count: more });
+  function append(groups: ResourceRow[], depth: number, parent?: string) {
+    for (const group of byUsage(groups, panel.sort)) {
+      const expandable = "children" in group || group.processCount > 1;
+      const expanded = expandable && panel.expanded.has(group.key);
+      rows.push({ type: "group", group, depth, parent, expandable, expanded });
+      if (!expanded) continue;
+      if ("children" in group) {
+        append(group.children, depth + 1, group.key);
+        continue;
+      }
+      for (const process of byUsage(group.processes, panel.sort)) {
+        rows.push({ type: "process", key: group.key, depth: depth + 1, process });
+      }
+      const more = group.processCount - group.processes.length;
+      if (more > 0) rows.push({ type: "more", key: group.key, depth: depth + 1, count: more });
+    }
   }
+  append(panel.roots, 0);
   if (panel.breakdown.omittedGroups > 0) rows.push({ type: "note", text: `${panel.breakdown.omittedGroups} smaller not shown` });
   return rows;
 }
@@ -257,10 +287,10 @@ export function formatBytes(bytes: number): string {
   return `${Math.max(0, Math.round(bytes / 1024))}K`;
 }
 
-/** "38%", "4.6%", "0%"; "—" before a CPU reading. */
+/** "38.4%", "4.6%", "0%"; "—" before a CPU reading. */
 export function formatCpu(percent: number | null): string {
   if (percent === null) return "—";
-  if (percent >= 9.95) return `${Math.round(percent)}%`;
+  if (percent >= 99.95) return `${Math.round(percent)}%`;
   if (percent < 0.05) return "0%";
   return `${percent.toFixed(1)}%`;
 }
@@ -269,13 +299,12 @@ export function formatCpu(percent: number | null): string {
 
 export type ResourcesPanelResult = { type: "close" } | { type: "handled" };
 
-function groupKeys(panel: ResourcesPanelState): string[] {
-  return panel.breakdown ? sortedGroups(panel.breakdown, panel.sort).map(group => group.key) : [];
+function groupRows(panel: ResourcesPanelState): GroupRow[] {
+  return contentRows(panel).filter(row => row.type === "group");
 }
 
 function toggleExpanded(panel: ResourcesPanelState, key: string, open = !panel.expanded.has(key)): void {
-  const group = panel.breakdown?.groups.find(entry => entry.key === key);
-  if (!group || group.processCount <= 1) return;
+  if (!groupRows(panel).find(row => row.group.key === key)?.expandable) return;
   if (open) panel.expanded.add(key);
   else panel.expanded.delete(key);
 }
@@ -287,8 +316,14 @@ function revealSelected(panel: ResourcesPanelState): void {
   const rows = contentRows(panel);
   const index = rows.findIndex(row => row.type === "group" && row.group.key === panel.selected);
   if (index < 0) return;
+  const selected = rows[index];
+  if (selected.type !== "group") return;
   let last = index;
-  while (last + 1 < rows.length && rows[last + 1].type !== "group" && rows[last + 1].type !== "note" && last + 1 - index < bodyRows - 1) last++;
+  while (last + 1 < rows.length && last + 1 - index < bodyRows - 1) {
+    const next = rows[last + 1];
+    if (next.type === "note" || next.depth <= selected.depth) break;
+    last++;
+  }
   if (index < panel.scroll) panel.scroll = index;
   else if (last >= panel.scroll + bodyRows) panel.scroll = last - bodyRows + 1;
 }
@@ -304,7 +339,8 @@ export function handleResourcesPanelKey(key: Readonly<KeyEvent>, panel: Resource
     revealSelected(panel);
     return { type: "handled" };
   }
-  const keys = groupKeys(panel);
+  const groups = groupRows(panel);
+  const keys = groups.map(row => row.group.key);
   if (keys.length === 0) return { type: "handled" };
   const index = panel.selected ? keys.indexOf(panel.selected) : -1;
   const step = char === "j" || key.type === "down" ? 1 : char === "k" || key.type === "up" ? -1 : 0;
@@ -321,7 +357,8 @@ export function handleResourcesPanelKey(key: Readonly<KeyEvent>, panel: Resource
     panel.selected ??= keys[0];
     toggleExpanded(panel, panel.selected, true);
   } else if (char === "h" || key.type === "left") {
-    if (panel.selected) toggleExpanded(panel, panel.selected, false);
+    if (groups[index]?.expanded) panel.expanded.delete(keys[index]);
+    else if (groups[index]?.parent) panel.selected = groups[index].parent!;
   } else {
     return { type: "handled" };
   }
@@ -354,8 +391,7 @@ export function resourcesPanelClickable(panel: ResourcesPanelState, col: number,
   if (target === "sort-cpu") return panel.sort !== "cpu";
   if (target === "sort-memory") return panel.sort !== "memory";
   if (target && typeof target === "object") {
-    const group = panel.breakdown?.groups.find(entry => entry.key === target.key);
-    return !!group && group.processCount > 1;
+    return !!groupRows(panel).find(row => row.group.key === target.key)?.expandable;
   }
   return false;
 }
@@ -378,6 +414,7 @@ export function handleResourcesPanelMouse(panel: ResourcesPanelState, ev: { col:
   if (target === "sort-cpu" || target === "sort-memory") {
     panel.sort = target === "sort-cpu" ? "cpu" : "memory";
     panel.scroll = 0;
+    revealSelected(panel);
   } else if (target && typeof target === "object") {
     panel.selected = target.key;
     toggleExpanded(panel, target.key);
@@ -398,7 +435,15 @@ const MARKER_WIDTH = 2;
 const MARGIN_COLUMNS = 2;
 /** Content rows shown at most; the rest scrolls. */
 const MAX_BODY_ROWS = 20;
-const PROCESS_INDENT = 4;
+const BAR_WIDTH = 12;
+
+/** The same scale at every depth, so a child's bar is its share of its parent. */
+function usageBar(value: number, peak: number, width: number): string {
+  if (!width) return "";
+  const halves = Math.min(width * 2, Math.round(value / peak * width * 2));
+  const bar = "━".repeat(Math.floor(halves / 2)) + (halves % 2 ? "╸" : "");
+  return padRight(bar, width) + "  ";
+}
 
 function cleanText(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ");
@@ -425,11 +470,12 @@ export interface RenderedResourcesPanel {
  */
 export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: number, totalCols: number): RenderedResourcesPanel | null {
   const rows = contentRows(panel);
-  const nameOf = (row: ContentRow): string => row.type === "group" ? cleanText(row.group.name)
-    : row.type === "process" ? `${cleanText(row.process.name)} ${row.process.pid}`
-    : row.type === "more" ? `+${row.count} more` : "";
   const maxInner = totalCols - MARGIN_COLUMNS * 2 - SIDE_COLUMNS;
-  const figures = 2 + CPU_WIDTH + 2 + MEMORY_WIDTH;
+  const numbers = 2 + CPU_WIDTH + 2 + MEMORY_WIDTH;
+  // Give names at least 24 cells before spending space on a bar.
+  const room = maxInner - MARKER_WIDTH - numbers - 24 - 2;
+  const barWidth = room < 5 ? 0 : Math.min(room, BAR_WIDTH);
+  const figures = numbers + (barWidth ? barWidth + 2 : 0);
   // One size whatever it shows, so it neither grows when its rows arrive nor shifts as they change.
   const nameWidth = Math.min(MAX_NAME_WIDTH, maxInner - MARKER_WIDTH - figures);
   if (nameWidth < 4) {
@@ -461,14 +507,28 @@ export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: numb
 
   const layoutRows: ResourcesPanelLayout["rows"] = new Map();
   const nameColumn = left + 2 + MARKER_WIDTH;
-  const cpuLeft = nameColumn + nameWidth + 2;
+  const cpuLeft = nameColumn + nameWidth + (barWidth ? barWidth + 2 : 0) + 2;
   const memoryLeft = cpuLeft + CPU_WIDTH + 2;
 
   // Headings: the order's in the accent.
   const heading = (label: string, active: boolean, widthOf: number) =>
     (active ? theme.accent + theme.bold : theme.muted) + padLeft(label, widthOf) + theme.boldOff + bg;
-  payload += line(1, `${theme.muted}${" ".repeat(MARKER_WIDTH + nameWidth + 2)}${heading("CPU", panel.sort === "cpu", CPU_WIDTH)}  ${heading("RAM", panel.sort === "memory", MEMORY_WIDTH)}`);
+  const cpuSort = panel.sort === "cpu";
+  const cpuLabel = "avg CPU";
+  const startCpu = cpuLeft + CPU_WIDTH - cpuLabel.length;
+  payload += line(1, " ".repeat(startCpu - left - 2) + heading(cpuLabel, cpuSort, cpuLabel.length)
+    + "  " + heading("RAM", !cpuSort, MEMORY_WIDTH));
   layoutRows.set(top + 1, { type: "header" });
+
+  const usage = (row: ResourceRow | ResourceProcess) => cpuSort ? row.cpuPercent ?? 0 : row.memoryBytes;
+  const peak = Math.max(cpuSort ? 5 : 1, ...panel.roots.map(usage));
+  const figuresOf = (row: ResourceRow | ResourceProcess, dim = false) => {
+    const active = dim ? theme.muted : theme.accent;
+    const inactive = dim ? theme.muted : theme.text;
+    return active + usageBar(usage(row), peak, barWidth)
+      + (cpuSort ? active : inactive) + padLeft(formatCpu(row.cpuPercent), CPU_WIDTH)
+      + "  " + (cpuSort ? inactive : active) + padLeft(formatBytes(row.memoryBytes), MEMORY_WIDTH);
+  };
 
   for (let i = 0; i < bodyRows; i++) {
     const row = rows[panel.scroll + i];
@@ -481,18 +541,20 @@ export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: numb
       payload += line(2 + i, theme.muted + padRight(truncateToWidth(row.text, inner), inner));
       continue;
     }
+    const indent = Math.min(row.depth * 2, nameWidth - 3);
+    const space = nameWidth - indent;
     if (row.type === "more") {
-      payload += line(2 + i, theme.muted + padRight(" ".repeat(PROCESS_INDENT) + truncateToWidth(nameOf(row), inner - PROCESS_INDENT), inner));
+      payload += line(2 + i, theme.muted + padRight(" ".repeat(indent + MARKER_WIDTH) + `+${row.count} more`, inner));
       layoutRows.set(screenRow, { type: "process", key: row.key });
       continue;
     }
     if (row.type === "process") {
-      const name = truncateToWidth(cleanText(row.process.name), nameWidth - (PROCESS_INDENT - MARKER_WIDTH));
-      const pidRoom = nameWidth - (PROCESS_INDENT - MARKER_WIDTH) - termWidth(name);
-      const pid = pidRoom > String(row.process.pid).length ? ` ${theme.dim}${row.process.pid}${theme.reset}${bg}` : "";
-      const pidWidth = pid ? String(row.process.pid).length + 1 : 0;
-      const pad = " ".repeat(Math.max(0, nameWidth - (PROCESS_INDENT - MARKER_WIDTH) - termWidth(name) - pidWidth));
-      payload += line(2 + i, `${" ".repeat(PROCESS_INDENT)}${theme.muted}${name}${pid}${theme.muted}${pad}  ${padLeft(formatCpu(row.process.cpuPercent), CPU_WIDTH)}  ${padLeft(formatBytes(row.process.memoryBytes), MEMORY_WIDTH)}`);
+      const name = truncateToWidth(cleanText(row.process.name), space);
+      const pid = String(row.process.pid);
+      const showPid = space - termWidth(name) > pid.length;
+      const label = showPid ? `${name} ${theme.dim}${pid}${theme.reset}${bg}` : name;
+      const pad = space - termWidth(name) - (showPid ? pid.length + 1 : 0);
+      payload += line(2 + i, " ".repeat(indent + MARKER_WIDTH) + theme.muted + label + " ".repeat(pad + 2) + figuresOf(row.process, true));
       layoutRows.set(screenRow, { type: "process", key: row.key });
       continue;
     }
@@ -500,12 +562,11 @@ export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: numb
     const selected = panel.selected === group.key;
     const rowBg = selected ? theme.sidebarSelBg : bg;
     const marker = row.expandable ? (row.expanded ? "▾ " : "▸ ") : "  ";
-    const nameColor = group.kind === "conversation" ? theme.text : group.kind === "kernel" ? theme.muted : theme.text;
-    const name = padRight(truncateToWidth(cleanText(group.name), nameWidth), nameWidth);
+    const nameColor = group.kind === "kernel" ? theme.muted : theme.text;
+    const name = padRight(truncateToWidth(cleanText(group.name), space), space);
     payload += line(2 + i,
-      `${rowBg}${theme.muted}${marker}${nameColor}${selected ? theme.bold : ""}${name}${theme.boldOff}${rowBg}  `
-      + `${theme.accent}${padLeft(formatCpu(group.cpuPercent), CPU_WIDTH)}  ${padLeft(formatBytes(group.memoryBytes), MEMORY_WIDTH)}`,
-      rowBg);
+      " ".repeat(indent) + theme.muted + marker + nameColor + (selected ? theme.bold : "") + name
+      + theme.boldOff + rowBg + "  " + figuresOf(group), rowBg);
     layoutRows.set(screenRow, { type: "group", key: group.key });
   }
 
@@ -519,7 +580,7 @@ export function renderResourcesPanel(panel: ResourcesPanelState, totalRows: numb
   panel.layout = {
     rect,
     rows: layoutRows,
-    cpuHeading: { left: cpuLeft, right: cpuLeft + CPU_WIDTH - 1 },
+    cpuHeading: { left: startCpu, right: cpuLeft + CPU_WIDTH - 1 },
     memoryHeading: { left: memoryLeft, right: memoryLeft + MEMORY_WIDTH - 1 },
     bodyRows,
   };

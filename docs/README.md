@@ -48,7 +48,11 @@ selects another daemon without moving client-side UI operations to that host.
 - Status line resources block: CPU and memory of the machine running the
   daemon. Its GPU and VRAM column is off by default; set
   `"tui": { "resourcesGpu": true }` in `config/config.json` and restart the TUI
-  to show it.
+  to show it. Open the block to see owners and expand projects, rounds and
+  processes. The panel averages CPU while open (six-second half-life) and
+  keeps near-ties in their prior order. RAM is live. The bars compare each
+  row with the largest owner for the selected column, with a 5% CPU minimum
+  for the scale. Project totals include only owners in the daemon's top 60.
 - Sidebar indicators: a row's activity dot (`◉`), subagent (`◆`), Chrono
   (`◷`) and command (`$`) counts, star (`★`) and mark emoji sit at the row's
   right end, one column in from the border, or one space left of the mute

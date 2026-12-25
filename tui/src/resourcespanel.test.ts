@@ -178,15 +178,15 @@ describe("breakdown card", () => {
     expect(Math.abs((rect.left - 1) - (state.cols - rect.right))).toBeLessThanOrEqual(1);
     const card = rows.slice(rect.top - 1, rect.bottom).map(row => row.slice(rect.left - 1, rect.right));
     expect(card[0]).toContain("whale");
-    expect(card[1]).toMatch(/CPU\s+RAM/);
-    expect(card[2]).toMatch(/▸ rf-k1695\s+38%\s+1\.5G/);
-    expect(card[3]).toMatch(/▸ Backrooms creatures QA\s+17%\s+14\.5G/);
-    expect(card[4]).toMatch(/ {2}Xorg\s+1\.6%\s+130M/);
+    expect(card[1]).toMatch(/avg CPU\s+RAM/);
+    expect(card[2]).toMatch(/▸ rf-k1695\s+━{12}\s+38\.4%\s+1\.5G/);
+    expect(card[3]).toMatch(/▸ Backrooms creatures QA\s+━{5}╸\s+17\.1%\s+14\.5G/);
+    expect(card[4]).toMatch(/ {2}Xorg\s+╸\s+1\.6%\s+130M/);
     expect(card[5]).toContain("3 smaller not shown");
 
-    feed(state, { ...BREAKDOWN, groups: [{ ...BREAKDOWN.groups[2], cpuPercent: 90 }, ...BREAKDOWN.groups.slice(0, 2)] });
+    feed(state, { ...BREAKDOWN, sampledAt: 6_001, groups: [{ ...BREAKDOWN.groups[2], cpuPercent: 90 }, ...BREAKDOWN.groups.slice(0, 2)] });
     const after = frame(state);
-    expect(after[rect.top + 1].slice(rect.left - 1, rect.right)).toMatch(/Xorg\s+90%/);
+    expect(after[rect.top + 1].slice(rect.left - 1, rect.right)).toMatch(/Xorg\s+━{12}\s+45\.8%/);
   });
 
   test("Tab orders by RAM; Enter opens the selected group to its processes", () => {
@@ -203,7 +203,7 @@ describe("breakdown card", () => {
     const rect = panel.layout!.rect;
     const card = rows.slice(rect.top - 1, rect.bottom).map(row => row.slice(rect.left - 1, rect.right));
     expect(card[2]).toMatch(/▾ Backrooms creatures QA/);
-    expect(card[3]).toMatch(/java 21\s+8\.7%\s+6\.0G/);
+    expect(card[3]).toMatch(/java 21\s+━{5}\s+8\.7%\s+6\.0G/);
     expect(card[4]).toContain("+23 more");
     expect(card[5]).toMatch(/▸ rf-k1695/);
     expect(handleResourcesPanelKey({ type: "escape" }, panel)).toEqual({ type: "close" });
@@ -245,7 +245,7 @@ test("figures", () => {
   expect(formatCpu(null)).toBe("—");
   expect(formatCpu(0.01)).toBe("0%");
   expect(formatCpu(4.64)).toBe("4.6%");
-  expect(formatCpu(38.4)).toBe("38%");
+  expect(formatCpu(38.4)).toBe("38.4%");
   expect(formatBytes(14.53 * GIB)).toBe("14.5G");
   expect(formatBytes(130 * 1024 ** 2)).toBe("130M");
   expect(formatBytes(900 * 1024)).toBe("900K");
@@ -285,7 +285,7 @@ describe("opening without a wait", () => {
     openResourcesPanel(state, daemon);
     const first = card(state);
     expect(first[0]).toContain("whale");
-    expect(first[2]).toMatch(/▸ rf-k1695\s+38%\s+1\.5G/);
+    expect(first[2]).toMatch(/▸ rf-k1695\s+━{12}\s+38\.4%\s+1\.5G/);
     // The live watch's first reading has no CPU yet: the known figures stay.
     handleEvent({ type: "resources_breakdown", reqId: state.resourcesPanel!.reqId, breakdown: NO_CPU }, state, daemon as unknown as DaemonActions);
     expect(state.resourcesPanel!.breakdown!.groups.map(group => group.cpuPercent)).toEqual([38.4, 17.1, 1.6]);
@@ -333,5 +333,119 @@ describe("opening without a wait", () => {
     // A group only CPU kept on the list stays while the reading has no CPU at all.
     const kernel = { key: "kernel", kind: "kernel" as const, name: "kernel", cpuPercent: 4.6, memoryBytes: 0, processCount: 250, processes: [] };
     expect(keepKnownCpu(NO_CPU, { ...BREAKDOWN, groups: [...BREAKDOWN.groups, kernel] }).groups.map(group => group.key)).toContain("kernel");
+  });
+});
+
+describe("stable resource rankings", () => {
+  test("near ties stay put, larger changes move, RAM stays live and switching back preserves CPU order", () => {
+    const state = baseState();
+    openResourcesPanel(state, fakeDaemon());
+    const panel = state.resourcesPanel!;
+    const sample = (sampledAt: number, first: number, second: number) => feed(state, {
+      ...BREAKDOWN, sampledAt,
+      groups: [{ ...BREAKDOWN.groups[0], cpuPercent: first }, { ...BREAKDOWN.groups[1], cpuPercent: second }],
+    });
+    sample(1, 6, 5);
+    sample(6001, 4, 6.6);
+    const tied = card(state);
+    expect(tied[2]).toMatch(/rf-k1695.*5\.0%/);
+    expect(tied[3]).toMatch(/Backrooms.*5\.8%/);
+    handleResourcesPanelKey({ type: "tab" }, panel);
+    expect(card(state)[2]).toMatch(/Backrooms.*━{12}.*14\.5G/);
+    handleResourcesPanelKey({ type: "tab" }, panel);
+    expect(card(state)[2]).toContain("rf-k1695");
+    sample(12001, 4, 9);
+    expect(card(state)[2]).toMatch(/Backrooms.*7\.4%/);
+  });
+
+  test("uneven samples blend per process and owner, only within a live watch", () => {
+    const state = baseState();
+    const daemon = fakeDaemon();
+    feed(state);
+    openResourcesPanel(state, daemon);
+    feed(state, NO_CPU);
+    const sample = (sampledAt: number, cpuPercent: number) => feed(state, {
+      ...BREAKDOWN, sampledAt, groups: [{
+        ...BREAKDOWN.groups[0], cpuPercent, memoryBytes: sampledAt,
+        processes: [{ ...BREAKDOWN.groups[0].processes[0], cpuPercent: cpuPercent / 2 }],
+      }],
+    });
+    sample(501, 20);
+    expect(state.resourcesPanel!.roots[0].cpuPercent).toBe(20);
+    sample(2501, 0);
+    expect(state.resourcesPanel!.roots[0].cpuPercent).toBeCloseTo(20 * 2 ** (-1 / 3));
+    sample(6501, 0);
+    const result = state.resourcesPanel!.breakdown!.groups[0];
+    expect(result.cpuPercent).toBeCloseTo(10);
+    expect(result.processes[0].cpuPercent).toBeCloseTo(5);
+    expect(result.memoryBytes).toBe(6501);
+    expect(state.resourcesBreakdownCache.breakdown!.groups[0].cpuPercent).toBe(0);
+    resourcesPanelReconnected(state, daemon);
+    sample(8501, 2);
+    expect(state.resourcesPanel!.roots[0].cpuPercent).toBe(2);
+  });
+});
+
+describe("resource projects", () => {
+  function scene() {
+    const state = baseState();
+    state.sidebar.folders = ["subagents", "client"].map(name => ({
+      name, id: name, parentId: null, createdAt: 1, updatedAt: 1, pinned: false, sortOrder: 1,
+    }));
+    const groups = [
+      ["Vimbrowser R5 · core", "a", 8, 2],
+      ["Vimbrowser R5 · paint", "a", 5, 3],
+      ["Vimbrowser R9 · metrics", "a", 3, 7],
+      ["Vimbrowser R5 · unrelated", "b", 7, 1],
+      ["graphics", undefined, 5, 2],
+      ["storage", undefined, 4, 1],
+    ] as const;
+    state.sidebar.conversations = groups.map(([title, parentConversationId], i) => ({
+      id: String(i), title, parentConversationId, folderId: parentConversationId ? "subagents" : "client",
+      provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false, createdAt: 1, updatedAt: 1,
+      messageCount: 1, marked: false, pinned: false, streaming: false, unread: false, sortOrder: i,
+    }));
+    openResourcesPanel(state, fakeDaemon());
+    feed(state, {
+      ...BREAKDOWN, groups: groups.map(([name, , cpuPercent, ram], i) => ({
+        ...BREAKDOWN.groups[1], name, convId: String(i), key: `conv:${i}`, cpuPercent, memoryBytes: ram * GIB,
+      })),
+    });
+    return state;
+  }
+
+  test("projects and rounds expand to tasks and processes, with a common bar scale", () => {
+    const state = scene();
+    const panel = state.resourcesPanel!;
+    const rows = card(state);
+    expect(rows[2]).toMatch(/▸ Vimbrowser\s+━{12}\s+16\.0%\s+12\.0G/);
+    expect(rows[3]).toMatch(/▸ client\s+.*9\.0%\s+3\.0G/);
+    expect(rows[4]).toContain("Vimbrowser R5 · unrelated");
+    const { left, top } = panel.layout!.rect;
+    expect(cursorZone(left + 3, top + 2, state)).toBe("hand");
+    handleResourcesPanelMouse(panel, press(left + 3, top + 2));
+    expect(card(state)[3]).toMatch(/▸ R5\s+━{10}\s+13\.0%/);
+    handleResourcesPanelMouse(panel, press(left + 5, top + 3));
+    expect(card(state)[4]).toMatch(/▸ core\s+━{6}\s+8\.0%/);
+    handleResourcesPanelKey({ type: "down" }, panel);
+    handleResourcesPanelKey({ type: "enter" }, panel);
+    expect(card(state)[5]).toContain("java 21");
+    handleResourcesPanelKey({ type: "left" }, panel);
+    handleResourcesPanelKey({ type: "left" }, panel);
+    handleResourcesPanelKey({ type: "left" }, panel);
+    expect(card(state)[3]).toContain("▸ R5");
+    handleResourcesPanelKey({ type: "tab" }, panel);
+    expect(card(state)[3]).toMatch(/▸ R9\s+━{7}.*7\.0G/);
+  });
+
+  test("narrow terminals keep both figures aligned through nested rows without bars", () => {
+    const state = scene();
+    state.cols = 38;
+    const panel = state.resourcesPanel!;
+    for (const type of ["enter", "down", "enter", "down", "enter"] as const) handleResourcesPanelKey({ type }, panel);
+    const rows = card(state);
+    expect(rows.join("")).not.toContain("━");
+    expect(rows[5]).toMatch(/java 21\s+8\.7%\s+6\.0G/);
+    for (const row of rows.slice(1, -1)) expect(row.endsWith("│")).toBe(true);
   });
 });
