@@ -2,8 +2,9 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { clearStopRequest, writeStopRequest } from "./restart-markers";
 import * as conversations from "./conversations";
-import { clearInterruptedStreamIds, readInterruptedStreamIds, writeInterruptedStreamIds } from "./restart-recovery";
+import { clearRestartRecoveryForStop, clearInterruptedStreamIds, readInterruptedStreamIds, writeInterruptedStreamIds } from "./restart-recovery";
 import {
   buildRequestedRestartNotice,
   finishRequestedRestartBoot,
@@ -242,6 +243,30 @@ describe("turn end and executor", () => {
     expect(await runRequestedRestart(token, deps)).toBe("superseded");
     expect(restart).not.toHaveBeenCalled();
     expect(readRequestedRestart()?.state).toBe("scheduled");
+  });
+
+  test("a fresh service stop prevents execution even before daemon cleanup", async () => {
+    const { token } = requestDaemonRestart("conv-a", "deploy", options().opts);
+    noteRequestedRestartTurnEnded("conv-a", false, NOW);
+    writeStopRequest(NOW);
+    try {
+      const { restart, deps } = executorDeps();
+      expect(await runRequestedRestart(token, deps)).toBe("superseded");
+      expect(restart).not.toHaveBeenCalled();
+    } finally {
+      clearStopRequest();
+    }
+  });
+
+  test("explicit stop cancels a pending executor and its next-boot notice", async () => {
+    const { token } = requestDaemonRestart("conv-a", "deploy", options().opts);
+    noteRequestedRestartTurnEnded("conv-a", false, NOW);
+    // The service stop can win while the executor is between polls.
+    clearRestartRecoveryForStop();
+    const { restart, deps } = executorDeps();
+    expect(await runRequestedRestart(token, deps)).toBe("superseded");
+    expect(restart).not.toHaveBeenCalled();
+    expect(prepareRequestedRestartBoot(PID + 1)).toBeNull();
   });
 
   test("a different token is never executed", async () => {

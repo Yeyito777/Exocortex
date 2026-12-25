@@ -1,4 +1,5 @@
 import { log } from "./log";
+import { cancelRequestedRestartForStop } from "./requested-restart";
 import { appWorkingDirectoryGone } from "./app-workspaces";
 import { getClaudeCodeSession } from "./providers/anthropic/session";
 import { listDeferredChronoSleeps } from "./chrono-service";
@@ -78,6 +79,7 @@ function sleep(ms: number): Promise<void> {
 
 /** Cancel every daemon-owned source of autonomous work on a later startup. */
 export function clearRestartRecoveryForStop(): number {
+  cancelRequestedRestartForStop();
   clearInterruptedStreamIds();
   clearLiveTurns();
   clearActiveGoalRestartMarker();

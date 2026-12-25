@@ -24,7 +24,7 @@ import { dirname, join } from "path";
 import { pidPath, repoRoot, runtimeDir, worktreeName } from "@exocortex/shared/paths";
 import * as convStore from "./conversations";
 import { log } from "./log";
-import { readInterruptedStreamIds, writeInterruptedStreamIds } from "./restart-recovery";
+import { hasFreshStopRequest, readInterruptedStreamIds, writeInterruptedStreamIds } from "./restart-markers";
 
 const FILE_VERSION = 1;
 /** A fresh daemon refuses restart requests; also bounds any replay loop. */
@@ -415,7 +415,7 @@ export async function runRequestedRestart(token: string, deps: RestartExecutorDe
   // Valid only while this exact request is pending against the daemon that accepted it.
   const current = (): RequestedRestartRecord | null => {
     const record = readRequestedRestart();
-    if (!record || record.token !== token) return null;
+    if (!record || record.token !== token || hasFreshStopRequest(now())) return null;
     return livePid() === record.daemonPid ? record : null;
   };
 
@@ -528,8 +528,10 @@ export async function finishRequestedRestartBoot(
   log("info", `requested-restart: settled ${record.token} for ${record.requestedBy} (${record.state === "restarting" ? "completed" : "superseded by an earlier restart"})`);
 }
 
-/** Test-only reset of in-memory state. */
-export function resetRequestedRestartForTest(): void {
+/** A service stop cancels both the executor and the deferred boot notice. */
+export function cancelRequestedRestartForStop(): void {
   pendingCaller = null;
   clearRequestedRestart();
 }
+
+export const resetRequestedRestartForTest = cancelRequestedRestartForStop;
