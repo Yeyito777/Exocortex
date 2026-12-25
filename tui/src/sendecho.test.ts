@@ -3,6 +3,7 @@ import { DaemonClient } from "./client";
 import { handleEvent, type DaemonActions } from "./events";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
 import type { DisplayEntry, Event } from "./protocol";
+import { cancelQueuePrompt, confirmQueueMessage, openQueuePrompt } from "./queue";
 import { turnRequestId } from "./request-ids";
 import { UNCONFIRMED_SEND_TTL_MS, noteResentDirectSends, restoreUnconfirmedSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
 import { createInitialState, isStreaming, type RenderState } from "./state";
@@ -177,6 +178,32 @@ describe("optimistic direct sends", () => {
     expect(notice?.role).toBe("system");
     expect(notice?.role === "system" && notice.text).toContain("Message not sent: Conversation unwind in progress");
   });
+
+  for (const action of ["queue", "send_direct", "cancel"] as const) {
+    test(`a refusal during the follow-up timing prompt survives ${action}`, () => {
+      const state = openState();
+      const daemon = fakeDaemon();
+      const original: ImageAttachment = { mediaType: "image/png", base64: "YQ==", sizeBytes: 1 };
+      const next: ImageAttachment = { mediaType: "image/png", base64: "Yg==", sizeBytes: 1 };
+      send(state, "first", 1_000, [original]);
+      state.inputBuffer = " follow-up ";
+      state.pendingImages = [next];
+      openQueuePrompt(state, "follow-up");
+      handleEvent({ type: "error", reqId: turnRequestId(1_000, 1), convId: CONV, message: "Refused" }, state, daemon);
+      if (action === "queue") state.pendingAI = createPendingAI(1_100, MODEL);
+
+      if (action === "cancel") {
+        cancelQueuePrompt(state);
+        expect(state.inputBuffer).toBe("follow-up\nfirst");
+        expect(state.pendingImages).toEqual([next, original]);
+      } else {
+        expect(confirmQueueMessage(state)).toMatchObject({ action, text: "follow-up", images: [next] });
+        expect(state.inputBuffer).toBe("first");
+        expect(state.pendingImages).toEqual([original]);
+      }
+      expect(state.cursorPos).toBe(state.inputBuffer.length);
+    });
+  }
 
   test("an unrelated error leaves the pending send alone", () => {
     const state = openState();

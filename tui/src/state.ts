@@ -96,6 +96,8 @@ export interface QueuedMessage {
 }
 
 export interface QueuePromptState {
+  /** Original buffer when trimming or inline commands changed the submitted text. */
+  rawText?: string;
   text: string;            // the message text being queued
   selection: QueueTiming;  // which option is highlighted
   images?: ImageAttachment[];

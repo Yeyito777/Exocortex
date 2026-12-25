@@ -27,7 +27,7 @@ import { expandMacros } from "./macros";
 import { imagesReady } from "./imagepaste";
 import { isStreaming } from "./state";
 import { conversationById } from "./sidebar/state";
-import { clearPrompt } from "./promptstate";
+import { clearPrompt, replacePrompt } from "./promptstate";
 import { queueIdFromRequestId, unqueueIdFromRequestId } from "./request-ids";
 import { noteOwnerSend, recordFailedSend } from "./sendecho";
 
@@ -246,6 +246,7 @@ export function openQueuePrompt(state: RenderState, text: string): void {
   if (!imagesReady(state.pendingImages)) return;
   state.queuePrompt = {
     text,
+    ...(text !== state.inputBuffer ? { rawText: state.inputBuffer } : {}),
     selection: queueTimingOptions(state.provider)[0],
     images: state.pendingImages.length > 0 ? [...state.pendingImages] : undefined,
   };
@@ -299,6 +300,25 @@ export type ConfirmResult =
   | { action: "cancel" };
 
 /**
+ * A delayed rejection may have appended another prompt and attachments since
+ * this modal opened. Only consume what the user actually confirmed.
+ */
+function remainingDraft(state: RenderState): string {
+  const qp = state.queuePrompt!;
+  const original = qp.rawText ?? qp.text;
+  if (state.inputBuffer === original) return "";
+  const prefix = original ? original + "\n" : "";
+  return state.inputBuffer.startsWith(prefix) ? state.inputBuffer.slice(prefix.length) : state.inputBuffer;
+}
+
+function consumeQueuePrompt(state: RenderState): void {
+  const images = state.queuePrompt!.images;
+  if (images?.length) state.pendingImages = state.pendingImages.filter(image => !images.some(sent => sent === image));
+  replacePrompt(state, remainingDraft(state));
+  state.queuePrompt = null;
+}
+
+/**
  * Confirm the queued message. Returns what the caller should do:
  * - send_direct: streaming finished, send immediately
  * - queue: send queue_message to daemon + add local shadow
@@ -315,19 +335,14 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   if (!isStreaming(state) && convId) {
     const text = expandMacros(qp.text);
     const images = qp.images;
-    if (images?.length) state.pendingImages = [];
-    state.queuePrompt = null;
-    state.inputBuffer = "";
-    state.cursorPos = 0;
+    consumeQueuePrompt(state);
     const replyTo = takeReplyTarget(state);
     return { action: "send_direct", text, images, ...(replyTo ? { replyTo } : {}) };
   }
 
   if (!convId) {
     // No conversation — can't queue. Restore the raw text to prompt.
-    state.inputBuffer = qp.text;
-    state.cursorPos = qp.text.length;
-    state.queuePrompt = null;
+    cancelQueuePrompt(state);
     return { action: "cancel" };
   }
 
@@ -341,13 +356,10 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
     id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(),
     ...(qp.fromChat ? { fromChat: true as const } : {}), ...(replyTo ? { replyTo } : {}),
   };
-  if (images?.length) state.pendingImages = [];
   noteOwnerSend(state, convId);
   state.queuedMessages.push(queued);
   noteImmediateQueuedDeliveries(state);
-  state.queuePrompt = null;
-  state.inputBuffer = "";
-  state.cursorPos = 0;
+  consumeQueuePrompt(state);
   return { action: "queue", queueId, convId, text, timing, images, ...(replyTo ? { replyTo } : {}) };
 }
 
@@ -359,8 +371,9 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
  */
 export function cancelQueuePrompt(state: RenderState): void {
   const qp = state.queuePrompt!;
-  state.inputBuffer = qp.text;
-  state.cursorPos = qp.text.length;
+  const remaining = remainingDraft(state);
+  state.inputBuffer = qp.text && remaining ? qp.text + "\n" + remaining : qp.text || remaining;
+  state.cursorPos = state.inputBuffer.length;
   state.queuePrompt = null;
 }
 

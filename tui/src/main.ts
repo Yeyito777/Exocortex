@@ -1695,7 +1695,6 @@ function openPendingVoiceQueuePrompt(previewText: string): void {
 function confirmQueuePrompt(): void {
   const qr = confirmQueueMessage(state);
   if (qr.action === "send_direct") {
-    clearPrompt(state);
     sendDirectly(qr.text, qr.images, qr.replyTo ? { replyTo: qr.replyTo } : {});
   } else if (qr.action === "queue") {
     daemon.queueMessage(qr.convId, qr.text, qr.timing, qr.images, { queueId: qr.queueId, ...(qr.replyTo ? { replyTo: qr.replyTo } : {}) });
