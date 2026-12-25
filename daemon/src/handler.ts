@@ -2413,6 +2413,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         server.sendTo(client, { type: "pong", reqId: cmd.reqId });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
+        // Read before taking the sidebar snapshot so no changes can interleave
+        // with its two pages. Shortcuts must arrive ahead of the bulk rows.
+        const macros = await listUserMacros();
         // Scratchpad contents lead the list, so a summary's hash never names contents the client lacks.
         sendBootstrapScratchpads(client, client.sidebarView?.conversationIds ?? []);
         // An incremental first page is small and drawn together with the
@@ -2432,8 +2435,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           ...(externalStyles.length > 0 ? { externalToolStyles: externalStyles } : {}),
           providerProxies: providerProxies.list(),
         });
-        // Let the sidebar and usage updates through while the macro file is read.
-        const macros = listUserMacros();
+        server.sendTo(client, { type: "user_macros", macros });
         for (const provider of getProviders()) {
           const lastUsage = getLastUsage(provider.id);
           server.sendTo(client, { type: "usage_update", provider: provider.id, usage: lastUsage });
@@ -2460,7 +2462,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }).catch((err) => {
           log("warn", `handler: provider refresh failed: ${err instanceof Error ? err.message : err}`);
         });
-        server.sendTo(client, { type: "user_macros", macros: await macros });
         break;
       }
 

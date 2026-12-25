@@ -189,6 +189,10 @@ test("an incremental bootstrap leads with the view's first page and ends with th
     const types = sent.map(event => event.type);
     expect(types[0]).toBe("pong");
     expect(types[1]).toBe("conversations_list");
+    // Shortcuts must already expand when the client receives its queue, before the bulk rows.
+    expect(types.indexOf("user_macros")).toBeGreaterThan(types.indexOf("tools_available"));
+    expect(types.indexOf("user_macros")).toBeLessThan(types.indexOf("queue_updated"));
+    expect(types.indexOf("queue_updated")).toBeLessThan(types.lastIndexOf("conversations_list"));
     expect(types.at(-1)).toBe("conversations_list");
     const page = sent[1]!;
     const rest = sent.at(-1)!;
@@ -480,8 +484,8 @@ describe("user macro IPC", () => {
     await handle({} as never, { type: "ping" });
     expect(sent.find(event => event.type === "user_macros")).toEqual({ type: "user_macros", macros: [edited] });
     const bootstrap = sent.map(event => event.type);
-    expect(bootstrap).toContain("queue_updated");
-    expect(bootstrap.indexOf("queue_updated")).toBeLessThan(bootstrap.indexOf("user_macros"));
+    expect(bootstrap.indexOf("user_macros")).toBeLessThan(bootstrap.indexOf("conversations_list"));
+    expect(bootstrap.indexOf("user_macros")).toBeLessThan(bootstrap.indexOf("queue_updated"));
 
     await handle({} as never, { type: "delete_user_macro", reqId: "rm", name: "/standup" });
     expect(broadcasts.at(-1)).toEqual({ type: "user_macros", macros: [] });
