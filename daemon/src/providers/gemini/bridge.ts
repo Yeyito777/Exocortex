@@ -64,6 +64,8 @@ interface Request {
 
 interface ConnectionState {
   buffer: string;
+  decoder: TextDecoder;
+  pending: Uint8Array[];
   calls: Map<number, AbortController>;
 }
 
@@ -81,7 +83,24 @@ function bridgeSocketPath(): string {
 }
 
 function reply(socket: Socket<ConnectionState>, message: Record<string, unknown>): void {
-  socket.write(`${JSON.stringify(message)}\n`);
+  const { pending } = socket.data;
+  pending.push(Buffer.from(`${JSON.stringify(message)}\n`));
+  if (pending.length === 1) flush(socket);
+}
+
+// Bun.Socket.write can accept only a prefix. Finish it before any later reply.
+function flush(socket: Socket<ConnectionState>): void {
+  const { pending } = socket.data;
+  while (pending.length) {
+    const bytes = pending[0];
+    const written = socket.write(bytes);
+    if (written < 0) { pending.length = 0; return; }
+    if (written < bytes.length) {
+      pending[0] = bytes.subarray(written);
+      return;
+    }
+    pending.shift();
+  }
 }
 
 async function handle(socket: Socket<ConnectionState>, request: Request): Promise<void> {
@@ -133,10 +152,11 @@ function ensureListener(): string {
     unix: path,
     socket: {
       open(socket) {
-        socket.data = { buffer: "", calls: new Map() };
+        socket.data = { buffer: "", decoder: new TextDecoder(), pending: [], calls: new Map() };
       },
+      drain: flush,
       data(socket, chunk) {
-        socket.data.buffer += chunk.toString();
+        socket.data.buffer += socket.data.decoder.decode(chunk, { stream: true });
         let newline: number;
         while ((newline = socket.data.buffer.indexOf("\n")) >= 0) {
           const line = socket.data.buffer.slice(0, newline).trim();
@@ -155,6 +175,7 @@ function ensureListener(): string {
         // The helper went away (its MCP call was cancelled): stop what it asked for.
         for (const controller of socket.data.calls.values()) controller.abort();
         socket.data.calls.clear();
+        socket.data.pending.length = 0;
       },
       error(_socket, error) {
         log("warn", `gemini: tool bridge connection error: ${error.message}`);

@@ -5,7 +5,7 @@
  * the CLI's own permissions. Standalone, so it starts fast.
  */
 
-export {};
+import { connect } from "node:net";
 
 const socketPath = process.env.EXOCORTEX_GEMINI_SOCKET ?? "";
 const token = process.env.EXOCORTEX_GEMINI_TOKEN ?? "";
@@ -22,36 +22,27 @@ async function decide(): Promise<string> {
   }
   return new Promise(resolve => {
     let buffer = "";
-    const timer = setTimeout(() => resolve(""), 10_000);
-    Bun.connect({
-      unix: socketPath,
-      socket: {
-        open(socket) {
-          socket.write(`${JSON.stringify({ id: 1, type: "pretool", token, toolCall: payload.toolCall, cwd: payload.cwd })}\n`);
-        },
-        data(socket, chunk) {
-          buffer += chunk.toString();
-          const newline = buffer.indexOf("\n");
-          if (newline < 0) return;
-          clearTimeout(timer);
-          // Resolve before ending: end() runs close(), which resolves with no decision.
-          try {
-            const result = (JSON.parse(buffer.slice(0, newline)) as { result?: { decision?: string; reason?: string } }).result;
-            resolve(result?.decision ? JSON.stringify({ decision: result.decision, reason: result.reason ?? "" }) : "");
-          } catch {
-            resolve("");
-          }
-          socket.end();
-        },
-        close() {
-          clearTimeout(timer);
-          resolve("");
-        },
-      },
-    }).catch(() => {
+    const socket = connect(socketPath);
+    const timer = setTimeout(() => socket.destroy(), 10_000);
+    socket.setEncoding("utf8");
+    socket.on("data", chunk => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline < 0) return;
+      try {
+        const result = (JSON.parse(buffer.slice(0, newline)) as { result?: { decision?: string; reason?: string } }).result;
+        resolve(result?.decision ? JSON.stringify({ decision: result.decision, reason: result.reason ?? "" }) : "");
+      } catch {
+        resolve("");
+      }
+      socket.destroy();
+    });
+    socket.on("error", () => { /* close follows */ });
+    socket.on("close", () => {
       clearTimeout(timer);
       resolve("");
     });
+    socket.write(`${JSON.stringify({ id: 1, type: "pretool", token, toolCall: payload.toolCall, cwd: payload.cwd })}\n`);
   });
 }
 

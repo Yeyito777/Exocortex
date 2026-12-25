@@ -5,7 +5,7 @@
  * daemon, so it starts fast.
  */
 
-export {};
+import { connect, type Socket } from "node:net";
 
 const socketPath = process.env.EXOCORTEX_GEMINI_SOCKET ?? "";
 const token = process.env.EXOCORTEX_GEMINI_TOKEN ?? "";
@@ -14,42 +14,48 @@ type Json = Record<string, unknown>;
 
 const out = (message: Json) => process.stdout.write(`${JSON.stringify(message)}\n`);
 
-let nextId = 1;
-const waiting = new Map<number, (message: Json) => void>();
-let daemonBuffer = "";
-let daemon: Awaited<ReturnType<typeof Bun.connect>> | null = null;
+interface Connection {
+  socket: Socket;
+  waiting: Map<number, (message: Json) => void>;
+}
 
-async function connect() {
-  daemon ??= await Bun.connect({
-    unix: socketPath,
-    socket: {
-      data(_socket, chunk) {
-        daemonBuffer += chunk.toString();
-        let newline: number;
-        while ((newline = daemonBuffer.indexOf("\n")) >= 0) {
-          const line = daemonBuffer.slice(0, newline);
-          daemonBuffer = daemonBuffer.slice(newline + 1);
-          if (!line.trim()) continue;
-          const message = JSON.parse(line) as Json;
-          const resolve = waiting.get(message.id as number);
-          if (resolve) {
-            waiting.delete(message.id as number);
-            resolve(message);
-          }
-        }
-      },
-      close() {
-        daemon = null;
-        for (const resolve of waiting.values()) resolve({ error: "Exocortex closed the connection." });
-        waiting.clear();
-      },
-    },
+let nextId = 1;
+let daemon: Connection | undefined;
+
+// Share even an in-progress connection. net.Socket queues writes until connected
+// and handles partial writes; keep the decoder and pending replies on that socket.
+function connection(): Connection {
+  if (daemon && !daemon.socket.destroyed) return daemon;
+  const socket = connect(socketPath);
+  const waiting = new Map<number, (message: Json) => void>();
+  let buffer = "";
+  socket.setEncoding("utf8");
+  socket.on("data", chunk => {
+    buffer += chunk;
+    let newline: number;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline);
+      buffer = buffer.slice(newline + 1);
+      if (!line.trim()) continue;
+      const message = JSON.parse(line) as Json;
+      const resolve = waiting.get(message.id as number);
+      if (resolve) {
+        waiting.delete(message.id as number);
+        resolve(message);
+      }
+    }
   });
-  return daemon;
+  socket.on("error", () => { /* close settles this socket's requests */ });
+  socket.on("close", () => {
+    if (daemon?.socket === socket) daemon = undefined;
+    for (const resolve of waiting.values()) resolve({ error: "Exocortex closed the connection." });
+    waiting.clear();
+  });
+  return daemon = { socket, waiting };
 }
 
 async function ask(request: Json, onSent?: (id: number) => void): Promise<Json> {
-  const socket = await connect();
+  const { socket, waiting } = connection();
   const id = nextId++;
   return new Promise(resolve => {
     waiting.set(id, resolve);
@@ -64,25 +70,26 @@ const calls = new Map<unknown, number>();
 const cancelled = new Set<unknown>();
 
 /** The CLI cancelled a call: have the daemon stop it. */
-async function cancel(params: Json): Promise<void> {
+function cancel(params: Json): void {
   const requestId = params.requestId;
   cancelled.add(requestId);
   const daemonId = calls.get(requestId);
   if (daemonId === undefined) return;
-  const socket = await connect();
-  socket.write(`${JSON.stringify({ type: "cancel", target: daemonId, token })}\n`);
+  if (!daemon?.waiting.has(daemonId)) return;
+  daemon.socket.write(`${JSON.stringify({ type: "cancel", target: daemonId, token })}\n`);
 }
 
 async function handle(message: Json): Promise<void> {
   const id = message.id;
   const params = (message.params ?? {}) as Json;
   if (id === undefined || id === null) {
-    if (message.method === "notifications/cancelled") await cancel(params);
+    if (message.method === "notifications/cancelled") cancel(params);
     return;
   }
   switch (message.method) {
     case "initialize": {
       const listed = await ask({ type: "list" });
+      if (listed.error) throw new Error(String(listed.error));
       const instructions = ((listed.result ?? {}) as Json).instructions;
       out({
         jsonrpc: "2.0",
@@ -110,7 +117,7 @@ async function handle(message: Json): Promise<void> {
       const { toolSummary: _summary, ...args } = (params.arguments ?? {}) as Json;
       const answer = await ask({ type: "call", name: params.name, arguments: args }, daemonId => {
         calls.set(id, daemonId);
-        if (cancelled.has(id)) void cancel({ requestId: id });
+        if (cancelled.has(id)) cancel({ requestId: id });
       })
         .finally(() => calls.delete(id));
       if (cancelled.delete(id)) return;
