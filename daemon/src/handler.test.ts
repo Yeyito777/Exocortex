@@ -2030,6 +2030,32 @@ describe("handler external notification routing", () => {
     removeQueuedMessageById(queued[0].id);
   });
 
+  for (const delivery of ["inbox", "wake"] as const) {
+    test(`concurrent publishes of the same event deliver once (${delivery})`, async () => {
+      resetExternalNotificationsForTest();
+      const id = mkId("external-concurrent");
+      create(id, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+      setActiveJob(id, new AbortController(), Date.now());
+      const statuses: string[] = [];
+      const handle = createHandler({
+        sendTo: (_client: unknown, event: { deliveries?: { status: string }[] }) => {
+          if (event.deliveries) statuses.push(event.deliveries[0].status);
+        },
+        broadcast() {}, sendToSubscribers() {}, sendHistoryUpdatedToSubscribers() {},
+        sendToSubscribersExcept() {}, subscribe() {}, unsubscribe() {}, hasSubscribers: () => false,
+      } as never);
+      const source = { toolName: "demo", sourceId: "incoming" };
+      await handle({} as never, {
+        type: "subscribe_external_notification", ...source, sourceLabel: "Incoming", convId: id, delivery,
+      });
+      await Promise.all(["one", "two", "three"].map(reqId => handle({} as never, {
+        type: "publish_external_notification", ...source, reqId, eventId: "same", text: "hello",
+      })));
+      expect(delivery === "inbox" ? get(id)?.messages : getQueuedMessages(id)).toHaveLength(1);
+      expect(statuses.sort()).toEqual(["duplicate", "duplicate", delivery === "inbox" ? "inbox" : "queued"]);
+    });
+  }
+
   test("records inbox notifications without starting a model turn", async () => {
     resetExternalNotificationsForTest();
     const id = mkId("external-inbox");

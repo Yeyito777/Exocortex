@@ -2240,6 +2240,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // warm-up let the turn be admitted first, under the old model. A command
   // waits only behind an earlier one that is still warming.
   const startingConversationCommands = new Map<string, Promise<void>>();
+  // Retries can arrive before the first publisher has a durable delivery receipt.
+  const deliveringNotifications = new Map<string, Promise<void>>();
   /** Per client, the opens and older pages asked for that are not answered yet. */
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
   /** The queue entries of those commands, with their conversations: not in the queue yet. */
@@ -3306,6 +3308,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
         for (const subscription of listExternalNotificationSubscriptions({ toolName: cmd.toolName, sourceId: cmd.sourceId })) {
           if (!subscription.enabled) continue;
+          const deliveryKey = `${subscription.id}\0${eventId}`;
+          while (deliveringNotifications.has(deliveryKey)) await deliveringNotifications.get(deliveryKey);
           if (hasExternalNotificationReceipt(subscription.id, eventId)) {
             deliveries.push({ subscriptionId: subscription.id, convId: subscription.convId, status: "duplicate" });
             continue;
@@ -3321,6 +3325,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             occurredAt: cmd.occurredAt,
             ...(cmd.data !== undefined ? { data: cmd.data } : {}),
           });
+          const finished = Promise.withResolvers<void>();
+          deliveringNotifications.set(deliveryKey, finished.promise);
           try {
             if (subscription.delivery === "soft") {
               const queued = await enqueueExternalNotificationSoftWake(subscription, {
@@ -3370,6 +3376,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               status: "failed",
               message: err instanceof Error ? err.message : String(err),
             });
+          } finally {
+            deliveringNotifications.delete(deliveryKey);
+            finished.resolve();
           }
         }
 
