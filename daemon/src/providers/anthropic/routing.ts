@@ -179,9 +179,18 @@ export function isAccountLimited(state: AccountRouteState, now: number): boolean
   return false;
 }
 
+/** A refusal without a reading creates a 100% window with no reset.
+ * Once its short hold passes, let the next Fable turn probe the account
+ * again. A reported reset still governs a full window. */
+function fableWindow(state: AccountRouteState, now: number) {
+  const fable = state.usage?.fable;
+  if (fable?.resetsAt === null && fable.limitedUntil != null && fable.limitedUntil <= now && fable.utilization >= 100) return null;
+  return fable;
+}
+
 /** Whether the account is out of Fable allowance: a Fable request was refused, or the allowance reads full. */
 export function isFableLimited(state: AccountRouteState, now: number): boolean {
-  const fable = state.usage?.fable;
+  const fable = fableWindow(state, now);
   if (!fable) return false;
   if (fable.limitedUntil != null && fable.limitedUntil > now) return true;
   return fable.utilization >= 100 && (fable.resetsAt === null || fable.resetsAt > now);
@@ -249,7 +258,7 @@ function fiveHourDamping(headroom: number, policy: RoutingPolicy): number {
 function viewOf(state: AccountRouteState, index: number, now: number, policy: RoutingPolicy, forFable: boolean): AccountView {
   const fiveHour = windowView(state.usage?.fiveHour, now);
   const weekly = windowView(state.usage?.sevenDay, now);
-  const fable = forFable ? windowView(state.usage?.fable, now) : null;
+  const fable = forFable ? windowView(fableWindow(state, now), now) : null;
   const ended = isSubscriptionEnded(state, now);
   const usable = state.available && !ended && !isAccountLimited(state, now) && !(forFable && isFableLimited(state, now));
   const eligible = usable && !state.paused && fiveHour.headroom >= policy.fiveHourFloor && weekly.headroom >= policy.weeklyFloor

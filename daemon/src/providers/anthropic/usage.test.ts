@@ -1,3 +1,4 @@
+import { fableAllowanceOpen, fableUsableAt } from "./routing";
 import { flushDiskSync } from "../../disk-queue";
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync, readFileSync } from "fs";
@@ -512,6 +513,19 @@ describe("running out of Fable allowance limits Fable only", () => {
       // Past the reset the next reading drops it.
       event({ status: "allowed", unifiedWindows: { seven_day: { utilization: 0.01, resetsAt: RESET / 1000 + 7 * 86_400 }, seven_day_overage_included: { utilization: 0, resetsAt: RESET / 1000 + 7 * 86_400 } } }, false, RESET + 60_000);
       expect(getAccountUsage(account)?.fable).toEqual({ utilization: 0, resetsAt: RESET + 7 * 86_400_000, allowanceOfWeekly: 50 });
+    } finally {
+      clearUsage(account);
+    }
+  });
+
+  test("a refusal without a reading reopens Fable routing at the end of the brief hold", () => {
+    try {
+      noteAccountFableRefusal(account, null, NOW);
+      const state = { id: account, available: true, limitedUntil: null, activeTurns: 0, usage: getAccountUsage(account) };
+      const retryAt = NOW + 15 * 60_000;
+      expect(fableUsableAt(state, NOW)).toBe(retryAt);
+      expect(fableAllowanceOpen([state], retryAt - 1)).toBe(false);
+      expect(fableAllowanceOpen([state], retryAt)).toBe(true);
     } finally {
       clearUsage(account);
     }
