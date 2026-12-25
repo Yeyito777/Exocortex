@@ -95,6 +95,23 @@ describe("systemd unit waits", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  test.each(["systemctl", "journalctl"] as const)("aborting during %s cancels the probe and returns AbortError", async command => {
+    const fake = fakeSystemd(COLLECTED_UNIT);
+    const controller = new AbortController();
+    let probeSignal: AbortSignal | undefined;
+    systemdUnitWaitInternalsForTest.configure({
+      platform: "linux", pollIntervalMs: 5,
+      runner: async (program, args, signal?: AbortSignal) => {
+        if (program !== command) return fake.run(program, args);
+        probeSignal = signal;
+        controller.abort();
+        return { stdout: "", stderr: "killed", code: 1 };
+      },
+    });
+    await expect(waitForSystemdUnit("job", controller.signal)).rejects.toThrow("Aborted");
+    expect(probeSignal?.aborted).toBe(true);
+  });
+
   test("abort stops polling", async () => {
     const fake = useFake(RUNNING_UNIT);
     const controller = new AbortController();

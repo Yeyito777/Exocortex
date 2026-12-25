@@ -39,11 +39,11 @@ export interface SystemdUnitCompletion {
 }
 
 export interface CommandOutput { stdout: string; stderr: string; code: number }
-export type SystemdCommandRunner = (command: "systemctl" | "journalctl", args: string[]) => Promise<CommandOutput>;
+export type SystemdCommandRunner = (command: "systemctl" | "journalctl", args: string[], signal?: AbortSignal) => Promise<CommandOutput>;
 
-async function execRunner(command: "systemctl" | "journalctl", args: string[]): Promise<CommandOutput> {
+async function execRunner(command: "systemctl" | "journalctl", args: string[], signal?: AbortSignal): Promise<CommandOutput> {
   try {
-    const { stdout, stderr, exitCode } = await runCommand([command, ...args], { timeoutMs: COMMAND_TIMEOUT_MS });
+    const { stdout, stderr, exitCode } = await runCommand([command, ...args], { timeoutMs: COMMAND_TIMEOUT_MS, signal });
     return { stdout: stdout.toString(), stderr: stderr.toString(), code: exitCode };
   } catch (error) {
     throw new Error((error as NodeJS.ErrnoException).code === "ENOENT" ? `${command} is not installed; unit waits need systemd.` : `${command} failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -86,8 +86,8 @@ function parseProperties(stdout: string): Record<string, string> {
   return props;
 }
 
-async function showUnit(name: string): Promise<Record<string, string>> {
-  const { stdout, stderr, code } = await runner("systemctl", ["--user", "show", `--property=${SHOW_PROPERTIES}`, "--timestamp=unix", "--", name]);
+async function showUnit(name: string, signal?: AbortSignal): Promise<Record<string, string>> {
+  const { stdout, stderr, code } = await runner("systemctl", ["--user", "show", `--property=${SHOW_PROPERTIES}`, "--timestamp=unix", "--", name], signal);
   if (code !== 0) throw new Error(`systemctl --user show ${name} failed: ${(stderr || stdout).trim() || `exit ${code}`}`);
   return parseProperties(stdout);
 }
@@ -127,8 +127,8 @@ function loadedCompletion(props: Record<string, string>, name: string): SystemdU
  * with the invocation id seen while it was loaded. Undefined when the journal
  * has no record of the unit at all.
  */
-async function journalCompletion(name: string, invocationId?: string): Promise<SystemdUnitCompletion | undefined> {
-  const { stdout, code } = await runner("journalctl", ["--user", "--no-pager", "--output=json", "--lines=200", `--unit=${name}`]);
+async function journalCompletion(name: string, invocationId?: string, signal?: AbortSignal): Promise<SystemdUnitCompletion | undefined> {
+  const { stdout, code } = await runner("journalctl", ["--user", "--no-pager", "--output=json", "--lines=200", `--unit=${name}`], signal);
   if (code !== 0) return undefined;
   const records = stdout.split("\n").flatMap((line) => {
     try {
@@ -163,10 +163,11 @@ async function journalCompletion(name: string, invocationId?: string): Promise<S
 
 type UnitState = { running: true; invocationId?: string } | { running: false; completion: SystemdUnitCompletion };
 
-async function unitState(name: string, invocationId?: string): Promise<UnitState> {
-  const props = await showUnit(name);
+async function unitState(name: string, invocationId?: string, signal?: AbortSignal): Promise<UnitState> {
+  const props = await showUnit(name, signal);
+  if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
   if (props.LoadState === "not-found" && !RUNNING_STATES.has(props.ActiveState)) {
-    const completion = await journalCompletion(name, invocationId);
+    const completion = await journalCompletion(name, invocationId, signal);
     if (!completion) throw new UnwaitableUnitError(`Unit not found: ${name} (no loaded user unit and no user journal record).`);
     return { running: false, completion };
   }
@@ -204,12 +205,15 @@ export async function waitForSystemdUnit(name: string, signal?: AbortSignal): Pr
   for (;;) {
     if (abortSignal.aborted) throw new DOMException("Aborted", "AbortError");
     try {
-      const state = await unitState(name, invocationId);
+      const state = await unitState(name, invocationId, abortSignal);
       if (abortSignal.aborted) throw new DOMException("Aborted", "AbortError");
       if (!state.running) return state.completion;
       invocationId = state.invocationId ?? invocationId;
       failures = 0;
     } catch (err) {
+      // A killed probe can return a nonzero exit instead of throwing. The
+      // caller's cancellation wins over retries and "unit not found".
+      if (abortSignal.aborted) throw new DOMException("Aborted", "AbortError");
       if (err instanceof DOMException && err.name === "AbortError") throw err;
       // Not-found and bad input are final; only a failing systemctl is retried.
       if (err instanceof UnwaitableUnitError || ++failures >= MAX_CONSECUTIVE_FAILURES) throw err;
