@@ -225,7 +225,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
    * entries and unsent notices follow the new parent; the new parent, each
    * moved child that is mid-turn, and an old parent that did not ask are told.
    */
-  const reparent = async (callerId: string, caller: Conversation, ids: string[], newParentId: string) => {
+  const planReparent = (callerId: string, ids: string[], newParentId: string) => {
+    const caller = convStore.getPolicyMetadata(callerId);
+    if (!caller) throw new Error(`Conversation ${callerId} not found`);
     const toId = newParentId.trim();
     const targets = [...new Set(ids.map(id => id.trim()))];
     if (targets.length === 0 || targets.some(id => !id)) throw new Error("reparent.conversations must list exact conversation IDs.");
@@ -233,10 +235,12 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const newParent = convStore.getPolicyMetadata(toId);
     if (!newParent) throw new Error(`Conversation ${toId} not found`);
     const parentOf = (id: string) => convStore.getPolicyMetadata(id)?.subagentPolicy?.parentConversationId ?? null;
+    // Explicit targets all become siblings, even if one used to be under another.
+    const moving = new Set(targets);
     const childrenOf = new Map<string, string[]>();
     for (const summary of convStore.listAllSummaries()) {
       const parentLink = summary.parentConversationId;
-      if (!parentLink) continue;
+      if (!parentLink || moving.has(summary.id)) continue;
       const list = childrenOf.get(parentLink) ?? [];
       list.push(summary.id);
       childrenOf.set(parentLink, list);
@@ -258,7 +262,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (let id = parentOf(callerId); id && !callerAncestors.has(id); id = parentOf(id)) callerAncestors.add(id);
     const depthLimit = maxSubagentDepth();
     const newDepth = subagentDepth(newParent) + 1;
-    const plans: { id: string; from: string }[] = [];
+    const plans: { id: string; from: string; below: string[][] }[] = [];
     for (const id of targets) {
       const target = convStore.getPolicyMetadata(id);
       if (!target) throw new Error(`Conversation ${id} not found`);
@@ -276,13 +280,36 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       if (deepest > depthLimit) {
         throw new Error(`Moving ${id} under ${toId} would put ${below.length > 0 ? "its deepest subagent" : "it"} at depth ${deepest}, past the limit of ${depthLimit}.`);
       }
-      plans.push({ id, from });
+      plans.push({ id, from, below });
     }
     const running = plans.filter(plan => isSubagentActive(plan.from, plan.id)).length;
     if (running > 0 && getConversationActivityCounts(toId).subagentCount + running > MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT) {
       throw new Error(`Moving them would put ${toId} past the ${MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT}-subagent parent limit.`);
     }
 
+    const required = [toId, ...plans.flatMap(({ id, below }) => [id, ...below.flat()])];
+    return { toId, plans, newDepth, depthLimit, required };
+  };
+
+  const reparent = async (callerId: string, ids: string[], newParentId: string) => {
+    let plan = planReparent(callerId, ids, newParentId);
+    // Instructions and policy writes need the live conversations. Load them
+    // before the first mutation and revalidate after yielding to other turns.
+    const releases = plan.required.map(id => convStore.pinConversationCache(id));
+    try {
+      const cold = plan.required.filter(convStore.needsAsyncLoad);
+      if (cold.length) {
+        await Promise.all(cold.map(id => convStore.getAsync(id)));
+        plan = planReparent(callerId, ids, newParentId);
+        if (plan.required.some(convStore.needsAsyncLoad)) throw new Error("Subagent tree changed while loading. Retry the move.");
+      }
+      return applyReparent(callerId, plan);
+    } finally {
+      for (const release of releases) release();
+    }
+  };
+
+  const applyReparent = async (callerId: string, { toId, plans, newDepth, depthLimit }: ReturnType<typeof planReparent>) => {
     const instructions = convStore.getEffectiveSystemInstructions(toId) ?? "";
     const setPlace = (id: string, depth: number, moved?: { parentId: string }) => {
       const conv = convStore.get(id);
@@ -296,9 +323,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         : { ...policy, depth });
     };
     const touched = new Set<string>([toId]);
-    for (const { id, from } of plans) {
+    for (const { id, from, below } of plans) {
       setPlace(id, newDepth, { parentId: toId });
-      levelsBelow(id).forEach((level, index) => { for (const below of level) setPlace(below, newDepth + 1 + index); });
+      below.forEach((level, index) => { for (const child of level) setPlace(child, newDepth + 1 + index); });
       if (moveSubagentTask(id, from, toId)) touched.add(from);
       deps.retargetNotifications?.(id, from, toId, Math.max(0, depthLimit - newDepth));
       touched.add(id);
@@ -310,7 +337,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       const pending = describeSubagentPendingWork(id);
       return pending.length > 0 ? `idle, waiting on ${pending.join(", ")}` : "idle";
     };
-    const moved = plans.map(plan => ({ ...plan, state: stateOf(plan.id) }));
+    const moved = plans.map(({ id, from }) => ({ id, from, state: stateOf(id) }));
     const list = (items: typeof moved, withState: boolean) =>
       items.map(item => `- ${conversationLabel(item.id)}${withState ? `: ${item.state}` : ""}`).join("\n");
     const by = conversationLabel(callerId);
@@ -393,7 +420,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         if (input.reparent !== undefined) {
           if (!parentId || !parent) throw new Error("reparent requires an active conversation.");
           const request = input.reparent as { conversations: string[]; parent: string };
-          return result(await reparent(parentId, parent, request.conversations, request.parent));
+          return result(await reparent(parentId, request.conversations, request.parent));
         }
 
         if (input.message !== undefined) {

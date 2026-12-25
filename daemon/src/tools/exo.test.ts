@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
+import { join } from "node:path";
+import { runSqliteCases } from "../sqlite-cases-test-helper";
 import { splitAgentMessageHeader } from "@exocortex/shared/messages";
 import { clearConversationDefaults, saveConversationDefaults, updateExocortexConfig } from "@exocortex/shared/config";
 import { createExocortexToolRuntime, type ExocortexToolRuntimeDependencies } from "../exocortex-tool-runtime";
@@ -672,6 +674,26 @@ describe("minimal native exo", () => {
       expect(queued(manager.id)).toHaveLength(1);
       expect(conversations.get(idleLane.id)!.subagentPolicy!.parentConversationId).toBe(roundLead.id);
     });
+
+    test("moves cold children and descendants together", () =>
+      runSqliteCases(join(import.meta.dir, "exo-reparent.cases.ts"), 1), 60_000);
+
+    for (const nestedParent of [false, true]) {
+      test(`a child and its parent moved together become siblings under a ${nestedParent ? "nested" : "top-level"} parent`, async () => {
+        const h = harness();
+        const top = parent();
+        const lead = await spawn(h.runtime, top.id);
+        const lane = await spawn(h.runtime, lead.id);
+        const manager = nestedParent ? await spawn(h.runtime, top.id) : parent();
+        const response = await reparent(h.runtime, top.id, [lane.id, lead.id], manager.id);
+        expect(response.isError, response.output).toBe(false);
+        const depth = nestedParent ? 2 : 1;
+        for (const child of [lane, lead]) {
+          expect(child.subagentPolicy).toMatchObject({ parentConversationId: manager.id, depth });
+          expect(child.subagentMaxDepth).toBe(maxSubagentDepth() - depth);
+        }
+      });
+    }
 
     test("a moved child's prompt and turn notice name its new parent", async () => {
       const h = harness({ runTurn: () => new Promise(() => {}) });
