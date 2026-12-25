@@ -29,7 +29,7 @@ import { claudeSdks, loadClaudeSdks } from "./sdk";
 import { classifyNetworkFailure, ContextWindowProviderError } from "../errors";
 import { getMaxContext } from "../registry";
 import { estimateContextTokens, exceedsReplayCeiling } from "../../context-compaction";
-import { createAbortError } from "../../abort";
+import { createAbortError, isAbortLikeError } from "../../abort";
 import { job } from "../../freeze-monitor";
 import { log } from "../../log";
 import type { ApiMessage, EffortLevel, ModelId } from "../../messages";
@@ -258,8 +258,11 @@ function tooLongToReplay(messages: ApiMessage[], model: ModelId): boolean {
   return exceedsReplayCeiling(estimateContextTokens(messages, "anthropic"), getMaxContext("anthropic", model));
 }
 
-function hasOutput(state: ClaudeStreamState): boolean {
-  return state.blocks.length > 0 || state.outputTokens > 0;
+function hasTurnProgress(state: ClaudeStreamState): boolean {
+  // A committed tool round empties blocks, and usage may not have arrived.
+  // Streamed deltas and queued input taken into the turn also survive a retry.
+  return state.blocks.length > 0 || state.outputTokens > 0 || state.toolNames.size > 0
+    || !!state.pendingText || !!state.pendingThinking || state.inputUuids.length > 0;
 }
 
 function logStderr(error: unknown, stderr: string): void {
@@ -483,6 +486,7 @@ async function runStreamMessage(
   prunedAlias: string | null,
 ): Promise<StreamResult> {
   const { signal } = options;
+  if (signal?.aborted) throw createAbortError();
   let stderr = "";
   const onStderr = (data: string) => { stderr = (stderr + data).slice(-STDERR_TAIL_CHARS); };
 
@@ -566,20 +570,30 @@ async function runStreamMessage(
   log("info", `anthropic: Claude Code turn (model=${model}, effort=${options.effort ?? "default"}, cwd=${cwd}, account=${account}${apiCredit ? `, api-credits=${apiCredit.label}` : ""}, resume=${startPlan.resume?.sessionId ?? "none"}, pending=${startPlan.pending.length})`);
   const state = accountStreamState(callbacks, cwd, account, apiCredit, model, randomUUID(), appConvId);
   const session = start(startPlan);
+  // MCP dispatch and SDK output travel separately. A tool may already have
+  // started even if the process exits before we receive its tool_use block.
+  let dispatched = false;
+  const execute = options.toolExecutor;
+  const tracked: StreamOptions["toolExecutor"] = execute && ((calls, abort) => {
+    dispatched = true;
+    return execute(calls, abort);
+  });
   try {
-    return await session.run(state, buildClaudeUserContent(startPlan.pending), options.toolExecutor, signal, trailingUserMessages(startPlan.pending), options.queuedInput);
+    return await session.run(state, buildClaudeUserContent(startPlan.pending), tracked, signal, trailingUserMessages(startPlan.pending), options.queuedInput);
   } catch (error) {
     if (!signal?.aborted) logStderr(error, stderr);
     // A missing/unforkable session (deleted, moved, or rejected) should not
     // strand the conversation: replay the whole history into a new session.
     // A network failure is not that: the same session resumes once the network is back.
-    if (!startPlan.resume || signal?.aborted || hasOutput(state) || classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof ClaudeSubscriptionBlockedError) throw error;
+    if (!startPlan.resume || signal?.aborted || isAbortLikeError(error) || dispatched || hasTurnProgress(state)) throw error;
+    if (classifyNetworkFailure(error) || isUsageLimitError(error) || error instanceof AuthError || error instanceof ClaudeSubscriptionBlockedError) throw error;
     if (apiCredit && classifyApiCreditError(error)) throw error;
     try { messages = await options.wholeHistory?.(messages) ?? messages; }
     catch (loadError) {
       log("error", `anthropic: could not load the whole history of ${convId} for a new session: ${loadError instanceof Error ? loadError.message : loadError}`);
       throw error;
     }
+    if (signal?.aborted) throw createAbortError();
     if (tooLongToReplay(messages, model)) {
       // Any other failure may pass: the session keeps far more than a shortened history would.
       if (!isLostSessionError(`${error instanceof Error ? error.message : error}\n${stderr}`)) throw error;
