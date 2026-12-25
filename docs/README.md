@@ -224,7 +224,7 @@ table in step with it.
 | `/hide [on\|off]` | Censor emails in the UI |
 | `/ping [sound\|notif\|both [file] \| off]` | In Chat, signal only when an agent sends you a message. Other views also signal when a turn you joined finishes with nothing queued behind it. |
 | `/ssh [<alias>\|cancel]` | Route through another machine's daemon over SSH. Each daemon (local, or each alias) keeps its own view in `config/storage/tui-state.json`: reaching it, or the next start, reopens its last conversation, sidebar cursor, open folders and scroll positions. Conversations and folders deleted meanwhile are dropped quietly |
-| `/proxy [<openai\|anthropic> <alias\|off>]` | Send one provider's model requests through another machine's login ([/proxy](provider-proxy.md)) |
+| `/proxy [<openai\|anthropic\|gemini> <alias\|off>]` | Use a remote provider login. Gemini also runs its agent and tools on that host ([/proxy](provider-proxy.md)) |
 | `/instructions [text\|clear]` | Open the instructions picker and editor for this conversation, its folder or every conversation ([Instructions](#instructions)); with text, set or clear this conversation's |
 | `/system` | Show the system prompt (for Claude Code, what Exocortex appends) |
 | `/macro add /name [description] = text` / `/macro [list \| edit /name \| rm /name \| undo]` | Add, edit, delete or list your own macros ([Macros](macros.md)) |

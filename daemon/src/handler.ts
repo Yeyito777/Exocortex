@@ -46,7 +46,7 @@ import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
 import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
-import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
+import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, refreshProvidersAfterRouteChange, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { transcribeAudioBytes } from "./transcription";
 import { generateImage } from "./providers/openai/image-generation";
 import { startTitleGeneration, isPendingTitle, PENDING_TITLE } from "./titlegen";
@@ -593,11 +593,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     },
     onRouteChange: (provider) => {
       // The other account's usage must not linger: the bars follow the route.
-      getProviderAdapter(provider).usage.clearUsage();
+      // setGeminiProxy already switched quota caches. clearUsage would also
+      // erase the new account's persisted limit refusal.
+      if (provider !== "gemini") getProviderAdapter(provider).usage.clearUsage();
       invalidateCredentialsCache(provider);
       broadcastUsage(provider, getLastUsage(provider));
-      if (hasConfiguredCredentials(provider)) refreshUsage(provider, (usage) => broadcastUsage(provider, usage));
-      void refreshProviders(true).then(() => broadcastToolsAvailable()).catch((err) => {
+      if (hasConfiguredCredentials(provider)) refreshUsage(provider, (usage) => {
+        broadcastUsage(provider, usage);
+        if (provider === "gemini") broadcastToolsAvailable();
+      });
+      void refreshProvidersAfterRouteChange().then(() => broadcastToolsAvailable()).catch((err) => {
         log("warn", `handler: provider refresh after /proxy change failed: ${err instanceof Error ? err.message : err}`);
       });
     },
@@ -636,7 +641,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     server.sendTo(client, {
       type: "auth_status",
       reqId,
-      message: `${getProviderAdapter(provider as import("./messages").ProviderId).label} goes through /proxy on ${alias}, which uses that machine's login: ${action} there, or run /proxy ${provider} off first.`,
+      message: provider === "gemini"
+        ? `Gemini uses the Antigravity CLI on ${alias}. Manage its login there with agy acp --login, or run /proxy gemini off first.`
+        : `${getProviderAdapter(provider as import("./messages").ProviderId).label} goes through /proxy on ${alias}, which uses that machine's login: ${action} there, or run /proxy ${provider} off first.`,
     });
     return true;
   };

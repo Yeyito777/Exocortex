@@ -16,6 +16,7 @@ import type { ModelId, ProviderId } from "./messages";
 import { getConversationToolNames, getToolDefs } from "./tools/registry";
 import { EXOCORTEX_SOURCE_DIR_PLACEHOLDER, getLoadedExternalTools } from "./external-tools";
 import { hostToolDefs } from "./providers/anthropic/host-tools";
+import { geminiProxyAlias } from "./providers/gemini/transport";
 import { getModelInfo } from "./providers/registry";
 import { readToolTextFile, toolTextPath, toolTextToken, toolTextValues, type ToolTextKind } from "./tools/tool-text";
 import { expandTemplate, type TemplateToken } from "./tools/tool-text-template";
@@ -98,6 +99,10 @@ export function describeToolTextTargets(provider: ProviderId, model: ModelId | n
     return block(target, label);
   };
 
+  const alias = provider === "gemini" && geminiProxyAlias();
+  if (alias) {
+    return { view: { route: `The Antigravity CLI runs its built-in tools on ${alias}. Local host tools are unavailable.`, internal: [], external: [] }, targets };
+  }
   const chatOnly = model ? getModelInfo(provider, model)?.supportsTools === false : false;
   if (chatOnly) {
     return { view: { route: "This model takes no tools: none are offered or described.", internal: [], external: [] }, targets };

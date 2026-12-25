@@ -2384,6 +2384,15 @@ async function orchestrateAdmittedAssistantTurn(
         ...(m.contextCheckpoint ? { contextCheckpoint: m.contextCheckpoint } : {}),
       }));
       const lastAssistant = [...storedMessages].reverse().find(m => m.role === "assistant");
+      // The SSH-hosted CLI cannot call send_user_message. Deliver only text
+      // from its final assistant entry, never tool output, thoughts or files.
+      // Read the completed session's route, since /proxy may have changed.
+      if (ownerChat && ownerInTurn && !result.suspended && conv.provider === "gemini"
+        && lastAssistant?.providerData?.gemini?.ssh && turnIsCurrent() && !ac.signal.aborted) {
+        const content = lastAssistant.content;
+        const text = typeof content === "string" ? content : content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
+        if (text.trim()) await deliverUserMessage({ text, paths: [], images: [] });
+      }
       const interleavedMessages = interleaveTranscriptMarkers(storedMessages, transcriptMarkers);
       // A turn that finished (not one suspended in a long sleep) in a chat
       // is a work log: the owner hears only what it sent him

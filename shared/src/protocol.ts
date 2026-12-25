@@ -1647,10 +1647,11 @@ export interface GeminiQuotaWindows {
 
 /**
  * The gemini provider's Google sign-in (the Antigravity CLI's) and its plan's
- * limits, from the same `/usage` read as the usage bars (never /proxy: the
- * CLI's login stays on its machine).
+ * limits, from the same `/usage` read as the usage bars.
  */
 export interface GeminiAccountInfo {
+  /** SSH host running the CLI, when Gemini goes through /proxy. */
+  proxyAlias?: string;
   email: string | null;
   /** As the CLI reports it, e.g. "Google AI Pro". */
   plan: string | null;

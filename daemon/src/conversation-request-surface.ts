@@ -4,6 +4,7 @@ import type { Conversation } from "./messages";
 import { scopedSubagentPromptOptions } from "./subagent-policy";
 import { buildAppAgentSystemPrompt, buildClaudeCodeSystemAppend, buildSystemPrompt } from "./system";
 import { getConversationToolNames, getToolDefs } from "./tools/registry";
+import { geminiProxyAlias } from "./providers/gemini/transport";
 import { getModelInfo } from "./providers/registry";
 import { getAppRecord, type AppConversationRecord } from "./app-registry";
 import { appToolSurfaceDefs, resolveAppBuiltinTools } from "./app-tools";
@@ -43,7 +44,7 @@ export function buildConversationRequestSurface(
     system: runsOwnAgentLoop(conversation.provider) ? buildClaudeCodeSystemAppend({
       conversationInstructions: options.conversationInstructions,
       ...(scopedPromptOptions ?? {}),
-      includeExternalToolHints: !chatOnly,
+      includeExternalToolHints: !chatOnly && !(conversation.provider === "gemini" && geminiProxyAlias()),
     }) : buildSystemPrompt({
       conversationInstructions: options.conversationInstructions,
       conversationId: options.conversationId,

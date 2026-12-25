@@ -17,7 +17,10 @@ import { runtimeDir } from "@exocortex/shared/paths";
 import { validateSshAlias, type SpawnSshProcess } from "@exocortex/shared/ssh-transport";
 import {
   PROVIDER_PROXY_LINK_ONLY_FEATURE,
-  PROXYABLE_PROVIDERS,
+  PROXY_COMMAND_PROVIDERS,
+  UNKNOWN_PROXY_PROVIDER,
+  isProxyCommandProvider,
+  type ProxyCommandProviderId,
   isProxyableProvider,
   type ProviderProxyInfo,
   type ProviderProxyRemoteAccounts,
@@ -26,6 +29,7 @@ import {
 } from "@exocortex/shared/provider-proxy";
 import type { ClaudeAccountsRemoteInfo } from "@exocortex/shared/protocol";
 import type { UsageData } from "../messages";
+import { configureGeminiProxyStatus, probeGeminiProxy, setGeminiProxy } from "../providers/gemini/proxy";
 import { AuthError } from "../providers/errors";
 import { proxyDownCreditInfo, proxyDownCreditInMs } from "../providers/anthropic/account-pool";
 import { apiCreditConfig } from "../providers/anthropic/api-credits";
@@ -43,7 +47,7 @@ import {
   type ProviderProxyOutage,
 } from "./route";
 
-const PROVIDER_LABELS: Record<ProxyableProviderId, string> = { openai: "OpenAI", anthropic: "Anthropic" };
+const PROVIDER_LABELS: Record<ProxyCommandProviderId, string> = { openai: "OpenAI", anthropic: "Anthropic", gemini: "Gemini" };
 /** How long `/proxy <provider> <alias>` waits to reach the remote before giving up. */
 const SET_TIMEOUT_MS = 30_000;
 /** How long a turn waits for a (re)connecting link. */
@@ -55,6 +59,7 @@ const REMOTE_RECHECK_MS = 30_000;
 
 export interface ProviderProxyManagerOptions {
   spawnProcess?: SpawnSshProcess;
+  probeGeminiProxy?: typeof probeGeminiProxy;
   /** Persisted settings; tests substitute an in-memory copy. */
   readConfig?: () => ExocortexConfig;
   updateConfig?: (mutator: (config: ExocortexConfig) => void) => void;
@@ -62,7 +67,7 @@ export interface ProviderProxyManagerOptions {
   /** Proxies, link state or the remote's account changed. */
   onChange?: () => void;
   /** A provider switched between direct and proxied (or to another alias). */
-  onRouteChange?: (provider: ProxyableProviderId) => void;
+  onRouteChange?: (provider: ProxyCommandProviderId) => void;
   /** The proxied Claude pool (`remoteAccounts`) changed. */
   onAccountsChange?: () => void;
   reconnectDelaysMs?: readonly number[];
@@ -87,10 +92,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
 }
 
 /** Proxies saved in config: `providers.<id>.proxy = { ssh: "<alias>" }`. */
-export function configuredProviderProxies(config: ExocortexConfig): Map<ProxyableProviderId, string> {
-  const result = new Map<ProxyableProviderId, string>();
+export function configuredProviderProxies(config: ExocortexConfig): Map<ProxyCommandProviderId, string> {
+  const result = new Map<ProxyCommandProviderId, string>();
   const providers = isObject(config.providers) ? config.providers : {};
-  for (const provider of PROXYABLE_PROVIDERS) {
+  for (const provider of PROXY_COMMAND_PROVIDERS) {
     const block = providers[provider];
     const proxy = isObject(block) ? block.proxy : undefined;
     const alias = isObject(proxy) ? proxy.ssh : undefined;
@@ -99,7 +104,7 @@ export function configuredProviderProxies(config: ExocortexConfig): Map<Proxyabl
   return result;
 }
 
-function saveProviderProxy(config: ExocortexConfig, provider: ProxyableProviderId, alias: string | null): void {
+function saveProviderProxy(config: ExocortexConfig, provider: ProxyCommandProviderId, alias: string | null): void {
   const providers: Record<string, unknown> = isObject(config.providers) ? config.providers : {};
   const block: Record<string, unknown> = isObject(providers[provider]) ? { ...(providers[provider] as Record<string, unknown>) } : {};
   if (alias) block.proxy = { ssh: alias };
@@ -111,6 +116,9 @@ function saveProviderProxy(config: ExocortexConfig, provider: ProxyableProviderI
 }
 
 export class ProviderProxyManager {
+  // Gemini starts a new SSH process for agy, never a daemon link or a forwarder.
+  private gemini: ProviderProxyInfo | null = null;
+  private geminiRevision = 0;
   private readonly proxies = new Map<ProxyableProviderId, string>();
   private readonly links = new Map<string, ProviderProxyLink>();
   private readonly retiring = new Map<string, ReturnType<typeof setInterval>>();
@@ -163,9 +171,22 @@ export class ProviderProxyManager {
       refreshUsage: (provider) => this.refreshUsage(provider),
       consumeReset: (provider) => this.consumeReset(provider),
     });
+    configureGeminiProxyStatus((alias, error) => {
+      if (this.gemini?.alias !== alias) return;
+      const state = error === null ? "connected" : "disconnected";
+      if (this.gemini.state === state && this.gemini.message === (error ?? undefined)) return;
+      this.gemini = { provider: "gemini", alias, state, ...(error !== null ? { message: error } : {}) };
+      this.notify();
+    });
     for (const [provider, alias] of configuredProviderProxies(this.readConfig())) {
-      this.proxies.set(provider, alias);
+      if (provider === "gemini") {
+        // Model and quota reads at startup will report the first SSH result.
+        this.gemini = { provider, alias, state: "connecting" };
+      } else {
+        this.proxies.set(provider, alias);
+      }
     }
+    setGeminiProxy(this.gemini?.alias ?? null);
     if (this.proxies.size === 0) return;
     this.forwarder.start();
     for (const [provider, alias] of this.proxies) {
@@ -178,6 +199,10 @@ export class ProviderProxyManager {
   stop(): void {
     if (this.outageTimer) clearTimeout(this.outageTimer);
     this.outageTimer = null;
+    this.geminiRevision++;
+    configureGeminiProxyStatus(null);
+    this.gemini = null;
+    setGeminiProxy(null);
     configureProviderProxyHooks(null);
     for (const provider of this.proxies.keys()) setProviderProxyRoute(provider, null);
     for (const timer of this.retiring.values()) clearInterval(timer);
@@ -195,6 +220,9 @@ export class ProviderProxyManager {
    */
   remoteHostNotice(provider: string | undefined): { text: string; defaultHost?: string } | null {
     const alias = this.aliasFor(provider);
+    if (provider === "gemini" && alias) {
+      return { text: `Gemini runs agy acp over SSH on ${alias}. Its built-in tools and working directory are on ${alias}. Local Exocortex host tools are unavailable.` };
+    }
     if (!alias || !isProxyableProvider(provider)) return null;
     const runsOn = `This conversation's ${PROVIDER_LABELS[provider]} model runs through /proxy on ${alias}, using that machine's login. `;
     if (this.linkFor(provider)?.features.includes(PROVIDER_PROXY_LINK_ONLY_FEATURE)) {
@@ -225,17 +253,19 @@ export class ProviderProxyManager {
   }
 
   aliasFor(provider: string | undefined): string | null {
+    if (provider === "gemini") return this.gemini?.alias ?? null;
     return isProxyableProvider(provider) ? this.proxies.get(provider) ?? null : null;
   }
 
   /** The link a proxied provider uses, whatever its state. */
   linkFor(provider: string | undefined): ProviderProxyLink | null {
-    const alias = this.aliasFor(provider);
+    if (!isProxyableProvider(provider)) return null;
+    const alias = this.proxies.get(provider);
     return alias ? this.links.get(alias) ?? null : null;
   }
 
   list(): ProviderProxyInfo[] {
-    return [...this.proxies].map(([provider, alias]) => {
+    const result: ProviderProxyInfo[] = [...this.proxies].map(([provider, alias]) => {
       const link = this.links.get(alias);
       const remote = link?.remote[provider];
       const connected = link?.state === "connected";
@@ -253,15 +283,27 @@ export class ProviderProxyManager {
         ...(provider === "anthropic" ? this.creditInfo() : {}),
       };
     });
+    if (this.gemini) result.push({ ...this.gemini });
+    return result;
   }
 
   /** `/proxy <provider> <alias>`: verify the remote can serve the provider, then route it there. */
   async set(provider: string, alias: string): Promise<string> {
-    if (!isProxyableProvider(provider)) {
-      throw new Error(`Only ${PROXYABLE_PROVIDERS.join(" and ")} can go through /proxy.`);
-    }
+    if (!isProxyCommandProvider(provider)) throw new Error(UNKNOWN_PROXY_PROVIDER);
     const aliasError = validateSshAlias(alias);
     if (aliasError) throw new Error(aliasError);
+    if (provider === "gemini") {
+      const revision = ++this.geminiRevision;
+      await (this.options.probeGeminiProxy ?? probeGeminiProxy)(alias);
+      if (revision !== this.geminiRevision) throw new Error("Gemini proxy change superseded.");
+      this.updateConfig(config => saveProviderProxy(config, provider, alias));
+      this.gemini = { provider, alias, state: "connected" };
+      setGeminiProxy(alias);
+      this.listeners.onRouteChange?.(provider);
+      this.notify();
+      return `Gemini now runs agy acp over SSH on ${alias}. Its built-in tools and working directory are remote. `
+        + "Local Exocortex host tools are unavailable. Saved for future daemon starts. Use /proxy gemini off to stop.";
+    }
     const label = PROVIDER_LABELS[provider];
     const previous = this.proxies.get(provider);
 
@@ -308,17 +350,24 @@ export class ProviderProxyManager {
 
   /** `/proxy <provider> off`. */
   off(provider: string): string {
-    if (!isProxyableProvider(provider)) throw new Error(`Only ${PROXYABLE_PROVIDERS.join(" and ")} can go through /proxy.`);
+    if (!isProxyCommandProvider(provider)) throw new Error(UNKNOWN_PROXY_PROVIDER);
     const label = PROVIDER_LABELS[provider];
-    const alias = this.proxies.get(provider);
+    const alias = this.aliasFor(provider);
     // Clear a saved setting even when it was not running (e.g. an invalid alias).
     this.updateConfig((config) => saveProviderProxy(config, provider, null));
+    if (provider === "gemini") {
+      this.geminiRevision++;
+      this.gemini = null;
+      setGeminiProxy(null);
+    }
     if (!alias) return `${label} is not proxied.`;
-    this.proxies.delete(provider);
-    setProviderProxyRoute(provider, null);
-    setProxiedUsage(provider, null);
-    if (provider === "anthropic") this.links.get(alias)?.watchAccounts(false);
-    this.retireIfUnused(alias);
+    if (provider !== "gemini") {
+      this.proxies.delete(provider);
+      setProviderProxyRoute(provider, null);
+      setProxiedUsage(provider, null);
+      if (provider === "anthropic") this.links.get(alias)?.watchAccounts(false);
+      this.retireIfUnused(alias);
+    }
     this.listeners.onRouteChange?.(provider);
     this.notify();
     log("info", `provider-proxy: ${provider} no longer goes through ${alias}`);

@@ -4,6 +4,7 @@
  * sign-in; Exocortex never reads its credentials.
  */
 
+import { agySshArgs, geminiProxyAlias, type RemoteAgyCommand } from "./transport";
 import { runCommand } from "../../commands";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -90,9 +91,15 @@ export interface AgyCommandResult {
   timedOut?: boolean;
 }
 
-export async function runAgy(args: string[], options: { timeoutMs?: number; signal?: AbortSignal; cwd?: string } = {}): Promise<AgyCommandResult> {
-  if (!hasAgyBinary()) throw new AuthError(agyMissingMessage());
-  const { stdout, stderr, exitCode, timedOut } = await runCommand([agyBinary(), ...args], {
+export function sshAgy(target: string, command: RemoteAgyCommand, cwd?: string): string[] {
+  return agySshArgs(target, command, NON_SUBSCRIPTION_ENV, cwd);
+}
+
+export async function runAgy(command: "models" | "--version", options: { timeoutMs?: number; signal?: AbortSignal; cwd?: string; target?: string | null } = {}): Promise<AgyCommandResult> {
+  const target = options.target === undefined ? geminiProxyAlias() : options.target;
+  if (!target && !hasAgyBinary()) throw new AuthError(agyMissingMessage());
+  const argv = target ? ["ssh", ...sshAgy(target, command)] : [agyBinary(), command];
+  const { stdout, stderr, exitCode, timedOut } = await runCommand(argv, {
     cwd: options.cwd ?? homedir(), env: agyEnv(), timeoutMs: options.timeoutMs ?? 30_000, signal: options.signal,
   });
   return { exitCode, stdout: stdout.toString(), stderr: stderr.toString(), ...(timedOut ? { timedOut } : {}) };
@@ -100,7 +107,7 @@ export async function runAgy(args: string[], options: { timeoutMs?: number; sign
 
 export async function getAgyVersion(): Promise<string | null> {
   try {
-    const result = await runAgy(["--version"], { timeoutMs: 10_000 });
+    const result = await runAgy("--version", { timeoutMs: 10_000 });
     return result.exitCode === 0 ? result.stdout.trim() || null : null;
   } catch {
     return null;

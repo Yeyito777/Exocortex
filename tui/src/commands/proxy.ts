@@ -3,10 +3,10 @@ import { pushSystemMessage } from "../state";
 import { loadSshAliases } from "../ssh-aliases";
 import { theme } from "../theme";
 import { validateSshAlias } from "@exocortex/shared/ssh-transport";
-import { PROXYABLE_PROVIDERS, isProxyableProvider } from "@exocortex/shared/provider-proxy";
+import { UNKNOWN_PROXY_PROVIDER, PROXY_COMMAND_PROVIDERS, isProxyCommandProvider } from "@exocortex/shared/provider-proxy";
 import type { SlashCommand } from "./types";
 
-const USAGE = `Usage: /proxy [${PROXYABLE_PROVIDERS.join("|")} <ssh-alias>|off]`;
+const USAGE = `Usage: /proxy [${PROXY_COMMAND_PROVIDERS.join("|")} <ssh-alias>|off]`;
 
 /** `/proxy <provider> <ssh-alias>`: send a provider's model requests through another machine's login. */
 export const PROXY_COMMAND: SlashCommand = {
@@ -15,8 +15,8 @@ export const PROXY_COMMAND: SlashCommand = {
   getArgs: () => {
     const aliases = loadSshAliases().map(alias => ({ name: alias, desc: "SSH alias" }));
     return {
-      "/proxy": PROXYABLE_PROVIDERS.map(provider => ({ name: provider, desc: "proxy this provider's model requests" })),
-      ...Object.fromEntries(PROXYABLE_PROVIDERS.map(provider => [`/proxy ${provider}`, [
+      "/proxy": PROXY_COMMAND_PROVIDERS.map(provider => ({ name: provider, desc: provider === "gemini" ? "run agy acp and its tools on the SSH host" : "proxy this provider's model requests" })),
+      ...Object.fromEntries(PROXY_COMMAND_PROVIDERS.map(provider => [`/proxy ${provider}`, [
         ...aliases,
         { name: "off", desc: "use this machine's own login again" },
       ]])),
@@ -31,8 +31,8 @@ export const PROXY_COMMAND: SlashCommand = {
       pushSystemMessage(state, USAGE);
       return { type: "handled" };
     }
-    if (!isProxyableProvider(provider)) {
-      pushSystemMessage(state, `Only ${PROXYABLE_PROVIDERS.join(" and ")} can go through /proxy.`, theme.error);
+    if (!isProxyCommandProvider(provider)) {
+      pushSystemMessage(state, UNKNOWN_PROXY_PROVIDER, theme.error);
       return { type: "handled" };
     }
     if (target.toLowerCase() === "off") return { type: "provider_proxy", action: "off", provider };

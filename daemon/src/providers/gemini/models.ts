@@ -10,6 +10,7 @@
 
 import { DEFAULT_MODEL_BY_PROVIDER, type EffortLevel, type ModelInfo, type ReasoningEffortInfo } from "@exocortex/shared/messages";
 import { createConnectivityProbe, type ConnectivityProbe } from "../../connectivity";
+import { geminiProxyAlias, reportGeminiProxy } from "./transport";
 import { log } from "../../log";
 import { GeminiUnreachableError, isAgyUnreachableText, runAgy } from "./cli";
 
@@ -118,15 +119,27 @@ async function signInHostReachable(signal?: AbortSignal): Promise<boolean> {
  * then drops to "auth mode unspecified"). So that answer only counts as
  * signed out while Google's token endpoint is reachable.
  */
-export async function listAgyModels(signal?: AbortSignal): Promise<ModelInfo[]> {
-  const result = await runAgy(["models"], { timeoutMs: 30_000, signal });
+export async function listAgyModels(signal?: AbortSignal, target = geminiProxyAlias()): Promise<ModelInfo[]> {
+  try {
+    const models = await readModels(target, signal);
+    reportGeminiProxy(target, null);
+    return models;
+  } catch (error) {
+    if (!signal?.aborted) reportGeminiProxy(target, error instanceof Error ? error.message : String(error));
+    throw error;
+  }
+}
+
+async function readModels(target: string | null, signal?: AbortSignal): Promise<ModelInfo[]> {
+  const result = await runAgy("models", { timeoutMs: 30_000, signal, target });
+  signal?.throwIfAborted();
   const text = `${result.stdout}\n${result.stderr}`;
   if (/sign in/i.test(text) && !MODEL_LEVEL_RE.test(text.split("\n").find(line => line.startsWith("gemini-"))?.split("\t")[0] ?? "")) {
-    if (!(await signInHostReachable(signal))) {
+    if (!target && !(await signInHostReachable(signal))) {
       signal?.throwIfAborted();
       throw new GeminiUnreachableError(`agy models asked to sign in while ${GOOGLE_SIGN_IN_HOST} was unreachable, so its sign-in could not be refreshed`);
     }
-    throw new AgyNotSignedInError("The Antigravity CLI is not signed in to Google.");
+    throw new AgyNotSignedInError(target ? `Sign in to Antigravity on ${target} with agy acp --login.` : "The Antigravity CLI is not signed in to Google.");
   }
   const detail = text.replace(/^Fetching available models\.\.\.\s*/m, "").trim().slice(0, 300);
   // Offline, the CLI gives up waiting for Google's model list: a network failure, not a sign-in one.

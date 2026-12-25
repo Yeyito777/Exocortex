@@ -1,7 +1,7 @@
 /**
  * /proxy: borrow another machine's provider login over SSH.
  *
- * A daemon with `/proxy <provider> <ssh-alias>` keeps doing everything
+ * For OpenAI and Claude, a daemon with `/proxy <provider> <ssh-alias>` keeps doing everything
  * locally (conversations, tools, files) but sends that provider's model API
  * traffic over one SSH connection per alias to the remote machine's daemon
  * (`ssh <alias> exocortexd proxy`, the same bridge /ssh uses). The remote
@@ -18,6 +18,7 @@ import type { ProviderId, UsageData } from "./messages";
 /** Bumped when the link protocol changes incompatibly. */
 export const PROVIDER_PROXY_PROTOCOL_VERSION = 1;
 
+/** Only providers carried by the daemon-to-daemon HTTP link. */
 export const PROXYABLE_PROVIDERS = ["openai", "anthropic"] as const;
 export type ProxyableProviderId = typeof PROXYABLE_PROVIDERS[number];
 
@@ -459,6 +460,16 @@ export const PROVIDER_PROXY_LINK_EVENT_TYPES: ReadonlySet<string> = new Set<Prov
 
 // ── Client-facing (TUI ↔ its daemon) ──────────────────────────────────
 
+/** Gemini runs agy directly over SSH and never uses the daemon link above. */
+export const PROXY_COMMAND_PROVIDERS = [...PROXYABLE_PROVIDERS, "gemini"] as const;
+export type ProxyCommandProviderId = typeof PROXY_COMMAND_PROVIDERS[number];
+
+export function isProxyCommandProvider(value: unknown): value is ProxyCommandProviderId {
+  return value === "gemini" || isProxyableProvider(value);
+}
+
+export const UNKNOWN_PROXY_PROVIDER = `Supported /proxy providers are ${PROXY_COMMAND_PROVIDERS.join(", ")}.`;
+
 /** `/proxy`: list (`status`), enable (`set`) or disable (`off`) a provider's proxy. */
 export interface ProviderProxyCommand {
   type: "provider_proxy";
@@ -471,7 +482,7 @@ export interface ProviderProxyCommand {
 export type ProviderProxyLinkState = "connecting" | "connected" | "disconnected";
 
 export interface ProviderProxyInfo {
-  provider: ProxyableProviderId;
+  provider: ProxyCommandProviderId;
   alias: string;
   state: ProviderProxyLinkState;
   /** Why the link is down, or why the remote cannot serve this provider. */

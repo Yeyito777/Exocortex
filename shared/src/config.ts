@@ -237,6 +237,8 @@ export interface AnthropicApiCreditGrantConfig {
 }
 
 export interface GeminiProviderConfig {
+  /** /proxy gemini starts the Antigravity CLI on this SSH host. */
+  proxy?: { ssh?: string };
   /** Path to the Antigravity CLI (`agy`). Defaults to ~/.local/bin/agy, then PATH. */
   binary?: string;
 }

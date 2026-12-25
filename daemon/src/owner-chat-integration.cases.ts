@@ -12,10 +12,10 @@ import { resetOwnerPresenceForTest, setClientPresence, setPushRunnerForTest } fr
 const OWNER_RELAY = "[notification] Discord/paramount · DM\nYeyito [ch:1]\n\n→ Yeyito <@3> [owner]:\nare you there?\n[msg:5]\n\nAction: answer on Discord.";
 const IDS: string[] = [];
 
-function newConversation(label: string): string {
+function newConversation(label: string, provider: "openai" | "gemini" = "openai"): string {
   const id = `owner-chat-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   IDS.push(id);
-  conversations.create(id, "openai", "gpt-6-sol");
+  conversations.create(id, provider, provider === "gemini" ? "gemini-4-neon" : "gpt-6-sol");
   return id;
 }
 
@@ -70,7 +70,7 @@ async function turn(id: string, text: string, rounds: any[], options: { automati
       ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
     },
   );
-  expect(outcome.ok).toBe(true);
+  expect(outcome.ok, JSON.stringify(outcome)).toBe(true);
   return outcome;
 }
 
@@ -89,6 +89,27 @@ test("every turn's final response is its work log, his turns too: stamped false,
   expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
   expect(events.find(event => event.type === "message_complete")?.ownerReply).toBe(false);
   expect(conversations.isUnread(id)).toBe(false);
+});
+
+test("only SSH Gemini delivers its final text to the owner, and only on a user turn", async () => {
+  const id = newConversation("gemini", "gemini");
+  const gemini = { sessionId: "s", mark: "m", cwd: "/remote", ssh: "box" };
+  const remote = {
+    ...reply("summary"),
+    transcriptMessages: [
+      { role: "assistant", content: [{ type: "thinking", thinking: "private", signature: "" }, { type: "text", text: "Answer" }], providerData: { gemini } },
+    ],
+  };
+  const events: any[] = [];
+  await turn(id, "question", [remote], { events });
+  expect(events.filter(event => event.ownerMessage)).toHaveLength(1);
+  expect(conversations.isUnread(id)).toBe(true);
+  expect(lastAssistant(id)?.metadata?.ownerReply).toBe(false);
+  await turn(id, "wakeup", [remote], { automation: { kind: "chrono_wake" } });
+  await turn(id, "local", [{ ...reply("log"), assistantProviderData: { gemini: { ...gemini, ssh: undefined } } }]);
+  const sent = conversations.get(id)!.messages.filter(message => message.metadata?.kind === SENT_MESSAGE_KIND);
+  expect(sent.map(message => message.content)).toEqual(["Answer"]);
+  expect(sent[0]?.metadata?.sent?.images).toBeUndefined();
 });
 
 test("a provider transcript with no assistant entry leaves no completion badge", async () => {

@@ -262,8 +262,12 @@ exocortex --ssh <alias>
 
 `/proxy <openai|anthropic> <alias>` is narrower: conversations, tools and files
 stay on this machine, and only that provider's model requests go through the
-other machine's daemon, which adds its own login. See
-[docs/provider-proxy.md](docs/provider-proxy.md).
+other machine's daemon, which adds its own login.
+
+`/proxy gemini <alias>` runs the signed-in Antigravity CLI and its built-in
+tools on a trusted SSH host. Prompts and conversation history reach that
+host. Files stay in a separate remote workspace. Use `/proxy gemini off`
+to return to the local CLI. See [docs/provider-proxy.md](docs/provider-proxy.md).
 
 #### Update
 

@@ -199,9 +199,45 @@ its token in `~/.gemini/antigravity-cli/` (Linux) or the keychain (macOS);
 Exocortex checks only that the file exists, and otherwise runs `agy models`,
 which fails without a sign-in.
 
+## Gemini over SSH
+
+Use a trusted SSH alias with noninteractive login and a signed-in Antigravity
+CLI on its PATH or in `~/.local/bin`. From the TUI, for example:
+
+```
+/proxy gemini workstation
+/proxy
+/proxy gemini off
+```
+
+The first command checks `agy models` and the ACP handshake before saving
+`providers.gemini.proxy.ssh`. A failed check leaves the previous route in
+place. The second shows the last observed connection state. The third restores
+this machine’s CLI. New turns use the selected route, including model
+discovery, title generation and summaries. An SSH outage never switches a
+turn to the local login. Manage sign-in on the selected machine with
+`agy acp --login`.
+
+The daemon starts `agy acp` directly over SSH. Google credentials stay with
+the CLI. **Only use a host you trust with the conversation.** The remote CLI
+receives prompts, instructions, history and images and may retain its session
+there. Exocortex stores the conversation locally. A change of host starts a
+separate CLI session with the history needed to continue.
+
+Each workspace gets a stable directory under
+`~/.local/share/exocortex/gemini/` on the SSH host. There is no file sync.
+File edits and shell commands happen on that host. Remote sessions use the
+CLI’s normal permissions. For ACP permission requests Exocortex grants only
+one recognized operation at a time after checking its input against the
+text denylist. Local path resolution and the local PreToolUse hook do not
+apply there.
+
+Local Exocortex host tools and sockets are unavailable to the remote CLI.
+The daemon delivers the final text of a user turn to owner chat. Apps that
+need a local sandbox or tools require the local route. The remote CLI’s
+transcript files stay there, so token totals come from ACP at the end of a
+prompt and remote background commands do not appear as local tasks.
+
 ## Not supported
 
-- **/proxy.** Carrying Gemini over another machine's login would mean lifting
-  the CLI's Google token into Exocortex's forwarder, the use Google's terms
-  forbid. Sign in on each machine instead.
 - **API-key or Vertex billing**, on purpose (see Cost).

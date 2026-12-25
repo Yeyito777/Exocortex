@@ -41,6 +41,8 @@ export interface AcpProcessOptions {
   args: string[];
   cwd: string;
   env: Record<string, string | undefined>;
+  /** Optional non-JSON preamble from a transport, before the first RPC response. */
+  onPreamble?: (line: string) => boolean;
   onNotification: AcpNotificationHandler;
   onRequest: AcpRequestHandler;
   onExit?: (code: number | null, stderrTail: string) => void;
@@ -170,6 +172,7 @@ export class AcpProcess {
     try {
       message = JSON.parse(line) as Record<string, unknown>;
     } catch {
+      if (this.options.onPreamble?.(line)) return;
       log("warn", `${this.label}: ignoring a non-JSON line: ${line.slice(0, 200)}`);
       return;
     }

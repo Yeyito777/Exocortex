@@ -26,7 +26,9 @@ import { rememberHostToolAttachments } from "../anthropic/host-tool-attachments"
 import { connectivity } from "../../connectivity";
 import { setBackgroundTaskActive } from "../../conversation-activity";
 import { AuthError } from "../errors";
-import { AcpError, AcpProcess } from "./acp";
+import { RemoteAcp } from "./remote-acp";
+import { geminiProxyAlias, reportGeminiProxy } from "./transport";
+import { AcpError, AcpProcess, type AcpProcessOptions } from "./acp";
 import { noteGeminiPlan, noteGeminiSignInWorking } from "./auth";
 import { attachBridgeTarget, HOOK_SCRIPT, MCP_BRIDGE_SCRIPT, type BridgeCallResult, type BridgeDecision, type BridgePreToolCall } from "./bridge";
 import { agyBinary, agyEnv, GeminiUnreachableError, isAgyUnreachableText } from "./cli";
@@ -49,6 +51,7 @@ interface TurnBinding {
 }
 
 export interface GeminiProcessKey {
+  ssh?: string;
   cwd: string;
   /** Instructions and host tool text: a process takes them when its session starts. */
   fingerprint: string;
@@ -122,6 +125,21 @@ export function geminiToolDenial(call: BridgePreToolCall, cwd: string): string |
   return resolved.allowed ? null : formatSafetyBlock(resolved);
 }
 
+/** Apply the text denylist to an ACP permission request. Remote paths cannot
+ * be resolved against the local filesystem. Unknown tools get no grant. */
+export function remotePermission(params: Json, active: boolean): Json {
+  const call = params.toolCall as Json | undefined;
+  const input = call?.rawInput ?? call?.args;
+  const options = Array.isArray(params.options) ? params.options as Json[] : [];
+  const deny = options.find(option => option?.kind === "reject_once");
+  const allow = options.find(option => option?.kind === "allow_once");
+  const rejected = deny ? { outcome: { outcome: "selected", optionId: deny.optionId } } : { outcome: { outcome: "cancelled" } };
+  if (!active || !allow || typeof call?.name !== "string" || !input || typeof input !== "object" || Array.isArray(input)) return rejected;
+  const mapped = antigravityEquivalent(call.name, input as Json);
+  if (!mapped || Object.keys(mapped.input).length === 0 || !evaluateToolCallSafety(mapped.tool.name, mapped.input).allowed) return rejected;
+  return { outcome: { outcome: "selected", optionId: allow.optionId } };
+}
+
 export class GeminiProcess {
   readonly acp: AcpProcess;
   sessionId: string | null = null;
@@ -134,7 +152,8 @@ export class GeminiProcess {
   private binding: TurnBinding | null = null;
   private state: GeminiStreamState | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly releaseBridge: () => void;
+  private readonly releaseBridge?: () => void;
+  private readonly remote?: RemoteAcp;
   private tools: ToolDef[];
   private instructions: string;
   /** Last completed or committed point, the session's head (prompt.ts). */
@@ -144,8 +163,21 @@ export class GeminiProcess {
   closed = false;
 
   constructor(readonly convId: string, readonly key: GeminiProcessKey, private readonly system: string, toolsList: unknown[] | undefined) {
-    this.tools = hostToolDefs(toolsList);
+    this.tools = key.ssh ? [] : hostToolDefs(toolsList);
     this.instructions = hostToolServerInstructions(this.tools);
+    const handlers: Pick<AcpProcessOptions, "onNotification" | "onRequest" | "onExit"> = {
+      onNotification: (method, params) => this.onNotification(method, params),
+      onRequest: (method, params) => this.onRequest(method, params),
+      onExit: (code, stderr) => {
+        if (!this.closed) log("warn", `gemini: Antigravity CLI for ${convId} exited (code ${code})${stderr ? `: ${stderr}` : ""}`);
+        this.dispose();
+      },
+    };
+    if (key.ssh) {
+      this.remote = new RemoteAcp(key.ssh, key.cwd, handlers);
+      this.acp = this.remote.acp;
+      return;
+    }
     ensureExocortexHook();
     const bridge = attachBridgeTarget({
       tools: () => ({
@@ -170,16 +202,11 @@ export class GeminiProcess {
         EXOCORTEX_GEMINI_HOOK: HOOK_SCRIPT,
         EXOCORTEX_GEMINI_BUN: process.execPath,
       }),
-      onNotification: (method, params) => this.onNotification(method, params),
-      onRequest: (method, params) => this.onRequest(method, params),
-      onExit: (code, stderr) => {
-        if (!this.closed) log("warn", `gemini: Antigravity CLI for ${convId} exited (code ${code})${stderr ? `: ${stderr}` : ""}`);
-        this.dispose();
-      },
+      ...handlers,
     });
   }
 
-  private readonly bridgeEnv: Record<string, string>;
+  private readonly bridgeEnv: Record<string, string> = {};
 
   private mcpServers(): Json[] {
     if (this.tools.length === 0) return [];
@@ -205,9 +232,10 @@ export class GeminiProcess {
 
   /** Load `resume` if the CLI still has it, else start a new session. Returns whether it loaded. */
   async openSession(resume: string | null): Promise<boolean> {
+    const cwd = this.remote?.cwd ?? this.key.cwd;
     if (resume) {
       try {
-        const result = await this.acp.request<Json>("session/load", { sessionId: resume, cwd: this.key.cwd, mcpServers: this.mcpServers(), _meta: this.sessionMeta() });
+        const result = await this.acp.request<Json>("session/load", { sessionId: resume, cwd, mcpServers: this.mcpServers(), _meta: this.sessionMeta() });
         this.sessionId = resume;
         this.noteSession(result);
         return true;
@@ -215,7 +243,7 @@ export class GeminiProcess {
         log("warn", `gemini: loading session ${resume} failed (${error instanceof Error ? error.message : error}); starting a new one`);
       }
     }
-    const result = await this.acp.request<Json>("session/new", { cwd: this.key.cwd, mcpServers: this.mcpServers(), _meta: this.sessionMeta() });
+    const result = await this.acp.request<Json>("session/new", { cwd, mcpServers: this.mcpServers(), _meta: this.sessionMeta() });
     const sessionId = typeof result.sessionId === "string" ? result.sessionId : null;
     if (!sessionId) throw new Error("The Antigravity CLI started no session.");
     this.sessionId = sessionId;
@@ -225,7 +253,8 @@ export class GeminiProcess {
 
   private noteSession(result: Json): void {
     const tier = ((result._meta as Json | undefined)?.antigravity as Json | undefined)?.tier as Json | undefined;
-    if (typeof tier?.name === "string") noteGeminiPlan(tier.name);
+    if (this.remote) reportGeminiProxy(this.remote.alias, null);
+    else if (typeof tier?.name === "string") noteGeminiPlan(tier.name);
     this.readConfig(result.configOptions);
   }
 
@@ -402,6 +431,9 @@ export class GeminiProcess {
 
   private async onRequest(method: string, params: Json): Promise<unknown> {
     if (method === "session/request_permission") {
+      // SSH uses the remote CLI's normal permission requests. Accept only
+      // a single, recognized call from this session during an active prompt.
+      if (this.remote) return remotePermission(params, !!this.state && !this.state.cancelling && params.sessionId === this.sessionId);
       // Unattended, as under --dangerously-skip-permissions; the hook already refused what Exocortex refuses.
       const options = Array.isArray(params.options) ? params.options as Json[] : [];
       const allow = options.find(option => option.kind === "allow_once") ?? options.find(option => String(option.kind ?? "").startsWith("allow"));
@@ -451,7 +483,7 @@ export class GeminiProcess {
   }
 
   matches(key: GeminiProcessKey): boolean {
-    return !this.closed && this.key.cwd === key.cwd && this.key.fingerprint === key.fingerprint;
+    return !this.closed && this.key.ssh === key.ssh && this.key.cwd === key.cwd && this.key.fingerprint === key.fingerprint;
   }
 
   private cancelIdle(): void {
@@ -476,7 +508,7 @@ export class GeminiProcess {
   private dispose(): void {
     this.closed = true;
     this.cancelIdle();
-    this.releaseBridge();
+    this.releaseBridge?.();
     if (processes.get(this.convId) === this) processes.delete(this.convId);
   }
 }
@@ -507,6 +539,8 @@ export function translateAcpError(error: unknown): Error {
   if (error instanceof GeminiUnreachableError || error instanceof GeminiQuotaError) return error;
   const message = error instanceof Error ? error.message : String(error);
   if (/authentication required|not signed in|please sign in|login required|unauthenticated|invalid_grant/i.test(message)) {
+    const alias = geminiProxyAlias();
+    if (alias) return new AuthError(`The Antigravity CLI on ${alias} lost its Google sign-in. Run agy acp --login there.`);
     return new AuthError(`The Antigravity CLI lost its Google sign-in: ${message}. Run \`exocortexd login gemini\` in a terminal.`);
   }
   if (/quota|resource.?exhausted|rate.?limit|429|limit (?:reached|exceeded)|out of credits/i.test(message)) {

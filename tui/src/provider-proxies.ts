@@ -1,5 +1,6 @@
 /** /proxy status for the transcript and the status line. */
 
+import { PROXY_COMMAND_PROVIDERS } from "@exocortex/shared/provider-proxy";
 import type { ProviderProxyInfo } from "./protocol";
 import type { RenderState } from "./state";
 import { maybeCensorEmail } from "./privacy";
@@ -28,11 +29,13 @@ function proxyCreditsNote(proxy: ProviderProxyInfo): string {
 export function formatProviderProxies(state: Pick<RenderState, "providerProxies" | "hideSensitiveInfo">): string {
   const proxies = state.providerProxies ?? [];
   if (proxies.length === 0) {
-    return "No provider goes through /proxy. /proxy <openai|anthropic> <ssh-alias> sends that provider's model requests through the machine's login.";
+    return `No provider goes through /proxy. Use /proxy <${PROXY_COMMAND_PROVIDERS.join("|")}> <ssh-alias>. Gemini runs agy acp and its tools on the SSH host.`;
   }
   return [
-    "Through /proxy (saved; conversations, tools and files stay on this machine):",
+    "Saved proxies:",
     ...proxies.map(proxy => `  ${proxy.provider} → ${proxy.alias}: ${describeProviderProxyState(proxy, state.hideSensitiveInfo)}`),
+    ...(proxies.some(proxy => proxy.provider !== "gemini") ? ["OpenAI and Claude keep tools and files on this machine."] : []),
+    ...(proxies.some(proxy => proxy.provider === "gemini") ? ["Gemini runs agy acp over SSH. Its built-in tools and working directory are remote. Local host tools are unavailable."] : []),
     "/proxy <provider> off stops one.",
   ].join("\n");
 }

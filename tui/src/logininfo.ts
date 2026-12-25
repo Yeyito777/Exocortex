@@ -14,6 +14,9 @@ function providerLabel(state: RenderState, provider: ProviderId): string {
 function providerSummary(state: RenderState, provider: ProviderId): string | null {
   const info = state.authInfoByProvider[provider];
   const summary = maybeCensorEmail(info.email, state.hideSensitiveInfo) || info.displayName?.trim() || null;
+  if (provider === "gemini" && info.source?.startsWith("proxy:")) {
+    return [summary, `via ${info.source.slice("proxy:".length)}`].filter(Boolean).join(" ");
+  }
   // OpenAI has two login methods; say which one is in use.
   if (provider !== "openai" || !info.authenticated || info.source?.startsWith("proxy:")) return summary;
   if (info.source === "api_key") return summary ?? "API key";

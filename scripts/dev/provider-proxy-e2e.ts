@@ -390,7 +390,7 @@ try {
   assert.deepEqual(unreachable.proxies, []);
   log(`✓ unreachable alias: ${unreachable.message.split("\n")[0]}`);
   const badProvider = await ipc.request({ type: "provider_proxy", action: "set", provider: "deepseek", alias: "fakehost" });
-  assert.match(badProvider.message, /Only openai and anthropic/);
+  assert.match(badProvider.message, /openai, anthropic, gemini/);
   const badAlias = await ipc.request({ type: "provider_proxy", action: "set", provider: "openai", alias: "-oProxyCommand=x" });
   assert.match(badAlias.message, /SSH alias may contain only/);
   log("✓ provider and alias validation");

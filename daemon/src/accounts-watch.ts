@@ -8,9 +8,8 @@
  * While Claude goes through /proxy, the Claude accounts are the remote's
  * (provider-proxy/remote-accounts.ts) and the refresh asks the remote for it.
  *
- * Gemini's section is this machine's Antigravity CLI sign-in and the plan
- * limits from its `/usage` screen (the read the usage bars use; /proxy never
- * carries Gemini), re-read at that read's own pace while watched.
+ * Gemini's section follows the active Antigravity CLI and the plan
+ * limits from its `/usage` screen, re-read at the usage bars' pace.
  */
 
 import type { AccountsCommand, AccountsSnapshot, Event, GeminiAccountInfo, OpenAIAccountInfo } from "./protocol";
@@ -23,6 +22,7 @@ import { getLastUsage } from "./usage";
 import { onClaudeAccountsChanged } from "./providers/anthropic/account-events";
 import { claudeAccountsInfo, refreshCombinedUsage } from "./providers/anthropic/account-pool";
 import { listAccounts as listOpenAIAccounts } from "./providers/openai/auth";
+import { geminiProxyAlias } from "./providers/gemini/transport";
 import { geminiSignedOut } from "./providers/gemini/auth";
 import { geminiQuotaLimits, lastGeminiQuota, lastGeminiQuotaReadAt, readGeminiQuota } from "./providers/gemini/usage";
 import { getAuthInfo, hasConfiguredCredentials } from "./auth";
@@ -65,7 +65,9 @@ function defaultGeminiInfo(): GeminiAccountInfo | null {
   if (!hasConfiguredCredentials("gemini")) return null;
   const auth = getAuthInfo("gemini");
   const report = lastGeminiQuota();
+  const proxyAlias = geminiProxyAlias();
   return {
+    ...(proxyAlias ? { proxyAlias } : {}),
     email: report?.account ?? auth.email,
     plan: auth.subscriptionType ?? auth.organizationType,
     signedIn: auth.authenticated && !geminiSignedOut(),

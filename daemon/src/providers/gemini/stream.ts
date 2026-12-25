@@ -34,6 +34,7 @@ type Json = Record<string, unknown>;
 export interface GeminiStreamState {
   callbacks: StreamCallbacks;
   cwd: string;
+  ssh?: string;
   sessionId: string;
   blocks: ContentBlock[];
   messages: ApiMessage[];
@@ -102,6 +103,8 @@ export interface BackgroundedCommand {
 }
 
 export interface GeminiStreamStateOptions {
+  /** Remote sessions keep transcript files on the SSH host. */
+  ssh?: string;
   /** null: no transcript (helpers, tests). Default: the session's own. */
   transcript?: AgyTranscriptReader | null;
   now?: () => number;
@@ -130,7 +133,8 @@ export function createGeminiStreamState(callbacks: StreamCallbacks, cwd: string,
     callStartedAt: now(),
     roundToolAt: null,
     commands: new Map(),
-    transcript: options.transcript === undefined ? new AgyTranscriptReader(agyTranscriptPath(sessionId)) : options.transcript,
+    ssh: options.ssh,
+    transcript: options.ssh ? null : options.transcript === undefined ? new AgyTranscriptReader(agyTranscriptPath(sessionId)) : options.transcript,
     announcedTasks: [],
     loggedCalls: [],
     cancelling: false,
@@ -218,7 +222,7 @@ function resumePoint(state: GeminiStreamState): GeminiAssistantProviderData {
   const mark = randomUUID();
   state.lastMark = mark;
   setSessionHead(state.sessionId, mark);
-  return { gemini: { sessionId: state.sessionId, mark, cwd: state.cwd } };
+  return { gemini: { sessionId: state.sessionId, mark, cwd: state.cwd, ...(state.ssh ? { ssh: state.ssh } : {}) } };
 }
 
 /** Hand the finished tool round to the agent loop. An interrupted one gets no resume mark. */
@@ -305,7 +309,7 @@ function handleToolCall(state: GeminiStreamState, update: Json): void {
   const input = toolInput(update);
   const { label, detail } = summarizeAntigravityTool(name, input);
   const summary = detail || label;
-  const bashStyles = name === "run_command" ? resolveToolCallPresentationFromCache("bash", { command: input.CommandLine }, state.cwd) : undefined;
+  const bashStyles = !state.ssh && name === "run_command" ? resolveToolCallPresentationFromCache("bash", { command: input.CommandLine }, state.cwd) : undefined;
   // A tool Exocortex has no entry for takes the look of its ACP kind's counterpart.
   const toolStyle = antigravityKindStyle(name, str(update.kind));
   const presentation = { ...bashStyles, ...(name === "chrono" ? chronoCallPresentation(input) : undefined), ...(toolStyle ? { toolStyle } : {}) };

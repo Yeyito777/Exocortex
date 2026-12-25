@@ -37,8 +37,13 @@ export interface SshConnectionReuse {
  * handshake; otherwise every connection is fresh and never joins a master.
  */
 export function sshProxyArgs(alias: string, reuse?: SshConnectionReuse): string[] {
+  return [...sshTransportArgs(alias, reuse), "exocortexd", "proxy"];
+}
+
+/** Common options for a noninteractive SSH command, through the destination. */
+export function sshTransportArgs(alias: string, reuse?: SshConnectionReuse, tty = false): string[] {
   return [
-    "-T",
+    tty ? "-tt" : "-T",
     // The protocol is large, repetitive JSON (a real sidebar can exceed 1 MB).
     // Let the persistent SSH transport compress it instead of paying that cost
     // on every bootstrap, conversation open, and legacy snapshot.
@@ -57,7 +62,6 @@ export function sshProxyArgs(alias: string, reuse?: SshConnectionReuse): string[
       ? ["-o", "ControlMaster=auto", "-o", `ControlPath=${reuse.controlPath.replaceAll("%", "%%")}`, "-o", `ControlPersist=${reuse.persist}`]
       : ["-o", "ControlPath=none"]),
     alias,
-    "exocortexd", "proxy",
   ];
 }
 

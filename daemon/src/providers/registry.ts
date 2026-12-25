@@ -235,6 +235,12 @@ export function cyberAccessProgramForSelection(providerId: ProviderId, model: Mo
     ? "standard" : undefined;
 }
 
+/** A refresh already in flight may still be fetching the previous host's models. */
+export async function refreshProvidersAfterRouteChange(): Promise<boolean> {
+  if (inflightRefresh) await inflightRefresh;
+  return refreshProviders(true);
+}
+
 export async function refreshProviders(force = false): Promise<boolean> {
   if (!force && Date.now() - lastRefreshAt < REFRESH_TTL_MS) {
     return false;

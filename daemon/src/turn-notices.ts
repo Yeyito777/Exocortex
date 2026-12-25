@@ -193,10 +193,13 @@ export function pendingTurnNotices(conv: TurnNoticeState): TurnNotice[] {
   // Subagents get client_bash and remote_bash like their parents; an app
   // conversation without them is told nothing of the user's machines.
   const machines = conversationReachesUserMachines(conv.id);
+  const remote = machines ? remoteNotice(conv.provider) : null;
+  // agy over SSH has no client_bash bridge, even with a connected TUI.
+  const remoteGemini = conv.provider === "gemini" && remote !== null;
   const notices = [
     parentNotice(conv),
-    machines ? changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE) : null,
-    machines ? changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remoteNotice(conv.provider), REMOTE_HOST_DETACHED_NOTICE) : null,
+    machines && !remoteGemini ? changedNotice(conv.messages, CLIENT_HOST_NOTICE_KIND, clientNotice(conv), CLIENT_HOST_DETACHED_NOTICE) : null,
+    machines ? changedNotice(conv.messages, REMOTE_HOST_NOTICE_KIND, remote, REMOTE_HOST_DETACHED_NOTICE) : null,
     changedNotice(conv.messages, GOAL_NOTICE_KIND, conv.goal ? { text: goalNoticeText(conv.goal) } : null, GOAL_CLEARED_NOTICE),
     folderAgentsNotice(toldFolderAgents(conv.messages), conv.folderAgents ?? null),
   ];

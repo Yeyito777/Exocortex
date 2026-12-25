@@ -6,5 +6,7 @@ export interface GeminiAssistantProviderData {
     mark: string;
     /** Sessions are loaded in their workspace. */
     cwd: string;
+    /** Absent on a local session. */
+    ssh?: string;
   };
 }

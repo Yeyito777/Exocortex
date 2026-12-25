@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 // First: reached later through another import, the registry is read before its tools are defined.
 import { getConversationToolNames, getToolDefs } from "../tools/registry";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -19,6 +19,8 @@ import { hostToolDefs } from "../providers/anthropic/host-tools";
 import { exocortexToolName, isClaudeCodeHostTool } from "../tools/claude-code";
 import { remoteBash } from "../tools/remote-bash";
 import { pendingTurnNotices, turnNoticeMessages, type TurnNotice } from "../turn-notices";
+import { geminiProxyAlias, reportGeminiProxy } from "../providers/gemini/transport";
+import { isProxyableProvider } from "@exocortex/shared/provider-proxy";
 import { getAuthInfo, hasConfiguredCredentials } from "../auth";
 import { getLastUsage, handleUsageHeaders } from "../usage";
 import { configuredProviderProxies, ProviderProxyManager, setActiveProviderProxyManager } from "./manager";
@@ -28,13 +30,14 @@ import { fakeSsh, loggedIn, stubAuth } from "./testing";
 const managers: ProviderProxyManager[] = [];
 const dirs: string[] = [];
 
-function makeManager(spawnProcess: (alias: string) => SshProcess, config: ExocortexConfig = {}) {
+function makeManager(spawnProcess: (alias: string) => SshProcess, config: ExocortexConfig = {}, probeGeminiProxy?: (alias: string) => Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "exocortex-proxy-manager-"));
   dirs.push(dir);
   const store = { config };
   const changes: string[] = [];
   const manager = new ProviderProxyManager({
     spawnProcess,
+    probeGeminiProxy,
     readConfig: () => structuredClone(store.config),
     updateConfig: (mutator) => { const next = structuredClone(store.config); mutator(next); store.config = next; },
     forwarderStateFile: join(dir, "forwarder.json"),
@@ -46,7 +49,7 @@ function makeManager(spawnProcess: (alias: string) => SshProcess, config: Exocor
   managers.push(manager);
   setActiveProviderProxyManager(manager);
   manager.start();
-  return { manager, store, changes };
+  return { manager, store, changes, stateFile: join(dir, "forwarder.json") };
 }
 
 function unreachable(): SshProcess {
@@ -104,7 +107,7 @@ describe("/proxy manager", () => {
 
   test("validates the provider and alias", async () => {
     const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn);
-    await expect(manager.set("deepseek", "whale")).rejects.toThrow("Only openai and anthropic can go through /proxy.");
+    await expect(manager.set("deepseek", "whale")).rejects.toThrow("Supported /proxy providers are openai, anthropic, gemini.");
     await expect(manager.set("openai", "-oProxyCommand=evil")).rejects.toThrow("SSH alias may contain only");
   });
 
@@ -133,6 +136,75 @@ describe("/proxy manager", () => {
     signedIn = false;
     manager.linkFor("openai")!.remote.openai = { ...loggedIn, loggedIn: false };
     await expect(manager.ready("openai")).rejects.toThrow("whale cannot serve OpenAI through /proxy: OpenAI is not logged in on this machine.");
+  });
+});
+
+describe("/proxy gemini", () => {
+  const noLink = (): never => { throw new Error("unexpected daemon link"); };
+
+  test("validates before persisting, preserves the previous route on failure, and restores local tools on off", async () => {
+    const probes: string[] = [];
+    const { manager, changes, store, stateFile } = makeManager(noLink, { providers: { gemini: { binary: "/local/agy" } } }, async alias => {
+      probes.push(alias);
+      if (alias === "bad") throw new Error("agy not signed in");
+    });
+    await expect(manager.set("gemini", "-oProxyCommand=x")).rejects.toThrow("SSH alias may contain only");
+    expect(await manager.set("gemini", "box")).toContain("built-in tools and working directory are remote");
+    await expect(manager.set("gemini", "bad")).rejects.toThrow("agy not signed in");
+    expect(probes).toEqual(["box", "bad"]);
+    expect(store.config.providers?.gemini).toEqual({ binary: "/local/agy", proxy: { ssh: "box" } });
+    expect(manager.list()).toEqual([{ provider: "gemini", alias: "box", state: "connected" }]);
+    expect(geminiProxyAlias()).toBe("box");
+    expect(hasConfiguredCredentials("gemini")).toBe(true);
+    expect(getAuthInfo("gemini")).toMatchObject({ source: "proxy:box", configured: true, subscriptionType: null });
+    expect(getConversationToolNames("gemini")).toEqual([]);
+    expect(isProxyableProvider("gemini")).toBe(false);
+    expect(providerProxyRoute("gemini")).toBeNull();
+    expect(manager.remoteExecAliases()).toEqual([]);
+    expect(existsSync(stateFile)).toBe(false);
+    const notice = pendingTurnNotices({ id: "gemini", messages: [], provider: "gemini" });
+    expect(notice).toEqual([{ kind: REMOTE_HOST_NOTICE_KIND, text: expect.stringContaining("working directory are on box") }]);
+    expect(manager.off("gemini")).toContain("no longer goes through box");
+    expect(geminiProxyAlias()).toBeNull();
+    expect(getConversationToolNames("gemini")).toContain("send_user_message");
+    expect(store.config.providers?.gemini).toEqual({ binary: "/local/agy" });
+    expect(changes.filter(entry => entry.startsWith("route:"))).toEqual(["route:gemini", "route:gemini"]);
+  });
+
+  test("startup restores the route without a daemon or forwarder and follows SSH outcomes", () => {
+    const { manager, stateFile, changes } = makeManager(noLink, { providers: { gemini: { proxy: { ssh: "box" } } } });
+    expect(geminiProxyAlias()).toBe("box");
+    expect(existsSync(stateFile)).toBe(false);
+    expect(manager.list()[0]?.state).toBe("connecting");
+    reportGeminiProxy("old", "stale");
+    reportGeminiProxy("box", "SSH failed");
+    expect(manager.list()[0]).toMatchObject({ state: "disconnected", message: "SSH failed" });
+    reportGeminiProxy("box", null);
+    expect(manager.list()[0]).toEqual({ provider: "gemini", alias: "box", state: "connected" });
+    expect(changes).toEqual(["change", "change"]);
+    manager.stop();
+    expect(geminiProxyAlias()).toBeNull();
+  });
+
+  test("sharing an alias with an HTTP provider gives Gemini no daemon link or remote_bash", async () => {
+    const { manager } = makeManager(fakeSsh({ deps: { auth: stubAuth() } }).spawn, {}, async () => {});
+    await manager.set("openai", "box");
+    await manager.set("gemini", "box");
+    expect(manager.linkFor("gemini")).toBeNull();
+    expect(manager.linkFor("openai")).not.toBeNull();
+    expect(getConversationToolNames("gemini")).not.toContain("remote_bash");
+    manager.off("openai");
+    expect(manager.remoteExecAliases()).toEqual([]);
+    expect(manager.aliasFor("gemini")).toBe("box");
+  });
+
+  test("off supersedes a pending probe", async () => {
+    const { manager, store } = makeManager(noLink, {}, async () => {});
+    const pending = manager.set("gemini", "box");
+    manager.off("gemini");
+    await expect(pending).rejects.toThrow("superseded");
+    expect(store.config.providers).toBeUndefined();
+    expect(geminiProxyAlias()).toBeNull();
   });
 });
 

@@ -30,8 +30,8 @@
  * once too, also over /ssh. Esc or q closes; j/k scroll a card cut short by a
  * small terminal. While Claude goes through /proxy, the Claude rows are the
  * remote's accounts (its pool routes this machine's turns too) and the note
- * says so, or that the link is down. Gemini's section is the daemon's own
- * Antigravity CLI sign-in (never /proxy's) with its plan: a row with the
+ * says so, or that the link is down. Gemini's section follows the active
+ * Antigravity CLI sign-in and its plan: a row with the
  * limits Neon, Hydrogen and Flash share (the usage bars'), and an Argon row
  * for Argon's own; a limit the CLI does not list is crossed out.
  */
@@ -535,10 +535,14 @@ export function accountsScreenLines(state: RenderState, screen: AccountsScreenSt
   if (gemini) {
     sections.push({
       subscribed: geminiSubscribed(gemini), table: true,
-      heading: { kind: "heading", label: "Gemini", columns: false },
+      heading: { kind: "heading", label: gemini.proxyAlias ? `Gemini via ${gemini.proxyAlias}` : "Gemini", columns: false },
       body: geminiRows(gemini, state.hideSensitiveInfo, now).map(row => ({ kind: "row", row })),
     });
-    if (!gemini.signedIn) notes.push([[theme.muted, "sign in Gemini: "], [theme.command, GEMINI_LOGIN_COMMAND]]);
+    if (!gemini.signedIn) {
+      notes.push(gemini.proxyAlias
+        ? [[theme.muted, `sign in Gemini on ${gemini.proxyAlias}: `], [theme.command, "agy acp --login"]]
+        : [[theme.muted, "sign in Gemini: "], [theme.command, GEMINI_LOGIN_COMMAND]]);
+    }
   }
 
   // Subscriptions first, then credit- and API-only providers; otherwise Claude, OpenAI, Gemini (a stable sort).

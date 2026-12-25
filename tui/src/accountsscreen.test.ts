@@ -854,6 +854,12 @@ test("Gemini states: a spent limit, a first read still on its way, signed out, a
   expect(text).toMatch(/● Google account +signed out +│/);
   expect(text).toContain("sign in Gemini: exocortexd login gemini");
 
+  state = openScreen(snapshot({ gemini: gemini({ signedIn: false, proxyAlias: "box" }) })).state;
+  text = screenText(state).join("\n");
+  expect(text).toContain("Gemini via box");
+  expect(text).toContain("sign in Gemini on box: agy acp --login");
+  expect(text).not.toContain("exocortexd login gemini");
+
   state = openScreen(snapshot({}, [claude("main"), claude("max2")])).state;
   expect(screenText(state).join("\n")).not.toContain("Gemini");
 });

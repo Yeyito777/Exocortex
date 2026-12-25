@@ -6,6 +6,9 @@ import type { EnsureAuthResult, LoginCallbacks, LoginOptions, LoginResult } from
 import { AuthError } from "./providers/errors";
 import { isTokenExpired, loadProviderAuth, type StoredAuth } from "./store";
 import { providerProxyRemoteStatus, providerProxyRoute } from "./provider-proxy/route";
+import { geminiProxyAlias } from "./providers/gemini/transport";
+import { geminiSignedOut } from "./providers/gemini/auth";
+import { lastGeminiQuota } from "./providers/gemini/usage";
 import { getActiveOpenAIApiKeyInfo } from "./providers/openai/auth";
 
 export { AuthError };
@@ -90,7 +93,7 @@ export function clearAuth(provider: ProviderId): boolean {
 
 export function hasConfiguredCredentials(provider: ProviderId): boolean {
   // A proxied provider uses the remote's login; whether that works is checked per request.
-  if (providerProxyRoute(provider)) return true;
+  if (providerProxyRoute(provider) || (provider === "gemini" && geminiProxyAlias())) return true;
   const now = Date.now();
   const cached = credentialsCache.get(provider);
   if (cached && cached.expiresAt > now) return cached.value;
@@ -113,6 +116,19 @@ export function getAuthByProvider(): Record<ProviderId, boolean> {
 
 /** A proxied provider shows the remote account (no tokens), marked with the alias it goes through. */
 function proxiedAuthInfo(provider: ProviderId): ProviderAuthInfo | null {
+  if (provider === "gemini") {
+    const alias = geminiProxyAlias();
+    if (!alias) return null;
+    const signedIn = !geminiSignedOut();
+    return {
+      ...createEmptyProviderAuthInfo(),
+      configured: true,
+      authenticated: signedIn,
+      status: signedIn ? "logged_in" : "not_logged_in",
+      email: lastGeminiQuota()?.account ?? null,
+      source: `proxy:${alias}`,
+    };
+  }
   const route = providerProxyRoute(provider);
   if (!route) return null;
   const remote = providerProxyRemoteStatus(route.provider);

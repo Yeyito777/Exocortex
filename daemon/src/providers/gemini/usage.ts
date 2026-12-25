@@ -23,7 +23,9 @@ import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
 import { flushDiskSync, removeFileSoon, writeFileSoon } from "../../disk-queue";
 import { log } from "../../log";
-import { agyBinary, agyEnv, hasAgyBinary } from "./cli";
+import { createHash } from "node:crypto";
+import { geminiProxyAlias } from "./transport";
+import { agyBinary, agyEnv, hasAgyBinary, sshAgy } from "./cli";
 
 export interface GeminiQuotaGroup {
   /** Heading as the CLI prints it, e.g. "GEMINI MODELS", "GEMINI 4 ARGON". */
@@ -101,7 +103,8 @@ export function geminiQuotaError(message: string, now = Date.now()): GeminiQuota
 }
 
 function refusalPath(): string {
-  return join(dataDir(), REFUSAL_FILE);
+  const alias = geminiProxyAlias();
+  return join(dataDir(), alias ? `gemini-quota-refusal-${createHash("sha256").update(alias).digest("hex").slice(0, 24)}.json` : REFUSAL_FILE);
 }
 
 function saveRefusal(): void {
@@ -248,7 +251,9 @@ async function readUsageScreen(): Promise<string> {
   // An empty directory of its own: the CLI asks once whether to trust a folder.
   const cwd = join(tmpdir(), "exocortex-gemini-usage");
   mkdirSync(cwd, { recursive: true });
-  const proc = job("start agy", () => Bun.spawn([agyBinary()], {
+  const alias = geminiProxyAlias();
+  const argv = alias ? ["ssh", ...sshAgy(alias, "interactive")] : [agyBinary()];
+  const proc = job("start agy", () => Bun.spawn(argv, {
     cwd,
     env: agyEnv({ TERM: "xterm-256color" }),
     terminal: {
@@ -291,7 +296,7 @@ async function readUsageScreen(): Promise<string> {
 export async function readGeminiQuota(force = false): Promise<GeminiQuotaReport | null> {
   if (!force && Date.now() - lastReadAt < MIN_REFRESH_MS) return lastReport;
   if (inflight) return inflight;
-  if (!hasAgyBinary()) return null;
+  if (!geminiProxyAlias() && !hasAgyBinary()) return null;
   const started = generation;
   // Set before the read's finally runs (after its first await).
   let read: Promise<GeminiQuotaReport | null> | undefined;
@@ -348,13 +353,19 @@ export function handleUsageHeaders(_headers: Headers, _onUpdate: (usage: UsageDa
   // The CLI talks to Google itself: no response headers reach Exocortex.
 }
 
-export function clearUsage(): void {
+/** Switching routes keeps the other account’s persisted refusal intact. */
+export function resetGeminiUsageCache(): void {
   generation++;
   inflight = null;
   lastUsage = null;
   lastReport = null;
   lastReadAt = 0;
   lastReportAt = 0;
+  refusal = undefined;
+}
+
+export function clearUsage(): void {
+  resetGeminiUsageCache();
   refusal = null;
   saveRefusal();
 }

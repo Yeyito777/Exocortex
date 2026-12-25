@@ -35,6 +35,7 @@ import { appSandboxToolDenial } from "../app-sandbox";
 import { AbortableSemaphore } from "./semaphore";
 import { log } from "../log";
 import { providerToolNames } from "./provider-primitives";
+import { geminiProxyAlias } from "../providers/gemini/transport";
 import { providerProxyAllowsRemoteExec } from "../provider-proxy/route";
 import type { ProviderId } from "../messages";
 import { PERFORMANCE_PROFILING_ENABLED } from "@exocortex/shared/performance-profiling";
@@ -132,6 +133,8 @@ export function getRegisteredTools(conversationId?: string): Tool[] {
  * not over a link that carries only model requests (`link-only`).
  */
 export function getConversationToolNames(provider?: ProviderId): string[] {
+  // The remote CLI uses its built-ins without a bridge to daemon tools.
+  if (provider === "gemini" && geminiProxyAlias()) return [];
   const names = providerToolNames(getAvailableTools().map(tool => tool.name), provider);
   return providerProxyAllowsRemoteExec(provider) ? names : names.filter(name => name !== remoteBash.name);
 }

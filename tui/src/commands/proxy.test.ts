@@ -8,6 +8,7 @@ import { handleEvent, type DaemonActions } from "../events";
 import { stripAnsi } from "../historycursor";
 import { createInitialState } from "../state";
 import { renderStatusLine } from "../statusline";
+import { buildLoginInfoMessage } from "../logininfo";
 import { formatProviderProxies } from "../provider-proxies";
 import type { ProviderProxyInfo } from "../protocol";
 
@@ -45,14 +46,25 @@ describe("/proxy", () => {
     expect(tryCommand("/proxy openai off", state)).toEqual({ type: "provider_proxy", action: "off", provider: "openai" });
   });
 
+  test("Gemini uses a remote CLI and advertises the remote workspace and login", () => {
+    const state = createInitialState();
+    expect(tryCommand("/proxy gemini box", state)).toEqual({ type: "provider_proxy", action: "set", provider: "gemini", alias: "box" });
+    expect(tryCommand("/proxy gemini off", state)).toEqual({ type: "provider_proxy", action: "off", provider: "gemini" });
+    state.providerProxies = [{ provider: "gemini", alias: "box", state: "connected" }];
+    expect(formatProviderProxies(state)).toContain("built-in tools and working directory are remote");
+    expect(formatProviderProxies(state)).toContain("Local host tools are unavailable");
+    state.authInfoByProvider.gemini.source = "proxy:box";
+    expect(buildLoginInfoMessage(state)).toContain("via box");
+  });
+
   test("rejects other providers, bad aliases and wrong arity", () => {
     const state = createInitialState();
     expect(tryCommand("/proxy deepseek whale", state)).toEqual({ type: "handled" });
-    expect(lastMessage(state)).toBe("Only openai and anthropic can go through /proxy.");
+    expect(lastMessage(state)).toBe("Supported /proxy providers are openai, anthropic, gemini.");
     expect(tryCommand("/proxy openai -oProxyCommand=x", state)).toEqual({ type: "handled" });
     expect(lastMessage(state)).toContain("SSH alias may contain only");
     expect(tryCommand("/proxy openai", state)).toEqual({ type: "handled" });
-    expect(lastMessage(state)).toBe("Usage: /proxy [openai|anthropic <ssh-alias>|off]");
+    expect(lastMessage(state)).toBe("Usage: /proxy [openai|anthropic|gemini <ssh-alias>|off]");
     expect(tryCommand("/proxy openai whale extra", state)).toEqual({ type: "handled" });
   });
 
@@ -67,7 +79,11 @@ describe("/proxy", () => {
     state.cursorPos = state.inputBuffer.length;
     updateAutocomplete(state);
     expect(state.autocomplete?.matches[0]?.name).toBe("anthropic");
-    state.inputBuffer = "/proxy anthropic ";
+    state.inputBuffer = "/proxy gem";
+    state.cursorPos = state.inputBuffer.length;
+    updateAutocomplete(state);
+    expect(state.autocomplete?.matches[0]?.name).toBe("gemini");
+    state.inputBuffer = "/proxy gemini ";
     state.cursorPos = state.inputBuffer.length;
     updateAutocomplete(state);
     expect(state.autocomplete?.matches.map(match => match.name)).toEqual(["whale", "off"]);

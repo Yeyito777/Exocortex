@@ -24,8 +24,12 @@ import type { ApiMessage, ModelId } from "../../messages";
 import type { StreamCallbacks, StreamOptions, StreamResult } from "../types";
 import { getModelInfo } from "../registry";
 import { hostToolDefs } from "../anthropic/host-tools";
-import { AcpProcess } from "./acp";
-import { noteGeminiSignInWorking, requireGeminiAuth } from "./auth";
+import { getAppRecord } from "../../app-registry";
+import { geminiProxyAlias, reportGeminiProxy } from "./transport";
+import { RemoteAcp } from "./remote-acp";
+import { AcpProcess, AcpClosedError, type AcpProcessOptions } from "./acp";
+import { AuthError } from "../errors";
+import { invalidateGeminiSignIn, noteGeminiSignInWorking, requireGeminiAuth } from "./auth";
 import { agyBinary, agyEnv, GeminiUnreachableError } from "./cli";
 import { agyModelLevel } from "./models";
 import { buildGeminiHelperPrompt, buildGeminiPromptContent, planGeminiPrompt } from "./prompt";
@@ -48,18 +52,34 @@ export async function streamMessage(
   options: StreamOptions = {},
 ): Promise<StreamResult> {
   const { signal } = options;
+  const alias = geminiProxyAlias();
   await requireGeminiAuth(signal);
+  if (alias !== geminiProxyAlias()) throw new Error("Gemini route changed before the turn began.");
   if (signal?.aborted) throw createAbortError();
   const convId = options.tracking?.conversationId;
   try {
-    const result = convId && isAgentTurn(options)
+    const app = alias && convId ? getAppRecord(convId) : undefined;
+    if (alias && app && (app.sandbox || isAgentTurn(options))) {
+      throw new Error("Gemini over SSH cannot run a local app sandbox or app tools. Use /proxy gemini off.");
+    }
+    // On SSH there are no host tool schemas. A normal conversation still
+    // needs the CLI's agent session and resume handling, unlike a helper.
+    const agent = alias ? !app && options.tracking?.source === "conversation" : isAgentTurn(options);
+    const result = convId && agent
       ? await runAgentTurn(convId, messages, model, callbacks, options)
       : await runHelper(messages, model, callbacks, options);
-    noteGeminiSignInWorking();
+    if (alias === geminiProxyAlias()) {
+      noteGeminiSignInWorking();
+      reportGeminiProxy(alias, null);
+    }
     return result;
   } catch (error) {
     // Hold Gemini turns until the reset, and show the limit.
-    if (error instanceof GeminiQuotaError) noteGeminiQuotaRefusal(model, error.resetAt);
+    if (alias === geminiProxyAlias() && error instanceof GeminiQuotaError) noteGeminiQuotaRefusal(model, error.resetAt);
+    if (alias && alias === geminiProxyAlias() && !signal?.aborted && (error instanceof AcpClosedError || error instanceof AuthError)) {
+      invalidateGeminiSignIn();
+      reportGeminiProxy(alias, error.message);
+    }
     throw error;
   }
 }
@@ -67,9 +87,13 @@ export async function streamMessage(
 async function runAgentTurn(convId: string, messages: ApiMessage[], model: ModelId, callbacks: StreamCallbacks, options: StreamOptions): Promise<StreamResult> {
   const { signal } = options;
   const cwd = options.workingDirectory ?? process.cwd();
-  const system = options.system ?? "";
-  const key = { cwd, fingerprint: fingerprintOf(system, hostToolDefs(options.tools)) };
-  const plan = planGeminiPrompt(messages, cwd);
+  const ssh = geminiProxyAlias() ?? undefined;
+  const system = ssh ? [
+    options.system,
+    `This Gemini session runs via SSH on ${ssh}. Your workspace and built-in tools are there. Local files and Exocortex host tools are unavailable. Answer the user directly in your final text. Do not try to call send_user_message.`,
+  ].filter(Boolean).join("\n\n") : options.system ?? "";
+  const key = { cwd, ssh, fingerprint: fingerprintOf(system, ssh ? [] : hostToolDefs(options.tools)) };
+  const plan = planGeminiPrompt(messages, cwd, ssh);
   const modelInfo = getModelInfo("gemini", model);
 
   let live = getGeminiProcess(convId);
@@ -99,7 +123,7 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
   } catch (error) {
     throw translateAcpError(error);
   }
-  const state = createGeminiStreamState(callbacks, cwd, proc.sessionId!);
+  const state = createGeminiStreamState(callbacks, cwd, proc.sessionId!, { ssh });
   return proc.prompt(state, buildGeminiPromptContent(pending), options.toolExecutor, signal);
 }
 
@@ -107,12 +131,9 @@ async function runAgentTurn(convId: string, messages: ApiMessage[], model: Model
 async function runHelper(messages: ApiMessage[], model: ModelId, callbacks: StreamCallbacks, options: StreamOptions): Promise<StreamResult> {
   const { signal } = options;
   const cwd = join(tmpdir(), "exocortex-gemini-helper");
-  mkdirSync(cwd, { recursive: true });
-  const acp = new AcpProcess({
-    binary: agyBinary(),
-    args: ["acp"],
-    cwd,
-    env: agyEnv(),
+  const alias = geminiProxyAlias();
+  if (!alias) mkdirSync(cwd, { recursive: true });
+  const handlers: Pick<AcpProcessOptions, "onNotification" | "onRequest"> = {
     onNotification: (method, params) => {
       if (method !== "session/update" || params.sessionId !== sessionId) return;
       const update = params.update as Record<string, unknown> | undefined;
@@ -126,7 +147,9 @@ async function runHelper(messages: ApiMessage[], model: ModelId, callbacks: Stre
     },
     // A helper runs no tools: refuse anything that asks.
     onRequest: () => ({ outcome: { outcome: "cancelled" } }),
-  });
+  };
+  const remote = alias ? new RemoteAcp(alias, undefined, handlers) : null;
+  const acp = remote?.acp ?? new AcpProcess({ binary: agyBinary(), args: ["acp"], cwd, env: agyEnv(), ...handlers });
   let sessionId: string | null = null;
   let output = "";
   const onAbort = () => acp.close();
@@ -137,7 +160,7 @@ async function runHelper(messages: ApiMessage[], model: ModelId, callbacks: Stre
       options.system,
       "Answer directly in plain text. Do not use any tools.",
     ].filter(Boolean).join("\n\n");
-    const created = await acp.request<Record<string, unknown>>("session/new", { cwd, mcpServers: [], _meta: { antigravity: { systemPrompt: { append: system } } } });
+    const created = await acp.request<Record<string, unknown>>("session/new", { cwd: remote?.cwd ?? cwd, mcpServers: [], _meta: { antigravity: { systemPrompt: { append: system } } } });
     sessionId = String(created.sessionId);
     const offered = Array.isArray(created.configOptions) ? created.configOptions as Record<string, unknown>[] : [];
     // Offline, the CLI starts sessions without a model choice (session.ts configure).

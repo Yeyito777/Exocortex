@@ -1,13 +1,15 @@
 # /proxy: use another machine's provider login
 
-`/proxy <provider> <ssh-alias>` sends one provider's model requests through the
-Exocortex daemon on another machine, which adds its own login. Everything else
-stays local: conversations are stored here, tools run here, files are read and
-written here. Typical use: a laptop borrows a desktop's Claude or ChatGPT
-subscription without logging in on the laptop. Supported providers: `openai`
-and `anthropic` (not `gemini`: see [Gemini](gemini.md#not-supported)).
+`/proxy <provider> <ssh-alias>` uses another machine’s login for one provider.
+The setting applies to all conversations on this daemon and survives a restart.
+`/ssh` moves the whole TUI to the other daemon.
 
-Compare `/ssh`, which moves the whole TUI to the other daemon.
+- For **Gemini**, [run Antigravity over SSH](gemini.md#gemini-over-ssh).
+  The remote CLI runs the agent and its built-in tools in a remote workspace.
+  It needs no Exocortex installation.
+- For **OpenAI and Anthropic**, the remote Exocortex daemon adds its login
+  to model requests. Conversations, tools and files stay local. The diagram
+  and daemon link details below cover these two providers.
 
 ```
  laptop daemon                                            remote daemon (whale)
@@ -27,6 +29,7 @@ Compare `/ssh`, which moves the whole TUI to the other daemon.
 
 | Command | Effect |
 |---|---|
+| `/proxy gemini workstation` | Check the SSH host’s signed-in `agy models`, then run Gemini and its tools there. |
 | `/proxy anthropic whale` | Check that `whale` is reachable, runs a daemon with `/proxy`, and is logged in to Anthropic; then route Anthropic there. |
 | `/proxy openai off` | Use this machine's own OpenAI login again. |
 | `/proxy` | List proxied providers and their link state. |
