@@ -146,10 +146,12 @@ function currentPlacement(sidebar: SidebarState, key: string): { sortOrder: numb
  * projection assigns absolute values, so repeating it is harmless. The caller
  * re-sorts.
  */
-export function overlayPendingSidebarMoves(sidebar: SidebarState): void {
+export function overlayPendingSidebarMoves(sidebar: SidebarState, source: "snapshot" | "delta" = "delta"): void {
   prune(sidebar);
   if (sidebar.pendingMoves.length === 0) return;
-  acknowledgeObservedMoves(sidebar);
+  // A delta leaves locally projected rows in the lists. Their presence says
+  // nothing about whether the daemon has processed those moves yet.
+  if (source === "snapshot") acknowledgeObservedMoves(sidebar);
   for (const move of sidebar.pendingMoves) {
     for (const [key, placement] of move.expected) {
       const type = key.slice(0, key.indexOf(":"));

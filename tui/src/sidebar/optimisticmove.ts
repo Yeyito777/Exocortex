@@ -1,5 +1,5 @@
 import { topUnpinnedOrder, type SidebarItemRef } from "../messages";
-import { editConversation, editFolder } from "./version";
+import { editConversation, editFolder, touchSidebar } from "./version";
 import type { MoveSidebarItemsOptions } from "../protocol";
 import { reconcileNotificationMutes } from "./folders";
 import { sidebarItemKey as itemKey } from "./items";
@@ -206,6 +206,8 @@ export function applyPendingSidebarItemReorder(
       : sidebar.folders.find(folder => folder.id === ref.id);
     if (row) row.sortOrder = order;
   }
+  // A folder and a conversation can trade places while both arrays stay sorted.
+  touchSidebar(sidebar);
   const reqId = nextSidebarMoveReqId();
   recordPendingSidebarMove(sidebar, {
     reqId,

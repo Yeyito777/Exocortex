@@ -84,6 +84,44 @@ for (const view of ["navigate", "tree"] as const) {
       expect(state.sidebar.folders.find(f => f.id === "gamma")?.sortOrder).toBe(3);
     });
 
+    test("swapping a folder with a chat updates a warm layout through its echo", () => {
+      const state = setup(view);
+      expect(rows(state).slice(-2)).toEqual(["delta", "c1"]);
+      expect(press(state, "E")).toMatchObject({ type: "move_sidebar_item" });
+      expect(rows(state).slice(-2)).toEqual(["c1", "delta"]);
+      handleEvent(reordered(["delta", "folder", 4], ["c1", "conversation", 3]), state, daemon);
+      expect(rows(state).slice(-2)).toEqual(["c1", "delta"]);
+      expect(state.sidebar.pendingMoves).toHaveLength(0);
+    });
+
+    test("unrelated partial updates cannot acknowledge the local projection", () => {
+      const state = setup(view);
+      press(state, "e");
+      const settled = rows(state);
+      handleEvent({ type: "conversation_updated", summary: conversation("c1", 4, { title: "renamed" }) }, state, daemon);
+      handleEvent({ type: "sidebar_state_patched", folders: [folder("alpha", 0, { name: "renamed" })] }, state, daemon);
+      expect(state.sidebar.pendingMoves).toHaveLength(1);
+      handleEvent({
+        type: "conversations_list",
+        conversations: [conversation("b-child", 0, { folderId: "beta" }), conversation("c1", 4)],
+        folders: [folder("alpha", 0), folder("beta", 1), folder("gamma", 2), folder("delta", 3)],
+      }, state, daemon);
+      expect(rows(state)).toEqual(settled);
+      handleEvent(ECHOES[0]!, state, daemon);
+      expect(state.sidebar.pendingMoves).toHaveLength(0);
+    });
+
+    test("a complete snapshot showing the move still settles it", () => {
+      const state = setup(view);
+      press(state, "e");
+      handleEvent({
+        type: "conversations_list",
+        conversations: state.sidebar.conversations.map(row => ({ ...row })),
+        folders: state.sidebar.folders.map(row => ({ ...row })),
+      }, state, daemon);
+      expect(state.sidebar.pendingMoves).toHaveLength(0);
+    });
+
     test("Shift+E moves it down and the cursor follows", () => {
       const state = setup(view);
       state.sidebar.selectedItem = { type: "folder", id: "beta" };

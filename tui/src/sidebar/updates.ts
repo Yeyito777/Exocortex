@@ -65,6 +65,7 @@ export function applySidebarStatePatch(sidebar: SidebarState, patch: SidebarStat
     sidebar,
     [...conversations.values()].sort(compareSidebarOrder),
     [...folders.values()].sort(compareSidebarOrder),
+    "delta",
   );
 }
 
@@ -160,7 +161,12 @@ function keepOptimisticConversations(sidebar: SidebarState, conversations: Conve
   return pending.length === 0 ? conversations : [...pending, ...conversations].sort(compareSidebarOrder);
 }
 
-export function updateConversationList(sidebar: SidebarState, conversations: ConversationSummary[], folders: FolderSummary[] = sidebar.folders): void {
+export function updateConversationList(
+  sidebar: SidebarState,
+  conversations: ConversationSummary[],
+  folders: FolderSummary[] = sidebar.folders,
+  source: "snapshot" | "delta" = "snapshot",
+): void {
   conversations = keepOptimisticConversations(sidebar, conversations);
   sidebar.listLoaded = true;
   const previousSelectedItem = sidebar.selectedItem;
@@ -170,7 +176,7 @@ export function updateConversationList(sidebar: SidebarState, conversations: Con
     : null;
   sidebar.conversations = conversations;
   sidebar.folders = folders;
-  overlayPendingSidebarMoves(sidebar);
+  overlayPendingSidebarMoves(sidebar, source);
   sidebarSort(sidebar.conversations);
   sidebarSort(sidebar.folders);
   touchSidebar(sidebar);
