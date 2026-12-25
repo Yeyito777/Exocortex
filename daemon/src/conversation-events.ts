@@ -85,12 +85,20 @@ async function streamWholeHistories(server: DaemonServer, id: string): Promise<b
 export async function sendNewestHistory(server: DaemonServer, convId: string, stopping = false): Promise<void> {
   if (!server.hasSubscribers(convId)) return;
   try {
-    if (!stopping) await convStore.saved(convId).catch(() => {});
+    // The last viewer may leave while the save or page read is pending.
+    if (!stopping) {
+      await convStore.saved(convId).catch(() => {});
+      if (!server.hasSubscribers(convId)) return;
+    }
     const legacy = server.hasLegacyHistorySubscribers(convId);
     const streamed = legacy && !stopping && convStore.displayIsStored(convId) && await streamWholeHistories(server, convId);
     if (streamed && !server.clientList().some(client => client.subscriptions.has(convId) && client.capabilities.has("history-pagination"))) return;
     const paged = !legacy || streamed;
-    const read = paged && !stopping ? await convStore.readPagesAhead({ id: convId, first: pageRequest(BUFFERED_HISTORY_TURNS, undefined) }) : null;
+    let read: convStore.PageRead | null = null;
+    if (paged && !stopping) {
+      read = await convStore.readPagesAhead({ id: convId, first: pageRequest(BUFFERED_HISTORY_TURNS, undefined) });
+      if (!server.hasSubscribers(convId)) return;
+    }
     const page = paged ? convStore.getStoredDisplayPage(convId, BUFFERED_HISTORY_TURNS, undefined, undefined, undefined, read ?? undefined) : null;
     if (page) {
       const pending = convStore.getPendingStreamSnapshot(convId);

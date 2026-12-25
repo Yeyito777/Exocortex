@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { broadcastConversationUpdated } from "./conversation-events";
-import { create, remove } from "./conversations";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { broadcastConversationUpdated, sendNewestHistory } from "./conversation-events";
+import * as convStore from "./conversations";
 import type { DaemonServer } from "./server";
 
 const ids: string[] = [];
@@ -23,7 +23,7 @@ function captureServer() {
 }
 
 afterEach(() => {
-  for (const id of ids.splice(0)) remove(id);
+  for (const id of ids.splice(0)) convStore.remove(id);
 });
 
 describe("broadcastConversationUpdated", () => {
@@ -37,7 +37,7 @@ describe("broadcastConversationUpdated", () => {
 
   test("broadcasts conversation_updated when a summary exists", () => {
     const id = mkId("existing");
-    create(id, "openai", "gpt-5.5");
+    convStore.create(id, "openai", "gpt-5.5");
     const { server, events } = captureServer();
 
     expect(broadcastConversationUpdated(server, id)).toBe(true);
@@ -47,11 +47,47 @@ describe("broadcastConversationUpdated", () => {
 
   test("includes special stream stop reason when provided", () => {
     const id = mkId("stop-reason");
-    create(id, "openai", "gpt-5.5");
+    convStore.create(id, "openai", "gpt-5.5");
     const { server, events } = captureServer();
 
     expect(broadcastConversationUpdated(server, id, "daemon-restart")).toBe(true);
 
     expect(events).toMatchObject([{ type: "conversation_updated", summary: { id }, streamStopReason: "daemon-restart" }]);
+  });
+});
+
+describe("sendNewestHistory", () => {
+  test.each(["save", "page", "neither"])("refresh checks for viewers after each wait (departure during %s)", async (stage) => {
+    let watching = true;
+    const send = mock(() => {});
+    const server = {
+      sendHistoryUpdatedToSubscribers: send,
+      hasSubscribers: () => watching,
+      hasLegacyHistorySubscribers: () => false,
+    } as unknown as DaemonServer;
+    const save = spyOn(convStore, "saved").mockImplementation(async () => {
+      if (stage === "save") watching = false;
+    });
+    const read = spyOn(convStore, "readPagesAhead").mockImplementation(async () => {
+      if (stage === "page") watching = false;
+      return null;
+    });
+    const page = spyOn(convStore, "getStoredDisplayPage").mockReturnValue(null);
+    const snapshot = spyOn(convStore, "getRenderSnapshot").mockReturnValue({
+      convId: "test-history", provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+      entries: [], contextTokens: null, toolOutputsIncluded: false,
+    });
+    try {
+      await sendNewestHistory(server, "test-history");
+      expect(read).toHaveBeenCalledTimes(stage === "save" ? 0 : 1);
+      expect(page).toHaveBeenCalledTimes(stage === "neither" ? 1 : 0);
+      expect(snapshot).toHaveBeenCalledTimes(stage === "neither" ? 1 : 0);
+      expect(send).toHaveBeenCalledTimes(stage === "neither" ? 1 : 0);
+    } finally {
+      save.mockRestore();
+      read.mockRestore();
+      page.mockRestore();
+      snapshot.mockRestore();
+    }
   });
 });
