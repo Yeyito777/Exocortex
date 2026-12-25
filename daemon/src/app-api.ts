@@ -392,16 +392,17 @@ function connectSession(session: AppSession, client: ConnectedClient): void {
   }
   session.client = client;
   clientSessions.set(client, session);
-  for (const convId of ownedBy(session)) {
-    server?.subscribe(client, convId);
-    appToolBroker.ownerAttached(convId);
-  }
+  for (const convId of ownedBy(session)) server?.subscribe(client, convId);
 }
 
-/** A session's running turns, to its connection: after its welcome and what it missed, in the tick it subscribed. */
+/** Replay running turns and unanswered calls after the welcome, in the tick the client subscribed. */
 function catchUpSession(session: AppSession): void {
   const client = connectedClient(session);
-  if (client) for (const convId of ownedBy(session)) sendTurnCatchup(client, convId);
+  if (!client) return;
+  for (const convId of ownedBy(session)) {
+    sendTurnCatchup(client, convId);
+    appToolBroker.ownerAttached(convId);
+  }
 }
 
 /** A session lost its connection: its ephemeral conversations wait out its grace. */

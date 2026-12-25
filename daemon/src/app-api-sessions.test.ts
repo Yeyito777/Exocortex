@@ -257,6 +257,21 @@ describe("sessions", () => {
       .toEqual([expect.objectContaining({ type: "app_conversation_attached", convId: ephemeral, conversation: expect.objectContaining({ ownerConnected: true }) })]);
   });
 
+  test("a reconnect welcomes the new client and replays a pending tool only once across reattach", async () => {
+    const { appToolBroker } = await import("./app-tools");
+    const { client, welcome } = await asApp();
+    const convId = await createApp(client, { lifetime: "ephemeral" });
+    const result = appToolBroker.call(convId, "pending", "lookup", {});
+    expect(client.events.filter(event => event.type === "app_tool_call")).toHaveLength(1);
+    disconnect(client);
+    const back = fakeClient();
+    await run(back, { type: "client_capabilities", reqId: "resume", capabilities: [], app: { name: "demo", session: welcome.session } });
+    await run(back, { type: "attach_app_conversation", reqId: "again", convId });
+    expect(back.events.map(event => event.type)).toEqual(["app_welcome", "app_tool_call", "app_conversation_attached"]);
+    await run(back, { type: "app_tool_result", convId, callId: "pending", output: "answer" });
+    expect(await result).toMatchObject({ output: "answer", isError: false });
+  });
+
   test("a session that does not come back in time loses its ephemeral conversations, not the others", async () => {
     const { client, welcome } = await asApp({ reconnectGraceMs: 30 });
     const ephemeral = await createApp(client, { lifetime: "ephemeral" });

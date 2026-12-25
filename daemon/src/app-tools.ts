@@ -281,10 +281,10 @@ class AppToolBroker {
     return { output: isToolTimeoutReason(signal?.reason) ? "App tool timed out." : "Interrupted.", isError: true };
   }
 
-  /** Send a call to the conversation's owner; false when none is connected. */
+  /** Send once per owning connection. A resumed session can explicitly attach again. */
   private dispatch(call: PendingCall): boolean {
     const owner = this.deps?.owner(call.convId) ?? null;
-    if (!owner) return false;
+    if (!owner || owner === call.sentTo) return false;
     if (call.ownerWait) {
       clearTimeout(call.ownerWait);
       call.ownerWait = null;
