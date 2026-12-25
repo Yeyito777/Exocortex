@@ -31,7 +31,7 @@ import { readLinuxProcesses } from "../../commands";
 import { restoreRunningBackgroundTask, setBackgroundTaskActive } from "../../conversation-activity";
 import { getDaemonShutdownMode } from "../../daemon-lifecycle";
 import { log } from "../../log";
-import type { ApiMessage } from "../../messages";
+import { buildUserContent, type ApiMessage } from "../../messages";
 import type { QueuedInput, QueuedInputSource, StreamResult } from "../types";
 import type { HostToolBinding } from "./host-tools";
 import { buildClaudeUserContent, buildLiveSessionContent, buildQueuedInputContent, trailingUserMessages } from "./prompt";
@@ -380,24 +380,21 @@ class TurnInput {
     private readonly send: (uuid: string, input: QueuedInput) => void,
     private readonly withdraw: (uuid: string) => Promise<boolean>,
     private readonly dropped: () => void,
-    restored?: Map<string, string>,
+    private readonly restored: Map<string, RestoredInput> | undefined,
+    private readonly replayStarted: (message: SdkRecord) => void,
   ) {
-    // The daemon that detached requested withdrawal. A replayed "cancelled"
-    // retries the entry, while "started" takes the original send.
-    if (restored) for (const input of source.pending()) {
-      const uuid = restored.get(queuedDigest(input));
-      if (!uuid) continue;
-      this.sent.set(uuid, input);
-      this.acknowledged.set(uuid, input);
-      this.withdrawing.add(uuid);
-    }
     this.unsubscribe = source.subscribe(() => this.scheduleSync());
     this.sync();
   }
 
   /** Claude Code has messages of this turn it has not taken in yet. */
   get waiting(): boolean {
-    return this.sent.size > 0;
+    // A send still in the old daemon may never have reached Claude Code.
+    // Match late lifecycle frames for it without blocking an unrelated result.
+    for (const uuid of this.sent.keys()) {
+      if (this.restored?.get(uuid)?.acknowledged !== false) return true;
+    }
+    return false;
   }
 
   get untaken(): string[] {
@@ -407,13 +404,21 @@ class TurnInput {
   acknowledge(uuid: string): void {
     const input = this.sent.get(uuid);
     if (input) this.acknowledged.set(uuid, input);
+    const restored = this.restored?.get(uuid);
+    if (restored) restored.acknowledged = true;
   }
 
   /** Include the input whose started frame is still being committed. */
   relayKeys(): string[] {
     const outstanding = new Map([...this.sent, ...this.acknowledged]);
-    return [...outstanding].map(([uuid, input]) =>
-      `${this.acknowledged.has(uuid) ? "queued" : "sent"}:${queuedDigest(input)}:${uuid}`);
+    const keys: string[] = [];
+    for (const [uuid, input] of outstanding) {
+      const digest = queuedDigest(input.id, buildUserContent(input.text, input.images));
+      keys.push(`${this.acknowledged.has(uuid) ? "queued" : "sent"}:${digest}:${uuid}`);
+      // A save in progress can finish after the relay stops accepting delivery keys.
+      if (!this.sent.has(uuid)) keys.push(`taking:${digest}`);
+    }
+    return keys;
   }
 
   committed(uuid: string): void {
@@ -421,19 +426,23 @@ class TurnInput {
   }
 
   /** Claude Code took in the message sent as `uuid`; null if it is not one of this turn's. */
-  take(uuid: string): QueuedInput | null {
+  take(uuid: string, message: SdkRecord): QueuedInput | null {
     const input = this.sent.get(uuid) ?? null;
     if (input) {
       this.taken.add(input.id);
       this.acknowledged.set(uuid, input);
       this.forget(uuid);
+    } else {
+      // Looking up an older reply target can delay the offer until after replay.
+      const restored = this.restored?.get(uuid);
+      if (restored) restored.started = message;
     }
     return input;
   }
 
   /** Claude Code dropped the message sent as `uuid`. */
   drop(uuid: string): void {
-    const withdrawing = this.withdrawing.has(uuid);
+    const withdrawing = this.withdrawing.has(uuid) || this.restored?.has(uuid);
     if (!this.forget(uuid) || this.ended) return;
     this.acknowledged.delete(uuid);
     // Either the cancelled frame or the withdrawal reply can arrive first.
@@ -449,6 +458,7 @@ class TurnInput {
 
   private forget(uuid: string): boolean {
     this.withdrawing.delete(uuid);
+    this.restored?.delete(uuid);
     return this.sent.delete(uuid);
   }
 
@@ -476,6 +486,17 @@ class TurnInput {
       if (this.taken.has(input.id)) continue;
       // Sent already, or an earlier version is still being withdrawn: Claude Code may take that in instead.
       if ([...this.sent.values()].some(sent => sent.id === input.id)) continue;
+      if (this.restored?.size) {
+        const digest = queuedDigest(input.id, buildUserContent(input.text, input.images));
+        const prior = [...this.restored].find(([, entry]) => entry.digest === digest);
+        if (prior) {
+          const [uuid, entry] = prior;
+          this.sent.set(uuid, input);
+          if (entry.acknowledged) this.acknowledged.set(uuid, input);
+          if (entry.started) this.replayStarted(entry.started);
+          continue;
+        }
+      }
       const uuid = randomUUID();
       this.sent.set(uuid, input);
       this.send(uuid, input);
@@ -484,20 +505,22 @@ class TurnInput {
 }
 
 /** The relay keeps delivery keys through detach. Never copy text or images into its hello. */
-function queuedDigest(input: QueuedInput): string {
-  return createHash("sha256").update(JSON.stringify([input.id, input.text, input.images ?? []])).digest("hex");
+function queuedDigest(id: string, content: ApiMessage["content"]): string {
+  return createHash("sha256").update(JSON.stringify([id, content])).digest("hex");
 }
 
-/** A send still in the old daemon may never reach Claude Code. Only wait
- * for its outcome if one daemon or the other saw a lifecycle frame for it. */
-function restoredInputs(delivered: Set<string>, buffer: SdkRecord[]): Map<string, string> {
-  const restored = new Map<string, string>();
+interface RestoredInput {
+  digest: string;
+  acknowledged: boolean;
+  started?: SdkRecord;
+}
+
+function restoredInputs(delivered: Set<string>): Map<string, RestoredInput> {
+  const restored = new Map<string, RestoredInput>();
   for (const key of delivered) {
     if (!key.startsWith("queued:") && !key.startsWith("sent:")) continue;
     const [state, digest, uuid] = key.split(":");
-    if (state === "queued" || buffer.some(frame => frame.type === "command_lifecycle" && frame.command_uuid === uuid)) {
-      restored.set(digest, uuid);
-    }
+    restored.set(uuid, { digest, acknowledged: state === "queued" });
   }
   return restored;
 }
@@ -742,7 +765,11 @@ export class ClaudeCodeSession {
   /** The process has seen everything but user messages it was not sent; notifications it raised itself are not new. */
   planInput(pending: ApiMessage[]): LiveTurnInput {
     const tail = trailingUserMessages(pending);
-    const fresh = tail.filter(message => !this.delivered.has(deliveryKey(message)));
+    const fresh = tail.filter(message => {
+      if (this.delivered.has(deliveryKey(message))) return false;
+      const id = message.metadata?.queueEntryId;
+      return !this.held || !id || !this.delivered.has(`taking:${queuedDigest(id, message.content)}`);
+    });
     // Another model ran turns since this process's last point (`/model` away
     // and back): it has not seen them, so they go ahead of the new messages.
     const history = pending.slice(0, pending.length - tail.length);
@@ -824,7 +851,7 @@ export class ClaudeCodeSession {
         // Reconnect the old UUIDs before processing even the first buffered
         // result or lifecycle frame. Edits are distinct versions of an entry.
         if (content === null && turn.source) {
-          const restored = restoredInputs(this.delivered, this.buffer);
+          const restored = restoredInputs(this.delivered);
           if (restored.size) {
             this.reportsLifecycle = true;
             this.startInput(turn, restored);
@@ -933,10 +960,7 @@ export class ClaudeCodeSession {
   }
 
   private dispatch(message: SdkRecord): void {
-    if (message.type === "command_lifecycle") {
-      this.reportsLifecycle = true;
-      if (message.state === "queued" || message.state === "started") this.turn?.input?.acknowledge(str(message.command_uuid) ?? "");
-    }
+    if (message.type === "command_lifecycle") this.reportsLifecycle = true;
     const sessionId = str(message.session_id);
     if (sessionId) this.sessionId = sessionId;
     const uuid = str(message.uuid);
@@ -1024,6 +1048,10 @@ export class ClaudeCodeSession {
       return;
     }
     if (this.turn) {
+      // Record receipt even if a preceding input is still being saved.
+      if (message.type === "command_lifecycle" && (message.state === "queued" || message.state === "started")) {
+        this.turn.input?.acknowledge(str(message.command_uuid) ?? "");
+      }
       if (this.turn.backlog) this.turn.backlog.push(message);
       else this.deliver(this.turn, message);
       return;
@@ -1122,14 +1150,14 @@ export class ClaudeCodeSession {
     if (message.state === "started") {
       // Queued input waits until the turn's own prompt has started, so that prompt is taken first.
       if (uuid === turn.state.promptUuid) this.startInput(turn);
-      const input = turn.input?.take(uuid);
+      const input = turn.input?.take(uuid, message);
       if (input) this.takeInput(turn, uuid, input);
     } else if (message.state === "cancelled") {
       turn.input?.drop(uuid);
     }
   }
 
-  private startInput(turn: Turn, restored?: Map<string, string>): void {
+  private startInput(turn: Turn, restored?: Map<string, RestoredInput>): void {
     if (turn.input || !turn.source || !this.reportsLifecycle || this.turn !== turn) return;
     turn.input = new TurnInput(
       turn.source,
@@ -1137,6 +1165,7 @@ export class ClaudeCodeSession {
       (uuid) => this.withdrawInput(uuid),
       () => this.complete(turn),
       restored,
+      message => this.route(message),
     );
   }
 

@@ -1112,7 +1112,7 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(getClaudeCodeSession(convId)).toBeUndefined();
   });
 
-  async function detachWithQueue(phase: "queued" | "committing" | "sent" = "queued") {
+  async function detachWithQueue(phase: "queued" | "committing" | "sent" = "queued", saved?: ApiMessage) {
     const relay = new FakeRelay();
     const old = openWithRelay(relay);
     const queue = new FakeQueue();
@@ -1138,14 +1138,67 @@ describe("Claude Code processes outliving the daemon", () => {
       return reply.promise;
     };
     old.session.detach("restart");
-    if (phase === "committing") committing.resolve([]); // Aborted before saving.
+    // Closing the socket freezes the delivery keys, even if the save now succeeds.
+    const delivered = [...relay.deliveredKeys];
+    if (saved) queue.set();
+    if (phase === "committing") committing.resolve(saved ? [saved] : []);
     else reply.reject(new Error("closed before reply"));
     expect(isDetachedTurnError(await turn.catch(error => error))).toBe(true);
     expect(old.runtime().withdrawn).toEqual(phase === "committing" ? [] : [uuid]);
     expect(queue.subscribed).toBe(false);
-    const next = openWithRelay(new FakeRelay(adoptedHello({ delivered: relay.deliveredKeys })));
+    const next = openWithRelay(new FakeRelay(adoptedHello({ delivered })));
     return { ...next, queue, uuid };
   }
+
+  test("a sent command first acknowledged after adoption still joins its turn", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue("sent");
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(lifecycle(uuid, "started"), text("a3", "Done."), answered("p1", uuid));
+    await turn;
+    expect(events).toEqual(["input:and test it"]);
+    expect(sentInput(runtime())).toHaveLength(0);
+  });
+
+  test("a queued input saved after detach is already delivered, unlike an edit", async () => {
+    const message: ApiMessage = { role: "user", content: "and test it", metadata: { startedAt: 123, queueEntryId: "q1" } as ApiMessage["metadata"] };
+    const { session, runtime, uuid, queue } = await detachWithQueue("committing", message);
+    runtime().emit(lifecycle(uuid, "started"), text("a3", "Done."), answered("p1", uuid));
+    await runtime().flush();
+    expect(session.planInput([{ ...message, content: "new text" }]).kind).toBe("prompt");
+    expect(session.planInput([message]).kind).toBe("wake");
+    const events: string[] = [];
+    await session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    expect(events).toEqual([]);
+    expect(runtime().prompts).toHaveLength(0);
+  });
+
+  test("removing an adopted command can still withdraw it", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    queue.set();
+    await runtime().flush();
+    runtime().emit(lifecycle(uuid, "cancelled"), text("a3", "Done."), answered("p1"));
+    await turn;
+    expect(runtime().withdrawn).toEqual([uuid]);
+    expect(events).toEqual([]);
+  });
+
+  test("a delayed queue lookup matches an already started command", async () => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    queue.set();
+    runtime().emit(lifecycle(uuid, "started"));
+    await runtime().flush();
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
+    queue.set({ id: "q1", text: "and test it" });
+    await runtime().flush();
+    runtime().emit(text("a3", "Done."), answered("p1", uuid));
+    await turn;
+    expect(sentInput(runtime())).toHaveLength(0);
+    expect(events).toEqual(["input:and test it"]);
+  });
 
   test.each(["queued", "sent"] as const)("an adopted turn commits a %s input started during detach without sending it twice", async phase => {
     const { session, runtime, queue, uuid } = await detachWithQueue(phase);
@@ -1163,8 +1216,12 @@ describe("Claude Code processes outliving the daemon", () => {
     expect((await turn).text).toBe("Done.");
   });
 
-  test("an adopted turn waits for a queued input even if the original result arrives first", async () => {
-    const { session, runtime, queue, uuid } = await detachWithQueue();
+  test.each(["queued", "sent"] as const)("an adopted turn waits after the original result (detached when %s)", async phase => {
+    const { session, runtime, queue, uuid } = await detachWithQueue(phase);
+    if (phase === "sent") {
+      runtime().emit(lifecycle(uuid, "queued"));
+      await runtime().flush();
+    }
     const events: string[] = [];
     const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work"), null, undefined, undefined, [], queue);
     runtime().emit(text("a2", "Built."), result("p1"), lifecycle(uuid, "started"), init, text("a3", "Tested."), result(uuid));
