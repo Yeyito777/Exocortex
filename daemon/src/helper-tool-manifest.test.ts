@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import * as fs from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { resolveHelperToolPresentation, resolveHelperToolPresentationFromCache } from "./helper-tool-manifest";
+import { clearToolManifestCacheForTest, resolveHelperToolPresentation, resolveHelperToolPresentationFromCache } from "./helper-tool-manifest";
 
 async function withProject(run: (root: string) => void | Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "exocortex-helper-tool-"));
@@ -179,107 +179,122 @@ describe("helper tool manifests", () => {
 });
 
 describe("manifest lookup scheduling", () => {
-  async function until(done: () => boolean): Promise<void> {
-    const deadline = Date.now() + 500;
-    while (!done()) {
-      if (Date.now() >= deadline) throw new Error("manifest read did not settle");
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+  const root = join(tmpdir(), "synthetic-manifest-scheduling");
+  const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  function controlledReads() {
+    const files = new Map<string, object>();
+    const gate = Promise.withResolvers<void>();
+    let elapsed = 0, openMs = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+    const wall = spyOn(Date, "now").mockImplementation(() => 1_000 + elapsed);
+    const timers = spyOn(globalThis, "setTimeout").mockReturnValue({} as ReturnType<typeof setTimeout>);
+    const opens = spyOn(fs, "open").mockImplementation(async (path) => {
+      await gate.promise;
+      elapsed += openMs;
+      const manifest = files.get(String(path));
+      if (!manifest) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      const bytes = Buffer.from(JSON.stringify(manifest));
+      return {
+        stat: async () => ({ isFile: () => true }),
+        read: async (buffer: Buffer, offset: number, length: number, position: number) => ({
+          bytesRead: bytes.copy(buffer, offset, position, position + length),
+        }),
+        close: async () => {},
+      } as unknown as fs.FileHandle;
+    });
+    return {
+      opens, timers, files,
+      release: () => gate.resolve(),
+      setOpenDuration: (ms: number) => { openMs = ms; },
+      helper(dir: string, label: string) {
+        files.set(join(root, dir, "exo-manifest.json"), { version: 1, display: { label, color: "#112233" } });
+      },
+      async dispose() {
+        gate.resolve();
+        // Only promise continuations remain. Let them release every read slot
+        // before restoring the spies, even if an assertion failed mid-read.
+        await drain();
+        opens.mockRestore();
+        timers.mockRestore();
+        clock.mockRestore();
+        wall.mockRestore();
+        clearToolManifestCacheForTest();
+      },
+    };
   }
 
-  test("timed-out reads still share a slot and can finish warming the cache", () => withProject(async (root) => {
+  function schedulingTest(name: string, run: (fixture: ReturnType<typeof controlledReads>) => Promise<void>) {
+    test(name, async () => {
+      const fixture = controlledReads();
+      try {
+        await run(fixture);
+      } finally {
+        await fixture.dispose();
+      }
+    });
+  }
+
+  schedulingTest("timed-out reads still share a slot and can finish warming the cache", async ({ helper, timers, opens, release }) => {
     const commands = ["one", "two", "three", "four", "five"].map((dir) => {
-      addHelperTool(root, dir, "tool", dir, "#112233");
+      helper(dir, dir);
       return `./${dir}/tool`;
     });
-    const gate = Promise.withResolvers<void>();
-    const open = fs.open;
-    const opens = spyOn(fs, "open").mockImplementation(async (...args) => {
-      await gate.promise;
-      return open(...args);
-    });
-    const timers = spyOn(globalThis, "setTimeout");
-    try {
-      const first = resolveHelperToolPresentation(commands[0]!, root);
-      (timers.mock.calls[0]![0] as () => void)();
-      expect(await first).toBeUndefined();
-      // A retry must not start a second read even while slots remain.
-      expect(await resolveHelperToolPresentation(commands[0]!, root)).toBeUndefined();
-      expect(opens).toHaveBeenCalledTimes(1);
+    const first = resolveHelperToolPresentation(commands[0]!, root);
+    (timers.mock.calls[0]![0] as () => void)();
+    expect(await first).toBeUndefined();
+    // A retry must not start a second read even while slots remain.
+    const retry = resolveHelperToolPresentation(commands[0]!, root);
+    expect(opens).toHaveBeenCalledTimes(1);
+    expect(await retry).toBeUndefined();
 
-      const blocked = commands.slice(1, 4).map((cmd) => resolveHelperToolPresentation(cmd, root));
-      expect(timers).toHaveBeenCalledTimes(4);
-      for (const [ring] of timers.mock.calls.slice(1)) (ring as () => void)();
-      expect((await Promise.all(blocked)).every((result) => !result)).toBe(true);
-      expect(await resolveHelperToolPresentation(commands[4]!, root)).toBeUndefined();
-      expect(opens).toHaveBeenCalledTimes(4);
-      gate.resolve();
-      await until(() => commands.slice(0, 4).every((cmd) => resolveHelperToolPresentationFromCache(cmd, root)));
-      expect(opens).toHaveBeenCalledTimes(4);
-      expect((await resolveHelperToolPresentation(commands[4]!, root))?.bashStyles?.[0]?.label).toBe("five");
-    } finally {
-      gate.resolve();
-      timers.mockRestore();
-      opens.mockRestore();
-    }
-  }));
+    const blocked = commands.slice(1, 4).map((cmd) => resolveHelperToolPresentation(cmd, root));
+    expect(timers).toHaveBeenCalledTimes(4);
+    for (const [ring] of timers.mock.calls.slice(1)) (ring as () => void)();
+    expect((await Promise.all(blocked)).every((result) => !result)).toBe(true);
+    const fifth = resolveHelperToolPresentation(commands[4]!, root);
+    expect(opens).toHaveBeenCalledTimes(4);
+    expect(await fifth).toBeUndefined();
+    release();
+    await drain();
+    expect(commands.slice(0, 4).every((cmd) => resolveHelperToolPresentationFromCache(cmd, root))).toBe(true);
+    expect(opens).toHaveBeenCalledTimes(4);
+    expect((await resolveHelperToolPresentation(commands[4]!, root))?.bashStyles?.[0]?.label).toBe("five");
+  });
 
-  test("a burst for one path leaves room for other tools, and later calls see edits", () => withProject(async (root) => {
-    addHelperTool(root, "one", "first", "First", "#112233");
-    addHelperTool(root, "two", "second", "Second", "#abcdef");
-    const opens = spyOn(fs, "open");
-    try {
-      const commands = [...Array<string>(4).fill("./one/first"), "./two/second"];
-      const results = await Promise.all(commands.map((cmd) => resolveHelperToolPresentation(cmd, root)));
-      expect(results.map((result) => result?.bashStyles?.[0]?.label)).toEqual([
-        "First", "First", "First", "First", "Second",
-      ]);
-      expect(opens).toHaveBeenCalledTimes(2);
+  schedulingTest("a burst for one path leaves room for other tools, and later calls see edits", async ({ helper, opens, release }) => {
+    helper("one", "First");
+    helper("two", "Second");
+    const commands = [...Array<string>(4).fill("./one/first"), "./two/second"];
+    const batch = Promise.all(commands.map((cmd) => resolveHelperToolPresentation(cmd, root)));
+    release();
+    const results = await batch;
+    expect(results.map((result) => result?.bashStyles?.[0]?.label)).toEqual([
+      "First", "First", "First", "First", "Second",
+    ]);
+    expect(opens).toHaveBeenCalledTimes(2);
 
-      addHelperTool(root, "one", "first", "Edited", "#112233");
-      expect((await resolveHelperToolPresentation("./one/first", root))?.bashStyles?.[0]?.label).toBe("Edited");
-    } finally {
-      opens.mockRestore();
-    }
-  }));
+    helper("one", "Edited");
+    expect((await resolveHelperToolPresentation("./one/first", root))?.bashStyles?.[0]?.label).toBe("Edited");
+  });
 
-  test("a late timer cannot grant a fresh deadline to each fallback", () => withProject(async (root) => {
-    let elapsed = 0;
-    const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
-    const timers = spyOn(globalThis, "setTimeout");
-    const opens = spyOn(fs, "open").mockImplementation(async () => {
-      elapsed += 55;
-      throw Object.assign(new Error("missing"), { code: "ENOENT" });
-    });
-    try {
-      expect(await resolveHelperToolPresentation("./demo/bin/tool", root)).toBeUndefined();
-      expect(opens).toHaveBeenCalledTimes(2);
-      expect(timers.mock.calls.map(([, ms]) => ms)).toEqual([100, 45]);
-    } finally {
-      opens.mockRestore();
-      timers.mockRestore();
-      clock.mockRestore();
-    }
-  }));
+  schedulingTest("a late timer cannot grant a fresh deadline to each fallback", async ({ setOpenDuration, timers, opens, release }) => {
+    setOpenDuration(55);
+    release();
+    expect(await resolveHelperToolPresentation("./demo/bin/tool", root)).toBeUndefined();
+    expect(opens).toHaveBeenCalledTimes(2);
+    expect(timers.mock.calls.map(([, ms]) => ms)).toEqual([100, 45]);
+  });
 
-  test("a single synchronous miss warms a full bin/ layout for the next call", () => withProject(async (root) => {
-    const dir = join(root, "demo");
-    mkdirSync(join(dir, "bin"), { recursive: true });
-    writeFileSync(join(dir, "bin", "tool"), "", { mode: 0o755 });
-    writeFileSync(join(dir, "manifest.json"), JSON.stringify({
+  schedulingTest("a single synchronous miss warms a full bin/ layout for the next call", async ({ files, opens, release }) => {
+    files.set(join(root, "demo", "manifest.json"), {
       bin: "./bin/tool", display: { label: "Tool", color: "#123456" },
-    }));
+    });
     const cached = () => resolveHelperToolPresentationFromCache("./demo/bin/tool", root);
-    const opens = spyOn(fs, "open");
-    try {
-      expect(cached()).toBeUndefined();
-      // Don't ask the presenter again until the first miss reached the parent.
-      await until(() => opens.mock.calls.length >= 3);
-      await until(() => !!cached());
-      expect(cached()?.bashStyles?.[0]?.label).toBe("Tool");
-      expect(opens).toHaveBeenCalledTimes(3);
-    } finally {
-      opens.mockRestore();
-    }
-  }));
+    expect(cached()).toBeUndefined();
+    release();
+    await drain();
+    expect(cached()?.bashStyles?.[0]?.label).toBe("Tool");
+    expect(opens).toHaveBeenCalledTimes(3);
+  });
 });
