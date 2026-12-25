@@ -257,6 +257,29 @@ So the composition has **no limit** at \(0\).`,
 describe("tool-call presentation", () => {
   const exoRegistry: ToolDisplayInfo[] = [{ name: "exo", label: "Exocortex", color: "#1d9bf0" }];
 
+  test("a wrapped heredoc counts visible rows when collapsed and source lines when folded", () => {
+    const body = JSON.stringify(Array.from({ length: 100 }, (_, value) => ({ value })));
+    const cmd = `cat > file.json <<EOF\n${body}\nEOF`;
+    const block: Block = { type: "tool_call", toolName: "exec_command", toolCallId: "json", input: { cmd }, summary: cmd };
+    const render = (expanded: boolean, folded = false) =>
+      renderBlockCached(block, 68, [], [], expanded, false, false, {}, folded);
+    const full = render(true);
+    const collapsed = render(false);
+    expect(full.lines.length).toBeGreaterThan(14);
+    expect(collapsed.lines.slice(0, 9)).toEqual(full.lines.slice(0, 9));
+    expect(collapsed.cont.slice(0, 9)).toEqual(full.cont.slice(0, 9));
+    expect(collapsed.join.slice(0, 9)).toEqual(full.join.slice(0, 9));
+    expect(collapsed.lines.slice(9).map(stripAnsi)).toEqual([
+      `    ▎ … +${full.lines.length - 10} more lines (ctrl+i to expand)`,
+      "    ▎ EOF",
+    ]);
+
+    const folded = render(false, true);
+    expect(folded.lines).toHaveLength(1);
+    expect(stripAnsi(folded.lines[0])).toEndWith("+ 1 line of input");
+    expect(folded.copy?.[0]?.source).toBe(cmd);
+  });
+
   test("a long subagent prompt is the call's body, capped behind the tool-output toggle", () => {
     const steps = Array.from({ length: 10 }, (_, i) => `Step ${i + 1}.`);
     const prompt = ["Small TUI fix in Exocortex: inline images disappear while the queue prompt is open.", "", "Repo: /tmp/x", ...steps, "Report back."].join("\n");
