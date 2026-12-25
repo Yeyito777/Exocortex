@@ -121,7 +121,9 @@ export interface DaemonClientTransportOptions {
 
 type ReplayableQueueCommand = Extract<Command, { type: "queue_message" | "unqueue_message" }>;
 type ReplayableUnwindCommand = Extract<Command, { type: "unwind_conversation" }>;
-type ReplayableSendCommand = Extract<Command, { type: "send_message" }> & { reqId: string; acceptAck: true };
+type ReplayableSendCommand =
+  | (Extract<Command, { type: "send_message" }> & { reqId: string; acceptAck: true })
+  | (Extract<Command, { type: "new_conversation" }> & { reqId: string; convId: string });
 type ReplayableTranscriptionCommand = Extract<Command, { type: "transcribe_audio" }> & { reqId: string };
 interface PendingTranscription {
   command: ReplayableTranscriptionCommand;
@@ -131,7 +133,9 @@ interface PendingTranscription {
   timer: ReturnType<typeof setTimeout>;
 }
 function isReplayableSend(command: Command): command is ReplayableSendCommand {
-  return command.type === "send_message" && command.acceptAck === true && typeof command.reqId === "string";
+  if (command.type === "send_message") return command.acceptAck === true && typeof command.reqId === "string";
+  // Only a client-reserved id makes a repeat of an atomic first prompt safe.
+  return command.type === "new_conversation" && !!command.initialMessage && !!command.convId && !!command.reqId;
 }
 
 function replayableQueueCommandKey(command: Command): string | null {
@@ -180,9 +184,10 @@ export class DaemonClient {
    * A prompt is not sent until the daemon answers it (ack, its user_message or
    * an error): a restart or a dropped link can take it before then. The daemon
    * takes a repeat of its reqId and startedAt as the same prompt (direct-send.ts),
-   * so it is sent again on every reconnect until answered.
+   * so it is sent again on every reconnect until answered. Atomic first
+   * prompts use the reserved conversation id and settle on conversation_created.
    */
-  private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number }>();
+  private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number; writes: number }>();
   private readonly btwMutationReplay = new BtwMutationReplay();
   /** Original issuance order shared by connected-unresolved and offline commands. */
   private commandSequences = new WeakMap<Command, number>();
@@ -643,7 +648,7 @@ export class DaemonClient {
     if (command.type === "unwind_conversation" && command.reqId) {
       this.unresolvedUnwindCommands.set(command.reqId, { command, sequence });
     }
-    if (isReplayableSend(command)) this.unresolvedSendCommands.set(command.reqId, { command, sequence });
+    if (isReplayableSend(command)) this.unresolvedSendCommands.set(command.reqId, { command, sequence, writes: 0 });
     if (command.type === "transcribe_audio" && command.reqId
         && this.transcriptionCallbacks.has(command.reqId)
         && !this.unresolvedTranscriptionCommands.has(command.reqId)) {
@@ -741,7 +746,7 @@ export class DaemonClient {
   /** A slow admission is still replayable even after the UI's fallback timeout. */
   hasUnresolvedSend(convId: string, startedAt: number): boolean {
     for (const { command } of this.unresolvedSendCommands.values()) {
-      if (command.convId === convId && command.startedAt === startedAt) return true;
+      if (command.type === "send_message" && command.convId === convId && command.startedAt === startedAt) return true;
     }
     return false;
   }
@@ -1600,6 +1605,10 @@ export class DaemonClient {
   }
 
   private writeCommand(command: Command): void {
+    if (command.type === "new_conversation" && command.reqId) {
+      const pending = this.unresolvedSendCommands.get(command.reqId);
+      if (pending) pending.writes++;
+    }
     if (command.type === "transcribe_audio" && command.reqId) {
       const pending = this.unresolvedTranscriptionCommands.get(command.reqId);
       if (pending) pending.attempts++;
@@ -1752,16 +1761,32 @@ export class DaemonClient {
    */
   private settleSendCommand(event: Event): boolean {
     if (this.unresolvedSendCommands.size === 0) return false;
-    if ((event.type === "ack" || event.type === "error") && event.reqId) {
-      if (!this.unresolvedSendCommands.has(event.reqId)) return false;
+    if ((event.type === "ack" || event.type === "error" || event.type === "conversation_created"
+        || event.type === "conversation_info") && event.reqId) {
+      const pending = this.unresolvedSendCommands.get(event.reqId);
+      if (!pending) return false;
       if (event.type === "error" && event.reason === "daemon_shutting_down") return true;
+      if (pending.command.type === "new_conversation") {
+        // The first write may have landed before the link broke. The daemon
+        // rejects both existing and deleted ids with the same error. Verify
+        // existence without opening the chat or disturbing the user's focus.
+        // The normal reconnect list/load adopts the existing conversation.
+        if (event.type === "error" && pending.writes > 1 && event.convId === pending.command.convId
+            && event.message === "Invalid or duplicate client-supplied conversation id") {
+          this.writeCommand({ type: "get_conversation_info", convId: event.convId, reqId: event.reqId });
+          return true;
+        }
+        if (event.type === "ack") return false;
+      } else if (event.type !== "ack" && event.type !== "error") return false;
       this.unresolvedSendCommands.delete(event.reqId);
-      return false;
+      return event.type === "conversation_info";
     }
     // Daemons without acceptAck answer an admitted prompt with these alone.
     if ((event.type === "user_message" && !event.queueId) || event.type === "streaming_started") {
       for (const [reqId, { command }] of this.unresolvedSendCommands) {
-        if (command.convId === event.convId && command.startedAt === event.startedAt) this.unresolvedSendCommands.delete(reqId);
+        if (command.type === "send_message" && command.convId === event.convId && command.startedAt === event.startedAt) {
+          this.unresolvedSendCommands.delete(reqId);
+        }
       }
     }
     return false;

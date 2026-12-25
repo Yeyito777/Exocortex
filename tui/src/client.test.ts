@@ -567,6 +567,84 @@ describe("DaemonClient commands", () => {
     expect(internal.unresolvedQueueCommands.size).toBe(0);
   });
 
+  describe("atomic first prompt across reconnects", () => {
+    const convId = "1234567890123-abc123";
+    const duplicate = "Invalid or duplicate client-supplied conversation id";
+    function fixture(connected = true) {
+      const events: { type: string }[] = [];
+      const writes: { type: string; reqId: string }[] = [];
+      const client = new DaemonClient(event => events.push(event));
+      const wire = client as any;
+      wire.socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+      wire._connected = connected;
+      client.createConversation("openai", "gpt-5.4", "pending", "high", false, {
+        text: "first prompt", startedAt: 456,
+      }, null, undefined, convId);
+      return {
+        client, events, writes,
+        reconnect() { wire._connected = true; return wire.flushPendingCommands(); },
+        reply(event: object) {
+          wire.onData(JSON.stringify({ convId, reqId: writes[0]!.reqId, ...event }) + "\n");
+        },
+      };
+    }
+
+    test("a lost first write replays ahead of a follow-up until creation is acknowledged", () => {
+      const { client, writes, reconnect, reply } = fixture();
+      const first = writes[0]!;
+      client.sendMessage(convId, "next", 457);
+      const next = writes[1]!;
+      expect(reconnect()).toEqual([first, next]);
+      reply({ type: "conversation_created" });
+      expect(reconnect()).toEqual([next]);
+      reply({ type: "ack", reqId: next.reqId });
+      expect(reconnect()).toEqual([]);
+    });
+
+    test("a lost creation reply verifies a duplicate without reporting a failed prompt", () => {
+      const { events, writes, reconnect, reply } = fixture();
+      reconnect();
+      reply({ type: "error", message: duplicate });
+      expect(events).toEqual([]);
+      expect(writes.at(-1)).toMatchObject({ type: "get_conversation_info", convId });
+      // A second disconnect also lost that read-only check.
+      expect(reconnect()).toEqual([writes[0]!]);
+      reply({ type: "error", message: duplicate });
+      reply({ type: "conversation_info" });
+      expect(events).toEqual([]);
+      expect(reconnect()).toEqual([]);
+    });
+
+    test("a deleted id cannot turn a rejected retry into a silent success", () => {
+      const { events, writes, reconnect, reply } = fixture();
+      reconnect();
+      reply({ type: "error", message: duplicate });
+      expect(writes.at(-1)?.type).toBe("get_conversation_info");
+      reply({ type: "error", message: "Conversation not found" });
+      expect(events).toMatchObject([{ type: "error", message: "Conversation not found" }]);
+      expect(reconnect()).toEqual([]);
+    });
+
+    test("an offline first write is sent once, and an actual refusal is final", () => {
+      const { events, writes, reconnect, reply } = fixture(false);
+      expect(reconnect()).toHaveLength(1);
+      reply({ type: "error", message: duplicate });
+      expect(events).toMatchObject([{ type: "error", message: duplicate }]);
+      expect(writes).toHaveLength(1);
+      expect(reconnect()).toEqual([]);
+    });
+
+    test("shutdown defers the first prompt to the next daemon", () => {
+      const { events, writes, reconnect, reply } = fixture();
+      reply({ type: "error", reason: "daemon_shutting_down", message: "Restarting" });
+      expect(events).toEqual([]);
+      expect(reconnect()).toEqual([writes[0]!]);
+      reply({ type: "error", message: "Refused" });
+      expect(events).toMatchObject([{ type: "error", message: "Refused" }]);
+      expect(reconnect()).toEqual([]);
+    });
+  });
+
   test("can create a conversation with an atomic initial message", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;
@@ -586,6 +664,17 @@ describe("DaemonClient commands", () => {
       fastMode: false,
       initialMessage: { text: "hello", startedAt: 456 },
     }]);
+  });
+
+  test("an atomic first prompt without a stable id is never retried after a write", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire.socket = { write() {} };
+    wire._connected = true;
+    client.createConversation("openai", "gpt-5.4", "pending", "high", false, {
+      text: "first prompt", startedAt: 456,
+    });
+    expect(wire.flushPendingCommands()).toEqual([]);
   });
 
   test("can include a client-generated conversation id for early follow-up commands", () => {
