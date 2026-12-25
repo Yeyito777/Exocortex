@@ -770,6 +770,23 @@ describe("moving a running tool call to the background", () => {
     await turn;
   });
 
+  test("task registration cannot make a subagent's command or the agent itself a foreground shell call", async () => {
+    const { session, runtime } = open();
+    const { turn } = await runningTurn(
+      session, runtime,
+      toolCall("a1", "agent", "Agent", { description: "check build" }),
+      { ...foregroundTask("agent-task", "agent"), task_type: "local_agent" },
+      toolCall("a2", "child", "Bash", { command: "make" }, "agent"),
+      { ...foregroundTask("child-task", "child"), parent_task_id: "agent-task" },
+      call("a3", "main", "make test"),
+      foregroundTask("main-task", "main"),
+    );
+    expect(session.backgroundForegroundCalls()).toBe(true);
+    runtime().emit(output("u1", "main", "moved"), output("u2", "agent", "finished"), text("a4", "done"), result("p1"));
+    await turn;
+    expect(runtime().moved).toEqual(["main"]);
+  });
+
   test("a refusal is reported, and the call can be asked for again", async () => {
     const { convId, session, runtime } = open();
     const { turn } = await runningTurn(session, runtime, call("a1", "t1", "sleep 60"), foregroundTask("b1", "t1"));

@@ -881,8 +881,10 @@ export class ClaudeCodeSession {
     } else if (message.type === "system" && message.subtype === "task_started" && message.is_backgrounded === false) {
       const id = str(message.tool_use_id);
       if (!id) return;
-      const call = this.foregroundCalls.get(id) ?? { startedAt: Date.now(), taskStarted: false, moving: false };
-      this.foregroundCalls.set(id, call);
+      // task_started also registers agents and their commands. Only the
+      // main thread's shell tool_use above makes a call eligible to move.
+      const call = this.foregroundCalls.get(id);
+      if (!call) return;
       call.taskStarted = true;
       // Once moved, its clock keeps counting from when the call started.
       const taskId = str(message.task_id);
