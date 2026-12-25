@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { createStartingBtw } from "./btw/state";
+import { captureRender } from "./testhelpers/smoothframes";
 import { buildMessageLines } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import {
@@ -6,6 +8,8 @@ import {
   preserveViewportAcrossHistoryPrepend,
   preserveViewportAcrossViewChange,
   preserveViewportAcrossResize,
+  toggleSidebarPreservingViewport,
+  getViewStart,
   getScrollOffsetForViewStart,
   getViewStartFor,
 } from "./chatscroll";
@@ -91,6 +95,25 @@ describe("resize scroll preservation", () => {
 
     expect(lineLabel(newRender.lines[newViewStart])).toBe("L12");
   });
+
+  for (const change of ["resize", "toggle sidebar"] as const) {
+    test(`${change} preserves the top message when a BTW panel takes up chat rows`, () => {
+      const state = buildWrappedState(120, 32);
+      state.sidebar.open = false;
+      state.btw = createStartingBtw("conv", "aside", "Question", state.provider, state.model, 1);
+      state.btw.blocks = [{ type: "text", text: "one\ntwo\nthree" }];
+      captureRender(state);
+      const target = firstRowForLabel(state.historyLines, "L10");
+      state.scrollOffset = getScrollOffsetForViewStart(state.layout.totalLines, state.layout.messageAreaHeight, target);
+      captureRender(state);
+      expect(lineLabel(state.historyLines[getViewStart(state)])).toBe("L10");
+
+      if (change === "resize") preserveViewportAcrossResize(state, 120, 27);
+      else toggleSidebarPreservingViewport(state);
+      captureRender(state);
+      expect(lineLabel(state.historyLines[getViewStart(state)])).toBe("L10");
+    });
+  }
 
   test("pinned-bottom scroll stays pinned on resize", () => {
     const state = buildWrappedState(28, 20);

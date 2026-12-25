@@ -5,6 +5,7 @@
  * resize handling, and tests all agree on the same geometry.
  */
 
+import { getBtwPanelPreferredHeight } from "./btw/panel";
 import { getInputLines, PROMPT_PREFIX_WIDTH, type InputLinesResult } from "./promptline";
 import { renderStatusLine, type StatusLineResult } from "./statusline";
 import type { RenderState } from "./state";
@@ -26,6 +27,7 @@ export interface BottomLayoutMetrics {
   promptSepRow: number;
   firstInputRow: number;
   sepBelow: number;
+  btwHeight: number;
   messageAreaHeight: number;
 }
 
@@ -54,7 +56,19 @@ export function computeBottomLayout(state: RenderState, chatW: number, rows: num
   const promptSepRow = bottomStartRow + searchBarRows;
   const firstInputRow = promptSepRow + 1 + imageIndicatorRows;
   const sepBelow = firstInputRow + inputRowCount;
-  const messageAreaHeight = Math.max(0, bottomStartRow - MESSAGE_AREA_START_ROW);
+  // The aside takes space from history, including during resize and
+  // sidebar reflow. Measure it at the new width before remapping scroll.
+  const availableRows = Math.max(0, bottomStartRow - MESSAGE_AREA_START_ROW);
+  let btwHeight = 0;
+  if (state.btw) {
+    btwHeight = availableRows < 3 ? 1 : Math.min(availableRows,
+      getBtwPanelPreferredHeight(state.btw, chatW, {
+        toolRegistry: state.toolRegistry,
+        externalToolStyles: state.externalToolStyles,
+        showToolOutput: state.showToolOutput,
+      }));
+  }
+  const messageAreaHeight = Math.max(0, availableRows - btwHeight);
 
   return {
     renderedPrompt,
@@ -68,6 +82,7 @@ export function computeBottomLayout(state: RenderState, chatW: number, rows: num
     promptSepRow,
     firstInputRow,
     sepBelow,
+    btwHeight,
     messageAreaHeight,
   };
 }

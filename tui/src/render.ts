@@ -63,7 +63,7 @@ import {
 import { focusedScratchpadLines, isScratchpadExpanded, layoutSidePanels } from "./scratchpadpanel";
 import type { SideCard } from "./sidecards";
 import { trimAnsiLeadingSpaces, wrapAnsiLine } from "./ansiwrap";
-import { getBtwPanelPreferredHeight, MAX_BTW_PANEL_HEIGHT, renderBtwPanel } from "./btw/panel";
+import { renderBtwPanel } from "./btw/panel";
 import { wordWrap } from "./textwrap";
 import {
   compareUserMessageFlowCursors,
@@ -1545,7 +1545,8 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     firstInputRow,
     sepBelow,
     bottomStartRow,
-    messageAreaHeight: baseMessageAreaHeight,
+    btwHeight,
+    messageAreaHeight,
   } = bottomLayout;
   const { lines: inputLines, lineStarts, isNewLine, cursorLine, cursorCol, scrollOffset: newPromptScroll } = input;
   state.promptScrollOffset = newPromptScroll;
@@ -1585,7 +1586,6 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // It consumes the bottom of the chat viewport rather than hiding history rows.
   let btwPanel = null;
   if (state.btw) {
-    const availableRows = Math.max(1, baseMessageAreaHeight);
     const btwRenderOptions = {
       toolRegistry: state.toolRegistry,
       externalToolStyles: state.externalToolStyles,
@@ -1594,14 +1594,9 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
       vimMode: state.vim.mode,
       searchQuery: state.chatFocus === "btw" ? getActiveSearchQuery(state) : null,
     };
-    const preferredHeight = getBtwPanelPreferredHeight(state.btw, chatW, btwRenderOptions);
-    const btwHeight = availableRows >= 3
-      ? Math.min(preferredHeight, availableRows, MAX_BTW_PANEL_HEIGHT)
-      : 1;
     const btwTop = bottomStartRow - btwHeight;
     btwPanel = renderBtwPanel(state.btw, chatW, btwHeight, btwTop, chatCol, btwRenderOptions);
   }
-  const messageAreaHeight = Math.max(0, baseMessageAreaHeight - (btwPanel?.height ?? 0));
 
   // Prompt separator
   const promptFocused = state.panelFocus === "chat" && state.chatFocus === "prompt";
