@@ -363,6 +363,23 @@ export function pathTokenParts(pathToken: string): PathTokenParts | null {
   };
 }
 
+function matchesBasename(name: string, prefix: string): boolean {
+  return name.startsWith(prefix) && (prefix.startsWith(".") || !name.startsWith("."));
+}
+
+/** Prefetch needs only a unique child directory. Leave sorting and popup rows for Tab. */
+export function uniqueDirectoryMatch(pathToken: string, entries: readonly PathDirectoryEntry[]): string | null {
+  const parts = pathTokenParts(pathToken);
+  if (!parts) return null;
+  let match: string | null = null;
+  for (const entry of entries) {
+    if (entry.type !== "dir" || !matchesBasename(entry.name, parts.prefix)) continue;
+    if (match !== null) return null;
+    match = parts.directory + entry.name + "/";
+  }
+  return match;
+}
+
 /** Convert a cacheable directory listing into prompt insertion candidates. */
 export function filesystemMatchesFromEntries(
   pathToken: string,
@@ -372,7 +389,7 @@ export function filesystemMatchesFromEntries(
   if (!parts) return [];
   const { directory, prefix } = parts;
   return entries
-    .filter(entry => entry.name.startsWith(prefix) && (prefix.startsWith(".") || !entry.name.startsWith(".")))
+    .filter(entry => matchesBasename(entry.name, prefix))
     .sort((a, b) => {
       const aDir = a.type === "dir" ? 0 : 1;
       const bDir = b.type === "dir" ? 0 : 1;

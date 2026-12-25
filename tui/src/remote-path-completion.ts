@@ -14,6 +14,7 @@ import {
   extractPathToken,
   filesystemMatchesFromEntries,
   pathTokenParts,
+  uniqueDirectoryMatch,
   type PathCompletionProvider,
 } from "./autocomplete";
 
@@ -78,17 +79,21 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     if (pathToken === "~") return [{ name: "~/", desc: "dir" }];
     const route = this.remoteAlias;
     if (!route) return null;
+    const listing = this.readListing(route, pathToken);
+    return listing && filesystemMatchesFromEntries(pathToken, listing.entries);
+  }
+
+  private readListing(route: string, pathToken: string): PathDirectoryListing | null {
     const cached = this.findCachedListing(route, pathToken);
     if (!cached) return null;
 
-    const age = this.now() - cached.receivedAt;
     cached.usedAt = this.now();
-    if (age > FRESH_CACHE_MS) {
+    if (cached.usedAt - cached.receivedAt > FRESH_CACHE_MS) {
       // Stale-while-revalidate: keep Tab immediate while updating the route's
       // view in the background. Results never cross alias cache partitions.
       this.requestToken(route, pathToken);
     }
-    return filesystemMatchesFromEntries(pathToken, cached.listing.entries);
+    return cached.listing;
   }
 
   requestFilesystemMatches(pathToken: string, onReady?: () => void): void {
@@ -113,23 +118,19 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     const extracted = extractPathToken(state.inputBuffer, state.cursorPos);
     if (!extracted) return;
 
-    const matches = this.getFilesystemMatches(extracted.token);
-    if (matches === null) {
-      this.requestToken(route, extracted.token);
+    const { token } = extracted;
+    const listing = this.readListing(route, token);
+    if (!listing) {
+      this.requestToken(route, token);
       return;
     }
+    // Tab on a bare tilde inserts just "~/". Its listing is already here.
+    if (token === "~") return;
 
-    const directoryMatches = matches.filter(match => match.desc === "dir");
-    if (directoryMatches.length === 1) {
-      // The unique candidate is the overwhelmingly likely next path segment.
-      const child = directoryMatches[0]!.name;
-      // Every response re-observes the prompt, including the response to this
-      // very prefetch. A fresh listing (even an empty one) must end the chain.
-      const cached = this.findCachedListing(route, child);
-      if (!cached || this.now() - cached.receivedAt > FRESH_CACHE_MS) {
-        this.requestToken(route, child);
-      }
-    }
+    const child = uniqueDirectoryMatch(token, listing.entries);
+    // Every response re-observes the prompt, including the response to this
+    // very prefetch. A fresh listing (even an empty one) must end the chain.
+    if (child && !this.readListing(route, child)) this.requestToken(route, child);
   }
 
   handleEvent(
@@ -210,9 +211,10 @@ export class RemotePathCompletionController implements PathCompletionProvider {
     const routeCache = this.cacheByRoute.get(route);
     if (!routeCache) return null;
 
+    const now = this.now();
     let best: CachedListing | null = null;
     for (const [key, cached] of routeCache) {
-      if (this.now() - cached.receivedAt > STALE_CACHE_MS) {
+      if (now - cached.receivedAt > STALE_CACHE_MS) {
         routeCache.delete(key);
         continue;
       }

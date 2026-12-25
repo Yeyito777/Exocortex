@@ -146,6 +146,46 @@ describe("remote prompt path completion", () => {
     expect(requests).toHaveLength(2);
   });
 
+  test("stops looking for a unique directory at the second match, but Tab gets every row", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "~/");
+    controller.observePrompt(state);
+    let reads = 0;
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "", entries: [
+        { name: "beta", type: "dir" },
+        { name: "alpha", type: "dir" },
+        { get name() { reads++; return "zulu"; }, type: "dir" },
+        { name: ".hidden", type: "dir" },
+      ],
+    }]);
+    expect(reads).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(controller.getFilesystemMatches("~/")?.map(m => m.name)).toEqual(["~/alpha/", "~/beta/", "~/zulu/"]);
+
+    prompt(state, "~/.");
+    controller.observePrompt(state);
+    expect(requests[1]?.directory).toBe("~/.hidden/");
+  });
+
+  test("ignores files, hidden directories and unrelated prefixes when following a child", () => {
+    const { state, controller, requests } = setup();
+    prompt(state, "~/");
+    controller.observePrompt(state);
+    response(controller, state, "req-1", [{
+      directory: "~/", prefix: "", entries: [
+        { name: ".hidden", type: "dir" },
+        { name: "project", type: "dir" },
+        { name: "project.txt", type: "file" },
+      ],
+    }]);
+    expect(requests[1]?.directory).toBe("~/project/");
+    response(controller, state, "req-2", [{ directory: "~/project/", prefix: "", entries: [] }]);
+    prompt(state, "~/other");
+    controller.observePrompt(state);
+    expect(requests).toHaveLength(2);
+  });
+
   test("partitions cache and pending completions by SSH alias", () => {
     const { state, controller, requests } = setup();
     prompt(state, "~/W");
