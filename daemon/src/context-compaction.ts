@@ -842,6 +842,9 @@ async function createFaithfulPlaintextSummary(
       totals,
     ));
   }
+  // A single segment already has a complete checkpoint, including any
+  // adaptive split and merge. Re-summarizing it adds a needless failure point.
+  if (summaries.length === 1) return summaries[0];
   const combined = summaries
     .map((summary, index) => `Segment summary ${index + 1}/${summaries.length}:\n${summary}`)
     .join("\n\n");

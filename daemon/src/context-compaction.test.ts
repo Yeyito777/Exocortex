@@ -901,6 +901,27 @@ describe("automatic context compaction state", () => {
     expect(String(result.messages.at(-1)?.content)).toContain("DENSE_LATE");
   });
 
+  test("a single segment already merged after a context rejection needs no further summary", async () => {
+    let completed = 0;
+    const result = await compactContextMessages([{ role: "user", content: "界".repeat(22_000) }], {
+      provider: "anthropic", model: "claude-opus-5-5", contextLimit: 32_000,
+      streamMessageFn: async (_provider, messages) => {
+        // The estimate fits one segment. The provider can only accept half.
+        if (String(messages[0].content).length > 15_000) throw new Error("maximum context length exceeded");
+        completed++;
+        return {
+          text: "checkpoint " + completed, thinking: "", stopReason: "stop", blocks: [], toolCalls: [],
+          inputTokens: 100, outputTokens: 10,
+        };
+      },
+    });
+
+    expect(completed).toBe(3); // left, right, merge
+    expect(String(result.messages.at(-1)?.content)).toContain("checkpoint 3");
+    expect(result.inputTokens).toBe(300);
+    expect(result.outputTokens).toBe(30);
+  });
+
   test("hierarchically compacts oversized multimodal history into durable image references", async () => {
     const png = (width: number, height: number, fill: number) => {
       const bytes = Buffer.alloc(6_000, fill);
