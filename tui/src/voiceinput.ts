@@ -434,23 +434,15 @@ export function createVoiceInputController(
     if (changed) updateSubmittedMessageText();
   }
 
-  function showVoiceError(prefix: string, err: unknown): void {
-    const message = err instanceof Error ? err.message : String(err);
-    if (session.submitted) {
-      failSubmittedTranscription(`${prefix}: ${message}`);
-      return;
-    }
-    pushSystemMessage(state, `✗ ${prefix}: ${message}`, theme.error);
-    scheduleRender();
-  }
-
   async function startVoiceRecording(insertionPos: number): Promise<void> {
     if (session.recorder || session.submitted || state.voiceMessage) return;
 
     try {
       session.recorder = startRecorder();
     } catch (err) {
-      showVoiceError("Voice capture failed", err);
+      const message = err instanceof Error ? err.message : String(err);
+      pushSystemMessage(state, `✗ Voice capture failed: ${message}`, theme.error);
+      scheduleRender();
       return;
     }
 
@@ -616,39 +608,26 @@ export function createVoiceInputController(
       return;
     }
 
-    let clip: RecordedVoiceClip;
+    // While the recorder closes, the job can move between submission and
+    // prompt, or disappear entirely (deletion or an endpoint switch).
+    const jobId = recordingJobId ?? promptJobId;
+    const inSubmission = () => session.submitted?.jobs.some(job => job.id === jobId);
+    const inPrompt = () => state.voicePromptJobs.some(job => job.id === jobId);
+    let clip: RecordedVoiceClip | undefined;
     try {
       clip = await recorder.stop();
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (session.submitted) {
-        failSubmittedTranscription(`Voice capture failed: ${message}`);
-      } else if (promptJobId !== null) {
-        failPromptJob(promptJobId, `Voice capture failed: ${message}`);
-      } else {
-        showVoiceError("Voice capture failed", err);
-      }
-      return;
-    }
-
-    try {
+      if (!inSubmission() && !inPrompt()) return;
       daemon.transcribeAudio(
         clip.bytes.toString("base64"),
         clip.mimeType,
-        (text) => {
-          applyTranscriptionResult(recordingJobId ?? promptJobId, text);
-        },
-        (message) => {
-          failTranscriptionJob(recordingJobId ?? promptJobId, message);
-        },
+        text => applyTranscriptionResult(jobId, text),
+        message => failTranscriptionJob(jobId, message),
       );
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (session.submitted) {
-        showVoiceError("Voice transcription failed", err);
-      } else if (promptJobId !== null) {
-        failPromptJob(promptJobId, `Voice transcription failed: ${message}`);
-      }
+      const reason = err instanceof Error ? err.message : String(err);
+      const message = `Voice ${clip ? "transcription" : "capture"} failed: ${reason}`;
+      if (inSubmission()) failSubmittedTranscription(message);
+      else if (jobId !== null && inPrompt()) failPromptJob(jobId, message);
     }
   }
 

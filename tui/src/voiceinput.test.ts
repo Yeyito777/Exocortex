@@ -788,6 +788,64 @@ describe("voice input controller", () => {
     }
   });
 
+  for (const outcome of ["finished", "failed", "recalled failure"] as const) {
+    test(`a late recorder stop follows the job's current owner (${outcome})`, async () => {
+      const state = createInitialState();
+      state.panelFocus = "chat";
+      state.chatFocus = "prompt";
+      state.vim.mode = "normal";
+      let clock = 0;
+      let uploads = 0;
+      let failures = 0;
+      const capture = Promise.withResolvers<{ bytes: Buffer; mimeType: string }>();
+      const second = Promise.withResolvers<{ bytes: Buffer; mimeType: string }>();
+      let starts = 0;
+      const controller = createVoiceInputController(state, {
+        transcribeAudio() { uploads++; },
+      }, () => {}, {
+        startRecorder: () => ({ stop: () => starts++ === 0 ? capture.promise : second.promise, abort() {} }),
+        now: () => clock,
+        submitPendingTranscription: text => ({
+          message: { role: "user", text, metadata: null },
+          startedAt: clock,
+          convId: state.convId,
+          provider: state.provider,
+          model: state.model,
+          effort: state.effort,
+          fastMode: state.fastMode,
+          folderId: null,
+          wasStreaming: false,
+        }),
+        failPendingTranscription() { failures++; },
+      });
+      const submit = () => {
+        controller.handleKey({ type: "char", char: " ", event: "press" });
+        clock += 600;
+        controller.handleKey({ type: "enter" });
+        expect(state.voiceMessage).not.toBeNull();
+      };
+      try {
+        submit();
+        if (outcome === "recalled failure") {
+          controller.recallSubmittedTranscription(state.voiceMessage!.message);
+          expect(state.voicePromptJobs).toHaveLength(1);
+        } else {
+          controller.cleanup(); // Same controller, new daemon route.
+          if (outcome === "failed") submit();
+        }
+        if (outcome === "finished") capture.resolve({ bytes: Buffer.from([1]), mimeType: "audio/wav" });
+        else capture.reject(new Error("Device busy"));
+        await Promise.resolve();
+        expect(uploads).toBe(0);
+        expect(failures).toBe(0);
+        expect(state.voicePromptJobs).toHaveLength(0);
+        if (outcome === "failed") expect(state.voiceMessage).not.toBeNull();
+      } finally {
+        controller.cleanup();
+      }
+    });
+  }
+
   test("backspace deletes a pending prompt transcription at the cursor", async () => {
     const state = createInitialState();
     state.panelFocus = "chat";
