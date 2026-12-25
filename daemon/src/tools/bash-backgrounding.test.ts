@@ -43,7 +43,7 @@ function mockRunner() {
   const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
   const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
   return {
-    stdin, stdout, requests,
+    stdin, stdout, requests, kill, runner,
     dispose() {
       runner.emit("close", 0, null);
       kill.mockRestore();
@@ -303,6 +303,30 @@ describe("bash explicit backgrounding", () => {
       } finally {
         current.dispose();
         old.dispose();
+      }
+    });
+  }
+
+  for (const trigger of ["timeout", "launcher failure"]) {
+    test.skipIf(isWindows)(`PID reuse prevents an older ${trigger} from signalling the replacement`, async () => {
+      const timers = spyOn(globalThis, "setTimeout");
+      const old = await mockTask("old");
+      const timeout = timers.mock.calls.find(([, ms]) => ms === 3_600_000)?.[0];
+      timers.mockRestore();
+      const current = await mockTask("current");
+      try {
+        if (trigger === "timeout") {
+          (timeout as () => void)();
+          expect(old.requests).toContain("stop");
+          old.finish();
+        } else {
+          old.runner.emit("close", 17, null);
+        }
+        current.finish();
+        expect(current.kill.mock.calls.length).toBe(0);
+      } finally {
+        old.dispose();
+        current.dispose();
       }
     });
   }

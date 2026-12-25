@@ -594,6 +594,11 @@ async function executeBashImpl(
       );
     }
 
+    function killCommandGroup(pid: number): void {
+      // An old timeout or launcher failure must not signal a replacement task.
+      if (!ownTracking || trackedBackgroundProcesses.get(pid) === ownTracking) killProcessGroup(pid);
+    }
+
     function clearRegisteredBackgrounder(): void {
       if (backgrounderCleared) return;
       backgrounderCleared = true;
@@ -669,7 +674,7 @@ async function executeBashImpl(
         // The runner also releases output held open by descendants that left
         // the group, so it exits instead of lingering with them.
         writeRunnerRequest({ type: "stop" });
-        if (commandPid) killProcessGroup(commandPid);
+        if (commandPid) killCommandGroup(commandPid);
         else try { runner.kill(); } catch { /* already exited */ }
         scheduleRunnerFallbackKill();
         if (settled) return;
@@ -835,7 +840,7 @@ async function executeBashImpl(
     runner.on("error", (err) => {
       restoreBackgroundTaskNotifications(intentionalStops);
       processFailure = err.message;
-      if (commandPid) killProcessGroup(commandPid);
+      if (commandPid) killCommandGroup(commandPid);
       if (wasBackgrounded) {
         notifyBackgroundTaskCompletion(null, null);
         setBackgroundTaskTracked(false);
@@ -854,7 +859,7 @@ async function executeBashImpl(
       processFailure ??= timedOut
         ? "command timed out before the isolated runner completed startup"
         : "isolated bash runner exited unexpectedly";
-      if (commandPid) killProcessGroup(commandPid);
+      if (commandPid) killCommandGroup(commandPid);
       if (wasBackgrounded) {
         notifyBackgroundTaskCompletion(null, runnerSignal);
         setBackgroundTaskTracked(false);
@@ -887,7 +892,7 @@ async function executeBashImpl(
       if (bgTimer) clearTimeout(bgTimer);
       clearRegisteredBackgrounder();
       writeRunnerRequest({ type: "stop" });
-      if (commandPid) killProcessGroup(commandPid);
+      if (commandPid) killCommandGroup(commandPid);
       else try { runner.kill(); } catch { /* already exited */ }
       scheduleRunnerFallbackKill();
     }, timerDelayMs(timeoutMs));
