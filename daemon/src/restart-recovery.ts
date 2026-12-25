@@ -64,11 +64,16 @@ const SHUTDOWN_SETTLE_POLL_MS = 10;
  */
 const notReplayedYet = new Set<string>();
 
+// Preflight can finish loading after shutdown begins. That refusal has no
+// active job to abort and no turn finalizer. Leave it for the next daemon.
+function refusedDuringShutdown(outcome: AssistantTurnOutcome): boolean {
+  return !outcome.ok && !outcome.aborted && !outcome.notificationsSettled && !!getDaemonShutdownMode();
+}
+
 function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>): Promise<T> {
   notReplayedYet.add(convId);
   turn.then((outcome) => {
-    // A daemon that is stopping refuses to begin it.
-    if (outcome.ok || outcome.aborted || !getDaemonShutdownMode()) notReplayedYet.delete(convId);
+    if (!refusedDuringShutdown(outcome)) notReplayedYet.delete(convId);
   }, () => { notReplayedYet.delete(convId); });
   return turn;
 }
@@ -343,6 +348,9 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
             },
           ));
       void turn.then((outcome) => {
+        // The running record may still be the only copy of the task prompt.
+        // Settling it as failed would leave an empty conversation to replay.
+        if (refusedDuringShutdown(outcome)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
           log("info", `restart-recovery: subagent replay completed for ${convId}`);

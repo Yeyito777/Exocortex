@@ -45,7 +45,9 @@ import {
   beginPendingSubagentNotification,
   listPendingSubagentNotifications,
   registerSubagentNotificationRuntime,
+  reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest,
+  settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 import { resetConversationActivityForTest } from "./conversation-activity";
 import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
@@ -383,6 +385,60 @@ describe("restart recovery file", () => {
       expect.anything(),
     );
     expect(complete).toHaveBeenCalledWith(childConvId, expect.objectContaining({ ok: true }));
+  });
+
+  test("another restart during subagent admission leaves the task running until a turn can start", async () => {
+    const parent = makeConversation("restarting-parent");
+    const child = makeConversation("restarting-child");
+    const record = beginPendingSubagentNotification({ convId: parent }, child, "original task", 123_456, 1);
+    const server = makeServer();
+    registerSubagentNotificationRuntime(server, {
+      begin: beginPendingSubagentNotification,
+      complete: settlePendingSubagentNotifications,
+      deliverReady: () => {},
+    });
+
+    // The orchestrator refuses a turn that finishes loading after shutdown
+    // begins. No active job, prompt, or restart abort exists in that case.
+    for (let restart = 0; restart < 2; restart++) {
+      orchestrateSendMessage.mockResolvedValueOnce({ ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() });
+      expect(recoverInterruptedStreams(server)).toEqual([child]);
+      beginDaemonShutdown("restart");
+      try {
+        await Promise.resolve();
+        expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([child]);
+        expect(reloadPendingSubagentNotifications()).toEqual([record]);
+      } finally {
+        resetDaemonShutdownModeForTest();
+      }
+    }
+
+    expect(recoverInterruptedStreams(server)).toEqual([child]);
+    await Promise.resolve();
+    expect(orchestrateSendMessage).toHaveBeenCalledTimes(3);
+    expect(orchestrateReplayConversation).not.toHaveBeenCalled();
+    expect(reloadPendingSubagentNotifications()).toEqual([
+      expect.objectContaining({ id: record.id, state: "ready", text: expect.stringContaining("recovered") }),
+    ]);
+  });
+
+  test("a subagent preflight failure outside shutdown still reaches its parent", async () => {
+    const parent = makeConversation("failure-parent");
+    const child = makeConversation("failure-child");
+    beginPendingSubagentNotification({ convId: parent }, child, "task", 123_456, 1);
+    const server = makeServer();
+    registerSubagentNotificationRuntime(server, {
+      begin: beginPendingSubagentNotification,
+      complete: settlePendingSubagentNotifications,
+      deliverReady: () => {},
+    });
+    orchestrateSendMessage.mockResolvedValueOnce({ ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() });
+    expect(recoverInterruptedStreams(server)).toEqual([child]);
+    await Promise.resolve();
+    expect(reloadPendingSubagentNotifications()).toEqual([
+      expect.objectContaining({ state: "ready", text: expect.stringContaining("Subagent failed") }),
+    ]);
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([]);
   });
 
   test("recovers a detached existing-conversation send without projecting subagent activity", async () => {
