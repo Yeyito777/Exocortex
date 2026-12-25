@@ -1,30 +1,11 @@
-import { existsSync, readdirSync, statSync, watch } from "fs";
-import { join } from "path";
+import { watch } from "fs";
+import { externalToolDirectories } from "./external-tools-manifest";
 import { log } from "./log";
 
 export type FsWatcher = ReturnType<typeof watch>;
 
 export function getExternalToolWatchTargets(externalToolsDir: string): string[] {
-  if (!existsSync(externalToolsDir)) return [externalToolsDir];
-
-  const dirs: string[] = [];
-  let entries: string[];
-  try {
-    entries = readdirSync(externalToolsDir);
-  } catch {
-    return [externalToolsDir];
-  }
-
-  for (const entry of entries) {
-    const target = join(externalToolsDir, entry);
-    try {
-      if (!statSync(target).isDirectory()) continue;
-    } catch {
-      continue;
-    }
-    dirs.push(target);
-  }
-
+  const dirs = externalToolDirectories(externalToolsDir);
   dirs.sort((a, b) => a.localeCompare(b));
   return [externalToolsDir, ...dirs];
 }

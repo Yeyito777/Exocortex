@@ -5,7 +5,6 @@ import type { LoadedTool, Manifest } from "./external-tools-types";
 
 function loadManifest(toolDir: string): LoadedTool | null {
   const manifestPath = join(toolDir, "manifest.json");
-  if (!existsSync(manifestPath)) return null;
 
   try {
     const raw = readFileSync(manifestPath, "utf-8");
@@ -59,31 +58,40 @@ function loadManifest(toolDir: string): LoadedTool | null {
       toolDir,
     };
   } catch (err) {
+    // A checkout need not declare a tool.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
     const msg = err instanceof Error ? err.message : String(err);
     log("warn", `external-tools: failed to read ${manifestPath}: ${msg}`);
     return null;
   }
 }
 
-export function scanExternalTools(dir: string): LoadedTool[] {
-  if (!existsSync(dir)) return [];
-
-  const tools: LoadedTool[] = [];
-  let entries: string[];
-
+/** Both reload and watch discovery follow worktree links. Ordinary entries
+ * already carry their type in the directory listing. */
+export function externalToolDirectories(dir: string): string[] {
+  let entries;
   try {
-    entries = readdirSync(dir);
+    entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return [];
   }
 
+  const dirs: string[] = [];
   for (const entry of entries) {
-    const toolDir = join(dir, entry);
-    try {
-      if (!statSync(toolDir).isDirectory()) continue;
-    } catch {
-      continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) dirs.push(path);
+    else if (entry.isSymbolicLink()) {
+      try {
+        if (statSync(path).isDirectory()) dirs.push(path);
+      } catch { /* dangling or unreadable link */ }
     }
+  }
+  return dirs;
+}
+
+export function scanExternalTools(dir: string): LoadedTool[] {
+  const tools: LoadedTool[] = [];
+  for (const toolDir of externalToolDirectories(dir)) {
     const tool = loadManifest(toolDir);
     if (tool) tools.push(tool);
   }
