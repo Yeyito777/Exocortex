@@ -228,15 +228,21 @@ export class ClaudeRelay extends EventEmitter implements SpawnedProcess {
     this.outbox = [];
     const socket = this.socket;
     this.socket = null;
-    // Ending (not destroying) delivers the commits already written.
+    // Discard any remaining replay, even if stdout backpressure paused the
+    // socket. Otherwise the peer can stay blocked writing and never close.
     socket?.removeAllListeners("data");
+    socket?.resume();
+    // Ending (not destroying) delivers the commits already written.
     socket?.end();
     this.finish(0, null);
   }
 
   /** Stop the process and wait (briefly) until it has. */
   async terminate(): Promise<void> {
-    this.kill("SIGTERM");
+    if (!this.kill("SIGTERM")) return;
+    // A stale relay at boot has no SDK reader. Drain its replay so the exit
+    // event behind it can still reach us.
+    this.stdout.resume();
     await Promise.race([this.exited, new Promise(resolve => setTimeout(resolve, TERMINATE_TIMEOUT_MS))]);
   }
 

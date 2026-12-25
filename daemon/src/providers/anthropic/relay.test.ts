@@ -210,7 +210,7 @@ describe("Claude Code relay", () => {
 });
 
 describe("relay disconnects", () => {
-  test("keeps a buffered result and exit when the peer closes with input still in flight", async () => {
+  async function withPausedRelay(run: (relay: ClaudeRelay, peer: Socket) => Promise<void>): Promise<void> {
     const path = join(dir, "closing.sock");
     let peer!: Socket;
     const server = createServer(socket => {
@@ -225,6 +225,15 @@ describe("relay disconnects", () => {
       peer.write(JSON.stringify({ type: "assistant", uuid: "large", text: "x".repeat(128 * 1024) }) + "\n");
       await ready;
       expect(relay.stdout.writableNeedDrain).toBe(true);
+      await run(relay, peer);
+    } finally {
+      peer?.destroy();
+      server.close();
+    }
+  }
+
+  test("keeps a buffered result and exit when the peer closes with input still in flight", async () => {
+    await withPausedRelay(async (relay, peer) => {
       write(relay, { type: "user", content: "y".repeat(1024 * 1024) });
       const last = result("done", "p1");
       peer.end(JSON.stringify(last) + "\n" + relayLine({ event: "exit", code: 23, signal: null }), () => peer.destroy());
@@ -235,10 +244,36 @@ describe("relay disconnects", () => {
       await ended;
       expect(output.received.map(message => message.uuid)).toEqual(["large", "done"]);
       expect(relay.exitCode).toBe(23);
-    } finally {
-      peer?.destroy();
-      server.close();
-    }
+    });
+  });
+
+  test("terminating a stale relay with no reader still receives its exit", async () => {
+    await withPausedRelay(async (relay, peer) => {
+      const request = once(peer, "data");
+      const stopped = relay.terminate();
+      const [data] = await request;
+      expect(data.toString()).toBe(relayLine({ op: "kill", signal: "SIGTERM" }));
+      peer.end(relayLine({ event: "exit", code: null, signal: "SIGTERM" }));
+      await stopped;
+      expect(relay.signalCode).toBe("SIGTERM");
+    });
+  });
+
+  test("detaching during replay lets the peer close and flushes the last commit", async () => {
+    await withPausedRelay(async (relay, peer) => {
+      const closed = once(peer, "close", { signal: AbortSignal.timeout(2_000) });
+      let received = "";
+      peer.setEncoding("utf8");
+      peer.on("data", chunk => { received += chunk; });
+      peer.write(JSON.stringify({ type: "assistant", uuid: "later", text: "z".repeat(1024 * 1024) }) + "\n");
+      write(relay, { type: "user", content: "y".repeat(1024 * 1024) });
+      relay.commit("large", null);
+      relay.detach();
+
+      await closed;
+      expect(received.endsWith(relayLine({ op: "commit", through: "large" }))).toBe(true);
+      expect(relay.exitCode).toBe(0);
+    });
   });
 });
 
