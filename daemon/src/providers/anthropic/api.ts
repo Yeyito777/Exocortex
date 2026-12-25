@@ -259,10 +259,11 @@ function tooLongToReplay(messages: ApiMessage[], model: ModelId): boolean {
 }
 
 function hasTurnProgress(state: ClaudeStreamState): boolean {
-  // A committed tool round empties blocks, and usage may not have arrived.
-  // Streamed deltas and queued input taken into the turn also survive a retry.
-  return state.blocks.length > 0 || state.outputTokens > 0 || state.toolNames.size > 0
-    || !!state.pendingText || !!state.pendingThinking || state.inputUuids.length > 0;
+  // Once message_start reports usage the fork worked. A built-in tool
+  // can run before its full assistant block reaches us. Also guard streams
+  // without usage: a committed tool round clears blocks but keeps toolNames.
+  return state.accounted.requests > 0 || state.outputTokens > 0 || state.toolNames.size > 0
+    || state.blocks.length > 0 || !!state.pendingText || !!state.pendingThinking || state.inputUuids.length > 0;
 }
 
 function logStderr(error: unknown, stderr: string): void {
@@ -591,6 +592,7 @@ async function runStreamMessage(
     if (apiCredit && classifyApiCreditError(error)) throw error;
     try { messages = await options.wholeHistory?.(messages) ?? messages; }
     catch (loadError) {
+      if (signal?.aborted) throw createAbortError();
       log("error", `anthropic: could not load the whole history of ${convId} for a new session: ${loadError instanceof Error ? loadError.message : loadError}`);
       throw error;
     }

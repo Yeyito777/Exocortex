@@ -209,3 +209,31 @@ test("a connection failure is left for network recovery", async () => {
   await expect(resume()).rejects.toThrow("ECONNRESET");
   expect(starts).toHaveLength(1);
 });
+
+test("a resumed model call starting a native tool is past session startup even before the full tool block", async () => {
+  replies = [[
+    { type: "stream_event", event: { type: "message_start", message: { usage: { input_tokens: 10, output_tokens: 1 } } } },
+    { type: "stream_event", event: { type: "content_block_start", content_block: { type: "tool_use", name: "Bash", id: "t" } } },
+    new Error("process exited"),
+  ], ok];
+  await expect(resume()).rejects.toThrow("process exited");
+  expect(starts).toHaveLength(1);
+});
+
+test("a cancelled history load cannot turn an interrupt into a provider error", async () => {
+  const controller = new AbortController();
+  replies = [[failure("No conversation found")], ok];
+  await expect(resume({ signal: controller.signal, wholeHistory: async () => {
+    controller.abort();
+    throw controller.signal.reason;
+  } })).rejects.toMatchObject({ name: "AbortError" });
+  expect(starts).toHaveLength(1);
+});
+
+test("a different workspace starts fresh and never retries as a failed fork", async () => {
+  replies = [[failure("fresh failure")], ok];
+  await expect(resume({ workingDirectory: "/other" })).rejects.toThrow("fresh failure");
+  expect(starts).toHaveLength(1);
+  expect(starts[0].resume).toBeUndefined();
+  expect(JSON.stringify(starts[0].prompts)).toContain("previous answer");
+});
