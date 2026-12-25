@@ -87,3 +87,28 @@ test("a refused recursive delete stays deleted during cold loading and explicit 
   expect((await chats.undoDeleteAsync())?.type).toBe("sidebar_state");
   for (const id of [reading, reloading]) expect((await chats.getAsync(id))?.folderId).toBe(folder.id);
 });
+
+test("a backlogged move of an evicted chat cannot undo a later move", async () => {
+  const id = "wal-move-cold";
+  const a = chats.createFolder("first")!;
+  const b = chats.createFolder("second")!;
+  const original = chats.create(id, "openai", "gpt-6.1-sol", "moving");
+  cache.evictClean();
+  const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.folder_id='" + a.id + "'");
+  const lock = await stopDisk(path);
+  try {
+    chats.moveConversationToFolder(id, a.id);
+    chats.moveConversationToFolder(id, b.id);
+  } finally {
+    lock.release();
+    await chats.allStored();
+    allow();
+  }
+  expect(chats.getCached(id)).toBeUndefined();
+  expect(chats.getSummary(id)?.folderId).toBe(b.id);
+  expect((await chats.getAsync(id))?.folderId).toBe(b.id);
+  // Retain a reference to the old object so collection cannot hide a stale cache lookup.
+  expect(chats.getCached(id)).not.toBe(original);
+  await chats.allStored();
+  expect(persistence.loadConversationIndex().summaries.find(row => row.id === id)?.folderId).toBe(b.id);
+});

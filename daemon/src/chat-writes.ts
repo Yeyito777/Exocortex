@@ -222,6 +222,12 @@ export class LoadedChats {
   get(conv: Conversation): LoadedConversationState | undefined { return this.states.get(conv); }
   byId(id: string): Conversation | undefined { return this.ids.get(id)?.deref(); }
 
+  /** Stop directing sidebar writes to an evicted object even if a caller still holds it.
+   * Keep its weakly held state so a later save through that reference is still checked. */
+  release(conv: Conversation): void {
+    if (this.byId(conv.id) === conv) this.ids.delete(conv.id);
+  }
+
   set(conv: Conversation, state: LoadedConversationState): void {
     this.states.set(conv, state);
     this.ids.set(conv.id, new WeakRef(conv));

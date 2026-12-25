@@ -156,6 +156,10 @@ export function adoptLoadedConversation(result: ConversationLoadResult): boolean
   return store().adoptLoadedConversation(result);
 }
 
+export function releaseLoadedConversation(conv: Conversation): void {
+  sqlite?.releaseLoadedConversation(conv);
+}
+
 export function conversationReadIsCurrent(id: string, revision: string | null): boolean {
   return store().runtimeCacheToken(id) === revision;
 }

@@ -217,8 +217,10 @@ function canEvictCachedConversation(id: string): boolean {
 
 function evictCachedConversation(id: string): boolean {
   const conv = conversations.get(id);
-  if (conv) releaseArchiveWindow(conv.messages);
-  if (!conversations.delete(id)) return false;
+  if (!conv) return false;
+  releaseArchiveWindow(conv.messages);
+  persistence.releaseLoadedConversation(conv);
+  conversations.delete(id);
   renderSnapshotCache.delete(id);
   conversationCacheLru.delete(id);
   conversationCacheTotalFileBytes -= conversationCacheFileBytes.get(id) ?? 0;

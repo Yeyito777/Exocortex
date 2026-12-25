@@ -485,6 +485,8 @@ export class SqliteConversationStore implements ConversationRepository {
   readonly path: string;
   readonly db: Database;
   protected readonly loaded = new LoadedChats();
+  // Memory only. Prototype methods are wrapped as database reads by the writer.
+  readonly releaseLoadedConversation = (conv: Conversation): void => this.loaded.release(conv);
   /** Per conversation, what this connection's last write left (staleReason). */
   private readonly written = new Map<string, WrittenChat>();
   /** While writes share a transaction: what `written` said before it. */
