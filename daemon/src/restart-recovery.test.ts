@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathForTests } from "./app-registry";
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
+import * as usage from "./usage";
 import { flushDiskSync } from "./disk-queue";
 import { takeLiveTurnsLeftByUncleanExit, writeLiveTurns } from "./restart-markers";
 import { prepareRequestedRestartBoot, requestDaemonRestart, resetRequestedRestartForTest, RESTART_MIN_UPTIME_MS } from "./requested-restart";
@@ -82,6 +83,7 @@ function makeConversation(suffix: string): string {
 function makeServer() {
   return {
     broadcast: mock(() => {}),
+    broadcastLegacyTokenStats: mock(() => {}),
     sendToSubscribers: mock(() => {}),
   } as never;
 }
@@ -280,6 +282,34 @@ describe("restart recovery file", () => {
       expect(readInterruptedStreamIds()).toEqual([]);
     } finally {
       clearStreamHandoff(convId);
+    }
+  });
+
+  test("restart in a replay's queued handoff does not replay its completed answer again", async () => {
+    const id = makeConversation("replay-handoff");
+    const refresh = spyOn(usage, "refreshUsage").mockImplementation(() => {});
+    let finish!: (outcome: { ok: boolean }) => void;
+    orchestrateReplayConversation.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    try {
+      expect(recoverInterruptedStreams(makeServer(), [id])).toEqual([id]);
+      const callbacks = (orchestrateReplayConversation.mock.calls[0] as unknown[])[5] as { onComplete(): void };
+      setActiveJob(id, new AbortController(), Date.now());
+      await pushQueuedMessage(id, "follow-up", "next-turn");
+      // The finalizer signals completion while the replay promise still
+      // waits for the queued successor's preflight.
+      beginStreamHandoff(id);
+      clearActiveJob(id);
+      callbacks.onComplete();
+      beginDaemonShutdown("restart");
+      expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([]);
+      expect(readInterruptedStreamIds()).toEqual([]);
+      expect(getQueuedMessages(id).map(entry => entry.text)).toEqual(["follow-up"]);
+    } finally {
+      resetDaemonShutdownModeForTest();
+      clearActiveJob(id);
+      clearStreamHandoff(id);
+      finish?.({ ok: true });
+      refresh.mockRestore();
     }
   });
 

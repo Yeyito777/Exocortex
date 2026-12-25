@@ -201,6 +201,9 @@ function buildRecoveryCallbacks(server: DaemonServer, convId: string) {
       handleUsageHeaders(provider, headers, (usage) => broadcastUsage(provider, usage));
     },
     onComplete: () => {
+      // The replay promise also awaits queued successors. During their
+      // preflight there is no active job, but this replay already finished.
+      notReplayedYet.delete(convId);
       const provider = convStore.getIndexedSummary(convId)?.provider ?? getDefaultProvider().id;
       refreshUsage(provider, (usage) => broadcastUsage(provider, usage));
       broadcastTokenStats();
