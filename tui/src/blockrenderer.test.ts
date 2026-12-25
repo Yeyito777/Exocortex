@@ -118,7 +118,12 @@ describe("rehydrated block render caching", () => {
     const result: Block = { type: "tool_result", toolCallId: "error-cache", toolName: "bash", output: "same output", isError: false };
     const success = paint(result, 80, true);
     result.isError = true;
-    expect(paint(result, 80, true)).not.toBe(success);
+    const failure = paint(result, 80, true);
+    expect(failure).not.toBe(success);
+    expect(stripAnsi(failure.lines[0])).toBe("  ✗ same output");
+    expect(stripAnsi(success.lines[0])).toBe("  ↳ same output");
+    expect(paint({ ...result }, 80, true)).toBe(failure);
+    expect(paint({ ...result, isError: false }, 80, true)).toBe(success);
   });
 });
 

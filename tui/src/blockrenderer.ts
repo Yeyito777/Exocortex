@@ -45,8 +45,8 @@ interface BlockCacheEntry {
   width: number;
   /** Whether a tool call or result is expanded. */
   showToolOutput: boolean;
-  /** Whether this tool_call has a matching errored tool_result. */
-  toolCallErrored: boolean;
+  /** Error styling for a result or its matching call. */
+  toolErrored: boolean;
   /** Theme name used to produce ANSI styling. */
   themeName: string;
   /** Tool style registries used by tool_call rendering. */
@@ -161,7 +161,9 @@ function blockContentKey(block: Block): string {
     case "tool_call":
       return JSON.stringify([block.toolName, block.summary, block.input, block.presentation ?? null]);
     case "tool_result":
-      return `${block.isError === true}:${block.output}`;
+      // The error flag is checked separately. A prefix would duplicate the
+      // entire output when hashing the key, and keep that copy in the cache.
+      return block.output;
   }
 }
 
@@ -464,11 +466,12 @@ export function renderBlockCached(
   const mathKey = mathImages && block.type === "text" ? mathImageCacheKey() : "";
   const chronoView = isChronoCallBlock(block) ? chrono : {};
   const chronoKey = `${chronoView.progress ? formatChronoProgress(chronoView.progress) : ""}|${chronoView.showTarget ? 1 : 0}`;
+  const toolErrored = block.type === "tool_result" ? block.isError : toolCallErrored;
   const oneRow = foldedRow && block.type === "tool_call";
   const own = blockRenderCache.get(block);
   const sameLayout = (entry: BlockCacheEntry): boolean => entry.width === contentWidth
     && entry.showToolOutput === showToolOutput
-    && entry.toolCallErrored === toolCallErrored
+    && entry.toolErrored === toolErrored
     && entry.themeName === theme.name
     && entry.toolRegistryRef === toolRegistry
     && entry.externalToolStylesRef === externalToolStyles
@@ -489,7 +492,7 @@ export function renderBlockCached(
 
   const sourceRefs = blockSourceRefs(block);
   const contentKey = blockContentKey(block);
-  const rehydratedKey = Bun.hash(contentKey, block.type.length);
+  const rehydratedKey = Bun.hash(contentKey, block.type.length * 2 + Number(toolErrored));
   const cached = own ?? rehydratedBlockRenderCache.get(rehydratedKey);
   if (cached && cached.contentKey === contentKey && sameLayout(cached)) {
     blockRenderCache.set(block, { ...cached, sourceRefs });
@@ -509,7 +512,7 @@ export function renderBlockCached(
     sourceRefs,
     width: contentWidth,
     showToolOutput,
-    toolCallErrored,
+    toolErrored,
     themeName: theme.name,
     toolRegistryRef: toolRegistry,
     externalToolStylesRef: externalToolStyles,
