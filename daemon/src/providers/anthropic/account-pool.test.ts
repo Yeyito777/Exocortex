@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { addClaudeAccount, setClaudeAccountsFileForTests } from "./accounts";
+import * as logging from "../../log";
 import { onClaudeAccountsChanged } from "./account-events";
 import {
   beginAccountTurn,
@@ -72,6 +73,38 @@ afterEach(() => {
 });
 
 describe("account pool", () => {
+  test("a cancelled status refresh starts no checks", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    await refreshClaudeAccountStatuses({ signal: controller.signal, force: true });
+    expect(claudeAuthProbeCount()).toBe(0);
+  });
+
+  test("caller cancellation is quiet but independent account check failures still warn", async () => {
+    const logger = spyOn(logging, "log").mockImplementation(() => {});
+    try {
+      const warnings = () => logger.mock.calls.filter(([level, message]) =>
+        level === "warn" && message.includes("checking Claude account")).length;
+      const cancelDuringCheck = async (error?: Error) => {
+        const controller = new AbortController();
+        const check = Promise.withResolvers<ClaudeAuthStatus>();
+        setClaudeAuthProbeForTests(() => check.promise);
+        const pending = refreshClaudeAccountStatuses({ signal: controller.signal, force: true });
+        controller.abort();
+        check.reject(error ?? controller.signal.reason);
+        await pending;
+      };
+      await cancelDuringCheck();
+      await cancelDuringCheck(new DOMException("stopped", "AbortError"));
+      expect(warnings()).toBe(0);
+
+      await cancelDuringCheck(new Error("offline"));
+      expect(warnings()).toBe(1);
+    } finally {
+      logger.mockRestore();
+    }
+  });
+
   test("with one account every turn runs on main without checking anything", async () => {
     expect(await routeClaudeTurn("conv-1", null)).toMatchObject({ account: "main" });
     expect(claudeAuthProbeCount()).toBe(0);

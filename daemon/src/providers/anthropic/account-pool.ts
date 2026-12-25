@@ -344,6 +344,7 @@ export function claudeRoutingView(now = Date.now()): { states: AccountRouteState
 
 /** Check the sign-in of every account whose cached status is stale. */
 export async function refreshClaudeAccountStatuses(options: { signal?: AbortSignal; force?: boolean } = {}): Promise<void> {
+  if (options.signal?.aborted) return;
   const accounts = listClaudeAccounts();
   await Promise.all(accounts.map(async (account) => {
     if (!options.force && freshClaudeAuthStatus(account.id)) return;
@@ -352,6 +353,7 @@ export async function refreshClaudeAccountStatuses(options: { signal?: AbortSign
     try {
       await cachedClaudeAuthStatus(account.id, { signal: options.signal, ...(options.force ? { maxAgeMs: 0 } : {}) });
     } catch (error) {
+      if (options.signal?.aborted && (error === options.signal.reason || (error instanceof Error && error.name === "AbortError"))) return;
       log("warn", `anthropic: checking Claude account "${account.id}" failed: ${error instanceof Error ? error.message : error}`);
     }
   }));
