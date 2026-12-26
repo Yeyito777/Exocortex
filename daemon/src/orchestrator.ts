@@ -260,6 +260,7 @@ interface AssistantTurnOptions {
   subagentMaxDepth?: number | null;
   /** Durable detached-child notification accepted by this user turn. */
   subagentNotificationId?: string;
+  directSendId?: string;
   /** Durable daemon queue identity accepted by this user turn. */
   queueEntryId?: string;
   /** His message replies to this chat id (SendMessageCommand.replyTo); a queue entry's own replyTo wins. */
@@ -290,7 +291,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -823,6 +824,7 @@ async function orchestrateAdmittedAssistantTurn(
       admittedText = prompt.text;
       acceptedUserMessage = createStoredUserMessage(admittedText, conv.model, startedAt, admittedImages, {
         subagentNotificationId: options.subagentNotificationId,
+        directSendId: options.directSendId,
         queueEntryId: options.queueEntryId,
         ...(admittedQueuedAt !== undefined ? { queuedAt: admittedQueuedAt } : {}),
         automation,
@@ -912,6 +914,7 @@ async function orchestrateAdmittedAssistantTurn(
       ...(options.queueEntryId ? { queueId: options.queueEntryId } : {}),
       ...(acceptedUserMessage?.metadata?.queuedAt !== undefined ? { queuedAt: acceptedUserMessage.metadata.queuedAt } : {}),
       ...(automation ? { automation } : {}),
+      ...(options.directSendId ? { directSendId: options.directSendId } : {}),
       ...(acceptedUserMessage?.metadata?.messageId ? { messageId: acceptedUserMessage.metadata.messageId } : {}),
       ...(acceptedUserMessage?.metadata?.replyTo ? { replyTo: acceptedUserMessage.metadata.replyTo } : {}),
     });

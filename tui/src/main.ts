@@ -761,6 +761,16 @@ function onDaemonEvent(event: Event): void {
   // The switched status is the final frame from the old endpoint. Ignore any
   // already-in-flight old-route events until a fresh local socket reconnects.
   if (daemonRouteSwitchPending && event.type !== "ssh_status") return;
+  if (event.type === "pong" && state.daemonLinkDown) {
+    state.daemonLinkDown = false;
+    // Only now do we know whether this socket supports direct send ids.
+    // Previously written sends were already replayed with their original id.
+    flushOfflineSends(state, (...args) => {
+      const [convId, , startedAt] = args;
+      firstTextUX.start(convId, startedAt);
+      return daemon.sendMessage(...args);
+    });
+  }
   // Settle even superseded opens, before filtering their pages. A local
   // cached paint bypasses onDaemonEvent and cannot confirm a remote read.
   if ((event.type === "conversation_loaded" || event.type === "error") && event.convId && event.reqId) {
@@ -1765,7 +1775,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   const replyTo = options.replyTo ?? (options.echoMessage ? undefined : takeReplyTarget(state));
   noteOwnerSend(state, state.convId);
   // The link is down: the bubble shows pending, with no Working row, and goes once it is back.
-  const heldForLink = !daemon.connected && !!state.convId && !options.echoMessage
+  const heldForLink = (!daemon.connected || state.daemonLinkDown) && !!state.convId && !options.echoMessage
     && pendingEditMessageUnwind?.convId !== state.convId;
   let echo: UserMessage;
   if (options.echoMessage) {
@@ -1816,8 +1826,8 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
       deferredEditResend = { convId: state.convId, message: echo, startedAt };
     } else {
       firstTextUX.start(state.convId, startedAt);
-      daemon.sendMessage(state.convId, messageText, startedAt, images, replyTo?.id);
-      trackDirectSend(state, state.convId, echo);
+      const directSendId = daemon.sendMessage(state.convId, messageText, startedAt, images, replyTo?.id);
+      trackDirectSend(state, state.convId, echo, directSendId);
     }
   }
 
@@ -1836,8 +1846,8 @@ function flushDeferredEditResend(): void {
     if (!state.pendingAI) state.pendingAI = createPendingAI(startedAt, message.metadata?.model ?? state.model);
     firstTextUX.start(convId, startedAt);
   }
-  daemon.sendMessage(convId, message.text, startedAt, message.images, message.metadata?.replyTo?.id);
-  trackDirectSend(state, convId, message);
+  const directSendId = daemon.sendMessage(convId, message.text, startedAt, message.images, message.metadata?.replyTo?.id);
+  trackDirectSend(state, convId, message, directSendId);
 }
 
 /** The edit's unwind failed: its canonical history returns, the message goes back to the prompt. */
@@ -1948,8 +1958,8 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
         removePendingVoiceEcho(submission);
         state.messages.push(submission.message);
         state.pendingAI = createPendingAI(submission.startedAt, submission.model);
-        daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
-        trackDirectSend(state, submission.convId, submission.message);
+        const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
+        trackDirectSend(state, submission.convId, submission.message, directSendId);
       } else {
         const queueId = submission.queuedMessage.id ?? randomUUID();
         submission.queuedMessage.id = queueId;
@@ -1981,8 +1991,8 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
     if (visible) {
       state.pendingAI = createPendingAI(submission.startedAt, submission.model);
     }
-    daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
-    if (visible) trackDirectSend(state, submission.convId, submission.message);
+    const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
+    if (visible) trackDirectSend(state, submission.convId, submission.message, directSendId);
     scheduleRender();
     return;
   }
@@ -2071,6 +2081,8 @@ function confirmSelectedEditMessage(): void {
   const er = confirmEditMessage(state);
   if (er.action === "stale_queue") {
     pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
+  } else if (er.action === "stale_message") {
+    pushSystemMessage(state, "That message changed or is still sending. Your draft is unchanged.", theme.warning);
   } else if (er.action === "edit_queued") {
     removeQueuedMessageByReference(state, er.queuedMessage);
     if (er.queuedMessage.id) {
@@ -2581,13 +2593,6 @@ async function reconnectToDaemon(): Promise<void> {
     failedReconnectAttempts = 0;
     clearReconnectTimer();
     restoreDaemonSessionAfterReconnect(conversationWillReload, bootstrapAlreadyRequested);
-    state.daemonLinkDown = false;
-    // What he sent while the link was down goes now, its time starting now.
-    flushOfflineSends(state, (...args) => {
-      const [convId, , startedAt] = args;
-      firstTextUX.start(convId, startedAt);
-      daemon.sendMessage(...args);
-    });
     // The adopted probe already has the remote ping bootstrap in flight. Release
     // it only after restoreDaemonSessionAfterReconnect lifts route-switch event
     // suppression; otherwise tools_available is dropped and historical tool calls

@@ -187,10 +187,27 @@ export function editMessageItemIndexAtMouse(
 
 // ── Confirm / cancel ──────────────────────────────────────────────
 
+function userRowIndex(state: RenderState, userMessageIndex: number): number {
+  let userIndex = state.historyStartUserIndex;
+  return state.messages.findIndex(message => message.role === "user" && userIndex++ === userMessageIndex);
+}
+
+/** A refresh can replace a row without changing the selected prompt. */
+function samePrompt(original: UserMessage, current: UserMessage): boolean {
+  if (original === current) return true;
+  if (original.unwindFingerprint && current.unwindFingerprint) return original.unwindFingerprint === current.unwindFingerprint;
+  const prior = original.metadata, next = current.metadata;
+  if (!prior || !next || prior.startedAt !== next.startedAt) return false;
+  if (prior.directSendId) return prior.directSendId === next.directSendId;
+  if (prior.queueEntryId) return prior.queueEntryId === next.queueEntryId;
+  return !!prior.messageId && prior.messageId === next.messageId;
+}
+
 export type EditConfirmResult =
   | { action: "edit_sent"; text: string; userMessageIndex: number; expectedStartedAt?: number; targetFingerprint?: string }
   | { action: "edit_queued"; text: string; queuedMessage: NonNullable<EditMessageItem["queuedMessage"]> }
   | { action: "stale_queue" }
+  | { action: "stale_message" }
   | { action: "cancel" };
 
 /**
@@ -220,6 +237,18 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     return { action: "stale_queue" };
   }
 
+  // A peer prompt can take the slot of an optimistic send while Ctrl+W
+  // stays open. Never cut at that slot on the strength of its clock alone.
+  let target: UserMessage | undefined;
+  if (!item.isQueued) {
+    const row = state.messages[userRowIndex(state, item.userMessageIndex)];
+    if (row?.role !== "user" || !item.sourceMessage || !samePrompt(item.sourceMessage, row)
+        || row.contextCheckpoint?.editable === false || state.unconfirmedSends.some(send => send.message === row)) {
+      return { action: "stale_message" };
+    }
+    target = row;
+  }
+
   const text = item.text;
 
   // Place text in prompt. The replaced draft stays one undo step away; commit
@@ -238,12 +267,12 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     return { action: "edit_queued", text, queuedMessage: queued };
   }
 
-  if (item.message?.contextCheckpoint) {
-    state.contextTokens = item.message.contextCheckpoint.contextTokens;
+  if (target?.contextCheckpoint) {
+    state.contextTokens = target.contextCheckpoint.contextTokens;
   }
 
   const expectedStartedAt = item.message?.metadata?.startedAt;
-  const targetFingerprint = item.sourceMessage?.unwindFingerprint ?? item.message?.unwindFingerprint;
+  const targetFingerprint = target?.unwindFingerprint ?? item.sourceMessage?.unwindFingerprint;
   return {
     action: "edit_sent",
     text: item.text,
@@ -265,21 +294,7 @@ export function applyOptimisticEditMessageUnwind(
   state: RenderState,
   userMessageIndex: number,
 ): boolean {
-  let visibleUserIndex = state.historyStartUserIndex;
-  let spliceAt = -1;
-
-  for (let i = 0; i < state.messages.length; i++) {
-    if (state.messages[i]?.role !== "user") continue;
-    if (visibleUserIndex === userMessageIndex) {
-      spliceAt = i;
-      break;
-    }
-    visibleUserIndex += 1;
-  }
-
-  // This can only happen for a stale modal or a local-only voice placeholder.
-  // In either case, leave the current projection alone and let the daemon's
-  // canonical response decide what should be displayed.
+  const spliceAt = userRowIndex(state, userMessageIndex);
   if (spliceAt === -1) return false;
 
   const retainedHistoryEntries = state.messages

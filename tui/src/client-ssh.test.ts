@@ -261,6 +261,42 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test.each([false, true])("the adopted SSH pong releases offline sends with the negotiated ID support (%s)", async supported => {
+    const first = respondingProbe();
+    const retry = new FakeProcess();
+    let attempts = 0;
+    let released = 0;
+    const client = new DaemonClient(event => {
+      if (event.type === "pong") {
+        released++;
+        if (released === 2) client.sendMessage("chat", "held", 1234);
+      }
+    }, "/tmp/local.sock", false, { spawnSshProcess: () => ++attempts === 1 ? first : retry });
+    try {
+      client.ssh("connect", "test");
+      await waitFor(() => client.remoteAlias === "test");
+      (await client.connect()).releaseBootstrapEvents?.();
+      expect(released).toBe(1);
+      first.emit("close", 255, null);
+      const connecting = client.connect();
+      await waitFor(() => !!probePing(retry));
+      const pong = { type: "pong", reqId: probePing(retry)!.reqId, ...(supported ? { directSendIds: true } : {}) };
+      retry.stdout.write(JSON.stringify(pong) + "\n");
+      const connected = await connecting;
+      expect(retry.input).not.toContain("send_message");
+      connected.releaseBootstrapEvents?.();
+      connected.releaseBootstrapEvents?.();
+      expect(released).toBe(2);
+      const requests = retry.input.trim().split("\n").map(line => JSON.parse(line));
+      const sends = requests.filter(command => command.type === "send_message");
+      expect(sends).toHaveLength(1);
+      expect(!!sends[0].directSendId).toBe(supported);
+      expect(requests.filter(command => command.type === "ping")).toHaveLength(1);
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("reconnect waits for the daemon pong before replay and preserves bootstrap events", async () => {
     const first = respondingProbe();
     const retry = new FakeProcess();

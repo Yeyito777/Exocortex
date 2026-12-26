@@ -513,13 +513,44 @@ describe("confirming an edit replaces the draft", () => {
     state.vim.mode = "insert";
     state.undo.insertEntry = { buffer: "", cursor: 0 };
     state.pendingImages = [draftImage];
-    state.editMessagePrompt = {
-      items: items.map((item, index) => ({ userMessageIndex: index, isQueued: false, ...item })),
-      selection: 0,
-      scrollOffset: 0,
-    };
+    state.messages = items.map(item => ({ role: "user", metadata: null, ...item }));
+    openEditMessageModal(state);
     return state;
   }
+
+  test.each(["unconfirmed", "replaced", "gone", "locked"])("leaves the draft alone if the selected prompt is %s", cause => {
+    const state = editing([]);
+    const local: UserMessage = { role: "user", text: "selected", metadata: {
+      startedAt: 2, endedAt: 2, model: "gpt-5.5", tokens: 0, directSendId: "local",
+    } };
+    state.messages = [local];
+    openEditMessageModal(state);
+    if (cause === "unconfirmed") {
+      state.unconfirmedSends.push({ convId: "c", startedAt: 2, message: local, sentAt: 2 });
+    } else if (cause === "replaced") {
+      state.messages = [{ ...local, metadata: { ...local.metadata!, directSendId: "phone" } }];
+    } else if (cause === "locked") {
+      state.messages = [{ ...local, contextCheckpoint: { contextTokens: 6, editable: false } }];
+    } else state.messages = [];
+    expect(confirmEditMessage(state).action).toBe("stale_message");
+    expect(state.inputBuffer).toBe("my draft");
+    expect(state.pendingImages).toEqual([draftImage]);
+  });
+
+  test("edits the same live prompt after a backfill and uses its refreshed fingerprint", () => {
+    const state = editing([]);
+    state.historyStartUserIndex = 1;
+    const local: UserMessage = { role: "user", text: "local", metadata: {
+      startedAt: 2, endedAt: 2, model: "gpt-5.5", tokens: 0, messageId: "same",
+    } };
+    state.messages = [local];
+    openEditMessageModal(state);
+    state.historyStartUserIndex = 0;
+    state.messages = [{ role: "user", text: "older", metadata: null }, { ...local, unwindFingerprint: "current" }];
+    expect(confirmEditMessage(state)).toEqual({
+      action: "edit_sent", text: "local", userMessageIndex: 1, expectedStartedAt: 2, targetFingerprint: "current",
+    });
+  });
 
   test("drops the draft's images when the edited message has none", () => {
     const state = editing([{ text: "old msg" }]);

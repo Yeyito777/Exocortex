@@ -1407,7 +1407,7 @@ describe("sending while a turn runs", () => {
     // Back: it goes now, and its turn starts now.
     const sent: Array<{ text: string; startedAt: number }> = [];
     const now = Date.now();
-    expect(flushOfflineSends(state, (_convId, text, startedAt) => sent.push({ text, startedAt }), now)).toBe(1);
+    expect(flushOfflineSends(state, (_convId, text, startedAt) => { sent.push({ text, startedAt }); }, now)).toBe(1);
     expect(sent).toEqual([{ text: "sent while the link is down", startedAt: now }]);
     expect(state.pendingAI?.metadata?.startedAt).toBe(now);
     chat = rows(state);

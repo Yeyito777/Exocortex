@@ -15,7 +15,7 @@ import { syncChosenProvider } from "../providerselection";
 import type { Event } from "../protocol";
 import { isLegacyAgentMessage, isModelNotice, type ImageAttachment, type MessageMetadata } from "../messages";
 import { removeLocalQueueEntry } from "../queue";
-import { confirmDirectSend, keepUnconfirmedSendsLast } from "../sendecho";
+import { confirmDirectSend, isOfflineSend, keepUnconfirmedSendsLast } from "../sendecho";
 import { formatStreamRetryNotice, pushInlineSystemNotice, shouldReconcileInlineSystemNoticeOnStop } from "./notices";
 import { commitPendingAISegment, hydratePendingAIFromSnapshot, markPendingAILive, subtractPartialCommittedBlocks } from "./pending-ai";
 import { fallbackProvider } from "./provider";
@@ -240,6 +240,7 @@ export function handleMessageComplete(event: Extract<Event, { type: "message_com
     if (event.billing) state.pendingAI.metadata!.billing = event.billing;
     if (event.ownerReply !== undefined) state.pendingAI.metadata!.ownerReply = event.ownerReply;
     state.messages.push(state.pendingAI);
+    keepUnconfirmedSendsLast(state, event.convId);
     clearPendingAI(state);
   }
 }
@@ -278,6 +279,7 @@ export function handleStreamingStopped(event: Extract<Event, { type: "streaming_
       if (state.pendingAI.blocks.length > 0) {
         state.pendingAI.metadata!.endedAt ??= Date.now();
         state.messages.push(state.pendingAI);
+        keepUnconfirmedSendsLast(state, event.convId);
       }
     }
   }
@@ -373,7 +375,7 @@ function imagesWithLocalBytes(state: RenderState, event: Extract<Event, { type: 
 }
 
 export function handleUserMessage(event: Extract<Event, { type: "user_message" }>, state: RenderState): void {
-  if (!event.queueId) confirmDirectSend(state, event.convId, event.startedAt);
+  if (!event.queueId) confirmDirectSend(state, event.convId, event.startedAt, event.directSendId);
   // Queue delivery and an unrelated history refresh (for example external call
   // startup persisting its status) can cross on the socket. If the canonical
   // snapshot wins that race, the later live event describes a user turn that is
@@ -383,6 +385,10 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
     event.queueId
       ? message.metadata?.queueEntryId === event.queueId
       : typeof event.startedAt === "number" && message.metadata?.startedAt === event.startedAt
+        && !message.metadata.queueEntryId && message.metadata.directSendId === event.directSendId && !isOfflineSend(state, message)
+        // Phone and terminal clocks can agree to the millisecond. An optimistic
+        // row has no id yet, but two different confirmed ids mean two prompts.
+        && (!message.metadata.messageId || !event.messageId || message.metadata.messageId === event.messageId)
   ));
   if (canonical) {
     // His optimistic copy learns its chat id, so a reaction finds it before history reloads.
@@ -407,6 +413,7 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
   const metadata = typeof event.startedAt === "number"
     ? createMessageMetadata(event.startedAt, state.model, { endedAt: event.startedAt })
     : null;
+  if (metadata && event.directSendId) metadata.directSendId = event.directSendId;
   if (metadata && event.queueId) metadata.queueEntryId = event.queueId;
   if (metadata && event.queuedAt !== undefined) metadata.queuedAt = event.queuedAt;
   if (metadata && event.automation) metadata.automation = { ...event.automation };
@@ -419,8 +426,10 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
     metadata,
   });
 
-  // Remove matching local shadow — the daemon already injected it.
-  removeLocalQueueEntry(state, event.convId, event.text, event.queueId);
+  // A current daemon names a delivered queue entry. A direct chat message
+  // with the same text can belong to a different client. Only legacy echoes
+  // with neither id need the text fallback.
+  if (event.queueId || (!event.messageId && !event.directSendId)) removeLocalQueueEntry(state, event.convId, event.text, event.queueId);
   keepUnconfirmedSendsLast(state, event.convId);
 
   // Incoming turns (including background completions) are not navigation.

@@ -5,7 +5,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type User
 import type { DisplayEntry, Event } from "./protocol";
 import { cancelQueuePrompt, confirmQueueMessage, openQueuePrompt } from "./queue";
 import { turnRequestId } from "./request-ids";
-import { UNCONFIRMED_SEND_TTL_MS, noteResentDirectSends, restoreUnconfirmedSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, restoreUnconfirmedSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
 import { createInitialState, isStreaming, type RenderState } from "./state";
 
 const CONV = "conv-send";
@@ -39,7 +39,7 @@ function send(state: RenderState, text: string, startedAt: number, images?: Imag
   const echo: UserMessage = { role: "user", text, images, metadata: createMessageMetadata(startedAt, MODEL, { endedAt: startedAt }) };
   state.messages.push(echo);
   state.pendingAI = createPendingAI(startedAt, MODEL);
-  trackDirectSend(state, CONV, echo, Date.now());
+  trackDirectSend(state, CONV, echo);
   return echo;
 }
 
@@ -71,6 +71,62 @@ describe("optimistic direct sends", () => {
     expect(state.messages.at(-1)).toBe(echo);
     expect(state.pendingAI?.metadata?.startedAt).toBe(1_000);
     expect(isStreaming(state)).toBe(true);
+  });
+
+  test.each(["echo", "reload"])("a peer %s before the reconnect pong cannot accept an unsent prompt", kind => {
+    const state = openState(), daemon = fakeDaemon();
+    const local: UserMessage = { role: "user", text: "held", metadata: createMessageMetadata(1000, MODEL) };
+    state.messages.push(local);
+    holdOfflineSend(state, CONV, local);
+    if (kind === "echo") {
+      handleEvent({ type: "user_message", convId: CONV, text: "phone", startedAt: 1000, messageId: "phone" }, state, daemon);
+    } else {
+      handleEvent(historyUpdated([{ type: "user", text: "phone", metadata: { ...createMessageMetadata(1000, MODEL), messageId: "phone" } }]), state, daemon);
+    }
+    expect(flushOfflineSends(state, () => "deferred-id")).toBe(1);
+    expect(userTexts(state)).toEqual(["phone", "held"]);
+    expect(local.metadata?.directSendId).toBe("deferred-id");
+  });
+
+  test("a phone turn at the same time cannot confirm or erase a refused terminal send", () => {
+    const state = openState(), daemon = fakeDaemon();
+    const local = send(state, "terminal", 1000);
+    local.metadata!.directSendId = "terminal-id";
+    handleEvent({ type: "user_message", convId: CONV, text: "phone", startedAt: 1000, messageId: "phone" }, state, daemon);
+    expect(userTexts(state)).toEqual(["phone", "terminal"]);
+    expect(state.unconfirmedSends).toHaveLength(1);
+    handleEvent(historyUpdated([{ type: "user", text: "phone", metadata: { ...createMessageMetadata(1000, MODEL), messageId: "phone" } }]), state, daemon);
+    expect(userTexts(state)).toEqual(["phone", "terminal"]);
+    handleEvent({ type: "error", convId: CONV, reqId: turnRequestId(1000, 1), message: "Already streaming" }, state, daemon);
+    expect(daemon.queued.map(q => q.text)).toEqual(["terminal"]);
+    expect(userTexts(state)).toEqual(["phone"]);
+  });
+
+  test.each(["complete", "stop"])("a phone reply stays ahead of a waiting local prompt on %s", kind => {
+    const state = openState(), daemon = fakeDaemon();
+    const local = send(state, "terminal", 1000);
+    local.metadata!.directSendId = "waiting";
+    handleEvent({ type: "user_message", convId: CONV, text: "phone", startedAt: 1000, messageId: "phone" }, state, daemon);
+    const blocks = [{ type: "text" as const, text: "answer to phone" }];
+    if (kind === "complete") {
+      handleEvent({ type: "message_complete", convId: CONV, blocks, endedAt: 1100, tokens: 4 }, state, daemon);
+    } else {
+      handleEvent({ type: "streaming_stopped", convId: CONV, persistedBlocks: blocks }, state, daemon);
+    }
+    expect(state.messages.at(-1)).toBe(local);
+    expect(state.messages.at(-2)?.role).toBe("assistant");
+  });
+
+  test("an exactly matching admission takes over its optimistic row only once", () => {
+    const state = openState(), daemon = fakeDaemon();
+    const local = send(state, "again", 1000);
+    local.metadata!.directSendId = "local";
+    const echo = { type: "user_message", convId: CONV, text: "again", startedAt: 1000, messageId: "first", directSendId: "peer" } as const;
+    handleEvent(echo, state, daemon);
+    expect(state.unconfirmedSends).toHaveLength(1);
+    handleEvent({ ...echo, messageId: "next", directSendId: "local" }, state, daemon);
+    expect(state.unconfirmedSends).toHaveLength(0);
+    expect(state.messages.filter(m => m.role === "user").map(m => m.metadata?.messageId)).toEqual(["first", "next"]);
   });
 
   test("the daemon's echo confirms the send without a duplicate", () => {

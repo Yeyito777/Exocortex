@@ -549,8 +549,8 @@ export function handleEvent(
         // A call-status/history refresh can race a locally echoed direct send.
         // If pagination preserves that optimistic row while the incoming window
         // already contains its canonical replacement, keep the rightmost
-        // (canonical) copy by the client-originated stable timestamp. Queue turns
-        // use their stronger daemon identity when available.
+        // (canonical) copy. An older optimistic row only knows its timestamp.
+        // Two confirmed chat messages can have the same time on different clients.
         const seenUserIds = new Set<string>();
         const dedupedReversed: typeof state.messages = [];
         for (let index = state.messages.length - 1; index >= 0; index--) {
@@ -559,11 +559,12 @@ export function handleEvent(
             dedupedReversed.push(message);
             continue;
           }
-          const stableId = message.metadata.queueEntryId
-            ? `queue:${message.metadata.queueEntryId}`
-            : `started:${message.metadata.startedAt}`;
+          const { queueEntryId, startedAt, messageId, directSendId } = message.metadata;
+          const key = queueEntryId ? `queue:${queueEntryId}` : `started:${startedAt}`;
+          const stableId = directSendId ?? (!queueEntryId && messageId ? `${key}:${messageId}` : key);
           if (seenUserIds.has(stableId)) continue;
           seenUserIds.add(stableId);
+          if (!directSendId && stableId !== key) seenUserIds.add(key);
           dedupedReversed.push(message);
         }
         state.messages = dedupedReversed.reverse();

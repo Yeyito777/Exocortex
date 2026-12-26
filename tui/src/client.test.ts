@@ -714,6 +714,30 @@ describe("DaemonClient commands", () => {
     });
   });
 
+  test("a competing stream cannot settle a send with a negotiated identity", () => {
+    const client = new DaemonClient(() => {});
+    const internal = client as any;
+    const commands: any[] = [];
+    const socket = () => ({ write: (line: string) => commands.push(JSON.parse(line)) });
+    internal.socket = socket();
+    internal._connected = true;
+    const receive = (event: object) => internal.onData(JSON.stringify(event) + "\n");
+    receive({ type: "pong", directSendIds: true });
+    const id = client.sendMessage("c", "hi", 42);
+    expect(id).toBeTruthy();
+    expect(commands.at(-1).directSendId).toBe(id);
+    receive({ type: "user_message", convId: "c", startedAt: 42, text: "hi" });
+    receive({ type: "streaming_started", convId: "c", startedAt: 42, model: "gpt-5.5" });
+    expect(client.hasUnresolvedSend("c", 42)).toBe(true);
+    receive({ type: "user_message", convId: "c", startedAt: 42, text: "hi", directSendId: id });
+    expect(client.hasUnresolvedSend("c", 42)).toBe(false);
+    internal.socket = socket();
+    client.sendMessage("c", "legacy", 43);
+    expect(commands.at(-1)).not.toHaveProperty("directSendId");
+    receive({ type: "streaming_started", convId: "c", startedAt: 43, model: "gpt-5.5" });
+    expect(client.hasUnresolvedSend("c", 43)).toBe(false);
+  });
+
   test("can include a time limit when setting a goal", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;

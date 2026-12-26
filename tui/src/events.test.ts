@@ -1120,6 +1120,23 @@ describe("paged conversation history events", () => {
     expect(state.messages[1]?.metadata?.tokens).toBe(9);
   });
 
+  test("a refresh distinguishes simultaneous phone and terminal messages from an optimistic copy", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const metadata = { startedAt: 2, endedAt: 2, model: "gpt-5.5", tokens: 0 };
+    state.messages = [{ role: "user", text: "first", metadata }];
+    handleEvent({
+      type: "history_updated", convId: "conv-1",
+      entries: [
+        { type: "user", text: "first", metadata: { ...metadata, messageId: "term1" } },
+        { type: "user", text: "second", metadata: { ...metadata, messageId: "phone" } },
+      ],
+      historyStartIndex: 1, historyStartUserIndex: 0, historyTotalEntries: 3, hasOlderHistory: true,
+      contextTokens: 10, toolOutputsIncluded: false,
+    }, state, daemon);
+    expect(state.messages.map(m => m.metadata?.messageId)).toEqual(["term1", "phone"]);
+  });
+
   test("drops invalid ranges and resets scroll after a destructive canonical rewrite", () => {
     const state = createInitialState();
     state.convId = "conv-1";
@@ -2061,6 +2078,40 @@ describe("streaming assistant metadata", () => {
     }, state, daemon);
 
     expect(state.messages).toHaveLength(1);
+  });
+
+  test("a phone prompt with the terminal timestamp keeps its own row, even on a repeated echo", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const first = { type: "user_message", convId: "conv-1", text: "again", startedAt: 2, messageId: "term1" } as const;
+    const second = { ...first, messageId: "phone" };
+    for (const event of [first, second, first, second]) handleEvent(event, state, daemon);
+    expect(state.messages.map(m => m.metadata?.messageId)).toEqual(["term1", "phone"]);
+  });
+
+  test("a phone prompt leaves a separate queued copy of the same text until its delivery", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const phone = { type: "user_message", convId: "conv-1", text: "again", startedAt: 2, messageId: "phone" } as const;
+    handleEvent({ ...phone, text: "first", messageId: "term1" }, state, daemon);
+    handleEvent({
+      type: "queue_updated",
+      messages: [{ id: "q1", convId: "conv-1", text: "again", source: "daemon", timing: "next-turn", createdAt: 2 }],
+    }, state, daemon);
+    handleEvent(phone, state, daemon);
+    expect(state.queuedMessages.map(m => m.id)).toEqual(["q1"]);
+    handleEvent({ ...phone, queueId: "q1", messageId: "term2" }, state, daemon);
+    expect(state.queuedMessages).toEqual([]);
+    expect(state.messages.map(m => m.metadata?.messageId)).toEqual(["term1", "phone", "term2"]);
+  });
+
+  test("a direct prompt cannot match a queued prompt from the same millisecond", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const direct = { type: "user_message", convId: "conv-1", text: "two", startedAt: 2 } as const;
+    handleEvent({ ...direct, text: "one", queueId: "queued" }, state, daemon);
+    handleEvent(direct, state, daemon);
+    expect(state.messages.map(m => m.role === "user" && m.text)).toEqual(["one", "two"]);
   });
 
   test("keeps direct repeated text with different client timestamps", () => {

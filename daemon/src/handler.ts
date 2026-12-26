@@ -2265,6 +2265,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const pagesUnderWay = new WeakMap<ConnectedClient, Set<Promise<void>>>();
   /** Latest command looking up each entry, including a retry that arrived during the first lookup. */
   const joiningQueue = new Map<string, Promise<void>>();
+  const directId = (cmd: Extract<Command, { type: "send_message" }>) =>
+    cmd.acceptAck && !cmd.awaitResult && !cmd.detached && typeof cmd.directSendId === "string" && cmd.directSendId
+      ? cmd.directSendId : undefined;
   /** How to read whether this command's prompt is stored already; null when that needs no reading or doesn't matter. */
   const storedLookup = (cmd: Command, queueId: string): (() => Promise<boolean>) | null => {
     if (cmd.type === "queue_message") {
@@ -2273,9 +2276,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     if (cmd.type === "send_message") {
       const { convId, startedAt } = cmd;
+      const directSendId = directId(cmd);
       return (cmd.acceptAck === true || (cmd.awaitResult === true && isAppConversation(convId)))
-          && Number.isFinite(startedAt) && directSendStored(convId, startedAt) === undefined
-        ? () => convStore.askOffThread("hasMessageMetadata", convId, { startedAt }, { since: startedAt }) : null;
+          && Number.isFinite(startedAt) && directSendStored(convId, startedAt, directSendId) === undefined
+        ? () => convStore.askOffThread("hasMessageMetadata", convId, directSendId ? { startedAt, directSendId } : { startedAt }, { since: startedAt }) : null;
     }
     if (cmd.type === "replay_conversation") {
       const task = listPendingSubagentNotifications({ childConvId: cmd.convId, state: "running" })[0];
@@ -2440,7 +2444,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "pong", reqId: cmd.reqId, updateStatus: await getDaemonUpdateStatus() });
           break;
         }
-        server.sendTo(client, { type: "pong", reqId: cmd.reqId });
+        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
         // Read before taking the sidebar snapshot so no changes can interleave
@@ -3562,18 +3566,27 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // The CLI waits for this reply itself; the parent gets no report too.
         const policy = automation ? { subagentMaxDepth: null, automation, replyAwaited: true } : { subagentMaxDepth: null };
         const startedAt = cmd.startedAt;
+        const directSendId = directId(cmd);
         const run = (onUserMessageCommitted?: () => void) => {
           const turn = orchestrateSendMessage(
             server, client, cmd.reqId, cmd.convId, cmd.text, startedAt,
             callbacks,
             cmd.images,
-            { ...policy, onUserMessageCommitted: () => { noteDirectSendStored(cmd.convId, startedAt); onUserMessageCommitted?.(); }, ...(chatReplyId(cmd.replyTo) ? { replyTo: chatReplyId(cmd.replyTo) } : {}) },
+            {
+              ...policy, directSendId,
+              onUserMessageCommitted: () => {
+                noteDirectSendStored(cmd.convId, startedAt, directSendId);
+                onUserMessageCommitted?.();
+              },
+              ...(chatReplyId(cmd.replyTo) ? { replyTo: chatReplyId(cmd.replyTo) } : {}),
+            },
           );
           maybeStartAutoTitleGeneration(cmd.convId);
           return turn;
         };
         const outcome = cmd.acceptAck === true && !awaited
-          ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt }, directSendStored(cmd.convId, startedAt) ?? storedBefore, run)
+          ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt, directSendId },
+              directSendStored(cmd.convId, startedAt, directSendId) ?? storedBefore, run)
           : run();
         try {
           const settled = await outcome;

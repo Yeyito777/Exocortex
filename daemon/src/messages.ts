@@ -999,6 +999,7 @@ export function createStoredUserMessage(
   images?: ImageAttachment[],
   options: {
     subagentNotificationId?: string;
+    directSendId?: string;
     queueEntryId?: string;
     /** When its queue entry was made (QueuedMessageInfo.createdAt): when he sent it, if it waited. */
     queuedAt?: number;
@@ -1014,6 +1015,7 @@ export function createStoredUserMessage(
   if (options.messageId) metadata.messageId = options.messageId;
   if (options.replyTo) metadata.replyTo = { ...options.replyTo };
   if (options.subagentNotificationId) metadata.subagentNotificationId = options.subagentNotificationId;
+  if (options.directSendId) metadata.directSendId = options.directSendId;
   if (options.queueEntryId) metadata.queueEntryId = options.queueEntryId;
   if (options.queuedAt !== undefined) metadata.queuedAt = options.queuedAt;
   if (options.automation) metadata.automation = { ...options.automation };

@@ -123,6 +123,24 @@ test("at the start, how far the subagents had come is read in the workers", asyn
   convStore.clearStreamHandoff(working);
 });
 
+test("a replay after restart matches its direct send, never another client at the same time", async () => {
+  const message = createStoredUserMessage("one", "gpt-6.1-sol", LONG_AGO, undefined, { directSendId: "first" });
+  const convId = cold(message);
+  convStore.beginStreamHandoff(convId);
+  try {
+    const command = { type: "send_message", convId, text: "one", startedAt: LONG_AGO, acceptAck: true } as const;
+    await handle(client, { ...command, reqId: "replay", directSendId: "first" });
+    await handle(client, { ...command, reqId: "distinct", directSendId: "second" });
+    expect(events.filter(e => e.type === "ack" || e.type === "error").map(e => [e.type, e.reqId])).toEqual([
+      ["ack", "replay"], ["error", "distinct"],
+    ]);
+    expect(events.find(e => e.reqId === "distinct")?.message).toBe("Already streaming");
+    for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+  } finally {
+    convStore.clearStreamHandoff(convId);
+  }
+});
+
 test("a direct send sent again after a restart is acknowledged, not run again, and those behind it wait for that", async () => {
   const id = cold(prompt("sent once", LONG_AGO), prompt("later", LONG_AGO + 1));
   // A readiness poll left over from an earlier test can start "behind"

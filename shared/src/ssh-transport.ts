@@ -139,6 +139,8 @@ export interface SshProbeOptions {
    * their answers precede the pong and are kept in bufferedStdout.
    */
   preamble?: object[];
+  /** Keep the correlated bootstrap reply in wire order for a client that negotiates capabilities on it. */
+  retainPong?: boolean;
 }
 
 /**
@@ -195,6 +197,7 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
         try {
           const event = JSON.parse(line);
           if (event?.type === "pong" && event.reqId === reqId) {
+            if (options.retainPong) retained.push(raw);
             finish();
             return;
           }

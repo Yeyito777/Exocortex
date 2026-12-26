@@ -137,6 +137,7 @@ export function isUserMessageDispatchCommand(command: Command): boolean {
 
 interface FakeDaemon {
   commands: Command[];
+  holdPong(): void;
   broadcast(event: Event): void;
   dropConnections(): void;
   close(): Promise<void>;
@@ -144,6 +145,7 @@ interface FakeDaemon {
 
 async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
   const commands: Command[] = [];
+  let holdPong = false;
   const conversations = new Map<string, ConversationSummary>();
   const sockets = new Set<Socket>();
   const writeEvent = (socket: Socket, event: Event) => {
@@ -171,7 +173,7 @@ async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
         if (!line) continue;
         const command = JSON.parse(line) as Command;
         commands.push(command);
-        if (command.type === "ping") {
+        if (command.type === "ping" && !holdPong) {
           writeEvent(socket, { type: "pong", reqId: command.reqId });
           bootstrap(socket);
         } else if (command.type === "load_conversation") {
@@ -194,6 +196,7 @@ async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
 
   return {
     commands,
+    holdPong() { holdPong = true; },
     broadcast(event: Event): void {
       if (event.type === "conversation_created") {
         conversations.set(event.convId, {

@@ -3,8 +3,8 @@
  *
  * A prompt the TUI wrote can be lost with its connection: a daemon restart or a
  * dropped /ssh link between the write and the daemon's answer. The TUI keeps
- * such a send until it is answered and sends it again, with the same reqId and
- * startedAt, after reconnecting. Here a repeat is answered, never run twice:
+ * each unanswered prompt and replays its identity on reconnect. Older clients
+ * supply only the start time. Here a repeat is answered, never run twice:
  * - its prompt is in the transcript already: ack;
  * - the first copy is still being admitted: the repeat gets that copy's verdict;
  * - otherwise it is a new send.
@@ -20,29 +20,30 @@ interface DirectSend {
   reqId?: string;
   convId: string;
   startedAt: number;
+  directSendId?: string;
 }
 
 /** null: admitted; otherwise the refusal. */
 type Admission = Promise<string | null>;
 
-/** Sends being admitted or run, by conversation and startedAt. */
+/** Sends being admitted or run, by conversation, clock and optional client id. */
 const admissions = new Map<string, Admission>();
 
 function admissionKey(send: DirectSend): string {
-  return `${send.convId}\n${send.startedAt}`;
+  return `${send.convId}\n${send.startedAt}\n${send.directSendId ?? ""}`;
 }
 
 /** Direct sends whose prompt this daemon stored. */
 const stored = new Set<string>();
 
 /** For every direct send, once its prompt is in the transcript. */
-export function noteDirectSendStored(convId: string, startedAt: number): void {
-  stored.add(admissionKey({ convId, startedAt }));
+export function noteDirectSendStored(convId: string, startedAt: number, directSendId?: string): void {
+  stored.add(admissionKey({ convId, startedAt, directSendId }));
 }
 
 /** Whether this send's prompt is in the transcript. Undefined: an earlier daemon may have stored it, only the transcript knows. */
-export function directSendStored(convId: string, startedAt: number): boolean | undefined {
-  if (stored.has(admissionKey({ convId, startedAt }))) return true;
+export function directSendStored(convId: string, startedAt: number, directSendId?: string): boolean | undefined {
+  if (stored.has(admissionKey({ convId, startedAt, directSendId }))) return true;
   return convStore.madeSinceStart(startedAt) ? false : undefined;
 }
 

@@ -12,9 +12,8 @@
  *   any other rejection puts the text back in the prompt.
  *
  * The daemon confirms an accepted send with an ack carrying its turn request
- * id, a user_message echo carrying its startedAt, or (after waking a Chrono
- * sleep) a history snapshot that contains it, and rejects one with an error
- * carrying its turn request id.
+ * id, an echo carrying its direct send id (on older daemons, its startedAt),
+ * or a history snapshot containing it. Errors carry the turn request id.
  *
  * A send can be lost with its connection (a daemon restart, a dropped /ssh
  * link). It stays tracked across the reconnect: the client sends it again
@@ -62,11 +61,12 @@ export function noteOwnerSend(state: RenderState, convId: string | null): void {
   if (convId) clearFailedSends(state, convId);
 }
 
-export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, now = Date.now()): void {
+export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, directSendId?: string): void {
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.startedAt !== startedAt);
-  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now });
+  if (directSendId && message.metadata) message.metadata.directSendId = directSendId;
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now() });
 }
 
 /** A send made while the link is down: shown at once, pending, and sent once it is back. */
@@ -89,7 +89,7 @@ export function isOfflineSend(state: Pick<RenderState, "unconfirmedSends">, mess
  */
 export function flushOfflineSends(
   state: RenderState,
-  sendMessage: (convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string) => void,
+  sendMessage: (convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string) => string | void,
   now = Date.now(),
 ): number {
   const held = state.unconfirmedSends.filter(send => send.offline === true);
@@ -103,7 +103,8 @@ export function flushOfflineSends(
     if (send.convId === state.convId && !state.pendingAI) {
       state.pendingAI = createPendingAI(startedAt, send.message.metadata.model ?? state.model);
     }
-    sendMessage(send.convId, send.message.text, startedAt, send.message.images, send.message.metadata?.replyTo?.id);
+    const id = sendMessage(send.convId, send.message.text, startedAt, send.message.images, send.message.metadata?.replyTo?.id);
+    if (id) send.message.metadata.directSendId = id;
   });
   return held.length;
 }
@@ -111,13 +112,16 @@ export function flushOfflineSends(
 /** The daemon acked the send `reqId` named. */
 export function confirmDirectSendRequest(state: RenderState, convId: string | undefined, reqId: string | undefined): void {
   const startedAt = turnRequestStartedAt(reqId);
-  if (convId && startedAt !== null) confirmDirectSend(state, convId, startedAt);
+  if (convId && startedAt !== null) {
+    state.unconfirmedSends = state.unconfirmedSends.filter(send => !(send.convId === convId && send.startedAt === startedAt));
+  }
 }
 
-/** The daemon echoed (accepted) the send that started at `startedAt`. */
-export function confirmDirectSend(state: RenderState, convId: string, startedAt: number | undefined): void {
+/** A peer's echo at the same time is not an answer to our send. */
+export function confirmDirectSend(state: RenderState, convId: string, startedAt: number | undefined, directSendId?: string): void {
   if (typeof startedAt !== "number" || state.unconfirmedSends.length === 0) return;
-  state.unconfirmedSends = state.unconfirmedSends.filter(send => !(send.convId === convId && send.startedAt === startedAt));
+  state.unconfirmedSends = state.unconfirmedSends.filter(send =>
+    send.offline || send.convId !== convId || send.startedAt !== startedAt || send.message.metadata?.directSendId !== directSendId);
 }
 
 /**
@@ -182,9 +186,9 @@ export function restoreUnconfirmedSends(
   daemon?: Pick<DaemonActions, "hasUnresolvedSend">,
 ): boolean {
   if (state.unconfirmedSends.length === 0) return false;
-  const canonicalStarts = new Set<number>();
+  const canonicalStarts = new Set<number | string>();
   for (const message of state.messages) {
-    if (message.role === "user" && typeof message.metadata?.startedAt === "number") canonicalStarts.add(message.metadata.startedAt);
+    if (message.role === "user" && typeof message.metadata?.startedAt === "number") canonicalStarts.add(message.metadata.directSendId ?? message.metadata.startedAt);
   }
   let restored: UnconfirmedSend | null = null;
   state.unconfirmedSends = state.unconfirmedSends.filter((send) => {
@@ -193,7 +197,7 @@ export function restoreUnconfirmedSends(
     if (!send.offline && now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS
         && !daemon?.hasUnresolvedSend?.(send.convId, send.startedAt)) return false;
     if (send.convId !== convId) return true;
-    if (canonicalStarts.has(send.startedAt) && !state.messages.includes(send.message)) return false;
+    if (!send.offline && canonicalStarts.has(send.message.metadata?.directSendId ?? send.startedAt) && !state.messages.includes(send.message)) return false;
     if (!state.messages.includes(send.message)) state.messages.push(send.message);
     if (send.offline !== true) restored = send;
     return true;
@@ -218,7 +222,7 @@ export function takeRejectedDirectSend(state: RenderState, reqId: string | undef
   const index = state.messages.indexOf(send.message);
   if (index !== -1) state.messages.splice(index, 1);
   // A turn the daemon started meanwhile may have taken over pendingAI.
-  if (state.pendingAI?.metadata?.startedAt === startedAt && state.pendingAI.blocks.length === 0) clearPendingAI(state);
+  if (state.pendingAI?.metadata?.startedAt === startedAt && !state.pendingAI.metadata.streamTurnId && state.pendingAI.blocks.length === 0) clearPendingAI(state);
   return send;
 }
 

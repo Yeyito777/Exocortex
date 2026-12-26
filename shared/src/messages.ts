@@ -840,6 +840,8 @@ export interface MessageMetadata {
   kind?: string;
   /** Durable id used to deduplicate an accepted subagent completion notification. */
   subagentNotificationId?: string;
+  /** Id for matching a direct send across reconnects, even when another client used the same clock. */
+  directSendId?: string;
   /** Durable id used to deduplicate a user message accepted from the persistent queue. */
   queueEntryId?: string;
   /**

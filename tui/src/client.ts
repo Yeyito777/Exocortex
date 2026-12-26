@@ -148,6 +148,9 @@ export class DaemonClient {
   // `socket` is kept as the transport field name because most client logic only
   // needs write/end/destroy. It is either a Unix socket or an SSH process facade.
   private socket: ClientTransport | null = null;
+  // Negotiate per transport. A send first written to an older daemon must
+  // still match its timestamp-only record if replayed after an upgrade.
+  private readonly directSendPeers = new WeakSet<ClientTransport>();
   private activeSshConnection: ActiveSshConnection | null = null;
   private buffer = "";
   /** Socket and SSH reads split UTF-8 characters at arbitrary byte offsets. */
@@ -449,6 +452,7 @@ export class DaemonClient {
       spawnProcess: this.spawnSshProcess,
       timeoutMs: this.sshProbeTimeoutMs,
       preamble: this.probePreamble(alias),
+      retainPong: true,
       fallback: primary => this.sshProbeFallback?.(alias, primary) ?? null,
     });
     // Keep even an unauthenticated attempt cancellable by disconnect/route
@@ -759,8 +763,10 @@ export class DaemonClient {
     return false;
   }
 
-  sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): void {
-    this.send({ type: "send_message", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
+  sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): string | undefined {
+    const directSendId = this.socket && this.directSendPeers.has(this.socket) ? crypto.randomUUID() : undefined;
+    this.send({ type: "send_message", ...(directSendId ? { directSendId } : {}), reqId: turnRequestId(startedAt, ++this.nextReqId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
+    return directSendId;
   }
 
   replayConversation(convId: string, startedAt: number): void {
@@ -939,6 +945,7 @@ export class DaemonClient {
       spawnProcess: this.spawnSshProcess,
       timeoutMs: this.sshProbeTimeoutMs,
       preamble: this.probePreamble(alias),
+      retainPong: true,
       fallback: primary => this.sshProbeFallback?.(alias, primary) ?? null,
     });
     this.cancelSshProbe = probe.cancel;
@@ -1796,7 +1803,8 @@ export class DaemonClient {
     // Daemons without acceptAck answer an admitted prompt with these alone.
     if ((event.type === "user_message" && !event.queueId) || event.type === "streaming_started") {
       for (const [reqId, { command }] of this.unresolvedSendCommands) {
-        if (command.type === "send_message" && command.convId === event.convId && command.startedAt === event.startedAt) {
+        if (command.type === "send_message" && command.convId === event.convId && command.startedAt === event.startedAt
+            && (!command.directSendId || (event.type === "user_message" && command.directSendId === event.directSendId))) {
           this.unresolvedSendCommands.delete(reqId);
         }
       }
@@ -1831,6 +1839,7 @@ export class DaemonClient {
           this.handleClientExec(parsed);
           continue;
         }
+        if (parsed.type === "pong" && parsed.directSendIds && this.socket) this.directSendPeers.add(this.socket);
         if (parsed.type === "pong" && parsed.reqId?.startsWith("update_")) {
           const status = parsed.updateStatus;
           this.updateRequests.get(parsed.reqId)?.(

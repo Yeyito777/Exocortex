@@ -244,10 +244,12 @@ export interface SendMessageCommand {
   own?: boolean;
   /**
    * Answer with `ack` (this reqId) once the prompt is in the transcript, and
-   * take a repeat of this startedAt as the same prompt: a client that lost the
-   * connection before its ack sends it again, and it runs once.
+   * deduplicate replays by startedAt and directSendId where supplied. A
+   * client that lost the connection before its ack sends the same pair again.
    */
   acceptAck?: boolean;
+  /** With acceptAck, repeated sends keep this id. Only after a pong advertising directSendIds. */
+  directSendId?: string;
 }
 
 export interface ReplayConversationCommand {
@@ -1897,6 +1899,8 @@ export interface StoreChangesReloadedEvent {
 
 export interface PongEvent {
   type: "pong";
+  /** Supports distinguishing direct sends from clients with equal clocks. */
+  directSendIds?: true;
   reqId?: string;
   /** Omitted by older daemons; clients must treat that as unknown, not current. */
   updateStatus?: UpdateStatus;
@@ -2725,6 +2729,8 @@ export interface SidebarStatePatchedEvent {
 
 export interface UserMessageEvent {
   type: "user_message";
+  /** On an admitted direct send, its originating client's id. */
+  directSendId?: string;
   convId: string;
   /** Monotonic daemon event sequence when emitted inside an active stream (diagnostics). */
   streamSeq?: number;
