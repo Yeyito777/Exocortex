@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { Socket } from "node:net";
 import { OpenAIWebSocketConnection } from "./websocket";
@@ -110,6 +110,21 @@ describe("OpenAIWebSocketConnection", () => {
     await expect(socket.nextMessage(100)).resolves.toEqual({ type: "text", text: "hello" });
   });
 
+  test("drains split and coalesced text without pinning the last packet while idle", async () => {
+    const raw = new FakeSocket();
+    const socket = new OpenAIWebSocketConnection(raw as unknown as Socket);
+    const text = "🌊".repeat(16_384);
+    const final = serverFrame(0x1, Buffer.from(text));
+    const batch = Buffer.concat([serverFrame(0x1, Buffer.from("first")), final]);
+
+    raw.emit("data", batch.subarray(0, -1));
+    await expect(socket.nextMessage(100)).resolves.toEqual({ type: "text", text: "first" });
+    raw.emit("data", batch.subarray(-1));
+    await expect(socket.nextMessage(100)).resolves.toEqual({ type: "text", text });
+    // Checking length alone misses empty views retaining the whole backing store.
+    expect(socket["buffer"].buffer.byteLength).toBe(0);
+  });
+
   test("answers ping frames even while the application is idle", () => {
     const raw = new FakeSocket();
     new OpenAIWebSocketConnection(raw as unknown as Socket);
@@ -141,6 +156,14 @@ describe("OpenAIWebSocketConnection", () => {
     const raw = new StalledWriteSocket();
     const socket = new OpenAIWebSocketConnection(raw as unknown as Socket);
 
-    await expect(socket.sendText("hello", undefined, 5)).rejects.toThrow("No websocket write completion for 0.005s");
+    jest.useFakeTimers();
+    try {
+      const write = socket.sendText("hello", undefined, 5);
+      jest.advanceTimersByTime(5);
+      await expect(write).rejects.toThrow("No websocket write completion for 0.005s");
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

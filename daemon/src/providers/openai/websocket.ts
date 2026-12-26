@@ -30,6 +30,7 @@ export type OpenAIWebSocketMessage =
   | { type: "binary"; data: Buffer }
   | { type: "close"; code?: number; reason?: string };
 
+const EMPTY_BUFFER = Buffer.alloc(0);
 const CONNECT_TIMEOUT_MS = 30_000;
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -242,8 +243,8 @@ export class OpenAIWebSocketConnection {
   private terminalError: Error | null = null;
   private closeQueued = false;
 
-  constructor(private readonly socket: Socket, leftover: Buffer = Buffer.alloc(0)) {
-    this.buffer = leftover;
+  constructor(private readonly socket: Socket, leftover: Buffer = EMPTY_BUFFER) {
+    this.buffer = leftover.length ? leftover : EMPTY_BUFFER;
     this.socket.on("data", this.onData);
     this.socket.once("error", this.onError);
     this.socket.once("close", this.onClose);
@@ -356,7 +357,8 @@ export class OpenAIWebSocketConnection {
   }
 
   private readonly onData = (chunk: Buffer): void => {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
+    if (this.closed) return;
+    this.buffer = this.buffer.length ? Buffer.concat([this.buffer, chunk]) : chunk;
     this.processBuffer();
   };
 
@@ -411,7 +413,8 @@ export class OpenAIWebSocketConnection {
     while (true) {
       const frame = decodeFrame(this.buffer);
       if (!frame) return null;
-      this.buffer = this.buffer.subarray(frame.consumed);
+      // A zero-length subarray would keep the entire last response alive while parked.
+      this.buffer = frame.consumed === this.buffer.length ? EMPTY_BUFFER : this.buffer.subarray(frame.consumed);
 
       switch (frame.opcode) {
         case 0x0: {
@@ -510,7 +513,10 @@ function decodeFrame(buffer: Buffer): { fin: boolean; opcode: number; payload: B
   if (masked) offset += 4;
   if (buffer.length < offset + length) return null;
 
-  const payload = Buffer.from(buffer.subarray(offset, offset + length));
+  // Complete text is decoded synchronously. Keep owned bytes for masking,
+  // retained fragments and queued binary messages.
+  const bytes = buffer.subarray(offset, offset + length);
+  const payload = fin && opcode === 0x1 && !masked ? bytes : Buffer.from(bytes);
   if (masked) {
     const mask = buffer.subarray(maskOffset, maskOffset + 4);
     for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i % 4];
