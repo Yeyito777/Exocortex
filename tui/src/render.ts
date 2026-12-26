@@ -1049,8 +1049,9 @@ function renderMessageArea(
   hlLast: number,
   searchQuery: string | null,
   lineAnchors: BuildMessageLinesResult["lineAnchors"] = [],
-): void {
+): RenderState["layout"]["historyViewportRows"] {
   const { chatCol, bgLine } = ctx;
+  const screenRows: RenderState["layout"]["historyViewportRows"] = [];
 
   /** The selected plain-text columns [start, end] of canonical line `lineIdx`, or null. */
   const selectedCols = (lineIdx: number): { start: number; end: number } | null => {
@@ -1078,7 +1079,20 @@ function renderMessageArea(
     const viewportRow = viewportRows[i];
     if (viewportRow) {
       const { line, lineIndex: lineIdx, startCol, displayPrefixWidth } = viewportRow;
+      // Build the hit map while painting so the plain line is measured once.
       const plain = stripAnsi(line);
+      const sourceEnd = startCol + plain.length - displayPrefixWidth;
+      screenRows.push({
+        lineIndex: lineIdx,
+        startCol,
+        displayPrefixWidth,
+        endCol: sourceEnd,
+        ...(viewportRow.userText ? { userText: viewportRow.userText } : {}),
+      });
+      if (!historyFocused && !searchQuery) {
+        appendRowWrite(ctx, row, chatCol, bgLine(line));
+        continue;
+      }
       const searchRanges = searchQuery ? findSearchMatches(plain, searchQuery) : [];
       let rendered = line;
       const math = inVisual ? mathImageSpan(lineAnchors[lineIdx], lineIdx) : null;
@@ -1136,7 +1150,6 @@ function renderMessageArea(
         rendered = renderLineWithSearch(rendered, searchRanges);
       }
 
-      const sourceEnd = startCol + plain.length - displayPrefixWidth;
       // Blank canonical lines use a virtual cursor at the end of their padding.
       // Include that otherwise-exclusive endpoint so renderLineWithCursor can
       // append the visible cursor cell, while keeping reflow boundaries exclusive.
@@ -1164,8 +1177,11 @@ function renderMessageArea(
           : applyLineBg(rendered, theme.historyLineBg)
         : bgLine(rendered);
       appendRowWrite(ctx, row, chatCol, finalLine);
+    } else {
+      screenRows.push(null);
     }
   }
+  return screenRows;
 }
 
 /** The history rows and columns of the display-math image on line `lineIndex`, if any. */
@@ -1743,18 +1759,6 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   if (state.historyHasOlder && viewStart === 0 && totalLines > 0 && viewportRows.length < messageAreaHeight) {
     viewportRows = bottomAlignedViewportRows(allLines, lineAnchors, viewportRows, messageAreaHeight, panelFlowHeight, column ? historyWidth : chatW, chatW);
   }
-  state.layout.historyViewportRows = Array.from(
-    { length: messageAreaHeight },
-    (_, index) => viewportRows[index]
-      ? {
-        lineIndex: viewportRows[index].lineIndex,
-        startCol: viewportRows[index].startCol,
-        displayPrefixWidth: viewportRows[index].displayPrefixWidth,
-        endCol: viewportRows[index].startCol + stripAnsi(viewportRows[index].line).length - viewportRows[index].displayPrefixWidth,
-        ...(viewportRows[index].userText ? { userText: viewportRows[index].userText } : {}),
-      }
-      : null,
-  );
 
   // Compute visual selection range if in visual mode
   const inVisual = historyFocused
@@ -1783,7 +1787,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // renderer paints the matches; do not also highlight the background chat.
   const searchQuery = state.chatFocus === "btw" ? null : getActiveSearchQuery(state);
 
-  renderMessageArea(
+  state.layout.historyViewportRows = renderMessageArea(
     ctx, allLines, viewportRows,
     messageAreaStart, messageAreaHeight,
     historyFocused, inVisual, state.vim.mode,
