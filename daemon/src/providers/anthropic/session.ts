@@ -555,7 +555,7 @@ interface Turn {
   input: TurnInput | null;
   /** Frames that arrive while taken input is committed, in order. */
   backlog: SdkRecord[] | null;
-  /** Runtime exit behind a result waiting for an input save. */
+  /** Runtime exit behind frames waiting for an input save. */
   exit?: { error: unknown };
   /** The result that ended the turn, once it has. */
   through?: string;
@@ -971,12 +971,21 @@ export class ClaudeCodeSession {
   }
 
   private runtimeExited(error: unknown): void {
-    // A result we already read gets the same chance to finish the turn as
-    // one delivered immediately. Without a result, no save can finish it.
-    if (!this.turn?.backlog?.some(message => message.type === "result")) return this.fail(error);
-    this.turn.exit = { error };
-    // Process buffered outcomes, but no fresh input or retry can reach this process.
-    this.turn.input?.end();
+    const turn = this.turn;
+    if (turn) {
+      // No fresh input or retry can reach this process. Still apply received
+      // frames in order, including any other inputs Claude Code took in.
+      turn.input?.end();
+      if (turn.backlog?.length) {
+        turn.exit = { error };
+        return;
+      }
+      // No more starts can arrive. Untaken entries stay queued. A started
+      // entry still needs its own result, regardless of when its save finished.
+      turn.input = null;
+      this.complete(turn);
+    }
+    this.fail(error);
   }
 
   private fail(error: unknown): void {
@@ -1266,13 +1275,7 @@ export class ClaudeCodeSession {
     turn.backlog = null;
     for (const message of backlog) this.route(message);
     // Another started frame can have opened a new backlog for the same turn.
-    if (turn.exit && !turn.backlog) {
-      // No more starts can arrive. Untaken entries stay in the queue for the
-      // next process. A started entry still needs its own result to finish.
-      turn.input = null;
-      this.complete(turn);
-      this.fail(turn.exit.error);
-    }
+    if (turn.exit && !turn.backlog) this.runtimeExited(turn.exit.error);
   }
 
   private requestWake(): void {

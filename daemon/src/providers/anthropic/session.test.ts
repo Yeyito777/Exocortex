@@ -1302,7 +1302,28 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(session.isClosed).toBe(true);
   });
 
-  test.each([true, false])("EOF waits for a second input save and requires its answer (answered=%s)", async answeredSecond => {
+  test.each(["restored", "retried", "fresh", "started"] as const)("EOF after the save only waits for started follow-ups (%s)", async phase => {
+    const next = { id: "q2", text: "then publish" };
+    const { session, runtime, queue, uuid, uuids } = await detachWithQueue("queued", undefined, phase === "fresh" ? [] : [next]);
+    if (phase === "fresh") queue.set(...queue.pending(), next);
+    const events: string[] = [];
+    const state = createClaudeStreamState(takingCallbacks(events), "/work");
+    const answer = session.run(state, null, undefined, undefined, [], queue).then(done => done.text, () => "failed");
+    runtime().emit(lifecycle(uuid, "started"));
+    if (phase === "retried") runtime().emit(lifecycle(uuids[1], "cancelled"));
+    runtime().emit(text("a2", "Done."), answered("p1", uuid));
+    if (phase === "started") runtime().emit(lifecycle(uuids[1], "started"));
+    await runtime().flush();
+    queue.set(...(phase === "started" ? [] : [next]));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    runtime().close();
+    expect(await answer).toBe(phase === "started" ? "failed" : "Done.");
+    expect(events.filter(event => event.startsWith("input:"))).toHaveLength(phase === "started" ? 2 : 1);
+    expect(sentInput(runtime())).toHaveLength(phase === "fresh" || phase === "retried" ? 1 : 0);
+    expect(session.isClosed).toBe(true);
+  });
+
+  test.each(["both", "first", "neither"] as const)("EOF waits for both input saves and requires the final answer (answered=%s)", async answeredInputs => {
     const { session, runtime, queue, uuid } = await detachWithQueue();
     queue.set({ id: "q1", text: "and test it" }, { id: "q2", text: "then publish" });
     const first = Promise.withResolvers<ApiMessage[]>();
@@ -1319,15 +1340,16 @@ describe("Claude Code processes outliving the daemon", () => {
     runtime().emit(lifecycle(uuid, "started"));
     for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
     const next = String(sentInput(runtime())[0].uuid);
-    runtime().emit(text("a1", "Built."), answered("p1", uuid), lifecycle(next, "started"));
-    if (answeredSecond) runtime().emit(init, text("a2", "Done."), result(next));
+    if (answeredInputs !== "neither") runtime().emit(text("a1", "Built."), answered("p1", uuid));
+    runtime().emit(lifecycle(next, "started"));
+    if (answeredInputs === "both") runtime().emit(init, text("a2", "Done."), result(next));
     await runtime().flush();
     runtime().close();
     await new Promise<void>(resolve => setImmediate(resolve));
     first.resolve([{ role: "user", content: "and test it" }]);
     await new Promise<void>(resolve => setImmediate(resolve));
     second.resolve([{ role: "user", content: "then publish" }]);
-    expect(await answer).toBe(answeredSecond ? "Done." : "failed");
+    expect(await answer).toBe(answeredInputs === "both" ? "Done." : "failed");
     expect(taken).toEqual(["q1", "q2"]);
     expect(session.isClosed).toBe(true);
   });
