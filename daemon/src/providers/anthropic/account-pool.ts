@@ -711,8 +711,12 @@ export function getCombinedUsage(now = Date.now()): UsageData | null {
   return credits ? { ...usage, apiCredits: credits } : usage;
 }
 
+// A provider clear can replace the organization behind an account id during lookup.
+let webResetGeneration = 0;
+
 /** Refresh stale statuses and idle usage of every account, then return the combined usage. */
 export async function refreshCombinedUsage(options: { checkSingleAccount?: boolean } = {}): Promise<UsageData | null> {
+  const generation = webResetGeneration;
   // The Accounts screen needs sign-in details even when routing does not.
   if (options.checkSingleAccount || multipleClaudeAccounts()) await refreshClaudeAccountStatuses();
   // Which credit keys exist decides whether the bar shows credits; after a restart nothing else checks before a turn.
@@ -733,7 +737,7 @@ export async function refreshCombinedUsage(options: { checkSingleAccount?: boole
       const status = lastClaudeAuthStatus(state.id) ?? (webResetsDue(state.id) ? await cachedClaudeAuthStatus(state.id).catch(() => null) : null);
       return { id: state.id, org: status?.orgId, ownResets: getAccountUsage(state.id)?.resetCredits != null };
     }));
-    if (await refreshWebResets(accounts)) emitClaudeAccountsChanged();
+    if (generation === webResetGeneration && await refreshWebResets(accounts)) emitClaudeAccountsChanged();
   }
   return getCombinedUsage();
 }
@@ -759,6 +763,7 @@ export function handleUsageHeaders(headers: Headers, onUpdate: (usage: UsageData
 }
 
 export function clearUsage(): void {
+  webResetGeneration++;
   clearAccountUsage();
   clearWebResets();
 }

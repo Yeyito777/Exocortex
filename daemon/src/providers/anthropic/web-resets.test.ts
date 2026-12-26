@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -9,7 +9,8 @@ import { clearProviderAuth, saveProviderAuth } from "../../store";
 import { addClaudeAccount, setClaudeAccountsFileForTests } from "./accounts";
 import { claudeAccountsInfo, clearUsage as clearProviderUsage, getCombinedUsage, refreshCombinedUsage, setAssignmentsFileForTests } from "./account-pool";
 import { onClaudeAccountsChanged } from "./account-events";
-import { cachedClaudeAuthStatus, setClaudeAuthProbeForTests } from "./auth-cache";
+import * as auth from "./auth";
+import { cachedClaudeAuthStatus, invalidateClaudeAuthStatus, setClaudeAuthProbeForTests } from "./auth-cache";
 import { applyPlanRateLimits, clearUsage } from "./usage";
 import type { ClaudeAuthStatus } from "./types";
 import {
@@ -348,6 +349,40 @@ describe("in the account pool", () => {
   });
 
   const report = { five_hour: null, seven_day: { utilization: 49, resets_at: "2026-11-14T08:00:00Z" }, cedar_ember: null };
+
+  test("a provider clear during the organization lookup stops the old poll before it starts", async () => {
+    const configured = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
+    try {
+      enable();
+      const started = Promise.withResolvers<void>();
+      const previous = Promise.withResolvers<ClaudeAuthStatus>();
+      let checks = 0;
+      setClaudeAuthProbeForTests(async () => {
+        if (++checks > 1) return SIGNED_IN(MAX2_ORG);
+        started.resolve();
+        return previous.promise;
+      });
+      replies.set(MAX2_ORG, json({ cedar_ember: { grants: [{ resets_left: 1 }] } }));
+      applyPlanRateLimits("main", { seven_day: { utilization: 25 } });
+      const pending = refreshCombinedUsage();
+      await started.promise;
+
+      clearProviderUsage();
+      invalidateClaudeAuthStatus("main");
+      await cachedClaudeAuthStatus("main");
+      applyPlanRateLimits("main", { seven_day: { utilization: 60 } });
+      previous.resolve(SIGNED_IN(MAIN_ORG));
+      const late = await pending;
+      expect(late?.sevenDay?.utilization).toBe(60);
+      expect(requests).toHaveLength(0);
+      expect(late?.resetCredits).toBeUndefined();
+
+      expect((await refreshCombinedUsage())?.resetCredits?.availableCount).toBe(1);
+      expect(requests.map(request => request.org)).toEqual([MAX2_ORG]);
+    } finally {
+      configured.mockRestore();
+    }
+  });
 
   test("a lone account's organization comes from a sign-in check made for it", async () => {
     // Signed in as far as Exocortex last saw (no check yet), as after a start.
