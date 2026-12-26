@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { buildMessageLines, invalidateCommittedHistoryCache, type BuildMessageLinesResult } from "./conversation";
 import { handleEvent, type DaemonActions } from "./events";
-import { showStoppedLocally } from "./localstop";
+import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { createPendingAI, type ConversationSummary } from "./messages";
 import type { Event } from "./protocol";
 import { startReplayConversation } from "./replay";
@@ -74,6 +74,36 @@ function daemonConfirms(state: RenderState): void {
 }
 
 afterEach(() => saveTurnWorkPreference(false));
+
+describe("a local Stop with no reply before reconnect", () => {
+  test.each(["start", "catchup", "heartbeat"] as const)("a different %s resumes output even at the same time", kind => {
+    const state = createInitialState();
+    state.convId = "c";
+    state.pendingAI = createPendingAI(RUN, MODEL);
+    state.pendingAI.metadata!.streamTurnId = "first";
+    showStoppedLocally(state, "c", RUN);
+    const start = { type: "streaming_started", snapshotKind: kind, convId: "c", provider: "openai", model: MODEL,
+      startedAt: RUN, streamTurnId: "first" } as const;
+    expect(ignoreStoppedStream(state, { ...start, convId: "other" })).toBe(false);
+    expect(ignoreStoppedStream(state, { ...start, startedAt: RUN + 1 })).toBe(true);
+    expect(ignoreStoppedStream(state, { type: "text_chunk", convId: "c", text: "late" })).toBe(true);
+    for (const event of [{ ...start, streamTurnId: "second" }, { type: "text_chunk", convId: "c", text: "new" }] as const) {
+      expect(ignoreStoppedStream(state, event)).toBe(false);
+      handleEvent(event, state, daemon);
+    }
+    expect(state.pendingAI?.metadata?.streamTurnId).toBe("second");
+    expect(state.pendingAI?.blocks).toEqual([{ type: "text", text: "new" }]);
+    expect(state.locallyStopped.has("c")).toBe(false);
+  });
+
+  test("an old confirmation cannot finalize a new optimistic send", () => {
+    const state = stoppedTurn();
+    state.pendingAI = createPendingAI(RUN + 1, MODEL);
+    expect(ignoreStoppedStream(state, { type: "streaming_stopped", convId: "c" })).toBe(true);
+    expect(state.pendingLocalInterrupt).toBeNull();
+    expect(state.pendingAI.metadata?.startedAt).toBe(RUN + 1);
+  });
+});
 
 describe("a stop stays in view", () => {
   test("Ctrl+Q shows the notice at once, folded, under Ctrl+O and under Ctrl+I", () => {

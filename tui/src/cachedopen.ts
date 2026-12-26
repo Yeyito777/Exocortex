@@ -16,6 +16,7 @@ import { clearPendingAI, type RenderState } from "./state";
 import type { PendingConversationOpen } from "./conversationscroll/types";
 import type { CachedView, HistoryPageEvent, LoadedEvent } from "./viewcache";
 import { applyLoadedMetadata } from "./events/conversations";
+import { STREAM_SEQ_SCOPED } from "./events/stream-sequence";
 import { findSnapshotAlignment } from "./events/streaming-snapshot";
 import { sameEntries, shownEntries } from "./shownentries";
 import { markRelayout } from "./smoothscroll";
@@ -38,7 +39,7 @@ export interface ProvisionalOpen {
   intent: PendingConversationOpen | null;
   scrollOffset: number;
   /** A matching answer whose backfill is still to compare. */
-  confirmed: { loaded: LoadedEvent; backfillReqId: string } | null;
+  confirmed: { loaded: LoadedEvent; backfillReqId: string; advanced?: boolean } | null;
 }
 
 type Page = Pick<LoadedEvent | HistoryPageEvent, "entries" | "historyStartIndex" | "historyStartBlockIndex" | "historyStartUserIndex" | "historyTotalEntries" | "hasOlderHistory"> & { historyEndIndex?: number; historyEndBlockIndex?: number };
@@ -105,6 +106,7 @@ export function liveCatchup(loaded: Pick<LoadedEvent, "convId" | "provider" | "m
     model: loaded.model,
     snapshotKind: "catchup",
     startedAt: live.metadata?.startedAt ?? Date.now(),
+    streamTurnId: live.metadata?.streamTurnId,
     ...(live.metadata?.workTimerStartedAt !== undefined ? { workTimerStartedAt: live.metadata.workTimerStartedAt } : {}),
     ...(withBlocks ? { blocks: live.blocks, blockOffset: live.blockOffset ?? 0 } : {}),
     tokens: live.metadata?.tokens ?? 0,
@@ -138,6 +140,8 @@ export type ProvisionalOutcome =
   | { kind: "pass" }
   /** The answer matched the view: nothing more to apply but a running turn's newer live part (`live`). */
   | { kind: "confirmed"; done: boolean; wasStale: boolean; live?: AIMessagePayload }
+  /** The confirmed page is already out of date. Keep the live chat up until a fresh window arrives. */
+  | { kind: "reload"; convId: string }
   /** The view is gone: handle these events (the answer) as usual instead. */
   | { kind: "replace"; events: Event[] };
 
@@ -174,10 +178,24 @@ export function reconcileProvisionalOpen(state: RenderState, event: Event): Prov
     state.provisionalOpen = null;
     return { kind: "confirmed", done: true, wasStale, ...grown };
   }
+  // A subscription starts before the older page arrives. Once the stream
+  // moves on, replaying the first page can resurrect a finished turn and
+  // redirect Stop from the current prompt to its predecessor.
+  if (provisional.confirmed && "convId" in event && event.convId === provisional.convId
+      && STREAM_SEQ_SCOPED.has(event.type)
+      && !(event.type === "streaming_started" && event.snapshotKind === "catchup")) {
+    provisional.confirmed.advanced = true;
+  }
   if (event.type === "conversation_history_loaded" && provisional.confirmed
       && event.reqId === provisional.confirmed.backfillReqId) {
     // Older history changed under an unchanged opening page: apply the answer whole.
     if (event.convId !== provisional.convId || !provisional.view.backfill || !samePage(event, provisional.view.backfill)) {
+      const initial = provisional.confirmed.loaded.pendingAI?.metadata;
+      const live = state.pendingAI?.metadata;
+      if (provisional.confirmed.advanced || live?.streamTurnId !== initial?.streamTurnId || live?.startedAt !== initial?.startedAt) {
+        state.provisionalOpen = null;
+        return { kind: "reload", convId: provisional.convId };
+      }
       return replace(state, provisional, [provisional.confirmed.loaded, event]);
     }
     state.provisionalOpen = null;

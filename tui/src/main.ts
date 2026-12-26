@@ -66,13 +66,13 @@ import {
   IMAGE_CLIP_QUERY, parseImageClipReport,
 } from "./smoothscroll";
 import { enter_alt, leave_alt, hide_cursor, show_cursor, enable_bracketed_paste, disable_bracketed_paste, query_clipboard_paste_events, enable_clipboard_paste_events, disable_clipboard_paste_events, enable_kitty_kbd, disable_kitty_kbd, enable_mouse, disable_mouse, enable_focus_events, disable_focus_events, set_cursor_color, reset_cursor_color } from "./terminal";
-import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, releaseLocalStop, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
+import { chatViewActive, createInitialState, isStreaming, canInterrupt, clearPendingAI, clearStreamingTailMessages, markStoppedLocally, isActiveConversationLoading, isProvisionalStale, modelSupportsImages, newConversationSelection, noConversationOpen, noteConversationOpenRequest, settleConversationRead, pushSystemMessage, resetDraftConversationState, resetHistoryPagination, resetNewConversationDefaults, resetToolOutputState } from "./state";
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
 import { showLoginRequired, takePendingAuthSend } from "./pendingauth";
 import { handleEvent } from "./events";
-import { showStoppedLocally } from "./localstop";
+import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { beginConversationLoad, beginOptimisticConversation, discardSupersededConversationLoad } from "./events/conversations";
 import { beginProvisionalOpen, cachedOpenEvents, liveCatchup, noteProvisionalPlacement, reconcileProvisionalOpen } from "./cachedopen";
@@ -249,9 +249,6 @@ let remoteFileLinks: RemoteFileLinkController | null = null;
 let localVideo: LocalVideo | null = null;
 let pendingVoiceQueuePrompt = false;
 let pendingNewConversationConvId: string | null = null;
-let pendingLocalInterruptConvId: string | null = null;
-/** The turn Ctrl+Q stopped locally; a later send's pending reply is not it. */
-let pendingLocalInterruptStartedAt: number | null = null;
 let pendingEditMessageUnwind: PendingEditMessageUnwind | null = null;
 /** A message sent while the edit's unwind was in flight; shown, not yet sent. */
 let deferredEditResend: { convId: string; message: UserMessage; startedAt: number } | null = null;
@@ -278,30 +275,8 @@ function generateClientConversationId(): string {
  * further; a reopen shows it.
  */
 function stopLocally(convId: string, startedAt: number | null): void {
-  pendingLocalInterruptConvId = convId;
-  pendingLocalInterruptStartedAt = startedAt;
   clearStreamTick();
   showStoppedLocally(state, convId, startedAt);
-}
-
-function shouldIgnoreEventAfterLocalPreContentInterrupt(event: Event): boolean {
-  if (pendingLocalInterruptConvId === null || !("convId" in event) || event.convId !== pendingLocalInterruptConvId) return false;
-  switch (event.type) {
-    case "streaming_started":
-    case "block_start":
-    case "text_chunk":
-    case "thinking_chunk":
-    case "streaming_sync":
-    case "tool_call":
-    case "tool_result":
-    case "tokens_update":
-    case "context_update":
-    case "message_complete":
-    case "stream_retry":
-      return true;
-    default:
-      return false;
-  }
 }
 
 // ── Render scheduling ───────────────────────────────────────────────
@@ -735,7 +710,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   resetPrewarmer();
   clearDeferredHistoryRenderTimer();
   pendingNewConversationConvId = null;
-  pendingLocalInterruptConvId = null;
+  state.pendingLocalInterrupt = null;
   state.locallyStopped.clear();
   state.pendingReads.clear();
   pendingEditMessageUnwind = null;
@@ -831,7 +806,7 @@ function onDaemonEvent(event: Event): void {
     if (unwindEvent === "complete") {
       pendingEditMessageUnwind = null;
       flushEditResendAfterEvent = true;
-      if (pendingLocalInterruptConvId === pending.convId) pendingLocalInterruptConvId = null;
+      if (state.pendingLocalInterrupt?.convId === pending.convId) state.pendingLocalInterrupt = null;
       // A replay receipt proves the cut committed, but newer turns may have been
       // appended before reconnect. Its original suffix boundary cannot reconcile
       // that transcript, so load the current canonical window.
@@ -870,18 +845,7 @@ function onDaemonEvent(event: Event): void {
     pendingNewConversationConvId = null;
   }
 
-  if (event.type === "system_message" && event.convId === pendingLocalInterruptConvId && event.text === "✗ Interrupted") {
-    return;
-  }
-  // The stopped turn was finalized locally. A reply pending now belongs to a
-  // message sent since, which the old turn's stop must not finalize.
-  if (event.type === "streaming_stopped" && event.convId === pendingLocalInterruptConvId
-      && state.pendingAI && state.pendingAI.metadata?.startedAt !== pendingLocalInterruptStartedAt) {
-    pendingLocalInterruptConvId = null;
-    releaseLocalStop(state, event.convId);
-    return;
-  }
-  if (shouldIgnoreEventAfterLocalPreContentInterrupt(event)) return;
+  if (ignoreStoppedStream(state, event)) return;
 
   if (event.type === "chat_preview") {
     if (acceptChatPreview(state, event)) renderAfterLocalUiMutation();
@@ -911,6 +875,10 @@ function onDaemonEvent(event: Event): void {
         maybeRequestOlderHistory();
       }
       scheduleRender();
+      return;
+    }
+    if (outcome.kind === "reload") {
+      loadConversationWindow(outcome.convId);
       return;
     }
     if (outcome.kind === "replace") {
@@ -1026,7 +994,6 @@ function onDaemonEvent(event: Event): void {
   // shadows; their scoped stop events must not disturb active stream timers.
   if (event.type === "streaming_stopped") {
     if (event.convId === state.convId) clearStreamTick();
-    if (event.convId === pendingLocalInterruptConvId) pendingLocalInterruptConvId = null;
     // Queue shadows are NOT cleared here — the daemon drains one queued
     // message at a time and re-queues the rest. Each consumed message
     // triggers a user_message event, whose handler in events.ts removes
@@ -2117,7 +2084,7 @@ function confirmSelectedEditMessage(): void {
     const optimisticallyUnwound = applyOptimisticEditMessageUnwind(state, er.userMessageIndex);
     if (optimisticallyUnwound) {
       clearStreamTick();
-      pendingLocalInterruptConvId = null;
+      state.pendingLocalInterrupt = null;
       invalidateHistoryRenderCache(state);
       // The cut stops the running turn: the sidebar shows that now too.
       if (wasStreaming) markStoppedLocally(state, convId, runningStartedAt);

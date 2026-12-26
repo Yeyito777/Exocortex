@@ -170,7 +170,7 @@ describe("opening a conversation from its cached copy", () => {
 });
 
 describe("opening a streaming conversation from its copy", () => {
-  const live = { blocks: [{ type: "thinking" as const, text: "Reading the code" }, { type: "tool_call" as const, toolCallId: "t1", toolName: "bash", input: { command: "ls" }, summary: "ls" }], blockOffset: 0, metadata: { startedAt: 5_000, endedAt: null, model: "gpt-5.4", tokens: 120 } };
+  const live = { blocks: [{ type: "thinking" as const, text: "Reading the code" }, { type: "tool_call" as const, toolCallId: "t1", toolName: "bash", input: { command: "ls" }, summary: "ls" }], blockOffset: 0, metadata: { startedAt: 5_000, streamTurnId: "running", endedAt: null, model: "gpt-5.4", tokens: 120 } };
   const streamingCopy: CachedView = { ...cached, live, loaded: { ...cached.loaded } };
 
   function paintStreaming(current = true, summaryOverrides: Partial<ConversationSummary> = { streaming: true }): RenderState {
@@ -195,18 +195,63 @@ describe("opening a streaming conversation from its copy", () => {
     expect(texts(state).slice(0, 8)).toEqual(["u1", "a1", "u2", "a2", "u3", "a3", "u4", "a4"]);
     expect(state.pendingAI?.blocks).toEqual(live.blocks);
     expect(state.pendingAI?.metadata?.tokens).toBe(120);
+    expect(state.pendingAI?.metadata?.streamTurnId).toBe("running");
   });
 
   test("an answer whose live part only grew is applied as streaming, nothing else redrawn", () => {
     const state = paintStreaming();
     const messages = state.messages;
-    const grown = { ...live, blocks: [{ type: "thinking" as const, text: "Reading the code closely" }, live.blocks[1]!, { type: "tool_result" as const, toolCallId: "t1", toolName: "bash", output: "", isError: false }] };
+    const grown = { ...live, metadata: { ...live.metadata, streamTurnId: "confirmed" }, blocks: [{ type: "thinking" as const, text: "Reading the code closely" }, live.blocks[1]!, { type: "tool_result" as const, toolCallId: "t1", toolName: "bash", output: "", isError: false }] };
     const outcome = reconcileProvisionalOpen(state, answer("open", ENTRIES, { pendingAI: grown }));
     expect(outcome).toMatchObject({ kind: "confirmed", live: grown });
     handleEvent(liveCatchup(answer("open"), grown, true), state, daemon);
+    expect(state.pendingAI?.metadata?.streamTurnId).toBe("confirmed");
     expect(state.pendingAI?.blocks.map(block => block.type)).toEqual(["thinking", "tool_call", "tool_result"]);
     expect((state.pendingAI?.blocks[0] as { text: string }).text).toBe("Reading the code closely");
     expect(state.messages).toBe(messages);
+  });
+
+  test.each(["finished", "next prompt", "still streaming"] as const)(
+    "a changed initial backfill cannot restore an older live page (%s)", phase => {
+      const state = paintStreaming();
+      const receive = (event: Event) => {
+        const outcome = reconcileProvisionalOpen(state, event);
+        if (outcome.kind === "pass") handleEvent(event, state, daemon);
+        return outcome.kind;
+      };
+      expect(receive(answer("open", ENTRIES, { pendingAI: live }))).toBe("confirmed");
+      receive(liveCatchup(answer("open"), live, false));
+      if (phase !== "still streaming") {
+        receive({ type: "message_complete", convId: "c", blocks: [...live.blocks, { type: "text", text: "done" }], endedAt: 6000, tokens: 140 });
+        receive({ type: "streaming_stopped", convId: "c" });
+      }
+      if (phase === "next prompt") {
+        receive({ type: "user_message", convId: "c", text: "next", startedAt: 7000, queueId: "q2" });
+        receive({ type: "streaming_started", convId: "c", snapshotKind: "start", model: "gpt-5.4",
+          provider: "openai", startedAt: 7000, streamTurnId: "second", tokens: 1 });
+      }
+      if (phase !== "finished") receive({ type: "text_chunk", convId: "c", text: "live output" });
+      const changed = { ...backfillAnswer("open-b", OLDER.slice(2)), historyStartIndex: 2, historyStartUserIndex: 1, hasOlderHistory: true };
+      expect(receive(changed)).toBe("reload");
+      expect(state.provisionalOpen).toBeNull();
+      expect(state.pendingAI?.metadata?.streamTurnId).toBe(
+        phase === "next prompt" ? "second" : phase === "finished" ? undefined : "running",
+      );
+      if (phase !== "finished") expect(state.pendingAI?.blocks.at(-1)).toMatchObject({ text: "live output" });
+      // A replacement load is an ordinary same-chat reload, never another provisional reconciliation.
+      expect(receive(changed)).toBe("pass");
+    },
+  );
+
+  test("a matching backfill needs no reload after streaming, and other chats cannot invalidate a page", () => {
+    const state = paintStreaming();
+    reconcileProvisionalOpen(state, answer("open", ENTRIES, { pendingAI: live }));
+    reconcileProvisionalOpen(state, { type: "streaming_stopped", convId: "c" });
+    expect(reconcileProvisionalOpen(state, backfillAnswer("open-b")).kind).toBe("confirmed");
+    const second = paintStreaming();
+    reconcileProvisionalOpen(second, answer("open", ENTRIES, { pendingAI: live }));
+    reconcileProvisionalOpen(second, { type: "streaming_stopped", convId: "other" });
+    expect(reconcileProvisionalOpen(second, backfillAnswer("open-b", OLDER.slice(2))).kind).toBe("replace");
   });
 
   test("scrolling before the answer does not keep an ended cached response alive", () => {

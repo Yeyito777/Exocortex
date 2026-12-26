@@ -14,7 +14,7 @@ export const CONV_SCOPED: ReadonlySet<string> = new Set([
   "btw_finished", "btw_error", "btw_closed", "btw_mutation_settled", "btw_snapshot",
 ]);
 
-const STREAM_SEQ_SCOPED: ReadonlySet<string> = new Set([
+export const STREAM_SEQ_SCOPED: ReadonlySet<string> = new Set([
   "streaming_started", "block_start", "text_chunk", "thinking_chunk", "streaming_sync",
   "tool_call", "tool_result", "tokens_update", "context_update",
   "stream_retry", "user_message", "system_message", "history_updated",

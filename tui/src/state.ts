@@ -289,6 +289,8 @@ export interface RenderState {
    * new turn starts, or LOCAL_STOP_HOLD_MS passes.
    */
   locallyStopped: Map<string, { startedAt: number | null; at: number }>;
+  /** Freeze only this reply until its stop arrives or a different turn takes over. */
+  pendingLocalInterrupt: { convId: string; startedAt: number | null; turnId?: string } | null;
   /** Selected remote daemon route. Null means the local daemon. */
   sshRemote: { alias: string; connected: boolean } | null;
   macroEnvironment: MacroEnvironment | null;
@@ -940,6 +942,7 @@ export function createInitialState(): RenderState {
     keptUnreadConvId: null,
     pendingReads: new Map(),
     locallyStopped: new Map(),
+    pendingLocalInterrupt: null,
     sshRemote: null,
     macroEnvironment: null,
     macroStore: createUserMacroStore(),
