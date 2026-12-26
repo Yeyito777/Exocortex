@@ -35,7 +35,13 @@ export function readTableAhead(path: string, table: string, column: string): num
   const root = db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE type='table' AND name=?").get(table)?.rootpage;
   if (!root) return 0;
   const asked = process.platform === "linux" ? askForPages(path, root, db.query<{ page_size: number }, []>("PRAGMA page_size").get()!.page_size) : 0;
-  db.query(`SELECT max(length("${column}")) FROM "${table}" NOT INDEXED`).get();
+  // Overflow pages still need individual reads. Start at the other end so this
+  // worker and the forward startup scan don't wait on the same page. Order
+  // the input to max(), since ordering its single result wouldn't change the scan.
+  db.query(`
+    SELECT max(length("${column}"))
+    FROM (SELECT "${column}" FROM "${table}" NOT INDEXED ORDER BY rowid DESC)
+  `).get();
   return asked;
 }
 

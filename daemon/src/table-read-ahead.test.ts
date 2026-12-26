@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { expect, test as anyTest } from "bun:test";
+import { expect, spyOn, test as anyTest } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,26 @@ test("asks for every page of the table and none of the others", () => {
     expect(readTableAhead(path, "list", "body")).toBe(pages - 1); // The top page itself is read to learn the others.
     expect(readTableAhead(path, "missing", "body")).toBe(0);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reads long values from the opposite end to the startup table scan", () => {
+  const dir = mkdtempSync(join(tmpdir(), "exo-read-ahead-")), path = join(dir, "store.sqlite3");
+  const queries = spyOn(Database.prototype, "query");
+  try {
+    using db = new Database(path);
+    db.run("CREATE TABLE list (id TEXT PRIMARY KEY, body TEXT)");
+    db.run("INSERT INTO list VALUES ('first', ?), ('last', ?)", ["a".repeat(9000), "b".repeat(9000)]);
+    readTableAhead(path, "list", "body");
+    const scan = queries.mock.calls.find(([sql]) => sql.includes('FROM "list"'))!;
+    // Sorting the result of a forward scan would leave both readers waiting on the same pages.
+    const ops = db.query<{ opcode: string }, []>(`EXPLAIN ${scan[0]}`).all().map(row => row.opcode);
+    expect(ops).toContain("Last");
+    expect(ops).toContain("Prev");
+    expect(ops).not.toContain("SorterOpen");
+  } finally {
+    queries.mockRestore();
     rmSync(dir, { recursive: true, force: true });
   }
 });
