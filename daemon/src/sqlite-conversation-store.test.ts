@@ -168,6 +168,7 @@ describe("SQLite transaction fault boundaries", () => {
     const store = new SqliteConversationStore({path});
     try {
       const conv = savedFixture(store, "invalid-checkpoint");
+      conv.lastContextTokens = 42;
       conv.activeContext = {
         version: 1, kind: "openai_native", provider: "openai", model: conv.model,
         accountScope: "account-a",
@@ -180,6 +181,7 @@ describe("SQLite transaction fault boundaries", () => {
       store.save(conv);
       const loaded = store.load(conv.id)!;
       expect(loaded.activeContext).toEqual(conv.activeContext);
+      expect(loaded.lastContextTokens).toBeNull();
       expect(() => buildConversationApiContext(loaded, "account-a")).toThrow(/checkpoint is invalid/);
       loaded.title = "unrelated metadata update";
       store.save(loaded);
@@ -597,7 +599,9 @@ describe("SQLite transaction fault boundaries", () => {
       FROM message_blobs WHERE conversation_id=? AND message_sequence<?
     `).all(conv.id, 4)).toEqual(prefixBlob);
     expect(store.load(conv.id)?.messages).toHaveLength(4);
-    expect(store.getLastUnwindReceipt(conv)).toMatchObject({
+    const receipt = store.getLastUnwindReceipt(conv);
+    expect(store.getLastUnwindReceipt({ ...conv })).toEqual(receipt);
+    expect(receipt).toMatchObject({
       operationId: "targeted-unwind-operation",
       userMessageIndex: 1,
       historyTotalEntries: targetEntryIndex,

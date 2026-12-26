@@ -413,22 +413,6 @@ function updateCanonicalArchiveHash(hash: ReturnType<typeof createHash>, row: Me
   hash.update(`{"role":${JSON.stringify(row.role)},"content":${parts.join("")},"providerData":${providerJson}}\n`);
 }
 
-function storedMessagesFromRows(
-  rows: MessageRow[],
-  blobs: MessageBlobRow[],
-): Array<{ sequence: number; message: StoredMessage }> {
-  const blobsBySequence = new Map<number, MessageBlobRow[]>();
-  for (const blob of blobs) {
-    const entries = blobsBySequence.get(blob.message_sequence) ?? [];
-    entries.push(blob);
-    blobsBySequence.set(blob.message_sequence, entries);
-  }
-  return rows.map((row) => ({
-    sequence: row.sequence,
-    message: storedMessageFromRow(row, blobsBySequence.get(row.sequence)),
-  }));
-}
-
 function normalizeFolder(folder: PersistedFolderSummary): PersistedFolderSummary {
   return {
     id: folder.id,
@@ -1686,44 +1670,14 @@ export class SqliteConversationStore implements ConversationRepository {
         return result.conversation;
       }
       const messages = [...this.verifiedMessages(id, Array.from({ length: row.stored_message_count }, (_, index) => index)).values()];
-      const activeContext = persistedActive;
-      const invalidActiveContext = persistedActive != null && !isValidActiveContextCached(persistedActive, messages);
       // Retain invalid checkpoints so replay can fail closed and quarantine
       // them. Dropping one here silently turned the archive into model input,
       // and a subsequent save could delete the only surviving checkpoint.
+      const invalidActiveContext = persistedActive != null && !isValidActiveContextCached(persistedActive, messages);
       if (invalidActiveContext) log("warn", `sqlite: retained invalid active context for ${id}; provider replay will be refused`);
-      const conv: Conversation = {
-        id: row.id,
-        provider: row.provider,
-        model: row.model,
-        effort: row.effort,
-        fastMode: row.ultrafast_mode === 1 ? "ultrafast" : row.fast_mode === 1,
-        messages,
-        ...(activeContext ? { activeContext } : {}),
-        createdAt: row.created_at,
-        updatedAt: row.updated_at,
-        lastContextTokens: invalidActiveContext ? null : row.last_context_tokens,
-        marked: row.marked === 1,
-        pinned: row.pinned === 1,
-        muted: row.muted === 1,
-        sortOrder: row.sort_order,
-        folderId: row.folder_id,
-        title: row.title,
-        goal: normalizeConversationGoal(parseOptional(row.goal_json)),
-        subagentMaxDepth: row.subagent_max_depth,
-        subagentPolicy: parseOptional(row.subagent_policy_json),
-        toolPolicy: parseOptional(row.tool_policy_json),
-      };
-      const receiptRow = this.db.query<{
-        operation_id: string;
-        user_message_index: number;
-        history_total_entries: number;
-      }, [string]>("SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?").get(id);
-      const receipt = receiptRow ? {
-        operationId: receiptRow.operation_id,
-        userMessageIndex: receiptRow.user_message_index,
-        historyTotalEntries: receiptRow.history_total_entries,
-      } : null;
+      const conv = conversationOf(row, messages, persistedActive);
+      if (invalidActiveContext) conv.lastContextTokens = null;
+      const receipt = this.unwindReceipt(id);
       this.loaded.set(conv, { messageOffset: 0, generation: row.storage_generation, messages: messages.map(messageSnapshot), activeContextRef: conv.activeContext, lastUnwindReceipt: receipt });
       return conv;
     } catch (error) {
@@ -1969,8 +1923,7 @@ export class SqliteConversationStore implements ConversationRepository {
         SELECT * FROM resolved_message_blobs WHERE conversation_id=? AND message_sequence ${within}
         ORDER BY message_sequence,kind,ordinal
       `).all(id,...values);
-      const grouped=new Map<number,MessageBlobRow[]>();
-      for(const blob of blobs){const list=grouped.get(blob.message_sequence)??[];list.push(blob);grouped.set(blob.message_sequence,list);}
+      const grouped = Map.groupBy(blobs, blob => blob.message_sequence);
       for(const item of rows)result.set(item.sequence,this.verifyMessage(item,grouped.get(item.sequence)??[]));
     }
     return result;
@@ -2215,12 +2168,7 @@ export class SqliteConversationStore implements ConversationRepository {
         if (rows.length !== end-start || rows.some((row, offset) => row.sequence !== start + offset)) {
           throw new Error(`Non-contiguous archive for ${id}`);
         }
-        const grouped = new Map<number, MessageBlobRow[]>();
-        for (const blob of blobs) {
-          const list = grouped.get(blob.message_sequence) ?? [];
-          list.push(blob);
-          grouped.set(blob.message_sequence, list);
-        }
+        const grouped = Map.groupBy(blobs, blob => blob.message_sequence);
         for (const messageRow of rows) {
           const sequence = messageRow.sequence;
           const messageBlobs = grouped.get(sequence) ?? [];
@@ -2359,11 +2307,7 @@ export class SqliteConversationStore implements ConversationRepository {
           WHERE conversation_id=? AND message_sequence>=? AND message_sequence<? ORDER BY message_sequence, kind, ordinal
         `).all(id, start, end);
         if (rows.length !== end - start || rows.some((row, offset) => row.sequence !== start + offset)) throw new Error("Archived prefix is non-contiguous");
-        const grouped = new Map<number, MessageBlobRow[]>();
-        for (const blob of blobs) {
-          const list = grouped.get(blob.message_sequence) ?? [];
-          list.push(blob); grouped.set(blob.message_sequence, list);
-        }
+        const grouped = Map.groupBy(blobs, blob => blob.message_sequence);
         for (const row of rows) {
           const archived = archiveRow(row, grouped.get(row.sequence) ?? [], false);
           if (!isReplayHistoryMessage(archived.message)) continue;
@@ -3417,11 +3361,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   getLastUnwindReceipt(conv: Conversation): PersistedUnwindReceipt | null {
     const receipt = this.loaded.get(conv)?.lastUnwindReceipt;
-    if (receipt) return { ...receipt };
-    const row = this.db.query<{ operation_id: string; user_message_index: number; history_total_entries: number }, [string]>(`
-      SELECT operation_id, user_message_index, history_total_entries FROM unwind_receipts WHERE conversation_id=?
-    `).get(conv.id);
-    return row ? { operationId: row.operation_id, userMessageIndex: row.user_message_index, historyTotalEntries: row.history_total_entries } : null;
+    return receipt ? { ...receipt } : this.unwindReceipt(conv.id);
   }
 
   /** Avoid selecting the potentially large active context or any display payload. */
