@@ -12,8 +12,9 @@
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
-import { create, createFolder, deleteFolder, getQueuedMessages, getSummary, moveConversationToFolder, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
+import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, getSummary, moveConversationToFolder, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
+import { createStoredUserMessage } from "./messages";
 import { clearActiveJob, setActiveJob } from "./streaming";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
@@ -432,6 +433,25 @@ describe("quiet subagent notices", () => {
     await handle({} as never, { type: "undo_delete" });
     expect(getSummary(top)?.id).toBe(top);
     expect(noticesTo(top)).toHaveLength(1);
+    expect(getQueuedMessages(top)).toHaveLength(0);
+  });
+
+  test("undo after queue admission committed the prompt but before its acknowledgement does not resend", async () => {
+    const { top, child, runtime, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Queued result."));
+    const [entry] = getQueuedMessages(top);
+    // The queue pump appended the prompt. Deletion clears its active job
+    // before saved() returns, so orchestration exits before acknowledging it.
+    expect(appendMessages(top, [createStoredUserMessage(entry.text, "gpt-5.4", Date.now(), undefined, {
+      queueEntryId: entry.id, subagentNotificationId: entry.subagentNotificationId, automation: entry.automation,
+    })])).toBe(true);
+    await handle({} as never, { type: "delete_conversation", convId: top });
+    expect(listPendingSubagentNotifications({ state: "ready" })).toHaveLength(1);
+    await handle({} as never, { type: "undo_delete" });
+    expect(getSummary(top)?.id).toBe(top);
+    await until(() => listPendingSubagentNotifications().length === 0);
+    expect(noticesTo(top)).toHaveLength(0);
     expect(getQueuedMessages(top)).toHaveLength(0);
   });
 

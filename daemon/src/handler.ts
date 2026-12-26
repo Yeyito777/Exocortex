@@ -1810,14 +1810,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     return goal;
   };
 
-  const broadcastSidebarUndoResult = (
+  const broadcastSidebarUndoResult = async (
     target: ConnectedClient,
     reqId: string | undefined,
     result: convStore.UndoDeleteResult | convStore.AsyncUndoDeleteResult | null,
     emptyMessage: string,
     previousSidebarState: SidebarState,
-  ): void => {
-    const broadcastUndoPatch = () => {
+  ): Promise<void> => {
+    const broadcastUndoPatch = async () => {
       const changed = broadcastSidebarStatePatch(previousSidebarState);
       if (!changed?.length) return;
       // Deleting a parent clears its queue. Its ready notices (including ones
@@ -1825,22 +1825,30 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // conversations through the sidebar patch alone.
       const previous = new Set(previousSidebarState.conversations.map(row => row.id));
       const restored = new Set(changed.map(row => row.id).filter(id => !previous.has(id)));
-      if (restored.size) deliverReadyParentNotifications(undefined, restored);
+      if (!restored.size) return;
+      // Queue admission may have saved the prompt before deletion stopped
+      // the turn short of acknowledgement. Use the same check as on restart.
+      const ids = listPendingSubagentNotifications({ state: "ready" })
+        .filter(record => restored.has(record.parentConvId) && !deliveringNotificationIds.has(record.id))
+        .map(record => record.id);
+      if (!ids.length) return;
+      for (const id of ids) notificationDeliveryFailed(id);
+      try { await resolveUncertainNotifications(ids); }
+      catch (error) { log("error", `handler: could not check restored parent notices: ${error}`); }
+      deliverReadyParentNotifications(undefined, restored);
     };
     if (result?.type === "conversation") {
       const summary = convStore.getSummary(result.conversation.id);
       if (summary) {
         server.broadcast({ type: "conversation_restored", reqId, summary });
-        broadcastUndoPatch();
-        return;
+        return broadcastUndoPatch();
       }
     } else if (result?.type === "conversations") {
       for (const conv of result.conversations) {
         const summary = convStore.getSummary(conv.id);
         if (summary) server.broadcast({ type: "conversation_restored", reqId, summary });
       }
-      broadcastUndoPatch();
-      return;
+      return broadcastUndoPatch();
     } else if (result?.type === "sidebar_state") {
       for (const convId of result.deletedConvIds ?? []) {
         server.broadcast({ type: "conversation_deleted", convId });
@@ -1854,8 +1862,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           broadcastConversationHistoryUpdated(server, convId);
         }
       }
-      broadcastUndoPatch();
-      return;
+      return broadcastUndoPatch();
     }
 
     server.sendTo(target, { type: "error", reqId, message: emptyMessage });
@@ -4050,13 +4057,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "undo_delete": {
         const previousSidebarState = convStore.listSidebarState();
-        broadcastSidebarUndoResult(client, cmd.reqId, await convStore.undoDeleteAsync(), "Nothing to undo", previousSidebarState);
+        await broadcastSidebarUndoResult(client, cmd.reqId, await convStore.undoDeleteAsync(), "Nothing to undo", previousSidebarState);
         break;
       }
 
       case "redo_delete": {
         const previousSidebarState = convStore.listSidebarState();
-        broadcastSidebarUndoResult(client, cmd.reqId, await convStore.redoDeleteAsync(), "Nothing to redo", previousSidebarState);
+        await broadcastSidebarUndoResult(client, cmd.reqId, await convStore.redoDeleteAsync(), "Nothing to redo", previousSidebarState);
         break;
       }
 

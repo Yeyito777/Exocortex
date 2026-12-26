@@ -672,9 +672,9 @@ export function notificationDeliveryFailed(notificationId: string): void {
 }
 
 /** Read whether the uncertain ones are in their parents' transcripts: those are forgotten, the others can be delivered. */
-export async function resolveUncertainNotifications(): Promise<void> {
+export async function resolveUncertainNotifications(ids: Iterable<string> = uncertain): Promise<void> {
   ensureLoaded();
-  await Promise.all([...uncertain].map(async id => {
+  await Promise.all([...ids].map(async id => {
     const record = notifications.get(id);
     if (record && await convStore.askOffThread("hasMessageMetadata", record.parentConvId, { subagentNotificationId: id }, { since: record.childStartedAt })) {
       acknowledgeSubagentNotification(id);
