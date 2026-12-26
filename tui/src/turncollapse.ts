@@ -534,13 +534,14 @@ function agentSendTarget(to: string, chat: AgentChatInput): string | null {
 
 /** The start of a prompt: its first lines, at most `chars` characters, cut at a word, `…` when cut. */
 function clampPrompt(text: string, rows: number, chars: number): string {
-  const trimmed = text.replace(/\s+$/, "");
-  let cut = trimmed.split("\n").slice(0, rows).join("\n");
+  const trimmed = text.trimEnd();
+  // Replanned on each streaming frame. Don't split the rest of a long report.
+  let cut = trimmed.split("\n", rows).join("\n");
   if (cut.length > chars) {
     const space = cut.lastIndexOf(" ", chars);
     cut = cut.slice(0, space > chars / 2 ? space : chars);
   }
-  return cut.length < trimmed.length ? `${cut.replace(/\s+$/, "")} …` : trimmed;
+  return cut.length < trimmed.length ? `${cut.trimEnd()} …` : trimmed;
 }
 
 /**
