@@ -239,6 +239,37 @@ describe("elided history blocks", () => {
     expect(message.blocks[4]).toEqual(fullBlocks(3)[4]);
   });
 
+  test("a late range cannot replace the new tool at the same coordinates after history replacement", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    state.showTurnWork = true;
+    const { daemon, requests } = fakeDaemon();
+    const refresh = (text: string) => handleEvent({
+      type: "history_updated", convId: "conv-1", contextTokens: 0, pendingAI: null, toolOutputsIncluded: false,
+      entries: [{ type: "ai", metadata: null, blocks: [
+        { type: "thinking", text: "", elided: { entry: 0, block: 0, end: 2, tool: true } },
+        { type: "text", text },
+      ] }],
+    }, state, daemon);
+    const reply = (reqId: string, id: string) => handleEvent({
+      type: "display_blocks_loaded", reqId, convId: "conv-1", ranges: [{ entry: 0, start: 0, blocks: [
+        { type: "tool_call", toolCallId: id, toolName: "bash", input: {}, summary: id },
+        { type: "tool_result", toolCallId: id, toolName: "bash", output: "", isError: false },
+      ] }],
+    }, state, daemon);
+
+    refresh("old reply");
+    requestElidedBlocksIfNeeded(state, daemon);
+    refresh("new reply");
+    requestElidedBlocksIfNeeded(state, daemon);
+    expect(requests).toHaveLength(2);
+    reply("blocks-1", "old");
+    reply("blocks-2", "new");
+    expect(state.messages[0]).toMatchObject({ blocks: [
+      { toolCallId: "new" }, { toolCallId: "new" }, { text: "new reply" },
+    ] });
+  });
+
   for (const late of [false, true]) {
     test(`a replacement tool is fetchable when the old reply arrives ${late ? "after" : "before"} a history refresh`, () => {
       const state = createInitialState();

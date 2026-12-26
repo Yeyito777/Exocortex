@@ -480,11 +480,9 @@ export function handleDisplayBlocksLoaded(
   event: Extract<Event, { type: "display_blocks_loaded" }>,
   daemon: Pick<DaemonActions, "loadDisplayBlocks" | "loadToolOutputs">,
 ): void {
-  if (event.reqId !== state.elidedBlocksRequestId) {
-    // A superseded reply still carries valid blocks.
-    if (event.convId === state.convId) patchPreservingView(state, event.ranges);
-    return;
-  }
+  // Only one range request is active. A replacement history can reuse the
+  // same coordinates for unrelated work, with no tool ids in a folded run.
+  if (event.reqId !== state.elidedBlocksRequestId) return;
   if (showsWork(state) && !laidOut(state, {}, event, () => withDisplayBlocks(state, event.ranges))) {
     state.preparingBlocks = event;
     return;
