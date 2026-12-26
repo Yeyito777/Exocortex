@@ -491,6 +491,23 @@ describe("watch", () => {
     }
   });
 
+  test("slow probe retry answers the original requests after a transient failure", async () => {
+    setResourcesBreakdownTimingForTest({ intervalMs: 1, firstCpuMs: 5_000 });
+    const { watch, reads, sent, finish } = controlledWatch();
+    try {
+      const clients = Array.from({ length: 8 }, (_, i) => fakeClient(String(i)));
+      for (const [i, client] of clients.entries()) watch.handle(client, { watch: true, reqId: String(i) });
+      reads[0].reject(new Error("fixture unavailable"));
+      await until(() => reads.length >= 2, "retry probe");
+      finish(1);
+      await watch.settled();
+      expect(reads).toHaveLength(2);
+      expect(sent.map(({ event }) => event.reqId)).toEqual(clients.map((_, i) => String(i)));
+    } finally {
+      watch.dispose();
+    }
+  });
+
   test("slow probe failure drops disconnected clients even without a successful reading", async () => {
     const { watch, reads } = controlledWatch();
     try {

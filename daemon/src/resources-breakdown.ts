@@ -43,6 +43,8 @@ const PUSH_INTERVAL_MS = 2_000;
 const FIRST_CPU_MS = 500;
 const MAX_GROUPS = 60;
 const MAX_PROCESSES = 8;
+/** Retain request IDs across transient failures, bounded per repeatedly subscribing client. */
+const MAX_RETRY_IDS = 64;
 
 let timing = { intervalMs: PUSH_INTERVAL_MS, firstCpuMs: FIRST_CPU_MS };
 
@@ -508,8 +510,10 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
     running = sample(reader, mine).catch(error => {
       log("debug", `resources breakdown: read failed: ${error instanceof Error ? error.message : error}`);
       if (!stillWatching(mine)) return;
-      // Retry the watch without accumulating requests across failed probes.
-      for (const ids of watchers.values()) ids.length = 0;
+      // The first successful sample still answers the watch requests.
+      for (const ids of watchers.values()) {
+        if (ids.length > MAX_RETRY_IDS) ids.splice(0, ids.length - MAX_RETRY_IDS);
+      }
       schedule(timing.intervalMs);
     }).finally(() => {
       running = null;
