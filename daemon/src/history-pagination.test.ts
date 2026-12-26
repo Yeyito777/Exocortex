@@ -565,6 +565,19 @@ describe("Chat ranges", () => {
     expect(refresh.entries).toEqual(page.entries);
   });
 
+  test("a hidden tool range counts the first part of a split reply only once", () => {
+    const entry = hugeAgentTurn(1);
+    entry.blocks.unshift({ type: "text", text: Array(26).fill("a line of the answer").join("\n") });
+    const entries = [user("question"), entry];
+    const viewport = { ...options.viewport, rows: 24, cols: 80 };
+    const page = pageDisplayHistory(entries, 5, undefined, { ...options, viewport });
+    const compact = page.entries.at(-1)!;
+    expect(estimateChatEntryRows(compact, viewport.cols, false, false))
+      .toBe(estimateChatEntryRows(entry, viewport.cols, false, false));
+    expect(page.startIndex).toBe(0);
+    expect(page.entries[0]).toEqual(entries[0]);
+  });
+
   test("a split reply and its attachment survive while quiet work waits for Ctrl+O", () => {
     const entry = hugeAgentTurn(1);
     const text = { type: "text" as const, text: "first paragraph ".repeat(150) };

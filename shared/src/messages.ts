@@ -640,6 +640,12 @@ export const SPLIT_REPLY_MIN_CHARS = 200;
 /** ...however long the text after the calls is (an answer, then a delegation and its own report). */
 export const SPLIT_REPLY_LONG_CHARS = 500;
 
+/** A hidden Chat range containing a tool ends the preceding text just like a whole call or result. */
+export function isReplyToolBoundary(block: Block): boolean {
+  return block.type === "tool_call" || block.type === "tool_result"
+    || (block.type === "thinking" && block.elided?.tool === true);
+}
+
 /**
  * A reply split by its last tool calls (the answer, then e.g. a scratchpad
  * write, then a line or nothing): the indices of the blocks a folded view shows
@@ -650,13 +656,11 @@ export const SPLIT_REPLY_LONG_CHARS = 500;
  * (daemon/src/history-pagination.ts) both use it, so what one shows the other sends.
  */
 export function splitReplyReveal(blocks: readonly Block[]): number[] {
-  const isTool = (block: Block) => block.type === "tool_call" || block.type === "tool_result"
-    || (block.type === "thinking" && block.elided?.tool === true);
   const hasText = (block: Block) => block.type === "text" && block.text.trim().length > 0;
   const chars = (block: Block) => block.type === "text" ? block.text.trim().length : 0;
   let last = -1;
   for (let index = blocks.length - 1; index >= 0; index--) {
-    if (isTool(blocks[index]!)) { last = index; break; }
+    if (isReplyToolBoundary(blocks[index]!)) { last = index; break; }
   }
   if (last < 0) return [];
   let after = 0;
@@ -667,7 +671,7 @@ export function splitReplyReveal(blocks: readonly Block[]): number[] {
   // The text just before it: back to the previous tool block.
   let textStart = runStart;
   let before = 0;
-  while (textStart > 0 && !isTool(blocks[textStart - 1]!)) {
+  while (textStart > 0 && !isReplyToolBoundary(blocks[textStart - 1]!)) {
     textStart--;
     before += chars(blocks[textStart]!);
   }

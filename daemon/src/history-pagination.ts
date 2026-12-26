@@ -3,7 +3,7 @@ import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
 export type { HistoryViewport } from "./protocol";
-import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isReplyToolBoundary, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -451,7 +451,7 @@ function foldedReplyRows(entry: Extract<DisplayEntry, { type: "ai" }>, cols: num
   let rows = 0;
   for (let index = entry.blocks.length - 1; index >= 0; index--) {
     const block = entry.blocks[index]!;
-    if (block.type === "tool_call" || block.type === "tool_result") break;
+    if (isReplyToolBoundary(block)) break;
     if (block.type === "text" && block.text.trim()) rows += estimateBlockRows(block, cols);
   }
   // A reply split by its last tool calls also shows its first part and those
