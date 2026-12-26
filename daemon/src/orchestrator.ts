@@ -564,20 +564,23 @@ async function orchestrateAdmittedAssistantTurn(
   const couldNotLoad = (error: unknown) => refuse(`Could not load verified conversation: ${error instanceof Error ? error.message : String(error)}`);
   const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken;
   const { manualCompaction = false } = options;
+  // Only a switch waiting at admission belongs to this turn. Commands that
+  // arrive during workspace preparation already see us as streaming and
+  // queue their switch for the following turn. An interrupted turn resumes
+  // on the model it started with.
+  const pendingAtAdmission = !options.resumesInterruptedRun && convStore.getPendingModel(convId);
   let conv;
   let readyWorkspace: string | null = null;
   try {
     conv = await convStore.getAsync(convId);
-    if (conv) [readyWorkspace] = await Promise.all([readyConversationWorkspace(convId), prepareArchiveHashes(conv.messages)]);
+    if (handoffLost()) return refuse("Turn handoff cancelled.");
+    if (!conv) return refuse(`Conversation ${convId} not found`);
+    if (pendingAtAdmission && convStore.getPendingModel(convId) === pendingAtAdmission) {
+      convStore.applyPendingModel(convId, true);
+    }
+    [readyWorkspace] = await Promise.all([readyConversationWorkspace(convId), prepareArchiveHashes(conv.messages)]);
   } catch (error) { return couldNotLoad(error); }
   if (handoffLost()) return refuse("Turn handoff cancelled.");
-  if (!conv) return refuse(`Conversation ${convId} not found`);
-  // A model switch queued during the previous turn takes effect before this
-  // one reads the model. A turn resumed after an interruption is still the
-  // turn it was queued behind.
-  if (!options.resumesInterruptedRun && convStore.applyPendingModel(convId, true)) {
-    conv = convStore.get(convId) ?? conv;
-  }
   // A long Claude chat may be in memory from a recent prompt on (load-start.ts), which is enough only for a turn that resumes its session.
   const older = whyOlderMessages(conv, manualCompaction, () => appTurnWorkingDirectory(convId) ?? readyWorkspace ?? conversationWorkspaceDir(convId));
   if (older) {

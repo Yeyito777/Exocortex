@@ -4,7 +4,7 @@ import { join } from "path";
 import { tmpdir } from "os";
 import { DaemonServer } from "./server";
 import { createHandler } from "./handler";
-import { applyAllPendingModels, applyPendingModel, clearActiveJob, create, get, getPendingModel, getSummary, loadFromDisk, remove, setActiveJob, setModel, setPendingModel, setPendingModelAppliedListener, undoDeleteAsync } from "./conversations";
+import { applyAllPendingModels, applyPendingModel, clearActiveJob, conversationCacheInternalsForTest, create, get, getActiveJob, getCached, getPendingModel, getSummary, isStreaming, loadFromDisk, remove, setActiveJob, setModel, setPendingModel, setPendingModelAppliedListener, undoDeleteAsync } from "./conversations";
 import { loadPendingModelSelectionsJson, savePendingModelSelectionsJson } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { broadcastConversationUpdated } from "./conversation-events";
@@ -222,6 +222,49 @@ describe("model switches queued mid-turn", () => {
       await h.close();
     }
   });
+
+  for (const cold of [false, true]) {
+    test(`a switch during ${cold ? "cold" : "warm"} preflight waits for the already admitted prompt`, async () => {
+      const convId = mkId("preflight");
+      create(convId, "openai", "gpt-5.5", undefined, "high");
+      if (cold) {
+        // A prior turn left a switch waiting to be applied at turn start.
+        setPendingModel(convId, { provider: "openai", model: "gpt-5.4", effort: "low" });
+        conversationCacheInternalsForTest.evictClean();
+        expect(getCached(convId)).toBeUndefined();
+      }
+      const stub = stubStream();
+      const server = new DaemonServer("unused", () => {});
+      const replies: string[] = [];
+      server.sendTo = (_client, event) => { replies.push(event.type); return 0; };
+      const handle = createHandler(server);
+      const callbacks = { onHeaders() {}, onComplete() {}, streamMessageFn: stub.stream };
+      const turn = orchestrateSendMessage(server, null, undefined, convId, "first", Date.now(), callbacks);
+      try {
+        expect(isStreaming(convId)).toBe(true);
+        await Promise.all([
+          handle({} as never, { type: "set_model", convId, provider: "deepseek", model: "deepseek-v4-pro" }),
+          handle({} as never, { type: "set_effort", convId, effort: "max" }),
+        ]);
+        expect(replies).toEqual(["ack", "ack"]);
+        await waitFor(() => stub.models.length > 0, "first provider call");
+        expect(stub.models).toEqual([cold ? "gpt-5.4" : "gpt-5.5"]);
+        expect(get(convId)?.effort).toBe(cold ? "low" : "high");
+        expect(getPendingModel(convId)).toMatchObject({ provider: "deepseek", effort: "max" });
+        if (!cold) {
+          const job = getActiveJob(convId)!;
+          await handle({} as never, { type: "abort", convId });
+          expect(job.signal.aborted).toBe(true);
+        }
+      } finally {
+        stub.releaseFirst.open();
+        await turn;
+        await handle.stop();
+      }
+      expect(get(convId)).toMatchObject({ provider: "deepseek", model: "deepseek-v4-pro", effort: "max" });
+      expect(getPendingModel(convId)).toBeNull();
+    });
+  }
 
   test("a queued switch outlives deleting the conversation mid-turn and undoing it", async () => {
     const convId = mkId("deleted");
