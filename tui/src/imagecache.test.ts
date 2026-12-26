@@ -119,6 +119,23 @@ describe("image previews on disk", () => {
     for (const key of ["k1", "k3", "k4"]) expect(await a.get(key)).not.toBeNull();
   });
 
+  test("a burst of previews at capacity shares one eviction budget", async () => {
+    const dir = tempDir();
+    const disk = new ImagePreviewDisk(dir, 3600);
+    const put = (index: number) => disk.put(`k${index}`, preview("x", 1024));
+    for (let i = 0; i < 3; i++) {
+      put(i);
+      await disk.flush();
+    }
+    expect(readdirSync(dir)).toHaveLength(3);
+    for (const file of readdirSync(dir)) utimesSync(join(dir, file), 1, 1);
+    // Three slots can return thumbnails together. All three new ones fit.
+    for (let i = 3; i < 6; i++) put(i);
+    await disk.flush();
+    expect(dirBytes(dir)).toBeLessThanOrEqual(3600);
+    for (let i = 3; i < 6; i++) expect(await disk.get(`k${i}`)).not.toBeNull();
+  });
+
   test("a thumbnail evicted by another TUI can be cached again for offline use", async () => {
     const dir = tempDir();
     const first = new ImagePreviewDisk(dir);

@@ -57,6 +57,7 @@ export class ImagePreviewDisk {
   private scannedAt = 0;
   /** Writes in flight, so a burst of puts of one key writes it once. */
   private writing = new Set<string>();
+  private evicting: Promise<void> | null = null;
 
   constructor(readonly dir: string, private readonly maxBytes = DEFAULT_IMAGE_CACHE_BYTES, private readonly rescanMs = RESCAN_MS) {}
 
@@ -96,15 +97,24 @@ export class ImagePreviewDisk {
     const name = fileName(key);
     if (this.writing.has(name)) return;
     this.writing.add(name);
-    void this.write(name, key, preview).catch(() => {}).finally(() => this.writing.delete(name));
+    void this.write(name, key, preview).catch(() => {}).finally(() => {
+      this.writing.delete(name);
+      // Rescan once after a burst of renames. Concurrent evictions would
+      // remove the same oldest file and each deduct it from the budget.
+      if (this.writing.size === 0 && (this.bytes > this.maxBytes || Date.now() - this.scannedAt >= this.rescanMs)) {
+        this.evicting = this.evict().catch(() => {}).finally(() => { this.evicting = null; });
+      }
+    });
   }
 
   /** Writes in flight (tests). */
   async flush(): Promise<void> {
-    while (this.writing.size > 0) await new Promise(resolve => setTimeout(resolve, 1));
+    while (this.writing.size > 0 || this.evicting) await new Promise(resolve => setTimeout(resolve, 1));
   }
 
   private async write(name: string, key: string, preview: StoredImagePreview): Promise<void> {
+    // A rescan replaces the file map, so wait before taking a reference.
+    if (this.evicting) await this.evicting;
     const files = await this.scan();
     // Another TUI may have evicted this file since our scan. Check here:
     // a pasted PNG can go straight to put() without a preceding get().
@@ -125,7 +135,6 @@ export class ImagePreviewDisk {
     this.forget(name);
     files.set(name, { bytes: data.length, usedAt: Date.now() });
     this.bytes += data.length;
-    if (this.bytes > this.maxBytes || Date.now() - this.scannedAt >= this.rescanMs) await this.evict();
   }
 
   private forget(name: string): void {
