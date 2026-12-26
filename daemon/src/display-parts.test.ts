@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ConversationIntegrityError } from "./checkpoint-tail-integrity";
 import { buildDisplayData, type DisplayEntry } from "./display";
 import { splitStoredDisplay } from "./display-splitting";
 import { PART_BYTES } from "./display-parts";
@@ -292,22 +293,26 @@ function longTurn(id: string, rounds: number): Conversation {
 }
 const blocksOf = (entry: DisplayEntry) => (entry as { blocks: unknown[] }).blocks;
 
-test("a folded split reply fetches each revealed display part only once per page", () => {
-  const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
-  conv.messages.push({ role: "user", content: "go", metadata: null });
+function saveSplitReply(conv: Conversation, rounds: number, size: number) {
+  conv.messages = [{ role: "user", content: "go", metadata: null }];
   // A long reply followed by calls and a short finish keeps the calls visible.
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < rounds; i++) {
     const id = `call-${i}`;
     conv.messages.push(
       { role: "assistant", metadata: null, content: [
         ...(i === 0 ? [{ type: "text" as const, text: "progress ".repeat(40) }] : []),
-        { type: "tool_use", name: "Bash", id, input: { command: `echo ${i} ` + "x".repeat(900) } },
+        { type: "tool_use", name: "Bash", id, input: { command: "x".repeat(size) } },
       ] },
       { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "done" }], metadata: null },
     );
   }
   conv.messages.push({ role: "assistant", content: "ok", metadata: null });
   store.save(conv);
+}
+
+test("a folded split reply fetches each revealed display part only once per page", () => {
+  const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 40, 900);
   const count = parts();
   expect(count).toBeGreaterThan(1);
   const options = { byteBudget: 128 * 1024, elideFoldedWork: true, viewport: { ...viewport, folded: true } };
@@ -320,6 +325,25 @@ test("a folded split reply fetches each revealed display part only once per page
   } finally {
     queries.mockRestore();
   }
+});
+
+test("a stale full part cannot cover the next folded part even with a valid checksum", () => {
+  const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 52, 620);
+  const prior = store.db.query<{ full_json: string; full_hash: string }, []>(
+    "SELECT full_json, full_hash FROM display_parts WHERE part=0",
+  ).get()!;
+  saveSplitReply(conv, 40, 900);
+  const open = () => store.loadDisplayPage(conv.id, 5, undefined, {
+    byteBudget: 256 * 1024, elideFoldedWork: true, viewport: { ...viewport, folded: true },
+  });
+  // The old first part fits inside the entry but extends into the second part.
+  const boundary = store.db.query<{ first_block: number }, []>("SELECT first_block FROM display_parts WHERE part=1").get()!;
+  const oldLength = JSON.parse(prior.full_json).length;
+  expect(oldLength).toBeGreaterThan(boundary.first_block);
+  expect(oldLength).toBeLessThan(blocksOf(open()!.entries.at(-1)!).length);
+  store.db.query("UPDATE display_parts SET full_json=?, full_hash=? WHERE part=0").run(prior.full_json, prior.full_hash);
+  expect(open).toThrow(ConversationIntegrityError);
 });
 
 test("blocks by reference come a stored part at a time, none read twice", () => {

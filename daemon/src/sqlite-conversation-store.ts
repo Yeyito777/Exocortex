@@ -1214,6 +1214,9 @@ export class SqliteConversationStore implements ConversationRepository {
     const { tail } = options;
     const endBlock = Math.min(tail?.endBlock ?? blockCount, blockCount);
     type PartRow = { part: number; first_block: number; json: string; hash: string };
+    // A full part has its own checksum. A valid but stale copy must not
+    // extend past the boundaries verified on the folded walk.
+    const foldedLengths = options.folded ? new Map<number, number>() : undefined;
     let next: number | null = null;
     let bytes = 0;
     let full = false;
@@ -1227,7 +1230,9 @@ export class SqliteConversationStore implements ConversationRepository {
     if (blockCount > 0) for (const part of tail ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
       : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);
-      if (!options.folded) unpackBlocks(read);
+      if (!Array.isArray(read)) throw broken("expected a block array");
+      if (foldedLengths) foldedLengths.set(part.part, read.length);
+      else unpackBlocks(read);
       const end = part.first_block + read.length;
       if (next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
         throw broken("parts are not contiguous");
@@ -1252,9 +1257,14 @@ export class SqliteConversationStore implements ConversationRepository {
           WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<=? ORDER BY part DESC LIMIT 1
         `).get(id, row.pinned, row.entry_index, block);
         if (!part) throw broken("parts are missing");
-        whole = unpackBlocks(this.verifiedPart<Block[]>(row.entry_index, part));
+        const read = this.verifiedPart<Block[]>(row.entry_index, part);
+        const offset = block - part.first_block;
+        if (!Array.isArray(read) || read.length !== foldedLengths?.get(part.part) || offset < 0 || offset >= read.length) {
+          throw broken("full part does not match folded boundaries");
+        }
+        whole = unpackBlocks(read);
         first = part.first_block;
-        return whole[block - first]!;
+        return whole[offset]!;
       } } : {}),
     };
   }
