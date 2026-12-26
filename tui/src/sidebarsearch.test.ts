@@ -3,6 +3,13 @@ import { handleFocusedKey } from "./focus";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import { createInitialState } from "./state";
 import { renderSidebar, SIDEBAR_WIDTH } from "./sidebar";
+import {
+  focusConversationById,
+  getVisibleConversationIndicesForQuery,
+  handleSidebarSearchBarKey,
+  jumpToSidebarSearchMatch,
+  openSidebarSearchBar,
+} from "./sidebarsearch";
 import { termWidth } from "./textwidth";
 
 function conversation(id: string, title: string, sortOrder: number, folderId: string | null = null): ConversationSummary {
@@ -110,6 +117,51 @@ describe("sidebar conversation search", () => {
     for (const ch of "beta") handleFocusedKey({ type: "char", char: ch }, state);
 
     expect(state.sidebar.selectedId).toBe("conv-2");
+  });
+
+  test("search wraps in display order across pins and equal folder and conversation ranks", () => {
+    const { sidebar } = setupSidebarState();
+    sidebar.folders = [folder("folder", "Match folder", 4)];
+    sidebar.conversations = [
+      conversation("one", "Match one", 4),
+      { ...conversation("pin", "Match pinned", 9), pinned: true },
+      conversation("origin", "Unrelated", 4),
+      conversation("two", "Match two", 4),
+    ];
+    focusConversationById(sidebar, "origin");
+    openSidebarSearchBar(sidebar, "forward");
+    handleSidebarSearchBarKey(sidebar, { type: "paste", text: "MATCH" });
+    handleSidebarSearchBarKey(sidebar, { type: "enter" });
+    expect(sidebar.selectedId).toBe("two");
+    for (const id of ["pin", "folder", "one", "two"]) {
+      expect(jumpToSidebarSearchMatch(sidebar, "forward")).toBe(true);
+      expect(sidebar.selectedItem).toEqual({ type: id === "folder" ? "folder" : "conversation", id });
+    }
+    for (const id of ["one", "folder", "pin", "two"]) {
+      expect(jumpToSidebarSearchMatch(sidebar, "backward")).toBe(true);
+      expect(sidebar.selectedItem).toEqual({ type: id === "folder" ? "folder" : "conversation", id });
+    }
+  });
+
+  test("filter and cursor follow in-place renames and replaced summaries with the same id", () => {
+    const { sidebar } = setupSidebarState();
+    const matches = (query: string) => getVisibleConversationIndicesForQuery(sidebar, query);
+    expect(matches("beta")).toEqual([1, 3]);
+    sidebar.conversations[1].title = "🔥 revised\nBeta";
+    sidebar.conversations[3] = conversation("conv-4", "New title", 4);
+    expect(matches("beta")).toEqual([]);
+    expect(matches("🔥")).toEqual([]);
+    expect(matches("REVISED")).toEqual([1]);
+    openSidebarSearchBar(sidebar, "backward");
+    handleSidebarSearchBarKey(sidebar, { type: "paste", text: "revised" });
+    handleSidebarSearchBarKey(sidebar, { type: "enter" });
+    expect(sidebar.selectedId).toBe("conv-2");
+    expect(jumpToSidebarSearchMatch(sidebar, "forward")).toBe(true);
+    expect(sidebar.selectedId).toBe("conv-2");
+    sidebar.conversations[1].title = "Unrelated";
+    sidebar.conversations[3].title = "Revised";
+    expect(jumpToSidebarSearchMatch(sidebar, "backward")).toBe(true);
+    expect(sidebar.selectedId).toBe("conv-4");
   });
 
   test(":noh hides sidebar search highlights without clearing the last query", () => {

@@ -8,16 +8,11 @@
 import type { KeyEvent } from "./input";
 import type { ConversationSummary, FolderSummary, SidebarItemRef } from "./messages";
 import type { SidebarSelectableItem } from "./sidebar/items";
-import { sidebarItemKey } from "./sidebar/items";
 import { compareSidebarOrder } from "./sidebar/order";
 import { isTreeFolderView, revealFolderInTree, syncTreeFolderContext, type SidebarFolderView } from "./sidebar/tree";
 import { convDisplayName } from "./messages";
 import { stripMark } from "./marks";
 import { theme } from "./theme";
-import {
-  findAllCaseInsensitiveMatchStarts,
-  findNextSortedMatch,
-} from "./searchutil";
 import { getViewportByWidth, padRightToWidth } from "./textwidth";
 
 export type SidebarSearchDirection = "forward" | "backward";
@@ -101,13 +96,20 @@ export function getSearchableConversationTitle(conv: Pick<ConversationSummary, "
   return stripMark(convDisplayName(conv, ""));
 }
 
-function getSearchFilterConversationTitle(conv: Pick<ConversationSummary, "title">): string {
-  const title = convDisplayName(conv, "");
-  return title.length === 0 || title.charCodeAt(0) < 0x80 ? title : stripMark(title);
+// Live search and row layout both filter every title on each keystroke.
+// Reuse the normalized display text until a rename or summary replacement.
+const searchTitles = new WeakMap<ConversationSummary, { title: string; lower: string }>();
+
+function conversationMatchesQuery(conv: ConversationSummary, lowerQuery: string): boolean {
+  const cached = searchTitles.get(conv);
+  if (cached && cached.title === conv.title) return cached.lower.includes(lowerQuery);
+  const lower = getSearchableConversationTitle(conv).toLowerCase();
+  searchTitles.set(conv, { title: conv.title, lower });
+  return lower.includes(lowerQuery);
 }
 
-function folderMatchesQuery(folder: Pick<FolderSummary, "name">, query: string): boolean {
-  return findAllCaseInsensitiveMatchStarts(folder.name || "Folder", query).length > 0;
+function folderMatchesQuery(folder: FolderSummary, lowerQuery: string): boolean {
+  return (folder.name || "Folder").toLowerCase().includes(lowerQuery);
 }
 
 export function getVisibleFolderIndicesForQuery(
@@ -115,10 +117,11 @@ export function getVisibleFolderIndicesForQuery(
   query: string | null,
 ): number[] {
   const visible: number[] = [];
+  const lowerQuery = query?.toLowerCase();
   for (let i = 0; i < sidebar.folders.length; i++) {
     const folder = sidebar.folders[i];
-    if (query) {
-      if (folderMatchesQuery(folder, query)) visible.push(i);
+    if (lowerQuery) {
+      if (folderMatchesQuery(folder, lowerQuery)) visible.push(i);
       continue;
     }
     if ((folder.parentId ?? null) === (sidebar.currentFolderId ?? null)) visible.push(i);
@@ -131,11 +134,11 @@ export function getVisibleConversationIndicesForQuery(
   query: string | null,
 ): number[] {
   const visible: number[] = [];
-  const scopedToCurrentFolder = !query;
+  const lowerQuery = query?.toLowerCase();
   for (let i = 0; i < sidebar.conversations.length; i++) {
     const conv = sidebar.conversations[i];
-    if (scopedToCurrentFolder && "currentFolderId" in sidebar && (conv.folderId ?? null) !== (sidebar.currentFolderId ?? null)) continue;
-    if (!query || findAllCaseInsensitiveMatchStarts(getSearchFilterConversationTitle(conv), query).length > 0) {
+    if (!lowerQuery && "currentFolderId" in sidebar && (conv.folderId ?? null) !== (sidebar.currentFolderId ?? null)) continue;
+    if (!lowerQuery || conversationMatchesQuery(conv, lowerQuery)) {
       visible.push(i);
     }
   }
@@ -222,36 +225,43 @@ function findNextSidebarSearchMatch(
   direction: SidebarSearchDirection,
 ): SidebarSelectableItem | null {
   if (!query) return null;
-  const entries = [
-    ...sidebar.folders
-      .map((folder) => ({
-        pinned: folder.pinned,
-        sortOrder: folder.sortOrder,
-        item: { type: "folder" as const, id: folder.id },
-        matches: folderMatchesQuery(folder, query),
-      })),
-    ...sidebar.conversations
-      .map((conv) => ({
-        pinned: conv.pinned,
-        sortOrder: conv.sortOrder,
-        item: { type: "conversation" as const, id: conv.id },
-        matches: findAllCaseInsensitiveMatchStarts(getSearchFilterConversationTitle(conv), query).length > 0,
-      })),
-  ].sort(compareSidebarOrder);
-  const matches = entries
-    .map((entry, index) => entry.matches ? index : -1)
-    .filter(index => index !== -1);
-  if (matches.length === 0) return null;
+  const { folders, conversations } = sidebar;
+  const lowerQuery = query.toLowerCase();
+  // Use the stable order of the display sort for ties: folders first, then
+  // conversations, each in list order. The origin need not match the query.
+  const folderCount = folders.length;
+  const entryAt = (i: number) => i < folderCount ? folders[i] : conversations[i - folderCount];
+  const before = (a: number, b: number) => {
+    const order = compareSidebarOrder(entryAt(a), entryAt(b)) || a - b;
+    return direction === "forward" ? order < 0 : order > 0;
+  };
+  let origin = -1;
+  if (fromItem?.type === "folder") origin = folders.findIndex(f => f.id === fromItem.id);
+  if (fromItem?.type === "conversation") {
+    const index = conversations.findIndex(c => c.id === fromItem.id);
+    if (index >= 0) origin = folderCount + index;
+  }
 
-  const selectedKey = sidebarItemKey(fromItem ?? null);
-  const selectedEntryIndex = selectedKey
-    ? entries.findIndex(entry => sidebarItemKey(entry.item) === selectedKey)
-    : -1;
-  const fromIndex = selectedEntryIndex === -1
-    ? direction === "forward" ? -1 : entries.length
-    : selectedEntryIndex;
-  const matchIndex = findNextSortedMatch(matches, fromIndex, direction);
-  return matchIndex == null ? null : entries[matchIndex]?.item ?? null;
+  // Select the nearest match and the wraparound fallback in one scan,
+  // without allocating and sorting a second sidebar for each typed character.
+  let next = -1;
+  let wrap = -1;
+  for (let i = 0; i < folderCount + conversations.length; i++) {
+    const matches = i < folderCount
+      ? folderMatchesQuery(folders[i], lowerQuery)
+      : conversationMatchesQuery(conversations[i - folderCount], lowerQuery);
+    if (!matches) continue;
+    if (origin === -1 || before(origin, i)) {
+      if (next === -1 || before(i, next)) next = i;
+    } else if (wrap === -1 || before(i, wrap)) {
+      wrap = i;
+    }
+  }
+  const match = next === -1 ? wrap : next;
+  if (match === -1) return null;
+  return match < folderCount
+    ? { type: "folder", id: folders[match].id }
+    : { type: "conversation", id: conversations[match - folderCount].id };
 }
 
 function restoreSidebarSearchOrigin(sidebar: SidebarSearchableState, search: SidebarSearchState): void {
