@@ -35,33 +35,24 @@ function cloneBlock(block: Block): Block {
   return structuredClone(block);
 }
 
-function toolResultOutputsCompatible(local: Extract<Block, { type: "tool_result" }>, snapshot: Extract<Block, { type: "tool_result" }>): boolean {
-  return local.output === ""
-    || snapshot.output === ""
-    || local.output === snapshot.output
-    || snapshot.output.startsWith(local.output)
-    || local.output.startsWith(snapshot.output);
-}
-
-function snapshotBlockCanCoverLocal(local: Block, snapshot: Block): boolean {
-  if (local.type !== snapshot.type) return false;
-  switch (local.type) {
+/** Can candidate replace existing without losing text or changing tool identity? */
+export function blockCanCover(candidate: Block, existing: Block): boolean {
+  if (candidate.type !== existing.type) return false;
+  switch (existing.type) {
     case "text":
     case "thinking":
-      return snapshot.type === local.type && snapshot.text.startsWith(local.text);
+      return candidate.type === existing.type && candidate.text.startsWith(existing.text);
     case "tool_call":
-      // Tool-call summaries/inputs may be normalized by the daemon, but the id
-      // is stable. A matching daemon tool call is authoritative.
-      return snapshot.type === "tool_call" && local.toolCallId === snapshot.toolCallId;
+      // Regenerated summaries and inputs can differ for the same tool call.
+      return candidate.type === "tool_call" && existing.toolCallId === candidate.toolCallId;
     case "tool_result":
-      // Compact daemon snapshots intentionally omit historical tool output. Treat
-      // an empty/shorter snapshot output as compatible so a later catch-up snapshot
-      // can still repair missed blocks after the tool result; the merge step below
-      // preserves the fuller local output instead of clobbering it.
-      return snapshot.type === "tool_result"
-        && local.toolCallId === snapshot.toolCallId
-        && local.isError === snapshot.isError
-        && toolResultOutputsCompatible(local, snapshot);
+      // Compact snapshots can omit output. Both merge paths retain the fuller
+      // output when one is a prefix of the other.
+      return candidate.type === "tool_result"
+        && existing.toolCallId === candidate.toolCallId
+        && existing.isError === candidate.isError
+        && (existing.output === "" || candidate.output === ""
+          || textsCompatible(candidate.output, existing.output));
   }
 }
 
@@ -89,7 +80,7 @@ export function findSnapshotAlignment(localBlocks: Block[], snapshotBlocks: Bloc
     let matchedSnapshotIndex = -1;
 
     for (let i = snapshotCursor; i < snapshotBlocks.length; i++) {
-      if (snapshotBlockCanCoverLocal(local, snapshotBlocks[i])) {
+      if (blockCanCover(snapshotBlocks[i], local)) {
         matchedSnapshotIndex = i;
         break;
       }

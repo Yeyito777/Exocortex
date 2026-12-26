@@ -1,7 +1,7 @@
 import { log } from "../log";
 import type { Block } from "../messages";
 import type { RenderState } from "../state";
-import { blockStats } from "./streaming-snapshot";
+import { blockCanCover, blockStats } from "./streaming-snapshot";
 
 type DiskSyncSource = "conversation_loaded" | "history_updated";
 
@@ -52,30 +52,6 @@ function cloneBlock(block: Block): Block {
   return structuredClone(block);
 }
 
-function toolResultOutputsCompatible(local: Extract<Block, { type: "tool_result" }>, applied: Extract<Block, { type: "tool_result" }>): boolean {
-  return local.output === ""
-    || applied.output === ""
-    || local.output === applied.output
-    || local.output.startsWith(applied.output)
-    || applied.output.startsWith(local.output);
-}
-
-function localBlockCanCoverApplied(local: Block, applied: Block): boolean {
-  if (local.type !== applied.type) return false;
-  switch (local.type) {
-    case "text":
-    case "thinking":
-      return applied.type === local.type && local.text.startsWith(applied.text);
-    case "tool_call":
-      return applied.type === "tool_call" && local.toolCallId === applied.toolCallId;
-    case "tool_result":
-      return applied.type === "tool_result"
-        && local.toolCallId === applied.toolCallId
-        && local.isError === applied.isError
-        && toolResultOutputsCompatible(local, applied);
-  }
-}
-
 function localBlockStrictlyNewerThanApplied(local: Block, applied: Block): boolean {
   if (local.type !== applied.type) return false;
   switch (local.type) {
@@ -103,7 +79,7 @@ function mergeLocalAssistantExtension(
   for (let i = 0; i < afterBlocks.length; i++) {
     const local = beforeBlocks[i];
     const applied = afterBlocks[i];
-    if (!localBlockCanCoverApplied(local, applied)) return null;
+    if (!blockCanCover(local, applied)) return null;
     if (localBlockStrictlyNewerThanApplied(local, applied)) strictlyNewer = true;
   }
   if (!strictlyNewer) return null;
