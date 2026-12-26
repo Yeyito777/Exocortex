@@ -314,19 +314,22 @@ export class DaemonClient {
       // can cancel it before net.Socket emits connect.
       this.socket = socket;
       let resolved = false;
-      let rejected = false;
+      // The socket listeners live for the whole session. Release the promise
+      // (and its replayed uploads) as soon as this attempt settles.
+      let opening: { resolve: typeof resolve; reject: typeof reject } | null = { resolve, reject };
       const fail = (error: Error) => {
-        if (resolved || rejected) return;
-        rejected = true;
-        reject(error);
+        opening?.reject(error);
+        opening = null;
       };
 
-      socket.on("connect", () => {
-        if (this.socket !== socket || this.sshAlias || this.intentionalDisconnect) {
+      socket.once("connect", () => {
+        if (!opening || this.socket !== socket || this.sshAlias || this.intentionalDisconnect) {
           fail(new Error("Local daemon connection was superseded by another route."));
           socket.destroy();
           return;
         }
+        const ready = opening;
+        opening = null;
         this._connected = true;
         resolved = true;
         const sidebarView = this.sidebarViewHint?.(null);
@@ -337,7 +340,7 @@ export class DaemonClient {
         // command while the socket attempt is still in flight, so a pre-connect
         // queue snapshot would already be stale here.
         const replayedCommands = this.flushPendingCommands();
-        resolve({ replayedCommands });
+        ready.resolve({ replayedCommands });
       });
       socket.on("data", (data) => {
         if (this.socket === socket && this._connected) this.onData(data);

@@ -1008,6 +1008,48 @@ describe("DaemonClient reconnect behavior", () => {
     }) + "\n");
   });
 
+  test("a live local socket releases acknowledged replay payloads", async () => {
+    const socketPath = `/tmp/exocortex-client-retention-${process.pid}-${Date.now()}.sock`;
+    testSockets.push(socketPath);
+    const server = createServer(socket => {
+      let buffer = "";
+      socket.on("data", data => {
+        const lines = (buffer + data.toString()).split("\n");
+        buffer = lines.pop()!;
+        for (const line of lines) {
+          const command = JSON.parse(line);
+          if (command.type === "send_message") socket.write(JSON.stringify({ type: "ack", reqId: command.reqId }) + "\n");
+        }
+      });
+    });
+    testServers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+
+    const client = new DaemonClient(() => {}, socketPath);
+    try {
+      client.sendMessage("c", "queued payload", 1);
+      const replay = await client.connect().then(result => new WeakRef(result.replayedCommands[0]!));
+      const deadline = Date.now() + 2_000;
+      while (client.hasUnresolvedSend("c", 1) && Date.now() < deadline) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      expect(client.hasUnresolvedSend("c", 1)).toBe(false);
+      // WeakRef keeps the target alive until the current job ends.
+      for (let i = 0; i < 5; i++) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        if (!replay.deref()) break;
+      }
+      expect(client.connected).toBe(true);
+      expect(replay.deref()).toBeUndefined();
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("manual disconnect does not fire the connection-lost callback", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;
