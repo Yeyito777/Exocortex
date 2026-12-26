@@ -291,8 +291,15 @@ function detectContentScroll(
   // Unchanged rows (blank lines, a still sidebar-only row) say nothing.
   const first = region.start - 1;
   const last = region.end - 1;
-  const changed: number[] = [];
-  for (let row = first; row <= last; row++) if (!reflows(row, row) && !same(row, row)) changed.push(row);
+  // Cursor, status and small streaming updates rarely touch three rows.
+  // Check the raw payloads first so those frames need no normalized keys.
+  const candidates: number[] = [];
+  for (let row = first; row <= last; row++) {
+    if (prevFrame.rows[row] === nextFrame.rows[row] && prevFrame.pinned?.[row] === nextFrame.pinned?.[row]) continue;
+    if (!reflows(row, row)) candidates.push(row);
+  }
+  if (candidates.length < 3) return 0;
+  const changed = candidates.filter(row => !same(row, row));
   if (changed.length < 3) return 0;
 
   const hint = nextFrame.viewStart - prevFrame.viewStart;
