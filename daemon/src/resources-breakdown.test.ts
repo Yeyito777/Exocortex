@@ -269,6 +269,32 @@ describe("readers", () => {
     }
   });
 
+  test("Linux: exec refreshes the process label and owner without resetting its CPU clock", async () => {
+    dir = mkdtempSync(join(tmpdir(), "rb-exec-"));
+    mkdirSync(join(dir, "42"));
+    let at = 0;
+    const metadata: string[] = [];
+    const reader = createLinuxReader({
+      procDir: dir,
+      now: () => ++at,
+      read: path => {
+        if (path.endsWith("/stat")) return `42 (${at === 1 ? "sh" : "bun"}) S 1 42 42 0 -1 0 0 0 0 0 ${500 + 20 * at} 0 0 0 20 0 1 0 777 0 256 0`;
+        metadata.push(path.split("/").at(-1)!);
+        if (path.endsWith("/cgroup")) return at === 1 ? "0::/session-4.scope" : "0::/exocortex-bash-4-worker.service";
+        if (path.endsWith("/cmdline")) return "bun\0worker.ts\0";
+        if (path.endsWith("/environ")) return "EXOCORTEX_PARENT_CONV_ID=conv-a\0";
+        return null;
+      },
+    });
+    const before = await reader.read(new Set());
+    const after = await reader.read(new Set());
+    await reader.read(new Set());
+    const result = buildBreakdown(after, before, context(), { cores: 2, totalMemoryBytes: 2 ** 30, host: "test", sampledAt: 2 });
+    expect(result.groups[0]).toMatchObject({ key: "conv:conv-a", cpuPercent: 10, memoryBytes: 256 * 4096 });
+    expect(result.groups[0].processes[0].name).toBe("bun worker.ts");
+    expect(metadata).toEqual(["cgroup", "cgroup", "cmdline", "environ"]);
+  });
+
   test("Linux: /proc and cgroup counters; cgroups and names read once per process", async () => {
     dir = mkdtempSync(join(tmpdir(), "rb-proc-"));
     const proc = join(dir, "proc");

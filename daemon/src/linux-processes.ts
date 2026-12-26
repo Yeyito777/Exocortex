@@ -1,6 +1,6 @@
 /**
  * Every process of this machine and its CPU and memory, from Linux's /proc:
- * /proc/<pid>/stat each time, its cgroup and command line once per process.
+ * /proc/<pid>/stat each time, its cgroup and command line again when the command changes.
  *
  * Reading a process's stat waits while that process changes its memory map, so
  * one reading of a busy machine can block for a second: the daemon has it done
@@ -131,8 +131,10 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
   const hz = options.ticksPerSecond ?? 100;
   const pageSize = options.pageSize ?? 4096;
   const now = options.now ?? (() => performance.now() / 1000);
-  /** Cgroup and name never change for a process: read once. */
-  let known = new Map<string, Pick<RawProcess, "cgroup" | "name" | "envConvId" | "codexThreadId">>();
+  // An exec can replace a launcher in place. Keep the same CPU key but
+  // refresh metadata when stat reports a different command.
+  type ProcessInfo = Pick<RawProcess, "cgroup" | "name" | "envConvId" | "codexThreadId"> & { comm: string };
+  let known = new Map<string, ProcessInfo>();
   return {
     async read(cgroups) {
       const at = now();
@@ -156,7 +158,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
         const key = `${pid}:${stat.start}`;
         const kernel = (stat.flags & PF_KTHREAD) !== 0;
         let info = known.get(key);
-        if (!info) {
+        if (info?.comm !== stat.comm) {
           const cgroupLine = kernel ? null : read(join(procDir, name, "cgroup"));
           const cgroup = cgroupLine ? /^0::(.*)$/m.exec(cgroupLine)?.[1]?.trim() ?? null : null;
           let label = stat.comm;
@@ -183,7 +185,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
           if (cgroup && CODEX_SCOPE.test(cgroup)) {
             codexThreadId = /(?:^|\0)CODEX_THREAD_ID=([^\0]+)/.exec(read(join(procDir, name, "environ")) ?? "")?.[1];
           }
-          info = { cgroup, name: label, ...(envConvId ? { envConvId } : {}), ...(codexThreadId ? { codexThreadId } : {}) };
+          info = { comm: stat.comm, cgroup, name: label, ...(envConvId ? { envConvId } : {}), ...(codexThreadId ? { codexThreadId } : {}) };
         }
         if (info.cgroup) current?.add(info.cgroup);
         seen.set(key, info);
