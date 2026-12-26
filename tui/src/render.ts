@@ -1104,8 +1104,11 @@ function renderMessageArea(
         if (inVisual) {
           let first = -1;
           let last = -1;
+          // The selected bounds belong to a canonical line. A reflowed
+          // row may span several, but adjacent cells usually share one.
+          let range: ReturnType<typeof selectedCols> = null;
           cells.forEach((cell, index) => {
-            const range = cell.col === null ? null : selectedCols(cell.lineIndex);
+            if (index === 0 || cell.lineIndex !== cells[index - 1].lineIndex) range = selectedCols(cell.lineIndex);
             const selected = cell.col === null
               // A wrap point of the canonical layout: selected when the selection runs past it.
               ? cell.lineIndex >= vStartRow && cell.lineIndex < vEndRow
