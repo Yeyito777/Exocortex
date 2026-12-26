@@ -14,7 +14,7 @@ import { basename } from "node:path";
 import { job } from "./freeze-monitor";
 import { startCommand, type CommandResult, type CommandSpec } from "./command-run";
 import type { CommandReply, CommandRequest } from "./command-worker";
-import { createLinuxReader, type ProcessReading } from "./linux-processes";
+import { createLinuxReader, type CgroupSelection, type ProcessReading } from "./linux-processes";
 import { log } from "./log";
 
 export type { CommandResult } from "./command-run";
@@ -77,8 +77,8 @@ export async function readTableAhead(path: string, table: string, column: string
 
 let processes: ReturnType<typeof createLinuxReader> | null = null;
 
-/** Every process of this machine, and the CPU counters of `cgroups` (linux-processes.ts). */
-export async function readLinuxProcesses(cgroups: ReadonlySet<string>): Promise<ProcessReading> {
+/** Every process of this machine and the selected cgroup CPU counters (linux-processes.ts). */
+export async function readLinuxProcesses(cgroups: CgroupSelection): Promise<ProcessReading> {
   if (!enabled) return (processes ??= createLinuxReader()).read(cgroups);
   const answer = await ask(worker ??= createWorker(), { id: ++nextId, readProcesses: cgroups });
   return (answer as Extract<Answer, { processes: unknown }>).processes;

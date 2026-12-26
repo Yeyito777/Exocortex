@@ -475,9 +475,7 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
 
   const sample = async (source: ProcessReader, mine: number): Promise<void> => {
     const owners = context();
-    const cgroups = new Set<string>();
-    for (const process of previous?.processes ?? []) if (process.cgroup) cgroups.add(process.cgroup);
-    const reading = await source.read(cgroups);
+    const reading = await source.read("current");
     if (!stillWatching(mine)) return;
     const breakdown = buildBreakdown(reading, previous, owners, {
       cores: (deps.cores ?? (() => cpus().length))(),

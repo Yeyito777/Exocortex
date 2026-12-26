@@ -40,8 +40,12 @@ export interface ProcessReading {
   at: number;
 }
 
+/** The breakdown needs a CPU baseline for each group in this very scan.
+ * Callers interested only in RSS can request an empty set instead. */
+export type CgroupSelection = "current" | ReadonlySet<string>;
+
 export interface ProcessReader {
-  read(cgroups: ReadonlySet<string>): Promise<ProcessReading>;
+  read(cgroups: CgroupSelection): Promise<ProcessReading>;
 }
 
 export const INTERPRETERS = /^(bun|node|deno|python[\d.]*|ruby|perl|uv)$/;
@@ -134,6 +138,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
       const at = now();
       const processes: RawProcess[] = [];
       const seen: typeof known = new Map();
+      const current = cgroups === "current" ? new Set<string>() : null;
       let names: string[];
       try {
         names = readdirSync(procDir);
@@ -180,6 +185,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
           }
           info = { cgroup, name: label, ...(envConvId ? { envConvId } : {}), ...(codexThreadId ? { codexThreadId } : {}) };
         }
+        if (info.cgroup) current?.add(info.cgroup);
         seen.set(key, info);
         processes.push({
           pid,
@@ -196,7 +202,7 @@ export function createLinuxReader(options: LinuxReaderOptions = {}): ProcessRead
       }
       known = seen;
       const cgroupCpuSeconds = new Map<string, number>();
-      for (const path of cgroups) {
+      for (const path of current ?? cgroups) {
         const usage = parseCgroupCpuStat(read(join(cgroupDir, path, "cpu.stat")) ?? "");
         if (usage !== null) cgroupCpuSeconds.set(path, usage);
       }

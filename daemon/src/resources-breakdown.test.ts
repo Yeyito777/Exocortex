@@ -219,6 +219,56 @@ describe("readers", () => {
     dir = null;
   });
 
+  test("Linux: first CPU update includes work by exited children and samples only current cgroups", async () => {
+    dir = mkdtempSync(join(tmpdir(), "rb-cpu-"));
+    for (const pid of [41, 42, 43]) mkdirSync(join(dir, String(pid)));
+    const probes: string[] = [];
+    let at = 0;
+    const reader = createLinuxReader({
+      procDir: dir,
+      cgroupDir: join(dir, "counters"),
+      now: () => ++at,
+      read: path => {
+        if (path.endsWith("/cpu.stat")) {
+          probes.push(path.split("/").slice(-2).join("/"));
+          return `usage_usec ${at * 3_000_000}\n`;
+        }
+        const pid = Number(path.split("/").at(-2));
+        if (pid === 43 && at > 1) return null;
+        if (path.endsWith("/stat")) return `${pid} (cc) S 1 42 42 0 -1 0 0 0 0 0 ${at * 10} 0 0 0 20 0 1 0 777 0 256 0`;
+        if (path.endsWith("/cgroup")) return `0::/${pid === 43 ? "gone" : "build"}.service\n`;
+        return null;
+      },
+    });
+    const sent: ResourcesBreakdownEvent[] = [];
+    const watch = createResourcesBreakdownWatch({
+      send: (_, event) => sent.push(event as ResourcesBreakdownEvent),
+      conversationTitle: () => "",
+      relays: () => [],
+      shellRunners: () => [],
+      createReader: () => reader,
+      cores: () => 4,
+      totalMemoryBytes: () => 2 ** 30,
+      host: () => "fixture",
+      daemonCgroup: () => null,
+    });
+    const client = { socket: { destroyed: false } } as never;
+    try {
+      watch.handle(client, { watch: true });
+      await watch.settled();
+      watch.handle(client, { watch: true });
+      await watch.settled();
+      expect(sent[1].breakdown.groups[0]).toMatchObject({ name: "build", processCount: 2, cpuPercent: 75, memoryBytes: 2 * 256 * 4096 });
+      expect(sent[1].breakdown.groups[0].processes.map(p => p.cpuPercent)).toEqual([2.5, 2.5]);
+      expect(probes.sort()).toEqual(["build.service/cpu.stat", "build.service/cpu.stat", "gone.service/cpu.stat"]);
+      probes.length = 0;
+      await reader.read(new Set());
+      expect(probes).toEqual([]);
+    } finally {
+      watch.dispose();
+    }
+  });
+
   test("Linux: /proc and cgroup counters; cgroups and names read once per process", async () => {
     dir = mkdtempSync(join(tmpdir(), "rb-proc-"));
     const proc = join(dir, "proc");

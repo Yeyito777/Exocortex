@@ -1,10 +1,10 @@
 /** Work for commands.ts off the daemon's main thread: starts and collects commands, reads the chat list's table ahead at boot, and /proc for the resources panel. */
 
 import { startCommand, type CommandResult, type CommandSpec } from "./command-run";
-import { createLinuxReader, type ProcessReading } from "./linux-processes";
+import { createLinuxReader, type CgroupSelection, type ProcessReading } from "./linux-processes";
 import { readTableAhead } from "./table-read-ahead";
 
-export type CommandRequest = { id: number; run: CommandSpec } | { id: number; kill: true } | { id: number; readAhead: { path: string; table: string; column: string } } | { id: number; readProcesses: ReadonlySet<string> };
+export type CommandRequest = { id: number; run: CommandSpec } | { id: number; kill: true } | { id: number; readAhead: { path: string; table: string; column: string } } | { id: number; readProcesses: CgroupSelection };
 export type CommandReply =
   | { id: number; result: Omit<CommandResult, "stdout" | "stderr"> & { stdout: Uint8Array; stderr: Uint8Array } }
   | { id: number; pages: number }
