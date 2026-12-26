@@ -2524,6 +2524,46 @@ describe("agent messages", () => {
       expect(shows(state, "Reported to my parent.")).toBe(false);
     });
 
+    test("agent chat folds a failed send when the full tool history is loaded", () => {
+      const state = childChat();
+      const report = reportTurn("Delivered.");
+      if (report.role !== "assistant") throw new Error("missing report");
+      report.blocks.unshift(
+        { type: "tool_call", toolCallId: "failed", toolName: "exo", input: { message: { conversation: "parent", text: "Did not arrive." } }, summary: "" },
+        { type: "tool_result", toolCallId: "failed", toolName: "exo", output: "refused", isError: true },
+      );
+      state.messages = [brief("Start."), report];
+      expect(shows(state, "Delivered.")).toBe(true);
+      expect(shows(state, "Did not arrive.")).toBe(false);
+      state.showTurnWork = true;
+      expect(shows(state, "Did not arrive.")).toBe(true);
+    });
+
+    test("agent chat retracts a send when its error arrives after an inline reminder", () => {
+      const state = childChat();
+      const report = reportTurn("Attempted.");
+      if (report.role !== "assistant") throw new Error("missing report");
+      report.blocks = report.blocks.slice(0, 1);
+      state.messages = [brief("Start."), report, { role: "system", text: "Reminder", metadata: meta(1_500, { reminder: true }) }];
+      state.pendingAI = createPendingAI(1_000, MODEL);
+      expect(shows(state, "Attempted.")).toBe(true);
+      state.pendingAI.blocks.push({ type: "tool_result", toolCallId: "e1", toolName: "exo", output: "refused", isError: true });
+      expect(shows(state, "Attempted.")).toBe(false);
+      state.messages.push(state.pendingAI);
+      state.pendingAI = null;
+      expect(shows(state, "Attempted.")).toBe(false);
+    });
+
+    test("agent chat refreshes a cached recipient when its title arrives before the brief loads", () => {
+      const state = childChat();
+      state.historyHasOlder = true;
+      state.historyStartIndex = 3;
+      state.messages = [reportTurn("Delivered.")];
+      expect(shows(state, "→ Paramount")).toBe(true);
+      state.sidebar.conversations = state.sidebar.conversations.map(conv => conv.id === PARENT ? { ...conv, title: "New title" } : conv);
+      expect(shows(state, "→ New title")).toBe(true);
+    });
+
     test("a long brief shows only its start, by lines and by length; Ctrl+O shows it whole", () => {
       const state = childChat();
       const lines = Array.from({ length: 10 }, (_, i) => `step ${i + 1}`);

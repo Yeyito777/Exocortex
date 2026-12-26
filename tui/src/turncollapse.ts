@@ -195,8 +195,8 @@ export interface AssistantPlan {
   hidden: readonly boolean[] | null;
   /** A folded turn with no reply drops its model/tokens/time line. */
   metaHidden?: boolean;
-  /** Agent chat: per block, true for an exo message it sent, shown as its message. */
-  sends?: readonly boolean[];
+  /** Agent chat: recipient label by block index for the exo messages it sent. */
+  sendTargets?: ReadonlyMap<number, string>;
 }
 
 /**
@@ -466,7 +466,7 @@ export function planHistory(input: PlanHistoryInput): HistoryPlan {
   if (!input.chat) planAutomation(messages, start, plans, signatures, input);
   if (input.chat) pending = planChat(messages, start, plans, signatures, pendingContinues ? pending : null, input.startsTranscript === true, pendingAI?.metadata?.startedAt);
   if (input.chat) revealOwnerInterrupts(messages, start, plans, signatures, input.startsTranscript === true);
-  if (input.chat && input.agentChat) pending = planAgentChat(messages, start, plans, signatures, pending, input.agentChat, input.conversationTitle);
+  if (input.chat && input.agentChat) pending = planAgentChat(messages, start, plans, signatures, pending, input.agentChat, input);
   return { collapse, messages: plans, signatures, pending };
 }
 
@@ -559,9 +559,15 @@ function planAgentChat(
   signatures: string[],
   pending: PendingPlan | null,
   chat: AgentChatInput,
-  conversationTitle: ((id: string) => string | null) | undefined,
+  { conversationTitle, pendingAI }: PlanHistoryInput,
 ): PendingPlan | null {
-  for (let index = start; index < messages.length; index++) {
+  // Match the daemon's chatEntry even with full tool history. Read backwards:
+  // a reminder can put the result in a later fragment or the live tail.
+  const failed = new Set<string>();
+  for (const block of pendingAI?.blocks ?? []) {
+    if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
+  }
+  for (let index = messages.length - 1; index >= start; index--) {
     const msg = messages[index]!;
     if (msg.role === "user") {
       const automation = msg.metadata?.automation;
@@ -576,28 +582,26 @@ function planAgentChat(
       continue;
     }
     if (msg.role !== "assistant") continue;
-    let sends: boolean[] | null = null;
-    msg.blocks.forEach((block, blockIndex) => {
+    let targets: Map<number, string> | undefined;
+    for (let i = msg.blocks.length - 1; i >= 0; i--) {
+      const block = msg.blocks[i]!;
+      if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
+      if (block.type !== "tool_call" || failed.has(block.toolCallId)) continue;
       const send = exoMessageOf(block);
-      if (!send || agentSendTarget(send.to, chat) === null) return;
-      sends ??= msg.blocks.map(() => false);
-      sends[blockIndex] = true;
-    });
-    if (!sends) continue;
-    const shown: boolean[] = sends;
-    plans[index - start] = { kind: "assistant", hidden: shown.map(send => !send), metaHidden: true, sends: shown };
-    signatures[index - start] = `x${shown.map(send => send ? 1 : 0).join("")}`;
+      if (!send) continue;
+      const id = agentSendTarget(send.to, chat);
+      if (id === null) continue;
+      const title = plainLine(conversationTitle?.(id) || (send.to === "parent" ? "parent" : id));
+      (targets ??= new Map()).set(i, title);
+    }
+    if (!targets) continue;
+    const hidden = msg.blocks.map((_, i) => !targets.has(i));
+    plans[index - start] = { kind: "assistant", hidden, metaHidden: true, sendTargets: targets };
+    // A target's title can arrive or change without the tool block changing.
+    signatures[index - start] = `x${JSON.stringify([...targets])}`;
   }
   // Like his own turns: a live turn shows its Working row; its sends land above it.
   return pending ? { ...pending, chat: "owner" } : pending;
-}
-
-/** Where an agent chat's exo message went, for its info line: the target's title, else its id. */
-export function agentSendTitle(block: Block, chat: Pick<AgentChatInput, "parentId">, conversationTitle?: (id: string) => string | null): string | null {
-  const send = exoMessageOf(block);
-  if (!send) return null;
-  const id = send.to === "parent" ? chat.parentId ?? send.to : send.to;
-  return plainLine(conversationTitle?.(id) || (send.to === "parent" ? "parent" : id));
 }
 
 // ── Chat view ───────────────────────────────────────────────────────

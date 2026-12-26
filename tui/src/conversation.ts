@@ -42,7 +42,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { agentSendTitle, automationLabel, liveTurnAwaitsOwner, modelNoticeProvenance, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { automationLabel, liveTurnAwaitsOwner, modelNoticeProvenance, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -1248,17 +1248,16 @@ export function buildMessageLines(
    * Agent chat: an exo message the agent sent, as its message (its text), then
    * one dim row like a send's: `Astra-6.3 | 10:21am | → <where it went>`.
    */
-  const pushAgentSend = (msg: Message, block: Block) => {
+  const pushAgentSend = (msg: Message, block: Block, to: string) => {
     const send = block.type === "tool_call" ? exoMessageOf(block) : null;
     if (!send || !agentChat) return;
     pushAgentMargin(msg);
     pushBlock(block, "sent_message", renderAssistantBlock({ type: "text", text: send.text }));
-    const to = agentSendTitle(block, agentChat, conversationTitle) ?? undefined;
     const sentAt = block.type === "tool_call" ? block.sentAt : undefined;
     const line = msg.metadata
       ? renderChatMetadata({ ...msg.metadata, startedAt: sentAt ?? NaN }, { ...chatMetadataOptions, sent: { to } })[0]
       : undefined;
-    pushLine(line ?? `${theme.dim}${truncateToWidth(`  → ${to ?? ""}`, availableWidth)}${theme.reset}`, msg, "sent_metadata");
+    pushLine(line ?? `${theme.dim}${truncateToWidth(`  → ${to}`, availableWidth)}${theme.reset}`, msg, "sent_metadata");
   };
 
   const trimTrailingBlankAssistantContent = (minLength: number) => {
@@ -1676,8 +1675,9 @@ export function buildMessageLines(
       msg.blocks.forEach((block, blockIndex) => {
         if (assistantPlan?.hidden?.[blockIndex]) return;
         // An agent chat's exo message reads as the agent's message.
-        if (chatView && assistantPlan?.sends?.[blockIndex]) {
-          pushAgentSend(msg, block);
+        const target = assistantPlan?.sendTargets?.get(blockIndex);
+        if (target !== undefined) {
+          pushAgentSend(msg, block, target);
           return;
         }
         // A split reply can reveal the calls between its two parts in
