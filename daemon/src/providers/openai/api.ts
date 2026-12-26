@@ -308,6 +308,7 @@ function currentWebSocketIdleTimeoutMs(): number {
 
 function clearReusableTurnSessionTimer(state: OpenAITurnSessionState): void {
   if (!state.idleTimer) return;
+  if (state.socket) state.socket.onIdleDisconnect = undefined;
   clearTimeout(state.idleTimer);
   state.idleTimer = null;
 }
@@ -939,15 +940,17 @@ export class OpenAITurnSession implements ProviderTurnSession {
     }
 
     const state = this.state;
-    const timer = setTimeout(() => {
-      state.idleTimer = null;
-      if (state.inUse) return;
+    // A disconnected socket can no longer reuse its replay baseline. Release
+    // the full request and its timer even if this key is never leased again.
+    const expire = () => {
+      if (state.idleTimer !== timer || state.inUse) return;
       if (state.key && reusableTurnSessions.get(state.key) === state) {
         reusableTurnSessions.delete(state.key);
       }
-      state.socket?.close();
-      resetReusableTurnSessionState(state);
-    }, timeoutMs);
+      closeReusableTurnSession(state);
+    };
+    const timer = setTimeout(expire, timeoutMs);
+    this.state.socket.onIdleDisconnect = expire;
     (timer as { unref?: () => void }).unref?.();
     state.idleTimer = timer;
     pruneIdleSockets();

@@ -329,7 +329,7 @@ export class OpenAIWebSocketConnection {
 
   close(): void {
     if (this.closed) return;
-    this.closed = true;
+    this.markClosed();
     try {
       this.socket.write(encodeFrame(0x8, Buffer.alloc(0)));
     } catch {}
@@ -337,7 +337,7 @@ export class OpenAIWebSocketConnection {
   }
 
   destroy(): void {
-    this.closed = true;
+    this.markClosed();
     this.pendingRead?.reject(new Error("OpenAI websocket is closed"));
     this.detachSocketListeners();
     this.socket.destroy();
@@ -347,6 +347,14 @@ export class OpenAIWebSocketConnection {
     return this.closed || this.socket.destroyed;
   }
 
+  /** Set only while the owning turn session is parked in the idle cache. */
+  onIdleDisconnect?: () => void;
+
+  private markClosed(): void {
+    this.closed = true;
+    this.onIdleDisconnect?.();
+  }
+
   private readonly onData = (chunk: Buffer): void => {
     this.buffer = Buffer.concat([this.buffer, chunk]);
     this.processBuffer();
@@ -354,12 +362,12 @@ export class OpenAIWebSocketConnection {
 
   private readonly onError = (err: Error): void => {
     this.terminalError = err;
-    this.closed = true;
+    this.markClosed();
     this.pendingRead?.reject(err);
   };
 
   private readonly onClose = (): void => {
-    this.closed = true;
+    this.markClosed();
     if (!this.closeQueued && !this.terminalError) {
       this.queueMessage({ type: "close" });
     }
@@ -382,7 +390,7 @@ export class OpenAIWebSocketConnection {
 
   private failReads(err: Error): void {
     this.terminalError = err;
-    this.closed = true;
+    this.markClosed();
     this.pendingRead?.reject(err);
     this.socket.destroy();
   }
@@ -429,7 +437,7 @@ export class OpenAIWebSocketConnection {
         case 0x8: {
           const code = frame.payload.length >= 2 ? frame.payload.readUInt16BE(0) : undefined;
           const reason = frame.payload.length > 2 ? frame.payload.subarray(2).toString("utf8") : undefined;
-          this.closed = true;
+          this.markClosed();
           this.closeQueued = true;
           try {
             this.socket.write(encodeFrame(0x8, frame.payload));

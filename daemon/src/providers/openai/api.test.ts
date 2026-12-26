@@ -1,4 +1,6 @@
-import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, jest, mock, spyOn, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import type { Socket } from "node:net";
 import { defaultExocortexConfig, writeExocortexConfig } from "@exocortex/shared/config";
 import type { ApiMessage } from "../../messages";
 import {
@@ -23,7 +25,7 @@ import { OPENAI_CODEX_RESPONSES_URL, OPENAI_CODEX_RESPONSES_WS_URL, OPENAI_RESPO
 import { clearCloudflareCookiesForTest } from "./cookies";
 import { accountScopeForKey } from "./auth";
 import type { StoredOpenAIAuth } from "./session";
-import { OpenAIWebSocketHttpError, setOpenAIWebSocketConnectorForTest, type OpenAIWebSocketConnection } from "./websocket";
+import { OpenAIWebSocketHttpError, setOpenAIWebSocketConnectorForTest, OpenAIWebSocketConnection } from "./websocket";
 
 const originalFetch = globalThis.fetch;
 // Real backoff and prewarm waits, shrunk: retries still wait on a timer, just a short one.
@@ -438,6 +440,29 @@ describe("OpenAI standby connection handoff", () => {
     release();
     await Promise.all(pending);
     expect(connections).toBe(4);
+  });
+
+  test("a parked websocket disconnect releases the idle timer immediately", async () => {
+    jest.useFakeTimers();
+    try {
+      for (const event of ["close", "error", "data"]) {
+        const raw = Object.assign(new EventEmitter(), { write() {}, end() {} });
+        const socket = new OpenAIWebSocketConnection(raw as unknown as Socket);
+        setOpenAIWebSocketConnectorForTest(async () => ({ socket, headers: new Headers() }));
+        const turn = createOpenAITurnSession();
+        await turn.getSocketLease({ accessToken: "", accountId: null }, callbacks, { promptCacheKey: "parked" });
+        const before = jest.getTimerCount();
+        turn.close();
+        expect(jest.getTimerCount()).toBe(before + 1);
+        if (event === "data") raw.emit("data", Buffer.from([0x88, 0]));
+        else if (event === "error") raw.emit("error", new Error("socket reset"));
+        else raw.emit("close");
+        expect(jest.getTimerCount()).toBe(before);
+      }
+    } finally {
+      clearOpenAIWebSocketSessionCacheForTest();
+      jest.useRealTimers();
+    }
   });
 
   test("idle cache is bounded and does not evict an active turn", async () => {
