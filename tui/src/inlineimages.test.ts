@@ -273,3 +273,38 @@ test("images follow no daemon flag: a bootstrap without one and an SSH switch ke
   setInlineImageMode("off");
   expect(inlineImagesActive()).toBe(false);
 });
+
+test("switching endpoint discards old preview work before it reaches the new daemon or disk", async () => {
+  const { handleEvent } = await import("./events");
+  const { createInitialState } = await import("./state");
+  const gate = Promise.withResolvers<void>();
+  const saved: string[] = [];
+  const sent: string[] = [];
+  const disk = { get: async () => null, put: (key: string) => { saved.push(key); } };
+  let switched = false;
+  const preview = { format: "png" as const, width: 1, height: 1, base64: "UE5H" };
+  configureInlineImages({
+    disk: () => switched ? disk : null,
+    renderLocal: async (_data, _type, request) => {
+      await gate.promise;
+      if (request.imageId === "old-0") throw new Error("local preview failed");
+      return preview;
+    },
+    fetch: async request => { sent.push(request.imageId); return preview; },
+    onChange: () => {},
+  });
+  const box = { cols: 4, rows: 2 };
+  // Three local renders in flight, then a fourth request waiting for a slot.
+  for (let i = 0; i < 4; i++) {
+    kittyPreview({ ...source, imageId: `old-${i}`, convId: "old", localBase64: i < 3 ? "UE5H" : undefined }, box);
+  }
+  switched = true;
+  handleEvent({ type: "ssh_status", state: "connected", switched: true, mode: "remote", alias: "next", message: "" } as never,
+    createInitialState(), {} as never);
+  gate.resolve();
+  kittyPreview(source, box);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(kittyPreview(source, box).phase).toBe("ready");
+  expect(sent).toEqual([source.imageId]);
+  expect(saved.map(key => key.split(":")[0])).toEqual([source.imageId]);
+});

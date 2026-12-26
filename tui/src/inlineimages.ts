@@ -277,6 +277,7 @@ const MAX_KITTY_DIMENSION = 8192;
 const previews = new Map<string, PreviewEntry>();
 let cachedChars = 0;
 let inFlight = 0;
+let previewRoute = 0;
 const queued: Array<{ key: string; run: () => void }> = [];
 let fetcher: ImagePreviewFetcher | null = null;
 let localRenderer: LocalImageRenderer | null = null;
@@ -302,7 +303,9 @@ function fetcherFor(source: InlineImageSource, daemonFetch: ImagePreviewFetcher)
   const render = localRenderer;
   const base64 = source.localBase64;
   if (!render || !base64) return daemonFetch;
+  const route = previewRoute;
   return request => render(base64, source.mediaType, request).catch((error: unknown) => {
+    if (route !== previewRoute) throw error;
     log("warn", `tui: local image preview ${request.imageId.slice(0, 12)} failed, asking the daemon: ${error instanceof Error ? error.message : String(error)}`);
     return daemonFetch(request);
   });
@@ -361,11 +364,14 @@ function previewSettled(request: ImagePreviewRequest): void {
 
 function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePreviewFetcher, retries: number, urgent = false): void {
   const run = () => {
+    const route = previewRoute;
     inFlight++;
     fetch(request).then(preview => {
+      if (route !== previewRoute) return;
       store(key, { phase: "ready", preview });
       diskTier()?.put(key, preview);
     }, error => {
+      if (route !== previewRoute) return;
       const message = error instanceof Error ? error.message : String(error);
       const delay = TRANSIENT_RETRY_MS[retries];
       if (delay !== undefined && isTransientFailure(message, request)) {
@@ -384,6 +390,7 @@ function enqueueFetch(key: string, request: ImagePreviewRequest, fetch: ImagePre
       log("warn", `tui: image preview ${request.imageId.slice(0, 12)} failed: ${message}`);
       store(key, { phase: "error", error: message, retryAt: isNetworkFailure(message) ? Date.now() + NETWORK_RETRY_MS : Infinity });
     }).finally(() => {
+      if (route !== previewRoute) return;
       inFlight--;
       runQueued();
       previewSettled(request);
@@ -443,6 +450,24 @@ async function fromDisk(disk: ImagePreviewTier, key: string, localKey?: string):
   if (!localKey) return null;
   const local = await disk.get(localKey).catch(() => null);
   return local && local.format === "png" && local.base64.length <= MAX_LOCAL_KITTY_CHARS ? { key: localKey, preview: local } : null;
+}
+
+/**
+ * Queued requests, retries and local-render fallbacks belong to the endpoint
+ * they started on. Keep completed pixels keyed by content, but give the new
+ * endpoint its own slots immediately, even while old renders are finishing.
+ */
+export function imagePreviewRouteSwitched(): void {
+  previewRoute++;
+  inFlight = 0;
+  queued.length = 0;
+  for (const timer of retryTimers) clearTimeout(timer);
+  retryTimers.clear();
+  fetchWhenResting(null, () => {});
+  for (const [key, entry] of previews) {
+    if (entry.phase !== "ready") previews.delete(key);
+  }
+  generation++;
 }
 
 /**
@@ -935,15 +960,9 @@ export function renderInlineImageStrip(
 
 export const inlineImagesInternalsForTest = {
   reset(): void {
-    for (const timer of retryTimers) clearTimeout(timer);
-    retryTimers.clear();
-    if (restTimer) clearTimeout(restTimer);
-    restTimer = null;
-    restingOn = null;
+    imagePreviewRouteSwitched();
     previews.clear();
     cachedChars = 0;
-    inFlight = 0;
-    queued.length = 0;
     fetcher = null;
     localRenderer = null;
     diskTier = () => null;

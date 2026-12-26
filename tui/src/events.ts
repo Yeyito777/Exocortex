@@ -63,6 +63,7 @@ import { handleDisplayBlocksError, handleDisplayBlocksLoaded } from "./events/el
 import { handleToolsAvailable } from "./events/provider";
 import { formatConversationDefaults, receiveConversationDefaults } from "./events/conversation-defaults";
 import { hydratePendingAIFromSnapshot } from "./events/pending-ai";
+import { imagePreviewRouteSwitched } from "./inlineimages";
 import { handleUserMacroError, handleUserMacrosEvent, userMacrosRouteSwitched } from "./usermacros/controller";
 import type { DaemonActions } from "./events/types";
 import { accountsMayHaveChanged, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
@@ -629,6 +630,7 @@ export function handleEvent(
         state.sshConnecting = { phase: "probing", message: event.message };
       } else if (event.state === "connected" && event.switched) {
         state.macroEnvironment = null;
+        imagePreviewRouteSwitched();
         userMacrosRouteSwitched(state);
         state.conversationDefaults = null;
         state.sshConnecting = {
