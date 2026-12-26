@@ -1,4 +1,7 @@
 import { log } from "./log";
+import { flushDiskSync } from "./disk-queue";
+import { getDaemonShutdownMode } from "./daemon-lifecycle";
+import type { AbortCommand } from "./protocol";
 import { cancelRequestedRestartForStop } from "./requested-restart";
 import { appWorkingDirectoryGone } from "./app-workspaces";
 import { getClaudeCodeSession } from "./providers/anthropic/session";
@@ -10,8 +13,12 @@ import {
   consumeActiveGoalRestartMarker,
   normalizeConvIds,
   PREPARE_RESTART_MAX_SETTLE_MS,
-  readInterruptedStreamIds,
-  writeInterruptedStreamIds,
+  preparedTurns,
+  readInterruptedTurns,
+  writeInterruptedTurns,
+  writeLiveTurns,
+  replayIds,
+  type InterruptedTurns,
 } from "./restart-markers";
 import { orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type AssistantTurnOutcome } from "./orchestrator";
 import { broadcastUsageUpdate, type DaemonServer } from "./server";
@@ -30,6 +37,7 @@ import {
   hasSubagentTaskStarted,
   type SubagentProgress,
   listPendingSubagentNotifications,
+  pendingSubagentNotificationsPath,
   settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -61,18 +69,92 @@ const SHUTDOWN_SETTLE_POLL_MS = 10;
  * Conversations this daemon is to replay whose turn has not begun: a big one
  * takes seconds to load. Stopped again before that, it leaves them to the next.
  */
-const notReplayedYet = new Map<string, { handoff?: symbol; notificationId?: string }>();
+const notReplayedYet = new Map<string, {
+  turnId?: string;
+  handoff?: symbol;
+  notificationId?: string;
+  adopted?: ReturnType<typeof getClaudeCodeSession>;
+}>();
 
-function trackReplay<T extends AssistantTurnOutcome>(convId: string, turn: Promise<T>, notificationId?: string): Promise<T> {
+function trackReplay<T extends AssistantTurnOutcome>(
+  convId: string, turn: Promise<T>, adopted: ReturnType<typeof getClaudeCodeSession>, notificationId?: string,
+): Promise<T> {
   // The orchestrator reserves the handoff synchronously before loading.
-  const pending = { handoff: convStore.getStreamHandoffToken(convId), notificationId };
+  const pending = { turnId: convStore.getStreamTurnId(convId), handoff: convStore.getStreamHandoffToken(convId), adopted, notificationId };
   notReplayedYet.set(convId, pending);
+  const forget = () => {
+    if (notReplayedYet.get(convId) === pending) notReplayedYet.delete(convId);
+  };
   turn.then((outcome) => {
     // A shutdown refusal releases the reservation itself. It still needs replay.
     if (outcome.shutdownRefused) pending.handoff = undefined;
-    else notReplayedYet.delete(convId);
-  }, () => { notReplayedYet.delete(convId); });
+    else forget();
+  }, forget);
   return turn;
+}
+
+// If startup I/O fails, main opens the gate with the previous marker still
+// on disk. A newly admitted prompt supersedes only that chat's old record.
+// Successful boots never need synchronous marker I/O on this path.
+let unconsumedRecovery = false;
+
+export function journalLiveTurns(ids: string[]): void {
+  if (unconsumedRecovery && ids.length && !getDaemonShutdownMode()) {
+    try {
+      const turns = readInterruptedTurns();
+      const size = turns.size;
+      for (const id of ids) turns.delete(id);
+      if (size !== turns.size) writeInterruptedTurns(turns);
+      unconsumedRecovery = turns.size > 0;
+    } catch (err) {
+      log("error", `restart-recovery: cannot retire obsolete restart records: ${err}`);
+    }
+  }
+  writeLiveTurns(ids, convStore.getStreamTurnId);
+}
+
+/**
+ * Check the intended turn before clearing a reservation, pausing a goal or
+ * touching disk. A replay keeps its logical id, but runs with a new startedAt.
+ * A legacy timestamp with no matching job must not stop a queued successor.
+ */
+export function acceptStreamStop(cmd: AbortCommand): boolean {
+  const id = cmd.convId;
+  const loading = notReplayedYet.get(id);
+  const restarting = getDaemonShutdownMode() === "restart";
+  // A replay refused by shutdown can already have released its reservation.
+  const current = convStore.getStreamTurnId(id) ?? (restarting && !loading?.handoff ? loading?.turnId : undefined);
+  // A failed startup can release waiting Stops without having consumed the
+  // marker. Consult it only for an idle, explicitly named turn or at shutdown.
+  const checkMarker = restarting || (!current && cmd.expectedTurnId !== undefined);
+  const turns = checkMarker && cmd.reason !== "daemon-restart" ? preparedTurns() : undefined;
+  const prepared = turns?.get(id);
+  // The controller may already have unwound. Only an explicit id can still
+  // target a prepared turn. A timestamp does not survive a restart.
+  const target = current ?? (cmd.expectedTurnId !== undefined ? prepared?.turnId : undefined);
+  if (cmd.expectedTurnId !== undefined) {
+    if (target !== cmd.expectedTurnId) return false;
+  } else if (cmd.expectedStartedAt !== undefined
+      && cmd.expectedStartedAt !== (convStore.getStreamingStartedAt(id) ?? convStore.getHandoffStartedAt(id))) {
+    return false;
+  }
+  if (cmd.reason === "daemon-restart") return true;
+
+  // A restart request may have selected shutdown mode before its snapshot.
+  // Keep a negative record even then: the relay or journal may request replay.
+  if (turns && target && !prepared?.stopped) {
+    turns.set(id, { turnId: target, stopped: true });
+    writeInterruptedTurns(turns);
+    convStore.cancelRestartRecovery(id);
+    notReplayedYet.delete(id);
+    settlePendingSubagentNotifications(id, { ok: false, aborted: true, blocks: [] });
+  }
+  // Until the provider binds, clearing the reservation alone leaves an
+  // adopted relay running. Close only the process captured for that replay.
+  if (loading?.handoff && loading.handoff === convStore.getStreamHandoffToken(id)) {
+    loading.adopted?.close("the user stopped this turn during restart");
+  }
+  return true;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -101,17 +183,21 @@ export function clearRestartRecoveryForStop(): number {
  * persisted history.
  */
 export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_RESTART_MAX_SETTLE_MS): Promise<PrepareShutdownReplayResult> {
-  const interrupted = new Set<string>();
-  try {
-    for (const id of readInterruptedStreamIds()) interrupted.add(id);
-  } catch {
-    // If the file is corrupt, overwrite it below with the currently observed streams.
-  }
-
+  // Several preparations can overlap. Only add newly observed turns to
+  // the current marker, never rewrite a stale snapshot after a Stop or another
+  // preparation updated the file while we were awaiting provider cleanup.
+  const observed = new Map<string, string | undefined>();
   const record = (ids: string[]): void => {
-    const before = interrupted.size;
-    for (const id of ids) interrupted.add(id);
-    if (interrupted.size > before) writeInterruptedStreamIds(interrupted);
+    let turns: InterruptedTurns | undefined;
+    for (const id of ids) {
+      const turnId = convStore.getStreamTurnId(id) ?? notReplayedYet.get(id)?.turnId;
+      if (observed.has(id) && observed.get(id) === turnId) continue;
+      observed.set(id, turnId);
+      turns ??= preparedTurns();
+      const prior = turns.get(id);
+      if (!prior || (turnId && prior.turnId !== turnId)) turns.set(id, { turnId });
+    }
+    if (turns) writeInterruptedTurns(turns);
   };
 
   const abortRunning = (ids: string[]): void => {
@@ -153,10 +239,8 @@ export async function prepareCatchableShutdownForReplay(timeoutMs = PREPARE_REST
     abortRunning(stillStreaming);
   }
 
-  if (interrupted.size > 0) writeInterruptedStreamIds(interrupted);
-
   return {
-    convIds: [...interrupted],
+    convIds: replayIds(preparedTurns()),
     stillStreaming,
   };
 }
@@ -227,18 +311,38 @@ function buildRecoveryCallbacks(server: DaemonServer, convId: string) {
  * `progress`: what readSubagentProgress found; what it lacks is read here.
  */
 export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: readonly string[] = [], progress: SubagentProgress = new Map()): string[] {
-  let convIds: string[];
+  unconsumedRecovery = true;
+  let interrupted: InterruptedTurns;
   try {
-    convIds = readInterruptedStreamIds();
+    interrupted = readInterruptedTurns();
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log("error", `restart-recovery: cannot read interrupted streams file: ${message}`);
+    // Only discard malformed content. A temporary I/O failure must leave all
+    // prepared turns and Stop records available for a subsequent recovery.
+    if (!(err instanceof SyntaxError)) throw err;
+    log("error", `restart-recovery: cannot read interrupted streams file: ${err.message}`);
     clearInterruptedStreamIds();
     // Durable subagent records below remain independently recoverable even if
     // the generic interrupted-stream marker was damaged.
-    convIds = [];
+    interrupted = new Map();
   }
-  convIds = normalizeConvIds([...convIds, ...alsoReplay]);
+  // A detached session can still be working despite a Stop after preparation.
+  // Startup gates new prompts until this takeover has finished.
+  let convIds = normalizeConvIds([...replayIds(interrupted), ...alsoReplay]).filter(id => {
+    if (!interrupted.get(id)?.stopped) return true;
+    getClaudeCodeSession(id)?.close("the user stopped this turn during restart");
+    return false;
+  });
+
+  // Stop writes its marker synchronously, but an interrupted notification save
+  // may still show the child as running. Retire it before consuming the marker
+  // so a second boot cannot start the task again.
+  let settledStop = false;
+  for (const [id, turn] of interrupted) {
+    if (!turn.stopped) continue;
+    const { ready, removed } = settlePendingSubagentNotifications(id, { ok: false, aborted: true, blocks: [] });
+    if (ready.length || removed.length) settledStop = true;
+  }
+  if (settledStop) flushDiskSync(pendingSubagentNotificationsPath(), { throwOnError: true });
 
   const persistedRunningNotifications = listPendingSubagentNotifications({ state: "running" });
   // A child suspended in a deferred Chrono sleep/wait is still working: its
@@ -284,15 +388,11 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
     })) broadcastConversationUpdated(server, record.parentConvId);
   }
 
-  if (convIds.length === 0) {
-    clearInterruptedStreamIds();
-    return [];
-  }
-
   // Clear once we have captured the work list. This avoids an infinite replay
   // loop if a recovered replay itself errors or crashes the daemon. One that has
   // not begun when the daemon is restarted again is recorded anew (trackReplay).
-  clearInterruptedStreamIds();
+  clearInterruptedStreamIds({ required: true });
+  unconsumedRecovery = false;
 
   const scheduled: string[] = [];
   for (const convId of convIds) {
@@ -329,6 +429,8 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
 
     scheduled.push(convId);
     const callbacks = buildRecoveryCallbacks(server, convId);
+    const replayTurnId = interrupted.get(convId)?.turnId;
+    const adopted = alsoReplay.includes(convId) ? getClaudeCodeSession(convId) : undefined;
     const pendingNotification = runningNotifications.find((record) => record.childConvId === convId);
     if (pendingNotification) {
       const taskAlreadyStarted = progress.get(pendingNotification.id)?.started || hasSubagentTaskStarted(pendingNotification);
@@ -341,7 +443,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
             convId,
             Date.now(),
             callbacks,
-            { subagentMaxDepth: pendingNotification.subagentMaxDepth, resumesInterruptedRun: true },
+            { subagentMaxDepth: pendingNotification.subagentMaxDepth, resumesInterruptedRun: true, replayTurnId },
           )
         : orchestrateSendMessage(
             server,
@@ -354,13 +456,14 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
             undefined,
             {
               subagentMaxDepth: pendingNotification.subagentMaxDepth,
+              replayTurnId,
               automation: {
                 kind: "exo_send",
                 sourceId: pendingNotification.parentConvId,
               },
             },
           );
-      void trackReplay(convId, turn, pendingNotification.id).then((outcome) => {
+      void trackReplay(convId, turn, adopted, pendingNotification.id).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
         if (outcome.shutdownRefused) return;
@@ -394,8 +497,8 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       convId,
       Date.now(),
       callbacks,
-      { resumesInterruptedRun: true },
-    )).then((outcome) => {
+      { resumesInterruptedRun: true, replayTurnId },
+    ), adopted).then((outcome) => {
       if (outcome.ok) {
         log("info", `restart-recovery: replay completed for ${convId}`);
       } else {

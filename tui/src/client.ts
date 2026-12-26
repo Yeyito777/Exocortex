@@ -178,6 +178,8 @@ export class DaemonClient {
    * until a queue snapshot conclusively settles them.
    */
   private unresolvedQueueCommands = new Map<string, { command: ReplayableQueueCommand; sequence: number }>();
+  /** Only a Stop carrying a durable id is safe to repeat after a lost acknowledgement. */
+  private unresolvedStops = new Map<string, { command: Extract<Command, { type: "abort" }>; sequence: number }>();
   /** Ambiguous socket writes are retried with the same durable operation UUID. */
   private unresolvedUnwindCommands = new Map<string, { command: ReplayableUnwindCommand; sequence: number }>();
   /**
@@ -648,6 +650,9 @@ export class DaemonClient {
     if (queueCommandKey) {
       this.unresolvedQueueCommands.set(queueCommandKey, { command: command as ReplayableQueueCommand, sequence });
     }
+    if (command.type === "abort" && command.expectedTurnId && command.reqId) {
+      this.unresolvedStops.set(command.reqId, { command, sequence });
+    }
     if (command.type === "unwind_conversation" && command.reqId) {
       this.unresolvedUnwindCommands.set(command.reqId, { command, sequence });
     }
@@ -1027,9 +1032,10 @@ export class DaemonClient {
     // and queue any new commands before announcing the switch.
     this.retireConnection();
     const dropped = this.pendingCommands.length + this.unresolvedQueueCommands.size
-      + this.unresolvedUnwindCommands.size + this.unresolvedSendCommands.size + this.btwMutationReplay.size;
+      + this.unresolvedStops.size + this.unresolvedUnwindCommands.size + this.unresolvedSendCommands.size + this.btwMutationReplay.size;
     this.pendingCommands = [];
     this.unresolvedQueueCommands.clear();
+    this.unresolvedStops.clear();
     this.unresolvedUnwindCommands.clear();
     this.unresolvedSendCommands.clear();
     this.btwMutationReplay.clear();
@@ -1044,8 +1050,9 @@ export class DaemonClient {
     try { this.socket?.destroy(); } catch { /* already closed */ }
   }
 
-  abort(convId: string, expectedStartedAt?: number): void {
-    this.send({ type: "abort", convId, expectedStartedAt });
+  abort(convId: string, expectedStartedAt?: number, expectedTurnId?: string): void {
+    this.send({ type: "abort", convId, expectedStartedAt,
+      ...(expectedTurnId ? { expectedTurnId, reqId: `stop_${++this.nextReqId}` } : {}) });
   }
 
   backgroundTool(convId: string): void {
@@ -1670,6 +1677,7 @@ export class DaemonClient {
     // causality such as queue → unwind → unqueue across a disconnect.
     const ordinary = pending
       .filter(command => replayableQueueCommandKey(command) === null
+        && (command.type !== "abort" || !command.expectedTurnId || !command.reqId)
         && (command.type !== "unwind_conversation" || !command.reqId)
         && !isReplayableSend(command)
         && (command.type !== "transcribe_audio" || !command.reqId
@@ -1679,6 +1687,7 @@ export class DaemonClient {
     const replayed = [
       ...ordinary,
       ...this.unresolvedQueueCommands.values(),
+      ...this.unresolvedStops.values(),
       ...this.unresolvedUnwindCommands.values(),
       ...this.unresolvedSendCommands.values(),
       ...this.unresolvedTranscriptionCommands.values(),
@@ -1914,6 +1923,7 @@ export class DaemonClient {
         }
         this.settleQueueCommands(event);
         this.settleUnwindCommand(event);
+        if ((event.type === "ack" || event.type === "error") && event.reqId) this.unresolvedStops.delete(event.reqId);
         this.btwMutationReplay.settle(event);
         let handledByCallback = this.settleSendCommand(event);
 

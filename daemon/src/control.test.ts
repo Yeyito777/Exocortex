@@ -4,7 +4,7 @@ import { dirname } from "path";
 import { socketPath } from "@exocortex/shared/paths";
 import { prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
 import { flushDiskSync } from "./disk-queue";
-import { clearActiveGoalRestartMarker, clearInterruptedStreamIds, clearLiveTurns, clearStopRequest, hasActiveGoalRestartMarker, hasFreshStopRequest, liveTurnsPath, STOP_REQUEST_TTL_MS, takeLiveTurnsLeftByUncleanExit, writeLiveTurns, writeStopRequest } from "./restart-markers";
+import { readInterruptedTurns, writeInterruptedTurns, clearActiveGoalRestartMarker, clearInterruptedStreamIds, clearLiveTurns, clearStopRequest, hasActiveGoalRestartMarker, hasFreshStopRequest, liveTurnsPath, STOP_REQUEST_TTL_MS, takeLiveTurnsLeftByUncleanExit, writeLiveTurns, writeStopRequest } from "./restart-markers";
 import { existsSync } from "fs";
 import { beginDaemonShutdown, getDaemonShutdownMode, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import { DaemonServer } from "./server";
@@ -89,6 +89,17 @@ describe("daemon service control", () => {
 
     expect(result).toEqual({ convIds: ["conv-a"], stillStreaming: [] });
     expect(received).toEqual(["prepare_shutdown"]);
+  });
+
+  test("legacy preparation preserves the exact prepared and stopped turns", async () => {
+    const saved = new Map([["active", { turnId: "second" }], ["cancelled", { turnId: "first", stopped: true as const }]]);
+    writeInterruptedTurns(saved);
+    await startFakeDaemon((command, reply) => {
+      if (command.type === "prepare_shutdown") reply({ type: "ack", reqId: command.reqId });
+      if (command.type === "list_conversations") reply({ type: "conversations_list", reqId: command.reqId, conversations: [] });
+    });
+    expect((await prepareRestartForReplay()).convIds).toEqual(["active"]);
+    expect(readInterruptedTurns()).toEqual(saved);
   });
 
   test("prepare-restart drives preparation itself when the live daemon only acknowledges", async () => {

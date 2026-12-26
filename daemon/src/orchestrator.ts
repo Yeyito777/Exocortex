@@ -270,6 +270,8 @@ interface AssistantTurnOptions {
   replyAwaited?: boolean;
   /** Replays a turn a daemon restart or a short sleep interrupted: its run's work timer continues. */
   resumesInterruptedRun?: boolean;
+  /** A restart resumes the logical turn, even though this job gets a new clock. */
+  replayTurnId?: string;
   /** With resumesInterruptedRun: the gap was work (a suspended Chrono wait), so the timer counts it. */
   resumedRunChargesGap?: boolean;
   /** The suspended Chrono sleep/wait this replay resumes: the turn's end retires its record. */
@@ -288,7 +290,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "queueEntryId" | "automation" | "replyAwaited" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -499,7 +501,7 @@ async function orchestrateAssistantTurn(
     }
   };
   if (options.streamChainHandoff === true) return await run(options);
-  const admissionToken = convStore.tryBeginStreamHandoff(convId);
+  const admissionToken = convStore.tryBeginStreamHandoff(convId, startedAt, options.replayTurnId);
   if (!admissionToken) {
     const message = "Already streaming";
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
@@ -1219,6 +1221,7 @@ async function orchestrateAdmittedAssistantTurn(
     model: conv.model,
     streamSeq: convStore.nextStreamSeq(convId),
     snapshotKind: "start",
+    streamTurnId: convStore.getStreamTurnId(convId),
     startedAt,
     workTimerStartedAt,
     generationThroughput,
@@ -1874,6 +1877,7 @@ async function orchestrateAdmittedAssistantTurn(
       model: liveConv.model,
       streamSeq: convStore.nextStreamSeq(convId),
       snapshotKind: "heartbeat",
+      streamTurnId: convStore.getStreamTurnId(convId),
       startedAt: pendingAI.metadata?.startedAt ?? startedAt,
       workTimerStartedAt,
       blocks: pendingAI.blocks,

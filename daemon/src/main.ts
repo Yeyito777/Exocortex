@@ -39,7 +39,7 @@ import { ownerChatShape } from "./owner-chat";
 import { stopStoredReads } from "./stored-reads";
 import { startPageReader, stopPageReader } from "./page-reads";
 import { getRunningConversationIds, prepareRestartForReplay, prepareStopWithoutReplay } from "./control";
-import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
+import { clearRestartRecoveryForStop, deliverPendingSubagentNotifications, prepareCatchableShutdownForReplay, prepareCatchableShutdownWithoutReplay, journalLiveTurns, recoverActiveGoals, recoverInterruptedStreams } from "./restart-recovery";
 import { scheduleActiveGoalTimeLimits } from "./goal-time-limit";
 import { finishRequestedRestartBoot, prepareRequestedRestartBoot, runRequestedRestart } from "./requested-restart";
 import { startChronoService, stopChronoService, listChronoSchedules, resumeDeferredChronoWaits } from "./chrono-service";
@@ -55,7 +55,7 @@ import { recoverPendingTitles } from "./titlegen";
 import { isEphemeralConversation, loadAppRegistry } from "./app-registry";
 import { handOffAppConversations, recoverAppConversations } from "./app-api";
 import { beginDaemonShutdown, DAEMON_RESTART_EXIT_CODE, getDaemonShutdownMode, resolveDaemonShutdownMode } from "./daemon-lifecycle";
-import { clearLiveTurns, clearStopRequest, hasFreshStopRequest, takeLiveTurnsLeftByUncleanExit, writeLiveTurns } from "./restart-markers";
+import { clearLiveTurns, clearStopRequest, hasFreshStopRequest, takeLiveTurnsLeftByUncleanExit } from "./restart-markers";
 import { setRestartRecoverableJobsListener } from "./streaming";
 import { getToolDisplayInfo } from "./tools/registry";
 import { getProviders, refreshProviders } from "./providers/registry";
@@ -158,7 +158,7 @@ async function startDaemon(): Promise<void> {
     log("warn", `exocortexd: the previous daemon exited without shutting down; replaying ${turnsLeftByUncleanExit.length} turn(s) it left running: ${turnsLeftByUncleanExit.join(", ")}`);
   }
   // Ephemeral app conversations end with the daemon: never journaled for replay.
-  setRestartRecoverableJobsListener(convIds => writeLiveTurns(convIds.filter(convId => !isEphemeralConversation(convId))));
+  setRestartRecoverableJobsListener(convIds => journalLiveTurns(convIds.filter(convId => !isEphemeralConversation(convId))));
 
   try {
     const migration = migrateGlobalInstructions();

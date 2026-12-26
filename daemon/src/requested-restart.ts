@@ -24,7 +24,7 @@ import { dirname, join } from "path";
 import { pidPath, repoRoot, runtimeDir, worktreeName } from "@exocortex/shared/paths";
 import * as convStore from "./conversations";
 import { log } from "./log";
-import { hasFreshStopRequest, readInterruptedStreamIds, writeInterruptedStreamIds } from "./restart-markers";
+import { hasFreshStopRequest, readInterruptedTurns, writeInterruptedTurns } from "./restart-markers";
 
 const FILE_VERSION = 1;
 /** A fresh daemon refuses restart requests; also bounds any replay loop. */
@@ -464,9 +464,9 @@ export function prepareRequestedRestartBoot(pid = process.pid): RequestedRestart
   if (!record || record.daemonPid === pid) return null;
   if (record.turnEndedAt === undefined) {
     try {
-      const ids = readInterruptedStreamIds();
-      if (ids.includes(record.requestedBy)) {
-        writeInterruptedStreamIds(ids.filter(id => id !== record.requestedBy));
+      const turns = readInterruptedTurns();
+      if (!turns.get(record.requestedBy)?.stopped && turns.delete(record.requestedBy)) {
+        writeInterruptedTurns(turns);
         log("info", `requested-restart: not replaying ${record.requestedBy}; its turn requested the restart`);
       }
     } catch (err) {

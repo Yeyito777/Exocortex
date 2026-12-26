@@ -278,6 +278,27 @@ describe("DaemonClient commands", () => {
     }]);
   });
 
+  test("replays only a turn-bound Stop until its own acknowledgement, never across a route change", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire.socket = { write() {} };
+    wire._connected = true;
+    client.abort("conv", 1000, "old-turn");
+    client.abort("legacy", 2000);
+    const pending = wire.flushPendingCommands();
+    expect(pending).toEqual([{ type: "abort", convId: "conv", expectedStartedAt: 1000, expectedTurnId: "old-turn", reqId: expect.any(String) }]);
+    wire.onData(Buffer.from(JSON.stringify({ type: "ack", reqId: "other" }) + "\n"));
+    expect(wire.flushPendingCommands()).toEqual(pending);
+    wire.onData(Buffer.from(JSON.stringify({ type: "ack", reqId: pending[0].reqId }) + "\n"));
+    expect(wire.flushPendingCommands()).toEqual([]);
+    wire._connected = false;
+    client.abort("conv", 2000, "later-turn");
+    wire._connected = true;
+    expect(wire.flushPendingCommands()).toHaveLength(1);
+    wire.leaveEndpoint();
+    expect(wire.flushPendingCommands()).toEqual([]);
+  });
+
   test("sends stable daemon-owned queue metadata", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;

@@ -2,7 +2,7 @@ import { existsSync } from "fs";
 import { connect as netConnect } from "net";
 import type { Event } from "./protocol";
 import { isWindows, socketPath } from "@exocortex/shared/paths";
-import { PREPARE_RESTART_MAX_SETTLE_MS, readInterruptedStreamIds, writeActiveGoalRestartMarker, writeInterruptedStreamIds, writeStopRequest } from "./restart-markers";
+import { PREPARE_RESTART_MAX_SETTLE_MS, preparedTurns, replayIds, writeActiveGoalRestartMarker, writeInterruptedTurns, writeStopRequest } from "./restart-markers";
 
 function makeReqId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -277,13 +277,6 @@ export async function prepareRestartForReplay(timeoutMs = PREPARE_RESTART_MAX_SE
 
 /** Legacy preparation driven from this process: poll, record and abort over the socket. */
 async function prepareRestartOverSocket(timeoutMs: number): Promise<PrepareRestartResult> {
-  const interrupted = new Set<string>();
-  try {
-    for (const id of readInterruptedStreamIds()) interrupted.add(id);
-  } catch {
-    // If the file is corrupt, overwrite it below with the currently observed streams.
-  }
-
   const deadline = Date.now() + timeoutMs;
   let stillStreaming: string[] = [];
   let restartMarkerWritten = false;
@@ -298,8 +291,11 @@ async function prepareRestartOverSocket(timeoutMs: number): Promise<PrepareResta
     if (running.length === 0) break;
 
     const restartRecoverable = await getRunningConversationIds(2_000, true);
-    for (const id of restartRecoverable) interrupted.add(id);
-    writeInterruptedStreamIds(interrupted);
+    // A timed-out prepare may still be running. Keep its turn ids and any
+    // subsequent Stop, even though a legacy daemon can only report chat ids.
+    const turns = preparedTurns();
+    for (const id of restartRecoverable) if (!turns.has(id)) turns.set(id, {});
+    writeInterruptedTurns(turns);
 
     await Promise.allSettled(running.map((id) => abortConversation(id)));
     await sleep(250);
@@ -312,10 +308,8 @@ async function prepareRestartOverSocket(timeoutMs: number): Promise<PrepareResta
     // The daemon may already be going away; the interrupted file has been written.
   }
 
-  if (interrupted.size > 0) writeInterruptedStreamIds(interrupted);
-
   return {
-    convIds: [...interrupted],
+    convIds: replayIds(preparedTurns()),
     stillStreaming,
   };
 }

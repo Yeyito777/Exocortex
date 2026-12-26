@@ -309,6 +309,8 @@ export interface AbortCommand {
    * conversation's current stream.
    */
   expectedStartedAt?: number;
+  /** Opaque logical turn id from streaming_started. Takes precedence over the job clock across restarts. */
+  expectedTurnId?: string;
   /** Optional machine-readable reason used by the daemon to render a clearer system message. */
   reason?: "user" | "daemon-restart";
 }
@@ -2125,6 +2127,8 @@ export interface StreamingStartedEvent {
   streamSeq?: number;
   /** Why this streaming_started event was emitted. Omitted by older daemons. */
   snapshotKind?: StreamingSnapshotKind;
+  /** Stable across restart, distinct for each new turn even at the same millisecond. */
+  streamTurnId?: string;
   /** When the AI started processing. Lets late-joining clients show the correct elapsed time. */
   startedAt: number;
   /** Work-stretch timer origin, independent of the current provider turn. */

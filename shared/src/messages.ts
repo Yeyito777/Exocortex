@@ -812,6 +812,8 @@ export interface GenerationThroughput {
 
 /** Metadata attached to a message, persisted by the daemon and rendered by clients. */
 export interface MessageMetadata {
+  /** Only in live assistant snapshots, for targeting Stop across daemon restarts. */
+  streamTurnId?: string;
   /** When the client sent this message. Client-originated. */
   startedAt: number;
   /** When the daemon finished. Null while streaming. */

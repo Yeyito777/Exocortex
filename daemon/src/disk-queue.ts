@@ -147,7 +147,7 @@ export async function diskSettled(path?: string): Promise<void> {
   if (queue.error) throw queue.error;
 }
 
-function flushQueue(path: string, queue: Queue): void {
+function flushQueue(path: string, queue: Queue, throwOnError = false): void {
   const state = queue.state ?? queue.writing, { append } = queue;
   const waiting = [...queue.writing?.waiting ?? [], ...queue.state?.waiting ?? []];
   queue.state = queue.writing = undefined;
@@ -175,6 +175,7 @@ function flushQueue(path: string, queue: Queue): void {
     queue.error = error;
     queue.onError?.(error);
     for (const { failed } of waiting) failed(error);
+    if (throwOnError) throw error;
   }
 }
 
@@ -183,9 +184,9 @@ function flushQueue(path: string, queue: Queue): void {
  * back in the process that writes it (and before clearing the state it is made from), and for an exit that cannot await
  * diskSettled (an append already on its way finishes or is lost with the process).
  */
-export function flushDiskSync(path?: string): void {
-  if (path === undefined) for (const [each, queue] of queues) flushQueue(each, queue);
-  else if (queues.has(path)) flushQueue(path, queues.get(path)!);
+export function flushDiskSync(path?: string, options?: { throwOnError?: boolean }): void {
+  if (path === undefined) for (const [each, queue] of queues) flushQueue(each, queue, options?.throwOnError);
+  else if (queues.has(path)) flushQueue(path, queues.get(path)!, options?.throwOnError);
 }
 
 process.on("exit", () => flushDiskSync());

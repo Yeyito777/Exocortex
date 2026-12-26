@@ -1,9 +1,14 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, mock, spyOn, test } from "bun:test";
+import { createHandler } from "./handler";
 import * as convStore from "./conversations";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import * as orchestrator from "./orchestrator";
+import * as claude from "./providers/anthropic/session";
+import * as fs from "fs";
+import { readInterruptedTurns, takeLiveTurnsLeftByUncleanExit, writeInterruptedTurns } from "./restart-markers";
+import { setRestartRecoverableJobsListener } from "./streaming";
 import {
-  clearInterruptedStreamIds, prepareCatchableShutdownForReplay, readInterruptedStreamIds, recoverInterruptedStreams,
+  clearInterruptedStreamIds, journalLiveTurns, prepareCatchableShutdownForReplay, readInterruptedStreamIds, recoverInterruptedStreams,
 } from "./restart-recovery";
 import {
   beginPendingSubagentNotification, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
@@ -12,7 +17,7 @@ import {
 
 for (const prepareFirst of [true, false]) {
   test(`Stop during child admission wins when restart records turns ${prepareFirst ? "before" : "after"} loading finishes`, async () => {
-    const parent = `stop-parent-${prepareFirst}`, child = `stop-child-${prepareFirst}`;
+    const parent = crypto.randomUUID(), child = crypto.randomUUID();
     const server = { broadcast() {}, sendToSubscribers() {} } as never;
     const send = spyOn(orchestrator, "orchestrateSendMessage");
     try {
@@ -56,3 +61,278 @@ for (const prepareFirst of [true, false]) {
     }
   });
 }
+
+test.each([false, true])("Stop retracts an already prepared replay (shutdown waiting on another turn: %s)", async waiting => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID(), other = crypto.randomUUID();
+  const replies: string[] = [];
+  const server = {
+    broadcast() {}, sendToSubscribers() {},
+    sendTo(_client: unknown, event: { type: string }) { replies.push(event.type); },
+  } as never;
+  const handle = createHandler(server);
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    for (const id of [parent, child, other]) convStore.create(id, "openai", "gpt-5.5");
+    beginPendingSubagentNotification({ convId: parent }, child, "original task", 123456, 1);
+    convStore.get(child)!.messages.push({
+      role: "user", content: "original task",
+      metadata: { startedAt: 123456, endedAt: 123456, model: "gpt-5.5", tokens: 0 },
+    });
+    expect(recoverInterruptedStreams(server)).toEqual([child]);
+    expect(convStore.isStreamHandoffActive(child)).toBe(true);
+    const remaining = waiting ? [other] : [];
+    if (waiting) convStore.setActiveJob(other, new AbortController(), Date.now());
+    beginDaemonShutdown("restart");
+    const preparing = prepareCatchableShutdownForReplay(1000);
+    expect(readInterruptedStreamIds()).toEqual([...remaining, child]);
+    // With no other turn, prepare has already returned its snapshot. Otherwise
+    // it will write again after Stop, when the other turn finishes.
+    const stopped = handle({} as never, { type: "abort", convId: child, reason: "user" });
+    const idsAtStop = readInterruptedStreamIds();
+    const statesAtStop = reloadPendingSubagentNotifications().map(record => record.state);
+    convStore.clearActiveJob(other);
+    await stopped;
+    expect(replies).toContain("ack");
+    expect((await preparing).convIds).toEqual(waiting ? [other] : [child]);
+    expect(idsAtStop).toEqual(remaining);
+    expect(statesAtStop).toEqual(["ready"]);
+    const outcome = await replay.mock.results[0].value as orchestrator.AssistantTurnOutcome;
+    expect(outcome.error).toBe("Turn handoff cancelled.");
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual(remaining);
+    resetDaemonShutdownModeForTest();
+    replay.mockResolvedValue(outcome);
+    expect(recoverInterruptedStreams(server)).toEqual(remaining);
+  } finally {
+    replay.mockRestore();
+    convStore.clearActiveJob(other);
+    await handle.stop();
+    resetDaemonShutdownModeForTest();
+    resetPendingSubagentNotificationsForTest();
+    clearInterruptedStreamIds();
+    for (const id of [child, parent, other]) convStore.remove(id);
+  }
+});
+
+test("a stale Stop never cancels a new cold admission, even if both prompts share a timestamp", async () => {
+  const id = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server);
+  try {
+    convStore.create(id, "openai", "gpt-5.5");
+    const token = convStore.tryBeginStreamHandoff(id, 2000);
+    await handle({} as never, { type: "abort", convId: id, expectedStartedAt: 1000 });
+    expect(convStore.getStreamHandoffToken(id)).toBe(token);
+    await handle({} as never, { type: "abort", convId: id, expectedTurnId: "old", expectedStartedAt: 2000 });
+    expect(convStore.getStreamHandoffToken(id)).toBe(token);
+    // A local optimistic send can be stopped before the daemon announces its id.
+    await handle({} as never, { type: "abort", convId: id, expectedStartedAt: 2000 });
+    expect(convStore.isStreaming(id)).toBe(false);
+  } finally {
+    convStore.clearStreamHandoff(id);
+    await handle.stop();
+    convStore.remove(id);
+  }
+});
+
+test("Stop during restart quiescence survives exit before the first preparation", async () => {
+  const id = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server);
+  try {
+    convStore.create(id, "openai", "gpt-5.5");
+    convStore.setActiveJob(id, new AbortController(), 1000);
+    const turnId = convStore.getStreamTurnId(id);
+    beginDaemonShutdown("restart");
+    await handle({} as never, { type: "abort", convId: id, expectedTurnId: turnId });
+    expect(readInterruptedTurns().get(id)).toEqual({ turnId, stopped: true });
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([]);
+    convStore.clearActiveJob(id);
+    resetDaemonShutdownModeForTest();
+    expect(recoverInterruptedStreams(server, [id])).toEqual([]);
+  } finally {
+    convStore.clearActiveJob(id);
+    await handle.stop();
+    resetDaemonShutdownModeForTest();
+    clearInterruptedStreamIds();
+    convStore.remove(id);
+  }
+});
+
+test.each(["readFileSync", "unlinkSync"] as const)("Stop released by the startup gate still matches after %s fails", async operation => {
+  const id = crypto.randomUUID(), other = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server, { holdQueueDeliveryUntilReady: true });
+  try {
+    for (const chat of [id, other]) convStore.create(chat, "openai", "gpt-5.5");
+    writeInterruptedTurns(new Map([[id, { turnId: "B" }], [other, { turnId: "peer" }]]));
+    const waiting = [
+      handle({} as never, { type: "abort", convId: other, expectedTurnId: "A" }),
+      handle({} as never, { type: "abort", convId: id, expectedTurnId: "B" }),
+    ];
+    const fault = spyOn(fs, operation).mockImplementationOnce(() => {
+      throw Object.assign(new Error("marker I/O failed"), { code: "EIO" });
+    });
+    try {
+      expect(() => recoverInterruptedStreams(server)).toThrow("marker I/O failed");
+    } finally {
+      fault.mockRestore();
+    }
+    // main opens the gate after the startup error. No handoff was reserved.
+    handle.startQueueDelivery();
+    await Promise.all(waiting);
+    expect(readInterruptedStreamIds()).toEqual([other]);
+    expect(readInterruptedTurns().get(id)).toEqual({ turnId: "B", stopped: true });
+
+    // Admit the next turn and simulate an unclean exit. The stale Stop for B
+    // must not suppress the successor's journal, even after this failed boot.
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    convStore.setActiveJob(id, new AbortController(), 1000);
+    const next = convStore.getStreamTurnId(id);
+    await handle({} as never, { type: "abort", convId: id, expectedTurnId: "B" });
+    setRestartRecoverableJobsListener(null);
+    convStore.clearActiveJob(id);
+    expect(takeLiveTurnsLeftByUncleanExit()).toEqual([id]);
+    expect(readInterruptedTurns().get(id)).toEqual({ turnId: next });
+    expect(readInterruptedTurns().get(other)).toEqual({ turnId: "peer" });
+  } finally {
+    setRestartRecoverableJobsListener(null);
+    convStore.clearActiveJob(id);
+    await handle.stop();
+    clearInterruptedStreamIds();
+    for (const chat of [id, other]) convStore.remove(chat);
+  }
+});
+
+test("Stop in cold replay closes only the matching adopted turn, before it binds", async () => {
+  const id = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server);
+  const session = spyOn(claude, "getClaudeCodeSession");
+  const stopped = mock(() => {});
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    convStore.create(id, "openai", "gpt-5.5");
+    writeInterruptedTurns(new Map([[id, { turnId: "next" }]]));
+    session.mockReturnValue({ close: stopped } as unknown as claude.ClaudeCodeSession);
+    expect(recoverInterruptedStreams(server, [id])).toEqual([id]);
+    const stale = handle({} as never, { type: "abort", convId: id, expectedTurnId: "old" });
+    expect(stopped).not.toHaveBeenCalled();
+    const matching = handle({} as never, { type: "abort", convId: id, expectedTurnId: "next" });
+    await Promise.all([stale, matching]);
+    const outcome = await replay.mock.results[0].value as orchestrator.AssistantTurnOutcome;
+    expect(outcome.error).toBe("Turn handoff cancelled.");
+    expect(stopped).toHaveBeenCalledTimes(1);
+  } finally {
+    session.mockRestore();
+    replay.mockRestore();
+    await handle.stop();
+    clearInterruptedStreamIds();
+    convStore.clearStreamHandoff(id);
+    convStore.remove(id);
+  }
+});
+
+test("a Stop after restart preparation retracts only the matching turn, including after provider cleanup", async () => {
+  const id = crypto.randomUUID(), other = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server);
+  try {
+    for (const conv of [id, other]) {
+      convStore.create(conv, "openai", "gpt-5.5");
+      convStore.setActiveJob(conv, new AbortController(), 1000);
+    }
+    const target = convStore.getPendingStreamSnapshot(id)?.metadata?.streamTurnId;
+    const running = convStore.getPendingStreamSnapshot(other)?.metadata?.streamTurnId;
+    beginDaemonShutdown("restart");
+    const first = prepareCatchableShutdownForReplay(1000);
+    const second = prepareCatchableShutdownForReplay(1000);
+    convStore.clearActiveJob(id);
+    await handle({} as never, { type: "abort", convId: id, expectedStartedAt: 1000, expectedTurnId: target });
+    expect(readInterruptedStreamIds()).toEqual([other]);
+    await handle({} as never, { type: "abort", convId: other, expectedStartedAt: 1000, expectedTurnId: running });
+    expect(convStore.isRestartRecoverableJob(other)).toBe(false);
+    expect(readInterruptedStreamIds()).toEqual([]);
+    convStore.clearActiveJob(other);
+    expect((await first).convIds).toEqual([]);
+    expect((await second).convIds).toEqual([]);
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([]);
+    resetDaemonShutdownModeForTest();
+    // A detached provider process can also signal an interrupted turn.
+    expect(recoverInterruptedStreams(server, [id, other])).toEqual([]);
+  } finally {
+    for (const conv of [id, other]) convStore.clearActiveJob(conv);
+    await handle.stop();
+    resetDaemonShutdownModeForTest();
+    clearInterruptedStreamIds();
+    for (const conv of [id, other]) convStore.remove(conv);
+  }
+});
+
+// A prompt already consumed from the queue has no fallback if the replay marker
+// is lost. Model a second restart while that successor is still cold-loading.
+test.each([false, true])("a second restart protects an admitted successor from the old Stop (child: %s)", async child => {
+  const id = crypto.randomUUID(), parent = crypto.randomUUID();
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  const handle = createHandler(server);
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation");
+  try {
+    for (const conv of [id, parent]) convStore.create(conv, "openai", "gpt-5.5");
+    convStore.setActiveJob(id, new AbortController(), 1000);
+    const prior = convStore.getStreamTurnId(id);
+    expect(prior).toBeString();
+    convStore.beginStreamHandoff(id);
+    convStore.clearActiveJob(id);
+    if (child) beginPendingSubagentNotification({ convId: parent }, id, "successor", 1000, 1);
+    convStore.appendMessages(id, [{
+      role: "user", content: "successor",
+      metadata: { startedAt: 1000, endedAt: 1000, model: "gpt-5.5", tokens: 0, queueEntryId: "accepted" },
+    }]);
+    const ac = new AbortController();
+    convStore.setActiveJob(id, ac, 1000);
+    await convStore.saved(id);
+    const next = convStore.getStreamTurnId(id);
+    expect(next).toBeString();
+    expect(next).not.toBe(prior);
+    const oldStop = { type: "abort" as const, convId: id, expectedTurnId: prior, expectedStartedAt: 1000 };
+    await handle({} as never, oldStop);
+    expect(ac.signal.aborted).toBe(false);
+    beginDaemonShutdown("restart");
+    await prepareCatchableShutdownForReplay(0);
+    convStore.clearActiveJob(id);
+    resetDaemonShutdownModeForTest();
+
+    expect(recoverInterruptedStreams(server)).toEqual([id]);
+    expect(convStore.getStreamTurnId(id)).toBe(next);
+    beginDaemonShutdown("restart");
+    await prepareCatchableShutdownForReplay(0);
+    await handle({} as never, oldStop);
+    expect(readInterruptedStreamIds()).toEqual([id]);
+    if (child) expect(reloadPendingSubagentNotifications().map(record => record.state)).toEqual(["running"]);
+    expect((await replay.mock.results[0].value as orchestrator.AssistantTurnOutcome).shutdownRefused).toBe(true);
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([id]);
+    resetDaemonShutdownModeForTest();
+
+    expect(recoverInterruptedStreams(server)).toEqual([id]);
+    expect(convStore.getStreamTurnId(id)).toBe(next);
+    // The matching owner can stop the replay, even though its new job has a new clock.
+    beginDaemonShutdown("restart");
+    await prepareCatchableShutdownForReplay(0);
+    await handle({} as never, { ...oldStop, expectedTurnId: next });
+    expect(readInterruptedStreamIds()).toEqual([]);
+    if (child) expect(reloadPendingSubagentNotifications().map(record => record.state)).toEqual(["ready"]);
+    expect((await replay.mock.results[1].value as orchestrator.AssistantTurnOutcome).error).toBe("Turn handoff cancelled.");
+    expect((await prepareCatchableShutdownForReplay(0)).convIds).toEqual([]);
+    resetDaemonShutdownModeForTest();
+    expect(recoverInterruptedStreams(server)).toEqual([]);
+    expect(replay).toHaveBeenCalledTimes(2);
+  } finally {
+    replay.mockRestore();
+    convStore.clearActiveJob(id);
+    convStore.clearStreamHandoff(id);
+    await handle.stop();
+    resetDaemonShutdownModeForTest();
+    resetPendingSubagentNotificationsForTest();
+    clearInterruptedStreamIds();
+    for (const conv of [id, parent]) convStore.remove(conv);
+  }
+});

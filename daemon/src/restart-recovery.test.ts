@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
+import * as fs from "fs";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -6,7 +7,7 @@ import { registerAppConversation, resetAppRegistryForTests, setAppRegistryPathFo
 import { clearActiveJob, consumeGoalContinuationAfterStream, conversationCacheInternalsForTest, create, get, getQueuedMessages, getSummary, pushQueuedMessage, remove, requestGoalContinuationAfterStream, setActiveJob, setGoal, updateGoalStatus } from "./conversations";
 import * as usage from "./usage";
 import { flushDiskSync } from "./disk-queue";
-import { takeLiveTurnsLeftByUncleanExit, writeLiveTurns } from "./restart-markers";
+import { readInterruptedTurns, writeInterruptedTurns, takeLiveTurnsLeftByUncleanExit, writeLiveTurns } from "./restart-markers";
 import { prepareRequestedRestartBoot, requestDaemonRestart, resetRequestedRestartForTest, RESTART_MIN_UPTIME_MS } from "./requested-restart";
 import { DEFAULT_EFFORT } from "./messages";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
@@ -45,6 +46,7 @@ import {
 import {
   beginPendingSubagentNotification,
   listPendingSubagentNotifications,
+  pendingSubagentNotificationsPath,
   registerSubagentNotificationRuntime,
   reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest,
@@ -134,15 +136,79 @@ describe("restart recovery file", () => {
     expect(recoverInterruptedStreams(makeServer())).toEqual([live]);
   });
 
+  test("a delayed live write cannot replace a prepared successor or revive it after Stop", () => {
+    const id = makeConversation("journal"), other = makeConversation("peer");
+    writeLiveTurns([id, other], () => "older");
+    writeInterruptedTurns(new Map([[id, { turnId: "first", stopped: true }], [other, { turnId: "peer" }]]));
+    takeLiveTurnsLeftByUncleanExit();
+    expect(readInterruptedTurns().get(other)).toEqual({ turnId: "peer" });
+    expect(recoverInterruptedStreams(makeServer())).toEqual([other]);
+    // The startup gate opens after consumption. New admissions can now supersede the Stop.
+    let live = "second";
+    writeLiveTurns([id], () => live);
+    live = "third";
+    takeLiveTurnsLeftByUncleanExit();
+    expect(readInterruptedTurns().get(id)).toEqual({ turnId: "second" });
+  });
+
+  test("a stopped child stays stopped when the notification write missed the crash", () => {
+    const child = makeConversation("child"), parent = makeConversation("parent");
+    beginPendingSubagentNotification({ convId: parent }, child, "task", 123456, 1);
+    const path = pendingSubagentNotificationsPath();
+    flushDiskSync(path);
+    writeInterruptedTurns(new Map([[child, { turnId: "stopped", stopped: true }]]));
+    expect(recoverInterruptedStreams(makeServer(), [child])).toEqual([]);
+    expect(readInterruptedTurns().size).toBe(0);
+    // Check what a second boot will see even if the daemon exits before the next tick.
+    expect(JSON.parse(readFileSync(path, "utf-8")).notifications[0].state).toBe("ready");
+    reloadPendingSubagentNotifications();
+    expect(recoverInterruptedStreams(makeServer())).toEqual([]);
+    expect(orchestrateSendMessage).not.toHaveBeenCalled();
+  });
+
+  test("a failed notification write keeps the stopped marker for the next boot", () => {
+    const parent = makeConversation("parent"), child = makeConversation("child");
+    beginPendingSubagentNotification({ convId: parent }, child, "task", 123456, 1);
+    flushDiskSync(pendingSubagentNotificationsPath());
+    writeInterruptedTurns(new Map([[child, { turnId: "stopped", stopped: true }]]));
+    const rename = spyOn(fs, "renameSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("rename failed"), { code: "EIO" });
+    });
+    try {
+      expect(() => recoverInterruptedStreams(makeServer())).toThrow("rename failed");
+    } finally {
+      rename.mockRestore();
+    }
+    expect(readInterruptedTurns().get(child)?.stopped).toBe(true);
+    expect(reloadPendingSubagentNotifications()[0]?.state).toBe("running");
+    expect(recoverInterruptedStreams(makeServer())).toEqual([]);
+    expect(reloadPendingSubagentNotifications()[0]?.state).toBe("ready");
+    expect(orchestrateSendMessage).not.toHaveBeenCalled();
+  });
+
+  test("a transient read error leaves the recovery list intact", () => {
+    writeInterruptedStreamIds(["a", "b"]);
+    const read = spyOn(fs, "readFileSync").mockImplementationOnce(() => {
+      throw Object.assign(new Error("read failed"), { code: "EIO" });
+    });
+    try {
+      expect(() => recoverInterruptedStreams(makeServer())).toThrow("read failed");
+    } finally {
+      read.mockRestore();
+    }
+    expect(readInterruptedStreamIds()).toEqual(["a", "b"]);
+  });
+
   test("the crash journal cannot reintroduce a still-running restart requester", () => {
     const caller = makeConversation("requester"), other = makeConversation("other");
     try {
       requestDaemonRestart(caller, "deploy", {
         pid: 4242, startedAt: Date.now() - RESTART_MIN_UPTIME_MS - 1000, target: "instance", schedule: () => "fake",
       });
-      writeLiveTurns([caller, other]);
+      writeLiveTurns([caller, other], id => "turn-" + id);
       expect(takeLiveTurnsLeftByUncleanExit()).toEqual([caller, other]);
       expect(prepareRequestedRestartBoot(4243)?.requestedBy).toBe(caller);
+      expect(readInterruptedTurns().get(other)?.turnId).toBe("turn-" + other);
       expect(recoverInterruptedStreams(makeServer())).toEqual([other]);
     } finally {
       resetRequestedRestartForTest();

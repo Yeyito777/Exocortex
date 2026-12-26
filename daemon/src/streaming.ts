@@ -18,7 +18,9 @@ const activeJobs = new Map<string, AbortController>();
 export type ConversationJobKind = "assistant" | "maintenance";
 const activeJobKinds = new Map<string, ConversationJobKind>();
 /** Conversations reserved for preflight or handing a completed turn to a daemon-owned continuation. */
-const streamHandoffs = new Map<string, symbol>();
+const streamHandoffs = new Map<string, { token: symbol; turnId: string; startedAt?: number }>();
+/** Stable across restart replays. Unlike an app's turn_result id, this never reuses a prompt timestamp. */
+const streamTurnIds = new Map<string, string>();
 /** Conversations whose current turn chain took in a message the owner wrote themselves. */
 const ownerTurnChains = new Set<string>();
 /** Whether an active job represents a model turn that should replay after restart. */
@@ -133,7 +135,16 @@ export function isStreamHandoffActive(convId: string): boolean {
 
 /** Identity prevents a cancelled preflight from consuming a newer handoff. */
 export function getStreamHandoffToken(convId: string): symbol | undefined {
-  return streamHandoffs.get(convId);
+  return streamHandoffs.get(convId)?.token;
+}
+
+export function getStreamTurnId(convId: string): string | undefined {
+  return streamTurnIds.get(convId) ?? streamHandoffs.get(convId)?.turnId;
+}
+
+/** Legacy Stop can name a direct prompt before it starts, but not an unknown successor. */
+export function getHandoffStartedAt(convId: string): number | undefined {
+  return streamHandoffs.get(convId)?.startedAt;
 }
 
 /** Forget the per-chain records once the chain is over (or before a new one starts). */
@@ -144,7 +155,7 @@ function endTurnChain(convId: string): void {
 
 export function beginStreamHandoff(convId: string): void {
   if (!isStreaming(convId)) endTurnChain(convId);
-  streamHandoffs.set(convId, Symbol("stream-handoff"));
+  streamHandoffs.set(convId, { token: Symbol("stream-handoff"), turnId: crypto.randomUUID() });
   runStateListener?.(convId);
 }
 
@@ -154,11 +165,11 @@ export function beginStreamHandoff(convId: string): void {
  * occupancy check and marker write, so competing daemon entry points cannot
  * both pass preflight and later race at setActiveJob().
  */
-export function tryBeginStreamHandoff(convId: string): symbol | undefined {
+export function tryBeginStreamHandoff(convId: string, startedAt?: number, replayTurnId?: string): symbol | undefined {
   if (isStreaming(convId)) return undefined;
   endTurnChain(convId);
   const token = Symbol("stream-handoff");
-  streamHandoffs.set(convId, token);
+  streamHandoffs.set(convId, { token, turnId: replayTurnId ?? crypto.randomUUID(), startedAt });
   runStateListener?.(convId);
   return token;
 }
@@ -204,6 +215,7 @@ export function setActiveJob(
 ): void {
   // Replacing the handoff marker and installing the next active job happen in
   // one synchronous operation, so summaries remain continuously streaming.
+  streamTurnIds.set(convId, streamHandoffs.get(convId)?.turnId ?? crypto.randomUUID());
   streamHandoffs.delete(convId);
   activeJobs.set(convId, ac);
   activeJobKinds.set(convId, kind);
@@ -219,7 +231,7 @@ export function setActiveJob(
       }
     }, { once: true });
   } else restartRecoverableJobs.delete(convId);
-  noteRestartRecoverableJobs(wasRecoverable !== restartRecoverable);
+  noteRestartRecoverableJobs(wasRecoverable || restartRecoverable);
   streamingStartedAt.set(convId, startedAt);
   if (kind === "assistant") {
     streamingPendingAssistantOpen.add(convId);
@@ -262,6 +274,11 @@ export function clearHistoryUnwindPending(convId: string, operationId?: string):
   notifyIfIdle(convId, true);
 }
 
+/** A Stop can follow the shutdown abort, whose signal reason cannot be changed. */
+export function cancelRestartRecovery(convId: string): void {
+  noteRestartRecoverableJobs(restartRecoverableJobs.delete(convId));
+}
+
 export function isRestartRecoverableJob(convId: string): boolean {
   return activeJobs.has(convId) && restartRecoverableJobs.has(convId);
 }
@@ -273,6 +290,7 @@ export function clearActiveJob(convId: string, owner?: AbortController): void {
   activeJobKinds.delete(convId);
   noteRestartRecoverableJobs(restartRecoverableJobs.delete(convId));
   streamingBlocks.delete(convId);
+  streamTurnIds.delete(convId);
   streamingStartedAt.delete(convId);
   streamingTokens.delete(convId);
   streamingGenerationThroughput.delete(convId);

@@ -86,7 +86,10 @@ export function handleStreamingStarted(event: Extract<Event, { type: "streaming_
   }
   const pending = state.pendingAI;
   if (!pending) return;
-  if (pending.metadata) pending.metadata.workTimerStartedAt = event.workTimerStartedAt;
+  if (pending.metadata) {
+    pending.metadata.workTimerStartedAt = event.workTimerStartedAt;
+    pending.metadata.streamTurnId = event.streamTurnId;
+  }
   if (pending.metadata && (event.snapshotKind === "start" || event.generationThroughput !== undefined)) {
     pending.metadata.generationThroughput = event.generationThroughput;
   }

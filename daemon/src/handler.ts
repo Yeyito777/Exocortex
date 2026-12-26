@@ -100,7 +100,7 @@ import {
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
 import { directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
-import { prepareCatchableShutdownForReplay } from "./restart-recovery";
+import { acceptStreamStop, prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
 import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep } from "./chrono-service";
@@ -3053,9 +3053,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       case "abort": {
         const ac = convStore.getActiveJob(cmd.convId);
         const activeStartedAt = convStore.getStreamingStartedAt(cmd.convId);
-        const targetsActiveStream = cmd.expectedStartedAt === undefined
-          || cmd.expectedStartedAt === activeStartedAt
-          || (!ac && convStore.isStreamHandoffActive(cmd.convId));
+        const targetsActiveStream = acceptStreamStop(cmd);
         if (targetsActiveStream && cmd.reason !== "daemon-restart") {
           // Cancel admission immediately, even while a cold worker read is in
           // flight. Never wait for archive loading before acknowledging Stop.
@@ -4718,6 +4716,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               model: loadedSummary.model,
               streamSeq: convStore.getStreamSeq(loadedConvId),
               snapshotKind: "catchup",
+              streamTurnId: convStore.getStreamTurnId(loadedConvId),
               startedAt: pendingAI.metadata?.startedAt ?? Date.now(),
               workTimerStartedAt: pendingAI.metadata?.workTimerStartedAt,
               // Nothing ran since the loaded event, which carried these blocks: history-push clients are not sent them twice.

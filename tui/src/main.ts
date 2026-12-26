@@ -2286,8 +2286,9 @@ function handleKey(key: KeyEvent): void {
           // can finish and start a queued successor before this command reaches
           // the daemon; that successor must not inherit the stale interrupt.
           const expectedStartedAt = state.pendingAI?.metadata?.startedAt;
+          const expectedTurnId = state.pendingAI?.metadata?.streamTurnId;
           if (isStreaming(state)) stopLocally(convId, expectedStartedAt ?? null);
-          daemon.abort(convId, expectedStartedAt);
+          daemon.abort(convId, expectedStartedAt, expectedTurnId);
         }
       }
       break;

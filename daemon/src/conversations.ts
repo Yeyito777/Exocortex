@@ -49,7 +49,7 @@ import { ownerChatEnabled, ownerChatShape } from "./owner-chat";
 
 // Re-export streaming functions so existing `convStore.*` call sites keep working
 export {
-  isStreaming, isStreamHandoffActive, getStreamHandoffToken, beginStreamHandoff, tryBeginStreamHandoff, clearStreamHandoff,
+  isStreaming, isStreamHandoffActive, getStreamHandoffToken, getStreamTurnId, getHandoffStartedAt, cancelRestartRecovery, beginStreamHandoff, tryBeginStreamHandoff, clearStreamHandoff,
   noteOwnerTurnInChain, hasOwnerTurnInChain,
   setActiveJob, getActiveJob, getActiveJobKind, isRestartRecoverableJob, clearActiveJob, getStreamingStartedAt,
   setStreamingTokens, getStreamingTokens, nextStreamSeq, getStreamSeq,
@@ -3712,6 +3712,7 @@ export function getPendingStreamSnapshot(id: string): PendingStreamSnapshot | nu
         conv.model,
         { tokens: streaming.getStreamingTokens(id) },
       ),
+      streamTurnId: streaming.getStreamTurnId(id),
       workTimerStartedAt: streaming.getStreamingWorkTimerStartedAt(id),
       generationThroughput: streaming.getStreamingGenerationThroughput(id),
     },
