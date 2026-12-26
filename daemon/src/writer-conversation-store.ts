@@ -181,14 +181,17 @@ export class WriterConversationStore extends SqliteConversationStore {
 
   /** For a conversation that is not loaded. Made again, it stores what was set last, which may be newer. */
   private postColumns(id: string, fields: ChatColumns): void {
-    const known = this.columns.get(id);
-    this.columns.set(id, { fields: { ...known?.fields, ...fields }, writes: (known?.writes ?? 0) + 1 });
+    // All of them share one object, so that each one stored counts.
+    const columns = this.columns.get(id) ?? { fields: {}, writes: 0 };
+    this.columns.set(id, columns);
+    Object.assign(columns.fields, fields);
+    columns.writes++;
+    const pending = () => this.columns.get(id) === columns; // not loaded since: takeColumns
     const send = () => {
-      const columns = this.columns.get(id);
-      if (!columns) return; // loaded since: takeColumns
+      if (!pending()) return;
       const newest = Object.fromEntries(Object.keys(fields).map(key => [key, columns.fields[key as keyof ChatColumns]]));
       void this.post(null, "applyChatColumns", [id, newest, null], id, send, () => {
-        if (this.columns.get(id) === columns && --columns.writes === 0) this.columns.delete(id);
+        if (pending() && --columns.writes === 0) this.columns.delete(id);
       });
     };
     send();

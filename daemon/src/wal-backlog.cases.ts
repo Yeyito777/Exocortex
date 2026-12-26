@@ -112,3 +112,28 @@ test("a backlogged move of an evicted chat cannot undo a later move", async () =
   await chats.allStored();
   expect(persistence.loadConversationIndex().summaries.find(row => row.id === id)?.folderId).toBe(b.id);
 });
+
+test("two moves of a chat that is not loaded, once stored, do not undo a later move by another program", async () => {
+  const id = "wal-moves-outside";
+  const a = chats.createFolder("near")!, b = chats.createFolder("far")!;
+  chats.create(id, "openai", "gpt-6.1-sol", "moving");
+  await chats.allStored();
+  cache.evictClean();
+  const lock = await stopDisk(path);
+  try {
+    chats.moveConversationToFolder(id, a.id);
+    chats.moveConversationToFolder(id, b.id);
+  } finally { lock.release(); }
+  await chats.allStored();
+
+  const db = new Database(path);
+  const stored = () => db.query<{ folder_id: string | null }, [string]>("SELECT folder_id FROM conversations WHERE id=?").get(id)!.folder_id;
+  try {
+    expect(stored()).toBe(b.id);
+    db.query("UPDATE conversations SET folder_id=NULL, storage_generation=storage_generation+1 WHERE id=?").run(id);
+    expect(chats.reloadStoreChanges([id], []).changed).toEqual([id]);
+    expect((await chats.getAsync(id))?.folderId).toBeNull();
+    await chats.allStored();
+    expect(stored()).toBeNull();
+  } finally { db.close(); }
+});
