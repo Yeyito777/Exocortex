@@ -8,7 +8,7 @@
 
 import { editConversation } from "./sidebar/version";
 import type { RenderState } from "./state";
-import { clearElidedBlockRequests, clearPendingAI, clearStreamingTailMessages, isLocalOnlyMessage, pushSystemMessage, releaseLocalStop } from "./state";
+import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, isLocalOnlyMessage, pushSystemMessage, releaseLocalStop } from "./state";
 import { handleInstructionsEvent } from "./instructions/controller";
 import { buildTokenStatsViewMessage } from "./commands/tokens";
 import { theme } from "./theme";
@@ -445,12 +445,15 @@ export function handleEvent(
         ? new Map()
         : collectDisplayedToolResultOutputs(state);
       if (event.resetHistoryWindow) {
-        state.requestedToolOutputIds.clear();
+        // Restart a pending expansion against the new window.
+        if (state.showToolOutputAfterLoad) state.unfoldAfterElidedLoad = "tool_output";
+        clearToolOutputRequests(state);
         state.historyTrimmedAboveView = null;
+      } else {
+        // A replacement can reuse the same entry and block coordinates. Neither
+        // a previous miss nor a late answer should suppress the new request.
+        clearElidedBlockRequests(state);
       }
-      // A replacement can reuse the same entry and block coordinates. Neither
-      // a previous miss nor a late answer should suppress the new request.
-      clearElidedBlockRequests(state);
       const previousHistoryStartIndex = state.historyStartIndex;
       const previousHistoryStartBlockIndex = state.historyStartBlockIndex;
       const previousHistoryStartUserIndex = state.historyStartUserIndex;

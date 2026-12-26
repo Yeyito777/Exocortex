@@ -57,6 +57,7 @@ export function omittedToolOutputIdsNearViewport(state: RenderState, { retry = f
 export function requestToolOutputs(state: RenderState, daemon: Pick<DaemonActions, "loadToolOutputs">, toolCallIds: string[]): void {
   if (!state.convId || toolCallIds.length === 0) return;
   for (const id of toolCallIds) state.requestedToolOutputIds.add(id);
+  if (state.toolOutputsRequestId) state.supersededToolOutputRequests.add(state.toolOutputsRequestId);
   state.toolOutputsLoading = true;
   state.toolOutputsRequestId = daemon.loadToolOutputs(state.convId, toolCallIds) ?? null;
 }
@@ -79,11 +80,15 @@ export function applyToolOutputs(state: RenderState, outputs: ToolOutputInfo[]):
 }
 
 export function handleToolOutputsLoaded(state: RenderState, event: Extract<Event, { type: "tool_outputs_loaded" }>): void {
+  // An older fetch may still supply bodies in the same transcript, but a
+  // rewrite such as /trim invalidates even replies with matching tool ids.
+  const { reqId } = event;
+  const superseded = reqId !== undefined && reqId !== state.toolOutputsRequestId;
+  if (superseded && !state.supersededToolOutputRequests.delete(reqId)) return;
   const apply = () => applyToolOutputs(state, event.outputs);
   if (state.showToolOutput) preserveViewportAcrossHistoryMutation(state, apply);
   else apply();
-  // A superseded response still carries valid bodies; only the newest settles.
-  if (event.reqId && state.toolOutputsRequestId && event.reqId !== state.toolOutputsRequestId) return;
+  if (superseded) return;
   state.toolOutputsLoading = false;
   state.toolOutputsRequestId = null;
   if (state.showToolOutputAfterLoad) {
@@ -99,7 +104,11 @@ export function handleToolOutputsLoaded(state: RenderState, event: Extract<Event
 
 /** Release the in-flight gate when the daemon rejects the current fetch. Returns whether it did. */
 export function handleToolOutputsError(state: RenderState, reqId: string | undefined): boolean {
-  if (!reqId || reqId !== state.toolOutputsRequestId) return false;
+  if (!reqId) return false;
+  if (reqId !== state.toolOutputsRequestId) {
+    state.supersededToolOutputRequests.delete(reqId);
+    return false;
+  }
   state.toolOutputsLoading = false;
   state.toolOutputsRequestId = null;
   state.showToolOutputAfterLoad = false;

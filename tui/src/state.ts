@@ -415,6 +415,8 @@ export interface RenderState {
   toolOutputsLoading: boolean;
   /** Daemon reqId of the newest in-flight tool-output fetch (null when unknown or idle). */
   toolOutputsRequestId: string | null;
+  /** Older requests still valid for this transcript while a newer fetch runs or has settled. */
+  supersededToolOutputRequests: Set<string>;
   /** Tool results awaiting an answer or already requested without a body. */
   requestedToolOutputIds: Set<string>;
   /** Whether Ctrl+Shift+I should auto-expand once the in-flight tool-output fetch completes. */
@@ -737,6 +739,7 @@ export function resetToolOutputState(state: RenderState): void {
 export function clearToolOutputRequests(state: RenderState): void {
   state.toolOutputsLoading = false;
   state.toolOutputsRequestId = null;
+  state.supersededToolOutputRequests.clear();
   state.requestedToolOutputIds.clear();
   state.showToolOutputAfterLoad = false;
   clearElidedBlockRequests(state);
@@ -1017,6 +1020,7 @@ export function createInitialState(): RenderState {
 	    chatBubbles: loadBubbleSidePreference(),
     toolOutputsLoading: false,
     toolOutputsRequestId: null,
+    supersededToolOutputRequests: new Set(),
     requestedToolOutputIds: new Set(),
     showToolOutputAfterLoad: false,
     elidedBlocksRequestId: null,

@@ -4,6 +4,7 @@ import { parseInput, type KeyEvent } from "./input";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
 import { handleEvent } from "./events";
+import { requestToolOutputs } from "./events/tool-outputs";
 import { buildDisplayRows, focusConversationById, renderSidebar, sidebarHitTest, SIDEBAR_WIDTH } from "./sidebar";
 import { theme } from "./theme";
 import { createInitialState } from "./state";
@@ -912,8 +913,8 @@ describe("tool output toggle scroll preservation", () => {
   test("a superseded response fills bodies but leaves the newer request in flight", () => {
     const state = buildToolToggleState(false);
     state.convId = "conv-1";
-    state.toolOutputsLoading = true;
-    state.toolOutputsRequestId = "tool_outputs_9";
+    requestToolOutputs(state, { loadToolOutputs: () => "tool_outputs_8" }, ["1"]);
+    requestToolOutputs(state, { loadToolOutputs: () => "tool_outputs_9" }, ["1"]);
     state.showToolOutputAfterLoad = true;
     const assistant = state.messages[0];
     if (assistant.role !== "assistant" || assistant.blocks[2].type !== "tool_result") throw new Error("expected tool result");
