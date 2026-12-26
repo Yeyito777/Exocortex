@@ -294,9 +294,20 @@ describe("OpenAI automatic HTTPS fallback", () => {
     const fetchMock = mock(async () => httpCompletion());
     globalThis.fetch = fetchMock as unknown as typeof fetch;
     const ac = new AbortController();
-    await expect(streamMessageWithSession(session, messages, "gpt-5.6-luna", {
-      ...callbacks, onRetry: () => ac.abort(),
-    }, { signal: ac.signal })).rejects.toMatchObject({ name: "AbortError" });
+    jest.useFakeTimers();
+    try {
+      const aborted = Promise.withResolvers<void>();
+      const result = streamMessageWithSession(session, messages, "gpt-5.6-luna", {
+        ...callbacks, onRetry: () => { ac.abort(); aborted.resolve(); },
+      }, { signal: ac.signal });
+      await Promise.race([aborted.promise, result]);
+      const pendingTimers = jest.getTimerCount();
+      jest.runAllTimers();
+      await expect(result).rejects.toMatchObject({ name: "AbortError" });
+      expect(pendingTimers).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
     expect(calls[0].sent).toHaveLength(1);
     expect(fetchMock).not.toHaveBeenCalled();
   });

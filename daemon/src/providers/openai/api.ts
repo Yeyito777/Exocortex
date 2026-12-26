@@ -1066,6 +1066,8 @@ function retryBackoff(
       delaySec,
       { kind: "transient" },
     );
+    // A retry observer can cancel synchronously, before the listener below.
+    if (signal?.aborted) return Promise.reject(createAbortError());
   }
 
   return new Promise((resolve, reject) => {
