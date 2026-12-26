@@ -226,28 +226,6 @@ function combineSegmentMetadata(
   return combineMessageMetadata(current, next);
 }
 
-function assistantRunMetadata(messages: Message[], endIndex: number): MessageMetadata | null {
-  let startIndex = endIndex;
-  while (startIndex > 0 && messages[startIndex - 1]?.role === "assistant") startIndex--;
-
-  let metadata: MessageMetadata | null = null;
-  for (let i = startIndex; i <= endIndex; i++) {
-    const msg = messages[i];
-    if (msg?.role === "assistant") metadata = combineSegmentMetadata(metadata, metadataForDisplayAggregation(msg));
-  }
-  return metadata;
-}
-
-function pendingAssistantRunMetadata(state: RenderState): MessageMetadata | null {
-  let metadata = state.pendingAI?.metadata ? { ...state.pendingAI.metadata } : null;
-  for (let i = state.messages.length - 1; i >= 0; i--) {
-    const msg = state.messages[i];
-    if (msg.role !== "assistant") break;
-      metadata = combineSegmentMetadata(metadataForDisplayAggregation(msg), metadata);
-  }
-  return metadata;
-}
-
 function isRealUserMessage(msg: Message): boolean {
   return msg.role === "user" && msg.metadata?.system !== true;
 }
@@ -259,33 +237,28 @@ function isAssistantMetadataBoundary(msg: Message): boolean {
   return isRealUserMessage(msg) || isTerminalStreamNotice(msg);
 }
 
-function assistantSegmentMetadata(messages: Message[], endIndex: number): MessageMetadata | null {
-  const current = messages[endIndex];
-  if (current?.role !== "assistant") return null;
-
-  let startIndex = endIndex;
-  while (startIndex > 0 && !isAssistantMetadataBoundary(messages[startIndex - 1])) startIndex--;
-
+/**
+ * Aggregate through a stored transcript position (exclusive). Reminders and
+ * sends split the rows of one turn without resetting its metadata. Carry the
+ * aggregate forward within this build so each fragment is combined once.
+ * A partial rebuild can start mid-turn, so look back to the last boundary
+ * or the prefix already read. No aggregate survives an edit or another frame.
+ */
+function segmentMetadataReader(messages: readonly Message[]) {
+  let through = 0;
   let metadata: MessageMetadata | null = null;
-  for (let i = startIndex; i <= endIndex; i++) {
-    const msg = messages[i];
-    if (msg.role === "assistant") metadata = combineSegmentMetadata(metadata, metadataForDisplayAggregation(msg));
-  }
-  return metadata;
-}
-
-function pendingAssistantSegmentMetadata(state: RenderState): MessageMetadata | null {
-  if (!state.pendingAI) return null;
-
-  let startIndex = state.messages.length;
-  while (startIndex > 0 && !isAssistantMetadataBoundary(state.messages[startIndex - 1])) startIndex--;
-
-  let metadata: MessageMetadata | null = null;
-  for (let i = startIndex; i < state.messages.length; i++) {
-    const msg = state.messages[i];
-    if (msg.role === "assistant") metadata = combineSegmentMetadata(metadata, metadataForDisplayAggregation(msg));
-  }
-  return combineSegmentMetadata(metadata, state.pendingAI.metadata);
+  return (end: number): MessageMetadata | null => {
+    const floor = through <= end ? through : 0;
+    let start = end;
+    while (start > floor && !isAssistantMetadataBoundary(messages[start - 1]!)) start--;
+    if (start !== through) metadata = null;
+    for (let i = start; i < end; i++) {
+      const msg = messages[i]!;
+      if (msg.role === "assistant") metadata = combineSegmentMetadata(metadata, metadataForDisplayAggregation(msg));
+    }
+    through = end;
+    return metadata;
+  };
 }
 
 /**
@@ -1598,6 +1571,7 @@ export function buildMessageLines(
     );
   }
 
+  const segmentMetadata = segmentMetadataReader(stored);
   let segmentImages: HistoryImage[] = carriedImages;
   /** Whether the assistant segment being built has shown any row (a rebuild starts at a segment's start). */
   let segmentShown = false;
@@ -1723,13 +1697,12 @@ export function buildMessageLines(
       const nextMessage = stored[storedIndex(messageIndex) + 1];
       const nextContinuesAssistantSegment = nextMessage?.role === "assistant"
         || (messageIndex === lastStoredSlot && state.pendingAI?.role === "assistant");
-      const metadata = nextContinuesAssistantSegment
-        ? null
-        : assistantSegmentMetadata(stored, storedIndex(messageIndex)) ?? assistantRunMetadata(stored, storedIndex(messageIndex));
       // Folded work that shows nothing (a turn a notice split, its first part all folded) leaves no lone metadata line.
       const foldedAway = assistantPlan?.hidden != null && !segmentShown && segmentImages.length === 0;
       // A group's info line is its last message's.
-      const metadataLines = nextContinuesAssistantSegment || continuesGroup(messageIndex) || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant)
+      const skipMetadata = nextContinuesAssistantSegment || continuesGroup(messageIndex) || ((assistantPlan?.metaHidden || foldedAway) && msg !== durableSleepAssistant);
+      const metadata = skipMetadata ? null : segmentMetadata(storedIndex(messageIndex) + 1);
+      const metadataLines = !metadata
         ? []
         : chatView
           ? renderChatMetadata(chatTurnMetadata(stored, storedIndex(messageIndex), metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
@@ -1934,9 +1907,9 @@ export function buildMessageLines(
       && state.pendingAICommittedIndex === null
       && !terminalNoticePendingStop
     ));
-    const metadata = pendingAssistantSegmentMetadata(state) ?? pendingAssistantRunMetadata(state);
     const metadataLines = shouldRenderPendingMetadata
-      ? renderMetadata(metadata, { ...metadataOptions, now: inlineSleepMetadataEndedAt(state) ?? undefined })
+      ? renderMetadata(combineSegmentMetadata(segmentMetadata(stored.length), state.pendingAI.metadata),
+          { ...metadataOptions, now: inlineSleepMetadataEndedAt(state) ?? undefined })
       : [];
     const compactionStartedAt = state.contextCompactionStartedAt;
     const compactionActive = compactionStartedAt != null;

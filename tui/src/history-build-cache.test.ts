@@ -130,6 +130,30 @@ describe("incremental committed history", () => {
     }
   });
 
+  test("one turn split by provider reminders aggregates its metadata in linear work", () => {
+    for (const showTurnWork of [false, true]) {
+      const state = createInitialState();
+      state.showTurnWork = showTurnWork;
+      state.showDiagnostics = true;
+      state.messages.push(user("start"));
+      const rounds = 80;
+      let reads = 0;
+      for (let i = 1; i <= rounds; i++) {
+        const fragment = assistant([{ type: "tool_call", toolCallId: `t${i}`, toolName: "bash", input: {}, summary: "check" }]);
+        // Each fragment carries the turn's cumulative count. Reading all
+        // earlier fragments again at every reminder would be quadratic.
+        fragment.metadata = { ...fragment.metadata!, get tokens() { reads++; return i; } };
+        state.messages.push(fragment, {
+          role: "system", text: "Reminder", metadata: { ...user("").metadata!, reminder: true },
+        });
+      }
+      state.messages.push(assistant([{ type: "text", text: "Done." }]));
+      const built = buildMessageLines(state, 100);
+      expect(built.lines.at(-1)).toContain(`${rounds} tokens`);
+      expect(reads).toBeLessThan(rounds * 5);
+    }
+  });
+
   test("a prepend that changes the oldest loaded segment rebuilds that whole segment", () => {
     const state = createInitialState();
     state.convId = "conv-segment";
