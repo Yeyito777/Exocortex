@@ -39,7 +39,7 @@ import { hasOtherProviderTurns } from "../handoff";
 import type { ClaudeRelay } from "./relay-client";
 import { MAIN_ACCOUNT_ID } from "./accounts";
 import { ApiCreditUsageMeter, type ApiCreditKey } from "./api-credits";
-import { endsInterruptedTurn, REPLAYED_FIELD, startsClaudeTurn, type RelayHistoryMark, type RelayResumePoint } from "./relay-protocol";
+import { endsInterruptedTurn, REPLAYED_FIELD, resultPromptUuids, startsClaudeTurn, type RelayHistoryMark, type RelayResumePoint } from "./relay-protocol";
 import { claudeSessionDir, SessionReminders } from "./session-reminders";
 import { agentTitlesInHistory, commitInterruptedRound, finalizeClaudeStream, pushClaudeMessage, takeQueuedInput, type ClaudeStreamState } from "./stream";
 import type { AnthropicAssistantProviderData } from "./types";
@@ -95,7 +95,7 @@ export interface ClaudeCodeSessionOptions {
 export type LiveTurnInput =
   | { kind: "prompt"; content: SdkContent; messages: ApiMessage[] }
   /** Show the turn Claude Code is running by itself. */
-  | { kind: "wake" }
+  | { kind: "wake"; through?: SdkRecord }
   /** Only messages the process already has. */
   | { kind: "none" };
 
@@ -550,6 +550,17 @@ function restoredInputs(delivered: Set<string>, buffer: SdkRecord[]): Map<string
   return restored;
 }
 
+/** A malformed UUID list must not turn into proof by dropping the bad members. */
+function successfulAnswer(result?: SdkRecord): string[] {
+  if (result?.subtype !== "success" || result.is_error !== false || result.parent_tool_use_id != null
+      || (result.origin != null && asRecord(result.origin)?.kind !== "human")) return [];
+  const ids = resultPromptUuids(result);
+  const list = result.user_message_uuids;
+  if (list !== undefined && (!Array.isArray(list) || list.length !== ids.length)) return [];
+  if (ids.includes("") || (result.user_message_uuid !== undefined && !ids.includes(str(result.user_message_uuid) ?? ""))) return [];
+  return ids;
+}
+
 function sameInput(a: QueuedInput, b: QueuedInput): boolean {
   return a.id === b.id && a.text === b.text && JSON.stringify(a.images ?? []) === JSON.stringify(b.images ?? []);
 }
@@ -566,6 +577,8 @@ interface Turn {
   receiptTimer?: ReturnType<typeof setTimeout> | null;
   /** Runtime exit behind frames waiting for an input save. */
   exit?: { error: unknown };
+  /** A wake showing two already buffered answers ends at the second result. */
+  wakeThrough?: SdkRecord;
   /** The result that ended the turn, once it has. */
   through?: string;
   reminders: SessionReminders;
@@ -670,6 +683,8 @@ export class ClaudeCodeSession {
   private heldExit?: { error: unknown; deadline: ReturnType<typeof setTimeout> };
   /** Exocortex messages the process has received, and the wakes it raised (deliveryKey). */
   private readonly delivered = new Set<string>();
+  /** Restored sends still unresolved when the previous turn's receipt timer expired. */
+  private expiredSends?: Set<string>;
   /** Last main-thread message read; with a relay, what an interrupt has consumed. */
   private lastSeenUuid: string | null = null;
   /** When a task began, if not when it joined the background: as an adopted process's relay first saw it, or as a tool call it moved from the foreground. */
@@ -794,13 +809,43 @@ export class ClaudeCodeSession {
     return systemFingerprint(system) === this.system;
   }
 
+  /** An expired send can be answered before the queue's successor reaches this process. */
+  private lateAnswers(pending: ApiMessage[] = []): { uuids: string[]; through?: SdkRecord } {
+    const expired = this.expiredSends;
+    if (!expired || !this.wakeId) return { uuids: [] };
+    const first = this.buffer.findIndex(frame => frame.type === "result");
+    const ids = successfulAnswer(this.buffer[first]);
+    const uuids = ids.filter(uuid => expired.has(uuid));
+    // Extend a wake only for two consecutive single-command successes.
+    // They must match both the expired sends and the admitted queue in order.
+    if (pending.length >= 2 && expired.size >= 2 && ids.length === 1 && uuids.length === 1) {
+      const through = this.buffer.find((frame, i) => i > first && frame.type === "result");
+      const next = successfulAnswer(through);
+      const [a, b] = expired;
+      if (a === ids[0] && next.length === 1 && b === next[0]
+          && this.answeredEntry(pending[0], ids) && this.answeredEntry(pending[1], next)) {
+        return { uuids: [a, b], through };
+      }
+    }
+    return { uuids };
+  }
+
+  private answeredEntry(message: ApiMessage, uuids: string[]): boolean {
+    const id = message.metadata?.queueEntryId;
+    if (!id || !uuids.length) return false;
+    const digest = queuedDigest(id, message.content);
+    return uuids.some(uuid => this.delivered.has(`sent:${digest}:${uuid}`));
+  }
+
   /** The process has seen everything but user messages it was not sent; notifications it raised itself are not new. */
   planInput(pending: ApiMessage[]): LiveTurnInput {
     const tail = trailingUserMessages(pending);
-    const fresh = tail.filter(message => {
-      if (this.delivered.has(deliveryKey(message))) return false;
+    const unsent = tail.filter(message => !this.delivered.has(deliveryKey(message)));
+    const { uuids, through } = this.lateAnswers(unsent);
+    const fresh = through ? unsent.slice(2) : unsent.filter(message => {
       const id = message.metadata?.queueEntryId;
-      return !this.held || !id || !this.delivered.has(`taking:${queuedDigest(id, message.content)}`);
+      if (this.held && id) return !this.delivered.has(`taking:${queuedDigest(id, message.content)}`);
+      return !this.answeredEntry(message, uuids);
     });
     // Another model ran turns since this process's last point (`/model` away
     // and back): it has not seen them, so they go ahead of the new messages.
@@ -809,7 +854,7 @@ export class ClaudeCodeSession {
       return { kind: "prompt", content: buildClaudeUserContent([...history, ...fresh]), messages: fresh };
     }
     if (fresh.length > 0) return { kind: "prompt", content: buildLiveSessionContent(fresh), messages: fresh };
-    if (this.wakeId !== null || this.held) return { kind: "wake" };
+    if (this.wakeId !== null || this.held) return { kind: "wake", through };
     if (tail.length === 0) return { kind: "prompt", content: buildLiveSessionContent([]), messages: [] };
     return { kind: "none" };
   }
@@ -834,6 +879,7 @@ export class ClaudeCodeSession {
     signal: AbortSignal | undefined,
     sent: ApiMessage[] = [],
     queued?: QueuedInputSource,
+    wakeThrough?: SdkRecord,
   ): Promise<StreamResult> {
     if (this.closed || (this.heldExit && content !== null)) return Promise.reject(new Error("Claude Code exited before finishing the turn."));
     if (this.turn) return Promise.reject(new Error("A Claude Code turn is already running in this conversation."));
@@ -848,6 +894,7 @@ export class ClaudeCodeSession {
         state,
         binding: execute ? { execute, signal } : null,
         source: queued ?? null,
+        wakeThrough,
         input: null,
         backlog: null,
         reminders: new SessionReminders(claudeSessionDir(state.cwd, this.account)),
@@ -894,10 +941,11 @@ export class ClaudeCodeSession {
           if (deliveredKey.startsWith(WAKE_KEY_PREFIX)) hooks?.cancelWake(this.convId ?? "", deliveredKey.slice(WAKE_KEY_PREFIX.length));
         }
       }
-      if (content !== null && this.wakeId) {
-        // This turn shows the work Claude Code started before the prompt runs.
+      if (this.wakeId && (content !== null || this.lateAnswers().uuids.length > 0)) {
+        // This prompt or its already buffered answer shows the work before the wake runs.
         hooks?.cancelWake(this.convId ?? "", this.wakeId);
       }
+      this.expiredSends = undefined;
       this.wakeId = null;
       while (this.turn === turn && this.buffer.length > 0) this.route(this.buffer.shift()!);
       if (this.heldExit) {
@@ -1139,6 +1187,9 @@ export class ClaudeCodeSession {
       else this.deliver(this.turn, message);
       return;
     }
+    if (message.type === "command_lifecycle" && message.state === "cancelled") {
+      this.expiredSends?.delete(str(message.command_uuid) ?? "");
+    }
     if (this.wakeId !== null || this.held) {
       this.buffer.push(message);
       return;
@@ -1195,7 +1246,11 @@ export class ClaudeCodeSession {
       this.failTurn(turn, error);
       return;
     }
-    if (message.type === "result" && turn.state.done) turn.through = str(message.uuid);
+    if (message.type === "result" && turn.state.done) {
+      // Continue only while the exact next answer is already buffered.
+      if (turn.wakeThrough && this.buffer.includes(turn.wakeThrough)) turn.state.done = false;
+      else turn.through = str(message.uuid);
+    }
     this.complete(turn);
   }
 
@@ -1220,6 +1275,7 @@ export class ClaudeCodeSession {
       this.failTurn(turn, error);
       return;
     }
+    if (turn.receiptTimer === null && untaken?.length) this.expiredSends = new Set(untaken);
     this.turn = null;
     turn.input?.end();
     turn.finish(result);

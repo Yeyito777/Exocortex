@@ -127,7 +127,7 @@ export function relayLine(body: RelayEvent | RelayOp): string {
 
 type SdkRecord = Record<string, unknown>;
 
-function resultPromptUuids(message: SdkRecord): string[] {
+export function resultPromptUuids(message: SdkRecord): string[] {
   if (Array.isArray(message.user_message_uuids)) return message.user_message_uuids.filter((id): id is string => typeof id === "string");
   return typeof message.user_message_uuid === "string" ? [message.user_message_uuid] : [];
 }

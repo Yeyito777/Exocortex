@@ -1517,6 +1517,104 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(sentInput(runtime())).toHaveLength(0);
   });
 
+  test.each(["alone", "with a follow-up"] as const)("a late buffered result answers only its admitted queue entry (%s)", async mode => {
+    const { session, runtime, queue, uuid } = await detachWithQueue("sent");
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(text("a2", "Built."), result("p1"));
+    expect((await turn).text).toBe("Built.");
+    // The successor has stored q1 and taken it out of the queue. Before
+    // sending, it can see the answer to the old send in a newly queued wake.
+    queue.set();
+    const first: ApiMessage = { role: "user", content: "and test it", metadata: { queueEntryId: "q1" } as ApiMessage["metadata"] };
+    const next: ApiMessage = { ...first, metadata: { queueEntryId: "q2" } as ApiMessage["metadata"] };
+    runtime().emit(lifecycle(uuid, "started"), init, text("a3", "Tested."), answered(uuid, "other"));
+    await runtime().flush();
+    expect(session.planInput([{ ...first, content: "edited" }]).kind).toBe("prompt");
+    expect(session.planInput([next]).kind).toBe("prompt");
+    const input = session.planInput(mode === "alone" ? [first] : [first, next]);
+    expect(input.kind).toBe(mode === "alone" ? "wake" : "prompt");
+    if (input.kind === "prompt") expect(input.messages).toEqual([next]);
+    const show = session.run(createClaudeStreamState(callbacks(), "/work", input.kind === "prompt" ? "p2" : null),
+      input.kind === "prompt" ? input.content : null, undefined, undefined, input.kind === "prompt" ? input.messages : [], queue);
+    if (input.kind === "prompt") runtime().emit(init, text("a4", "Again."), result("p2"));
+    expect((await show).text).toBe(mode === "alone" ? "Tested." : "Tested.\n\nAgain.");
+    expect(cancelled).toEqual([wakes[0].id]);
+    expect(runtime().prompts).toHaveLength(mode === "alone" ? 0 : 1);
+  });
+
+  test.each(["unrelated", "cancelled", "failed", "subagent"] as const)("a late %s wake cannot acknowledge a queue entry", async kind => {
+    const { session, runtime, queue, uuid } = await detachWithQueue("sent");
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(text("a2", "Built."), result("p1"));
+    await turn;
+    queue.set();
+    if (kind === "cancelled") runtime().emit(lifecycle(uuid, "cancelled"));
+    const answer = kind === "unrelated" ? result("other") : kind === "failed" ? { ...result(uuid), is_error: true }
+      : kind === "subagent" ? { ...result(uuid), parent_tool_use_id: "task" } : result(uuid);
+    runtime().emit(init, text("a3", "and test it"), answer);
+    if (kind === "unrelated") runtime().emit(init, text("a4", "Tested."), result(uuid));
+    await runtime().flush();
+    const first: ApiMessage = { role: "user", content: "and test it", metadata: { queueEntryId: "q1" } as ApiMessage["metadata"] };
+    expect(session.planInput([first]).kind).toBe("prompt");
+  });
+
+  test.each(["pair", "fresh", "trailing", "reversed", "gap", "partial", "duplicate", "cancelled", "failed", "subagent",
+    "task", "malformed", "bad first", "conflict", "empty", "mixed", "edited"] as const)("separate late answers (%s)", async mode => {
+    const { session, runtime, queue, uuids } = await detachWithQueue("sent", undefined, [{ id: "q2", text: "publish" }]);
+    const turn = session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue);
+    runtime().emit(text("a2", "Built."), result("p1"));
+    await turn;
+    queue.set();
+    const [u, v] = uuids;
+    const first = mode === "reversed" ? v : u;
+    const second = mode === "reversed" || mode === "duplicate" ? u : v;
+    runtime().emit(init, text("a3", "Tested."), mode === "bad first" ? { ...result(first), user_message_uuids: [first, null] } : result(first));
+    if (mode === "gap") runtime().emit(init, text("other", "Elsewhere."), result("other"));
+    if (mode === "cancelled") runtime().emit(lifecycle(second, "cancelled"));
+    runtime().emit(lifecycle(second, "started"), init, text("a4", "Published."));
+    const answer = result(second);
+    if (mode !== "partial") runtime().emit(mode === "failed" ? { ...answer, is_error: true }
+      : mode === "subagent" ? { ...answer, parent_tool_use_id: "tool" }
+      : mode === "task" ? result(second, "task-notification")
+      : mode === "malformed" ? { ...answer, user_message_uuids: [second, 42] }
+      : mode === "conflict" ? { ...answer, user_message_uuid: "other" }
+      : mode === "empty" ? { ...answer, user_message_uuids: [] }
+      : mode === "mixed" ? answered(second, "other") : answer);
+    if (mode === "trailing") runtime().emit(init, text("later", "Unrelated."), result("foreign"));
+    await runtime().flush();
+    const entry = (id: string, content: string): ApiMessage => ({ role: "user", content, metadata: { queueEntryId: id } as ApiMessage["metadata"] });
+    const a = entry("q1", "and test it"), b = entry("q2", mode === "edited" ? "edit" : "publish"), c = entry("q3", "check");
+    if (mode === "bad first") {
+      const plan = session.planInput([a, b]);
+      expect(plan.kind === "prompt" && plan.messages).toEqual([a, b]);
+      return;
+    }
+    if (mode === "pair") {
+      expect(session.planInput([a])).toEqual({ kind: "wake" });
+      const swapped = session.planInput([b, a]);
+      expect(swapped.kind === "prompt" && swapped.messages).toEqual([b]);
+    }
+    const input = session.planInput(mode === "fresh" ? [a, b, c] : [a, b]);
+    if (mode !== "pair" && mode !== "fresh" && mode !== "trailing") {
+      expect(input.kind === "prompt" && input.messages).toEqual([mode === "reversed" ? a : b]);
+      return;
+    }
+    expect(input.kind).toBe(mode === "fresh" ? "prompt" : "wake");
+    if (input.kind === "prompt") expect(input.messages).toEqual([c]);
+    const state = createClaudeStreamState(callbacks(), "/work", mode === "fresh" ? "p2" : null);
+    const show = session.run(state, input.kind === "prompt" ? input.content : null, undefined, undefined,
+      input.kind === "prompt" ? input.messages : [], queue, input.kind === "wake" ? input.through : undefined);
+    if (mode === "fresh") runtime().emit(init, text("a5", "Checked."), result("p2"));
+    expect((await show).text).toBe("Tested.\n\nPublished." + (mode === "fresh" ? "\n\nChecked." : ""));
+    expect(runtime().prompts).toHaveLength(mode === "fresh" ? 1 : 0);
+    expect(cancelled).toEqual([wakes[0].id]);
+    expect(wakes).toHaveLength(mode === "trailing" ? 2 : 1);
+    if (mode === "trailing") {
+      const later = await session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined);
+      expect(later.text).toBe("Unrelated.");
+    }
+  });
+
   test("an adopted turn never credits a new edit to the old command", async () => {
     const { session, runtime, queue, uuid } = await detachWithQueue();
     queue.set({ id: "q1", text: "and benchmark it" });

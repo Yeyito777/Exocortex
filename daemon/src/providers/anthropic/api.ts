@@ -518,7 +518,7 @@ async function runStreamMessage(
     try {
       return input.kind === "prompt"
         ? await live.run(state, input.content, options.toolExecutor, signal, input.messages, options.queuedInput)
-        : await live.run(state, null, options.toolExecutor, signal, [], options.queuedInput);
+        : await live.run(state, null, options.toolExecutor, signal, [], options.queuedInput, input.through);
     } catch (error) {
       if (!signal?.aborted) logStderr(error, stderr);
       throw error;
