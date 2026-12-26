@@ -367,7 +367,13 @@ export function handleConversationLoaded(
   // those messages while preserving only their ledger would subtract invisible
   // content at completion. Rebase fully whenever the daemon supplies a pending
   // snapshot; this also keeps compatibility with snapshots predating blockOffset.
+  // A page can merge several rounds into one AI entry, including rounds
+  // already in history here. Its last entry need not be a prefix of the
+  // local tail. An advancing canonical offset rebases both sides together.
+  const advanced = event.pendingAI?.blockOffset !== undefined
+    && event.pendingAI.blockOffset > state.pendingAIBlockOffset;
   const preserveLivePendingAI = sameTurn
+    && !advanced
     && state.pendingAI !== null
     && !(state.pendingAIPartialCommittedBlocks.length > 0 && event.pendingAI);
   const preservedPendingAICommittedBlocks = sameTurn ? structuredClone(state.pendingAIPartialCommittedBlocks) : [];

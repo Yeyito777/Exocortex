@@ -97,9 +97,20 @@ function mergeLocalAssistantExtension(
   return merged;
 }
 
-/** The live turn's blocks as shown before a disk sync, for preserveLocalAssistantExtensionAfterDiskSync. */
-export function capturePendingBlocks(state: RenderState): Block[] | null {
-  return state.pendingAI ? state.pendingAI.blocks.map(block => ({ ...block })) : null;
+interface PendingSnapshot {
+  blocks: Block[];
+  blockOffset: number;
+  startedAt: number | undefined;
+}
+
+/** Local blocks can extend a snapshot only within the same turn and history boundary. */
+export function capturePendingBlocks(state: RenderState): PendingSnapshot | null {
+  if (!state.pendingAI) return null;
+  return {
+    blocks: state.pendingAI.blocks.map(block => ({ ...block })),
+    blockOffset: state.pendingAIBlockOffset,
+    startedAt: state.pendingAI.metadata?.startedAt,
+  };
 }
 
 export function collectDisplayedToolResultOutputs(state: RenderState): Map<string, PreservedToolResultOutput> {
@@ -134,19 +145,22 @@ export function applyPreservedToolResultOutputs(
 export function preserveLocalAssistantExtensionAfterDiskSync(
   source: DiskSyncSource,
   convId: string,
-  before: Block[] | null,
+  before: PendingSnapshot | null,
   state: RenderState,
 ): void {
   if (!before || !state.pendingAI || state.convId !== convId) return;
+  // A round may have moved from pendingAI into the page. The new live tail
+  // can be empty, which would otherwise make every old block look newer.
+  if (before.blockOffset !== state.pendingAIBlockOffset || before.startedAt !== state.pendingAI.metadata?.startedAt) return;
   const after = state.pendingAI.blocks;
-  const merged = mergeLocalAssistantExtension(before, after);
+  const merged = mergeLocalAssistantExtension(before.blocks, after);
   if (!merged) return;
   state.pendingAI.blocks = merged;
   log("warn", `tui: preserved local pending assistant extension across disk sync ${JSON.stringify({
     source,
     convId,
     preservedBlocks: Math.max(0, merged.length - after.length),
-    before: blockStats(before),
+    before: blockStats(before.blocks),
     after: blockStats(after),
     merged: blockStats(merged),
   })}`);
