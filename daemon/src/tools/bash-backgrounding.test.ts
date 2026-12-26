@@ -2,12 +2,16 @@ import { describe, expect, spyOn, test } from "bun:test";
 import type { ChildProcessWithoutNullStreams } from "child_process";
 import { EventEmitter } from "events";
 import { PassThrough } from "stream";
+import * as fs from "fs";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
 import { bash, executeBashBackgroundable, intentionalBackgroundTaskStopPidsForTest, setIsolatedBashRunnerPathForTest } from "./bash";
 import * as shellRunner from "./shell-runner";
-import type { BackgroundTaskCompletion } from "./types";
+import type { ActiveToolBackgrounder, BackgroundTaskCompletion } from "./types";
+import * as taskState from "../background-task-state";
+import { BackgroundTaskRecovery } from "../background-task-recovery";
+import { getCompletedConversationTask } from "../conversation-activity";
 import { backgroundTaskRecordPath, isBackgroundTaskNotificationSuppressed } from "../background-task-state";
 
 const isWindows = process.platform === "win32";
@@ -82,6 +86,140 @@ describe("bash cancellation during startup", () => {
       dispose();
     }
   });
+});
+
+describe("bash timeout racing background acknowledgement", () => {
+  test.skipIf(isWindows)("a stale manual control cannot request background after timeout", async () => {
+    const { stdout, requests, dispose } = mockRunner();
+    const timers = spyOn(globalThis, "setTimeout");
+    let stale!: ActiveToolBackgrounder;
+    try {
+      const pending = executeBashBackgroundable({ command: "fixture", timeout_seconds: 20 }, undefined, undefined, {
+        registerBackgrounder: value => { if (value) stale = value; },
+      });
+      stdout.write('{"type":"started","pid":2147483647}\n');
+      const deadline = timers.mock.calls.find(([, ms]) => ms === 20_000)![0] as () => void;
+      deadline();
+      const accepted = stale.background();
+      stdout.write('{"type":"close","code":null,"signal":"SIGTERM"}\n');
+      expect((await pending).isError).toBe(true);
+      expect(accepted).toBe(false);
+      expect(requests).toEqual(["start", "stop"]);
+    } finally {
+      timers.mockRestore();
+      dispose();
+    }
+  });
+
+  const orders = [
+    "deadline first", "ack first", "finished before deadline", "lost ack", "launcher closed before ack",
+    "launcher closed after late ack", "launcher error", "late record", "restart", "recovery while running", "record removal fails",
+  ] as const;
+  for (const order of orders) {
+    test.skipIf(isWindows)(order, async () => {
+      const { stdin, stdout, requests, runner, dispose } = mockRunner();
+      const timers = spyOn(globalThis, "setTimeout");
+      const owner = "timeout-" + order;
+      const pid = 2_147_483_600 + orders.indexOf(order);
+      const directory = mkdtempSync(join(tmpdir(), "exo-timeout-"));
+      const path = spyOn(taskState, "backgroundTaskRecordPath").mockReturnValue(join(directory, "task.json"));
+      const identity = spyOn(taskState, "processIdentityMatches").mockReturnValue(true);
+      const active: boolean[] = [];
+      const notices: string[] = [];
+      let handler!: ActiveToolBackgrounder;
+      let metadata!: taskState.BackgroundTaskRecoveryMetadata;
+      stdin.on("data", chunk => {
+        const message = JSON.parse(chunk.toString());
+        if (message.type === "background") metadata = message.recovery;
+      });
+      const recovery = new BackgroundTaskRecovery({
+        onConversationChanged: () => notices.push("projection"),
+        onComplete: () => notices.push("recovered"),
+      }, { directory, daemonPid: -1, hasConversation: () => true, hasDeliveredCompletion: async () => false });
+      try {
+        const pending = executeBashBackgroundable({ command: "fixture", timeout_seconds: 20 }, undefined, undefined, {
+          conversationId: owner,
+          registerBackgrounder: value => { if (value) handler = value; },
+          setBackgroundTaskActive: (_, value) => active.push(value),
+          onBackgroundTaskComplete: () => notices.push("live"),
+        });
+        const deadline = timers.mock.calls.find(([, ms]) => ms === 20_000)![0] as () => void;
+        stdout.write(JSON.stringify({ type: "started", pid }) + "\n");
+        expect(handler.background()).toBe(true);
+        const { recordPath, ...fields } = metadata;
+        const record: taskState.PersistedBackgroundTask = { ...fields, state: "running", version: 1, toolName: "bash", runnerPid: 0, pid };
+        const ack = () => stdout.write('{"type":"backgrounded"}\n');
+        const detached = order === "ack first" || order === "finished before deadline";
+        const exit = order === "deadline first" || order === "ack first"
+          ? { exitCode: null, signal: "SIGTERM" } : { exitCode: 0, signal: null };
+        const finish = () => taskState.writeBackgroundTaskRecord(recordPath, {
+          ...record, state: "completed",
+          completion: { endedAt: Date.now(), ...exit, byteTruncated: false },
+        });
+        if (order !== "late record") taskState.writeBackgroundTaskRecord(recordPath, record);
+        if (detached) ack();
+        if (order !== "finished before deadline") deadline();
+        if (order === "deadline first" || order === "launcher closed after late ack") ack();
+        const launcherLost = order.startsWith("launcher") || order === "late record" || order === "recovery while running";
+        if (launcherLost) {
+          if (order === "launcher error") runner.emit("error", new Error("lost IPC"));
+          runner.stderr.write("launcher failed");
+          runner.emit("close", 17, null);
+          if (order === "recovery while running") {
+            recovery.enableCompletionDelivery();
+            expect(existsSync(recordPath)).toBe(true);
+          }
+          finish(); // A separate runner can still replace its own record after IPC loss.
+        } else {
+          finish();
+          if (order === "restart") {
+            recovery.enableCompletionDelivery();
+            await new Promise<void>(resolve => setImmediate(resolve));
+            ack();
+          }
+          const close = () => stdout.write(JSON.stringify({ type: "close", code: exit.exitCode, signal: exit.signal }) + "\n");
+          if (order === "record removal fails") {
+            const removal = spyOn(fs, "rmSync").mockImplementationOnce(() => {
+              throw Object.assign(new Error("record removal failed"), { code: "EIO" });
+            });
+            try {
+              close();
+              expect(removal.mock.calls[0]?.[0]).toBe(recordPath);
+            } finally {
+              removal.mockRestore();
+            }
+            expect(existsSync(recordPath)).toBe(true);
+            expect(taskState.isForegroundTimeout(recordPath)).toBe(true);
+          } else close();
+          runner.emit("close", 0, null);
+        }
+        const result = await pending;
+        const cleanedAtClose = !existsSync(recordPath) && !isBackgroundTaskNotificationSuppressed(recordPath);
+        recovery.enableCompletionDelivery();
+        recovery.scan();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(requests).toEqual(order === "finished before deadline" ? ["start", "background"] : ["start", "background", "stop"]);
+        expect(result.isError).toBe(!detached);
+        expect(result.output).toContain(detached ? "backgrounded" : "timed out");
+        if (!detached) expect(result.failureKind).toBeUndefined();
+        if (!launcherLost && order !== "record removal fails") expect(cleanedAtClose).toBe(true);
+        expect(active).toEqual(detached ? [true, false] : []);
+        expect(notices).toEqual(detached ? ["live"] : []);
+        const completed = getCompletedConversationTask(metadata.taskId);
+        if (detached) expect(completed).toMatchObject(exit);
+        else expect(completed).toBeUndefined();
+        expect(existsSync(recordPath)).toBe(false);
+        expect(isBackgroundTaskNotificationSuppressed(recordPath)).toBe(false);
+      } finally {
+        recovery.stop();
+        identity.mockRestore();
+        path.mockRestore();
+        timers.mockRestore();
+        dispose();
+        rmSync(directory, { recursive: true, force: true });
+      }
+    });
+  }
 });
 
 describe("bash manual backgrounding", () => {

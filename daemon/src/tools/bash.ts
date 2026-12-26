@@ -624,7 +624,7 @@ async function executeBashImpl(
     }
 
     function backgroundNow(trigger: "timeout" | "manual" | "steer" | "explicit"): boolean {
-      if (settled || backgroundRequested || !commandPid) return false;
+      if (settled || timedOut || backgroundRequested || !commandPid) return false;
       if (bgTimer) {
         clearTimeout(bgTimer);
         bgTimer = undefined;
@@ -695,6 +695,20 @@ async function executeBashImpl(
       }
     }
 
+    function timeoutMessage(): string {
+      const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
+      return `Error: command timed out after ${elapsed}s`;
+    }
+
+    function failLauncher(detail: string): void {
+      if (settled) return;
+      settled = true;
+      removeCapture();
+      // A launcher error while stopping the command cannot undo its timeout.
+      if (timedOut && backgroundRequested) resolve({ output: timeoutMessage(), isError: true });
+      else resolve({ output: `Error: ${detail}`, isError: true, failureKind: "infrastructure" });
+    }
+
     async function handleFinal(code: number | null, sig: string | null, byteTruncated: boolean, outputError?: string): Promise<void> {
       finalReceived = true;
       if (bgTimer) clearTimeout(bgTimer);
@@ -712,8 +726,7 @@ async function executeBashImpl(
 
       let output = formatCapturedOutput(await readCapturedOutput(), byteTruncated, outputError);
       if (timedOut) {
-        const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-        output = `Error: command timed out after ${elapsed}s${output ? `\n${output}` : ""}`;
+        output = `${timeoutMessage()}${output ? `\n${output}` : ""}`;
       } else if (processFailure && !output) {
         output = `Error: ${processFailure}`;
       }
@@ -730,7 +743,7 @@ async function executeBashImpl(
     }
 
     async function handleBackgrounded(byteTruncated: boolean, outputError?: string): Promise<void> {
-      if (settled || !commandPid) return;
+      if (settled || timedOut || !commandPid) return;
       wasBackgrounded = true;
       settled = true;
       removeAbortListener();
@@ -817,6 +830,8 @@ async function executeBashImpl(
         return;
       }
       if (event.type === "close") {
+        // Only the protocol close guarantees the runner finished writing.
+        if (timedOut && backgroundRequested && !wasBackgrounded && recoveryRecordPath) removeBackgroundTaskRecord(recoveryRecordPath);
         void handleFinal(event.code ?? null, event.signal ?? null, Boolean(event.byteTruncated), event.outputError);
       }
     }
@@ -845,10 +860,7 @@ async function executeBashImpl(
         notifyBackgroundTaskCompletion(null, null);
         setBackgroundTaskTracked(false);
       }
-      if (settled) return;
-      settled = true;
-      removeCapture();
-      resolve({ output: `Error: ${err.message}`, isError: true, failureKind: "infrastructure" });
+      failLauncher(err.message);
     });
     runner.on("close", (_code, runnerSignal) => {
       if (finalReceived) return;
@@ -864,11 +876,7 @@ async function executeBashImpl(
         notifyBackgroundTaskCompletion(null, runnerSignal);
         setBackgroundTaskTracked(false);
       }
-      if (settled) return;
-      settled = true;
-      removeCapture();
-      const detail = runnerStderr.trim() || processFailure;
-      resolve({ output: `Error: ${detail}`, isError: true, failureKind: "infrastructure" });
+      failLauncher(runnerStderr.trim() || processFailure);
     });
 
     writeRunnerRequest({
@@ -889,6 +897,12 @@ async function executeBashImpl(
 
     timeoutTimer = setTimeout(() => {
       timedOut = true;
+      // The runner writes a recovery record before acknowledging detach, and
+      // can replace it after loss of the launcher. This call stayed foreground.
+      if (backgroundRequested && !settled && recoveryRecordPath) {
+        try { suppressBackgroundTaskNotification(recoveryRecordPath, "foreground-timeout"); }
+        catch (err) { log("warn", `bash: could not suppress timed-out task ${backgroundTaskId()}: ${err}`); }
+      }
       if (bgTimer) clearTimeout(bgTimer);
       clearRegisteredBackgrounder();
       writeRunnerRequest({ type: "stop" });

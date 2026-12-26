@@ -68,9 +68,16 @@ export function backgroundTaskSuppressionPath(recordPath: string): string {
   return `${recordPath}.suppress`;
 }
 
-export function suppressBackgroundTaskNotification(recordPath: string): void {
+export function suppressBackgroundTaskNotification(recordPath: string, reason: "suppressed" | "foreground-timeout" = "suppressed"): void {
   mkdirSync(dirname(recordPath), { recursive: true });
-  writeFileSync(backgroundTaskSuppressionPath(recordPath), "suppressed\n", { mode: 0o600 });
+  writeFileSync(backgroundTaskSuppressionPath(recordPath), `${reason}\n`, { mode: 0o600 });
+}
+
+/** A foreground timeout never became a background task, even for the task catalog. */
+export function isForegroundTimeout(recordPath: string): boolean {
+  if (!isBackgroundTaskNotificationSuppressed(recordPath)) return false;
+  try { return readFileSync(backgroundTaskSuppressionPath(recordPath), "utf8") === "foreground-timeout\n"; }
+  catch { return false; }
 }
 
 export function restoreBackgroundTaskNotification(recordPath: string): void {
@@ -132,7 +139,8 @@ export async function listBackgroundTaskRecordPathsAsync(directory: string): Pro
 }
 
 export function removeBackgroundTaskRecord(recordPath: string): void {
-  try { rmSync(recordPath, { force: true }); } catch { /* best effort */ }
+  // A later recovery scan still needs the suppression if the record survives.
+  try { rmSync(recordPath, { force: true }); } catch { return; }
   restoreBackgroundTaskNotification(recordPath);
 }
 
