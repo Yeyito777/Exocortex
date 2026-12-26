@@ -142,6 +142,10 @@ export function pageWindowLimits(options: HistoryWindowOptions, usersBeforeEnd: 
 // otherwise a window's newest assistant entry's
 // (a turn resumed after a daemon restart continues it without a new prompt).
 
+/** Stored parts and page windows can both start after a complete tool round. */
+export const startsRound = (blocks: readonly Block[], index: number): boolean =>
+  index > 0 && blocks[index]!.type !== "tool_result" && blocks[index - 1]!.type === "tool_result";
+
 /** Fold one stored block, including when Ctrl+O requests only part of a run. */
 export function foldedWorkBlock(source: Block, entry: number, block: number): Block {
   if (source.type === "tool_call") {
@@ -158,10 +162,13 @@ export function foldedWorkBlock(source: Block, entry: number, block: number): Bl
  */
 export function elideFoldedWork(
   entry: DisplayEntry, index: number, keepLastToolCall: boolean,
-  { newer, inProgress, wholeBlock }: {
+  { newer, inProgress, wholeBlock, beforeBlock, remainingBytes }: {
     newer?: readonly DisplayEntry[]; inProgress?: boolean;
     /** Given when `entry` was read folded (HistoryWindowCandidate.folded): a block that stays in view, whole. */
     wholeBlock?: (block: number) => Block;
+    /** Restore only blocks which could make the requested page. */
+    beforeBlock?: number;
+    remainingBytes?: number;
   } = {},
 ): DisplayEntry {
   if (entry.type !== "ai") return entry;
@@ -188,19 +195,30 @@ export function elideFoldedWork(
   }
   const shown = new Set(reveal);
   let blocks: Block[] | null = null;
-  for (let block = 0; block < entry.blocks.length; block++) {
+  // A split reply can reveal megabytes of inputs. Its visibility depends
+  // on the whole turn, but a page takes a suffix ending at its cursor.
+  // Once even the restored inputs alone overflow, aiTailStart can reach
+  // no further back than the start of this round (including an oversized
+  // final round, which the first page must still deliver whole).
+  let remaining = remainingBytes ?? Infinity;
+  const limit = Math.min(beforeBlock ?? entry.blocks.length, entry.blocks.length);
+  for (let block = limit - 1; block >= 0; block--) {
     const source = entry.blocks[block]!;
     if (block >= end || shown.has(block)) {
       if (wholeBlock && "elided" in source && source.elided) {
         blocks ??= entry.blocks.slice();
-        blocks[block] = wholeBlock(block);
+        const whole = wholeBlock(block);
+        blocks[block] = whole;
+        if (remaining < Infinity) remaining -= serializedBytes(whole);
       }
-      continue;
+    } else {
+      const elided = foldedWorkBlock(source, index, block);
+      if (elided !== source) {
+        blocks ??= entry.blocks.slice();
+        blocks[block] = elided;
+      }
     }
-    const elided = foldedWorkBlock(source, index, block);
-    if (elided === source) continue;
-    blocks ??= entry.blocks.slice();
-    blocks[block] = elided;
+    if (remaining < 0 && startsRound(entry.blocks, block)) break;
   }
   return blocks ? { ...entry, blocks } : entry;
 }
@@ -500,7 +518,7 @@ function aiTailStart(
   for (let index = blocks.length - 1; index > 0; index--) {
     tailBytes += serializedBytes(blocks[index]) + 1;
     if (rows) tailRows += estimateBlockRows(blocks[index]!, rows.cols);
-    if (blocks[index]!.type === "tool_result" || blocks[index - 1]!.type !== "tool_result") continue;
+    if (!startsRound(blocks, index)) continue;
     if (lastRound < 0) lastRound = index;
     if (tailBytes > remaining) break;
     fitting = index;
@@ -573,7 +591,11 @@ export function selectHistoryWindow(
       if (!midRun) runStart = undefined;
     }
     const source = elide && !limits.chatRanges
-      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, { newer: aiNewerInTurn ? selected : undefined, inProgress, wholeBlock: candidate.wholeBlock })
+      ? elideFoldedWork(candidate.entry, candidate.index, keepStep, {
+        newer: aiNewerInTurn ? selected : undefined, inProgress, wholeBlock: candidate.wholeBlock,
+        beforeBlock: candidate.index === endIndex ? endBlockIndex : undefined,
+        remainingBytes: byteBudget === undefined ? undefined : byteBudget - usedBytes,
+      })
       : candidate.entry;
     if (candidate.entry.type === "ai") aiNewerInWindow = true;
     let entry = endBlockIndex > 0 && candidate.index === endIndex && source.type === "ai"

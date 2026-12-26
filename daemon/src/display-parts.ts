@@ -14,7 +14,7 @@
 import type { DisplayEntry } from "./display";
 import type { Block } from "./messages";
 import { exoMessageOf } from "./messages";
-import { foldedWorkBlock } from "./history-pagination";
+import { foldedWorkBlock, startsRound } from "./history-pagination";
 
 type AIEntry = Extract<DisplayEntry, { type: "ai" }>;
 type ToolCall = Extract<Block, { type: "tool_call" }>;
@@ -58,10 +58,6 @@ export function unpackBlocks(blocks: Array<Block | PackedToolCall>): Block[] {
 function foldBlock(block: Block, entry: number, index: number): Block {
   return exoMessageOf(block) ? block : foldedWorkBlock(block, entry, index);
 }
-
-/** Whether a part may start at blocks[index]: between tool rounds, where windows are cut too. */
-const startsRound = (blocks: readonly Block[], index: number): boolean =>
-  index > 0 && blocks[index]!.type !== "tool_result" && blocks[index - 1]!.type === "tool_result";
 
 /** Cut `blocks`, the entry's from `firstBlock` on, into parts. Earlier parts never depend on later blocks. */
 export function buildParts(blocks: readonly Block[], entryIndex: number, firstBlock = 0): DisplayPart[] {

@@ -327,6 +327,31 @@ test("a folded split reply fetches each revealed display part only once per page
   }
 });
 
+test("a folded backfill restores only the split reply rounds near its cursor", () => {
+  const conv = createConversation("reveal-window", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 96, 8 * 1024);
+  const all = expected(conv);
+  expect(parts()).toBeGreaterThan(10);
+  const queries = spyOn(store.db, "query");
+  try {
+    // The opening page, one near the middle, and a page smaller than a single call.
+    for (const [beforeBlockIndex, byteBudget] of [[0, PART_BYTES], [97, PART_BYTES], [7, 256]] as const) {
+      const before = beforeBlockIndex ? 1 : undefined;
+      const options = { beforeBlockIndex, byteBudget, elideFoldedWork: true };
+      const memory = pageDisplayHistory(all, 5, before, options);
+      queries.mockClear();
+      const page = store.loadDisplayPage(conv.id, 5, before, options)!;
+      expect(page.entries).toEqual(memory.entries);
+      expect(page.startBlockIndex).toBe(memory.startBlockIndex);
+      expect(page.startBlockIndex).toBeGreaterThan(0);
+      // A part holding the cursor, then at most one full part and the overflow round.
+      expect(queries.mock.calls.filter(([sql]) => /full_json.*FROM display_parts/is.test(sql)).length).toBeLessThanOrEqual(3);
+    }
+  } finally {
+    queries.mockRestore();
+  }
+});
+
 test("a stale full part cannot cover the next folded part even with a valid checksum", () => {
   const conv = createConversation("reveal", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 52, 620);
