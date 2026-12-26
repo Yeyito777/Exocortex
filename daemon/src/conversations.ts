@@ -22,6 +22,7 @@ import { getConversationActivityCounts, getConversationTasks, stopBackgroundTask
 import { scratchpadSummaryFields } from "./scratchpad";
 import { ConversationWorkspaceRestoreError, assertConversationWorkspaceRestorable, clearConversationWorkspace, reconcileConversationWorkspaces, restoreConversationWorkspace, trashConversationWorkspace } from "./workspace-service";
 import * as streaming from "./streaming";
+import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import * as messageQueue from "./message-queue";
 import { log } from "./log";
 import { job } from "./freeze-monitor";
@@ -1859,8 +1860,10 @@ export function applyAllPendingSystemInstructions(): void {
 }
 
 streaming.setStreamingIdleListener((id) => {
-  // Synchronously, so the stop's summary already carries the new model.
-  if (pendingModelSelections.has(id)) applyPendingModel(id);
+  // A restart also clears jobs, but an interrupted turn still owns its model.
+  // Startup reserves replays before applying idle switches. On an ordinary
+  // stop, apply synchronously so the stop's summary carries the new model.
+  if (pendingModelSelections.has(id) && getDaemonShutdownMode() !== "restart") applyPendingModel(id);
   // After the finalizer that cleared the job has published its stop.
   if (pendingSystemInstructions.has(id)) queueMicrotask(() => void applyPendingSystemInstructions(id));
 });

@@ -6,7 +6,8 @@ import { DaemonServer } from "./server";
 import { createHandler } from "./handler";
 import { applyAllPendingModels, applyPendingModel, clearActiveJob, conversationCacheInternalsForTest, create, get, getActiveJob, getCached, getPendingModel, getSummary, isStreaming, loadFromDisk, remove, setActiveJob, setModel, setPendingModel, setPendingModelAppliedListener, undoDeleteAsync } from "./conversations";
 import { loadPendingModelSelectionsJson, savePendingModelSelectionsJson } from "./persistence";
-import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
+import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
+import { orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { broadcastConversationUpdated } from "./conversation-events";
 import type { streamMessage } from "./api";
 import { DaemonClient } from "../../tui/src/client";
@@ -278,6 +279,39 @@ describe("model switches queued mid-turn", () => {
     expect(applyPendingModel(convId, true)).toBe(true);
     expect(get(convId)!.model).toBe("gpt-5.4");
     expect(loadPendingModelSelectionsJson()[convId]).toBeUndefined();
+  });
+
+  test("an interrupted turn resumes with its original model and switches only after replay", async () => {
+    const convId = mkId("interrupted");
+    create(convId, "openai", "gpt-5.5", undefined, "high");
+    const server = new DaemonServer("unused", () => {});
+    const models: string[] = [];
+    const streamMessageFn: typeof streamMessage = async (_provider, _messages, model) => {
+      models.push(String(model));
+      if (models.length === 1) {
+        setPendingModel(convId, { provider: "deepseek", model: "deepseek-v4-pro", effort: "max" });
+        // Process-local lifecycle state only. Interrupt the fake provider.
+        beginDaemonShutdown("restart");
+        getActiveJob(convId)!.abort("daemon-restart");
+        throw new Error("interrupted");
+      }
+      return finalAnswer("done");
+    };
+    const callbacks = { onHeaders() {}, onComplete() {}, streamMessageFn };
+    try {
+      const first = await orchestrateSendMessage(server, null, undefined, convId, "first", Date.now(), callbacks);
+      expect(first.daemonRestart).toBe(true);
+    } finally {
+      resetDaemonShutdownModeForTest();
+    }
+    conversationCacheInternalsForTest.evictClean();
+    loadFromDisk();
+    const replay = orchestrateReplayConversation(server, null, undefined, convId, Date.now(), callbacks, { resumesInterruptedRun: true });
+    applyAllPendingModels(); // startup applies idle switches after reserving replays
+    expect((await replay).ok).toBe(true);
+    expect(models).toEqual(["gpt-5.5", "gpt-5.5"]);
+    expect(get(convId)).toMatchObject({ provider: "deepseek", model: "deepseek-v4-pro", effort: "max" });
+    expect(getPendingModel(convId)).toBeNull();
   });
 
   test("a switch queued when the daemon stopped mid-turn takes effect after it starts again", () => {
