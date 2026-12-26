@@ -646,6 +646,19 @@ export function isReplyToolBoundary(block: Block): boolean {
     || (block.type === "thinking" && block.elided?.tool === true);
 }
 
+function hasReplyText(block: Block): boolean {
+  return block.type === "text" && block.text.trim().length > 0;
+}
+
+/** Start of the text before the last run of calls, or just after the calls when none precedes them. */
+export function splitReplyTextStart(blocks: readonly Block[], lastTool: number): number {
+  let start = lastTool;
+  while (start > 0 && !hasReplyText(blocks[start - 1]!)) start--;
+  if (start <= 0) return lastTool + 1;
+  while (start > 0 && !isReplyToolBoundary(blocks[start - 1]!)) start--;
+  return start;
+}
+
 /**
  * A reply split by its last tool calls (the answer, then e.g. a scratchpad
  * write, then a line or nothing): the indices of the blocks a folded view shows
@@ -656,7 +669,6 @@ export function isReplyToolBoundary(block: Block): boolean {
  * (daemon/src/history-pagination.ts) both use it, so what one shows the other sends.
  */
 export function splitReplyReveal(blocks: readonly Block[]): number[] {
-  const hasText = (block: Block) => block.type === "text" && block.text.trim().length > 0;
   const chars = (block: Block) => block.type === "text" ? block.text.trim().length : 0;
   let last = -1;
   for (let index = blocks.length - 1; index >= 0; index--) {
@@ -665,21 +677,14 @@ export function splitReplyReveal(blocks: readonly Block[]): number[] {
   if (last < 0) return [];
   let after = 0;
   for (let index = last + 1; index < blocks.length; index++) after += chars(blocks[index]!);
-  // The last run of calls: back to the nearest text with something in it.
-  let runStart = last;
-  while (runStart > 0 && !hasText(blocks[runStart - 1]!)) runStart--;
-  // The text just before it: back to the previous tool block.
-  let textStart = runStart;
+  const textStart = splitReplyTextStart(blocks, last);
   let before = 0;
-  while (textStart > 0 && !isReplyToolBoundary(blocks[textStart - 1]!)) {
-    textStart--;
-    before += chars(blocks[textStart]!);
-  }
+  for (let index = textStart; index < last; index++) before += chars(blocks[index]!);
   if (before < SPLIT_REPLY_MIN_CHARS || (before <= after && before < SPLIT_REPLY_LONG_CHARS)) return [];
   const reveal: number[] = [];
   for (let index = textStart; index <= last; index++) {
     const block = blocks[index]!;
-    if (hasText(block) || block.type === "tool_call") reveal.push(index);
+    if (hasReplyText(block) || block.type === "tool_call") reveal.push(index);
   }
   return reveal;
 }

@@ -3,7 +3,7 @@ import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
 export type { HistoryViewport } from "./protocol";
-import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isReplyToolBoundary, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, type Block, type ImageAttachment } from "./messages";
+import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isReplyToolBoundary, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, splitReplyTextStart, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -213,8 +213,11 @@ export function elideFoldedWork(
 function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, inProgress: boolean): DisplayEntry {
   const { blocks } = entry;
   const hidden = inProgress || entry.metadata?.ownerReply === false;
-  const lastTool = blocks.findLastIndex(b => b.type === "tool_call" || b.type === "tool_result");
-  const replyStart = hidden ? blocks.length : splitReplyReveal(blocks)[0] ?? lastTool + 1;
+  // A notice can split a turn across entries. The client tests the length
+  // across the whole turn: even a short fragment can complete its answer
+  // or separate the last run of calls from an earlier progress update.
+  const lastTool = blocks.findLastIndex(isReplyToolBoundary);
+  const replyStart = hidden ? blocks.length : splitReplyTextStart(blocks, lastTool);
   // What it sent other agents (exo message): a chat only agents ran shows those (tui planAgentChat).
   const failed = new Set<string>();
   for (const block of blocks) if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);

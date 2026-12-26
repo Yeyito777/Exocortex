@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { DisplayEntry } from "./display";
+import { splitReplyReveal, type Block } from "./messages";
+import { buildParts, unpackBlocks } from "./display-parts";
 import type { HistoryUpdatedEvent } from "./protocol";
 import {
   budgetHistoryUpdatedEvent,
@@ -576,6 +578,55 @@ describe("Chat ranges", () => {
       .toBe(estimateChatEntryRows(entry, viewport.cols, false, false));
     expect(page.startIndex).toBe(0);
     expect(page.entries[0]).toEqual(entries[0]);
+  });
+
+  test("a notice between reply fragments preserves the same visible text as the whole turn", () => {
+    const text = (length: number) => ({ type: "text" as const, text: "x".repeat(length) });
+    const fragment = (...blocks: Block[]): DisplayEntry => ({ type: "ai", metadata: null, blocks });
+    const notice: DisplayEntry = { type: "system", text: "Retrying" };
+    const round = (id: string): Block[] => {
+      const command = "echo first\necho second\n".repeat(1500);
+      return [
+        { type: "tool_call", toolCallId: id, toolName: "Bash", input: { command }, summary: command },
+        { type: "tool_result", toolCallId: id, toolName: "", output: "", isError: false },
+      ];
+    };
+    const visibleSplitText = (entries: DisplayEntry[]) => {
+      const blocks = entries.flatMap(entry => entry.type === "ai" ? entry.blocks : []);
+      return splitReplyReveal(blocks).filter(i => blocks[i]!.type === "text").map(i => blocks[i]);
+    };
+    const cases: [DisplayEntry, DisplayEntry, Block[]][] = [
+      // Neither fragment meets the split-reply threshold on its own.
+      [fragment(text(150)), fragment(text(130), ...round("b"), text(5)), [text(150), text(130)]],
+      // The short progress note keeps an earlier long update out of the answer.
+      [fragment(text(240), ...round("a")), fragment(text(4), ...round("b"), text(5)), []],
+    ];
+    for (const [before, after, visible] of cases) {
+      const entries = [user("question"), before, notice, after];
+      expect(visibleSplitText(entries)).toEqual(visible);
+      const page = pageDisplayHistory(entries, 5, undefined, options);
+      expect(visibleSplitText(page.entries)).toEqual(visible);
+      const folded = entries.map((entry, index) => entry.type !== "ai" ? entry : {
+        ...entry, blocks: buildParts(entry.blocks, index).flatMap(part => JSON.parse(part.fold) as Block[]),
+      });
+      expect(pageDisplayHistory(folded, 5, undefined, options)).toEqual(page);
+      const refresh = budgetHistoryUpdatedEvent({ type: "history_updated", convId: "c", entries,
+        historyStartIndex: 0, contextTokens: 0, toolOutputsIncluded: false }, 128 * 1024, true, true);
+      expect(refresh.entries).toEqual(page.entries);
+      for (const [index, entry] of entries.entries()) {
+        if (entry.type !== "ai") continue;
+        const parts = buildParts(entry.blocks, index);
+        const full = parts.flatMap(part => unpackBlocks(JSON.parse(part.full)));
+        const compact = page.entries[index]!;
+        if (compact.type !== "ai") throw new Error("missing fragment");
+        const restored = compact.blocks.flatMap(block => {
+          if (block.type !== "thinking" || !block.elided) return [block];
+          expect(block.elided.entry).toBe(index);
+          return full.slice(block.elided.block, block.elided.end);
+        });
+        expect(JSON.stringify(restored)).toBe(JSON.stringify(entry.blocks));
+      }
+    }
   });
 
   test("a split reply and its attachment survive while quiet work waits for Ctrl+O", () => {
