@@ -12,23 +12,24 @@
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
-import { create, getQueuedMessages, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
+import { create, createFolder, deleteFolder, getQueuedMessages, getSummary, moveConversationToFolder, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
 import { clearActiveJob, setActiveJob } from "./streaming";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
   acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications,
-  markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
+  markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 /** Like real orchestration, an accepted turn removes its queue entry and acknowledges the notice it carries. */
-const orchestrateSendMessage = mock(async (...args: unknown[]) => {
+const acceptTurn = async (...args: unknown[]) => {
   const options = args[8] as { queueEntryId?: string; subagentNotificationId?: string } | undefined;
   if (options?.queueEntryId) removeQueuedMessageById(options.queueEntryId);
   if (options?.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
   return { ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() };
-});
+};
+const orchestrateSendMessage = mock(acceptTurn);
 const idleTurn = mock(async () => ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
 mock.module("./orchestrator", () => ({
   orchestrateSendMessage,
@@ -68,11 +69,11 @@ function family() {
   setSubagentPolicy(child, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
   setSubagentPolicy(grandchild, { parentConversationId: child, allowEdits: true, parentSystemInstructions: "", depth: 2 });
   const s = server();
-  createHandler(s as never);
+  const handle = createHandler(s as never);
   const runtime = getSubagentNotificationRuntime(s)!;
   runtime.begin({ convId: top }, child, "run the round", 1, 1, true);
   setSubagentActive(top, child, true, { title: "round", startedAt: 1 });
-  return { top, child, grandchild, runtime, server: s };
+  return { top, child, grandchild, runtime, server: s, handle };
 }
 const held = (child: string) => listPendingSubagentNotifications({ childConvId: child, state: "held" });
 
@@ -351,6 +352,94 @@ describe("quiet subagent notices", () => {
     expect(getConversationActivityCounts(top).subagentCount).toBe(0);
     await Bun.sleep(60);
     expect(noticesTo(top)).toHaveLength(1);
+  });
+
+  for (const mode of ["single", "batch", "folder"]) {
+    test(`undoing ${mode} deletion delivers results queued before deletion and completed in trash once`, async () => {
+      const { top, child, grandchild, runtime, handle } = family();
+      const folder = mode === "folder" ? createFolder("Rounds") : null;
+      if (folder) moveConversationToFolder(top, folder.id);
+      setSubagentPolicy(grandchild, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+      runtime.begin({ convId: top }, grandchild, "second", 2, 1, true);
+      setActiveJob(top, new AbortController(), Date.now());
+      runtime.complete(child, text("First result."));
+      expect(getQueuedMessages(top)).toHaveLength(1);
+      if (folder) await handle({} as never, { type: "delete_folder", folderId: folder.id });
+      else if (mode === "batch") await handle({} as never, { type: "delete_conversations", convIds: [top, child] });
+      else await handle({} as never, { type: "delete_conversation", convId: top });
+      expect(getSummary(top)).toBeNull();
+      expect(getQueuedMessages(top)).toHaveLength(0);
+      runtime.complete(grandchild, text("Second result."));
+      expect(noticesTo(top)).toHaveLength(0);
+      expect(listPendingSubagentNotifications({ state: "ready" })).toHaveLength(2);
+      // On restart the parent is still absent. Neither result can go out yet.
+      reloadPendingSubagentNotifications();
+      await resolveUncertainNotifications();
+      runtime.deliverReady();
+      expect(noticesTo(top)).toHaveLength(0);
+      await handle({} as never, { type: "undo_delete" });
+      expect(getSummary(top)?.id).toBe(top);
+      expect(noticesTo(top)).toHaveLength(2);
+      expect(noticesTo(top)[0]).toContain("First result.");
+      expect(noticesTo(top)[1]).toContain("Second result.");
+      await handle({} as never, { type: "redo_delete" });
+      expect(getSummary(top)).toBeNull();
+      await handle({} as never, { type: "undo_delete" });
+      expect(getSummary(top)?.id).toBe(top);
+      expect(noticesTo(top)).toHaveLength(2);
+      expect(listPendingSubagentNotifications()).toHaveLength(0);
+      if (folder) deleteFolder(folder.id, "unwrap", false);
+    });
+  }
+
+  test("undo retries only the restored parent, even for notices from the same sender", async () => {
+    const { top, child, grandchild, runtime, handle } = family();
+    const missing = mkId("still-deleted");
+    create(missing, "openai", "gpt-5.4", missing);
+    await handle({} as never, { type: "delete_conversation", convId: missing });
+    await handle({} as never, { type: "delete_conversation", convId: top });
+    runtime.complete(child, text("For restored."));
+    for (const convId of [missing, grandchild]) {
+      runtime.begin({ convId }, child, "another ask", 2, 1, false);
+      settlePendingSubagentNotifications(child, text("Other result."));
+    }
+    await handle({} as never, { type: "undo_delete" });
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(orchestrateSendMessage).toHaveBeenCalledTimes(1);
+    expect(listPendingSubagentNotifications().map(record => record.parentConvId)).toEqual([missing, grandchild]);
+    expect(getSummary(missing)).toBeNull();
+  });
+
+  test("a result already accepted by the live parent is not requeued on restore", async () => {
+    const { top, child, runtime, handle } = family();
+    runtime.complete(child, text("Accepted."));
+    expect(noticesTo(top)).toHaveLength(1);
+    await handle({} as never, { type: "delete_conversation", convId: top });
+    await handle({} as never, { type: "undo_delete" });
+    expect(getSummary(top)?.id).toBe(top);
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(getQueuedMessages(top)).toHaveLength(0);
+  });
+
+  test("undo during direct delivery does not send or queue an in-flight notice again", async () => {
+    const { top, child, runtime, handle } = family();
+    const accepted = Promise.withResolvers<void>();
+    orchestrateSendMessage.mockImplementationOnce(async (...args) => {
+      await accepted.promise;
+      return acceptTurn(...args);
+    });
+    runtime.complete(child, text("Live result."));
+    expect(noticesTo(top)).toHaveLength(1);
+    try {
+      await handle({} as never, { type: "delete_conversation", convId: top });
+      await handle({} as never, { type: "undo_delete" });
+      expect(getSummary(top)?.id).toBe(top);
+      expect(noticesTo(top)).toHaveLength(1);
+      expect(getQueuedMessages(top)).toHaveLength(0);
+    } finally {
+      accepted.resolve();
+    }
+    await until(() => listPendingSubagentNotifications().length === 0);
   });
 
   test("a notice waiting in its idle parent's queue is not sent a second time directly", async () => {

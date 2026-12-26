@@ -341,7 +341,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     .filter(entry => entry.convId === convId && entry.source === "daemon");
   // ── Local helper functions ────────────────────────────────────────
 
-  const broadcastSidebarStatePatch = (before: SidebarState): void => {
+  const broadcastSidebarStatePatch = (before: SidebarState) => {
     const after = convStore.listSidebarState();
     const event = sidebarStateChanges(before, after);
     const capabilitySender = (server as DaemonServer & {
@@ -353,6 +353,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Minimal test doubles and older embedded servers retain the full snapshot.
       server.broadcast({ type: "conversation_moved", ...after });
     }
+    return event.conversations;
   };
 
   const broadcastSidebarItemOrderUpdates = (updates: SidebarItemOrderUpdate[]): void => {
@@ -1094,8 +1095,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   /** Sends admitted but not yet accepted; a repeated completion must not resend or queue them. */
   const deliveringNotificationIds = new Set<string>();
 
-  const deliverReadyParentNotifications = (childConvId?: string): void => {
+  const deliverReadyParentNotifications = (childConvId?: string, parents?: ReadonlySet<string>): void => {
     for (const record of listPendingSubagentNotifications({ childConvId, state: "ready" })) {
+      if (parents && !parents.has(record.parentConvId)) continue;
       if (deliveringNotificationIds.has(record.id)) continue;
       if (mayHaveBeenDelivered(record.id)) {
         scheduleNotificationRetry();
@@ -1815,11 +1817,21 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     emptyMessage: string,
     previousSidebarState: SidebarState,
   ): void => {
+    const broadcastUndoPatch = () => {
+      const changed = broadcastSidebarStatePatch(previousSidebarState);
+      if (!changed?.length) return;
+      // Deleting a parent clears its queue. Its ready notices (including ones
+      // completed while in trash) still await delivery. A folder undo restores
+      // conversations through the sidebar patch alone.
+      const previous = new Set(previousSidebarState.conversations.map(row => row.id));
+      const restored = new Set(changed.map(row => row.id).filter(id => !previous.has(id)));
+      if (restored.size) deliverReadyParentNotifications(undefined, restored);
+    };
     if (result?.type === "conversation") {
       const summary = convStore.getSummary(result.conversation.id);
       if (summary) {
         server.broadcast({ type: "conversation_restored", reqId, summary });
-        broadcastSidebarStatePatch(previousSidebarState);
+        broadcastUndoPatch();
         return;
       }
     } else if (result?.type === "conversations") {
@@ -1827,7 +1839,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const summary = convStore.getSummary(conv.id);
         if (summary) server.broadcast({ type: "conversation_restored", reqId, summary });
       }
-      broadcastSidebarStatePatch(previousSidebarState);
+      broadcastUndoPatch();
       return;
     } else if (result?.type === "sidebar_state") {
       for (const convId of result.deletedConvIds ?? []) {
@@ -1842,7 +1854,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           broadcastConversationHistoryUpdated(server, convId);
         }
       }
-      broadcastSidebarStatePatch(previousSidebarState);
+      broadcastUndoPatch();
       return;
     }
 
