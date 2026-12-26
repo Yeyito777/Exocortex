@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ImagePreviewDisk } from "./imagecache";
@@ -117,6 +117,23 @@ describe("image previews on disk", () => {
     expect(dirBytes(dir)).toBeLessThanOrEqual(3 * size);
     expect(await a.get("k2")).toBeNull();
     for (const key of ["k1", "k3", "k4"]) expect(await a.get(key)).not.toBeNull();
+  });
+
+  test("a thumbnail evicted by another TUI can be cached again for offline use", async () => {
+    const dir = tempDir();
+    const first = new ImagePreviewDisk(dir);
+    first.put("k1", preview("1"));
+    await first.flush();
+    utimesSync(join(dir, readdirSync(dir)[0]!), 1, 1);
+    const other = new ImagePreviewDisk(dir, dirBytes(dir));
+    other.put("k2", preview("2"));
+    await other.flush();
+    expect(await first.get("k1")).toBeNull();
+
+    // The first TUI fetches it again. A restarted TUI should now find it offline.
+    first.put("k1", preview("1"));
+    await first.flush();
+    expect(await new ImagePreviewDisk(dir).get("k1")).toEqual(preview("1"));
   });
 
   test("TUIs writing one key at once: every read is one whole preview", async () => {

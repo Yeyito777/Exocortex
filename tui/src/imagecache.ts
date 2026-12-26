@@ -106,7 +106,9 @@ export class ImagePreviewDisk {
 
   private async write(name: string, key: string, preview: StoredImagePreview): Promise<void> {
     const files = await this.scan();
-    if (files.has(name)) return;
+    // Another TUI may have evicted this file since our scan. Check here:
+    // a pasted PNG can go straight to put() without a preceding get().
+    if (files.has(name) && await stat(join(this.dir, name)).catch(() => null)) return;
     const body = Buffer.from(preview.base64, "base64");
     const header = JSON.stringify({ v: FORMAT, key, format: preview.format, width: preview.width, height: preview.height, bytes: body.length, sha256: sha256(body) });
     const data = Buffer.concat([Buffer.from(`${header}\n`), body]);
