@@ -64,6 +64,7 @@ function getWorker(): Worker {
     else request.resolve(data);
   };
   current.onerror = event => { if (worker === current) stopStoredReads(`Stored read worker failed: ${event.message}`); };
+  current.addEventListener("close", () => { if (worker === current) stopStoredReads("Stored read worker exited"); });
   return worker = current;
 }
 

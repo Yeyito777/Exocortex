@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { loadConversationOffThread, loadInstructionsOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
+import { openWholeDisplay, stopStoredReads } from "./stored-reads";
 import { storedMessageCount } from "./conversation-window";
 import { createConversation, currentReplayHistoryPrefix, isValidActiveContextCached } from "./messages";
 import { buildConversationApiContext } from "./context-compaction";
@@ -274,4 +275,43 @@ test("instruction reads distinguish missing and empty chats and select the first
   tail.messages.push(tail.messages.shift()!);
   store.save(tail);
   expect((await loadInstructionsOffThread(tail.id, store.path))!.text).toBe("instructions");
+});
+
+test("a reader exiting without an error releases pending and paused reads and permits a fresh worker", async () => {
+  const { store, conv } = fixture(32, 1);
+  const NativeWorker = globalThis.Worker;
+  const exits: Promise<void>[] = [];
+  const url = URL.createObjectURL(new Blob([`
+    onmessage = ({ data }) => {
+      if (data.type === "open") postMessage({ type: "head", read: data.read, head: {} });
+      else process.exit(1);
+    };
+  `], { type: "application/javascript" }));
+  globalThis.Worker = class extends NativeWorker {
+    constructor() {
+      super(url, { type: "module" });
+      exits.push(new Promise(resolve => this.addEventListener("close", () => resolve())));
+    }
+  };
+  try {
+    const first = (await openWholeDisplay(conv.id, store.path))!;
+    const paused = (await openWholeDisplay(conv.id, store.path))!;
+    const pending = Promise.allSettled([first.next(), loadConversationOffThread(conv.id, false, store.path)]);
+    await Promise.all(exits);
+    // Fail on the next turn if either reader is still waiting for its watchdog.
+    expect(await Promise.race([pending, new Promise<void>(resolve => setImmediate(resolve))])).toMatchObject([
+      { status: "rejected", reason: new Error("Stored read worker exited") },
+      { status: "rejected", reason: new Error("Conversation loader exited") },
+    ]);
+    globalThis.Worker = NativeWorker;
+    const fresh = (await openWholeDisplay(conv.id, store.path))!;
+    await rejects(paused.next(), /worker exited/);
+    expect(await fresh.next()).not.toBeNull();
+    fresh.close();
+    expect((await loadConversationOffThread(conv.id, false, store.path))?.conversation.id).toBe(conv.id);
+  } finally {
+    globalThis.Worker = NativeWorker;
+    stopStoredReads();
+    URL.revokeObjectURL(url);
+  }
 });

@@ -72,6 +72,7 @@ function getWorker(lane: number): Worker {
   current.onerror = event => {
     if (workers[lane] === current) stopLane(lane, `Conversation loader failed: ${event.message}`);
   };
+  current.addEventListener("close", () => { if (workers[lane] === current) stopLane(lane, "Conversation loader exited"); });
   workers[lane] = current;
   return current;
 }
