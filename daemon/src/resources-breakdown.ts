@@ -30,8 +30,7 @@
  */
 
 import { readLinuxProcesses, runCommand } from "./commands";
-import { execFile } from "child_process";
-import { readdirSync, readFileSync } from "fs";
+import { readdir, readFile } from "fs/promises";
 import { cpus, hostname, totalmem } from "os";
 import { basename, join } from "path";
 import type { Event, ResourceGroup, ResourceProcess, ResourcesBreakdown } from "./protocol";
@@ -379,23 +378,28 @@ export function buildBreakdown(
 // ── Relay records ────────────────────────────────────────────────────
 
 /** Claude Code relays from their records in `dir` (`<id>.json`: convId, pid). */
-export function readRelayRecords(dir: string): Array<{ id: string; convId: string; pid: number }> {
+export async function readRelayRecords(dir: string): Promise<OwnerContext["relays"]> {
   let names: string[];
   try {
-    names = readdirSync(dir).filter(name => name.endsWith(".json") && !name.endsWith(".start.json"));
+    names = (await readdir(dir)).filter(name => name.endsWith(".json") && !name.endsWith(".start.json"));
   } catch {
     return [];
   }
   const relays: Array<{ id: string; convId: string; pid: number }> = [];
-  for (const name of names) {
-    try {
-      const record = JSON.parse(readFileSync(join(dir, name), "utf8")) as { convId?: unknown; pid?: unknown };
-      if (typeof record.convId === "string" && typeof record.pid === "number") {
-        relays.push({ id: name.slice(0, -".json".length), convId: record.convId, pid: record.pid });
+  // Bound open files and leave the main thread free while storage is slow.
+  const batchSize = 8;
+  for (let i = 0; i < names.length; i += batchSize) {
+    const batch = await Promise.all(names.slice(i, i + batchSize).map(async name => {
+      try {
+        const record = JSON.parse(await readFile(join(dir, name), "utf8")) as { convId?: unknown; pid?: unknown };
+        if (typeof record.convId === "string" && typeof record.pid === "number") {
+          return { id: name.slice(0, -".json".length), convId: record.convId, pid: record.pid };
+        }
+      } catch {
+        // Being written or removed.
       }
-    } catch {
-      // Being written or removed.
-    }
+    }));
+    for (const relay of batch) if (relay) relays.push(relay);
   }
   return relays;
 }
@@ -405,7 +409,7 @@ export function readRelayRecords(dir: string): Array<{ id: string; convId: strin
 export interface ResourcesBreakdownWatchDeps {
   send: (client: ConnectedClient, event: Event) => void;
   conversationTitle: (convId: string) => string;
-  relays: () => ReadonlyArray<{ id: string; convId: string; pid: number }>;
+  relays: () => OwnerContext["relays"] | Promise<OwnerContext["relays"]>;
   shellRunners: () => ReadonlyArray<{ convId: string; unit?: string; pid?: number }>;
   codexConversation?: (threadId: string) => string | undefined;
   createReader?: () => ProcessReader;
@@ -455,10 +459,10 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
     (timer as { unref?: () => void }).unref?.();
   };
 
-  const context = (): OwnerContext => ({
+  const context = (relays: OwnerContext["relays"]): OwnerContext => ({
     daemonPid: process.pid,
     daemonCgroup: daemonCgroup ??= (deps.daemonCgroup ?? ownCgroup)(),
-    relays: deps.relays(),
+    relays,
     shellRunners: deps.shellRunners(),
     codexConversation: deps.codexConversation,
     conversationTitle: deps.conversationTitle,
@@ -474,7 +478,10 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
   };
 
   const sample = async (source: ProcessReader, mine: number): Promise<void> => {
-    const owners = context();
+    const relays = deps.relays();
+    const records = relays instanceof Promise ? await relays : relays;
+    if (!stillWatching(mine)) return;
+    const owners = context(records);
     const reading = await source.read("current");
     if (!stillWatching(mine)) return;
     const breakdown = buildBreakdown(reading, previous, owners, {

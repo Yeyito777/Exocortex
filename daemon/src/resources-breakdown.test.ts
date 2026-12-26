@@ -336,13 +336,13 @@ describe("readers", () => {
     expect(calls.length).toBe(3);
   });
 
-  test("relay records name their conversation and pid", () => {
+  test("relay records name their conversation and pid", async () => {
     dir = mkdtempSync(join(tmpdir(), "rb-relays-"));
     writeFileSync(join(dir, "abc123.json"), JSON.stringify({ version: 1, convId: "conv-a", pid: 77, socketPath: "/s", createdAt: 1 }));
     writeFileSync(join(dir, "abc123.start.json"), "{}");
     writeFileSync(join(dir, "broken.json"), "{");
-    expect(readRelayRecords(dir)).toEqual([{ id: "abc123", convId: "conv-a", pid: 77 }]);
-    expect(readRelayRecords(join(dir, "missing"))).toEqual([]);
+    expect(await readRelayRecords(dir)).toEqual([{ id: "abc123", convId: "conv-a", pid: 77 }]);
+    expect(await readRelayRecords(join(dir, "missing"))).toEqual([]);
   });
 });
 
@@ -361,13 +361,13 @@ describe("watch", () => {
     }
   }
 
-  function controlledWatch() {
+  function controlledWatch(relays: () => OwnerContext["relays"] | Promise<OwnerContext["relays"]> = () => []) {
     const reads: ReturnType<typeof Promise.withResolvers<ProcessReading>>[] = [];
     const sent: Array<{ client: unknown; event: ResourcesBreakdownEvent }> = [];
     const watch = createResourcesBreakdownWatch({
       send: (client, event) => sent.push({ client, event: event as ResourcesBreakdownEvent }),
       conversationTitle: () => "",
-      relays: () => [],
+      relays,
       shellRunners: () => [],
       createReader: () => ({
         read: () => {
@@ -387,6 +387,23 @@ describe("watch", () => {
     }
     return { watch, reads, sent, finish };
   }
+
+  test("slow relay lookup never starts a process scan after cancellation", async () => {
+    const pending = Promise.withResolvers<OwnerContext["relays"]>();
+    const { watch, reads, sent } = controlledWatch(() => pending.promise);
+    try {
+      const client = fakeClient("a");
+      watch.handle(client, { watch: true });
+      watch.remove(client);
+      pending.resolve([]);
+      expect(reads).toHaveLength(0);
+      await watch.settled();
+      expect(reads).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+    } finally {
+      watch.dispose();
+    }
+  });
 
   test("slow probe answers overlapping requests together and forgets canceled requests", async () => {
     const { watch, reads, sent, finish } = controlledWatch();
