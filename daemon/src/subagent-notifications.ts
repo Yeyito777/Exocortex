@@ -543,7 +543,10 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
     if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running") continue;
     // A legacy record asked once is asked; under contract 2 each question resets the report.
     if (record.asked && (record.contract !== 2 || !record.reported)) continue;
-    if (messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
+    // Only the original task can look like an unasked message from the
+    // parent. A follow-up started by another input in the same queue drain
+    // can share this timestamp, but the parent's question is a separate ask.
+    if (!record.trigger && messageStartedAt !== undefined && record.childStartedAt === messageStartedAt) continue;
     // Contract 2: the question needs an answer, even if the turn reported before it came.
     const owes = record.contract === 2 ? { owesReport: true, reported: false } : {};
     notifications.set(record.id, { ...record, asked: true, ...owes, updatedAt: Date.now() });

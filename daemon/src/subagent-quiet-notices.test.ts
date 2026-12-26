@@ -134,6 +134,20 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toHaveLength(1);
   });
 
+  test("a parent's question in the same tool-boundary batch as a background result still needs an answer", () => {
+    const { top, child, runtime } = family();
+    markSubagentNotificationsReported(child, top);
+    runtime.complete(child, text("Original task reported."));
+    // The owner started this turn. Its first automated input creates the
+    // follow-up record. Both prompts in one drain can have the same timestamp.
+    runtime.trackOwnerTurn!(child, 2);
+    runtime.relayFollowUp!(child, { kind: "background_task_completion", sourceId: "job" }, "done", 3);
+    runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 3);
+    runtime.complete(child, text("All clear."));
+    expect(noticesTo(top)).toHaveLength(1);
+    expect(noticesTo(top)[0]).toContain("All clear.");
+  });
+
   test("a turn the parent's message started or joined owes it an answer even while the child still works", () => {
     const { top, child, grandchild, runtime } = family();
     setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
