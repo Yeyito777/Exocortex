@@ -407,6 +407,26 @@ describe("quiet subagent notices", () => {
     });
   }
 
+  for (const mode of ["single", "batch", "folder"]) {
+    test(`overlapping redo and undo of ${mode} deletion restores a queued notice`, async () => {
+      const { top, child, grandchild, runtime, handle } = family();
+      const folder = mode === "folder" ? createFolder("Redo rounds") : null;
+      if (folder) moveConversationToFolder(top, folder.id);
+      if (folder) await handle({} as never, { type: "delete_folder", folderId: folder.id });
+      else if (mode === "batch") await handle({} as never, { type: "delete_conversations", convIds: [top, grandchild] });
+      else await handle({} as never, { type: "delete_conversation", convId: top });
+      await handle({} as never, { type: "undo_delete" });
+      setActiveJob(top, new AbortController(), Date.now());
+      runtime.complete(child, text("Result."));
+      expect(getQueuedMessages(top)).toHaveLength(1);
+      await Promise.all([handle({} as never, { type: "redo_delete" }), handle({} as never, { type: "undo_delete" })]);
+      expect(getSummary(top)?.id).toBe(top);
+      expect(noticesTo(top)).toHaveLength(1);
+      expect(listPendingSubagentNotifications()).toHaveLength(0);
+      if (folder) deleteFolder(folder.id, "unwrap", false);
+    });
+  }
+
   test("undo retries only the restored parent, even for notices from the same sender", async () => {
     const { top, child, grandchild, runtime, handle } = family();
     const missing = mkId("still-deleted");

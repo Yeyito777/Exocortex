@@ -209,7 +209,7 @@ describe("folders", () => {
     expect(getSummary(nestedChildId)).toBeNull();
     expect(listSidebarState().folders.some(candidate => candidate.id === folder.id || candidate.id === nested.id)).toBe(false);
 
-    expect(undoDelete()).toEqual({ type: "sidebar_state" });
+    expect(undoDelete()).toEqual({ type: "sidebar_state", restoredConvIds: expect.arrayContaining([childId, nestedChildId]) });
     expect(listSidebarState().folders.find(candidate => candidate.id === folder.id)).toMatchObject({ id: folder.id, parentId: null });
     expect(listSidebarState().folders.find(candidate => candidate.id === nested.id)).toMatchObject({ id: nested.id, parentId: folder.id });
     expect(getSummary(childId)).toMatchObject({ folderId: folder.id });
@@ -232,7 +232,7 @@ describe("folders", () => {
     expect(getSummary(childId)).toBeNull();
 
     rmSync(replacement, { recursive: true, force: true });
-    expect(undoDelete()).toEqual({ type: "sidebar_state" });
+    expect(undoDelete()).toEqual({ type: "sidebar_state", restoredConvIds: [childId] });
     expect(listSidebarState().folders.some(candidate => candidate.id === folder.id)).toBe(true);
     expect(getSummary(childId)).toMatchObject({ folderId: folder.id });
   });
@@ -251,7 +251,7 @@ describe("folders", () => {
     expect(getSummary(childId)).toBeNull();
     expect(listSidebarState().folders.some(candidate => candidate.id === folder.id || candidate.id === nested.id)).toBe(false);
 
-    expect(undoDelete()).toEqual({ type: "sidebar_state" });
+    expect(undoDelete()).toEqual({ type: "sidebar_state", restoredConvIds: expect.arrayContaining([childId, nestedChildId]) });
     expect(listSidebarState().folders.find(candidate => candidate.id === folder.id)).toMatchObject({ id: folder.id, parentId: null });
     expect(listSidebarState().folders.find(candidate => candidate.id === nested.id)).toMatchObject({ id: nested.id, parentId: folder.id });
     expect(getSummary(childId)).toMatchObject({ folderId: folder.id });
@@ -522,7 +522,7 @@ describe("folders", () => {
     create(recursiveChildId, "openai", "gpt-5.4", "recursive child", undefined, false, recursiveFolder.id);
 
     expect(deleteFolder(recursiveFolder.id, "recursive")).toBe(true);
-    expect(undoDelete()).toEqual({ type: "sidebar_state" });
+    expect(undoDelete()).toEqual({ type: "sidebar_state", restoredConvIds: [recursiveChildId] });
     expect(getSummary(recursiveChildId)).toMatchObject({ folderId: recursiveFolder.id });
     expect(redoDelete()).toEqual({ type: "sidebar_state", deletedConvIds: [recursiveChildId] });
     expect(getSummary(recursiveChildId)).toBeNull();

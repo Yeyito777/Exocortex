@@ -341,7 +341,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     .filter(entry => entry.convId === convId && entry.source === "daemon");
   // ── Local helper functions ────────────────────────────────────────
 
-  const broadcastSidebarStatePatch = (before: SidebarState) => {
+  const broadcastSidebarStatePatch = (before: SidebarState): void => {
     const after = convStore.listSidebarState();
     const event = sidebarStateChanges(before, after);
     const capabilitySender = (server as DaemonServer & {
@@ -353,7 +353,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Minimal test doubles and older embedded servers retain the full snapshot.
       server.broadcast({ type: "conversation_moved", ...after });
     }
-    return event.conversations;
   };
 
   const broadcastSidebarItemOrderUpdates = (updates: SidebarItemOrderUpdate[]): void => {
@@ -1817,15 +1816,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     emptyMessage: string,
     previousSidebarState: SidebarState,
   ): Promise<void> => {
-    const broadcastUndoPatch = async () => {
-      const changed = broadcastSidebarStatePatch(previousSidebarState);
-      if (!changed?.length) return;
-      // Deleting a parent clears its queue. Its ready notices (including ones
-      // completed while in trash) still await delivery. A folder undo restores
-      // conversations through the sidebar patch alone.
-      const previous = new Set(previousSidebarState.conversations.map(row => row.id));
-      const restored = new Set(changed.map(row => row.id).filter(id => !previous.has(id)));
-      if (!restored.size) return;
+    const broadcastUndoPatch = async (restoredIds?: string[]) => {
+      broadcastSidebarStatePatch(previousSidebarState);
+      // Deleting a parent clears its queue. Retry its outstanding notices
+      // using the actual restore result: concurrent undo and redo commands
+      // may have captured the same sidebar snapshot.
+      if (!restoredIds?.length) return;
+      const restored = new Set(restoredIds);
       // Queue admission may have saved the prompt before deletion stopped
       // the turn short of acknowledgement. Use the same check as on restart.
       const ids = listPendingSubagentNotifications({ state: "ready" })
@@ -1841,14 +1838,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const summary = convStore.getSummary(result.conversation.id);
       if (summary) {
         server.broadcast({ type: "conversation_restored", reqId, summary });
-        return broadcastUndoPatch();
+        return broadcastUndoPatch([result.conversation.id]);
       }
     } else if (result?.type === "conversations") {
       for (const conv of result.conversations) {
         const summary = convStore.getSummary(conv.id);
         if (summary) server.broadcast({ type: "conversation_restored", reqId, summary });
       }
-      return broadcastUndoPatch();
+      return broadcastUndoPatch(result.conversations.map(conv => conv.id));
     } else if (result?.type === "sidebar_state") {
       for (const convId of result.deletedConvIds ?? []) {
         server.broadcast({ type: "conversation_deleted", convId });
@@ -1862,7 +1859,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           broadcastConversationHistoryUpdated(server, convId);
         }
       }
-      return broadcastUndoPatch();
+      return broadcastUndoPatch(result.restoredConvIds);
     }
 
     server.sendTo(target, { type: "error", reqId, message: emptyMessage });

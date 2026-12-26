@@ -1306,6 +1306,7 @@ export type UndoDeleteResult =
   | {
       type: "sidebar_state";
       deletedConvIds?: string[];
+      restoredConvIds?: string[];
       updatedConvIds?: string[];
       folderInstructions?: { folderId: string; text: string }[];
     };
@@ -1400,7 +1401,7 @@ function applySidebarStackEntry(entry: persistence.TrashStackEntry, direction: S
     saveSummaryIndex();
     pushOppositeSidebarEntry(direction, { type: "folder_recursive_removed", folderId: entry.folderId });
     log("info", `conversations: restored folder tree from trash (${entry.folders.length} folders, ${restored.length} conversations)`);
-    return { type: "sidebar_state" };
+    return { type: "sidebar_state", restoredConvIds: restored.map(conv => conv.id) };
   }
 
   if (entry.type === "folder_recursive_removed") {
@@ -1578,7 +1579,7 @@ function applySidebarHistoryAsync(direction: SidebarUndoDirection): Promise<Asyn
           saveFolderState();
           restoreFolderInstructions(entry.instructions);
           pushOppositeSidebarEntry(direction, { type: "folder_recursive_removed", folderId: entry.folderId });
-          return { type: "sidebar_state" as const };
+          return { type: "sidebar_state" as const, restoredConvIds: restored.map(summary => summary.id) };
         }
         if (!restored.length) return null;
         pushOppositeSidebarEntry(direction, entry.type === "conversation"
