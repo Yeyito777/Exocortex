@@ -42,6 +42,8 @@ class CheckpointTailHash implements ReplayHash {
 export function checkpointTailHasher(anchor: CheckpointHashAnchor): ReplayHash {
   return new CheckpointTailHash(anchor.historyCount, anchor.hash);
 }
+
+/** Stream SHA and checkpoint tails consume the same bytes. A separate newline commits a tail message. */
 export function updateCheckpointTailHash(hash: ReplayHash, message: StoredMessage) {
   hash.update(JSON.stringify({ role: message.role, content: message.content, providerData: message.providerData ?? null }));
   hash.update("\n");

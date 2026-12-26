@@ -16,6 +16,7 @@ export * from "@exocortex/shared/messages";
 import { CONTEXT_COMPACTION_FINISHED_KIND, DEFAULT_EFFORT, LEGACY_CALL_STATUS_KIND, createMessageMetadata, type ProviderId, type ModelId, type EffortLevel, type MessageMetadata, type ConversationSummary, type FolderSummary, type ImageAttachment, type ImageRef, type ConversationGoal, type ToolCallPresentation, type UserMessageAutomation } from "@exocortex/shared/messages";
 import type { AssistantProviderData } from "./providers/provider-data";
 import { createHash } from "crypto";
+import { updateCheckpointTailHash } from "./checkpoint-tail-integrity";
 import { archiveWindow, findLatestNotice, provenArchiveHashes, provenReplayEdge, assertCanonicalMessage, replayHistoryCount, type ArchiveWindow } from "./conversation-window";
 
 export interface ContextTokenBreakdown {
@@ -295,12 +296,7 @@ export function historyPrefixHash(messages: StoredMessage[], historyCount: numbe
 
 function updateHistoryPrefixHash(hash: ReturnType<typeof createHash>, message: StoredMessage): void {
   assertCanonicalMessage(message);
-  hash.update(JSON.stringify({
-    role: message.role,
-    content: message.content,
-    providerData: message.providerData ?? null,
-  }));
-  hash.update("\n");
+  updateCheckpointTailHash(hash, message);
 }
 
 interface ReplayHistoryPrefixSnapshot {
@@ -412,22 +408,12 @@ export function userMessageUnwindFingerprints(
   for (const message of prefixMessages) {
     assertCanonicalMessage(message);
     if (!isReplayHistoryMessage(message)) continue;
-    hash.update(JSON.stringify({
-      role: message.role,
-      content: message.content,
-      providerData: message.providerData ?? null,
-    }));
-    hash.update("\n");
+    updateCheckpointTailHash(hash, message);
   }
   for (const message of messages) {
     assertCanonicalMessage(message);
     if (!isReplayHistoryMessage(message)) continue;
-    hash.update(JSON.stringify({
-      role: message.role,
-      content: message.content,
-      providerData: message.providerData ?? null,
-    }));
-    hash.update("\n");
+    updateCheckpointTailHash(hash, message);
     if (isRealUserMessage(message)) {
       fingerprints.set(message, hash.copy().digest("hex").slice(0, 24));
     }

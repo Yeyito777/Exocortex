@@ -2190,10 +2190,7 @@ export class SqliteConversationStore implements ConversationRepository {
           }
           if (isReplayHistoryMessage(message)) {
             if (archived) updateCanonicalArchiveHash(hash, messageRow, archived.parts, archived.providerJson);
-            else {
-              hash.update(JSON.stringify({ role: message.role, content: message.content, providerData: message.providerData ?? null }));
-              hash.update("\n");
-            }
+            else updateCheckpointTailHash(hash, message);
             historyCount++;
           }
           if (sequence >= prefixSequence

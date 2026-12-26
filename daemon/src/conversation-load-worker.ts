@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 import { isReplayHistoryMessage, type StoredMessage } from "./messages";
 import type { ArchiveHashCursor, ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse, ConversationLoadResult } from "./conversation-load-protocol";
-import { checkpointTailHasher, type ReplayHash } from "./checkpoint-tail-integrity";
+import { checkpointTailHasher, updateCheckpointTailHash, type ReplayHash } from "./checkpoint-tail-integrity";
 
 /** One connection per path for hashes, instructions and questions, which never wait for a job. */
 const urgentStores = new Map<string, SqliteConversationStore>();
@@ -260,8 +260,7 @@ globalThis.onmessage = (event: MessageEvent<ConversationLoadRequest>) => {
     for (const message of request.tail) {
       if (isReplayHistoryMessage(message)) {
         if(!request.window.hashAnchor || count>=request.window.hashAnchor.historyCount){
-          hash.update(JSON.stringify({ role: message.role, content: message.content, providerData: message.providerData ?? null }));
-          hash.update("\n");
+          updateCheckpointTailHash(hash, message);
         }
         count++;
       }

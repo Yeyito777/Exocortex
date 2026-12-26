@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { checkpointTailHasher, updateCheckpointTailHash } from "./checkpoint-tail-integrity";
 import {
   createStoredUserContextCheckpoint,
   currentReplayHistoryPrefix,
   historyPrefixHash,
+  isReplayHistoryMessage,
   isValidActiveContextCached,
+  userMessageUnwindFingerprints,
   type ActiveContext,
   type Conversation,
   type StoredMessage,
@@ -41,6 +44,23 @@ function conversation(messages: StoredMessage[]): Conversation {
     toolPolicy: null,
   };
 }
+
+test("preserves persisted replay bytes across checkpoint and unwind boundaries", () => {
+  const messages: StoredMessage[] = [
+    { role: "user", content: "a\nb", metadata: null },
+    { role: "assistant", content: "reply", metadata: null, providerData: { openai: { compactionItems: [{ encryptedContent: "opaque" }] } } },
+    { role: "system", content: "ignored", metadata: null },
+    { role: "user", content: "next", metadata: null },
+  ];
+  // Fixed vectors keep a change to the shared encoding from moving both sides of the comparison.
+  const tail = checkpointTailHasher({ historyCount: 3, hash: "0123456789abcdef01234567" });
+  for (const message of messages.filter(isReplayHistoryMessage)) updateCheckpointTailHash(tail, message);
+  expect(tail.digest("hex")).toBe("df08bae913545fc54d0ccdd1");
+  const expected = "8a62064e7823d755b1ff2095";
+  expect(historyPrefixHash(messages, 3)).toBe(expected);
+  expect(currentReplayHistoryPrefix(messages)).toEqual({ historyCount: 3, hash: expected });
+  expect([...userMessageUnwindFingerprints(messages.slice(1), messages.slice(0, 1))]).toEqual([[messages[3], expected]]);
+});
 
 describe("replay history prefix cache", () => {
   test("extends an append-only checkpoint without serializing the historical prefix again", () => {
