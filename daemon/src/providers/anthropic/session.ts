@@ -453,6 +453,7 @@ class TurnInput {
   }
 
   end(): void {
+    if (this.ended) return;
     this.ended = true;
     this.unsubscribe();
   }
@@ -554,6 +555,8 @@ interface Turn {
   input: TurnInput | null;
   /** Frames that arrive while taken input is committed, in order. */
   backlog: SdkRecord[] | null;
+  /** Runtime exit behind a result waiting for an input save. */
+  exit?: { error: unknown };
   /** The result that ended the turn, once it has. */
   through?: string;
   reminders: SessionReminders;
@@ -961,10 +964,19 @@ export class ClaudeCodeSession {
         if (this.turn && startsModelCall(record)) await this.readReminders(this.turn, record);
         this.dispatch(record);
       }
-      this.fail(new Error("Claude Code exited before finishing the turn."));
+      this.runtimeExited(new Error("Claude Code exited before finishing the turn."));
     } catch (error) {
-      this.fail(error);
+      this.runtimeExited(error);
     }
+  }
+
+  private runtimeExited(error: unknown): void {
+    // A result we already read gets the same chance to finish the turn as
+    // one delivered immediately. Without a result, no save can finish it.
+    if (!this.turn?.backlog?.some(message => message.type === "result")) return this.fail(error);
+    this.turn.exit = { error };
+    // Process buffered outcomes, but no fresh input or retry can reach this process.
+    this.turn.input?.end();
   }
 
   private fail(error: unknown): void {
@@ -1206,9 +1218,7 @@ export class ClaudeCodeSession {
     onQueuedInput([input]).then((messages) => {
       turn.input?.committed(uuid);
       this.markDelivered(messages.map(deliveryKey));
-      const backlog = turn.backlog ?? [];
-      turn.backlog = null;
-      for (const message of backlog) this.route(message);
+      this.drainBacklog(turn);
     }, (error) => {
       turn.backlog = null;
       this.failTurn(turn, error);
@@ -1248,9 +1258,21 @@ export class ClaudeCodeSession {
       this.discard = { promptUuid, deadline, closeAfter: this.adopted };
       this.runtime.interrupt(untaken.length > 0 ? { cancelQueued: true } : undefined).catch((error) => this.fail(error));
     }
+    this.drainBacklog(turn);
+  }
+
+  private drainBacklog(turn: Turn): void {
     const backlog = turn.backlog ?? [];
     turn.backlog = null;
     for (const message of backlog) this.route(message);
+    // Another started frame can have opened a new backlog for the same turn.
+    if (turn.exit && !turn.backlog) {
+      // No more starts can arrive. Untaken entries stay in the queue for the
+      // next process. A started entry still needs its own result to finish.
+      turn.input = null;
+      this.complete(turn);
+      this.fail(turn.exit.error);
+    }
   }
 
   private requestWake(): void {

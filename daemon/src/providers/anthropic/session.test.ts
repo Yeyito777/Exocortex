@@ -1112,11 +1112,11 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(getClaudeCodeSession(convId)).toBeUndefined();
   });
 
-  async function detachWithQueue(phase: "queued" | "committing" | "sent" = "queued", saved?: ApiMessage) {
+  async function detachWithQueue(phase: "queued" | "committing" | "sent" = "queued", saved?: ApiMessage, more: QueuedInput[] = []) {
     const relay = new FakeRelay();
     const old = openWithRelay(relay);
     const queue = new FakeQueue();
-    queue.set({ id: "q1", text: "and test it" });
+    queue.set({ id: "q1", text: "and test it" }, ...more);
     const events: string[] = [];
     const committing = Promise.withResolvers<ApiMessage[]>();
     const callbacks = takingCallbacks(events);
@@ -1124,10 +1124,11 @@ describe("Claude Code processes outliving the daemon", () => {
     const turn = old.session.run(createClaudeStreamState(callbacks, "/work", "p1"),
       [{ type: "text", text: "build" }], undefined, undefined, [], queue);
     old.runtime().emit(lifecycle("p1", "started"), init, call("a1", "t1", "make"));
-    for (let i = 0; i < 50 && !sentInput(old.runtime()).length; i++) await tick();
-    const uuid = String(sentInput(old.runtime())[0].uuid);
+    for (let i = 0; i < 50 && sentInput(old.runtime()).length < 1 + more.length; i++) await tick();
+    const uuids = sentInput(old.runtime()).map(input => String(input.uuid));
+    const [uuid] = uuids;
     // The tool round's commit trims even the "queued" frame from relay replay.
-    if (phase !== "sent") old.runtime().emit(lifecycle(uuid, "queued"));
+    if (phase !== "sent") old.runtime().emit(...uuids.map(id => lifecycle(id, "queued")));
     old.runtime().emit(output("u1", "t1", "built"));
     if (phase === "committing") old.runtime().emit(lifecycle(uuid, "started"));
     await old.runtime().flush();
@@ -1144,10 +1145,10 @@ describe("Claude Code processes outliving the daemon", () => {
     if (phase === "committing") committing.resolve(saved ? [saved] : []);
     else reply.reject(new Error("closed before reply"));
     expect(isDetachedTurnError(await turn.catch(error => error))).toBe(true);
-    expect(old.runtime().withdrawn).toEqual(phase === "committing" ? [] : [uuid]);
+    expect(old.runtime().withdrawn).toEqual(phase === "committing" ? uuids.slice(1) : uuids);
     expect(queue.subscribed).toBe(false);
     const next = openWithRelay(new FakeRelay(adoptedHello({ delivered })));
-    return { ...next, queue, uuid };
+    return { ...next, queue, uuid, uuids };
   }
 
   test("a buffered acknowledgment keeps replay open past the prompt result that precedes it", async () => {
@@ -1261,6 +1262,74 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(beforeSave).toEqual(["and test it"]);
     expect(events).toEqual(["and test it", "test round"]);
     expect(sentInput(runtime())).toHaveLength(0);
+  });
+
+  test.each(["saved", "save failed", "no result"] as const)("runtime EOF during an adopted input save (%s)", async outcome => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    const save = Promise.withResolvers<ApiMessage[]>();
+    const state = createClaudeStreamState({ ...callbacks(), onQueuedInput: () => save.promise }, "/work");
+    const turn = session.run(state, null, undefined, undefined, [], queue);
+    // Handle a rejection even if it arrives before we finish the save.
+    const answer = turn.then(done => done.text, (error: Error) => error.message);
+    runtime().emit(lifecycle(uuid, "started"), text("a2", "Done."));
+    if (outcome !== "no result") runtime().emit(answered("p1", uuid));
+    await runtime().flush();
+    runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    if (outcome === "save failed") save.reject(new Error("not saved"));
+    else save.resolve([{ role: "user", content: "and test it" }]);
+    const expected = outcome === "saved" ? "Done." : outcome === "save failed" ? "not saved" : "Claude Code exited before finishing the turn.";
+    expect(await answer).toBe(expected);
+    expect(session.isClosed).toBe(true);
+  });
+
+  test.each(["new", "cancelled", "unresolved"] as const)("EOF leaves the follow-up queued while saving the answer (%s)", async phase => {
+    const next = { id: "q2", text: "then publish" };
+    const { session, runtime, queue, uuid, uuids } = await detachWithQueue("queued", undefined, phase === "new" ? [] : [next]);
+    const save = Promise.withResolvers<ApiMessage[]>();
+    const state = createClaudeStreamState({ ...callbacks(), onQueuedInput: () => save.promise }, "/work");
+    const answer = session.run(state, null, undefined, undefined, [], queue).then(done => done.text, () => "failed");
+    runtime().emit(lifecycle(uuid, "started"), text("a2", "Done."), answered("p1", uuid));
+    if (phase === "cancelled") runtime().emit(lifecycle(uuids[1], "cancelled"));
+    await runtime().flush();
+    runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    queue.set(next);
+    save.resolve([{ role: "user", content: "and test it" }]);
+    expect(await answer).toBe("Done.");
+    expect(sentInput(runtime())).toHaveLength(0);
+    expect(queue.pending()).toEqual([next]);
+    expect(session.isClosed).toBe(true);
+  });
+
+  test.each([true, false])("EOF waits for a second input save and requires its answer (answered=%s)", async answeredSecond => {
+    const { session, runtime, queue, uuid } = await detachWithQueue();
+    queue.set({ id: "q1", text: "and test it" }, { id: "q2", text: "then publish" });
+    const first = Promise.withResolvers<ApiMessage[]>();
+    const second = Promise.withResolvers<ApiMessage[]>();
+    const taken: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(),
+      onQueuedInput: ([input]) => {
+        taken.push(input.id);
+        return input.id === "q1" ? first.promise : second.promise;
+      },
+    }, "/work");
+    const answer = session.run(state, null, undefined, undefined, [], queue).then(done => done.text, () => "failed");
+    runtime().emit(lifecycle(uuid, "started"));
+    for (let i = 0; i < 50 && !sentInput(runtime()).length; i++) await tick();
+    const next = String(sentInput(runtime())[0].uuid);
+    runtime().emit(text("a1", "Built."), answered("p1", uuid), lifecycle(next, "started"));
+    if (answeredSecond) runtime().emit(init, text("a2", "Done."), result(next));
+    await runtime().flush();
+    runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    first.resolve([{ role: "user", content: "and test it" }]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    second.resolve([{ role: "user", content: "then publish" }]);
+    expect(await answer).toBe(answeredSecond ? "Done." : "failed");
+    expect(taken).toEqual(["q1", "q2"]);
+    expect(session.isClosed).toBe(true);
   });
 
   test("an adopted turn does not wait for a send Claude Code never acknowledged", async () => {
