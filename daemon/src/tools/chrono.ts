@@ -121,6 +121,12 @@ function interruptibleByUser(context: NonNullable<Parameters<Tool["execute"]>[1]
 const MAX_CANCEL_SCHEDULE_IDS = 50;
 
 /** Exact ids from schedule_id and schedule_ids, merged and de-duplicated in order. */
+/** Every id starts with "chrono:"; a bare UUID copied without it names the same schedule. */
+function scheduleIdFrom(raw: string): string {
+  const id = raw.trim();
+  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? `chrono:${id.toLowerCase()}` : id;
+}
+
 function cancelScheduleIds(input: Record<string, unknown>): string[] | { error: string } {
   const raw: unknown[] = [];
   if (input.schedule_id !== undefined) raw.push(input.schedule_id);
@@ -129,7 +135,7 @@ function cancelScheduleIds(input: Record<string, unknown>): string[] | { error: 
     raw.push(...input.schedule_ids);
   }
   if (raw.some(id => typeof id !== "string")) return { error: "Chrono schedule ids must be strings." };
-  return [...new Set((raw as string[]).map(id => id.trim()).filter(Boolean))];
+  return [...new Set((raw as string[]).map(scheduleIdFrom).filter(Boolean))];
 }
 
 const MAX_WAKES = 50;
@@ -462,7 +468,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
   }
 
   if (selected === "adopt") {
-    const scheduleId = typeof input.schedule_id === "string" ? input.schedule_id.trim() : "";
+    const scheduleId = typeof input.schedule_id === "string" ? scheduleIdFrom(input.schedule_id) : "";
     if (!scheduleId) return { output: "adopt requires schedule_id.", isError: true };
     const hardWakeRaw = input.hard_wake;
     const hardWake = hardWakeRaw && typeof hardWakeRaw === "object" && !Array.isArray(hardWakeRaw)

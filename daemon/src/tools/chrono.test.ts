@@ -370,6 +370,12 @@ describe("Chrono tool", () => {
     expect(missing).toEqual({ output: `Chrono schedule not found: ${id}`, isError: true });
   });
 
+  test("cancel accepts an id without its chrono: prefix", async () => {
+    const id = await scheduleWake("parent", "Bare");
+    const result = await chrono.execute({ action: "cancel", schedule_id: id.slice("chrono:".length) }, { conversationId: "parent" });
+    expect(result).toEqual({ output: `Cancelled Chrono schedule: ${id} (Bare)`, isError: false });
+  });
+
   test("cancels several owned schedules in one call", async () => {
     const ids = [await scheduleWake("parent", "One"), await scheduleWake("parent", "Two"), await scheduleWake("parent", "Three")];
     const result = await chrono.execute({ action: "cancel", schedule_id: ids[0], schedule_ids: ids.slice(1) }, { conversationId: "parent" });
