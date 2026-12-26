@@ -152,6 +152,21 @@ describe("Claude Code relay", () => {
     expect(Object.keys(third.relay.hello!.taskStarts)).toEqual(["agent-1"]);
   });
 
+  test("the receipt hint names only sent keys the relay saw and still awaits", async () => {
+    const first = launch();
+    const output = reader(first);
+    for (const uuid of ["unrelated", "answered", "cancelled", "seen", "queued"]) {
+      write(first, { type: "user", uuid, message: { role: "user", content: "same" } });
+    }
+    first.delivered(["sent:a:missing", "sent:b:answered", "sent:c:cancelled", "sent:d:seen", "queued:e:queued"]);
+    write(first, { type: "script", lines: [result("res1", "answered"),
+      { type: "command_lifecycle", command_uuid: "cancelled", state: "cancelled", uuid: "c1" }] });
+    await output.until(message => message.uuid === "c1");
+    first.detach();
+    const { relay } = await reattach();
+    expect(relay.hello?.unanswered).toEqual(["seen"]);
+  });
+
   test("a queued message withdrawn before Claude Code took it in leaves no turn pending", async () => {
     const first = launch();
     const output = reader(first);

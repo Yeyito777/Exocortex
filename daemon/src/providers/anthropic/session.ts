@@ -133,6 +133,10 @@ export function setClaudeIdlePolicyForTest(policy: Partial<ClaudeIdlePolicy> | n
 const INTERRUPT_GRACE_MS = 30_000;
 /** How long a host tool call from a turn Claude Code started waits for that turn to be shown. */
 const BINDING_WAIT_MS = 60_000;
+/** Allow in-flight receipts to follow a replayed result without waiting on an unsent prompt. */
+const RECEIPT_GRACE_MS = 100;
+/** The relay saw this send leave the old SDK. Allow more time for Claude Code to process it. */
+const RELAY_RECEIPT_GRACE_MS = 500;
 const TERMINAL_TASK_STATUSES = new Set(["completed", "failed", "stopped", "killed"]);
 /** Claude Code's shell tools, whose running calls can move to the background. */
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
@@ -382,8 +386,11 @@ class TurnInput {
     private readonly dropped: () => void,
     private readonly restored: Map<string, RestoredInput> | undefined,
     private readonly replayStarted: (message: SdkRecord) => void,
+    replayOnly: boolean,
   ) {
     this.unsubscribe = source.subscribe(() => this.scheduleSync());
+    // At EOF bind only known UUIDs. No fresh sends, withdrawals or retries.
+    if (replayOnly) this.end();
     this.sync();
   }
 
@@ -507,7 +514,7 @@ class TurnInput {
           continue;
         }
       }
-      if (behindRestored) continue;
+      if (this.ended || behindRestored) continue;
       const uuid = randomUUID();
       this.sent.set(uuid, input);
       this.send(uuid, input);
@@ -555,6 +562,8 @@ interface Turn {
   input: TurnInput | null;
   /** Frames that arrive while taken input is committed, in order. */
   backlog: SdkRecord[] | null;
+  /** One bounded wait for the first receipt of a sent-only command on adoption. */
+  receiptTimer?: ReturnType<typeof setTimeout> | null;
   /** Runtime exit behind frames waiting for an input save. */
   exit?: { error: unknown };
   /** The result that ended the turn, once it has. */
@@ -657,6 +666,8 @@ export class ClaudeCodeSession {
   private wakeId: string | null = null;
   /** An adopted process's turn, held for the conversation's replay to show instead of a wake. */
   private held = false;
+  /** The adopted runtime ended before the conversation could bind to its replay. */
+  private heldExit?: { error: unknown; deadline: ReturnType<typeof setTimeout> };
   /** Exocortex messages the process has received, and the wakes it raised (deliveryKey). */
   private readonly delivered = new Set<string>();
   /** Last main-thread message read; with a relay, what an interrupt has consumed. */
@@ -732,7 +743,7 @@ export class ClaudeCodeSession {
 
   /** The relay's pid, the root of the process tree it runs; null without a relay or before it said hello. */
   get pid(): number | null {
-    return this.relay?.hello?.pid ?? null;
+    return this.heldExit ? null : this.relay?.hello?.pid ?? null;
   }
 
   /** Background tasks, or a turn Claude Code started by itself, that closing the process would stop. */
@@ -763,6 +774,7 @@ export class ClaudeCodeSession {
    */
   canContinue(key: string, resume: ResumeData | null, pending: ApiMessage[] = [], system?: string): boolean {
     if (this.closed || this.turn || key !== this.key) return false;
+    if (this.heldExit && this.planInput(pending).kind !== "wake") return false;
     // A process only takes its system prompt when it starts. When that prompt
     // has since changed, start a new one, unless this one still has work
     // running that a new process would stop.
@@ -823,7 +835,7 @@ export class ClaudeCodeSession {
     sent: ApiMessage[] = [],
     queued?: QueuedInputSource,
   ): Promise<StreamResult> {
-    if (this.closed) return Promise.reject(new Error("Claude Code exited before finishing the turn."));
+    if (this.closed || (this.heldExit && content !== null)) return Promise.reject(new Error("Claude Code exited before finishing the turn."));
     if (this.turn) return Promise.reject(new Error("A Claude Code turn is already running in this conversation."));
     if (signal?.aborted) return Promise.reject(createAbortError());
     // Every turn of this process names the tasks and agents it has seen.
@@ -841,6 +853,7 @@ export class ClaudeCodeSession {
         reminders: new SessionReminders(claudeSessionDir(state.cwd, this.account)),
         finish: (result, error) => {
           clearInterval(heartbeat);
+          if (turn.receiptTimer) clearTimeout(turn.receiptTimer);
           signal?.removeEventListener("abort", onAbort);
           if (result) resolve(result);
           else reject(error);
@@ -887,6 +900,11 @@ export class ClaudeCodeSession {
       }
       this.wakeId = null;
       while (this.turn === turn && this.buffer.length > 0) this.route(this.buffer.shift()!);
+      if (this.heldExit) {
+        clearTimeout(this.heldExit.deadline);
+        this.runtimeExited(this.heldExit.error);
+        return;
+      }
       // The shown turn ended with more buffered: another turn Claude Code started.
       for (const message of this.buffer.splice(0)) this.route(message);
       if (content !== null && this.turn === turn) {
@@ -927,21 +945,27 @@ export class ClaudeCodeSession {
     if (this.convId && sessions.get(this.convId) === this) sessions.delete(this.convId);
     this.clearIdleTimer();
     if (this.discard) clearTimeout(this.discard.deadline);
+    if (this.heldExit) clearTimeout(this.heldExit.deadline);
     log("info", `anthropic: ${detaching ? "detaching from" : "closing"} the Claude Code process for ${this.convId ?? "a turn"} (${reason})`);
     // Queued messages it was sent stay queued for the next daemon's turn to send.
-    if (detaching && this.turn?.input) {
+    if (detaching && !this.heldExit && this.turn?.input) {
       this.relay!.delivered(this.turn.input.relayKeys());
       for (const uuid of this.turn.input.untaken) void this.withdrawInput(uuid);
     }
     this.turn?.input?.end();
     // Detached first, so closing the SDK side neither ends its input nor kills it.
     if (detaching) this.relay!.detach();
-    this.input.close();
-    try { this.runtime.close(); } catch { /* best-effort */ }
-    this.setTasks(new Map());
+    if (!this.heldExit) this.releaseRuntime();
     const turn = this.turn;
     this.turn = null;
     turn?.finish(null, detaching ? createDetachedTurnError() : new Error("Claude Code exited before finishing the turn."));
+  }
+
+  private releaseRuntime(): void {
+    this.input.close();
+    try { this.runtime.close(); } catch { /* best-effort */ }
+    this.setTasks(new Map());
+    this.foregroundCalls.clear();
     for (const waiter of this.bindingWaiters.splice(0)) waiter.reject(new Error("The Claude Code process closed."));
   }
 
@@ -971,12 +995,28 @@ export class ClaudeCodeSession {
   }
 
   private runtimeExited(error: unknown): void {
+    if (this.closed) return;
+    // Adoption and binding happen separately at boot. Retain a received
+    // result or a known start for the matching replay, never for a new prompt.
+    if (this.held && this.buffer.length) {
+      const restored = restoredInputs(this.delivered, this.buffer);
+      if (this.buffer.some(frame => frame.type === "result" || (frame.type === "command_lifecycle"
+          && frame.state === "started" && restored.has(str(frame.command_uuid) ?? "")))) {
+        const deadline = setTimeout(() => this.close("its replay was never bound"), BINDING_WAIT_MS);
+        deadline.unref?.();
+        this.heldExit = { error, deadline };
+        this.releaseRuntime();
+        return;
+      }
+    }
     const turn = this.turn;
     if (turn) {
       // No fresh input or retry can reach this process. Still apply received
       // frames in order, including any other inputs Claude Code took in.
       turn.input?.end();
-      if (turn.backlog?.length) {
+      // A replay may end at the start itself. Settle its save even when
+      // there is no following frame, so a write failure is not masked by EOF.
+      if (turn.backlog?.length || (this.heldExit && turn.backlog)) {
         turn.exit = { error };
         return;
       }
@@ -1085,6 +1125,11 @@ export class ClaudeCodeSession {
       this.settle();
       return;
     }
+    // Without a matching receipt, a new turn belongs to its own wake. Don't
+    // fold an unrelated result or the start of a background turn into ours.
+    if (this.turn?.receiptTimer && (startsClaudeTurn(message) || message.type === "result")) {
+      this.complete(this.turn, false);
+    }
     if (this.turn) {
       // Record receipt even if a preceding input is still being saved.
       if (message.type === "command_lifecycle" && (message.state === "queued" || message.state === "started")) {
@@ -1099,7 +1144,7 @@ export class ClaudeCodeSession {
       return;
     }
     this.noteProgress(message);
-    if (startsClaudeTurn(message)) {
+    if (!this.heldExit && startsClaudeTurn(message)) {
       this.buffer.push(message);
       this.requestWake();
     }
@@ -1155,8 +1200,19 @@ export class ClaudeCodeSession {
   }
 
   /** End the turn at its result, unless Claude Code has queued input of it still to take in. */
-  private complete(turn: Turn): void {
+  private complete(turn: Turn, waitForReceipt = true): void {
     if (this.turn !== turn || !turn.state.done || turn.backlog || turn.input?.waiting) return;
+    // Only restored sends without an acknowledgment can still be outstanding
+    // here. The SDK may yield the result and receipt in separate reads. Expiry
+    // leaves the entry queued and never counts as acceptance or cancellation.
+    const untaken = turn.input?.untaken;
+    if (waitForReceipt && turn.receiptTimer !== null && untaken?.length) {
+      turn.receiptTimer ??= setTimeout(() => {
+        turn.receiptTimer = null;
+        this.complete(turn);
+      }, untaken.some(uuid => this.relay?.hello?.unanswered?.includes(uuid)) ? RELAY_RECEIPT_GRACE_MS : RECEIPT_GRACE_MS);
+      return;
+    }
     let result: StreamResult;
     try {
       result = finalizeClaudeStream(turn.state);
@@ -1204,6 +1260,7 @@ export class ClaudeCodeSession {
       () => this.complete(turn),
       restored,
       message => this.route(message),
+      !!this.heldExit,
     );
   }
 
@@ -1253,6 +1310,7 @@ export class ClaudeCodeSession {
     commitInterruptedRound(turn.state);
     turn.finish(null, createAbortError());
     if (this.closed) return;
+    if (this.heldExit) return this.close("its replay was aborted");
     if (turn.state.done) {
       // Its result is in: Claude Code was only still to take in queued input.
       this.relay?.commit(this.lastSeenUuid, null);
@@ -1423,9 +1481,9 @@ export class ClaudeCodeSession {
 
   /** The turn a host tool call runs under; Claude Code can make one before its own turn is shown. */
   private turnBinding(): Promise<HostToolBinding> {
+    if (this.closed || this.heldExit) return Promise.reject(new Error("The Claude Code process closed."));
     const current = this.turn?.binding;
     if (current) return Promise.resolve(current);
-    if (this.closed) return Promise.reject(new Error("The Claude Code process closed."));
     return new Promise((resolve, reject) => {
       const waiter = {
         resolve: (binding: HostToolBinding) => { clearTimeout(timer); resolve(binding); },

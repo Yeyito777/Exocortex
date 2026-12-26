@@ -264,6 +264,8 @@ function attach(socket: Socket): void {
     meta: start.meta,
     resume,
     delivered,
+    unanswered: delivered.filter(key => key.startsWith("sent:"))
+      .map(key => key.slice(key.lastIndexOf(":") + 1)).filter(uuid => unanswered.has(uuid)),
     pending: unanswered.size > 0 || turnOpen || log.some(entry => entry.turn),
     taskStarts: Object.fromEntries(taskStarts),
   }));

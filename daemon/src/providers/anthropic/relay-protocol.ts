@@ -97,6 +97,8 @@ export interface RelayHello {
   resume: RelayResumePoint | null;
   /** Exocortex messages sent into the process since that commit (see deliveryKey). */
   delivered: string[];
+  /** Sent-only UUIDs the relay saw and still awaits. A timing hint, never a receipt. */
+  unanswered?: string[];
   /** Claude Code is running a turn, or produced output of one no daemon committed. */
   pending: boolean;
   /** When the relay first saw each live background task. */
