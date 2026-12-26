@@ -1673,6 +1673,48 @@ describe("disk sync of the shown conversation", () => {
     expect(loadRequests).toEqual([["sleep-1"]]);
   });
 
+  test("re-fetches a visible tool body replaced by a folded history run", () => {
+    const requests: string[][] = [];
+    const localDaemon: DaemonActions = {
+      ...daemon,
+      loadToolOutputs(_convId, ids) { requests.push(ids ?? []); return `req-${requests.length}`; },
+    };
+    const state = createInitialState();
+    state.convId = "conv-1";
+    state.showToolOutput = true;
+    const blocks = () => [
+      { type: "tool_call" as const, toolCallId: "run", toolName: "bash", input: {}, summary: "$ make" },
+      { type: "tool_result" as const, toolCallId: "run", toolName: "bash", output: "", isError: false },
+    ];
+    state.messages.push({ role: "assistant", blocks: blocks(), metadata: null });
+    presentHistory(state);
+    requestVisibleToolOutputs(state, localDaemon);
+    handleEvent({ type: "tool_outputs_loaded", convId: "conv-1", reqId: "req-1",
+      outputs: [{ toolCallId: "run", output: "built" }] }, state, localDaemon);
+    presentHistory(state);
+    requestVisibleToolOutputs(state, localDaemon);
+    expect(requests).toEqual([["run"]]);
+
+    // A Chat subscription's refresh can hide a whole run, including its tool
+    // results. Loading the run returns the blocks with their bodies omitted.
+    handleEvent({
+      type: "history_updated", convId: "conv-1", contextTokens: null, toolOutputsIncluded: false,
+      entries: [{ type: "ai", metadata: null, blocks: [
+        { type: "thinking", text: "", elided: { entry: 0, block: 0, end: 2, tool: true } },
+        { type: "text", text: "done" },
+      ] }],
+    }, state, localDaemon);
+    state.elidedBlocksRequestId = "blocks";
+    handleEvent({ type: "display_blocks_loaded", reqId: "blocks", convId: "conv-1",
+      ranges: [{ entry: 0, start: 0, blocks: blocks() }] }, state, localDaemon);
+    presentHistory(state);
+    requestVisibleToolOutputs(state, localDaemon);
+    expect(requests).toEqual([["run"], ["run"]]);
+    handleEvent({ type: "tool_outputs_loaded", convId: "conv-1", reqId: "req-2",
+      outputs: [{ toolCallId: "run", output: "built" }] }, state, localDaemon);
+    expect(state.messages[0]).toMatchObject({ blocks: [{}, { output: "built" }, {}] });
+  });
+
   test("does not re-request a body that loaded empty on every frame", () => {
     const requests: string[][] = [];
     const localDaemon: DaemonActions = {

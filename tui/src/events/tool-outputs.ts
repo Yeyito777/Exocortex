@@ -5,9 +5,9 @@
  * Ctrl+I must not fetch (and wrap) every body in the materialized window — a
  * long agentic chat holds thousands — so bodies are requested only for results
  * rendered around the viewport and filled in lazily as the viewport moves.
- * Loaded bodies are immutable per toolCallId and survive canonical refreshes via
- * applyPreservedToolResultOutputs, so a body is fetched again only when a Ctrl+I
- * press retries one that is still empty.
+ * Loaded bodies usually survive canonical refreshes via
+ * applyPreservedToolResultOutputs. A folded range or a paged-out result may
+ * return without its body, so only empty or failed lookups need a retry guard.
  */
 import { getViewStart, preserveViewportAcrossHistoryMutation } from "../chatscroll";
 import type { Block } from "../messages";
@@ -69,6 +69,9 @@ export function requestVisibleToolOutputs(state: RenderState, daemon: Pick<Daemo
 
 export function applyToolOutputs(state: RenderState, outputs: ToolOutputInfo[]): void {
   const byId = new Map(outputs.map((item) => [item.toolCallId, item.output]));
+  // A nonempty body suppresses further requests by itself. If a folded
+  // refresh drops the block, the newly expanded copy needs its own lookup.
+  for (const [id, output] of byId) if (output) state.requestedToolOutputIds.delete(id);
   forEachToolResult(state, (block) => {
     const next = byId.get(block.toolCallId);
     if (next !== undefined) block.output = next;

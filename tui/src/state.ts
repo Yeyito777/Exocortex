@@ -415,7 +415,7 @@ export interface RenderState {
   toolOutputsLoading: boolean;
   /** Daemon reqId of the newest in-flight tool-output fetch (null when unknown or idle). */
   toolOutputsRequestId: string | null;
-  /** Tool results already requested for this transcript; automatic fetches never repeat them. */
+  /** Tool results awaiting an answer or already requested without a body. */
   requestedToolOutputIds: Set<string>;
   /** Whether Ctrl+Shift+I should auto-expand once the in-flight tool-output fetch completes. */
   showToolOutputAfterLoad: boolean;
