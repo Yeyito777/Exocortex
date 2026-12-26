@@ -311,6 +311,108 @@ describe("watch", () => {
     }
   }
 
+  function controlledWatch() {
+    const reads: ReturnType<typeof Promise.withResolvers<ProcessReading>>[] = [];
+    const sent: Array<{ client: unknown; event: ResourcesBreakdownEvent }> = [];
+    const watch = createResourcesBreakdownWatch({
+      send: (client, event) => sent.push({ client, event: event as ResourcesBreakdownEvent }),
+      conversationTitle: () => "",
+      relays: () => [],
+      shellRunners: () => [],
+      createReader: () => ({
+        read: () => {
+          const read = Promise.withResolvers<ProcessReading>();
+          reads.push(read);
+          return read.promise;
+        },
+      }),
+      cores: () => 2,
+      totalMemoryBytes: () => 1024,
+      host: () => "fixture",
+      daemonCgroup: () => null,
+    });
+    function finish(index: number) {
+      const at = index + 1;
+      reads[index].resolve({ at, processes: [proc(9, { cpuSeconds: at, memoryBytes: at * 64 })], cgroupCpuSeconds: new Map() });
+    }
+    return { watch, reads, sent, finish };
+  }
+
+  test("slow probe answers overlapping requests together and forgets canceled requests", async () => {
+    const { watch, reads, sent, finish } = controlledWatch();
+    try {
+      const a = fakeClient("a"), b = fakeClient("b");
+      watch.handle(a, { watch: true, reqId: "prefetch" });
+      watch.handle(b, { watch: true, reqId: "old" });
+      watch.remove(b);
+      watch.handle(b, { watch: true, reqId: "new" });
+      watch.handle(a, { watch: true, reqId: "panel" });
+      finish(0);
+      await watch.settled();
+      expect(reads).toHaveLength(1);
+      expect(sent.map(({ client, event }) => [client, event.reqId])).toEqual([[a, "prefetch"], [a, "panel"], [b, "new"]]);
+      expect(sent.every(({ event }) => event.breakdown === sent[0].event.breakdown)).toBe(true);
+    } finally {
+      watch.dispose();
+    }
+  });
+
+  test("slow probe on the timer is shared with a joining watcher without racing the CPU baseline", async () => {
+    setResourcesBreakdownTimingForTest({ intervalMs: 5_000, firstCpuMs: 1 });
+    const { watch, reads, sent, finish } = controlledWatch();
+    try {
+      watch.handle(fakeClient("a"), { watch: true, reqId: "first" });
+      finish(0);
+      await until(() => reads.length >= 2, "scheduled probe");
+      watch.handle(fakeClient("b"), { watch: true, reqId: "join" });
+      expect(reads).toHaveLength(2);
+      finish(1);
+      await watch.settled();
+      expect(sent.map(({ event }) => [event.reqId, event.breakdown.groups[0].cpuPercent])).toEqual([
+        ["first", null], [undefined, 50], ["join", 50],
+      ]);
+    } finally {
+      watch.dispose();
+    }
+  });
+
+  test("slow probe across close and reopen discards stale results before one fresh read", async () => {
+    const { watch, reads, sent, finish } = controlledWatch();
+    try {
+      const client = fakeClient("a");
+      for (let i = 0; i < 5; i++) {
+        watch.handle(client, { watch: true, reqId: String(i) });
+        if (i < 4) watch.handle(client, { watch: false });
+      }
+      expect(reads).toHaveLength(1);
+      finish(0);
+      await until(() => reads.length >= 2, "fresh probe");
+      expect(sent).toHaveLength(0);
+      finish(1);
+      await watch.settled();
+      expect(reads).toHaveLength(2);
+      expect(sent.map(({ event }) => event.reqId)).toEqual(["4"]);
+      expect(sent[0].event.breakdown.groups[0]).toMatchObject({ cpuPercent: null, memoryBytes: 128 });
+    } finally {
+      watch.dispose();
+    }
+  });
+
+  test("slow probe failure drops disconnected clients even without a successful reading", async () => {
+    const { watch, reads } = controlledWatch();
+    try {
+      const client = fakeClient("a");
+      watch.handle(client, { watch: true });
+      Object.assign(client.socket, { destroyed: true });
+      reads[0].reject(new Error("fixture unavailable"));
+      await watch.settled();
+      expect(watch.watcherCount()).toBe(0);
+      expect(watch.sampling()).toBe(false);
+    } finally {
+      watch.dispose();
+    }
+  });
+
   test("reads only while watched: an answer at once, CPU soon after, nothing once it stops", async () => {
     setResourcesBreakdownTimingForTest({ intervalMs: 20, firstCpuMs: 5 });
     const sent: Array<{ client: unknown; event: Event }> = [];
@@ -359,6 +461,8 @@ describe("watch", () => {
       relays: () => [],
       shellRunners: () => [],
       createReader: () => ({ read: async () => ({ at: 0, processes: [], cgroupCpuSeconds: new Map() }) }),
+      cores: () => 1,
+      totalMemoryBytes: () => 1024,
       host: () => "whale",
       daemonCgroup: () => null,
     });

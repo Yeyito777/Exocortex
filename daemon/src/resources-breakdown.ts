@@ -427,7 +427,8 @@ function defaultReader(): ProcessReader {
 }
 
 export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps) {
-  const watchers = new Set<ConnectedClient>();
+  // One probe answers all outstanding watch requests. Unwatch drops their IDs too.
+  const watchers = new Map<ConnectedClient, string[]>();
   const createReader = deps.createReader ?? defaultReader;
   const now = deps.now ?? Date.now;
   let reader: ProcessReader | null = null;
@@ -449,7 +450,7 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
   const schedule = (delay: number) => {
     timer = setTimeout(() => {
       timer = null;
-      void sample();
+      run();
     }, delay);
     (timer as { unref?: () => void }).unref?.();
   };
@@ -463,22 +464,21 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
     conversationTitle: deps.conversationTitle,
   });
 
-  /** Read, push to every watcher (or `only`, with its reqId), schedule the next. */
-  const sample = async (only?: { client: ConnectedClient; reqId?: string }): Promise<void> => {
-    if (!reader) return;
-    const mine = generation;
+  const stillWatching = (mine: number) => {
+    if (mine !== generation) return false;
+    for (const client of watchers.keys()) {
+      if (client.socket.destroyed) watchers.delete(client);
+    }
+    if (!watchers.size) stop();
+    return watchers.size > 0;
+  };
+
+  const sample = async (source: ProcessReader, mine: number): Promise<void> => {
     const owners = context();
     const cgroups = new Set<string>();
     for (const process of previous?.processes ?? []) if (process.cgroup) cgroups.add(process.cgroup);
-    let reading: ProcessReading;
-    try {
-      reading = await reader.read(cgroups);
-    } catch (error) {
-      log("debug", `resources breakdown: read failed: ${error instanceof Error ? error.message : error}`);
-      if (mine === generation && watchers.size > 0) schedule(timing.intervalMs);
-      return;
-    }
-    if (mine !== generation) return;
+    const reading = await source.read(cgroups);
+    if (!stillWatching(mine)) return;
     const breakdown = buildBreakdown(reading, previous, owners, {
       cores: (deps.cores ?? (() => cpus().length))(),
       totalMemoryBytes: (deps.totalMemoryBytes ?? totalmem)(),
@@ -487,25 +487,31 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
     });
     const first = previous === null;
     previous = reading;
-    for (const client of watchers) {
-      if (client.socket.destroyed) {
-        watchers.delete(client);
-        continue;
-      }
-      deps.send(client, { type: "resources_breakdown", ...(only?.client === client && only.reqId ? { reqId: only.reqId } : {}), breakdown });
+    for (const [client, ids] of watchers) {
+      if (!ids.length) deps.send(client, { type: "resources_breakdown", breakdown });
+      for (const reqId of ids) deps.send(client, { type: "resources_breakdown", reqId, breakdown });
+      ids.length = 0;
     }
-    if (watchers.size === 0) {
-      stop();
-      return;
-    }
-    if (!timer) schedule(first ? timing.firstCpuMs : timing.intervalMs);
+    schedule(first ? timing.firstCpuMs : timing.intervalMs);
   };
 
-  const run = (only?: { client: ConnectedClient; reqId?: string }) => {
-    const task = sample(only).finally(() => {
-      if (running === task) running = null;
+  const run = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    if (running || !reader) return;
+    const mine = generation;
+    running = sample(reader, mine).catch(error => {
+      log("debug", `resources breakdown: read failed: ${error instanceof Error ? error.message : error}`);
+      if (!stillWatching(mine)) return;
+      // Retry the watch without accumulating requests across failed probes.
+      for (const ids of watchers.values()) ids.length = 0;
+      schedule(timing.intervalMs);
+    }).finally(() => {
+      running = null;
+      // A close and reopen while reading invalidates the result. Start the
+      // new watch only once the old probe has finished using the worker.
+      if (reader && !timer) run();
     });
-    running = task;
   };
 
   const remove = (client: ConnectedClient): void => {
@@ -519,27 +525,18 @@ export function createResourcesBreakdownWatch(deps: ResourcesBreakdownWatchDeps)
         remove(client);
         return;
       }
-      watchers.add(client);
       if (!reader) {
         try {
           reader = createReader();
         } catch (error) {
           log("debug", `resources breakdown: unavailable: ${error instanceof Error ? error.message : error}`);
-          watchers.delete(client);
           return;
         }
-        run({ client, reqId: cmd.reqId });
-        return;
       }
-      // Sampling already runs: answer with a reading now rather than at the next tick.
-      const answer = () => {
-        if (!reader || !watchers.has(client)) return;
-        if (timer) clearTimeout(timer);
-        timer = null;
-        run({ client, reqId: cmd.reqId });
-      };
-      if (running) void running.then(answer);
-      else answer();
+      let ids = watchers.get(client);
+      if (!ids) watchers.set(client, ids = []);
+      if (cmd.reqId) ids.push(cmd.reqId);
+      run();
     },
     remove,
     dispose(): void {
