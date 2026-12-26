@@ -66,7 +66,7 @@ function parseSubagentFolder(folder: string | undefined): string[] {
   if (trimmed === "/") return [];
   const names = trimmed.replace(/^\/+|\/+$/g, "").split("/").map(name => name.trim());
   if (!trimmed || names.some(name => !name || name === "." || name === "..")) {
-    throw new Error(`Invalid folder ${JSON.stringify(folder)}: use "/" for the top level or a path such as "projects/anycraft".`);
+    throw new Error(`Invalid folder ${JSON.stringify(folder)}: use "/" for the top level or a path such as "subagents".`);
   }
   return names;
 }

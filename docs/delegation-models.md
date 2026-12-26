@@ -40,7 +40,7 @@ fast.
 
 A child is filed in the muted top-level `subagents` folder unless `folder`
 names another sidebar path: `"/"` for the top level, like a regular
-conversation, or a path such as `"projects/anycraft"`, whose folders are matched
+conversation, or a path such as `"anycraft/done"`, whose folders are matched
 case-insensitively and created when missing (and whose folder instructions then
 apply to the child, as to any conversation there). Placement changes nothing
 else: the child keeps its parent link, depth, notifications (unless `detach`)
