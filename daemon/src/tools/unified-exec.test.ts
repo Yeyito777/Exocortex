@@ -1,5 +1,9 @@
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "fs/promises";
+import { EventEmitter } from "events";
+import { PassThrough } from "stream";
+import type { ChildProcessWithoutNullStreams } from "child_process";
+import * as shellRunner from "./shell-runner";
 import { mkdtemp, readFile, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -227,6 +231,25 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     } finally {
       resetDaemonShutdownModeForTest();
       removeBackgroundTaskRecord(session.recordPath!);
+    }
+  });
+
+  test.skipIf(process.platform === "win32")("a failed launcher can report its command PID before its pipes close", async () => {
+    const runner = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    });
+    const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
+    const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
+    try {
+      const pending = run("true", { yield_time_ms: 0 });
+      runner.emit("exit", 17, null);
+      runner.stdout.write('{"type":"started","pid":2147483647}\n');
+      runner.emit("close", 17, null);
+      expect((await pending).isError).toBe(true);
+      expect(kill.mock.calls).toEqual([[-2147483647, "SIGTERM"]]);
+    } finally {
+      kill.mockRestore();
+      spawn.mockRestore();
     }
   });
 

@@ -269,13 +269,12 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
     runner.stdin.on("error", () => {});
     runner.stderr.on("data", () => { /* Only protocol errors are returned; do not accumulate unbounded helper stderr. */ });
     runner.on("error", error => failRunner(active, error.message));
-    runner.on("exit", (code, signal) => {
-      // A systemd-run/control process may exit while descendants still hold
-      // its pipes open: waiting only for `close` can leave the task hung.
-      if (code !== 0 || signal) failRunner(active, `Shell runner exited unexpectedly (${signal ?? code}); command termination requested.`);
-    });
-    runner.on("close", () => {
-      failRunner(active, "Shell runner disconnected before reporting completion; command termination requested.");
+    runner.on("close", (code, signal) => {
+      // A launcher can exit before "started" arrives from the runner. Drain
+      // its PID for cleanup first. spawnShellRunner bounds this wait on failure.
+      failRunner(active, code !== 0 || signal
+        ? `Shell runner exited unexpectedly (${signal ?? code}); command termination requested.`
+        : "Shell runner disconnected before reporting completion; command termination requested.");
     });
     createInterface({ input: runner.stdout, crlfDelay: Infinity }).on("line", line => {
       if (active.closed) return;
