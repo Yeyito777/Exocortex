@@ -26,7 +26,7 @@
  * that commit), for replaying history.
  */
 
-import { readFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, posix, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "../..");
@@ -48,7 +48,7 @@ export interface Selection {
 // ── Reading a tree ────────────────────────────────────────────────
 
 /** All tracked (and, for the working tree, untracked) files with a way to read them. */
-export interface Tree { files: string[]; read(path: string): string }
+export interface Tree { files: string[]; read(path: string): string; scanCache?: string }
 
 function git(args: string[], input?: string): string {
   const run = Bun.spawnSync(["git", ...args], { cwd: ROOT, stdin: input === undefined ? "ignore" : Buffer.from(input), stdout: "pipe", stderr: "pipe" });
@@ -56,9 +56,9 @@ function git(args: string[], input?: string): string {
   return run.stdout.toString();
 }
 
-export function workingTree(): Tree {
+export function workingTree(scanCache?: string): Tree {
   const files = git(["ls-files", "-z", "--cached", "--others", "--exclude-standard"]).split("\0").filter(Boolean);
-  return { files, read: path => { try { return readFileSync(join(ROOT, path), "utf8"); } catch { return ""; } } };
+  return { files, scanCache, read: path => { try { return readFileSync(join(ROOT, path), "utf8"); } catch { return ""; } } };
 }
 
 /** The tree of a commit; source files read in one `git cat-file --batch`. */
@@ -155,6 +155,35 @@ function suffixes(path: string): string[] {
   return parts.map((_, i) => parts.slice(i).join("/"));
 }
 
+interface Scan { digest: string; targets: string[]; names: string[]; directories: string[] }
+const digest = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex");
+
+/** A path can resolve differently when *another* file is added or removed.
+ * Invalidate all scans on changes to the namespace, exports or scanner. Cache
+ * only paths and content digests. Every invocation still reads each file. */
+function scanCache(path: string, files: string[], exports: Map<string, string>) {
+  const key = digest(JSON.stringify([Bun.revision, readFileSync(import.meta.path, "utf8"), files, [...exports]]));
+  let scans = new Map<string, Scan>();
+  try {
+    const raw = readFileSync(path, "utf8"), json = raw.slice(64);
+    if (digest(key + json) === raw.slice(0, 64)) scans = new Map(JSON.parse(json));
+  } catch { /* absent or incomplete: scan normally */ }
+  let dirty = false;
+  return {
+    get: (file: string) => scans.get(file),
+    set(file: string, scan: Scan) { dirty = true; scans.set(file, scan); },
+    save() {
+      if (!dirty) return;
+      const temp = path + "." + process.pid;
+      try {
+        const json = JSON.stringify([...scans]);
+        writeFileSync(temp, digest(key + json) + json);
+        renameSync(temp, path);
+      } catch { try { rmSync(temp, { force: true }); } catch {} }
+    },
+  };
+}
+
 export function buildGraph(tree: Tree): Graph {
   const files = new Set(tree.files);
   const dirs = new Set<string>();
@@ -166,15 +195,15 @@ export function buildGraph(tree: Tree): Graph {
   for (const dir of dirs) for (const s of suffixes(dir)) dirsBySuffix.set(s, [...(dirsBySuffix.get(s) ?? []), dir]);
 
   const exports = packageExports(tree);
+  const cache = tree.scanCache ? scanCache(tree.scanCache, tree.files, exports) : undefined;
   const transpilers = { ts: new Bun.Transpiler({ loader: "ts" }), tsx: new Bun.Transpiler({ loader: "tsx" }), js: new Bun.Transpiler({ loader: "js" }), jsx: new Bun.Transpiler({ loader: "jsx" }) };
   const unparsed: string[] = [];
   const edges = new Map<string, Set<string>>();
   const namedBy = new Map<string, Set<string>>();
   const dirEdges = new Map<string, Set<string>>();
-  for (const file of files) {
-    if (!isScanned(file)) continue;
-    const source = tree.read(file);
+  function scan(file: string, source: string, hash: string): Scan {
     const out = new Set<string>();
+    const names = new Set<string>();
     const outDirs = new Set<string>();
     let imports: { path: string }[] = [];
     const ext = /\.([cm]?)([jt]sx?)$/.exec(file)![2] as keyof typeof transpilers;
@@ -195,17 +224,33 @@ export function buildGraph(tree: Tree): Graph {
       if (!text.includes("/")) targets = targets.filter(t => !CODE.test(t) || posix.dirname(t) === posix.dirname(file));
       for (const target of targets) if (target !== file) {
         out.add(target);
-        const readers = namedBy.get(target) ?? new Set<string>();
-        readers.add(file);
-        namedBy.set(target, readers);
+        names.add(target);
       }
       // A bare word names a directory only beside this file ("text" for ./text/).
       const named = dirsBySuffix.get(text) ?? [];
       for (const dir of named) if (text.includes("/") || posix.dirname(dir) === posix.dirname(file)) outDirs.add(dir);
     }
-    edges.set(file, out);
-    dirEdges.set(file, outDirs);
+    return { digest: hash, targets: [...out], names: [...names], directories: [...outDirs] };
   }
+
+  for (const file of files) {
+    if (!isScanned(file)) continue;
+    const source = tree.read(file);
+    const hash = cache ? digest(source) : "";
+    let row = cache?.get(file);
+    if (!row || row.digest !== hash) {
+      row = scan(file, source, hash);
+      cache?.set(file, row);
+    }
+    edges.set(file, new Set(row.targets));
+    dirEdges.set(file, new Set(row.directories));
+    for (const target of row.names) {
+      const readers = namedBy.get(target) ?? new Set<string>();
+      readers.add(file);
+      namedBy.set(target, readers);
+    }
+  }
+  if (!unparsed.length) cache?.save();
   return { files, dirs, edges, namedBy, dirEdges, unparsed };
 }
 

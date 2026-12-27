@@ -469,7 +469,7 @@ const report = (result: Result) => {
 let picked: Selection | undefined;
 if (options.changed) {
   try {
-    picked = select(workingChanges(options.base), workingTree());
+    picked = select(workingChanges(options.base), workingTree(join(CACHE, "scans")));
   } catch (error) {
     picked = { all: error instanceof Error ? error.message : String(error), suites: { shared: [], daemon: [], tui: [] }, typecheck: [...SUITES], why: [] };
   }

@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
-import { select, type Change } from "../../scripts/dev/test-select";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { select, type Change, type Tree } from "../../scripts/dev/test-select";
 
 const modulePath = "shared/src/wire.ts";
 const before = `export interface Wire { text: string }
@@ -42,4 +45,44 @@ test("real runtime changes, doubtful transforms, new files and test edits still 
   }
   const path = "shared/src/wire.test.ts";
   expect(check({ path, status: "M", previous: sources[path] + "\n// comment" }).suites.shared).toEqual(["src/wire.test.ts"]);
+});
+
+test("reused scans follow edits, path resolution, workspace exports and raw readers", () => {
+  const root = mkdtempSync(join(tmpdir(), "selector-"));
+  try {
+    const scanCache = join(root, "scans");
+    const files: Record<string, string> = {
+      ...sources,
+      "shared/package.json": JSON.stringify({ name: "@project/shared", exports: { "./pkg": "./src/other.ts" } }),
+      "shared/src/other.ts": "export const send = () => 1;",
+      "daemon/src/pkg.test.ts": 'import "@project/shared/pkg"; // never persist this comment',
+      "tui/src/check.test.ts": 'import "./other";',
+      "tui/src/other.ts": "export const v = 1;",
+    };
+    const run = (...changes: Change[]) => {
+      const tree: Tree = { files: Object.keys(files), read: p => files[p] ?? "" };
+      const cold = select(changes, tree);
+      expect(select(changes, { ...tree, scanCache })).toEqual(cold);
+      return cold.suites;
+    };
+    const edit = changed("export const x = 1;");
+    expect(run(edit).tui).toEqual([]);
+    expect(readFileSync(scanCache, "utf8")).not.toContain("never persist this comment");
+    expect(run(changed(before)).daemon).toContain("src/read.test.ts");
+    files["tui/src/check.test.ts"] = 'import "../../shared/src/wire";';
+    expect(run(edit).tui).toEqual(["src/check.test.ts"]);
+    files["tui/src/check.test.ts"] = 'import "../../shared/src/else";'; // same byte length
+    expect(run(edit).tui).toEqual([]);
+    files["tui/src/check.test.ts"] = 'import "./future";';
+    run(edit);
+    files["tui/src/future.ts"] = 'import "../../shared/src/wire";';
+    expect(run(edit).tui).toEqual(["src/check.test.ts"]);
+    files["shared/package.json"] = files["shared/package.json"].replace("other", "wire");
+    expect(run(edit).daemon).toContain("src/pkg.test.ts");
+    writeFileSync(scanCache, "{broken");
+    expect(run(edit).daemon).toContain("src/pkg.test.ts");
+    files["tui/src/future.ts"] = 'import "unfinished';
+    run(edit);
+    run(edit);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
