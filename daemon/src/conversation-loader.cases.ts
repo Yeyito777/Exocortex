@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
@@ -11,6 +12,27 @@ import { buildConversationApiContext } from "./context-compaction";
 import { cleanupLoaderFixtures, stores, roots, fixture, load, rejects, checkpointPrefix } from "./conversation-loader-test-helpers";
 
 afterEach(cleanupLoaderFixtures);
+
+test("a whole chat computes each replay boundary once, including across batches and notices", () => {
+  const { store } = fixture(4, 1);
+  const chat = createConversation("whole", "openai", "gpt-6.1-sol", 1);
+  for (let i = 0; i < 70; i++) chat.messages.push(
+    { role: "user", content: `task ${i}`, metadata: null },
+    { role: "system", content: "notice", metadata: null },
+    { role: "assistant", content: `reply ${i}`, metadata: null },
+  );
+  store.save(chat);
+  const expected = Array.from({ length: 141 }, (_, n): [number, string] => [n, historyPrefixHash(chat.messages, n)]);
+  const hash = createHash("sha256");
+  const copies = spyOn(Object.getPrototypeOf(hash) as typeof hash, "copy");
+  try {
+    const loaded = store.loadRuntimeWindow(chat.id, "whole")!;
+    expect(loaded.result.hashes).toEqual(expected);
+    expect(loaded.prefixHashes).toEqual(expected.slice(0, 1));
+    // Additional copies are allowed for the archive and live tail states.
+    expect(copies.mock.calls.length).toBeLessThanOrEqual(expected.length + 4);
+  } finally { copies.mockRestore(); }
+});
 
 test("worker keeps a checkpoint and actual tail, never a huge single-user group", async () => {
   const { store, conv } = fixture();

@@ -2214,7 +2214,12 @@ export class SqliteConversationStore implements ConversationRepository {
       const hash = createHash("sha256");
       let historyCount = 0, prefixHistoryCount = 0;
       let baseHash = hash.copy();
-      hashes.set(0, hash.copy().digest("hex").slice(0, 24));
+      // The end of one message is also the start of the next. UI-only
+      // entries advance neither the replay count nor the hasher.
+      const rememberBoundary = () => {
+        if (!hashes.has(historyCount)) hashes.set(historyCount, hash.copy().digest("hex").slice(0, 24));
+      };
+      rememberBoundary();
       for (let start = 0; start < row.stored_message_count; start += 128) {
         const end = Math.min(row.stored_message_count, start + 128);
         this.ahead?.messages(id, start, end, row.stored_message_count);
@@ -2248,9 +2253,7 @@ export class SqliteConversationStore implements ConversationRepository {
             baseHash = hash.copy();
             prefixHistoryCount = historyCount;
           }
-          if (isRealUserMessage(message) || sequence >= prefixSequence) {
-            hashes.set(historyCount, hash.copy().digest("hex").slice(0, 24));
-          }
+          if (isRealUserMessage(message) || sequence >= prefixSequence) rememberBoundary();
           if (isReplayHistoryMessage(message)) {
             if (archived) updateCanonicalArchiveHash(hash, messageRow, archived.parts, archived.providerJson);
             else updateCheckpointTailHash(hash, message);
@@ -2259,7 +2262,7 @@ export class SqliteConversationStore implements ConversationRepository {
           if (sequence >= prefixSequence
               || historyCount === active?.transcriptHistoryCount
               || historyCount === active?.compactionHistoryCount) {
-            hashes.set(historyCount, hash.copy().digest("hex").slice(0, 24));
+            rememberBoundary();
           }
           if (sequence < prefixSequence) {
             if (titleRemaining > 0 && isRealUserMessage(message)) {
@@ -2283,7 +2286,7 @@ export class SqliteConversationStore implements ConversationRepository {
         baseHash = hash.copy();
         prefixHistoryCount = historyCount;
       }
-      hashes.set(historyCount, hash.copy().digest("hex").slice(0, 24));
+      rememberBoundary();
       const window = {
         handle, conversationId: id, path: this.path, prefixSequence, prefixHistoryCount,
         prefixHash: baseHash.copy().digest("hex").slice(0, 24),
@@ -2291,7 +2294,8 @@ export class SqliteConversationStore implements ConversationRepository {
           SELECT COALESCE(SUM(content_bytes), 0) AS bytes FROM messages WHERE conversation_id=? AND sequence<?
         `).get(id, prefixSequence)!.bytes,
       };
-      adoptArchiveWindow(messages, window, [...hashes]);
+      const boundaries = [...hashes];
+      adoptArchiveWindow(messages, window, boundaries);
       const valid = active == null || isValidActiveContextCached(active, messages);
       if (active && !valid && !normalize && !full) {
         // Raw fragments are trusted only after the checkpoint hashes validate.
@@ -2303,7 +2307,7 @@ export class SqliteConversationStore implements ConversationRepository {
       const conversation = { ...conversationOf(row, messages, active), ...(valid ? {} : { lastContextTokens: null }) };
       return {
         result: {
-          conversation, generation: row.storage_generation, hashes: [...hashes], archivedTitleContext,
+          conversation, generation: row.storage_generation, hashes: boundaries, archivedTitleContext,
           validatedActiveContext: active != null && valid,
           readRevision: this.runtimeCacheToken(id)!,
           window,
@@ -2313,7 +2317,7 @@ export class SqliteConversationStore implements ConversationRepository {
         },
         baseHash,
         tailHash: hash,
-        prefixHashes: [...hashes].filter(([count]) => count <= prefixHistoryCount),
+        prefixHashes: boundaries.filter(([count]) => count <= prefixHistoryCount),
       };
     } finally {
       if (snapshotOpen) this.db.exec("ROLLBACK"); // release on success, failure or cancellation
