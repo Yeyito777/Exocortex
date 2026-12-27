@@ -589,6 +589,31 @@ describe("a connection that stops moving without dropping", () => {
     expect(link.state).toBe("connected");
   });
 
+  test("a large incoming frame split inside UTF-8 preserves the other lines in the final chunk", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_open"] });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const messages: string[] = [];
+    const opening = link.openWebSocket({ provider: "openai", target: "/backend-api/codex/responses", headers: {} }, {
+      onMessage: text => messages.push(text), onClose() {},
+    });
+    await link.status("openai");
+    const remote = ssh.spawned[0]!;
+    const streamId = remote.commands.find(c => c.type === "provider_proxy_open")!.streamId;
+    const text = "a".repeat(256_000) + "😀";
+    const frame = Buffer.from(JSON.stringify({ type: "provider_proxy_data", streamId, text }));
+    const stdout = remote.process.stdout as PassThrough;
+    stdout.write(JSON.stringify({ type: "provider_proxy_response", streamId, status: 101 }) + "\n");
+    const split = frame.indexOf("😀") + 2;
+    for (let i = 0; i < split; i += 4096) stdout.write(frame.subarray(i, Math.min(i + 4096, split)));
+    const tail = ["", "", JSON.stringify({ type: "provider_proxy_data", streamId, text: "end" }),
+      JSON.stringify({ type: "provider_proxy_end", streamId }), ""].join("\n");
+    stdout.write(Buffer.concat([frame.subarray(split), Buffer.from(tail)]));
+    expect((await opening).status).toBe(101);
+    expect(messages).toEqual([text, "end"]);
+    expect(link.activeStreams).toBe(0);
+  });
+
   test("large messages go out in slices and arrive whole, multi-byte characters included", async () => {
     const calls: UpstreamCall[] = [];
     const ssh = fakeSsh({ deps: { auth: stubAuth(), fetch: (async (url: string, init: UpstreamCall["init"]) => {

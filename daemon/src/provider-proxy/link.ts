@@ -22,6 +22,7 @@
  */
 
 import { job } from "../freeze-monitor";
+import { LineSplitter } from "../line-splitter";
 import { randomUUID } from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
 import { appendSshStderr, spawnSshProxy, sshStderrSuffix, type SpawnSshProcess, type SshProcess } from "@exocortex/shared/ssh-transport";
@@ -177,7 +178,7 @@ export class ProviderProxyLink {
 
   private process: SshProcess | null = null;
   private generation = 0;
-  private stdoutBuffer = "";
+  private stdoutLines = new LineSplitter();
   private decoder = new StringDecoder("utf8");
   private closed = false;
   private outdated = false;
@@ -604,7 +605,7 @@ export class ProviderProxyLink {
     const generation = ++this.generation;
     this.state = "connecting";
     this.message = undefined;
-    this.stdoutBuffer = "";
+    this.stdoutLines = new LineSplitter();
     this.decoder = new StringDecoder("utf8");
     this.outbox = [];
     this.writing = false;
@@ -742,22 +743,21 @@ export class ProviderProxyLink {
   private onStdout(generation: number, chunk: Buffer | string): void {
     if (generation !== this.generation) return;
     this.bytesReceived += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length;
-    this.stdoutBuffer += typeof chunk === "string" ? chunk : this.decoder.write(chunk);
-    let newline: number;
-    while ((newline = this.stdoutBuffer.indexOf("\n")) !== -1) {
-      const line = this.stdoutBuffer.slice(0, newline).trim();
-      this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
-      if (!line) continue;
+    const text = typeof chunk === "string" ? chunk : this.decoder.write(chunk);
+    this.stdoutLines.push(text, raw => {
+      // Dispatch can tear down this connection partway through a chunk.
+      if (generation !== this.generation) return;
+      const line = raw.trim();
+      if (!line) return;
       let event: { type?: unknown } & Record<string, unknown>;
       try {
         event = JSON.parse(line);
       } catch {
         log("warn", `provider-proxy: ignoring non-protocol output from ${this.alias}: ${line.slice(0, 200)}`);
-        continue;
+        return;
       }
       this.dispatch(event);
-      if (generation !== this.generation) return;
-    }
+    });
   }
 
   private dispatch(event: { type?: unknown } & Record<string, unknown>): void {
