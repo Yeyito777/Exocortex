@@ -770,6 +770,74 @@ test.each(["reparent", "withdraw"])("%s while a parent is storing its queued not
   expect(convStore.getQueuedMessages(manager)).toEqual([]);
 });
 
+test.each(["edit", "pullback", "refused edit", "refused pullback"])(
+  "a queued prompt starts writing between lookup and %s", async mode => {
+    const { id } = await opened();
+    const refused = mode.startsWith("refused");
+    const edit = mode.endsWith("edit");
+    const queueId = crypto.randomUUID();
+    await convStore.pushQueuedMessage(id, "original", "next-turn", undefined, null, undefined, queueId);
+    await convStore.allStored();
+    const allow = refused ? refuseMessages(path, "original") : undefined;
+    const target = { subscriptions: new Set([id]) } as ConnectedClient;
+    const replies: Json[] = [];
+    const sendTo = server.sendTo.bind(server);
+    const send = spyOn(server, "sendTo").mockImplementation((client, event, measureBytes) => {
+      if (client !== target) return sendTo(client, event, measureBytes);
+      replies.push(event);
+      return 0;
+    });
+    let change: Promise<void> | undefined;
+    // The admission reads the reply target, then yields. Start the command
+    // then, so the prompt enters the writer as the command's lookup resumes.
+    const get = convStore.getQueuedMessageById;
+    const read = spyOn(convStore, "getQueuedMessageById").mockImplementationOnce(key => {
+      queueMicrotask(() => {
+        change = handle(target, edit
+          ? { type: "update_queued_message", reqId: "change", queueId, text: "correction", timing: "next-turn" }
+          : { type: "unqueue_message", reqId: "change", queueId, requirePresent: true });
+      });
+      return get(key);
+    });
+    try {
+      const turn = orchestrator.orchestrateSendMessage(server, null, undefined, id, "original", ++clock, callbacks, undefined, { queueEntryId: queueId });
+      if (refused) await expect(turn).rejects.toThrow("Could not save the message");
+      else expect((await turn).ok).toBe(true);
+      await change;
+      expect(replies.find(event => event.reqId === "change")?.type).toBe(refused ? "ack" : "error");
+      expect(stored(id).filter(text => text === "original")).toHaveLength(refused ? 0 : 1);
+      expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(refused && edit ? ["correction"] : []);
+    } finally {
+      read.mockRestore();
+      send.mockRestore();
+      allow?.();
+      convStore.clearQueuedMessages(id);
+    }
+  });
+
+test("input joining an ordinary queued successor holds its entry only through the prompt save", async () => {
+  const { id } = await opened();
+  const first = await convStore.pushQueuedMessage(id, "first queued", "message-end");
+  const second = await convStore.pushQueuedMessage(id, "next queued", "next-turn");
+  const captured: string[] = [];
+  const append = convStore.appendMessages;
+  const record = spyOn(convStore, "appendMessages").mockImplementation((chat, messages, options) => {
+    for (const message of messages) {
+      const key = message.metadata?.queueEntryId;
+      if (key && convStore.storingTakenMessage(key)) captured.push(key);
+    }
+    return append(chat, messages, options);
+  });
+  try {
+    expect((await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, callbacks)).ok).toBe(true);
+    expect(captured).toEqual([first.id, second.id]);
+    expect(convStore.storingTakenMessage(first.id)).toBeUndefined();
+    expect(convStore.storingTakenMessage(second.id)).toBeUndefined();
+    expect(requests).toHaveLength(2);
+    expect(requests[1].slice(-2)).toEqual(["first queued", "next queued"]);
+  } finally { record.mockRestore(); }
+});
+
 test.each(["edit", "pullback", "legacy", "confirmed edit", "confirmed pullback"])(
   "a pending provider offer cannot silently discard a queue change (%s)", async action => {
     const { id, client } = await opened();

@@ -50,7 +50,7 @@ const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
 interface QueueEdit { before: QueuedMessage; after: QueuedMessage; stored?: Promise<void> }
 const editing = new Map<string, QueueEdit>();
-/** A provider has already consumed the entry, even if preparing its prompt hasn't started a save yet. */
+/** A provider has consumed the entry or the daemon is writing its prompt. */
 const taken = new Map<string, Promise<void>>();
 /** Outstanding provider sends, before the provider tells us what it took. */
 const offersByConversation = new Map<string, QueuedInputOffers>();
@@ -180,18 +180,24 @@ async function withdraw(id: string, convId: string, error: unknown): Promise<voi
   throw error;
 }
 
-/** For provider receipts only. A normal drain can still honor an edit or withdrawal until it starts writing. */
-export async function storeTakenMessages<T>(inputs: readonly { id: string }[] | undefined, store: () => Promise<T>): Promise<T> {
-  if (!inputs?.length) return store();
+/** From the last editable instant until the prompt is stored or refused. */
+export function holdQueuedInputs(inputs: readonly { id: string }[]): Disposable {
   const settled = Promise.withResolvers<void>();
   // A repeated receipt for the same entry must not release the first one's gate.
   for (const { id } of inputs) if (!taken.has(id)) taken.set(id, settled.promise);
-  try {
-    return await store();
-  } finally {
-    for (const { id } of inputs) if (taken.get(id) === settled.promise) taken.delete(id);
-    settled.resolve();
-  }
+  return {
+    [Symbol.dispose]() {
+      for (const { id } of inputs) if (taken.get(id) === settled.promise) taken.delete(id);
+      settled.resolve();
+    },
+  };
+}
+
+/** A provider receipt closes the edit window before preparation, an ordinary drain only at the save. */
+export async function storeTakenMessages<T>(inputs: readonly { id: string }[] | undefined, store: () => Promise<T>): Promise<T> {
+  if (!inputs?.length) return store();
+  using receipt = holdQueuedInputs(inputs);
+  return await store();
 }
 
 export function storingTakenMessage(id: string): Promise<void> | undefined { return taken.get(id); }
@@ -231,10 +237,11 @@ export function observeQueuedMessages(observer: () => void, convId?: string, off
 
 /** Refuse stale edits, including a late cancellation after Stop or another turn. */
 export function tryChangeQueuedInput(id: string, change: () => boolean): boolean | Promise<boolean> {
-  const prior = queuedMessageEdit(id);
+  // A prompt can start writing as the command resumes from its entry lookup.
+  const prior = queuedMessageEdit(id) ?? taken.get(id);
   if (prior) return prior.catch(() => {}).then(() => tryChangeQueuedInput(id, change));
   const entry = messages.find(candidate => candidate.id === id);
-  if (!entry || taken.has(id)) return false;
+  if (!entry) return false;
   const offers = offersByConversation.get(entry.convId);
   if (!offers?.has(id)) return change();
   return offers.withdraw?.(id, () =>

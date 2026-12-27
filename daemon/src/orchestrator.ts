@@ -866,6 +866,7 @@ async function orchestrateAdmittedAssistantTurn(
 
   conv.updatedAt = Date.now();
   if (acceptedUserMessage) {
+    using writing = options.queueEntryId ? convStore.holdQueuedInputs([{ id: options.queueEntryId }]) : null;
     if (!convStore.appendMessages(convId, [acceptedUserMessage], { updatedAt: conv.updatedAt })) {
       throw new Error(`Conversation ${convId} disappeared before its user turn could be committed`);
     }
@@ -2238,6 +2239,7 @@ async function orchestrateAdmittedAssistantTurn(
         convStore.queuedMessageEdit(qm.id) || !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
         return [];
       }
+      using writing = taken ? null : convStore.holdQueuedInputs(drained);
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);
       persistCompletedTurnPrefix(injectedStored);
       try { await convStore.saved(convId); }
