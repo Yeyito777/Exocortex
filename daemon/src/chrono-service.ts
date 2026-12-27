@@ -14,6 +14,7 @@ import { dataDir } from "@exocortex/shared/paths";
 import { agentWorkingDirectory } from "@exocortex/shared/config";
 import {
   LONG_CHRONO_SLEEP_THRESHOLD_MS,
+  chronoWeekday,
   validChronoIsoDate,
   type CalendarRecurrence,
   type ChronoRecurrence,
@@ -41,9 +42,6 @@ const STATE_VERSION = 1;
 const MAX_TIMER_MS = 2_000_000_000;
 const MAX_COMMAND_OUTPUT_IN_WAKE = 8_000;
 const DEFERRED_SLEEP_ACTIVE_RETRY_MS = 30_000;
-const WEEKDAY_INDEX: Record<string, number> = {
-  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
-};
 
 export type ChronoMode = "wait" | "sleep" | "wake";
 
@@ -652,6 +650,7 @@ function parseAt(at: string | undefined, afterSeconds: number | undefined, now: 
 
 function recurrenceFromInput(repeat: RepeatInput | undefined, firstAt: number, timezoneInput?: string): { value?: ChronoRecurrence; error?: string } {
   if (!repeat) return {};
+  if (repeat.weekdays?.length && repeat.unit !== "week") return { error: "repeat.weekdays requires repeat.unit to be week." };
   const interval = repeat.interval ?? 1;
   if (!Number.isInteger(interval) || interval < 1 || interval > 10_000) return { error: "repeat.interval must be an integer from 1 to 10000." };
   if (repeat.unit === "minute" || repeat.unit === "hour") {
@@ -668,10 +667,9 @@ function recurrenceFromInput(repeat: RepeatInput | undefined, firstAt: number, t
   const local = zonedParts(firstAt, timezone);
   let weekdays: number[] | undefined;
   if (repeat.unit === "week") {
-    const requested = repeat.weekdays?.length ? repeat.weekdays : [Object.keys(WEEKDAY_INDEX)[new Date(Date.UTC(local.year, local.month - 1, local.day)).getUTCDay()]];
-    weekdays = [];
-    for (const day of requested) {
-      const index = WEEKDAY_INDEX[day.toLowerCase().slice(0, 3)];
+    weekdays = repeat.weekdays?.length ? [] : [new Date(Date.UTC(local.year, local.month - 1, local.day)).getUTCDay()];
+    for (const day of repeat.weekdays ?? []) {
+      const index = chronoWeekday(day);
       if (index === undefined) return { error: `Invalid weekday: ${day}` };
       if (!weekdays.includes(index)) weekdays.push(index);
     }

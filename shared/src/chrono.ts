@@ -10,6 +10,17 @@ export function validChronoIsoDate(value: string): boolean {
   return Number.isFinite(midnight) && new Date(midnight).toISOString().startsWith(date);
 }
 
+const WEEKDAY_NAMES: Record<string, number> = {
+  sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3,
+  thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6,
+};
+
+/** Exact weekday or abbreviation, Sunday = 0. Never truncate a range or list to its first day. */
+export function chronoWeekday(name: string): number | undefined {
+  const key = name.toLowerCase();
+  return Object.hasOwn(WEEKDAY_NAMES, key) ? WEEKDAY_NAMES[key] : undefined;
+}
+
 /** A fixed-period Chrono repeat (minutes or hours). */
 export interface IntervalRecurrence {
   kind: "interval";

@@ -3,7 +3,7 @@
  * in this TUI's local timezone, which day/week/month repeats keep.
  */
 
-import { chronoShortId, validChronoIsoDate, type ChronoRecurrence } from "@exocortex/shared/chrono";
+import { chronoShortId, chronoWeekday, validChronoIsoDate, type ChronoRecurrence } from "@exocortex/shared/chrono";
 import { parseDurationMs } from "@exocortex/shared/duration";
 import { formatGoalDuration } from "@exocortex/shared/goals";
 import type { ChronoRepeat, ChronoResultEvent, ChronoScheduleSummary } from "./protocol";
@@ -23,10 +23,6 @@ export type ChronoRequest =
 
 type Weekday = NonNullable<ChronoRepeat["weekdays"]>[number];
 const WEEKDAYS: readonly Weekday[] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
-const WEEKDAY_NAMES: Record<string, number> = {
-  sun: 0, sunday: 0, mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3,
-  thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6,
-};
 const DAY_MS = 86_400_000;
 
 interface Token { lower: string; end: number }
@@ -94,7 +90,8 @@ function readDay(tokens: Token[], i: number): { day: Day; next: number } | null 
   const token = tokens[i]?.lower;
   if (!token) return null;
   if (token === "today" || token === "tomorrow") return { day: { kind: token }, next: i + 1 };
-  if (token in WEEKDAY_NAMES) return { day: { kind: "weekday", weekday: WEEKDAY_NAMES[token] }, next: i + 1 };
+  const weekday = chronoWeekday(token);
+  if (weekday !== undefined) return { day: { kind: "weekday", weekday }, next: i + 1 };
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(token);
   if (!match) return null;
   const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
@@ -173,9 +170,9 @@ function readPeriod(tokens: Token[], i: number): { period: Period; next: number 
   const weekdays = new Set<number>();
   let afterDays = i;
   for (; afterDays < tokens.length; afterDays++) {
-    const days = tokens[afterDays].lower.split(",").filter(Boolean);
-    if (!days.length || !days.every(day => day in WEEKDAY_NAMES)) break;
-    for (const day of days) weekdays.add(WEEKDAY_NAMES[day]);
+    const days = tokens[afterDays].lower.split(",").filter(Boolean).map(chronoWeekday);
+    if (!days.length || !days.every(day => day !== undefined)) break;
+    for (const day of days) weekdays.add(day);
   }
   if (weekdays.size) return { period: { kind: "weekdays", weekdays: [...weekdays] }, next: afterDays };
   let next = i;

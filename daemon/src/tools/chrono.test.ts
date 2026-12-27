@@ -646,14 +646,28 @@ describe("Chrono tool", () => {
     expect(listChronoSchedules("parent")).toEqual([]);
   });
 
+  test("weekday constraints cannot silently become daily, hourly or Monday-only commands", async () => {
+    const wake = { after_seconds: 60, command: "true" };
+    const result = await chrono.execute({ action: "wake", wakes: [
+      wake,
+      { ...wake, repeat: { unit: "day", weekdays: ["mon", "fri"] } },
+      { ...wake, repeat: { unit: "hour", weekdays: ["wed"] } },
+      { ...wake, repeat: { unit: "week", weekdays: ["mon-fri"] } },
+      { ...wake, repeat: { unit: "week", weekdays: ["mon,thu"] } },
+    ] }, { conversationId: "parent" });
+    expect(result.isError).toBe(true);
+    for (const index of [1, 2, 3, 4]) expect(result.output).toContain(`wakes[${index}]`);
+    expect(listChronoSchedules("parent")).toEqual([]);
+  });
+
   test("creation and list report the configured interval and weekdays", async () => {
     const context = { conversationId: "parent" };
     const created = await chrono.execute({
       action: "wake", after_seconds: 60, message: "standup", timezone: "UTC",
-      repeat: { unit: "week", interval: 2, weekdays: ["mon", "wed"] },
+      repeat: { unit: "week", interval: 2, weekdays: ["mon", "Wednesday", "Thurs"] },
     }, context);
     const listed = await chrono.execute({ action: "list" }, context);
-    for (const result of [created, listed]) expect(result.output).toContain("every 2 weeks on Mon, Wed in UTC");
+    for (const result of [created, listed]) expect(result.output).toContain("every 2 weeks on Mon, Wed, Thu in UTC");
   });
 
   test("an invalid wake in a batch schedules nothing and names every bad index", async () => {

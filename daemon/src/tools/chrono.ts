@@ -537,7 +537,7 @@ const WAKE_PROPERTIES = {
     properties: {
       unit: { type: "string", enum: ["minute", "hour", "day", "week", "month"] },
       interval: { type: "integer", minimum: 1, maximum: 10000 },
-      weekdays: { type: "array", items: { type: "string", enum: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] } },
+      weekdays: { type: "array", description: "Only for weekly repeats.", items: { type: "string", enum: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] } },
     },
     required: ["unit"],
     additionalProperties: false,
