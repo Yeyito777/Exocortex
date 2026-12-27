@@ -7,6 +7,7 @@
  * and visual selection extraction.
  */
 
+import { copyRefs } from "./chatrefs";
 import type { KeyEvent } from "./input";
 import type { Action } from "./keybinds";
 import type { RenderState } from "./state";
@@ -550,7 +551,7 @@ function extractHistoryCharwiseSelection(
     const sliceEnd = r === end.row
       ? nextGraphemeEnd(plain, end.col)
       : nextGraphemeEnd(plain, lineEnd);
-    const text = copyLineSlice(surface, r, sliceStart, sliceEnd);
+    const text = copyLineSlice(surface, r, sliceStart, sliceEnd, r === start.row);
     if (text == null) continue;
 
     if (r === start.row || !wrapCont[r] || result.length === 0) {
@@ -646,7 +647,7 @@ export function joinLogicalLines(
 ): string {
   const parts: string[] = [];
   for (let r = startRow; r <= endRow; r++) {
-    const text = wholeCopyLine(lines, copyLines, r);
+    const text = wholeCopyLine(lines, copyLines, r, r === startRow);
     if (text == null) continue;
     if (r === startRow || !wrapCont[r] || parts.length === 0) {
       parts.push(text);
@@ -662,10 +663,12 @@ function wholeCopyLine(
   lines: string[],
   copyLines: RenderState["historyCopyLines"],
   row: number,
+  firstRow: boolean,
 ): string | null {
   const projection = copyLines?.[row] ?? null;
   if (projection?.skip) return null;
   if (projection?.source !== undefined) return projection.source;
+  if (projection?.refs) return copyRefs(projection.text, projection.refs, 0, projection.text.length, firstRow);
   if (projection) return projection.text;
   return stripAnsi(lines[row] ?? "").trim();
 }
@@ -675,6 +678,7 @@ function copyLineSlice(
   row: number,
   startCol: number,
   endCol: number,
+  firstRow = true,
 ): string | null {
   const projection = surface.copyLines?.[row] ?? null;
   if (projection?.skip) return null;
@@ -682,6 +686,7 @@ function copyLineSlice(
   if (projection) {
     const start = Math.max(0, Math.min(projection.text.length, startCol - projection.displayStart));
     const end = Math.max(0, Math.min(projection.text.length, endCol - projection.displayStart));
+    if (projection.refs) return copyRefs(projection.text, projection.refs, start, end, firstRow);
     return projection.text.slice(start, end);
   }
 

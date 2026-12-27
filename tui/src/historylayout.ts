@@ -3,6 +3,7 @@
  * changed, and laid out from the newest up when a view starts at the bottom.
  */
 
+import { titlesCurrent } from "./chatrefs";
 import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
 import { hasReadyConversationScrollRestore, latestAssistantFinalTextRows } from "./conversationscroll";
 import { SIDEBAR_WIDTH } from "./sidebar";
@@ -107,7 +108,8 @@ function canReuseHistoryRender(
     && cached.themeName === theme.name
     && cached.terminalRows === state.rows
     && cached.imageGeneration === inlineImageGeneration()
-    && cached.mathImageGeneration === mathImageGeneration();
+    && cached.mathImageGeneration === mathImageGeneration()
+    && titlesCurrent(state.sidebar, cached.result.referencedTitles);
 }
 
 function shouldForceFullHistoryRender(state: RenderState): boolean {

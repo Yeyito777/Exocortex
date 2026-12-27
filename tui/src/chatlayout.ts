@@ -5,6 +5,7 @@
  * resize handling, and tests all agree on the same geometry.
  */
 
+import { projectPrompt } from "./chatrefs";
 import { getBtwPanelPreferredHeight } from "./btw/panel";
 import { getInputLines, PROMPT_PREFIX_WIDTH, type InputLinesResult } from "./promptline";
 import { renderStatusLine, type StatusLineResult } from "./statusline";
@@ -16,6 +17,7 @@ const NON_PROMPT_ROWS = 6;
 const MESSAGE_AREA_START_ROW = 3;
 
 export interface BottomLayoutMetrics {
+  displayPrompt: ReturnType<typeof projectPrompt>;
   renderedPrompt: { buffer: string; cursorPos: number };
   maxInputWidth: number;
   input: InputLinesResult;
@@ -39,9 +41,10 @@ export function computeBottomLayout(state: RenderState, chatW: number, rows: num
     state.cursorPos,
     [...state.voicePromptJobs, ...(state.voicePrompt ? [state.voicePrompt] : [])],
   );
+  const displayPrompt = projectPrompt(state, renderedPrompt.buffer, renderedPrompt.cursorPos);
   const input = getInputLines(
-    renderedPrompt.buffer,
-    renderedPrompt.cursorPos,
+    displayPrompt.text,
+    displayPrompt.cursor,
     maxInputWidth,
     maxInputRows,
     state.promptScrollOffset,
@@ -72,7 +75,7 @@ export function computeBottomLayout(state: RenderState, chatW: number, rows: num
   const messageAreaHeight = Math.max(0, availableRows - btwHeight);
 
   return {
-    renderedPrompt,
+    renderedPrompt, displayPrompt,
     maxInputWidth,
     input,
     inputRowCount,

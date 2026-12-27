@@ -1,3 +1,4 @@
+import type { ChatTitles } from "../chatrefs";
 import { theme } from "../theme";
 import { formatMarkdownChunks, stripMarkdown, termWidth, sliceByWidth, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent } from "./codeblocks";
@@ -21,6 +22,7 @@ export interface MarkdownWrapResult {
 }
 
 export interface MarkdownWrapOptions {
+  titles?: ChatTitles;
   /** A complete blank line outside a fence ends all paragraph-level formatting. */
   onStablePrefix?: (offset: number, rows: number) => void;
   /**
@@ -185,7 +187,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       const tableLinks: LinkSpan[][] = [];
       const rendered = renderTableBlock(tableLines, width, bgRestore, tableLinks);
       if (!rendered) {
-        wrapParagraphBlock(tableLines, width, result, cont, join, copy, bgRestore, links);
+        wrapParagraphBlock(tableLines, width, result, cont, join, copy, bgRestore, links, options.titles);
         continue;
       }
       for (let row = 0; row < rendered.length; row++) links[result.length + row] = tableLinks[row] ?? [];
@@ -221,11 +223,11 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     }
 
     if (paragraphLines.length > 0) {
-      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links);
+      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles);
       continue;
     }
 
-    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links);
+    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links, options.titles);
     i++;
     // The final empty split item can still grow into a nonempty line.
     if (i < inputLines.length && !sawMathFence) {
@@ -376,6 +378,7 @@ function wrapParagraphBlock(
   copy: Array<WrapCopyLine | null>,
   bgRestore?: string,
   links: LinkSpan[][] = [],
+  titles?: ChatTitles,
 ): void {
   const math = bgRestore != null ? renderInlineMathLines(paragraphs) : null;
   const shapedParagraphs = math?.lines ?? paragraphs;
@@ -388,8 +391,8 @@ function wrapParagraphBlock(
   const rowParagraph: number[] = [];
   const rowOpens: boolean[] = [];
 
-  if (bgRestore != null && sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph))) {
-    const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), widths, bgRestore);
+  if (bgRestore != null && (titles || sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph)))) {
+    const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), widths, bgRestore, titles);
     for (let row = 0; row < wrapped.lines.length; row++) links[result.length + row] = wrapped.links[row];
     let paragraph = -1;
     for (const continued of wrapped.cont) {
@@ -400,7 +403,14 @@ function wrapParagraphBlock(
     result.push(...wrapped.lines);
     cont.push(...wrapped.cont);
     join.push(...wrapped.join);
-    copy.push(...wrapped.lines.map(() => null));
+    for (let row = 0; row < wrapped.lines.length; row++) {
+      const source = math?.sources[rowParagraph[row]!];
+      const projection = wrapped.copy[row];
+      copy.push(source == null ? projection : {
+        text: stripAnsi(wrapped.lines[row]!), displayStart: 0, ...projection,
+        source: rowOpens[row] ? source : null,
+      });
+    }
   } else {
     const rawLines: string[] = [];
     const parseJoin: string[] = [];
@@ -446,11 +456,23 @@ function wrapParagraphBlock(
     const text = copy[at]?.text ?? stripAnsi(body).replace(/ /g, " ");
     result[at] = (rowOpens[row] ? shape.first : shape.rest)
       + (shape.heading ? theme.bold + body.split(theme.boldOff).join("") + theme.boldOff : body);
+    // Link spans are relative to the rendered row, including its list or quote prefix.
+    for (const link of links[at] ?? []) {
+      link.start += shape.width;
+      link.end += shape.width;
+    }
     // Copies leave the bar and the hanging indent out; an item's first row keeps its marker.
     const keepsMarker = rowOpens[row] && shape.marker !== "";
     const projected = keepsMarker ? shape.marker + text : text;
     const displayStart = keepsMarker ? shape.width - termWidth(shape.marker) : shape.width;
-    copy[at] = { ...(copy[at] ?? {}), text: projected, displayStart };
+    const projection = copy[at];
+    if (keepsMarker && projection?.refs) {
+      for (const ref of projection.refs) {
+        ref.start += shape.marker.length;
+        ref.end += shape.marker.length;
+      }
+    }
+    copy[at] = { ...projection, text: projected, displayStart };
   }
 }
 

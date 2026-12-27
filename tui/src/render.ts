@@ -11,6 +11,7 @@
  * functions can use them between render passes.
  */
 
+import { chatOffset, type ChatProjection } from "./chatrefs";
 import { chatViewActive, isActiveConversationLoading, sidebarChatView, type RenderState } from "./state";
 import type { PromptImage } from "./imagepaste";
 import type { UserMessageAutomation } from "./messages";
@@ -1349,6 +1350,7 @@ function renderInputArea(
   isNewLine: boolean[],
   lineStarts: number[],
   promptFocused: boolean,
+  display: ChatProjection,
 ): void {
   const { chatCol, bgLine } = ctx;
   const promptInVisual = promptFocused
@@ -1375,8 +1377,8 @@ function renderInputArea(
       // Apply selection highlight to prompt input line (works on ANSI-colored text)
       const selStart = Math.min(state.vim.visualAnchor, state.cursorPos);
       const selEnd = Math.max(state.vim.visualAnchor, state.cursorPos);
-      lineContent = highlightPromptLine(lineContent, lineStarts[i], selStart, selEnd,
-        state.inputBuffer, state.vim.mode === "visual-line");
+      lineContent = highlightPromptLine(lineContent, lineStarts[i], chatOffset(display.refs, selStart),
+        chatOffset(display.refs, selEnd + 1) - 1, display.text, state.vim.mode === "visual-line");
     }
 
     emitSidebarCol(ctx, row);
@@ -1554,7 +1556,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // ── Input line wrapping + bottom layout ─────────────────────────
   const bottomLayout = computeBottomLayout(state, chatW, rows);
   const {
-    renderedPrompt,
+    renderedPrompt, displayPrompt,
     input,
     inputRowCount,
     status,
@@ -1575,17 +1577,18 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   // decoration, so slash macros typed after a pending transcription still look
   // and behave like normal prompt text.
   const voicePrompts = [...state.voicePromptJobs, ...(state.voicePrompt ? [state.voicePrompt] : [])];
-  const coloredInputLines = voicePrompts.length > 0
+  const { refs } = displayPrompt;
+  const coloredInputLines = voicePrompts.length > 0 || refs.length > 0
     ? (() => {
       const commandRanges = getPromptHighlightRanges(state, renderedPrompt.buffer)
         .map(range => ({ ...range, color: range.color ?? theme.command }));
       const voiceRanges = getVoicePromptRanges(state.inputBuffer, voicePrompts)
         .map(range => ({ ...range, color: theme.accent }));
-      return inputLines.map((line, idx) => colorPlainPromptDecorations(
-        line,
-        lineStarts[idx],
-        [...commandRanges, ...voiceRanges],
-      ));
+      const ranges = [...commandRanges, ...voiceRanges].map(range => ({
+        start: chatOffset(refs, range.start), end: chatOffset(refs, range.end), color: range.color,
+      }));
+      for (const ref of refs) ranges.push({ start: ref.start, end: ref.end, color: theme.accent });
+      return inputLines.map((line, idx) => colorPlainPromptDecorations(line, lineStarts[idx], ranges));
     })()
     : highlightPromptInput(state, inputLines, state.inputBuffer, lineStarts);
 
@@ -1870,7 +1873,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   renderInputArea(
     ctx, state, inputRowCount, firstInputRow,
     coloredInputLines, isNewLine, lineStarts,
-    promptFocused,
+    promptFocused, displayPrompt,
   );
 
   // ── Separator below input ─────────────────────────────────────

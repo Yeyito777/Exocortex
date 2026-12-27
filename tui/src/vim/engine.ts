@@ -444,7 +444,7 @@ function applyOperatorToRange(
     }
     case "yank": {
       const text = buffer.slice(start, end);
-      return { type: "yank", text };
+      return { type: "yank", text, start };
     }
     default:
       return { type: "noop" };

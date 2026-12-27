@@ -11,6 +11,8 @@
  * to the right handler based on panel focus.
  */
 
+import { promptChatRange } from "./chatrefs";
+import { resetPending } from "./vim/types";
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
 import { focusHistory, focusPrompt, noteUnreadMarked, sidebarChatView } from "./state";
@@ -104,6 +106,19 @@ export function processVimKey(
     if (htResult) return htResult;
   }
 
+  // An inner-word selection covers the whole reference.
+  if (context === "prompt" && state.vim.pendingTextObjectModifier === "i"
+      && key.type === "char" && (key.char === "w" || key.char === "W")
+      && prevMode === "visual") {
+    const range = promptChatRange(state, state.cursorPos, state.cursorPos + 1);
+    if (range) {
+      resetPending(state.vim);
+      state.vim.visualAnchor = range.start;
+      state.cursorPos = range.end - 1;
+      return { type: "handled" };
+    }
+  }
+
   const result = processKey(key, state.vim, context, state.inputBuffer, state.cursorPos);
 
   switch (result.type) {
@@ -157,9 +172,12 @@ export function processVimKey(
       }
       return { type: "handled" };
 
-    case "yank":
-      copyToClipboard(result.text, result.linewise);
+    case "yank": {
+      const range = context === "prompt" && result.start !== undefined
+        ? promptChatRange(state, result.start, result.start + result.text.length) : undefined;
+      copyToClipboard(range ? state.inputBuffer.slice(range.start, range.end) : result.text, result.linewise);
       return { type: "handled" };
+    }
 
     case "paste":
       handlePaste(result.position, result.count, state, onAsyncUiMutation);

@@ -82,6 +82,14 @@ selects another daemon without moving client-side UI operations to that host.
   the sidebar and in the Tasks, Subscriptions and Scratchpad card headers
   (`3D`, `2✗`, `2✓`).
 
+## Conversation references
+
+Paste a conversation ID into the prompt to see its title in accent-coloured
+brackets, like `⟦Mac setup⟧`. Chat messages use the same display. Moving inside
+the ID in the prompt reveals the original text for editing. Sending a message
+or yanking a reference with `yiw` uses the ID, even when two chats share a
+title. IDs without a known title stay visible.
+
 ## Keyboard reference
 
 The implementation in [keybinds.ts](../tui/src/keybinds.ts) and

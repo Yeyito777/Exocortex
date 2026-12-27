@@ -1,3 +1,4 @@
+import { paintRefs, projectChats, type ChatRef, type ChatTitles } from "../chatrefs";
 import { hexToAnsiBg, theme } from "../theme";
 import { inlineLinkAt, type LinkSpan } from "../links";
 
@@ -27,6 +28,7 @@ interface InlineStyle {
 }
 
 interface StyledToken {
+  refs?: ChatRef[];
   text: string;
   chunk: number;
   style: InlineStyle;
@@ -208,7 +210,7 @@ function renderStyledTokens(tokens: StyledToken[], bgRestore: string): string {
 
   for (const token of tokens) {
     setStyle(token.style);
-    text += token.text;
+    text += token.refs ? paintRefs(token.text, token.refs) : token.text;
   }
   setStyle(PLAIN_STYLE);
   return text;
@@ -248,7 +250,7 @@ export function formatMarkdownChunks(chunks: string[], joins: string[], bgRestor
   return formatMarkdownChunksWithLinks(chunks, joins, bgRestore).lines;
 }
 
-export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[], bgRestore: string): { lines: string[]; links: LinkSpan[][] } {
+export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[], bgRestore: string, titles?: ChatTitles) {
   const { src, owner } = buildChunkSource(chunks, joins);
   const tokens: StyledToken[] = [];
   scanStyledTokens(src, 0, src.length, owner, PLAIN_STYLE, tokens);
@@ -258,10 +260,19 @@ export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[],
     byChunk[token.chunk]?.push(token);
   }
 
-  const links = byChunk.map(chunkTokens => {
+  const refs: ChatRef[][] = [];
+  const links = byChunk.map((chunkTokens, index) => {
     const spans: LinkSpan[] = [];
     let offset = 0;
     for (const token of chunkTokens) {
+      if (titles && !token.style.link) {
+        const projected = projectChats(token.text, titles);
+        if (projected.refs.length) {
+          token.text = projected.text;
+          token.refs = projected.refs;
+          for (const ref of token.refs) (refs[index] ??= []).push({ ...ref, start: offset + ref.start, end: offset + ref.end });
+        }
+      }
       const previous = spans.at(-1);
       if (token.style.link) {
         if (previous?.target === token.style.link && previous.end === offset) previous.end += token.text.length;
@@ -271,7 +282,7 @@ export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[],
     }
     return spans;
   });
-  return { lines: byChunk.map(chunkTokens => renderStyledTokens(chunkTokens, bgRestore)), links };
+  return { lines: byChunk.map(chunkTokens => renderStyledTokens(chunkTokens, bgRestore)), links, refs };
 }
 
 // Strip markdown markers to get visible text.  Reuses the same scanner

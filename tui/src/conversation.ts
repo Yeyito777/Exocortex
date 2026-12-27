@@ -6,6 +6,7 @@
  * in blockrenderer.ts.
  */
 
+import { chatTitles, titlesCurrent, type ChatTitles } from "./chatrefs";
 import { CONTEXT_COMPACTION_FINISHED_KIND, combineMessageMetadata, exoMessageOf, isModelNotice, isOwnerPrompt, isReactionEntry, isSentMessageEntry, type MessageQuote, convDisplayName, ownerRelayedText, type Block, type ImageAttachment, type Message, type MessageMetadata, type UserMessageAutomation } from "./messages";
 import {
   fitImageBox,
@@ -710,6 +711,7 @@ const HIS_SIDE_SEGMENTS: ReadonlySet<RenderLineSegment> = new Set<RenderLineSegm
 const ASSISTANT_IMAGE_INDENT = 2;
 
 export interface BuildMessageLinesResult {
+  referencedTitles?: ChatTitles;
   lines: string[];
   messageBounds: MessageBound[];
   wrapContinuation: boolean[];
@@ -763,6 +765,7 @@ let buildRevision = 0;
  * onward is rebuilt.
  */
 interface CommittedHistoryCache {
+  referencedTitles?: ChatTitles;
   key: readonly unknown[];
   startMessageIndex: number;
   messageCount: number;
@@ -825,7 +828,7 @@ function viewKey(state: RenderState, contentWidth: number): unknown[] {
 export function keptIn(state: RenderState, view: Partial<RenderState>, availableWidth: number): (message: Message) => boolean {
   const key = viewKey({ ...state, ...view }, availableWidth - 4);
   const kept = committedHistoryCaches.get(state)?.find(entry => key.every((value, i) => value === entry.key[i]));
-  if (!kept) return () => false;
+  if (!kept || !titlesCurrent(state.sidebar, kept.referencedTitles)) return () => false;
   const { sourceRefs, sourceRefEnds } = kept;
   const at = new Map(sourceRefEnds.map((end, i) => {
     const start = i ? sourceRefEnds[i - 1]! : 0;
@@ -1052,6 +1055,19 @@ export function buildMessageLines(
    * one row; a running turn's (its newest step, a durable sleep) render in full.
    */
   const foldsCalls = !state.showTurnWork && !state.showToolOutput;
+  // Only titles actually mentioned by these messages affect the history cache.
+  let referencedTitles: Map<string, string> | undefined;
+  const titlesFor = (owner: object, text: string) => {
+    const titles = chatTitles(state.sidebar, owner, text);
+    if (!titles) return;
+    referencedTitles ??= new Map();
+    let resolved = false;
+    for (const [id, title] of titles) {
+      referencedTitles.set(id, title);
+      if (title) resolved = true;
+    }
+    return resolved ? titles : undefined;
+  };
   const renderAssistantBlock = (block: Extract<Message, { role: "assistant" }>["blocks"][number], oneRow = false): WrapResult => {
     const chrono = block.type === "tool_call" ? liveChrono.get(block.toolCallId) : undefined;
     return renderBlockCached(
@@ -1064,6 +1080,7 @@ export function buildMessageLines(
       true,
       { ...(chrono ? { progress: { ...chrono, now } } : {}), showTarget: state.showTurnWork },
       oneRow,
+      block.type === "text" ? titlesFor(block, block.text) : undefined,
     );
   };
 
@@ -1405,7 +1422,8 @@ export function buildMessageLines(
   ];
   const widthCaches = committedHistoryCaches.get(state) ?? [];
   const cached = cacheable
-    ? widthCaches.find(entry => entry.startMessageIndex === startMessageIndex && sameRefs(entry.key, cacheKey))
+    ? widthCaches.find(entry => entry.startMessageIndex === startMessageIndex && sameRefs(entry.key, cacheKey)
+      && titlesCurrent(state.sidebar, entry.referencedTitles))
     : undefined;
   const durableSleepIndex = durableSleepAssistant ? messages.lastIndexOf(durableSleepAssistant) : -1;
 
@@ -1431,6 +1449,7 @@ export function buildMessageLines(
   /** Unchanged trailing messages whose rows are appended after rebuilding the front. */
   let reusedSuffix: { cached: CommittedHistoryCache; oldStart: number } | null = null;
   if (cached) {
+    if (cached.referencedTitles) referencedTitles = new Map(cached.referencedTitles);
     const s = startMessageIndex;
     const refStart = (entry: CommittedHistoryCache, index: number) => index === entry.startMessageIndex ? 0 : entry.sourceRefEnds[index - entry.startMessageIndex - 1];
     const sameAsCached = (index: number, cachedIndex: number) => messageSourceRefsMatch(
@@ -1637,7 +1656,8 @@ export function buildMessageLines(
         : messagePlan?.kind === "notification" ? messagePlan.provenance ?? notificationProvenance(messagePlan.label, null) : null;
       // Untagged history's notifications have no automation metadata, but are not the owner's words either.
       const background = messagePlan?.kind !== "notification" && ownerWords(msg.text, msg.metadata?.automation) ? theme.userBg : theme.automatedUserBg;
-      const rendered = renderUserMessageCached(msg, text, availableWidth, msg.images, background, bubbleSide);
+      const titles = titlesFor(msg, text);
+      const rendered = renderUserMessageCached(msg, text, availableWidth, msg.images, background, bubbleSide, titles);
       const sideStart = lines.length;
       // His reply (r in the history): what it answers, right above his bubble.
       const repliesTo = msg.metadata?.replyTo;
@@ -1646,7 +1666,7 @@ export function buildMessageLines(
       pushBlock(msg, "user_content", rendered);
       const contentStart = firstRowSince(pushedFrom, "user_content");
       const contentEnd = lines.length;
-      const flow = userMessageFlowMetadataCached(msg, text, availableWidth, msg.images, background, bubbleSide);
+      const flow = userMessageFlowMetadataCached(msg, text, availableWidth, msg.images, background, bubbleSide, titles);
       if (flow && flow.starts.length === contentEnd - contentStart) {
         for (let row = 0; row < flow.starts.length; row++) {
           lineAnchors[contentStart + row].userFlowDocument = flow.document;
@@ -1744,7 +1764,7 @@ export function buildMessageLines(
       const failed = failedSendFor(state, msg);
       if (userMessageNeedsTopMargin(messages, messageIndex) && !followsBubble()) pushLine("", msg, "user_margin_top");
       const pushedFrom = lines.length;
-      pushBlock(msg, "user_content", renderUserMessageCached(msg, msg.text, availableWidth, failed?.images, theme.userBg, bubbleSide));
+      pushBlock(msg, "user_content", renderUserMessageCached(msg, msg.text, availableWidth, failed?.images, theme.userBg, bubbleSide, titlesFor(msg, msg.text)));
       const contentStart = firstRowSince(pushedFrom, "user_content");
       const contentEnd = lines.length;
       pushLine(edgeErrorLabel(`✗ not delivered: ${failed?.reason ?? "refused"}`, availableWidth, bubbleSide), msg, "automation_label");
@@ -1835,6 +1855,7 @@ export function buildMessageLines(
 
   if (cacheable) {
     const entry: CommittedHistoryCache = {
+      referencedTitles: referencedTitles && new Map(referencedTitles),
       key: cacheKey,
       startMessageIndex,
       messageCount,
@@ -1964,14 +1985,16 @@ export function buildMessageLines(
     // Render a dimmed user bubble
     const queuedText = relayed === null ? qm.text : relayBubbleText(relayed);
     const background = ownerWords(qm.text, qm.automation) ? theme.userBg : theme.automatedUserBg;
-    const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide);
+    const titles = titlesFor(qm, queuedText);
+    const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide, titles);
     const queuedPushedFrom = lines.length;
     for (let i = 0; i < qr.lines.length; i++) {
-      pushLine(delivering ? qr.lines[i] : `${theme.muted}${qr.lines[i]}${theme.reset}`, qm, "queued_content", i);
+      const line = delivering ? qr.lines[i] : `${theme.muted}${qr.lines[i]}${theme.reset}`;
+      pushAnchoredLine(line, qr.cont[i], qr.join[i], qm, "queued_content", i, 0, qr.copy?.[i]);
       if (!delivering) lineAnchors[lines.length - 1].muted = true;
     }
     const queuedContentStart = firstRowSince(queuedPushedFrom, "queued_content");
-    const flow = userMessageFlowMetadataCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide);
+    const flow = userMessageFlowMetadataCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide, titles);
     if (flow && flow.starts.length === qr.lines.length) {
       for (let row = 0; row < flow.starts.length; row++) {
         lineAnchors[queuedContentStart + row].userFlowDocument = flow.document;
@@ -1999,6 +2022,7 @@ export function buildMessageLines(
     copyLines,
     lineAnchors,
     ...(options.partial ? { partial: true, startMessageIndex } : {}),
+    ...(referencedTitles && { referencedTitles }),
     revision: ++buildRevision,
   };
 }

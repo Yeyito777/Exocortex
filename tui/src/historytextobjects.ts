@@ -23,6 +23,9 @@ export function resolveHistoryTextObject(
     }
   }
 
+  const innerWord = modifier === "i" && (key === "w" || key === "W");
+  let chatStart: HistoryCursor | undefined;
+  let onChat = false;
   let text = "";
   let cursorOffset: number | null = null;
   const rows: Array<{ row: number; col: number; offset: number; text: string }> = [];
@@ -40,6 +43,18 @@ export function resolveHistoryTextObject(
     rows.push({ row, col, offset, text: rowText });
     if (row === cursor.row) {
       cursorOffset = offset + Math.max(0, Math.min(rowText.length - 1, cursor.col - col));
+    }
+    if (innerWord && projection?.refs) {
+      for (const ref of projection.refs) {
+        if (ref.start >= 0) {
+          chatStart = { row, col: col + ref.start };
+          onChat = false;
+        }
+        if (row === cursor.row && cursor.col >= col + ref.start && cursor.col < col + ref.end) onChat = true;
+        if (chatStart && onChat && ref.end <= rowText.length) {
+          return { start: chatStart, end: { row, col: col + ref.end - 1 } };
+        }
+      }
     }
     text += rowText;
   }

@@ -4,6 +4,7 @@
  * Wrap results retain continuation metadata so history yanks can reconstruct
  * logical text without adding or losing separators at soft-wrap boundaries.
  */
+import type { ChatRef } from "./chatrefs";
 import { sliceByWidthFrom } from "./textwidth";
 import type { LinkSpan } from "./links";
 import type { KittyImageData } from "./kittyimages";
@@ -47,6 +48,8 @@ export interface WrapImageRow {
 }
 
 export interface WrapCopyLine {
+  /** Inline chat titles, relative to text. */
+  refs?: ChatRef[];
   /** Plain text represented by this visual row. */
   text: string;
   /** Column in the ANSI-stripped rendered row where `text` begins. */

@@ -6,6 +6,7 @@
  * state.inputBuffer and state.cursorPos.
  */
 
+import { chatOffset, projectPrompt } from "./chatrefs";
 import type { KeyEvent } from "./input";
 import type { RenderState } from "./state";
 import { clearReplyTarget } from "./chatreply";
@@ -119,11 +120,21 @@ export function movePromptCursorVerticalWithCurswant(
   count: number = 1,
   normalMode: boolean = false,
 ): boolean {
+  const display = projectPrompt(state);
   const move = moveCursorVerticalByRows(
-    state.inputBuffer, state.cursorPos, state.promptCurswant, promptInputWidth(state), direction, count, normalMode, state,
+    display.text, display.cursor, state.promptCurswant, promptInputWidth(state), direction, count, normalMode, state,
   );
   state.promptCurswant = move.curswant;
-  state.cursorPos = move.cursor;
+  if (move.moved) {
+    // Down into a continuation of the title we're on must make progress.
+    // Otherwise snapping to its opening bracket would trap the cursor.
+    const crossing = direction > 0 && display.refs.find(ref => ref.start <= display.cursor && move.cursor < ref.end);
+    const target = crossing ? crossing.end : move.cursor;
+    state.cursorPos = chatOffset(display.refs, target, true);
+    if (crossing && normalMode && (state.cursorPos === state.inputBuffer.length || state.inputBuffer[state.cursorPos] === "\n")) {
+      state.cursorPos--;
+    }
+  }
   return move.moved;
 }
 

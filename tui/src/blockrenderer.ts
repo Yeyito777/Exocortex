@@ -7,6 +7,7 @@
  * not leak into viewport/anchor bookkeeping.
  */
 
+import { paintRefs, projectChats, rowRefs, type ChatRef, type ChatTitles } from "./chatrefs";
 import { DEFAULT_BUBBLE_SIDE, type BubbleSide } from "./chatbubbles";
 import { exoCallDetail, type Block, type ExternalToolStyle, type ImageAttachment, type ToolDisplayInfo } from "./messages";
 import { formatSize, imageLabel } from "./clipboard";
@@ -36,6 +37,7 @@ interface MarkdownStream {
 }
 
 interface BlockCacheEntry {
+  titles?: ChatTitles;
   prefix?: MarkdownPrefix;
   /** Exact mutable source content at render time (detects rewrites, not just growth). */
   contentKey: string;
@@ -100,6 +102,7 @@ function wrapResultBytes(result: WrapResult): number {
 }
 
 interface UserMessageCacheEntry {
+  titles?: ChatTitles;
   text: string;
   cols: number;
   imagesKey: string;
@@ -458,6 +461,7 @@ export function renderBlockCached(
   chrono: ChronoCallView = {},
   /** The folded view: a tool call takes one row (foldedToolCallRow). */
   foldedRow = false,
+  titles?: ChatTitles,
 ): WrapResult {
   // Hidden results render nothing; do not key a cache on a possibly huge body.
   if (block.type === "tool_result" && !showToolOutput) return NOTHING;
@@ -478,6 +482,7 @@ export function renderBlockCached(
     && entry.mathKey === mathKey
     && entry.chronoKey === chronoKey
     && entry.foldedRow === oneRow
+    && entry.titles === titles
     && (!entry.result.mathPending || entry.mathGeneration === mathImageGeneration());
   // Fast path: this exact block object with unchanged field references. Every
   // history frame passes here for every loaded block, so it must not
@@ -505,9 +510,10 @@ export function renderBlockCached(
   const stream: MarkdownStream | undefined = streaming && block.type === "text"
     ? { previous: sameLayout(own) ? own : undefined }
     : undefined;
-  const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream);
+  const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream, titles);
   const entry: BlockCacheEntry = {
     prefix: stream?.prefix,
+    titles,
     contentKey,
     sourceRefs,
     width: contentWidth,
@@ -543,6 +549,7 @@ function renderBlock(
   chrono: ChronoCallView = {},
   foldedRow = false,
   stream?: MarkdownStream,
+  titles?: ChatTitles,
 ): WrapResult {
   const lines: string[] = [];
   const cont: boolean[] = [];
@@ -602,6 +609,7 @@ function renderBlock(
         }
         const md = markdownWordWrap(text.slice(offset), contentWidth, theme.reset, {
           displayMath: math?.render,
+          titles,
           onStablePrefix: incremental ? (end, rows) => {
             incremental.prefix = { text: text.slice(0, offset + end), rows: lines.length + rows };
           } : undefined,
@@ -769,6 +777,7 @@ export interface UserMessageFlowCursor {
 }
 
 export interface UserMessageFlowDocument {
+  refs?: ChatRef[][];
   text: string;
   /** Hard lines of the sanitized text; empty when the message has no text. */
   hardLines: string[];
@@ -802,14 +811,21 @@ interface UserBubbleRow {
   /** Continues a hard line that wrapped (copy/yank joins it to the previous row). */
   cont: boolean;
   join: string;
+  refs?: ChatRef[];
   badge: boolean;
 }
 
-function createUserMessageFlowDocument(text: string, images?: ImageAttachment[]): UserMessageFlowDocument {
+function createUserMessageFlowDocument(text: string, images?: ImageAttachment[], titles?: ChatTitles): UserMessageFlowDocument {
   const sanitized = sanitizeUntrustedText(text);
+  const hardLines = sanitized ? sanitized.split("\n") : [];
+  const refs = titles ? hardLines.map((line, i) => {
+    const projected = projectChats(line, titles);
+    hardLines[i] = projected.text;
+    return projected.refs;
+  }) : undefined;
   return {
-    text: sanitized,
-    hardLines: sanitized ? sanitized.split("\n") : [],
+    text: refs ? hardLines.join("\n") : sanitized,
+    hardLines, refs,
     badges: (images ?? []).map(img => `📎 ${imageLabel(img.mediaType)} (${formatSize(img.sizeBytes)})`),
   };
 }
@@ -949,13 +965,15 @@ function layoutUserMessageRows(
       ? { lineIndex: cursor.lineIndex + 1, offset: 0 }
       : { lineIndex: cursor.lineIndex, offset: row.nextOffset };
     const cont = cursor.offset > 0;
+    const refs = document.refs && rowRefs(document.refs[cursor.lineIndex], cursor.offset, row.text.length);
     rows.push({
       text: row.text,
       sourceStart: cursor,
       nextCursor,
       cols,
       cont,
-      join: cont && hardLine[cursor.offset - 1]?.trimStart() === "" ? " " : "",
+      refs,
+      join: cont && (refs?.[0]?.start ?? 0) >= 0 && hardLine[cursor.offset - 1]?.trimStart() === "" ? " " : "",
       badge: false,
     });
     if (compareUserMessageFlowCursors(nextCursor, cursor) <= 0) break;
@@ -1003,7 +1021,8 @@ function paintUserBubbleRows(
       const edge = " ".repeat(USER_BUBBLE_PADDING);
       const padLeft = side === "left" ? edge : slack + edge;
       const padRight = side === "left" ? slack + edge : edge;
-      const styledText = row.badge ? `${theme.dim}${row.text}${theme.reset}${background}` : row.text;
+      const styledText = row.badge ? `${theme.dim}${row.text}${theme.reset}${background}`
+        : row.refs?.length ? paintRefs(row.text, row.refs) : row.text;
       lines.push(`${screenOffset}${background}${padLeft}${styledText}${padRight}${theme.reset}`);
       texts.push({ col: screenOffset.length + padLeft.length, length: row.text.length });
     }
@@ -1075,6 +1094,8 @@ function renderUserMessageDocument(
       lines,
       cont: rows.map(row => row.cont),
       join: rows.map(row => row.join),
+      ...(document.refs && { copy: rows.map((row, i) => row.refs?.length
+        ? { text: row.text, displayStart: texts[i].col, refs: row.refs } : null) }),
     },
     starts: rows.map(row => row.sourceStart),
     texts,
@@ -1098,8 +1119,9 @@ export function renderUserMessageCached(
   images?: ImageAttachment[],
   background = theme.userBg,
   side: BubbleSide = DEFAULT_BUBBLE_SIDE,
+  titles?: ChatTitles,
 ): WrapResult {
-  return userMessageCacheEntry(owner, text, cols, images, background, side).result;
+  return userMessageCacheEntry(owner, text, cols, images, background, side, titles).result;
 }
 
 function userMessageCacheEntry(
@@ -1109,18 +1131,19 @@ function userMessageCacheEntry(
   images: ImageAttachment[] | undefined,
   background: string,
   side: BubbleSide,
+  titles?: ChatTitles,
 ): UserMessageCacheEntry {
   const imagesKey = imageAttachmentsKey(images);
   const cached = userMessageRenderCache.get(owner);
-  if (cached && cached.text === text && cached.cols === cols && cached.imagesKey === imagesKey
+  if (cached && cached.titles === titles && cached.text === text && cached.cols === cols && cached.imagesKey === imagesKey
       && cached.themeName === theme.name && cached.background === background && cached.side === side) {
     return cached;
   }
 
-  const flowDocument = createUserMessageFlowDocument(text, images);
+  const flowDocument = createUserMessageFlowDocument(text, images, titles);
   const { result, starts, texts } = renderUserMessageDocument(flowDocument, cols, background, side);
   const entry: UserMessageCacheEntry = {
-    text, cols, imagesKey, themeName: theme.name, background, side, result, flowDocument,
+    text, cols, imagesKey, themeName: theme.name, background, side, result, flowDocument, titles,
     flow: starts.length > 0 ? { starts, end: userMessageFlowEnd(flowDocument), texts } : null,
   };
   userMessageRenderCache.set(owner, entry);
@@ -1135,12 +1158,13 @@ export function userMessageFlowMetadataCached(
   images?: ImageAttachment[],
   background = theme.userBg,
   side: BubbleSide = DEFAULT_BUBBLE_SIDE,
+  titles?: ChatTitles,
 ): ({ document: UserMessageFlowDocument } & {
   starts: UserMessageFlowCursor[];
   end: UserMessageFlowCursor;
   texts: UserMessageRowText[];
 }) | null {
-  const cached = userMessageCacheEntry(owner, text, cols, images, background, side);
+  const cached = userMessageCacheEntry(owner, text, cols, images, background, side, titles);
   return cached.flow ? { document: cached.flowDocument, ...cached.flow } : null;
 }
 

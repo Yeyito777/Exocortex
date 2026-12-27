@@ -97,7 +97,7 @@ export type VimResult =
   | { type: "mode_change"; mode: VimMode; cursor?: number }
   /** Text was yanked — caller copies to clipboard. Cursor stays put.
    *  Linewise yanks (yy, yj, Vy) are put back as whole lines by p/P. */
-  | { type: "yank"; text: string; linewise?: boolean }
+  | { type: "yank"; text: string; start?: number; linewise?: boolean }
   /** Paste requested — caller reads clipboard, inserts `count` copies at position. */
   | { type: "paste"; position: "after" | "before"; count: number }
   /** Visual selection deleted/changed in prompt. Optional yank text is copied by caller. */
