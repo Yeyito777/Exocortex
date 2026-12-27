@@ -20,7 +20,7 @@ import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 import type { KeyEvent } from "./input";
 import { randomUUID } from "node:crypto";
 import type { ImageAttachment, MessageQuote, ProviderId } from "./messages";
-import { takeReplyTarget } from "./chatreply";
+import { takeReplyTarget, waitingQuote } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
 import { expandMacros } from "./macros";
@@ -208,11 +208,19 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   state.queuedMessages = state.queuedMessages.filter(message => message !== rejected);
   if (!rejected.fromChat) return true;
   // Shown as delivered in the chat: its bubble stays where he sent it, marked, and the text returns to an empty prompt.
-  if (state.convId === rejected.convId && state.inputBuffer.trim() === "") {
-    state.inputBuffer = rejected.text;
-    state.cursorPos = rejected.text.length;
+  const { convId, text, images } = rejected;
+  const at = rejected.createdAt ?? Date.now();
+  const failed = recordFailedSend(state, { convId, text, images, reason, at });
+  const quote = rejected.replyQuote ?? (state.convId === convId ? waitingQuote(state, rejected) : null);
+  if (state.convId !== convId) {
+    // As for a direct refusal, restore it only when its own chat reopens.
+    failed.restore = { role: "user", text, images,
+      metadata: quote ? { startedAt: at, endedAt: at, model: "", tokens: 0, replyTo: quote } : null };
+  } else if (!state.inputBuffer.trim() && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+    replacePrompt(state, text);
+    state.pendingImages = [...(images ?? [])];
+    if (quote) state.replyTarget = { convId, quote };
   }
-  recordFailedSend(state, { convId: rejected.convId, text: rejected.text, images: rejected.images, reason, at: rejected.createdAt ?? Date.now() });
   return "chat";
 }
 
@@ -351,10 +359,11 @@ export function confirmQueueMessage(state: RenderState): ConfirmResult {
   const images = qp.images;
   const text = expandMacros(qp.text);
   const queueId = randomUUID();
-  const replyTo = takeReplyTarget(state)?.id;
+  const replyQuote = takeReplyTarget(state);
+  const replyTo = replyQuote?.id;
   const queued: QueuedMessage = {
     id: queueId, optimistic: true, convId, text, timing, images, source: "daemon", createdAt: Date.now(),
-    ...(qp.fromChat ? { fromChat: true as const } : {}), ...(replyTo ? { replyTo } : {}),
+    ...(qp.fromChat ? { fromChat: true as const } : {}), ...(replyTo ? { replyTo, replyQuote } : {}),
   };
   noteOwnerSend(state, convId);
   state.queuedMessages.push(queued);

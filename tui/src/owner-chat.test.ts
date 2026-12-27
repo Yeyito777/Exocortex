@@ -1331,6 +1331,59 @@ describe("sending while a turn runs", () => {
     expect(t).toBeLessThan(done);
   });
 
+  test.each(["empty", "empty caption", "new photo", "new reply", "offscreen"])("a refused queued chat restores the whole reply only to its empty prompt (%s)", mode => {
+    const state = running();
+    const convId = state.convId!;
+    const image = { mediaType: "image/png" as const, base64: "Zg==", sizeBytes: 1 };
+    const other = { ...image, base64: "Yg==" };
+    const quote = { id: "k2n4d", author: "agent" as const, excerpt: "which picture?", at: 10 };
+    const reply = { convId, quote };
+    state.replyTarget = reply;
+    state.pendingImages = [image];
+    state.inputBuffer = mode === "empty caption" ? "" : "the original";
+    openQueuePrompt(state, state.inputBuffer);
+    state.queuePrompt!.fromChat = true;
+    const result = confirmQueueMessage(state);
+    if (result.action !== "queue") throw new Error("not queued");
+    const newer = { convId, quote: { ...quote, id: "k2n4e" } };
+    if (mode === "new photo") state.pendingImages.push(other);
+    if (mode === "new reply") state.replyTarget = newer;
+    if (mode === "offscreen") state.convId = "elsewhere";
+    expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "queue full")).toBe("chat");
+    if (mode === "offscreen") {
+      expect(state.inputBuffer).toBe("");
+      expect(state.pendingImages).toEqual([]);
+      expect(state.replyTarget).toBeNull();
+      state.convId = convId;
+      restoreFailedSends(state, convId);
+    }
+    if (mode === "new photo" || mode === "new reply") {
+      expect(state.inputBuffer).toBe("");
+      expect(state.pendingImages).toEqual(mode === "new photo" ? [other] : []);
+      if (mode === "new reply") expect(state.replyTarget).toEqual(newer);
+      else expect(state.replyTarget).toBeNull();
+    } else {
+      expect(state.inputBuffer).toBe(mode === "empty caption" ? "" : "the original");
+      expect(state.pendingImages).toEqual([image]);
+      expect(state.replyTarget).toEqual(reply);
+    }
+    expect(state.failedSends).toHaveLength(1);
+  });
+
+  test("losing admission twice retains the original chat send", () => {
+    const state = chatState();
+    const at = Date.now();
+    const echo: UserMessage = { role: "user", text: "keep this", metadata: { ...meta(at), endedAt: at, tokens: 0 } };
+    state.messages.push(echo);
+    state.pendingAI = createPendingAI(at, MODEL);
+    trackDirectSend(state, state.convId!, echo);
+    expect(settleRejectedDirectSend(state, { queueMessage() {} }, turnRequestId(at, 1), "Already streaming")).toBe("queued");
+    const id = state.queuedMessages[0].id!;
+    expect(settleRejectedQueueRequest(state, queueRequestId(id), "queue full")).toBe("chat");
+    expect(state.inputBuffer).toBe("keep this");
+    expect(state.failedSends).toHaveLength(1);
+  });
+
   test("a refused message stays where he sent it, marked, and goes back to an empty prompt", () => {
     const state = running();
     openQueuePrompt(state, "book the Copa one");

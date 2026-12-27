@@ -42,6 +42,7 @@ export interface UnconfirmedSend {
    * so Working and the reply's time leave the outage out. Shown pending.
    */
   offline?: true;
+  fromChat?: true;
 }
 
 /** Fallback for orphaned echoes the transport no longer tracks. */
@@ -66,7 +67,7 @@ export function trackDirectSend(state: RenderState, convId: string, message: Use
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
   if (directSendId && message.metadata) message.metadata.directSendId = directSendId;
-  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now() });
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true } : {}) });
 }
 
 /** A send made while the link is down: shown at once, pending, and sent once it is back. */
@@ -74,7 +75,7 @@ export function holdOfflineSend(state: RenderState, convId: string, message: Use
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
-  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true });
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: now, offline: true, ...(chatViewActive(state) ? { fromChat: true } : {}) });
 }
 
 /** Whether `message` is a send still waiting for the link (shown pending, no Working row yet). */
@@ -257,8 +258,10 @@ export function settleRejectedDirectSend(
   const { text, images } = send.message;
   if (message === ALREADY_STREAMING && daemon.queueMessage) {
     const queueId = randomUUID();
-    const replyTo = send.message.metadata?.replyTo?.id;
-    state.queuedMessages.push({ id: queueId, optimistic: true, convId: send.convId, text, timing: "message-end", images, source: "daemon", createdAt: Date.now(), ...(replyTo ? { replyTo } : {}) });
+    const replyQuote = send.message.metadata?.replyTo;
+    const replyTo = replyQuote?.id;
+    state.queuedMessages.push({ id: queueId, optimistic: true, convId: send.convId, text, timing: "message-end", images, source: "daemon",
+      createdAt: Date.now(), ...(send.fromChat ? { fromChat: true } : {}), ...(replyTo ? { replyTo, replyQuote } : {}) });
     daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}) });
     return "queued";
   }

@@ -75,6 +75,8 @@ export interface QueuedMessage {
   images?: ImageAttachment[];
   /** The chat id of the message his replies to (QueuedMessageInfo.replyTo). */
   replyTo?: string;
+  /** Preserve the quote until the daemon accepts or refuses the optimistic send. */
+  replyQuote?: import("./messages").MessageQuote;
   /**
    * The daemon owns both stream-relative delivery and the global-idle `/queue`
    * FIFO. The TUI retains only an optimistic/display projection.
