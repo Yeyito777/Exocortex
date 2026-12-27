@@ -24,14 +24,13 @@ import { chronoCallLine, formatChronoProgress, type ChronoCallProgress } from "@
 import { CODE_GUTTER, type StreamingFence } from "./markdown/codeblocks";
 import { formatMarkdownChunks } from "./markdown/formatting";
 import type { StreamingTable } from "./markdown/tables";
-import type { StreamingInlineMath } from "./markdown/math";
-import type { MarkdownPrefix } from "./markdown/wordwrap";
+import type { MarkdownPrefix, StreamingParagraph } from "./markdown/wordwrap";
 import { highlightLine } from "./markdown/highlight";
 import { RehydratedRenderCache } from "./rehydrated-render-cache";
 
 interface MarkdownStream {
   previous?: BlockCacheEntry;
-  inlineMath?: StreamingInlineMath;
+  paragraph?: StreamingParagraph;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
   table?: StreamingTable;
@@ -39,7 +38,7 @@ interface MarkdownStream {
 
 interface BlockCacheEntry {
   titles?: ChatTitles;
-  inlineMath?: ReadonlyMap<string, string>;
+  paragraph?: StreamingParagraph;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
   table?: StreamingTable;
@@ -525,7 +524,7 @@ export function renderBlockCached(
     : undefined;
   const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream, titles);
   const entry: BlockCacheEntry = {
-    inlineMath: stream?.inlineMath?.current,
+    paragraph: stream?.paragraph,
     prefix: stream?.prefix,
     fence: stream?.fence,
     table: stream?.table,
@@ -616,9 +615,9 @@ function renderBlock(
         // Assistant text blocks: full markdown rendering.
         // markdownWordWrap handles code blocks, tables, HRs, inline
         // formatting, and word wrapping — output is fully formatted.
-        if (stream) stream.inlineMath = { previous: stream.previous?.inlineMath };
         const md = markdownWordWrap(text, contentWidth, theme.reset, {
-          inlineMath: stream?.inlineMath,
+          previousParagraph: stream?.previous?.paragraph,
+          onStreamingParagraph: stream ? paragraph => { stream.paragraph = paragraph; } : undefined,
           displayMath: math?.render,
           titles,
           trackPrefix: !!stream,

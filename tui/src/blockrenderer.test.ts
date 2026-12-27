@@ -225,6 +225,33 @@ describe("rehydrated block render caching", () => {
     update("\uE0F00\uE0F1\n\nliteral");
   });
 
+  test("streaming wraps only changed long list items but still formats across hard newlines", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block, 40);
+    const update = (text: string) => {
+      block.text = text;
+      const fresh = renderBlockCached({ ...block }, 40, [], [], false);
+      const measure = spyOn(formatting, "stripMarkdown");
+      try {
+        expect(paint(block, 40)).toEqual(fresh);
+        return measure.mock.calls.length;
+      } finally {
+        measure.mockRestore();
+      }
+    };
+    const list = Array.from({ length: 40 }, (_, i) =>
+      "- Task " + i + " needs **two passes** before the report can be completed.").join("\n");
+    const lead = list + "\n- The final item contains **emphasis that crosses into the next line\n";
+    update(lead);
+    expect(update(lead + "here**")).toBe(0);
+    // Identical body with less room for the text after a deeper bullet.
+    update(block.text.replace("- Task 2 ", "        - Task 2 "));
+    update(block.text.replace("two passes", "one remaining pass"));
+    update(block.text + "\n- " + "長".repeat(42) + "  trailing\twords\n- " + "long".repeat(32));
+    update(block.text + "\n- more");
+    update(block.text + " [link](https://example.org)");
+  });
+
   test("a streaming list rechecks delimiters but lays out only new inline formulas", () => {
     const block: Block = { type: "text", text: "" };
     paint(block);

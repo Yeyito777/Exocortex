@@ -46,6 +46,12 @@ export interface MarkdownWrapResult {
   prefix?: MarkdownPrefix;
 }
 
+/** Reusable measurements for the last paragraph, before formatting across lines. */
+export interface StreamingParagraph {
+  inlineMath?: ReadonlyMap<string, string>;
+  rows?: Array<{ source: string; width: number; ends: number[]; join: string[] }>;
+}
+
 export interface MarkdownWrapOptions {
   titles?: ChatTitles;
   /** Track rows through the last complete paragraph boundary. */
@@ -56,7 +62,8 @@ export interface MarkdownWrapOptions {
   onStreamingFence?: (fence: StreamingFence) => void;
   previousTable?: StreamingTable;
   onStreamingTable?: (table: StreamingTable) => void;
-  inlineMath?: StreamingInlineMath;
+  previousParagraph?: StreamingParagraph;
+  onStreamingParagraph?: (paragraph: StreamingParagraph) => void;
   /**
    * Renders a display block (`tex` without delimiters, `source` the original
    * delimited fragment) as image rows, or returns null to keep the Unicode text.
@@ -268,8 +275,8 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     if (paragraphLines.length > 0) {
       // A hard newline can still continue this paragraph. Blank lines
       // and complete block separators already settle its rows.
-      const inlineMath = i + 1 >= inputLines.length ? options.inlineMath : undefined;
-      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles, inlineMath);
+      const stream = i + 1 >= inputLines.length && options.onStreamingParagraph ? options : undefined;
+      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles, stream);
       continue;
     }
 
@@ -378,6 +385,24 @@ function wrapParagraphRaw(paragraph: string, width: number, bgRestore?: string):
   return { lines: wrapped, join: wrappedJoin };
 }
 
+/** Save offsets only. A wrapped word can be a substring of an old
+ * frame, pinning a whole different copy of the reply per list item.
+ * Skip lines whose whitespace was normalized during wrapping. */
+function wrapEnds(source: string, wrapped: RawWrapResult): number[] | undefined {
+  let offset = 0;
+  const ends: number[] = [];
+  for (let i = 0; i < wrapped.lines.length; i++) {
+    const join = wrapped.join[i];
+    if (!source.startsWith(join, offset)) return;
+    offset += join.length;
+    const line = wrapped.lines[i];
+    if (!source.startsWith(line, offset)) return;
+    offset += line.length;
+    ends.push(offset);
+  }
+  if (offset === source.length) return ends;
+}
+
 /**
  * A reply line's block shape: a heading, a list item, a quote or an indented
  * line. `first` is drawn before its first visual row and `rest` before the
@@ -434,9 +459,12 @@ function wrapParagraphBlock(
   bgRestore?: string,
   links: LinkSpan[][] = [],
   titles?: ChatTitles,
-  inlineMath?: StreamingInlineMath,
+  stream?: MarkdownWrapOptions,
 ): void {
+  const previous = stream?.previousParagraph;
+  const inlineMath: StreamingInlineMath | undefined = stream ? { previous: previous?.inlineMath } : undefined;
   const math = bgRestore != null ? renderInlineMathLines(paragraphs, inlineMath) : null;
+  let rows: StreamingParagraph["rows"];
   const shapedParagraphs = math?.lines ?? paragraphs;
   // A reply's headings, list items, quotes and indented lines wrap inside their shape.
   const shapes = bgRestore != null ? shapedParagraphs.map(lineShape) : shapedParagraphs.map(() => null);
@@ -475,7 +503,21 @@ function wrapParagraphBlock(
     // Whole-line copies of a line with math yield its TeX source.
     const copySources: Array<string | null | undefined> = [];
     for (let p = 0; p < sourceParagraphs.length; p++) {
-      const wrapped = wrapParagraphRaw(sourceParagraphs[p], widths[p]!, bgRestore);
+      // Wrapping a physical line depends only on its body and available
+      // width. Bold and code spans may close in the new tail, so always
+      // run the formatter over all chunks below.
+      const source = sourceParagraphs[p];
+      const available = widths[p]!;
+      const prior = previous?.rows?.[p];
+      const same = prior?.source === source && prior.width === available;
+      const wrapped = same ? {
+        lines: prior.ends.map((end, i) => source.slice(i ? prior.ends[i - 1] + prior.join[i].length : 0, end)),
+        join: prior.join,
+      } : wrapParagraphRaw(source, available, bgRestore);
+      if (stream && sourceParagraphs.length > 1 && source.length > available) {
+        const ends = same ? prior.ends : wrapEnds(source, wrapped);
+        if (ends) (rows ??= [])[p] = { source, width: available, ends, join: wrapped.join };
+      }
       const mathSource = math?.sources[p] ?? null;
       for (let i = 0; i < wrapped.lines.length; i++) {
         copySources.push(mathSource === null ? undefined : i === 0 ? mathSource : null);
@@ -501,6 +543,7 @@ function wrapParagraphBlock(
     }
   }
 
+  if (rows || inlineMath?.current) stream?.onStreamingParagraph?.({ rows, inlineMath: inlineMath?.current });
   if (!shapes.some(Boolean)) return;
   for (let row = 0; row < rowParagraph.length; row++) {
     const shape = shapes[rowParagraph[row]!];
