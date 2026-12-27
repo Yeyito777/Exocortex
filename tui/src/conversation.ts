@@ -804,6 +804,7 @@ export function tickChatWorkingRow(state: RenderState, result: BuildMessageLines
 interface CommittedHistoryCache {
   referencedTitles?: ChatTitles;
   key: readonly unknown[];
+  needsTopMargin: boolean;
   startMessageIndex: number;
   messageCount: number;
   /** Flat content references of messages [startMessageIndex, messageCount). */
@@ -868,7 +869,7 @@ function viewKey(state: RenderState, contentWidth: number): unknown[] {
 /** Tells the messages whose rows are kept from when `state` last showed `view`. */
 export function keptIn(state: RenderState, view: Partial<RenderState>, availableWidth: number): (message: Message) => boolean {
   const key = viewKey({ ...state, ...view }, availableWidth - 4);
-  const kept = committedHistoryCaches.get(state)?.find(entry => key.every((value, i) => value === entry.key[i]));
+  const kept = committedHistoryCaches.get(state)?.find(entry => sameRefs(key, entry.key));
   if (!kept || !titlesCurrent(state.sidebar, kept.referencedTitles)) return () => false;
   const { sourceRefs, sourceRefEnds } = kept;
   const at = new Map(sourceRefEnds.map((end, i) => {
@@ -1448,12 +1449,14 @@ export function buildMessageLines(
   const joinsPrev = (index: number) => groups?.joinsPrev[index - startMessageIndex] === true;
   const continuesGroup = (index: number) => groups?.continues[index - startMessageIndex] === true;
   const repeatsQuote = (index: number) => groups?.repeatsQuote[index - startMessageIndex] === true;
-  const cacheKey: unknown[] = [
-    ...viewKey(state, contentWidth), userMessageNeedsTopMargin(messages, startMessageIndex),
-  ];
+  const cacheKey = viewKey(state, contentWidth);
+  // The first message's margin matters for reuse but isn't a separate
+  // width. Otherwise growing a suffix to the top takes both cache slots.
+  const needsTopMargin = userMessageNeedsTopMargin(messages, startMessageIndex);
   const widthCaches = committedHistoryCaches.get(state) ?? [];
   const cached = cacheable
-    ? widthCaches.find(entry => entry.startMessageIndex === startMessageIndex && sameRefs(entry.key, cacheKey)
+    ? widthCaches.find(entry => entry.startMessageIndex === startMessageIndex && entry.needsTopMargin === needsTopMargin
+      && sameRefs(entry.key, cacheKey)
       && titlesCurrent(state.sidebar, entry.referencedTitles))
     : undefined;
   const durableSleepIndex = durableSleepAssistant ? messages.lastIndexOf(durableSleepAssistant) : -1;
@@ -1912,6 +1915,7 @@ export function buildMessageLines(
     const entry: CommittedHistoryCache = {
       referencedTitles: referencedTitles && new Map(referencedTitles),
       key: cacheKey,
+      needsTopMargin,
       startMessageIndex,
       messageCount,
       sourceRefs,

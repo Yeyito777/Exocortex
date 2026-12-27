@@ -4,6 +4,7 @@ import { captureRender } from "./testhelpers/smoothframes";
 import { buildMessageLines } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
 import { toggleSidebar } from "./focus";
+import { advanceDeferredHistoryRender } from "./historylayout";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import {
   preserveViewportAcrossHistoryMutation,
@@ -268,6 +269,35 @@ describe("a view change at the bottom", () => {
       captureRender(state);
       expect(stripAnsi(state.historyLines[state.historyCursor.row]!)).toContain("answer-198");
     }
+  });
+
+  test("Ctrl+S reuses both completed widths, even after laying out a partial first frame", () => {
+    const state = longChat();
+    state.sidebar.open = false;
+    state.messages.push({ role: "assistant", blocks: [{ type: "text", text: "wide or narrow ".repeat(12) }], metadata: null });
+    const settle = () => {
+      captureRender(state);
+      for (let step = 0; step < 10 && advanceDeferredHistoryRender(state); step++) captureRender(state);
+      expect(state.deferredHistoryRender?.complete).toBe(true);
+      return state.historyLines.length;
+    };
+    const wide = settle();
+    toggleSidebar(state);
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    const narrow = settle();
+    expect(narrow).toBeGreaterThan(wide);
+    for (const expected of [wide, narrow]) {
+      toggleSidebar(state);
+      expect(state.historyLines.length).toBe(expected);
+      expect(advanceDeferredHistoryRender(state)).toBe(false);
+    }
+    // An edit while the other width was off screen invalidates its rows.
+    const first = state.messages[0]!;
+    if (first.role === "user") first.text = "edited earlier prompt";
+    toggleSidebar(state);
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    settle();
+    expect(state.historyLines.map(stripAnsi).join("\n")).toContain("edited earlier prompt");
   });
 
   test("resizing before an opening suffix grows maps the cursor from the rows on screen", () => {

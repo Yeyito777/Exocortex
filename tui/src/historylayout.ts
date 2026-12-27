@@ -229,6 +229,11 @@ function buildDeferredHistorySuffix(
   width: number,
   messageAreaHeight: number,
 ): BuildMessageLinesResult {
+  // Returning to a previous width can use the complete layout. Starting
+  // a suffix would evict it and schedule the entire history all over again.
+  if (!isActiveConversationLoading(state) && state.messages.every(keptIn(state, {}, width))) {
+    return buildMessageLines(state, width, { reuseArrays: true });
+  }
   const targetLines = Math.max(1, messageAreaHeight * DEFERRED_HISTORY_TARGET_VIEWPORTS);
   const chat = chatViewActive(state);
   const unread = state.conversationScroll.pendingRestore?.mode === "unread-response";
