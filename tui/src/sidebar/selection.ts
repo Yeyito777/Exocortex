@@ -125,15 +125,28 @@ export function getSelectedVisibleConversation(sidebar: SidebarState): Conversat
   return conversationById(sidebar, item.id) ?? null;
 }
 
+/** Bounds in display rows, including any intervening section separators.
+ * Painting only needs the bounds. Actions enumerate the movable entries. */
+export function selectedVisualRange(
+  sidebar: SidebarState, rows: readonly DisplayRow[], cursor: number,
+  current = sidebar.visualAnchor && getSelectedSidebarItem(sidebar),
+) {
+  if (!sidebar.visualAnchor || !isMovableSidebarItem(current) || !sameItem(rows[cursor]?.item ?? null, current)) return null;
+  const anchor = rows.findIndex(row => sameItem(row.item ?? null, sidebar.visualAnchor));
+  return anchor < 0 ? { start: cursor, end: cursor } : { start: Math.min(anchor, cursor), end: Math.max(anchor, cursor) };
+}
+
 export function selectedVisualItems(sidebar: SidebarState): SidebarItemRef[] {
   const current = getSelectedSidebarItem(sidebar);
   if (!current || !isMovableSidebarItem(current)) return [];
   if (!sidebar.visualAnchor) return [current];
-  const rows = buildDisplayRows(sidebar).filter((row) => row.type === "entry" && row.item && isMovableSidebarItem(row.item));
-  const anchorIdx = rows.findIndex(row => sameItem(row.item ?? null, sidebar.visualAnchor));
-  const currentIdx = rows.findIndex(row => sameItem(row.item ?? null, current));
-  if (anchorIdx === -1 || currentIdx === -1) return [current];
-  const start = Math.min(anchorIdx, currentIdx);
-  const end = Math.max(anchorIdx, currentIdx);
-  return rows.slice(start, end + 1).map(row => row.item as SidebarItemRef);
+  const rows = buildDisplayRows(sidebar);
+  const range = selectedVisualRange(sidebar, rows, findSelectedRow(rows, sidebar), current);
+  if (!range) return [current];
+  const items: SidebarItemRef[] = [];
+  for (let i = range.start; i <= range.end; i++) {
+    const item = rows[i].item ?? null;
+    if (isMovableSidebarItem(item)) items.push(item);
+  }
+  return items;
 }

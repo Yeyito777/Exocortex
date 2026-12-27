@@ -10,7 +10,7 @@ import {
 } from "./activityindicator";
 import { areFolderNotificationsMuted, currentFolder } from "./folders";
 import { sidebarIndicatorPlacement, type SidebarIndicatorPlacement } from "./indicatorplacement";
-import { sameSidebarItem as sameItem, sidebarItemKey as itemKey } from "./items";
+import { sameSidebarItem as sameItem } from "./items";
 import { SIDEBAR_WIDTH } from "./layout";
 import {
   getSidebarPromptAutocompleteRows,
@@ -18,7 +18,7 @@ import {
   sidebarPromptAutocompleteVisibleRows,
 } from "./prompt";
 import { buildDisplayRows, revealPrecedingSectionLabel, sidebarListRows, sidebarUpdateRows } from "./rows";
-import { selectedDisplayRow, selectedVisualItems } from "./selection";
+import { selectedDisplayRow, selectedVisualRange } from "./selection";
 import type { SidebarState } from "./state";
 import { isTreeFolderView } from "./tree";
 import {
@@ -321,25 +321,12 @@ export function renderSidebar(
   const folderAggregates = sidebar.folders.length > 0
     ? folderAggregatesFor(sidebar, globalIdleConvIds, optimisticStreamingConvId)
     : null;
-  // Compute visual selection once per render. Calling selectedVisualItems() per
-  // row rebuilds displayRows each time; with an active /? filter this made `v`
-  // feel very laggy on large conversation lists.
-  const visualItems = sidebar.visualAnchor ? selectedVisualItems(sidebar) : [];
-  const visualItemKeys = new Set(visualItems.map((item) => itemKey(item)));
-  const pendingDeleteKeys = new Set<string>();
-  const pendingDeleteKey = itemKey(sidebar.pendingDeleteItem);
-  if (pendingDeleteKey) {
-    if (sidebar.visualAnchor && visualItemKeys.has(pendingDeleteKey)) {
-      for (const key of visualItemKeys) {
-        if (key) pendingDeleteKeys.add(key);
-      }
-    } else {
-      pendingDeleteKeys.add(pendingDeleteKey);
-    }
-  }
-
-  // Map selected item to display row index for scroll tracking
   const selectedDisplayIdx = selectedDisplayRow(displayRows, sidebar);
+  const range = selectedVisualRange(sidebar, displayRows, selectedDisplayIdx);
+  const inRange = (index: number) => !!range && index >= range.start && index <= range.end;
+  const pending = sidebar.pendingDeleteItem;
+  const deletingRange = range && pending && (sameItem(sidebar.selectedItem, pending)
+    || inRange(displayRows.findIndex(row => sameItem(row.item ?? null, pending))));
 
   const listRows = sidebarListRows(totalRows, sidebar);
   let scrollOffset = sidebar.scrollOffset;
@@ -391,9 +378,8 @@ export function renderSidebar(
     const item = dr.item ?? null;
     // A new conversation's draft is current: nothing in the list is, until it is sent.
     const isSelected = (focused || currentConvId !== null) && sameItem(sidebar.selectedItem, item);
-    const itemVisualKey = item?.type === "up" ? null : itemKey(item);
-    const isVisual = itemVisualKey !== null && visualItemKeys.has(itemVisualKey);
-    const isPendingDelete = itemVisualKey !== null && pendingDeleteKeys.has(itemVisualKey);
+    const isVisual = inRange(di);
+    const isPendingDelete = deletingRange ? isVisual : sameItem(item, pending);
     const prefix = (isSelected ? "▸ " : isVisual ? "│ " : "  ") + TREE_INDENT.repeat(dr.depth ?? 0);
 
     let streamIcon = "";

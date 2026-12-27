@@ -250,6 +250,29 @@ describe("sidebar rendering", () => {
     expect(currentRow).toContain(`${theme.muted}│ ${theme.text}${theme.bold}Current conversation`);
   });
 
+  test("paints only the visible part of a long visual delete range", () => {
+    const sidebar = createSidebarState("tree");
+    sidebar.conversations = Array.from({ length: 500 }, (_, i) => conversation(`c-${i}`, i));
+    sidebar.scrollOffset = 490;
+    sidebar.selectedId = "c-493";
+    sidebar.selectedIndex = 493;
+    let reads = 0;
+    sidebar.selectedItem = { type: "conversation", get id() { reads++; return "c-493"; } };
+    sidebar.visualAnchor = { type: "conversation", id: "c-0" };
+    sidebar.pendingDeleteItem = { type: "conversation", id: "c-493" };
+    const rows = renderSidebar(sidebar, 8, true, null);
+    for (const row of rows.slice(2, 6)) expect(row).toContain(theme.error);
+    expect(rows[2]).toContain("│ c-490");
+    expect(rows[5]).toContain("▸ c-493");
+    expect(rows[6]).not.toContain(theme.error);
+    expect(reads).toBeLessThan(30);
+    // A vanished anchor reduces the highlight to just the selected row.
+    sidebar.visualAnchor = { type: "conversation", id: "gone" };
+    const after = renderSidebar(sidebar, 8, true, null);
+    expect(after[2]).not.toContain(theme.error);
+    expect(after[5]).toContain(theme.error);
+  });
+
   test("renders conversations with global-idle queued messages using a yellow streaming indicator", () => {
     const sidebar = createSidebarState("navigate");
     sidebar.conversations = [
