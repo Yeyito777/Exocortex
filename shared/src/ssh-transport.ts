@@ -232,6 +232,10 @@ export function probeSshProxy(alias: string, options: SshProbeOptions = {}): Ssh
       clearTimeout(timer);
       detach();
       if (error) {
+        // No new owner will take over. A pending preamble write can still
+        // report EPIPE when we kill SSH, even after the child's close event.
+        process.stdin.on("error", () => {});
+        process.on("error", () => {});
         try { process.kill(); } catch { /* already gone */ }
         reject(error);
         return;

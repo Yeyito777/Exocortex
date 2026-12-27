@@ -151,6 +151,24 @@ describe("TUI SSH transport", () => {
     expect(child.killed).toBe(true);
   });
 
+  test("an outstanding SSH probe write may fail after cancellation", async () => {
+    const child = new FakeProcess();
+    const probe = probeSshProxy("slowbox", { spawnProcess: () => child });
+    probe.cancel("switch cancelled");
+    await expect(probe.promise).rejects.toThrow("switch cancelled");
+    // Killing SSH can break a pending preamble write after the close event.
+    expect(() => child.stdin.emit("error", new Error("EPIPE: broken pipe, write"))).not.toThrow();
+    expect(() => child.emit("error", new Error("SSH exited"))).not.toThrow();
+  });
+
+  test("a write error during the probe still rejects it", async () => {
+    const child = new FakeProcess();
+    const probe = probeSshProxy("slowbox", { spawnProcess: () => child });
+    child.stdin.emit("error", new Error("write EPIPE"));
+    await expect(probe.promise).rejects.toThrow("cannot write SSH probe: write EPIPE");
+    expect(child.killed).toBe(true);
+  });
+
   describe("fallback to a fresh connection", () => {
     test("without a pong in time, a fresh probe races the first and the winner is kept", async () => {
       const stuck = new FakeProcess();
