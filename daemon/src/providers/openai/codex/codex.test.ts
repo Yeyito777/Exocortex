@@ -18,7 +18,7 @@ import { getMaxContext } from "../../registry";
 import { codexHandlesRequest, streamCodexMessage } from "./api";
 import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, usesCodexHarness, writeCodexConfig } from "./binary";
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
-import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape, codexToolShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
+import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape, codexToolShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending, threadHead } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
@@ -60,17 +60,27 @@ type ScriptedTurn = Notifications | ((listener: CodexThreadListener) => Promise<
 
 /** An in-process app-server with one notification list or script per turn. Returns the requests it gets. */
 function useScriptedServer(...turns: ScriptedTurn[]): { method: string; params: Record<string, unknown> }[] {
+  return scriptedServer(undefined, ...turns);
+}
+
+type StartupHook = (method: string, params: Record<string, unknown>) => Promise<unknown>;
+
+function scriptedServer(startup: StartupHook | undefined, ...turns: ScriptedTurn[]): { method: string; params: Record<string, unknown> }[] {
   const received: { method: string; params: Record<string, unknown> }[] = [];
   let listener: CodexThreadListener | null = null;
   setCodexServerFactoryForTest(() => ({
     closed: false,
     rpc: { isClosed: false, pid: 0 },
     loadedThreads: new Set<string>(),
-    ready: async () => {},
+    ready: async () => { if (startup) await startup("ready", {}); },
     close() {},
     listen(_threadId: string, next: CodexThreadListener) { listener = next; return () => { listener = null; }; },
     async request(method: string, params: Record<string, unknown>) {
       received.push({ method, params });
+      if (startup) {
+        const reply = await startup(method, params);
+        if (reply) return reply;
+      }
       if (method === "thread/start") return { thread: { id: "t1" } };
       if (method !== "turn/start") return {};
       queueMicrotask(() => {
@@ -1204,6 +1214,129 @@ describe("Codex turns on the app-server", () => {
     expect(rounds[0].messages[1].content).toMatchObject([{ content: "hi\n[Command continues in the background.]" }]);
     expect(rounds[1].messages[1].content).toMatchObject([{ tool_use_id: "c1-completion", content: "hi\n" }]);
   }, 5000);
+
+  function stalledSetup(stage: string) {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const unloaded = Promise.withResolvers<void>();
+    const instructions = stage === "instruction injection";
+    let first = true;
+    const sent = scriptedServer(async method => {
+      if (first && method === (instructions ? "thread/inject_items" : stage)) {
+        first = false;
+        entered.resolve();
+        await release.promise;
+      }
+      if (method === "thread/fork") return { thread: { id: "branch" } };
+      if (method === "thread/turns/list") return { data: [{ id: "saved-turn" }] };
+      if (method === "thread/unsubscribe") unloaded.resolve();
+    }, [
+      ["item/completed", { item: { type: "agentMessage", id: "answer", text: "Done." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ]);
+    const saved = { threadId: "source", mark: "saved", completedTurnId: "saved-turn", cwd,
+      fingerprint: codexFingerprint("", toolDefs), toolShape: codexToolShape(toolDefs) };
+    const fork = stage === "thread/fork" || stage === "thread/turns/list";
+    setThreadHead(saved.threadId, fork ? "later" : saved.mark);
+    const prompt: ApiMessage = { role: "user", content: "continue" };
+    const messages: ApiMessage[] = stage === "thread/start" ? [prompt] : [
+      { role: "assistant", content: "already recorded", providerData: { codex: saved } },
+      { role: "user", content: "extra request" }, { role: "assistant", content: [{ type: "text", text: "extra response" }] }, prompt,
+    ];
+    const run = (signal?: AbortSignal) => runCodexTurn("setup", messages, "gpt-6.3-astra", turnCallbacks([]),
+      { tools: toolDefs, workingDirectory: cwd, signal, system: instructions ? "updated instructions" : "" },
+      { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    return { run, sent, entered: entered.promise, unloaded: unloaded.promise, release };
+  }
+
+  test.each(["ready", "thread/start", "thread/resume", "thread/fork", "thread/turns/list"])("stop frees a turn blocked at %s without starting work on the late reply", async stage => {
+    setCodexTurnWatchForTest({ idleUnloadMs: 0 });
+    const setup = stalledSetup(stage);
+    const controller = new AbortController();
+    const outcome = setup.run(controller.signal).catch(error => error);
+    await setup.entered;
+    controller.abort();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const stillRunning = codexTurnRunning("setup");
+    if (stage === "thread/resume") setup.release.reject(new Error("late resume failure"));
+    else setup.release.resolve();
+    expect(await outcome).toMatchObject({ name: "AbortError" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(stillRunning).toBe(false);
+    if (stage === "thread/start" || stage === "thread/fork" || stage === "thread/turns/list") await setup.unloaded;
+    const methods = setup.sent.map(request => request.method);
+    expect(methods).not.toContain("turn/start");
+    expect(methods).not.toContain("thread/inject_items");
+    if (stage !== "thread/start") expect(methods).not.toContain("thread/start");
+    if (stage === "ready") expect(methods).toEqual([]);
+  });
+
+  test.each(["thread/resume", "thread/inject_items", "instruction injection"])("a retry while the cancelled %s is pending starts at the last recorded turn", async stage => {
+    const setup = stalledSetup(stage);
+    const controller = new AbortController();
+    const outcome = setup.run(controller.signal).catch(error => error);
+    await setup.entered;
+    try {
+      controller.abort();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(codexTurnRunning("setup")).toBe(false);
+      expect(await outcome).toMatchObject({ name: "AbortError" });
+      const retryFrom = setup.sent.length;
+      const result = await setup.run();
+      const retried = setup.sent.slice(retryFrom);
+      const target = stage === "thread/resume" ? "source" : "branch";
+      if (target === "branch") {
+        expect(retried.find(r => r.method === "thread/fork")?.params).toMatchObject({ threadId: "source", lastTurnId: "saved-turn" });
+      } else expect(retried.some(r => r.method === "thread/fork")).toBe(false);
+      const writes = retried.filter(r => r.method === "thread/inject_items").map(r => r.params);
+      if (stage === "instruction injection") {
+        const instructions = retried.find(r => r.method === "thread/fork")!.params.developerInstructions as string;
+        expect(instructions).toContain("updated instructions");
+        expect(writes.shift()).toEqual({ threadId: target, items: [codexInstructionsItem(instructions)] });
+      }
+      expect(writes).toMatchObject([
+        { threadId: target, items: [
+          { role: "user", content: [{ type: "input_text", text: "extra request" }] },
+          { role: "assistant", content: [{ type: "output_text", text: "extra response" }] },
+        ] },
+      ]);
+      expect(retried.filter(r => r.method === "turn/start").map(r => r.params)).toMatchObject([
+        { threadId: target, input: [{ text: "continue" }] },
+      ]);
+      const mark = result.assistantProviderData!.codex!;
+      expect(mark.threadId).toBe(target);
+      const count = setup.sent.length;
+      setup.release.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(setup.sent).toHaveLength(count);
+      expect(threadHead(target)).toBe(mark.mark);
+    } finally {
+      setup.release.resolve();
+    }
+  });
+
+  test.each(["thread/resume", "thread/inject_items"])("a late %s cannot overwrite a newer saved head", async stage => {
+    const setup = stalledSetup(stage);
+    const controller = new AbortController();
+    const outcome = setup.run(controller.signal).catch(error => error);
+    setThreadHead("other", "saved");
+    await setup.entered;
+    // Another owner of the same thread has already finished and saved.
+    const state = createCodexStreamState(turnCallbacks([]), {
+      cwd, threadId: "source", fingerprint: codexFingerprint("", toolDefs), model: "gpt-6.3-astra", accountKey: null,
+    });
+    pushCodexNotification(state, "item/completed", { item: { type: "agentMessage", id: "new", text: "New answer." } });
+    const latest = finishCodexTurn(state, "newer-turn");
+    if (stage === "thread/inject_items") controller.abort();
+    setup.release.resolve();
+    if (stage === "thread/resume") expect(await outcome).toMatchObject({ message: expect.stringContaining("advanced") });
+    else expect(await outcome).toMatchObject({ name: "AbortError" });
+    expect(setup.sent.filter(request => request.method === "thread/inject_items")).toHaveLength(stage === "thread/resume" ? 0 : 1);
+    expect(threadHead("other")).toBe("saved");
+    expect(planCodexPrompt(latest.transcriptMessages!, cwd).resume).toMatchObject({
+      threadId: "source", mark: latest.assistantProviderData!.codex!.mark, completedTurnId: "newer-turn",
+    });
+  });
 
   test("offline cancellation releases a blocked turn/start and interrupts the late reply by id", async () => {
     useFakeServer("blocked-start");

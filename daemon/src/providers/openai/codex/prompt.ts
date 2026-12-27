@@ -74,6 +74,19 @@ export function setThreadHead(threadId: string, mark: string): void {
   map.delete(threadId);
   map.set(threadId, mark);
   while (map.size > MAX_HEADS) map.delete(map.keys().next().value!);
+  saveHeads(map);
+}
+
+/** A write may move this thread past the transcript even if the RPC never answers. */
+export function invalidateThreadHead(threadId: string, expected: string): boolean {
+  const map = loadHeads();
+  if (map.get(threadId) !== expected) return false;
+  map.delete(threadId);
+  saveHeads(map);
+  return true;
+}
+
+function saveHeads(map: Map<string, string>): void {
   writeFileSoon(headsPath(), () => JSON.stringify(Object.fromEntries(map)), {
     onError: error => log("warn", `codex: could not save thread heads: ${error instanceof Error ? error.message : error}`),
   });

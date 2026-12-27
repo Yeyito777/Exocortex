@@ -13,7 +13,7 @@
 import { estimateContextTokens } from "../../../context-compaction";
 import { getMaxContext } from "../../registry";
 import { log } from "../../../log";
-import { createAbortError } from "../../../abort";
+import { createAbortError, raceAbort } from "../../../abort";
 import { connectivity } from "../../../connectivity";
 import type { ApiMessage, ModelId } from "../../../messages";
 import { hostToolDefs, hostToolServerInstructions, type ToolDef } from "../../anthropic/host-tools";
@@ -21,7 +21,7 @@ import { rememberHostToolAttachments } from "../../anthropic/host-tool-attachmen
 import { needsHardwareKey, AuthError, NonRetryableProviderError, ContextWindowProviderError } from "../../errors";
 import type { QueuedInput, StreamCallbacks, StreamOptions, StreamResult } from "../../types";
 import { supportsOpenAIFastServiceTier, supportsOpenAIMaxReasoningEffort } from "../capabilities";
-import { codexDeveloperInstructions, codexHistoryItems, codexInstructionsItem, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
+import { codexDeveloperInstructions, codexHistoryItems, codexInstructionsItem, invalidateThreadHead, planCodexThread, queuedCodexInput, splitCodexPending, type CodexPromptPlan, type CodexUserInput } from "./prompt";
 import { getCodexServer, type CodexAppServer, type CodexAuth, type CodexChatGPTRefresher } from "./server";
 import { closeOpenTools, codexToolCall, commitInterruptedTurn, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, pushCodexNotification, type CodexBillingTier, type CodexStreamState } from "./stream";
 
@@ -162,13 +162,15 @@ interface ThreadChoice {
   /** Instructions the thread has not been told yet. */
   newInstructions?: string;
   threadId: string;
+  /** The exact head selected for continuation. A fork has its own id. */
+  resumeMark?: string;
   pending: ApiMessage[];
   mode: "continued" | "forked" | "new thread";
 }
 
 type ForkPlan = NonNullable<CodexPromptPlan["fork"]>;
 
-async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan): Promise<string> {
+async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan, signal?: AbortSignal): Promise<string> {
   if ("turnId" in through) return through.turnId;
 
   // For pre-upgrade conversations, Codex's summary view includes the final
@@ -181,6 +183,7 @@ async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan)
     const page: { data: Turn[]; nextCursor: string | null } = await server.request("thread/turns/list", {
       threadId: source.threadId, sortDirection: "desc", itemsView: "summary", limit: 20, cursor,
     });
+    if (signal?.aborted) throw createAbortError();
     const matches = page.data.filter(turn => turn.status === "completed" && turn.completedAt === through.completedAt
       && turn.items.findLast(item => item.type === "agentMessage")?.text === through.text);
     if (matches.length > 1 || (match && matches.length)) throw new Error("Ambiguous Codex turn");
@@ -192,7 +195,17 @@ async function forkTurnId(server: CodexAppServer, { source, through }: ForkPlan)
   return match;
 }
 
-async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null): Promise<ThreadChoice> {
+/**
+ * A delayed start or resume can succeed after Stop. Until a turn claims
+ * the thread it is idle. A newer turn may already have claimed the same id.
+ */
+function registerLoadedThread(server: CodexAppServer, threadId: string): void {
+  if (server.closed || server.loadedThreads.has(threadId)) return;
+  server.loadedThreads.add(threadId);
+  scheduleUnload(server, threadId);
+}
+
+async function openThread(server: CodexAppServer, messages: ApiMessage[], model: ModelId, cwd: string, system: string, tools: ToolDef[], scope?: string | null, signal?: AbortSignal): Promise<ThreadChoice> {
   const plan = planCodexThread(messages, cwd, system, tools, scope);
   const { shape, toolShape } = plan;
   const instructions = developerInstructions(system, tools);
@@ -201,7 +214,7 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
     const { threadId } = plan.resume;
     // A thread that was told the current instructions is marked with them.
     const fingerprint = plan.newInstructions ? plan.fingerprint : plan.resume.fingerprint;
-    if (server.loadedThreads.has(threadId) && !plan.newInstructions) return { threadId, fingerprint, shape, toolShape, pending: plan.pending, mode: "continued" };
+    if (server.loadedThreads.has(threadId) && !plan.newInstructions) return { threadId, resumeMark: plan.resume.mark, fingerprint, shape, toolShape, pending: plan.pending, mode: "continued" };
     try {
       let current = threadId;
       if (server.loadedThreads.has(threadId)) {
@@ -216,16 +229,21 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
           threadId, model, ...threadSettings(cwd), ...(plan.newInstructions ? { developerInstructions: instructions || null } : {}), excludeTurns: true,
         });
       }
-      server.loadedThreads.add(current);
-      return { threadId: current, fingerprint, shape, toolShape, ...changed, pending: plan.pending, mode: current === threadId ? "continued" : "forked" };
+      registerLoadedThread(server, current);
+      return {
+        threadId: current, fingerprint, shape, toolShape, ...changed, pending: plan.pending,
+        ...(current === threadId ? { mode: "continued", resumeMark: plan.resume.mark } : { mode: "forked" }),
+      };
     } catch (error) {
+      if (signal?.aborted) throw createAbortError();
       log("warn", `codex: resuming thread ${threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
   }
   if (plan.fork) {
     const { source } = plan.fork;
     try {
-      const lastTurnId = await forkTurnId(server, plan.fork);
+      const lastTurnId = await forkTurnId(server, plan.fork, signal);
+      if (signal?.aborted) throw createAbortError();
       const { thread } = await server.request<{ thread: { id: string } }>("thread/fork", {
         threadId: source.threadId, lastTurnId, model, ...threadSettings(cwd),
         developerInstructions: instructions || null, excludeTurns: true,
@@ -235,17 +253,19 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
       // An older binary can ignore lastTurnId. Never send the edit into a
       // branch that still contains a discarded turn.
       try {
-        const tip = await server.request<{ data: { id: string }[] }>("thread/turns/list", {
+        if (signal?.aborted) throw createAbortError();
+        const tip = await raceAbort(server.request<{ data: { id: string }[] }>("thread/turns/list", {
           threadId, sortDirection: "desc", itemsView: "notLoaded", limit: 1,
-        });
+        }), signal);
         if (tip.data[0]?.id !== lastTurnId) throw new Error("Codex fork ended at the wrong turn");
       } catch (error) {
         void server.request("thread/unsubscribe", { threadId }).catch(() => {});
         throw error;
       }
-      server.loadedThreads.add(threadId);
+      registerLoadedThread(server, threadId);
       return { threadId, fingerprint: plan.newInstructions ? plan.fingerprint : source.fingerprint, shape, toolShape, ...changed, pending: plan.pending, mode: "forked" };
     } catch (error) {
+      if (signal?.aborted) throw createAbortError();
       log("warn", `codex: forking thread ${source.threadId} failed (${error instanceof Error ? error.message : error}); starting a new one`);
     }
   }
@@ -265,20 +285,33 @@ async function openThread(server: CodexAppServer, messages: ApiMessage[], model:
   });
   const threadId = (started.thread as Json | undefined)?.id;
   if (typeof threadId !== "string") throw new Error("Codex started no thread.");
-  server.loadedThreads.add(threadId);
+  registerLoadedThread(server, threadId);
   return { threadId, fingerprint: plan.fingerprint, shape, toolShape, pending: messages, mode: "new thread" };
 }
 
-async function injectHistory(server: CodexAppServer, threadId: string, history: ApiMessage[]): Promise<void> {
+async function injectHistory(server: CodexAppServer, choice: ThreadChoice, history: ApiMessage[], signal?: AbortSignal): Promise<void> {
+  const { threadId, resumeMark } = choice;
   const items = codexHistoryItems(history);
+  if (!choice.newInstructions && items.length === 0) return;
+  if (signal?.aborted) throw createAbortError();
+  // Once submitted, the write can land even after Stop. A retry must
+  // fork at the saved turn instead of appending the same history twice.
+  if (resumeMark !== undefined && !invalidateThreadHead(threadId, resumeMark)) {
+    throw new Error("The Codex thread advanced before history could be injected.");
+  }
+  const inject = (batch: unknown[]) => {
+    if (signal?.aborted) throw createAbortError();
+    return raceAbort(server.request("thread/inject_items", { threadId, items: batch }), signal);
+  };
+  if (choice.newInstructions) await inject([codexInstructionsItem(choice.newInstructions)]);
   if (items.length === 0) return;
   try {
-    await server.request("thread/inject_items", { threadId, items });
+    await inject(items);
   } catch (error) {
-    if (!items.some(item => item.type === "compaction")) throw error;
+    if (signal?.aborted || !items.some(item => item.type === "compaction")) throw error;
     // A checkpoint Codex would not take: the history after it still goes in.
     log("warn", `codex: injecting history with its compaction checkpoint failed (${error instanceof Error ? error.message : error}); injecting it without`);
-    await server.request("thread/inject_items", { threadId, items: codexHistoryItems(history, { keepCompaction: false }) });
+    await inject(codexHistoryItems(history, { keepCompaction: false }));
   }
 }
 
@@ -313,15 +346,20 @@ async function runTurn(
   const cwd = options.workingDirectory ?? process.cwd();
   const system = options.system ?? "";
   const tools = hostToolDefs(options.tools);
-  const server = await getCodexServer(auth.auth, auth.refresher);
+  const server = await raceAbort(getCodexServer(auth.auth, auth.refresher), signal);
   if (signal?.aborted) throw createAbortError();
-  const choice = await openThread(server, messages, model, cwd, system, tools, auth.threadScope);
+  const choice = await raceAbort(openThread(server, messages, model, cwd, system, tools, auth.threadScope, signal), signal);
+  if (signal?.aborted) throw createAbortError();
   const { threadId, fingerprint, shape, toolShape } = choice;
   clearTimeout(idleTimers.get(threadId));
   const { history, input } = splitCodexPending(choice.pending);
-  if (choice.newInstructions) await server.request("thread/inject_items", { threadId, items: [codexInstructionsItem(choice.newInstructions)] });
-  await injectHistory(server, threadId, history);
-  if (signal?.aborted) throw createAbortError();
+  try {
+    await injectHistory(server, choice, history, signal);
+    if (signal?.aborted) throw createAbortError();
+  } catch (error) {
+    if (!server.closed) scheduleUnload(server, threadId);
+    throw error;
+  }
 
   const tier = codexServiceTier(options.serviceTier, model);
   const state = createCodexStreamState(callbacks, {
