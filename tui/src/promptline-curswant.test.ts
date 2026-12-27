@@ -96,6 +96,30 @@ describe("prompt wrap reuse", () => {
     }
   });
 
+  test("edits reuse the wrapped prefix and shift later rows across added lines", () => {
+    const owner = {};
+    const paste = "abcdef\n".repeat(1_000);
+    getInputLines(paste, 0, 6, 3, 0, owner);
+    for (const at of [paste.length, 3_500, 0]) {
+      for (const text of ["a", "a\nbc", "a\nxyz1234", ""]) {
+        const buffer = paste.slice(0, at) + text + paste.slice(at);
+        const cursor = at + text.length;
+        const slice = spyOn(Array.prototype, "slice");
+        try {
+          const view = getInputLines(buffer, cursor, 6, 3, 1_000, owner);
+          const sizes = slice.mock.results.map(({ value }) => Array.isArray(value) ? value.length : 0);
+          expect(Math.max(0, ...sizes)).toBeLessThanOrEqual(3);
+          expect(view).toEqual(getInputLines(buffer, cursor, 6, 3, 1_000));
+        } finally {
+          slice.mockRestore();
+        }
+        for (const offset of [0, buffer.length]) {
+          expect(getInputLines(buffer, offset, 6, 4, 0, owner)).toEqual(getInputLines(buffer, offset, 6, 4));
+        }
+      }
+    }
+  });
+
   test("wrap boundaries follow changes to flags, combining marks and hard lines", () => {
     const owner = {};
     const prefix = "abcd".repeat(12);

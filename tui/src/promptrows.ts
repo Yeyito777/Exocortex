@@ -159,12 +159,29 @@ function promptRowAt(rows: PromptRow[], offset: number): number {
   return low;
 }
 
+// Keep the editor's private prefix and suffix in place. Spreading a pasted
+// replacement into splice would exceed the argument limit on large edits.
+function replaceWrappedRows(rows: PromptRow[], prefix: number, suffix: number, edit: PromptRow[], shift: number): void {
+  const next = prefix + edit.length;
+  const count = rows.length;
+  const growth = next - suffix;
+  if (growth > 0) rows.length += growth;
+  if (growth) rows.copyWithin(next, suffix, count);
+  if (growth < 0) rows.length += growth;
+  for (let i = 0; i < edit.length; i++) rows[prefix + i] = edit[i];
+  if (shift) {
+    for (let i = next; i < rows.length; i++) {
+      rows[i].start += shift;
+      rows[i].end += shift;
+    }
+  }
+}
+
 function promptRowsForCursor(buffer: string, maxWidth: number, cursor: number, owner?: object): PromptRow[] {
   if (!owner) return promptDisplayRows(buffer, maxWidth);
   const cached = promptWraps.get(owner);
   let start = 0;
-  let limit = buffer.length;
-  let rows: PromptRow[] = [];
+  let prefix = 0;
   if (cached?.maxWidth === maxWidth) {
     if (cached.buffer === buffer) return cached.rows;
     // A new glyph can join the one before it or change which row it fits
@@ -174,26 +191,37 @@ function promptRowsForCursor(buffer: string, maxWidth: number, cursor: number, o
     const near = promptRowAt(cached.rows, cursor - inserted);
     if (maxWidth >= 2 && near > 2 && buffer.startsWith(cached.buffer.slice(0, cached.rows[near].start))) {
       start = cached.rows[near - 2].start;
-      rows = cached.rows.slice(0, near - 2);
+      prefix = near - 2;
     } else {
       const lineStart = cursor > 0 ? buffer.lastIndexOf("\n", cursor - 1) + 1 : 0;
       if (lineStart && cached.buffer.startsWith(buffer.slice(0, lineStart))) {
         start = lineStart;
-        rows = cached.rows.slice(0, promptRowAt(cached.rows, start));
+        prefix = promptRowAt(cached.rows, start);
       }
     }
     // A matching suffix starting with a newline wraps independently of the edit.
     const newline = buffer.indexOf("\n", cursor);
-    if (newline >= 0 && cached.buffer.endsWith(buffer.slice(newline))) limit = newline;
-  }
-  wrapPromptRows(buffer, maxWidth, start, rows, limit);
-  if (cached && limit < buffer.length) {
-    const shift = buffer.length - cached.buffer.length;
-    for (let i = promptRowAt(cached.rows, limit + 1 - shift); i < cached.rows.length; i++) {
-      const row = cached.rows[i];
-      rows.push(shift ? { start: row.start + shift, end: row.end + shift } : row);
+    const rows = cached.rows;
+    if (newline >= 0 && cached.buffer.endsWith(buffer.slice(newline))) {
+      const shift = buffer.length - cached.buffer.length;
+      const suffix = promptRowAt(rows, newline + 1 - shift);
+      // With repeated lines the matching old prefix and suffix can overlap.
+      // If so, just rewrap from the end of the prefix.
+      if (suffix >= prefix) {
+        const edit = wrapPromptRows(buffer, maxWidth, start, [], newline);
+        replaceWrappedRows(rows, prefix, suffix, edit, shift);
+        cached.buffer = buffer;
+        return rows;
+      }
     }
+    // The cached rows are private to this editor. Keep the verified prefix
+    // in place even when the last line changes on every keystroke.
+    rows.length = prefix;
+    wrapPromptRows(buffer, maxWidth, start, rows);
+    cached.buffer = buffer;
+    return rows;
   }
+  const rows = promptDisplayRows(buffer, maxWidth);
   promptWraps.set(owner, { buffer, maxWidth, rows });
   return rows;
 }
