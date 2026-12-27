@@ -211,6 +211,34 @@ describe("view cache session", () => {
     cache.disconnected();
   });
 
+  for (const reason of ["too large", "failed"] as const) {
+    test(`a selected row's ${reason} prefetch waits for a new selection before retrying`, async () => {
+      const store = new ViewCacheStore(null, { maxEntries: 2, maxBytes: 2048, maxEntryBytes: 1024 });
+      const cache = new ViewCache(store, 1, 1);
+      const loads: Extract<Command, { type: "load_conversation" }>[] = [];
+      cache.setContext(() => ({
+        openConvId: "open", request: () => ({ turns: 5, backfillTurns: 0 }), summary: () => ({ streaming: false }),
+      }));
+      cache.connected(command => {
+        if (command.type === "load_conversation") loads.push(command);
+        cache.sent(command);
+      });
+      cache.receive({ type: "history_revisions", revs: {} });
+      cache.selected("target");
+      await until(() => loads.length === 1);
+      const reqId = loads[0]!.reqId!;
+      expect(cache.receive(reason === "too large"
+        ? loaded("target", reqId, "e.1", [entry("x", 2048)])
+        : { type: "error", reqId, message: "Conversation not found" })).toBe(true);
+      expect(store.has("target")).toBe(false);
+      expect(loads).toHaveLength(1);
+      cache.selected(null);
+      cache.selected("target");
+      await until(() => loads.length === 2);
+      cache.disconnected();
+    });
+  }
+
   test("fetches the copy of the conversation the sidebar selection rests on: once it rests, one at a time, unwatched, kept as used", async () => {
     const store = new ViewCacheStore(tempDir(), { maxEntries: 2, maxBytes: 64 * 1024 * 1024, maxEntryBytes: 8 * 1024 * 1024 });
     const cache = new ViewCache(store, 1, 5);

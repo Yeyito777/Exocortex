@@ -905,7 +905,7 @@ export class ViewCache {
     if (kept && copySeq !== undefined) this.copySeqs.set(view.convId, copySeq);
     else this.copySeqs.delete(view.convId);
     if (kept) this.forced.delete(view.convId);
-    else if (onScreen) this.onScreenFetched.set(view.convId, view.rev ?? undefined);
+    else if (onScreen || this.prefetching === view.convId) this.onScreenFetched.set(view.convId, view.rev ?? undefined);
   }
 
   private peekDone(convId: string): void {
@@ -914,7 +914,9 @@ export class ViewCache {
     if ((onScreen || this.prefetching === convId) && this.store.has(convId)) this.context?.().prefetched?.(convId);
     if (this.prefetching === convId) {
       this.prefetching = null;
-      this.prefetch();
+      // Drain only a different selection waiting behind this one. An
+      // error or an oversized answer leaves no copy and would loop here.
+      if (this.prefetchWanted !== convId) this.prefetch();
     }
     this.schedule(onScreen ? Math.min(ON_SCREEN_DELAY_MS, this.refreshDelayMs) : this.refreshDelayMs);
   }
