@@ -1601,13 +1601,22 @@ export class SqliteConversationStore implements ConversationRepository {
     `).get(id) ?? null;
   }
 
+  /** Avoid materializing the policy JSON (including inherited instructions)
+   * for checks which only need a conversation's counters. */
+  private counters(id: string, includeDeleted = false) {
+    assertSafeId(id);
+    return this.db.query<Pick<ConversationRow, "storage_generation" | "stored_message_count" | "deleted_at">, [string]>(`
+      SELECT storage_generation, stored_message_count, deleted_at
+      FROM conversations WHERE id=? ${includeDeleted ? "" : "AND deleted_at IS NULL"}
+    `).get(id);
+  }
+
   has(id: string): boolean {
-    return this.row(id) !== null;
+    return this.counters(id) != null;
   }
 
   hasDeleted(id: string): boolean {
-    const row = this.row(id, true);
-    return row !== null && row.deleted_at !== null;
+    return this.counters(id, true)?.deleted_at != null;
   }
 
   /** What hasDeleted is true for, without copies under way: they are nobody's yet. */
@@ -1688,13 +1697,13 @@ export class SqliteConversationStore implements ConversationRepository {
 
   indexEntryFromConversation(conv: Conversation): ConversationIndexEntry {
     const stat = this.getConversationFileStat(conv.id);
-    const generation = this.loaded.get(conv)?.generation ?? this.row(conv.id, true)?.storage_generation ?? 1;
+    const generation = this.loaded.get(conv)?.generation ?? this.counters(conv.id, true)?.storage_generation ?? 1;
     return { ...summarizeConversation(conv), ...stat, storageGeneration: generation };
   }
 
   indexEntryFromSummary(summary: PersistedConversationSummary): ConversationIndexEntry {
     const stat = this.getConversationFileStat(summary.id);
-    const generation = this.row(summary.id, true)?.storage_generation ?? 1;
+    const generation = this.counters(summary.id, true)?.storage_generation ?? 1;
     return { ...summary, ...stat, storageGeneration: generation };
   }
 
@@ -1766,11 +1775,13 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       this.verifiedRuntimeSchema = version;
     }
-    const row = this.row(id);
-    const revision = this.db.query<{ revision: number }, [string]>(
-      "SELECT revision FROM conversation_runtime_revisions WHERE id=?",
-    ).get(id)?.revision ?? 0;
-    return row ? `${this.openFileIdentity}:${version}:${revision}:${row.storage_generation}:${row.stored_message_count}` : null;
+    assertSafeId(id);
+    const row = this.db.query<{ storage_generation: number; stored_message_count: number; revision: number | null }, [string]>(`
+      SELECT c.storage_generation, c.stored_message_count, r.revision
+      FROM conversations c LEFT JOIN conversation_runtime_revisions r ON r.id=c.id
+      WHERE c.id=? AND c.deleted_at IS NULL
+    `).get(id);
+    return row ? `${this.openFileIdentity}:${version}:${row.revision ?? 0}:${row.storage_generation}:${row.stored_message_count}` : null;
   }
 
   /** Cheap rejection only. These counters never establish integrity or freshness. */
@@ -2311,7 +2322,7 @@ export class SqliteConversationStore implements ConversationRepository {
   /** Install worker-owned read state only if its durable generation still exists. */
   adoptLoadedConversation(result: ConversationLoadResult, includeDeleted = false): boolean {
     const conv = result.conversation;
-    const row = this.row(conv.id, includeDeleted);
+    const row = this.counters(conv.id, includeDeleted);
     if (!row || row.storage_generation !== result.generation
         || row.stored_message_count !== (result.window?.sparse ? result.window.prefixSequence : 0) + conv.messages.length
         || (result.readRevision && result.readRevision !== this.runtimeCacheToken(conv.id))) return false;
@@ -2425,7 +2436,7 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   /** The generation of a conversation's stored row. */
-  storedGeneration(id: string): number | null { return this.row(id, true)?.storage_generation ?? null; }
+  storedGeneration(id: string): number | null { return this.counters(id, true)?.storage_generation ?? null; }
 
   /** An older base still permits a targeted patch, but not a later save over someone else's changes. */
   updateChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): boolean {
@@ -3893,7 +3904,14 @@ export class SqliteConversationStore implements ConversationRepository {
     beforeEntryIndex: number | undefined,
     windowOptions: HistoryWindowOptions,
   ): StoredDisplayHistoryPage | null {
-    const row = this.row(id);
+    assertSafeId(id);
+    type DisplayHead = Pick<ConversationRow, "provider" | "model" | "effort" | "fast_mode" | "ultrafast_mode"
+      | "updated_at" | "last_context_tokens" | "display_entry_count" | "stored_message_count">;
+    const row = this.db.query<DisplayHead, [string]>(`
+      SELECT provider, model, effort, fast_mode, ultrafast_mode, updated_at, last_context_tokens,
+             display_entry_count, stored_message_count
+      FROM conversations WHERE id=? AND deleted_at IS NULL
+    `).get(id);
     if (!row) return null;
     const total = row.display_entry_count;
     const endIndex = Math.max(0, Math.min(beforeEntryIndex === undefined ? total : Math.floor(beforeEntryIndex), total));
@@ -3994,7 +4012,7 @@ export class SqliteConversationStore implements ConversationRepository {
   /** What load_display_blocks asks for (display-blocks.ts), of one snapshot; null when there is no such chat. */
   readDisplayBlocks(id: string, request: DisplayBlocksRequest): StoredDisplayBlocks | null {
     return this.db.transaction(() => {
-      const row = this.row(id);
+      const row = this.counters(id);
       if (!row) return null;
       return { ...answerDisplayBlocks(request, this.displayBlocks(id, request.folded)), storedMessageCount: row.stored_message_count, revision: this.runtimeCacheToken(id) };
     })();

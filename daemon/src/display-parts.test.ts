@@ -457,6 +457,23 @@ test("a stale full part cannot cover the next folded part even with a valid chec
   expect(open).toThrow(ConversationIntegrityError);
 });
 
+test("a page, block, or revision read does not copy the subagent's inherited instructions", () => {
+  const conv = longTurn("read-header", 5);
+  const read = () => ({
+    page: store.loadDisplayPage(conv.id, 5),
+    blocks: store.readDisplayBlocks(conv.id, { ranges: [{ entry: 1, start: 0, end: 1 }], folded: false, maxBytes: 1024 }),
+    revision: store.runtimeCacheToken(conv.id),
+    present: store.has(conv.id),
+    deleted: store.hasDeleted(conv.id),
+  });
+  const before = read();
+  // Fail if a SELECT asks SQLite for the policy column.
+  store.db.run(`CREATE TEMP VIEW conversations AS SELECT id, provider, model, effort, fast_mode, ultrafast_mode,
+    updated_at, last_context_tokens, display_entry_count, stored_message_count, storage_generation, content_bytes,
+    deleted_at, json_extract('not JSON', '$') AS subagent_policy_json FROM main.conversations`);
+  expect(read()).toEqual(before);
+});
+
 test("opening the first block does not walk the headers of all later parts", () => {
   const conv = longTurn("early-block", 30);
   expect(parts()).toBeGreaterThan(2);
