@@ -1208,6 +1208,9 @@ export interface UnqueueMessageCommand {
   reqId?: string;
   /** Stable id is authoritative. convId/text remain optional for daemon-internal/legacy callers. */
   queueId?: string;
+  /** Pulling back into a draft requires this request to remove the entry.
+   * Omitted for idempotent cancellation and reconnect retries. */
+  requirePresent?: true;
   convId?: string;
   text?: string;
 }

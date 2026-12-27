@@ -4320,6 +4320,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         await queueEntryTaken(id);
         const entry = id ? convStore.getQueuedMessageById(id) : undefined;
         const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
+        if (!ok && cmd.requirePresent) {
+          // A peer or a provider already took this entry. Settling its ID
+          // would let the requester restore another copy into its draft.
+          await convStore.queuedChangesStored();
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "This message is no longer queued." });
+          server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
+          break;
+        }
         // A queued child report also has a durable retry record. Cancel both
         // copies before acknowledging, or a restart can bring the report back.
         await Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);

@@ -602,6 +602,29 @@ test("queue edits, moves and repeated cancellation only settle once stored", asy
   expect(early.map(e => e.reqId ?? e.type)).toEqual([]);
 });
 
+test("only the client that removed an entry can pull it back into a draft", async () => {
+  const { id, client, queue, finish } = await busy();
+  const peer = await connect();
+  const queueId = id + ":draft";
+  try {
+    queue("draft");
+    await client.wait(e => e.reqId === "draft" && e.type === "ack", "the queue save");
+    const pull = { type: "unqueue_message", queueId, requirePresent: true };
+    client.send({ ...pull, reqId: "first" });
+    expect((await client.wait(e => e.reqId === "first", "the first pull")).type).toBe("ack");
+    peer.events.length = 0;
+    peer.send({ ...pull, reqId: "stale" });
+    expect((await peer.wait(e => e.reqId === "stale", "the stale pull")).type).toBe("error");
+    const fresh = await peer.wait(e => e.type === "queue_updated", "the fresh queue");
+    expect(fresh.messages.some((row: Json) => row.id === queueId)).toBe(false);
+    expect(fresh.settledQueueIds ?? []).not.toContain(queueId);
+    peer.send({ type: "unqueue_message", queueId, reqId: "legacy" });
+    expect((await peer.wait(e => e.reqId === "legacy", "an idempotent removal")).type).toBe("ack");
+  } finally {
+    await finish();
+  }
+});
+
 test("a refused cancellation is not acknowledged on retry just because the prompt left memory", async () => {
   const { id, client, queue, finish } = await busy();
   queue("cancel");
@@ -675,7 +698,7 @@ test.each(["reparent", "withdraw"])("%s while a parent is storing its queued not
   expect(convStore.getQueuedMessages(manager)).toEqual([]);
 });
 
-test.each(["edit", "reparent", "withdraw by text"])("%s after a provider took a queued report but before the prompt save starts", async action => {
+test.each(["edit", "reparent", "withdraw by text", "pull back"])("%s after a provider took a queued report but before the prompt save starts", async action => {
   const { id, client } = await opened();
   const child = convStore.generateId(), manager = convStore.generateId();
   ids.push(child, manager);
@@ -699,6 +722,7 @@ test.each(["edit", "reparent", "withdraw by text"])("%s after a provider took a 
         if (action === "reparent") moved = runtime.retarget!(child, id, manager, 1);
         else {
           if (action === "edit") client.send({ type: "update_queued_message", reqId: "change", queueId: inputs[0].id, text: "edited", timing: "next-turn" });
+          else if (action === "pull back") client.send({ type: "unqueue_message", reqId: "change", queueId: inputs[0].id, requirePresent: true });
           else client.send({ type: "unqueue_message", reqId: "change", convId: id, text: original });
           client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
           await client.wait(event => event.reqId === "barrier", "the unrelated answer");
@@ -720,7 +744,7 @@ test.each(["edit", "reparent", "withdraw by text"])("%s after a provider took a 
     if (action === "reparent") expect(moved).toBe(0);
     else {
       expect(remained).toBe(true);
-      expect(response?.type).toBe(action === "edit" ? "error" : "ack");
+      expect(response?.type).toBe(action === "withdraw by text" ? "ack" : "error");
     }
     expect(convStore.getQueuedMessages(manager)).toEqual([]);
   } finally {
