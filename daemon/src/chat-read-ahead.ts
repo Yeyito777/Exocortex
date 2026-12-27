@@ -206,7 +206,12 @@ export class RowPages {
       const kept = this.least + (length - this.least) % (this.usable - 4), local = kept <= this.most ? kept : this.least;
       const pointer = this.at + local;
       if (pointer + 4 > this.size || (only && !this.selected(start, id, only))) continue;
-      runs.push([page.readUInt32BE(pointer), Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)))]);
+      const first = page.readUInt32BE(pointer), count = Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)));
+      // Neighbouring messages often spill onto consecutive pages. Ask
+      // for them together so the kernel can issue larger reads.
+      const previous = runs.at(-1);
+      if (previous && previous[0] + previous[1] === first) previous[1] += count;
+      else runs.push([first, count]);
     }
   }
 

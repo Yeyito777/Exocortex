@@ -80,6 +80,23 @@ test("the pages asked for are all that a range is read from, and few others", ()
   expect(pages.size).toBeLessThan(6);
 }));
 
+test("adjacent message overflow shares read-ahead requests", () => withDatabase((db, path) => {
+  const insert = db.prepare("INSERT INTO messages VALUES ('chat', ?, ?)");
+  for (let i = 0; i < 128; i++) insert.run(i, "x".repeat(1_800));
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const { file, pages } = recorded(readFileSync(path));
+  let calls = 0;
+  const ask = file.ask;
+  file.ask = (page, count) => { calls++; ask(page, count); };
+  const root = rootOf(db);
+  new RowPages(file, SIZE).ask(root, ["chat", 0], ["chat", 127]);
+  const rows = db.query<{ pageno: number }, [number]>(
+    "SELECT pageno FROM dbstat WHERE name='messages' AND pageno!=?",
+  ).all(root);
+  expect(pages).toEqual(new Set(rows.map(row => row.pageno)));
+  expect(calls).toBeLessThan(100);
+}));
+
 test("asking for tool results leaves unrelated message overflow alone", () => withDatabase((db, path) => {
   const insert = db.prepare("INSERT INTO message_blobs VALUES ('chat', ?, ?)");
   for (let i = 0; i < 32; i++) insert.run(i, (i % 2 ? "x" : "y").repeat(4_000));
