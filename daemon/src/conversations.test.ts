@@ -4,11 +4,12 @@
 
 import { beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as persistenceModule from "./persistence";
+import * as streamingModule from "./streaming";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { conversationWorkspaceDir, conversationsDir, dataDir, trashedConversationWorkspaceDir, trashDir } from "@exocortex/shared/paths";
 import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
-import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
+import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, currentFolderAgents, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
 import { isSqliteConversationStore, load as loadPersisted } from "./persistence";
@@ -108,6 +109,29 @@ describe("legacy call status markers", () => {
 });
 
 describe("folders", () => {
+  test("turn notices only inspect activity for conversations in a project folder", () => {
+    const project = createFolder("Project for folder agent lookup")!;
+    const subagents = ensureTopLevelFolder("subagents")!;
+    FOLDER_IDS.push(project.id, subagents.id);
+    const other = mkId("outside");
+    const peer = mkId("peer");
+    const self = mkId("self");
+    create(other, "openai", "gpt-5.4", "outside");
+    create(peer, "openai", "gpt-5.4", "peer", undefined, false, project.id);
+    create(self, "openai", "gpt-5.4", "self", undefined, false, project.id);
+    const activity = spyOn(streamingModule, "isStreaming");
+    try {
+      expect(currentFolderAgents(other)).toBeNull();
+      expect(currentFolderAgents(self, { folderId: subagents.id })).toBeNull();
+      expect(activity).not.toHaveBeenCalled();
+      expect(currentFolderAgents(self)).toEqual([{ id: peer, title: "peer" }]);
+      expect(activity).toHaveBeenCalledWith(peer);
+      expect(activity).not.toHaveBeenCalledWith(other);
+    } finally {
+      activity.mockRestore();
+    }
+  });
+
   function rootRows(ids: string[]): { type: "conversation" | "folder"; id: string; sortOrder: number; pinned: boolean }[] {
     return [
       ...listSidebarState().conversations

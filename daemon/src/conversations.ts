@@ -3161,26 +3161,30 @@ export function currentFolderAgents(
   now = Date.now(),
 ): FolderAgentRef[] | null {
   const self = placement ?? summaries.get(id);
-  if (!self || isAppConversation(id)) return null;
-  const candidates: FolderAgentCandidate[] = [];
+  if (self?.folderId == null || isAppConversation(id)) return null;
+  return workingFolderAgents(
+    { id, folderId: self.folderId, parentConversationId: self.parentConversationId ?? null, cwd: null },
+    folderAgentCandidates(self.folderId),
+    findTopLevelFolderByName(SUBAGENTS_FOLDER_NAME)?.id ?? null,
+    now,
+  );
+}
+
+// Lazy so the default subagents folder, like the top level, never scans
+// the chat list. Only look up activity and working directories in this folder.
+function* folderAgentCandidates(folderId: string): Generator<FolderAgentCandidate> {
   for (const summary of summaries.values()) {
-    if (isHiddenConversation(summary.id)) continue;
-    candidates.push({
+    if (summary.folderId !== folderId || isHiddenConversation(summary.id)) continue;
+    yield {
       id: summary.id,
       title: summary.title,
-      folderId: summary.folderId ?? null,
+      folderId,
       parentConversationId: summary.parentConversationId ?? null,
       streaming: streaming.isStreaming(summary.id),
       lastActivityAt: summary.updatedAt,
       cwd: appWorkingDirectory(summary.id) ?? null,
-    });
+    };
   }
-  return workingFolderAgents(
-    { id, folderId: self.folderId ?? null, parentConversationId: self.parentConversationId ?? null, cwd: null },
-    candidates,
-    findTopLevelFolderByName(SUBAGENTS_FOLDER_NAME)?.id ?? null,
-    now,
-  );
 }
 
 export function listFolderConversationIds(folderId: string): string[] {
