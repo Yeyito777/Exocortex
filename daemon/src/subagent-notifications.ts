@@ -759,8 +759,7 @@ export async function readSubagentProgress(): Promise<SubagentProgress> {
       const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
       progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt, id)) : null });
     }
-  }));
-  await ready;
+  })).finally(() => ready); // Even the synchronous fallback must see which notices were already received.
   return progress;
 }
 
@@ -776,7 +775,7 @@ export function notificationDeliveryFailed(notificationId: string): void {
 /** Read whether the uncertain ones are in their parents' transcripts: those are forgotten, the others can be delivered. */
 export async function resolveUncertainNotifications(ids: Iterable<string> = uncertain.keys()): Promise<void> {
   ensureLoaded();
-  await Promise.all([...ids].map(async id => {
+  const results = await Promise.allSettled([...ids].map(async id => {
     const attempt = uncertain.get(id);
     const record = notifications.get(id);
     if (!record) { uncertain.delete(id); return; }
@@ -791,6 +790,9 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
     if (delivered) acknowledgeSubagentNotification(id);
     uncertain.delete(id);
   }));
+  // One failed read cannot let recovery run ahead of another parent's receipt.
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 export function registerSubagentNotificationRuntime(server: object, runtime: SubagentNotificationRuntime): void {

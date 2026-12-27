@@ -23,7 +23,7 @@ import { recoverInterruptedStreams } from "./restart-recovery";
 import { DaemonServer, type ConnectedClient } from "./server";
 import {
   beginPendingSubagentNotification, listPendingSubagentNotifications, mayHaveBeenDelivered, notificationDeliveryFailed,
-  readSubagentProgress, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
+  readSubagentProgress, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 // What only a chat's old prompts say is read in a worker: they come from disk, a second or more.
@@ -271,6 +271,34 @@ test("commands that ended while the daemon was away are reported once, and their
   expect(completions).toHaveLength(3);
   expect(existsSync(left)).toBe(true);
   rmSync(directory, { recursive: true, force: true });
+});
+
+test.each(["another receipt", "a child"])("a failed read of %s never bypasses another delivery check", async mode => {
+  const parent = cold(prompt("parent", LONG_AGO)), child = cold(prompt("task", LONG_AGO));
+  const another = cold(prompt("another", LONG_AGO)), other = cold(prompt("other", LONG_AGO));
+  const record = beginPendingSubagentNotification({ convId: parent }, child, "task", LONG_AGO, 0);
+  beginPendingSubagentNotification({ convId: another }, other, "other", LONG_AGO, 0);
+  reloadPendingSubagentNotifications();
+  const pause = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  const read = spyOn(convStore, "askOffThread").mockImplementation((async (question: string, id: string) => {
+    if (question === "hasMessageMetadata" && id === parent) {
+      entered.resolve();
+      await pause.promise;
+      return true;
+    }
+    if (id === (mode === "another receipt" ? another : other)) throw new Error("read failed");
+    return false;
+  }) as never);
+  try {
+    // Main falls back to synchronous task reads on an error. It must still
+    // see that the first task reached its parent before replaying it.
+    const startup = readSubagentProgress().catch(() => {}).then(() =>
+      listPendingSubagentNotifications().some(item => item.id === record.id));
+    await entered.promise;
+    await new Promise<void>(done => setImmediate(done));
+    pause.resolve();
+    expect(await startup).toBe(false);
+  } finally { pause.resolve(); read.mockRestore(); }
 });
 
 test("a refused receipt read waits for retry without losing other subagent progress", async () => {
