@@ -444,6 +444,16 @@ function compactOldImages(entry: any, index: number, total: number): any {
   };
 }
 
+// A posted queue rewrite can be refused before the writer runs its
+// acknowledgement. Keep each receipt until its exact rows are gone.
+const CLEAR_UNWIND_QUEUE_IDS = `
+  UPDATE unwind_receipts SET superseded_queue_ids_json='[]'
+  WHERE superseded_queue_ids_json <> '[]' AND NOT EXISTS (
+    SELECT 1 FROM json_each(unwind_receipts.superseded_queue_ids_json) old
+    JOIN queued_messages q ON q.id=old.value
+  )
+`;
+
 function sqlPlaceholders(count: number): string {
   return Array.from({ length: count }, () => "?").join(",");
 }
@@ -3469,11 +3479,11 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   acknowledgeRecoveredUnwindQueueCleanup(): void {
-    this.db.query("UPDATE unwind_receipts SET superseded_queue_ids_json='[]'").run();
+    this.db.query(CLEAR_UNWIND_QUEUE_IDS).run();
   }
 
   acknowledgeUnwindQueueCleanup(id: string, operationId: string): void {
-    this.db.query("UPDATE unwind_receipts SET superseded_queue_ids_json='[]' WHERE conversation_id=? AND operation_id=?").run(id, operationId);
+    this.db.query(`${CLEAR_UNWIND_QUEUE_IDS} AND conversation_id=? AND operation_id=?`).run(id, operationId);
   }
 
   removeConversationUnwindReceipt(id: string): void {

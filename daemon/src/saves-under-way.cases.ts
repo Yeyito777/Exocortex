@@ -976,6 +976,50 @@ test.each(["saved", "refused"])("replay admission waits for a strict pullback (%
   }
 });
 
+test("a refused boot cleanup retires only unwind receipts whose old queue rows are gone", async () => {
+  const { id } = await opened();
+  const { id: peer } = await opened();
+  const old = crypto.randomUUID(), gone = crypto.randomUUID();
+  const fresh = crypto.randomUUID(), other = crypto.randomUUID();
+  try {
+    for (const [chat, queueId] of [[id, old], [peer, gone]]) {
+      convStore.suspendQueuedMessageDelivery(chat);
+      await convStore.pushQueuedMessage(chat, "discard", "next-turn", undefined, null, undefined, queueId);
+      convStore.setMessageQueuePersistenceFailureForTest(new Error("queue cleanup refused"));
+      try { expect(await convStore.unwindTo(chat, 0, "cut-" + chat)).toMatchObject({ status: "applied" }); }
+      finally { convStore.setMessageQueuePersistenceFailureForTest(null); }
+      convStore.setActiveJob(chat, new AbortController(), ++clock);
+    }
+    // A stale snapshot from the prior daemon still has one of the two
+    // superseded IDs. New entries can already be present for both chats.
+    await convStore.pushQueuedMessage(id, "discard", "next-turn", undefined, null, undefined, old);
+    await convStore.pushQueuedMessage(id, "fresh", "next-turn", undefined, null, undefined, fresh);
+    await convStore.pushQueuedMessage(peer, "other", "next-turn", undefined, null, undefined, other);
+    expect(persistence.loadUnwindQueueTombstones()).toEqual(new Set([old, gone]));
+    const allow = refuseWrites(path, "DELETE ON queued_messages", "OLD.id='" + old + "'");
+    try {
+      convStore.loadQueuedMessagesFromDisk();
+      expect(convStore.getQueuedMessageById(old)).toBeUndefined();
+      expect(persistence.loadUnwindQueueTombstones()).toEqual(new Set([old]));
+      // A late receipt for the live cut must not retire this ID either.
+      persistence.acknowledgeUnwindQueueCleanup(id, "cut-" + id);
+      expect(persistence.loadUnwindQueueTombstones()).toEqual(new Set([old]));
+      convStore.loadQueuedMessagesFromDisk();
+      expect(convStore.getQueuedMessageById(old)).toBeUndefined();
+    } finally { allow(); }
+    convStore.loadQueuedMessagesFromDisk();
+    expect(persistence.loadUnwindQueueTombstones()).toEqual(new Set());
+    expect(convStore.listInternalQueuedMessages().map(entry => entry.id)).toEqual([fresh, other]);
+    expect(persistence.loadQueuedMessages().map(entry => entry.id)).toEqual([fresh, other]);
+  } finally {
+    for (const chat of [id, peer]) {
+      convStore.resumeQueuedMessageDelivery(chat);
+      convStore.clearQueuedMessages(chat);
+      convStore.clearActiveJob(chat);
+    }
+  }
+});
+
 test("a lost enqueue acknowledgement cannot resurrect a follow-up superseded by an unwind", async () => {
   const { id } = await opened();
   const queueId = crypto.randomUUID();
