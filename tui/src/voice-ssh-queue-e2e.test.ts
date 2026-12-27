@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
@@ -137,6 +137,57 @@ describe("voice recall real TUI flow", () => {
       expect(localDaemon.commands.filter(c => isUserMessageDispatchCommand(c) || c.type === "btw_query")).toEqual([]);
     }, 20_000);
   }
+
+  test("a second Ctrl-W keeps the first unconfirmed edit in its original chat", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, fakeDaemon, localDaemon, runtime } = await launchVoiceTui("ssh");
+    const rows = () => screen.plainRows().join("\n");
+    const prompt = () => screen.plainRows().slice(17).join("");
+    const convId = "original";
+    fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5",
+      effort: "high", fastMode: false });
+    await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+    const sends = () => fakeDaemon.commands.filter(isUserMessageDispatchCommand);
+    for (const text of ["one", "two"]) {
+      const before = sends().length;
+      proc.stdin.write("proposal " + text + " /queue 5m\r");
+      await waitFor(() => sends().length > before);
+    }
+    proc.stdin.write("/ssh cancel\r");
+    await waitFor(() => rows().includes("Connected daemon: local"));
+    proc.stdin.write("/ssh fixture\r");
+    await waitFor(() => rows().includes("Delivery unconfirmed") && rows().includes("proposal two"));
+    const recall = async (text: string) => {
+      proc.stdin.write("\x17");
+      await waitFor(() => rows().includes("Edit message:"));
+      proc.stdin.write("\r");
+      await waitFor(() => !rows().includes("Edit message:") && prompt().includes(text));
+    };
+    await recall("proposal two");
+    proc.stdin.write(" edited");
+    await waitFor(() => prompt().includes("proposal two edited"));
+    await recall("proposal one");
+    expect(rows()).toContain("proposal two edited");
+
+    // A refused pullback restores the prompt it displaced, with its
+    // original binding. It should not also leave a second copy in Queue.
+    fakeDaemon.broadcast({ type: "queue_updated", messages: [{ id: "real", convId,
+      text: "another entry", createdAt: 14, timing: "message-end", source: "daemon" }] });
+    await waitFor(() => rows().includes("another entry"));
+    await recall("another entry");
+    const remove = await waitFor(() => fakeDaemon.commands.find(c => c.type === "unqueue_message"));
+    fakeDaemon.broadcast({ type: "error", reqId: remove.reqId, convId, message: "change refused" });
+    await waitFor(() => prompt().includes("proposal one"));
+    proc.kill("SIGTERM");
+    await proc.exited;
+    const file = join(runtime, "prompt-drafts", "unconfirmed", proc.pid + ".json");
+    expect(JSON.parse(readFileSync(file, "utf8")).drafts).toEqual([
+      { route: "ssh:fixture", convId, text: "proposal one" },
+      { route: "ssh:fixture", convId, text: "proposal two edited" },
+    ]);
+    expect(sends()).toHaveLength(2);
+    expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+  }, 20_000);
 
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     test(`a switched first prompt survives ${signal} and a fresh TUI without resubmission`, async () => {

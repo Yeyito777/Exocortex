@@ -75,14 +75,32 @@ export class RouteDraftStore {
     this.canClaim = disk.otherOrphans;
     if (drafts) {
       this.files.set(disk.file.path, disk);
-      for (const { route: target, convId, text, images, replyTo } of drafts) {
-        const message: UserMessage = { role: "user", text, images,
-          metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null };
-        this.owner.set(message, disk);
-        this.entries(target).set(message, convId);
-      }
+      for (const draft of drafts) this.restore(draft, disk);
     }
     return this.entries(route);
+  }
+
+  private restore({ route, convId, text, images, replyTo }: SavedDraft, disk: DraftFile): UserMessage {
+    const message: UserMessage = { role: "user", text, images,
+      metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null };
+    this.owner.set(message, disk);
+    this.entries(route).set(message, convId);
+    return message;
+  }
+
+  /** A second Ctrl-W replaced the recalled draft. Keep the first one,
+   * including edits and attachments, in its original chat. A refused
+   * pullback can still return that same copy to the prompt. */
+  putBackRecall(): (() => boolean) | undefined {
+    const prior = this.recall;
+    if (!prior) return;
+    this.recall = undefined;
+    const message = this.restore(prior, this.owner.get(prior)!);
+    return () => {
+      if (this.recall || !this.entries(prior.route).delete(message)) return false;
+      this.recall = prior;
+      return true;
+    };
   }
 
   /** Ctrl-W moves this entry into the prompt. Keep its saved copy bound

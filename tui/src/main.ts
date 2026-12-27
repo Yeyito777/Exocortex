@@ -293,6 +293,7 @@ interface Pullback {
   queueId: string;
   before: PromptSnapshot;
   recalled: PromptSnapshot;
+  restoreRecall?: () => boolean;
   disconnected?: true;
   voice?: VoiceCorrection;
   submit?: HeldSubmit;
@@ -1050,7 +1051,7 @@ function onDaemonEvent(event: Event): void {
         if (event.type === "error") {
           // After a lost reply the original pull may have worked. Never
           // erase that text, or a correction typed before a refusal.
-          if (!recall.disconnected && stillInPrompt(recall.recalled)) {
+          if (!recall.disconnected && stillInPrompt(recall.recalled) && (recall.restoreRecall?.() ?? true)) {
             replacePrompt(state, recall.before.inputBuffer);
             Object.assign(state, recall.before);
           }
@@ -2392,7 +2393,10 @@ function confirmSelectedEditMessage(): void {
   }
   const before = selected?.queuedMessage?.id ? promptSnapshot() : null;
   const recovering = selected?.message && state.routeDrafts.has(selected.message);
+  switchedDrafts.observePrompt(promptDrafts, state);
   const er = confirmEditMessage(state);
+  const restoreRecall = er.action === "edit_waiting" || er.action === "edit_queued" || er.action === "edit_sent"
+    ? switchedDrafts.putBackRecall() : undefined;
   if (recovering && er.action === "edit_waiting") {
     switchedDrafts.recalled(activeRouteKey, state.convId, selected.message!);
     switchedDrafts.observePrompt(promptDrafts, state);
@@ -2408,7 +2412,7 @@ function confirmSelectedEditMessage(): void {
       state.pendingQueueRemovalIds.add(queueId);
       const reqId = daemon.unqueueMessage(queueId, queueContentHash(er.queuedMessage),
         er.queuedMessage.optimistic ? undefined : er.queuedMessage.timing);
-      pullbacks.set(reqId, { convId: state.convId, queueId, before, recalled: promptSnapshot() });
+      pullbacks.set(reqId, { convId: state.convId, queueId, before, restoreRecall, recalled: promptSnapshot() });
     }
   } else if (er.action === "edit_sent" && state.convId) {
     const convId = state.convId;
