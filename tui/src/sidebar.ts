@@ -69,10 +69,7 @@ export { moveSelection } from "./sidebar/navigation";
 export { handleSidebarPromptKey } from "./sidebar/promptcontroller";
 export { renderSidebar } from "./sidebar/render";
 export { buildDisplayRows } from "./sidebar/rows";
-export {
-  handleSidebarScrollAction,
-  scrollSidebar,
-} from "./sidebar/scroll";
+export { handleSidebarScrollAction } from "./sidebar/scroll";
 export {
   focusConversationAt,
   focusConversationById,

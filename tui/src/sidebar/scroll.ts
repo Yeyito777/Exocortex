@@ -85,6 +85,7 @@ function applySidebarCursorViewport(
   });
   sidebar.scrollOffset = visible.viewStart;
   sidebar.pendingDeleteId = null;
+  sidebar.pendingDeleteItem = null;
 }
 
 /**
@@ -171,10 +172,4 @@ export function handleSidebarScrollAction(action: Action, sidebar: SidebarState,
     action === "scroll_page_down" ? "top" : action === "scroll_page_up" ? "bottom" : null,
   );
   return true;
-}
-
-/** Scroll the sidebar list by a number of entries (positive = down, negative = up). */
-export function scrollSidebar(sidebar: SidebarState, delta: number): void {
-  const maxOffset = Math.max(0, buildDisplayRows(sidebar).length - 1);
-  sidebar.scrollOffset = Math.max(0, Math.min(sidebar.scrollOffset + delta, maxOffset));
 }

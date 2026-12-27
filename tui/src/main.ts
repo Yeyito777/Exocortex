@@ -2733,6 +2733,7 @@ function handleMouse(ev: MouseEvent, moreWheelTicks: boolean): void {
   }
 
   const previousOffset = state.scrollOffset;
+  const previousSidebarOffset = state.sidebar.scrollOffset;
   const result = handleMouseEvent(ev, state);
 
   switch (result.type) {
@@ -2769,6 +2770,9 @@ function handleMouse(ev: MouseEvent, moreWheelTicks: boolean): void {
   }
 
   maybeRequestOlderHistory();
+  // Sidebar ticks already clamp both the selection and the viewport.
+  // Show their final position once per input read.
+  if (moreWheelTicks && state.sidebar.scrollOffset !== previousSidebarOffset) return;
   // Keep every tick, including its paging decision. Repaint a run of
   // identical history scrolls on the last tick in this very input read.
   // The first paint can change the scroll limits. Smooth terminals also

@@ -26,11 +26,11 @@ import { isScratchpadExpanded, scrollScratchpad, toggleScratchpadExpansion } fro
 import {
   activateSidebarItem,
   handleSidebarActionMenuMouse,
+  handleSidebarScrollAction,
   openSelectedSidebarActionMenu,
   sidebarActionMenuAnchorRow,
   sidebarActionMenuHitTest,
   sidebarHitTest,
-  scrollSidebar,
   SIDEBAR_WIDTH,
 } from "./sidebar";
 import { mouse_cursor_pointer, mouse_cursor_text, mouse_cursor_hand } from "./terminal";
@@ -431,7 +431,9 @@ export function handleMouseEvent(ev: MouseEvent, state: RenderState): KeyResult 
     const delta = button === 64 ? SCROLL_LINES : -SCROLL_LINES;
 
     if (inSidebar) {
-      scrollSidebar(sidebar, button === 64 ? -1 : 1);
+      // Rendering keeps the selected item visible. As with Ctrl+Y/E,
+      // move it only when the next tick would push it out of view.
+      handleSidebarScrollAction(button === 64 ? "scroll_line_up" : "scroll_line_down", sidebar, state.rows);
       return { type: "handled" };
     }
 

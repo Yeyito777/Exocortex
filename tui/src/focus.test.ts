@@ -1,6 +1,7 @@
 import { spyOn, describe, expect, test } from "bun:test";
 import { continuesPromptEdit, handleFocusedKey } from "./focus";
 import { parseInput, type KeyEvent } from "./input";
+import { handleMouseEvent } from "./mouse";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
 import { handleEvent } from "./events";
@@ -2018,6 +2019,39 @@ describe("sidebar Ctrl scrolling", () => {
     state.sidebar.selectedId = "conv-5";
     return state;
   }
+
+  test("the sidebar wheel scrolls past either selection edge without opening a chat", () => {
+    const state = setupSidebarScrollState();
+    state.convId = "conv-1";
+    state.mouseCursor = "hand";
+    const sidebar = state.sidebar;
+    sidebar.selectedItem = { type: "conversation", id: "conv-5" };
+    sidebar.pendingDeleteId = sidebar.selectedId;
+    sidebar.pendingDeleteItem = sidebar.selectedItem;
+    const press = (button: number) => handleMouseEvent({
+      type: "mouse", action: "press", button, col: 5, row: 5, shift: false, ctrl: false, meta: false,
+    }, state);
+    const wheel = (button: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        expect(press(button)).toEqual({ type: "handled" });
+        renderSidebar(sidebar, state.rows, true, state.convId);
+      }
+    };
+    wheel(65, 4);
+    expect(sidebar.selectedId).toBe("conv-5");
+    wheel(65, 4);
+    expect(sidebar.scrollOffset).toBe(6);
+    expect(sidebar.selectedId).toBe("conv-7");
+    expect(sidebar.pendingDeleteItem).toBeNull();
+    expect(sidebar.pendingDeleteId).toBeNull();
+    expect(sidebarHitTest(5, state.rows, sidebar)).toEqual({ type: "conversation", id: "conv-9" });
+    wheel(64, 8);
+    expect(sidebar.scrollOffset).toBe(0);
+    expect(sidebar.selectedId).toBe("conv-6");
+    expect(state.scrollOffset).toBe(7);
+    expect(state.convId).toBe("conv-1");
+    expect(press(0)).toEqual({ type: "load_conversation", convId: "conv-3" });
+  });
 
   test("Ctrl+Y uses chat-history sticky-cursor scrolling on the sidebar", () => {
     const state = setupSidebarScrollState();
