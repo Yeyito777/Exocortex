@@ -57,7 +57,10 @@ function urgentStore(path: string) {
 }
 function takeStore({ path, readAhead }: JobRequest) {
   const index = idleStores.findIndex(store => store.path === path);
-  return index < 0 ? new SqliteConversationStore({ path, readonly: true, readAhead, transferRuntimeReads: true }) : idleStores.splice(index, 1)[0];
+  if (index >= 0) return idleStores.splice(index, 1)[0];
+  return new SqliteConversationStore({
+    path, readonly: true, readAhead, transferRuntimeReads: true, laneFull: () => active.length >= ACTIVE_JOBS,
+  });
 }
 function giveStore(store: SqliteConversationStore) {
   idleStores.push(store);

@@ -180,7 +180,8 @@ test("pages that hold something else by now do no harm", () => {
 
 test("stays ahead of a reader, starts over with another, and leaves this process its locks", () => withDatabase((db, path) => {
   fill(db);
-  const ahead = new ChatReadAhead(db, path), asked: string[] = [];
+  let full = false;
+  const ahead = new ChatReadAhead(db, path, undefined, () => full), asked: string[] = [];
   const ask = RowPages.prototype.ask;
   RowPages.prototype.ask = function (root, from, to) { if (root === rootOf(db)) asked.push(`${from.join(" ")}-${to[1]}`); return ask.call(this, root, from, to); };
   try {
@@ -194,7 +195,22 @@ test("stays ahead of a reader, starts over with another, and leaves this process
     expect(asked).toEqual([]);
     ahead.messages("z", 1_400, 1_500, 1_500);
     ahead.messages("chat", 1_400, 1_500, 1_500);
-    expect(asked).toEqual(["z 1400-1499", "chat 1400-1499"]);
+    expect(asked.splice(0)).toEqual(["z 1400-1499", "chat 1400-1499"]);
+    // Smaller reads while the lane is full. No gaps or re-reading
+    // when another load finishes or arrives midway through this one.
+    full = true;
+    ahead.messages("chat", 0, 128, 1_500);
+    expect(asked.splice(0)).toEqual(["chat 0-127", "chat 128-255"]);
+    ahead.messages("chat", 128, 256, 1_500);
+    expect(asked.splice(0)).toEqual(["chat 256-383"]);
+    full = false;
+    ahead.messages("chat", 256, 384, 1_500);
+    expect(asked.splice(0)).toEqual(["chat 384-895"]);
+    full = true;
+    ahead.messages("chat", 384, 512, 1_500);
+    expect(asked).toEqual([]);
+    ahead.messages("z", 0, 128, 400);
+    expect(asked).toEqual(["z 0-399"]);
   } finally { RowPages.prototype.ask = ask; }
   expect(heldLocks([path])).toHaveLength(1);
 }));

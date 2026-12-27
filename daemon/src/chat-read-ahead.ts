@@ -352,7 +352,12 @@ export class ChatReadAhead {
   private asked = 0;
   private read = 0;
 
-  constructor(private readonly db: Database, private readonly path: string, private readonly slot?: Int32Array) {}
+  constructor(
+    private readonly db: Database,
+    private readonly path: string,
+    private readonly slot?: Int32Array,
+    private readonly laneFull?: () => boolean,
+  ) {}
 
   /** Short loads still count the replay rows and the users before the prompt. */
   countBefore(id: string, sequence: number, kind: "replay" | "user"): void {
@@ -371,8 +376,12 @@ export class ChatReadAhead {
     if (process.platform !== "linux") return;
     if (id !== this.id || from !== this.read) { this.id = id; this.asked = from; }
     this.read = to;
-    while (this.asked < last && this.asked < to + STEP_ROWS) {
-      const end = Math.min(last, this.asked + STEP_ROWS);
+    // A cold tree walk blocks this worker. On a full lane, stay one
+    // 128-row loader turn ahead. Splitting chats that already fit in
+    // a single walk costs more than it saves.
+    const step = last > STEP_ROWS && this.laneFull?.() ? 128 : STEP_ROWS;
+    while (this.asked < last && this.asked < to + step) {
+      const end = Math.min(last, this.asked + step);
       this.open();
       for (const root of this.roots) this.pages!.ask(root, [id, this.asked], [id, end - 1]);
       this.asked = end;
