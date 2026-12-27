@@ -1,3 +1,5 @@
+import { join } from "node:path";
+import { runSqliteCases } from "../sqlite-cases-test-helper";
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { appendBtwQueryInstructions, BTW_READ_ONLY_TOOLS, BtwSessionManager } from ".";
@@ -171,7 +173,7 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(owner, {
+      await manager.start(owner, {
         type: "btw_query",
         sessionId: "session-1",
         convId,
@@ -264,7 +266,7 @@ describe("conversation-owned BTW sessions", () => {
       expect(persisted.get(convId)?.blocks?.some(block => block.type === "thinking")).toBe(true);
 
       // Any client viewing the conversation can close its retained panel.
-      expect(manager.close(peer, convId, "session-1")).toBe("closed");
+      expect(await manager.close(peer, convId, "session-1")).toBe("closed");
       expect(run.options.signal?.aborted).toBe(true);
       expect(sourceAbort.signal.aborted).toBe(false);
       expect(manager.getSnapshot(convId)).toBeNull();
@@ -303,7 +305,7 @@ describe("conversation-owned BTW sessions", () => {
       }) as RunAgentLoop,
     });
     try {
-      manager.start(client, { type: "btw_query", sessionId: "aside", convId, startedAt: 1, query: "why?" });
+      await manager.start(client, { type: "btw_query", sessionId: "aside", convId, startedAt: 1, query: "why?" });
       expect(text).toBe("");
       const accepted = writes;
       manager.dispose();
@@ -353,7 +355,7 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(client, {
+      await manager.start(client, {
         type: "btw_query",
         sessionId: "live-tool-session",
         convId,
@@ -398,7 +400,7 @@ describe("conversation-owned BTW sessions", () => {
       });
       expect(JSON.stringify(replay)).not.toContain("late README contents");
 
-      expect(manager.close(client, convId, "live-tool-session")).toBe("closed");
+      expect(await manager.close(client, convId, "live-tool-session")).toBe("closed");
       await new Promise(resolve => setTimeout(resolve, 0));
     } finally {
       manager.dispose();
@@ -443,7 +445,7 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(client, {
+      await manager.start(client, {
         type: "btw_query",
         sessionId: "suspended-tool-session",
         convId,
@@ -479,7 +481,7 @@ describe("conversation-owned BTW sessions", () => {
         },
       ]);
 
-      expect(manager.close(client, convId, "suspended-tool-session")).toBe("closed");
+      expect(await manager.close(client, convId, "suspended-tool-session")).toBe("closed");
       await new Promise(resolve => setTimeout(resolve, 0));
     } finally {
       manager.dispose();
@@ -508,14 +510,14 @@ describe("conversation-owned BTW sessions", () => {
       saveConversationBtwState: state => { persisted = clonePersistenceState(state); },
     });
     try {
-      manager.start(client, { type: "btw_query", sessionId: "aside", convId, query: "first", startedAt: 1 });
+      await manager.start(client, { type: "btw_query", sessionId: "aside", convId, query: "first", startedAt: 1 });
       await done.promise;
       expect(manager.hasRunningProvider("deepseek")).toBe(false);
       expect(manager.getSnapshot(convId)?.phase).toBe("error");
       expect(persisted.btws.get(convId)?.phase).toBe("error");
       expect(events.get(client.id)?.at(-1)).toMatchObject({ type: "btw_error", message: "Provider interrupted" });
       expect(client.socket.listenerCount("close")).toBe(0);
-      manager.followup(client, {
+      await manager.followup(client, {
         type: "btw_followup", sessionId: "aside", turnId: "retry", convId, query: "again", startedAt: 2,
       });
       expect(runs).toBe(2);
@@ -558,7 +560,7 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(client, {
+      await manager.start(client, {
         type: "btw_query",
         sessionId: "panel-session",
         convId,
@@ -572,7 +574,7 @@ describe("conversation-owned BTW sessions", () => {
         turns: [{ id: "panel-session", query: "first aside question", text: "first aside answer" }],
       });
 
-      manager.followup(client, {
+      await manager.followup(client, {
         type: "btw_followup",
         sessionId: "panel-session",
         turnId: "followup-turn",
@@ -608,7 +610,7 @@ describe("conversation-owned BTW sessions", () => {
         && event.sessionId === "panel-session" && event.turnId === "followup-turn")).toBe(true);
       expect(events.get(client.id)?.some(event => event.type === "btw_closed")).toBe(false);
 
-      expect(manager.close(client, convId, "panel-session")).toBe("closed");
+      expect(await manager.close(client, convId, "panel-session")).toBe("closed");
     } finally {
       manager.dispose();
       convStore.remove(convId);
@@ -640,12 +642,12 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(client, { type: "btw_query", sessionId: "first-session", convId: firstId, query: "first query", startedAt: 1 });
-      manager.start(client, { type: "btw_query", sessionId: "second-session", convId: secondId, query: "second query", startedAt: 2 });
+      await manager.start(client, { type: "btw_query", sessionId: "first-session", convId: firstId, query: "first query", startedAt: 1 });
+      await manager.start(client, { type: "btw_query", sessionId: "second-session", convId: secondId, query: "second query", startedAt: 2 });
 
       expect(manager.getSnapshot(firstId)?.query).toBe("first query");
       expect(manager.getSnapshot(secondId)?.query).toBe("second query");
-      expect(manager.close(client, firstId, "first-session")).toBe("closed");
+      expect(await manager.close(client, firstId, "first-session")).toBe("closed");
       expect(signals.get("first query")?.aborted).toBe(true);
       expect(signals.get("second query")?.aborted).toBe(false);
       expect(manager.getSnapshot(secondId)?.sessionId).toBe("second-session");
@@ -681,8 +683,8 @@ describe("conversation-owned BTW sessions", () => {
     const command = { type: "btw_query" as const, sessionId: "stable-session", convId, query: "once", startedAt: 1 };
 
     try {
-      manager.start(original, command);
-      manager.start(reconnected, command);
+      await manager.start(original, command);
+      await manager.start(reconnected, command);
       expect(runCount).toBe(1);
       expect(events.get(reconnected.id)?.at(-1)).toMatchObject({
         type: "btw_snapshot",
@@ -699,15 +701,15 @@ describe("conversation-owned BTW sessions", () => {
         text: "after reconnect",
       });
 
-      expect(manager.close(reconnected, convId, "stable-session")).toBe("closed");
+      expect(await manager.close(reconnected, convId, "stable-session")).toBe("closed");
       // A duplicate close is acknowledged so the replaying client can settle it.
-      expect(manager.close(reconnected, convId, "stable-session")).toBe("already_closed");
+      expect(await manager.close(reconnected, convId, "stable-session")).toBe("already_closed");
       expect(events.get(reconnected.id)?.at(-1)).toEqual({ type: "btw_closed", convId, sessionId: "stable-session" });
 
       const newer = { ...command, sessionId: "newer-session", query: "newer", startedAt: 2 };
-      manager.start(reconnected, newer);
+      await manager.start(reconnected, newer);
       expect(runCount).toBe(2);
-      manager.start(original, command);
+      await manager.start(original, command);
       expect(runCount).toBe(2);
       expect(manager.getSnapshot(convId)?.sessionId).toBe("newer-session");
       expect(events.get(original.id)?.at(-1)).toMatchObject({
@@ -715,10 +717,10 @@ describe("conversation-owned BTW sessions", () => {
         btw: { sessionId: "newer-session" },
       });
 
-      expect(manager.close(reconnected, convId, "newer-session")).toBe("closed");
+      expect(await manager.close(reconnected, convId, "newer-session")).toBe("closed");
       convStore.remove(convId);
       expect(convStore.undoDelete()?.type).toBe("conversation");
-      manager.start(original, command);
+      await manager.start(original, command);
       expect(runCount).toBe(2);
       expect(manager.getSnapshot(convId)).toBeNull();
       expect(events.get(original.id)?.at(-1)).toEqual({ type: "btw_snapshot", convId, btw: null });
@@ -752,22 +754,22 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      manager.start(client, { type: "btw_query", sessionId: "durable-session", convId, query: "persist", startedAt: 1 });
+      await manager.start(client, { type: "btw_query", sessionId: "durable-session", convId, query: "persist", startedAt: 1 });
       events.set(client.id, []);
-      expect(manager.close(client, convId, "durable-session")).toBe("failed");
+      expect(await manager.close(client, convId, "durable-session")).toBe("failed");
       expect(manager.getSnapshot(convId)?.sessionId).toBe("durable-session");
       expect((signal as unknown as AbortSignal).aborted).toBe(false);
       expect(events.get(client.id)?.some(event => event.type === "btw_closed")).toBe(false);
       expect(events.get(client.id)?.some(event => event.type === "btw_snapshot")).toBe(true);
 
       failEmptySave = false;
-      expect(manager.close(client, convId, "durable-session")).toBe("closed");
+      expect(await manager.close(client, convId, "durable-session")).toBe("closed");
       expect((signal as unknown as AbortSignal).aborted).toBe(true);
       expect(manager.getSnapshot(convId)).toBeNull();
 
       events.set(client.id, []);
       failEmptySave = true;
-      expect(manager.close(client, convId, "unseen-session")).toBe("failed");
+      expect(await manager.close(client, convId, "unseen-session")).toBe("failed");
       expect(events.get(client.id)?.some(event => event.type === "btw_mutation_settled")).toBe(false);
       expect(events.get(client.id)?.some(event => event.type === "btw_snapshot")).toBe(true);
       failEmptySave = false;
@@ -799,9 +801,9 @@ describe("conversation-owned BTW sessions", () => {
     });
 
     try {
-      first.start(client, command);
+      await first.start(client, command);
       expect(firstRuns).toBe(1);
-      expect(first.close(client, convId, command.sessionId)).toBe("closed");
+      expect(await first.close(client, convId, command.sessionId)).toBe("closed");
       first.dispose();
       await new Promise(resolve => setTimeout(resolve, 0));
 
@@ -814,7 +816,7 @@ describe("conversation-owned BTW sessions", () => {
         saveConversationBtwState: state => { persisted = clonePersistenceState(state); },
       });
       try {
-        restarted.start(client, command);
+        await restarted.start(client, command);
         expect(replayRuns).toBe(0);
         expect(restarted.getSnapshot(convId)).toBeNull();
         expect(events.get(client.id)?.at(-1)).toEqual({ type: "btw_snapshot", convId, btw: null });
@@ -827,7 +829,7 @@ describe("conversation-owned BTW sessions", () => {
     }
   });
 
-  test("retains persisted panels before conversations load and recovers running work as an error", () => {
+  test("retains persisted panels before conversations load and recovers running work as an error", async () => {
     const complete: ConversationBtw = {
       sessionId: "complete-session",
       query: "complete query",
@@ -892,7 +894,7 @@ describe("conversation-owned BTW sessions", () => {
         btw: null,
       });
 
-      expect(manager.close(client, "complete-conv", "complete-session")).toBe("closed");
+      expect(await manager.close(client, "complete-conv", "complete-session")).toBe("closed");
       expect(saved.has("complete-conv")).toBe(false);
       expect(saved.has("running-conv")).toBe(true);
     } finally {
@@ -940,11 +942,11 @@ describe("reviewed aside mutations", () => {
     };
   }
 
-  test("a follow-up cannot attach to an unseen answer in the same session, including after a lost refusal", () => {
+  test("a follow-up cannot attach to an unseen answer in the same session, including after a lost refusal", async () => {
     const f = setup();
     const follow = { ...f.query, type: "btw_followup" as const, sessionId: "panel", turnId: "late", expectedTurnId: "panel" };
     try {
-      f.manager.followup(f.client, follow);
+      await f.manager.followup(f.client, follow);
       expect(f.manager.getSnapshot(f.convId)?.turns?.map(t => t.id)).toEqual(["panel", "peer"]);
       expect(f.events()).toMatchObject([
         { type: "btw_mutation_settled", mutation: "followup", turnId: "late", refusal: expect.any(String) },
@@ -952,90 +954,93 @@ describe("reviewed aside mutations", () => {
         { type: "error", reqId: follow.reqId },
       ]);
       f.reload();
-      f.manager.followup(f.client, follow);
+      await f.manager.followup(f.client, follow);
       expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", turnId: "late", refusal: expect.any(String) });
       expect(f.manager.getSnapshot(f.convId)?.turns?.length).toBe(2);
     } finally { f.cleanup(); }
   });
 
-  test("a follow-up to the reviewed answer settles again after its own turn has advanced the panel", () => {
+  test("a follow-up to the reviewed answer settles again after its own turn has advanced the panel", async () => {
     const f = setup();
     const follow = { ...f.query, type: "btw_followup" as const, sessionId: "panel", turnId: "latest", expectedTurnId: "peer" };
     try {
-      f.manager.followup(f.client, follow);
+      await f.manager.followup(f.client, follow);
       expect(f.manager.getSnapshot(f.convId)?.turns?.map(t => t.id)).toEqual(["panel", "peer", "latest"]);
       f.reload();
-      f.manager.followup(f.client, follow);
+      await f.manager.followup(f.client, follow);
       expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", turnId: "latest", mutation: "followup" });
       expect(f.events()[0]).not.toHaveProperty("refusal");
       expect(f.manager.getSnapshot(f.convId)?.turns?.length).toBe(3);
     } finally { f.cleanup(); }
   });
 
-  test("a close for an earlier question refuses without deleting its successor", () => {
+  test("a close for an earlier question refuses without deleting its successor", async () => {
     const f = setup();
     try {
-      f.manager.close(f.client, f.convId, "panel", true, { reqId: "end", expectedTurnId: "panel" });
+      await f.manager.close(f.client, f.convId, "panel", true, { reqId: "end", expectedTurnId: "panel" });
       expect(f.manager.getSnapshot(f.convId)?.query).toBe("another question");
       expect(f.events()).toMatchObject([
         { type: "btw_mutation_settled", reqId: "end", mutation: "close", refusal: expect.any(String) },
         { type: "btw_snapshot", btw: { sessionId: "panel" } },
         { type: "error", reqId: "end" },
       ]);
-      expect(f.manager.close(f.client, f.convId, "panel", true, { reqId: "end-peer", expectedTurnId: "peer" })).toBe("closed");
+      expect(await f.manager.close(f.client, f.convId, "panel", true, { reqId: "end-peer", expectedTurnId: "peer" })).toBe("closed");
       expect(f.manager.getSnapshot(f.convId)).toBeNull();
     } finally { f.cleanup(); }
   });
 
-  for (const start of [true, false]) test(`a refused ${start ? "new aside" : "follow-up"} stays refused across a lost reply and restart`, () => {
+  for (const start of [true, false]) test(`a refused ${start ? "new aside" : "follow-up"} stays refused across a lost reply and restart`, async () => {
     const f = setup();
     const send = () => start ? f.manager.start(f.client, f.query)
       : f.manager.followup(f.client, { ...f.query, type: "btw_followup", sessionId: "other", turnId: "late" });
     const refused = { type: "btw_mutation_settled", mutation: start ? "start" : "followup", refusal: expect.any(String), reqId: "start-new" };
     try {
-      send();
+      await send();
       expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("panel");
       expect(f.events()).toMatchObject([refused, { type: "btw_snapshot", btw: { sessionId: "panel" } }, { type: "error", reqId: "start-new" }]);
-      f.manager.close(f.client, f.convId, "panel");
+      await f.manager.close(f.client, f.convId, "panel");
       f.reload();
-      send();
+      await send();
       expect(f.events()[0]).toMatchObject(refused);
       expect(f.manager.getSnapshot(f.convId)).toBeNull();
     } finally { f.cleanup(); }
   });
 
-  test("a targeted close catches up an already replaced panel", () => {
+  test("a targeted close catches up an already replaced panel", async () => {
     const f = setup();
     try {
-      expect(f.manager.close(f.client, f.convId, "old", true, { reqId: "end", expectedTurnId: "old" })).toBe("already_closed");
+      expect(await f.manager.close(f.client, f.convId, "old", true, { reqId: "end", expectedTurnId: "old" })).toBe("already_closed");
       expect(f.events().at(-1)).toMatchObject({ type: "btw_snapshot", btw: { sessionId: "panel" } });
     } finally { f.cleanup(); }
   });
 
-  test("an accepted start is still accepted on replay with a panel open", () => {
+  test("an accepted start is still accepted on replay with a panel open", async () => {
     const f = setup();
     try {
-      f.manager.close(f.client, f.convId, "panel");
-      f.manager.start(f.client, f.query);
+      await f.manager.close(f.client, f.convId, "panel");
+      await f.manager.start(f.client, f.query);
       expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("new");
       f.reload();
-      f.manager.start(f.client, f.query);
+      await f.manager.start(f.client, f.query);
       expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", mutation: "start", reqId: "start-new" });
       expect(f.events()[0]).not.toHaveProperty("refusal");
     } finally { f.cleanup(); }
   });
 
-  test("a refused start cannot settle before its receipt can be saved", () => {
+  test("a refused start cannot settle before its receipt can be saved", async () => {
     const f = setup();
     try {
       f.block(true);
-      f.manager.start(f.client, f.query);
+      await f.manager.start(f.client, f.query);
       expect(f.events().some(event => event.type === "btw_mutation_settled")).toBe(false);
       expect(f.events().at(-1)).not.toHaveProperty("reqId");
       f.block(false);
-      f.manager.start(f.client, f.query);
+      await f.manager.start(f.client, f.query);
       expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("panel");
       expect(f.events().at(-3)).toMatchObject({ type: "btw_mutation_settled", refusal: expect.any(String) });
     } finally { f.cleanup(); }
   });
 });
+
+test("aside receipts on the SQLite writer", () =>
+  runSqliteCases(join(import.meta.dir, "writer.cases.ts"), 7, { stores: ["writer"] }), 30_000);

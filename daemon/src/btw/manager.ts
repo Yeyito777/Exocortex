@@ -28,6 +28,7 @@ import type {
 export class BtwSessionManager {
   private readonly runtime = new BtwRuntime();
   private disposed = false;
+  private readonly pending = new Map<string, Promise<void>>();
   private readonly stateStore: BtwStateStore;
   private readonly dependencies: BtwSessionDependencies;
   private readonly removeConversationListener: () => void;
@@ -43,6 +44,7 @@ export class BtwSessionManager {
       hasConfiguredCredentials: dependencies.hasConfiguredCredentials ?? hasConfiguredCredentials,
       loadConversationBtwState: dependencies.loadConversationBtwState ?? persistence.loadConversationBtwState,
       saveConversationBtwState: dependencies.saveConversationBtwState ?? persistence.saveConversationBtwState,
+      writeChange: dependencies.writeChange ?? (dependencies.saveConversationBtwState ? undefined : persistence.btwWriter() ?? undefined),
     };
     this.stateStore = new BtwStateStore(this.dependencies);
     this.removeConversationListener = onConversationRemoved((convId) => this.removeConversation(convId));
@@ -79,25 +81,37 @@ export class BtwSessionManager {
     this.stateStore.dispose();
   }
 
+  /** Order only mutations of the same panel. A slow commit cannot hold
+   * up another conversation, a page read, or an ordinary Stop. */
+  private async ordered<T>(id: string, action: () => Promise<T>, cancelled: T): Promise<T> {
+    const previous = this.pending.get(id);
+    const next = Promise.withResolvers<void>();
+    this.pending.set(id, next.promise);
+    try {
+      if (previous) await previous;
+      return this.disposed ? cancelled : await action();
+    } finally {
+      if (this.pending.get(id) === next.promise) this.pending.delete(id);
+      next.resolve();
+    }
+  }
+
   close(client: ConnectedClient, convId: string, requestedSessionId?: string, notify = true,
-    target: Pick<BtwCloseCommand, "expectedTurnId" | "reqId"> = {}): BtwCloseResult {
+    target: Pick<BtwCloseCommand, "expectedTurnId" | "reqId"> = {}): Promise<BtwCloseResult> {
+    return this.ordered(convId, () => this.closePanel(client, convId, requestedSessionId, notify, target), "failed");
+  }
+
+  private async closePanel(client: ConnectedClient, convId: string, requestedSessionId: string | undefined, notify: boolean,
+    target: Pick<BtwCloseCommand, "expectedTurnId" | "reqId">): Promise<BtwCloseResult> {
     const state = this.stateStore.get(convId);
     if (!state || (requestedSessionId && requestedSessionId !== state.sessionId)) {
       // A targeted close is idempotent. A replay after an ambiguous disconnect
       // still receives confirmation even when the original close already won.
       if (notify && requestedSessionId) {
-        if (!this.stateStore.hasSeen(convId, requestedSessionId)) {
-          const previousSeen = this.stateStore.remember(convId, requestedSessionId);
-          if (!this.stateStore.persistNow()) {
-            this.stateStore.restoreRemembered(convId, previousSeen);
-            this.server.sendTo(client, {
-              type: "btw_snapshot",
-              convId,
-              btw: this.stateStore.getSnapshot(convId),
-            });
-            this.server.sendTo(client, { type: "error", convId, message: "Failed to persist BTW close; it will be retried after reconnect." });
-            return "failed";
-          }
+        if (!this.stateStore.hasSeen(convId, requestedSessionId) && !await this.stateStore.commit(convId, requestedSessionId)) {
+          this.sendSnapshot(client, convId);
+          this.server.sendTo(client, { type: "error", convId, message: "Failed to persist BTW close; it will be retried after reconnect." });
+          return "failed";
         }
         this.server.sendTo(client, {
           type: "btw_mutation_settled",
@@ -118,13 +132,7 @@ export class BtwSessionManager {
       return "failed";
     }
     const session = this.runtime.get(convId);
-    const previousSeen = this.stateStore.remember(convId, state.sessionId);
-    this.stateStore.delete(convId);
-    if (!this.stateStore.persistNow()) {
-      // Never acknowledge a close that was not durably applied. Restore the
-      // authoritative panel; the client retains and replays its close mutation.
-      this.stateStore.set(convId, state);
-      this.stateStore.restoreRemembered(convId, previousSeen);
+    if (!await this.stateStore.commit(convId, state.sessionId, null)) {
       this.server.sendTo(client, { type: "btw_snapshot", convId, btw: { ...state } });
       this.server.sendTo(client, { type: "error", convId, message: "Failed to persist BTW close; it will be retried after reconnect." });
       return "failed";
@@ -153,7 +161,11 @@ export class BtwSessionManager {
   }
 
   /** `older`: the messages before those in memory (readOlderMessages). */
-  start(client: ConnectedClient, command: BtwQueryCommand, older?: readonly StoredMessage[]): void {
+  start(client: ConnectedClient, command: BtwQueryCommand, older?: readonly StoredMessage[]): Promise<void> {
+    return this.ordered(command.convId, () => this.startTurn(client, command, older), undefined);
+  }
+
+  private async startTurn(client: ConnectedClient, command: BtwQueryCommand, older?: readonly StoredMessage[]): Promise<void> {
     const conv = convStore.get(command.convId);
     const query = command.query.trim();
     if (!conv) {
@@ -196,8 +208,7 @@ export class BtwSessionManager {
     }
 
     if (command.requireAbsent && existingState) {
-      this.rejectQuestion(client, command, "Another aside is already open. Your question was not sent.");
-      return;
+      return this.rejectQuestion(client, command, "Another aside is already open. Your question was not sent.");
     }
 
     const startFailure = !query
@@ -207,8 +218,7 @@ export class BtwSessionManager {
           ? `Not authenticated for provider ${conv.provider}.`
           : null);
     if (startFailure) {
-      this.replaceWithError(client, command, conv, query, startFailure);
-      return;
+      return this.replaceWithError(client, command, conv, query, startFailure);
     }
 
     // Freeze every source setting and all replay data before starting any async
@@ -218,8 +228,7 @@ export class BtwSessionManager {
       prepared = prepareBtwRun(conv, command, query, older);
     } catch (error) {
       if (!(error instanceof BtwWorkspaceError)) throw error;
-      this.replaceWithError(client, command, conv, query, error.message);
-      return;
+      return this.replaceWithError(client, command, conv, query, error.message);
     }
 
     const abort = new AbortController();
@@ -260,15 +269,7 @@ export class BtwSessionManager {
     // the durable write fails, keep the previous session alive and authoritative.
     const previousState = this.stateStore.get(command.convId);
     const previousSession = this.runtime.get(command.convId);
-    const previousSeen = this.stateStore.remember(command.convId, command.sessionId);
-    this.runtime.set(command.convId, session);
-    this.stateStore.set(command.convId, state);
-    if (!this.stateStore.persistNow()) {
-      if (previousState) this.stateStore.set(command.convId, previousState);
-      else this.stateStore.delete(command.convId);
-      if (previousSession) this.runtime.set(command.convId, previousSession);
-      else this.runtime.delete(command.convId);
-      this.stateStore.restoreRemembered(command.convId, previousSeen);
+    if (!await this.stateStore.commit(command.convId, command.sessionId, state)) {
       this.runtime.clearRequesters(session);
       this.server.sendTo(client, {
         type: "btw_snapshot",
@@ -278,6 +279,7 @@ export class BtwSessionManager {
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to persist BTW start; it will be retried after reconnect." });
       return;
     }
+    this.runtime.set(command.convId, session);
     if (previousSession?.running) previousSession.abort.abort("btw-replaced");
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
@@ -298,7 +300,11 @@ export class BtwSessionManager {
   }
 
   /** Append a question to a retained BTW panel without replacing its identity/history. */
-  followup(client: ConnectedClient, command: BtwFollowupCommand, older?: readonly StoredMessage[]): void {
+  followup(client: ConnectedClient, command: BtwFollowupCommand, older?: readonly StoredMessage[]): Promise<void> {
+    return this.ordered(command.convId, () => this.followupTurn(client, command, older), undefined);
+  }
+
+  private async followupTurn(client: ConnectedClient, command: BtwFollowupCommand, older?: readonly StoredMessage[]): Promise<void> {
     const conv = convStore.get(command.convId);
     const existing = this.stateStore.get(command.convId);
 
@@ -324,18 +330,15 @@ export class BtwSessionManager {
     }
 
     if (!conv || !existing || existing.sessionId !== command.sessionId) {
-      this.rejectQuestion(client, command, !conv
+      return this.rejectQuestion(client, command, !conv
         ? `Conversation ${command.convId} not found`
         : "That /btw session is no longer open.");
-      return;
     }
     if (command.expectedTurnId !== undefined && command.expectedTurnId !== (existing.turns?.at(-1)?.id ?? existing.sessionId)) {
-      this.rejectQuestion(client, command, "The aside changed. Your follow-up was not sent.");
-      return;
+      return this.rejectQuestion(client, command, "The aside changed. Your follow-up was not sent.");
     }
     if (existing.phase === "running" || this.runtime.get(command.convId)?.running) {
-      this.rejectQuestion(client, command, "Wait for the current /btw answer before asking a follow-up.");
-      return;
+      return this.rejectQuestion(client, command, "Wait for the current /btw answer before asking a follow-up.");
     }
 
     const query = command.query.trim();
@@ -346,8 +349,7 @@ export class BtwSessionManager {
           ? `Not authenticated for provider ${conv.provider}.`
           : null);
     if (startFailure) {
-      this.appendFollowupError(client, command, existing, query, startFailure);
-      return;
+      return this.appendFollowupError(client, command, existing, query, startFailure);
     }
 
     const nextState = cloneBtw(existing);
@@ -357,8 +359,7 @@ export class BtwSessionManager {
       prepared = prepareBtwFollowupRun(conv, command, nextState, query, older);
     } catch (error) {
       if (!(error instanceof BtwWorkspaceError)) throw error;
-      this.appendFollowupError(client, command, existing, query, error.message);
-      return;
+      return this.appendFollowupError(client, command, existing, query, error.message);
     }
 
     const turn: ConversationBtwTurn = {
@@ -383,19 +384,14 @@ export class BtwSessionManager {
       requesters: new Map(),
     };
     this.runtime.addRequester(session, client);
-    const previousSeen = this.stateStore.remember(command.convId, command.turnId);
-    this.runtime.set(command.convId, session);
-    this.stateStore.set(command.convId, nextState);
-    if (!this.stateStore.persistNow()) {
-      this.stateStore.set(command.convId, existing);
-      this.runtime.delete(command.convId);
-      this.stateStore.restoreRemembered(command.convId, previousSeen);
+    if (!await this.stateStore.commit(command.convId, command.turnId, nextState)) {
       this.runtime.clearRequesters(session);
       this.sendSnapshot(client, command.convId);
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to persist BTW follow-up; it will be retried after reconnect." });
       return;
     }
 
+    this.runtime.set(command.convId, session);
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
       reqId: command.reqId,
@@ -449,7 +445,7 @@ export class BtwSessionManager {
       if (!isCurrent()) return;
       turn.status = status;
       syncLatest();
-      this.stateStore.persistSoon();
+      this.stateStore.persistSoon(convId);
       this.emit(convId, {
         type: "btw_status",
         convId,
@@ -458,7 +454,7 @@ export class BtwSessionManager {
         status,
       }, [...session.requesters.keys()]);
     };
-    const persistProgress = () => this.stateStore.persistSoon();
+    const persistProgress = () => this.stateStore.persistSoon(convId);
     const matchingBlock = (type: "text" | "thinking"): Extract<Block, { type: "text" | "thinking" }> => {
       const last = turn.blocks?.at(-1);
       if (last?.type === type) return last;
@@ -560,7 +556,7 @@ export class BtwSessionManager {
       turn.status = "Complete";
       turn.endedAt = endedAt;
       syncLatest();
-      this.stateStore.persistNow();
+      this.stateStore.persistNow(convId);
       this.emit(convId, { type: "btw_finished", convId, sessionId: session.id, turnId: session.turnId, endedAt }, [...session.requesters.keys()]);
       this.runtime.delete(convId);
       this.runtime.clearRequesters(session);
@@ -575,7 +571,7 @@ export class BtwSessionManager {
       turn.status = message;
       turn.endedAt = endedAt;
       syncLatest();
-      this.stateStore.persistNow();
+      this.stateStore.persistNow(convId);
       this.emit(convId, { type: "btw_error", convId, sessionId: session.id, turnId: session.turnId, message, endedAt }, [...session.requesters.keys()]);
       this.runtime.delete(convId);
       this.runtime.clearRequesters(session);
@@ -591,11 +587,9 @@ export class BtwSessionManager {
     });
   }
 
-  private rejectQuestion(client: ConnectedClient, command: BtwFollowupCommand | BtwQueryCommand, message: string): void {
+  private async rejectQuestion(client: ConnectedClient, command: BtwFollowupCommand | BtwQueryCommand, message: string): Promise<void> {
     const id = command.type === "btw_query" ? command.sessionId : command.turnId;
-    const previousSeen = this.stateStore.remember(command.convId, id, true);
-    if (!this.stateStore.persistNow()) {
-      this.stateStore.restoreRemembered(command.convId, previousSeen);
+    if (!await this.stateStore.commit(command.convId, id, undefined, true)) {
       this.sendSnapshot(client, command.convId);
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to save the aside receipt. It will be retried after reconnect." });
       return;
@@ -614,13 +608,13 @@ export class BtwSessionManager {
     this.server.sendTo(client, { type: "error", reqId, convId, message });
   }
 
-  private appendFollowupError(
+  private async appendFollowupError(
     client: ConnectedClient,
     command: BtwFollowupCommand,
     existing: ConversationBtw,
     query: string,
     message: string,
-  ): void {
+  ): Promise<void> {
     const endedAt = Date.now();
     const nextState = cloneBtw(existing);
     const turns = ensureConversationBtwTurns(nextState);
@@ -636,11 +630,7 @@ export class BtwSessionManager {
     };
     turns.push(turn);
     syncConversationBtwFromTurn(nextState, turn);
-    const previousSeen = this.stateStore.remember(command.convId, command.turnId);
-    this.stateStore.set(command.convId, nextState);
-    if (!this.stateStore.persistNow()) {
-      this.stateStore.set(command.convId, existing);
-      this.stateStore.restoreRemembered(command.convId, previousSeen);
+    if (!await this.stateStore.commit(command.convId, command.turnId, nextState)) {
       this.sendSnapshot(client, command.convId);
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to persist BTW follow-up error; it will be retried after reconnect." });
       return;
@@ -671,13 +661,13 @@ export class BtwSessionManager {
     }, [client]);
   }
 
-  private replaceWithError(
+  private async replaceWithError(
     client: ConnectedClient,
     command: BtwQueryCommand,
     conv: Conversation,
     query: string,
     message: string,
-  ): void {
+  ): Promise<void> {
     const endedAt = Date.now();
     const turn: ConversationBtwTurn = {
       id: command.sessionId,
@@ -704,14 +694,7 @@ export class BtwSessionManager {
     };
     const previousState = this.stateStore.get(command.convId);
     const previousSession = this.runtime.get(command.convId);
-    const previousSeen = this.stateStore.remember(command.convId, command.sessionId);
-    this.stateStore.set(command.convId, btw);
-    this.runtime.delete(command.convId);
-    if (!this.stateStore.persistNow()) {
-      if (previousState) this.stateStore.set(command.convId, previousState);
-      else this.stateStore.delete(command.convId);
-      if (previousSession) this.runtime.set(command.convId, previousSession);
-      this.stateStore.restoreRemembered(command.convId, previousSeen);
+    if (!await this.stateStore.commit(command.convId, command.sessionId, btw)) {
       this.server.sendTo(client, {
         type: "btw_snapshot",
         convId: command.convId,
@@ -720,6 +703,7 @@ export class BtwSessionManager {
       this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to persist BTW error state; it will be retried after reconnect." });
       return;
     }
+    this.runtime.delete(command.convId);
     if (previousSession?.running) previousSession.abort.abort("btw-replaced");
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
@@ -760,6 +744,6 @@ export class BtwSessionManager {
     this.runtime.delete(convId);
     // Keep accepted-session receipts across recoverable trash/undo. They prevent
     // a disconnected client from resurrecting deleted work if this ID is restored.
-    if (this.stateStore.delete(convId)) this.stateStore.persistNow();
+    this.stateStore.remove(convId);
   }
 }

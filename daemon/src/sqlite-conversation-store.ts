@@ -3726,6 +3726,24 @@ export class SqliteConversationStore implements ConversationRepository {
     return { btws, seenSessionIds };
   }
 
+  /** One session and its new receipts share a commit. A refusal or
+   * replayed close can add a receipt without changing an existing panel. */
+  applyBtwChange(convId: string, panel: ConversationBtw | null | undefined, receipts: readonly string[]): void {
+    this.db.transaction(() => {
+      if (panel === null) {
+        this.db.query("DELETE FROM btw_sessions WHERE conversation_id=?").run(convId);
+      } else if (panel !== undefined) {
+        this.db.query(`
+          INSERT INTO btw_sessions(conversation_id, payload_json) VALUES (?, ?)
+          ON CONFLICT(conversation_id) DO UPDATE SET payload_json=excluded.payload_json
+        `).run(convId, JSON.stringify(panel));
+      }
+      for (const id of receipts) {
+        this.db.query("INSERT OR IGNORE INTO btw_receipts(conversation_id, session_id) VALUES (?, ?)").run(convId, id);
+      }
+    })();
+  }
+
   saveConversationBtwState(state: ConversationBtwPersistenceState): void {
     this.db.transaction(() => {
       this.db.query("DELETE FROM btw_sessions").run();

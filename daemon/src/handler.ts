@@ -3228,7 +3228,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.start(client, cmd, olderForAside);
+        await btwManager.start(client, cmd, olderForAside);
         break;
       }
 
@@ -3237,12 +3237,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "BTW is not available in app conversations." });
           break;
         }
-        btwManager.followup(client, cmd, olderForAside);
+        await btwManager.followup(client, cmd, olderForAside);
         break;
       }
 
       case "btw_close": {
-        const result = btwManager.close(client, cmd.convId, cmd.sessionId, true, cmd);
+        const result = await btwManager.close(client, cmd.convId, cmd.sessionId, true, cmd);
         if (result === "already_closed" && !cmd.sessionId) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         }

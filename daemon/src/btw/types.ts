@@ -30,9 +30,10 @@ export interface BtwSessionDependencies {
   hasConfiguredCredentials: typeof hasConfiguredCredentials;
   loadConversationBtwState: typeof persistence.loadConversationBtwState;
   saveConversationBtwState: typeof persistence.saveConversationBtwState;
+  writeChange?: NonNullable<ReturnType<typeof persistence.btwWriter>>;
 }
 
 export type BtwPersistenceDependencies = Pick<
   BtwSessionDependencies,
-  "loadConversationBtwState" | "saveConversationBtwState"
+  "loadConversationBtwState" | "saveConversationBtwState" | "writeChange"
 >;
