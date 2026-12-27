@@ -98,7 +98,7 @@ export class BtwStateStore {
 
   dispose(): void {
     this.disposed = true;
-    this.persistNow();
+    if (this.persistTimer) this.persistNow();
   }
 
   private recoverInterruptedSessions(): void {

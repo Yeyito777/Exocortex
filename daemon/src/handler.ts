@@ -397,6 +397,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   let openAIUsageResetInFlight = false;
   let exocortexRuntime: ExocortexToolRuntime | undefined;
   let btwManager: BtwSessionManager;
+  let asideStopped = false;
   const pendingBackgroundNotifications = new Map<string, {
     convId: string;
     completion: BackgroundTaskCompletion;
@@ -950,8 +951,6 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       broadcastTokenStats();
     },
     cannotStart: (provider) => {
-      const shutdownMode = getDaemonShutdownMode();
-      if (shutdownMode) return `Daemon is shutting down (${shutdownMode}); refusing to start a BTW session.`;
       if (provider === "openai" && openAIAccountMutationInFlight) {
         return "Cannot start an OpenAI BTW session while account authentication is still in progress.";
       }
@@ -2358,6 +2357,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
     return null;
   };
+  // A question can be waiting behind startup recovery or a cold history
+  // read when shutdown begins. No new receipt belongs to the old daemon.
+  const deferAside = (client: ConnectedClient, cmd: Command): boolean => {
+    if (cmd.type !== "btw_query" && cmd.type !== "btw_followup" && cmd.type !== "btw_close") return false;
+    if (!asideStopped && !getDaemonShutdownMode()) return false;
+    server.sendTo(client, {
+      type: "error", reqId: cmd.reqId, convId: cmd.convId, reason: "daemon_shutting_down",
+      message: "Daemon is shutting down. The aside request was not processed.",
+    });
+    return true;
+  };
   const handleCommand = async function handleCommand(client: ConnectedClient, cmd: Command): Promise<void> {
     const recovery = startup.hold(client, cmd);
     if (recovery) {
@@ -2373,6 +2383,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
     }
     const convId = "convId" in cmd && typeof cmd.convId === "string" ? cmd.convId : null;
+    if (deferAside(client, cmd)) return;
     // Any command on a temporary app conversation keeps it from expiring.
     if (convId !== null && isAppConversation(convId)) touchAppConversation(convId);
     const earlier = convId === null ? undefined : startingConversationCommands.get(convId);
@@ -2437,6 +2448,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
       }
     } catch (error) {
+      if (deferAside(client, cmd)) return;
       server.sendTo(client, {
         type: "error", reqId: "reqId" in cmd ? cmd.reqId : undefined,
         ...("convId" in cmd && typeof cmd.convId === "string" ? { convId: cmd.convId } : {}),
@@ -2448,6 +2460,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Waiters resume in a microtask, after this command's synchronous body.
       if (!read?.stored?.older) markStarted?.();
     }
+    if (deferAside(client, cmd)) return;
     try { switch (cmd.type) {
 
       // ── Connection/bootstrap commands ──────────────────────────────
@@ -5544,7 +5557,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   return Object.assign(handleCommand, {
     startScratchpads: () => scratchpads.start(),
     stop: async () => {
+      asideStopped = true;
       startup.stop();
+      btwManager.dispose();
       if (stopNoticeWatch === stopThisWatch) {
         stopThisWatch();
         stopNoticeWatch = null;

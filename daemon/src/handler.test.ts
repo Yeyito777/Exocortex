@@ -9,7 +9,8 @@ import { resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./mes
 import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
 import { DaemonServer, type ConnectedClient } from "./server";
 import { purge, listSummaries, loadFromDisk, removeMany, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
-import { save } from "./persistence";
+import { loadConversationBtwState, save, saveConversationBtwState } from "./persistence";
+import { notifyConversationRemoved } from "./conversation-lifecycle";
 import { createConversation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
 import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, getStreamTurnId, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedBlocks, setStreamingCommittedMessageCount } from "./streaming";
 import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
@@ -3321,6 +3322,50 @@ describe("handler subagent completion delivery", () => {
       for (const id of [topId, childId]) removePendingSubagentNotificationsForConversation(id);
       resetConversationActivityForTest();
     }
+  });
+});
+
+describe("aside shutdown", () => {
+  afterEach(cleanupIds);
+  const client = { subscriptions: new Set<string>() } as ConnectedClient;
+  function setup(booting = false) {
+    const sent: unknown[] = [];
+    const handle = createHandler({
+      sendTo: (_client: unknown, event: unknown) => sent.push(event),
+      broadcast() {}, sendToSubscribers() {}, hasSubscribers: () => false,
+    } as never, { holdQueueDeliveryUntilReady: booting });
+    return { handle, sent };
+  }
+
+  test("a stopped handler cannot overwrite a newer panel when an old chat is removed", async () => {
+    const previous = loadConversationBtwState();
+    const convId = mkId("old-aside");
+    const panel = { sessionId: "aside", query: "old", provider: "deepseek" as const, model: "deepseek-v4-pro" as const,
+      startedAt: 10, endedAt: 20, phase: "complete" as const, text: "answer", status: "Complete" };
+    try {
+      saveConversationBtwState({ btws: new Map([[convId, panel]]), seenSessionIds: new Map([[convId, new Set(["aside"])]]) });
+      const { handle } = setup();
+      await handle.stop();
+      const next = mkId("new-aside");
+      saveConversationBtwState({ btws: new Map([[next, { ...panel, query: "new" }]]), seenSessionIds: new Map() });
+      notifyConversationRemoved(convId);
+      expect(loadConversationBtwState().btws.get(next)?.query).toBe("new");
+    } finally { saveConversationBtwState(previous); }
+  });
+
+  for (const booting of [true, false]) test(`a question waiting on ${booting ? "recovery" : "history"} stays replayable at shutdown`, async () => {
+    const convId = mkId("aside");
+    create(convId, "deepseek", "deepseek-v4-pro");
+    const previous = loadConversationBtwState();
+    const { handle, sent } = setup(booting);
+    try {
+      const task = handle(client, { type: "btw_query", reqId: "query", convId, sessionId: "pending", query: "still here?", startedAt: 100 });
+      beginDaemonShutdown("restart");
+      await handle.stop();
+      await task;
+      expect(loadConversationBtwState().seenSessionIds.has(convId)).toBe(false);
+      expect(sent).toEqual([expect.objectContaining({ type: "error", reqId: "query", convId, reason: "daemon_shutting_down" })]);
+    } finally { saveConversationBtwState(previous); }
   });
 });
 

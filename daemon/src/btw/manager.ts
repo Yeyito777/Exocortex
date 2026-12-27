@@ -27,6 +27,7 @@ import type {
 
 export class BtwSessionManager {
   private readonly runtime = new BtwRuntime();
+  private disposed = false;
   private readonly stateStore: BtwStateStore;
   private readonly dependencies: BtwSessionDependencies;
   private readonly removeConversationListener: () => void;
@@ -70,6 +71,8 @@ export class BtwSessionManager {
 
   /** Test/service cleanup; durable panels intentionally remain available afterward. */
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.removeConversationListener();
     this.removingConversationListener();
     this.runtime.dispose();
@@ -547,7 +550,7 @@ export class BtwSessionManager {
           isError: block.isError,
         }, [...session.requesters.keys()]);
       },
-      onHeaders: headers => this.callbacks.onHeaders(prepared.provider, headers),
+      onHeaders: headers => { if (!this.disposed) this.callbacks.onHeaders(prepared.provider, headers); },
     }).then(blocks => {
       if (!isCurrent()) return;
       session.running = false;
@@ -579,6 +582,7 @@ export class BtwSessionManager {
       log("warn", `btw: turn ${session.turnId} in session ${session.id} failed: ${message}`);
     }).finally(() => {
       this.runtime.finishProvider(prepared.provider);
+      if (this.disposed) return;
       try {
         this.callbacks.onComplete(prepared.provider);
       } catch (error) {

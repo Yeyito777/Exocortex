@@ -2030,6 +2030,7 @@ export class DaemonClient {
         this.settleUnwindCommand(event);
         if ((event.type === "ack" || event.type === "error") && event.reqId) this.unresolvedStops.delete(event.reqId);
         const refused = this.btwMutationReplay.settle(event);
+        if (refused === "retry") continue;
         if (refused) this.refusedBtw?.(refused.convId, refused.query);
         let handledByCallback = this.settleSendCommand(event);
 

@@ -40,13 +40,14 @@ export class BtwMutationReplay {
     return this.unresolved.values();
   }
 
-  settle(event: Event): Exclude<ReplayableBtwCommand, { type: "btw_close" }> | undefined {
+  settle(event: Event): Exclude<ReplayableBtwCommand, { type: "btw_close" }> | "retry" | undefined {
     if (event.type === "error" && event.reqId) {
       // The daemon answered this exact mutation with a failure. Replaying it on
       // every reconnect would repeat the failure (and a BTW query's LLM call).
       // Persistence failures are reported without a reqId and stay replayable.
       for (const [convId, pending] of this.unresolved) {
         if (pending.command.reqId !== event.reqId || (event.convId && event.convId !== convId)) continue;
+        if (event.reason === "daemon_shutting_down") return "retry";
         this.unresolved.delete(convId);
         return pending.command.type === "btw_close" ? undefined : pending.command;
       }

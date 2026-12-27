@@ -852,6 +852,16 @@ describe("aside requests racing a peer", () => {
     expect(state.inputBuffer).toBe("");
   });
 
+  test("a question refused during shutdown remains pending for the next daemon", () => {
+    const { state, client, sent, receive, wire } = setup();
+    startBtwSession(state, client, "still here?", () => "btw-1");
+    receive({ type: "error", reqId: sent[0]!.reqId, reason: "daemon_shutting_down", message: "Shutting down" });
+    expect(state.keptDrafts.size).toBe(0);
+    expect(wire.flushPendingCommands()).toEqual([sent[0]!]);
+    receive({ type: "btw_mutation_settled", mutation: "start" });
+    expect(wire.flushPendingCommands()).toEqual([]);
+  });
+
   test("a delayed close refusal cannot retire a newer close for the same session", () => {
     const { state, client, sent, receive, wire } = setup();
     state.btw = panelState();

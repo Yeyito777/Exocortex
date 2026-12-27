@@ -282,6 +282,44 @@ describe("conversation-owned BTW sessions", () => {
     }
   });
 
+  test("shutdown flushes the last aside chunk once and retires provider callbacks", async () => {
+    const convId = `test-btw-shutdown-${crypto.randomUUID()}`;
+    convStore.create(convId, "deepseek", "deepseek-v4-pro", "partial", "high", false);
+    const client = testClient("aside");
+    let writes = 0, completions = 0, headers = 0;
+    let text = "";
+    const manager = new BtwSessionManager(testServer([client], new Map()), {
+      onHeaders() { headers++; }, onComplete() { completions++; },
+    }, {
+      hasConfiguredCredentials: () => true,
+      loadConversationBtwState: emptyPersistenceState,
+      saveConversationBtwState(state) { writes++; text = state.btws.get(convId)?.text ?? ""; },
+      runAgentLoop: ((_messages, _provider, _model, callbacks, options) => {
+        callbacks.onTextChunk("last chunk");
+        return new Promise((_resolve, reject) => options?.signal?.addEventListener("abort", () => {
+          queueMicrotask(() => callbacks.onHeaders?.(new Headers()));
+          reject(new DOMException("Aborted", "AbortError"));
+        }));
+      }) as RunAgentLoop,
+    });
+    try {
+      manager.start(client, { type: "btw_query", sessionId: "aside", convId, startedAt: 1, query: "why?" });
+      expect(text).toBe("");
+      const accepted = writes;
+      manager.dispose();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(manager.hasRunningProvider("deepseek")).toBe(false);
+      expect(client.socket.listenerCount("close")).toBe(0);
+      expect(text).toBe("last chunk");
+      expect([headers, completions]).toEqual([0, 0]);
+      manager.dispose();
+      expect(writes - accepted).toBe(1);
+    } finally {
+      manager.dispose();
+      convStore.remove(convId);
+    }
+  });
+
   test("freezes a source tool call still in progress as structurally complete replay", async () => {
     const convId = `test-btw-live-tool-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const conv = convStore.create(convId, "openai", "gpt-5.6-sol", "live tool source", "high", false);
