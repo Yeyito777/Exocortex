@@ -176,7 +176,7 @@ describe("BTW session controller", () => {
       "What about the edge case?",
     ]);
     expect(calls).toEqual([[
-      "followup", "conv-1", "btw-1", "turn-2", "What about the edge case?", 300,
+      "followup", "conv-1", "btw-1", "turn-2", "What about the edge case?", 300, "btw-1",
     ]]);
   });
 });
@@ -807,6 +807,7 @@ describe("aside requests racing a peer", () => {
     expect(sent[0]).toMatchObject({ type: "btw_query", requireAbsent: true });
     state.btw = panelState({ phase: "complete" });
     startBtwSession(state, client, "follow-up", () => "second");
+    expect(sent.at(-1)).toMatchObject({ type: "btw_followup", turnId: "second", expectedTurnId: "btw-1" });
     closeBtwSession(state, client);
     expect(sent.at(-1)).toMatchObject({ type: "btw_close", sessionId: "btw-1", expectedTurnId: "second" });
   });

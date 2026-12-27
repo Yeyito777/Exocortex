@@ -326,6 +326,10 @@ export class BtwSessionManager {
         : "That /btw session is no longer open.");
       return;
     }
+    if (command.expectedTurnId !== undefined && command.expectedTurnId !== (existing.turns?.at(-1)?.id ?? existing.sessionId)) {
+      this.rejectQuestion(client, command, "The aside changed. Your follow-up was not sent.");
+      return;
+    }
     if (existing.phase === "running" || this.runtime.get(command.convId)?.running) {
       this.rejectQuestion(client, command, "Wait for the current /btw answer before asking a follow-up.");
       return;

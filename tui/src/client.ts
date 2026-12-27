@@ -821,8 +821,9 @@ export class DaemonClient {
     this.send({ type: "btw_query", requireAbsent: true, reqId: btwRequestId("query", sessionId), convId, sessionId, query, startedAt });
   }
 
-  followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number): void {
-    this.send({ type: "btw_followup", reqId: btwRequestId("followup", sessionId, turnId), convId, sessionId, turnId, query, startedAt });
+  followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number, expectedTurnId?: string): void {
+    this.send({ type: "btw_followup", reqId: btwRequestId("followup", sessionId, turnId), convId, sessionId, turnId, query, startedAt,
+      ...(expectedTurnId ? { expectedTurnId } : {}) });
   }
 
   closeBtw(convId: string, sessionId?: string, expectedTurnId?: string): void {

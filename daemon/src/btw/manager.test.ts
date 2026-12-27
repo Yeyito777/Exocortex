@@ -902,6 +902,38 @@ describe("reviewed aside mutations", () => {
     };
   }
 
+  test("a follow-up cannot attach to an unseen answer in the same session, including after a lost refusal", () => {
+    const f = setup();
+    const follow = { ...f.query, type: "btw_followup" as const, sessionId: "panel", turnId: "late", expectedTurnId: "panel" };
+    try {
+      f.manager.followup(f.client, follow);
+      expect(f.manager.getSnapshot(f.convId)?.turns?.map(t => t.id)).toEqual(["panel", "peer"]);
+      expect(f.events()).toMatchObject([
+        { type: "btw_mutation_settled", mutation: "followup", turnId: "late", refusal: expect.any(String) },
+        { type: "btw_snapshot", btw: { query: "another question" } },
+        { type: "error", reqId: follow.reqId },
+      ]);
+      f.reload();
+      f.manager.followup(f.client, follow);
+      expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", turnId: "late", refusal: expect.any(String) });
+      expect(f.manager.getSnapshot(f.convId)?.turns?.length).toBe(2);
+    } finally { f.cleanup(); }
+  });
+
+  test("a follow-up to the reviewed answer settles again after its own turn has advanced the panel", () => {
+    const f = setup();
+    const follow = { ...f.query, type: "btw_followup" as const, sessionId: "panel", turnId: "latest", expectedTurnId: "peer" };
+    try {
+      f.manager.followup(f.client, follow);
+      expect(f.manager.getSnapshot(f.convId)?.turns?.map(t => t.id)).toEqual(["panel", "peer", "latest"]);
+      f.reload();
+      f.manager.followup(f.client, follow);
+      expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", turnId: "latest", mutation: "followup" });
+      expect(f.events()[0]).not.toHaveProperty("refusal");
+      expect(f.manager.getSnapshot(f.convId)?.turns?.length).toBe(3);
+    } finally { f.cleanup(); }
+  });
+
   test("a close for an earlier question refuses without deleting its successor", () => {
     const f = setup();
     try {

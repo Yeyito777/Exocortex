@@ -288,6 +288,8 @@ export interface BtwFollowupCommand {
   convId: string;
   /** Existing panel/thread identity. */
   sessionId: string;
+  /** Append only if the latest question still matches the reviewed one. */
+  expectedTurnId?: string;
   /** Client-generated mutation identity for this follow-up turn. */
   turnId: string;
   query: string;

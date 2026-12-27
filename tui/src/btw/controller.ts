@@ -5,7 +5,7 @@ import { appendStartingBtwFollowup, createStartingBtw } from "./state";
 
 export interface BtwDaemonActions {
   startBtw(convId: string, sessionId: string, query: string, startedAt: number): void;
-  followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number): void;
+  followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number, expectedTurnId?: string): void;
   closeBtw(convId: string, sessionId?: string, expectedTurnId?: string): void;
 }
 
@@ -22,8 +22,9 @@ export function startBtwSession(
   if (state.btw?.sourceConvId === state.convId) {
     const turnId = createSessionId();
     const sessionId = state.btw.sessionId;
+    const expectedTurnId = state.btw.turns.at(-1)?.id ?? sessionId;
     appendStartingBtwFollowup(state.btw, turnId, query, startedAt);
-    daemon.followupBtw(state.convId, sessionId, turnId, query, startedAt);
+    daemon.followupBtw(state.convId, sessionId, turnId, query, startedAt, expectedTurnId);
     return;
   }
   const sessionId = createSessionId();
