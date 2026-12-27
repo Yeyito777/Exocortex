@@ -6,6 +6,27 @@ import { basename, join } from "path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { job } from "../freeze-monitor";
 
+// spawn() runs synchronously. Launching dozens of commands in one burst
+// can block every IPC client for hundreds of milliseconds. Give sockets a
+// turn between small groups, keeping launch order across both shell tools.
+const STARTS_PER_TICK = 4;
+let available = STARTS_PER_TICK;
+const waiting: Array<() => void> = [];
+
+function nextStarts(): void {
+  const batch = waiting.splice(0, STARTS_PER_TICK);
+  available = STARTS_PER_TICK - batch.length;
+  if (batch.length) setImmediate(nextStarts);
+  for (const start of batch) start();
+}
+
+/** No await in the usual case. Recheck cancellation and session limits after waiting. */
+export function waitForShellStart(): Promise<void> | undefined {
+  if (!available) return new Promise(resolve => waiting.push(resolve));
+  if (available === STARTS_PER_TICK) setImmediate(nextStarts);
+  available--;
+}
+
 /** Shared launch policy for both shell tool surfaces. Detached work must not
  * remain in the main daemon's systemd control group on Linux.
  *

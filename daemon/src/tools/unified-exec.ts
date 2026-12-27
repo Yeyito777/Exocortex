@@ -13,7 +13,7 @@ import { sandboxedShell } from "../app-sandbox-bwrap";
 import { backgroundTaskRecordPath, removeBackgroundTaskRecord } from "../background-task-state";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
 import { safeSlice } from "./util";
-import { spawnShellRunner, toolOutputPath } from "./shell-runner";
+import { spawnShellRunner, toolOutputPath, waitForShellStart } from "./shell-runner";
 import { bash, killProcessGroup } from "./bash";
 import { getDaemonShutdownMode } from "../daemon-lifecycle";
 import { recordBackgroundTaskCompletion } from "../conversation-activity";
@@ -230,6 +230,8 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
     for (const key of ["workdir", "shell"]) if (input[key] !== undefined && (typeof input[key] !== "string" || !input[key])) throw new Error(`${key} must be a non-empty string.`);
     // Never imply a sandbox/approval policy exists when it does not.
     for (const key of ["sandbox_permissions", "additional_permissions", "environment_id"]) if (input[key] !== undefined) throw new Error(`${key} is not supported by this local executor.`);
+    const wait = !signal?.aborted && waitForShellStart();
+    if (wait) await wait;
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     const owner = context?.conversationId ?? "";
     if ([...sessions.values()].filter(s => s.owner === owner && !s.closed).length >= MAX_SESSIONS_PER_OWNER) throw new Error("Too many running shell sessions. Stop or finish an existing session first.");
@@ -242,7 +244,6 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
     // auth setup. Different shell/login behavior requires an explicit tool input.
     const shell = typeof input.shell === "string" ? input.shell : windows ? "powershell" : "bash";
     const command = input.cmd;
-    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     let id: number;
     do { id = randomInt(1, 2 ** 31); } while (sessions.has(id));
     const startedAt = Date.now();

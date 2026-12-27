@@ -25,7 +25,7 @@ import { isWindows, socketPath } from "@exocortex/shared/paths";
 import { sandboxedShell, type SandboxedShell } from "../app-sandbox-bwrap";
 import { log } from "../log";
 import { recordBackgroundTaskCompletion } from "../conversation-activity";
-import { spawnShellRunner, toolOutputPath } from "./shell-runner";
+import { spawnShellRunner, toolOutputPath, waitForShellStart } from "./shell-runner";
 import { getDaemonShutdownMode } from "../daemon-lifecycle";
 import {
   backgroundTaskRecordPath,
@@ -399,6 +399,8 @@ async function executeBashImpl(
   const cwd = context?.cwd ?? process.cwd();
 
   // An earlier tool in the same batch may have been interrupted.
+  const wait = !signal?.aborted && waitForShellStart();
+  if (wait) await wait;
   if (signal?.aborted) return { output: formatToolAbortMessage(signal, "0.0"), isError: false };
   const intentionalStops = markIntentionalBackgroundTaskStops(command, context?.conversationId);
 
