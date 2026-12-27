@@ -397,15 +397,11 @@ export function createVoiceInputController(
       return;
     }
     const removed = removePromptJob(jobId);
-    if (!removed && session.submitted) {
-      failSubmittedJob(jobId, message);
-      return;
-    }
-    if (removed) {
-      // A later transcript may already be waiting for this slot to clear.
-      refreshVoiceSpacingAt(removed.insertionPos);
-      flushCompletedPromptJobs();
-    }
+    // A deleted clip's upload can finish during an unrelated submission.
+    if (!removed) return;
+    // A later transcript may already be waiting for this slot to clear.
+    refreshVoiceSpacingAt(removed.insertionPos);
+    flushCompletedPromptJobs();
     pushSystemMessage(state, `✗ ${message}`, theme.error);
     scheduleRender();
   }

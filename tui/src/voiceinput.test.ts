@@ -954,6 +954,45 @@ describe("voice input controller", () => {
     }
   });
 
+  test("an upload error for a deleted clip cannot fail a later submitted recording", async () => {
+    const state = createInitialState();
+    state.panelFocus = "chat";
+    state.chatFocus = "prompt";
+    state.vim.mode = "normal";
+    let clock = 0;
+    const uploads: Array<{ succeed: (text: string) => void; fail: (error: string) => void }> = [];
+    const results: string[] = [];
+    const controller = createVoiceInputController(state, {
+      transcribeAudio(_audio, _mime, succeed, fail) { uploads.push({ succeed, fail: fail! }); },
+    }, () => {}, {
+      startRecorder: () => ({ stop: async () => ({ bytes: Buffer.from([1]), mimeType: "audio/wav" }), abort() {} }),
+      now: () => clock,
+      submitPendingTranscription: text => ({
+        message: { role: "user", text, metadata: null }, startedAt: clock, convId: state.convId,
+        provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
+        folderId: null, wasStreaming: false,
+      }),
+      completePendingTranscription(_submission, text) { results.push(text); },
+      failPendingTranscription(_submission, error) { results.push(error); },
+    });
+    try {
+      controller.handleKey({ type: "char", char: " ", event: "press" });
+      clock += 600;
+      controller.handleKey({ type: "char", char: " ", event: "release" });
+      await Promise.resolve();
+      expect(controller.handleKey({ type: "backspace" })).toBe(true);
+      controller.handleKey({ type: "char", char: " ", event: "press" });
+      clock += 600;
+      controller.handleKey({ type: "enter" });
+      await Promise.resolve();
+      uploads[0]!.fail("old clip failed");
+      uploads[1]!.succeed("new recording");
+      expect(results).toEqual(["new recording"]);
+    } finally {
+      controller.cleanup();
+    }
+  });
+
   for (const outcome of ["error", "no speech", "capture", "short", "upload"] as const) {
     test(`a submitted ${outcome} keeps the typed text, photo and later clip without sending a partial prompt`, async () => {
       const state = createInitialState();
