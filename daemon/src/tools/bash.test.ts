@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { readFileSync, rmSync } from "fs";
+import { rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { runtimeDir } from "@exocortex/shared/paths";
@@ -122,9 +122,17 @@ describe("backgrounded bash output", () => {
       // The runner signals completion after closing its output. Polling by
       // re-reading the growing file copied hundreds of MiB per run.
       await done.promise;
-      const text = readFileSync(path!, "utf8");
-      rmSync(path!, { force: true });
-      return { path: path!, text };
+      const file = Bun.file(path!);
+      try {
+        // Inspect both ends of the rotated capture without copying tens
+        // of MiB into the test worker. Read small captures in full.
+        const size = file.size;
+        const text = size <= 8192 ? await file.text()
+          : await file.slice(0, 4096).text() + "\n…\n" + await file.slice(size - 4096).text();
+        return { path: path!, text, size };
+      } finally {
+        rmSync(path!, { force: true });
+      }
     } finally {
       held?.cleanup();
     }
@@ -132,18 +140,20 @@ describe("backgrounded bash output", () => {
 
   test.skipIf(isWindows)("is captured on disk, keeps the newest output past 64 MiB, and the process runs on", async () => {
     // ~110 MB of numbered lines: past the cap more than once.
-    const { path, text } = await capture("seq 1 14000000; echo still-running");
+    const { path, text, size } = await capture("seq 1 14000000; echo still-running");
     // Under the runtime directory (on disk in production; tests root it in a temp dir).
     expect(path.startsWith(join(runtimeDir(), "tool-output"))).toBe(true);
     const lines = text.split("\n", 3);
     expect(lines[0]).toBe("[earlier output dropped: kept the last 32 MiB; the process keeps running]");
     // The kept part starts on a whole line and runs, in order, to the newest output.
     const first = Number(lines[1]);
-    expect(first).toBeGreaterThan(1);
+    // Two rotations drop about 64 MiB, past the first 8 million lines.
+    expect(first).toBeGreaterThan(8_000_000);
     expect(lines[2]).toBe(String(first + 1));
     expect(text).toContain("\n14000000\nstill-running\n");
     expect(text).toContain("[process exited successfully]");
-    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(64 * 1_048_576 + 200);
+    expect(size).toBeGreaterThan(32 * 1_048_576);
+    expect(size).toBeLessThanOrEqual(64 * 1_048_576 + 200);
   }, 120_000);
 
   test.skipIf(isWindows)("output a backgrounded command writes under the cap is kept whole", async () => {
