@@ -200,3 +200,22 @@ test("wrapping the chat and instructions does not load the completion menu", () 
   expect(select([{ status: "M", path: "tui/src/promptrows.ts" }], tree).suites.tui).toEqual(["src/keys.test.ts", "src/rows.test.ts"]);
   expect(select([{ status: "M", path: "tui/src/autocomplete.ts" }], tree).suites.tui).toEqual(["src/keys.test.ts"]);
 });
+
+test("the worker import check follows existing and newly discovered sibling workers", () => {
+  const checker = "daemon/src/discovery.test.ts";
+  const files: Record<string, string> = {
+    [checker]: 'function isCode(f) { return f.endsWith(".ts"); } readdirSync(import.meta.dir).filter(file => file.endsWith("-worker.ts"));',
+    "daemon/src/current-worker.ts": 'import "./in-worker";',
+    "daemon/src/in-worker.ts": "export const value = 1;",
+    "daemon/src/next-worker.ts": "export const load = 123;",
+    "daemon/src/other.ts": "export const unrelated = 0;",
+    "daemon/src/nested/other-worker.ts": "export const nested = 100;",
+  };
+  const tree: Tree = { files: Object.keys(files), read: path => files[path] ?? "" };
+  const selected = (name: string, status = "M") => select([{ path: "daemon/src/" + name, status }], tree).suites.daemon;
+  expect(selected("current-worker.ts")).toEqual(["src/discovery.test.ts"]);
+  expect(selected("in-worker.ts")).toEqual(["src/discovery.test.ts"]);
+  expect(selected("next-worker.ts", "A")).toEqual(["src/discovery.test.ts"]);
+  expect(selected("other.ts")).toEqual([]);
+  expect(selected("nested/other-worker.ts")).toEqual([]);
+});

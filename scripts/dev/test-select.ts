@@ -213,6 +213,19 @@ export function buildGraph(tree: Tree): Graph {
       const target = resolveImport(file, path, files, exports);
       if (target) out.add(target);
     }
+    // A test may discover sibling entry points by suffix instead of
+    // importing them, as worker-modules.test.ts does with "-worker.ts".
+    const listings = /\breaddirSync\(\s*import\.meta\.dir\s*\)\s*\.filter\([^;]*/g;
+    for (const [listing] of source.matchAll(listings)) {
+      for (const [, suffix] of listing.matchAll(/\.endsWith\(\s*["'`]([.\w-]+)["'`]\s*\)/g)) {
+        for (const target of files) {
+          if (target !== file && target.endsWith(suffix) && posix.dirname(target) === posix.dirname(file)) {
+            out.add(target);
+            names.add(target);
+          }
+        }
+      }
+    }
     const pkg = file.split("/")[0];
     for (const text of pathStrings(source)) {
       // A name that fits several files means the ones in this file's own package if any fit
