@@ -1,19 +1,35 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, jest, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkForUpdate, checkoutFingerprint, createUpdateStatusChecker, eligibleUpdateHead, startUpdateChecks, UPDATE_CHECK_INTERVAL_MS, type UpdateRequest } from "@exocortex/shared/updatecheck";
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+let template: string | undefined;
+afterEach(() => {
+  jest.useRealTimers();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+afterAll(() => { if (template) rmSync(template, { recursive: true, force: true }); });
 function git(root: string, ...args: string[]) {
-  return execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const config = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+  return execFileSync("git", [...config, ...args], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 function repo() {
   const root = mkdtempSync(join(tmpdir(), "exo-update-"));
   roots.push(root);
-  git(root, "init", "-b", "main");
+  // Keep real, independent refs, worktrees and config. Build their common
+  // initial commit just once, without user hooks or a signing requirement.
+  if (!template) {
+    template = mkdtempSync(join(tmpdir(), "exo-update-seed-"));
+    seed(template);
+  }
+  cpSync(template, root, { recursive: true });
+  return root;
+}
+function seed(root: string) {
+  git(root, "init", "--template=", "-b", "main");
   mkdirSync(join(root, "daemon/src"), { recursive: true });
   mkdirSync(join(root, "shared/src"), { recursive: true });
   mkdirSync(join(root, "tui/src"), { recursive: true });
@@ -22,9 +38,8 @@ function repo() {
   writeFileSync(join(root, "daemon/src/main.ts"), 'import { DEFAULT } from "@exocortex/shared/config";\nconsole.log(DEFAULT);\n');
   writeFileSync(join(root, "tui/src/main.ts"), "export const tui = 1;\n");
   git(root, "add", "-A");
-  git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "initial");
+  git(root, "commit", "-m", "initial");
   git(root, "remote", "add", "origin", "https://github.com/Yeyito777/Exocortex.git");
-  return root;
 }
 function response(status: string, ahead_by = 0): UpdateRequest {
   return (async () => Response.json({ status, ahead_by })) as UpdateRequest;
@@ -33,7 +48,7 @@ function response(status: string, ahead_by = 0): UpdateRequest {
 function commitFile(root: string, path: string, content: string, message = "change") {
   writeFileSync(join(root, path), content);
   git(root, "add", "-A");
-  git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", message);
+  git(root, "commit", "-m", message);
 }
 /** A commit that exists locally (as after a fetch) without moving main. */
 function commitTree(root: string, parent = "HEAD") {
@@ -294,7 +309,7 @@ describe("upstream ref advertisement", () => {
     const { request, calls } = github(() => update);
     expect(await createUpdateStatusChecker(root, request)()).toBe("update_available");
     // Unpushed local commits: GitHub's compare API would 404 on this HEAD.
-    git(root, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "local work");
+    git(root, "commit", "--allow-empty", "-m", "local work");
     const ahead = github(() => initial);
     expect(await createUpdateStatusChecker(root, ahead.request)()).toBe("none");
     // Diverged: development, not a straightforward update.
@@ -316,8 +331,8 @@ describe("upstream ref advertisement", () => {
   });
 });
 
-const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 test("polls immediately and periodically, emits changes only, and stops", async () => {
+  jest.useFakeTimers();
   expect(UPDATE_CHECK_INTERVAL_MS).toBe(120_000);
   let calls = 0;
   let available = true;
@@ -325,27 +340,33 @@ test("polls immediately and periodically, emits changes only, and stops", async 
   const stop = startUpdateChecks(async () => { calls++; return available; }, value => changes.push(value), 10);
   try {
     expect(calls).toBe(1);
-    await pause(45);
-    expect(calls).toBeGreaterThan(1);
+    await Promise.resolve();
+    jest.advanceTimersByTime(9);
+    expect(calls).toBe(1);
+    jest.advanceTimersByTime(1);
+    await Promise.resolve();
+    expect(calls).toBe(2);
     expect(changes).toEqual([true]);
     available = false;
-    await pause(30);
+    jest.advanceTimersByTime(10);
+    await Promise.resolve();
     expect(changes).toEqual([true, false]);
   } finally { stop(); }
   const count = calls;
-  await pause(25);
+  jest.advanceTimersByTime(30);
   expect(calls).toBe(count);
 });
 
 test("does not overlap slow requests or publish after disposal", async () => {
+  jest.useFakeTimers();
   let resolve!: (value: boolean) => void;
   let calls = 0;
   const changes: boolean[] = [];
   const stop = startUpdateChecks(() => { calls++; return new Promise(done => { resolve = done; }); }, value => changes.push(value), 5);
-  await pause(25);
+  jest.advanceTimersByTime(25);
   expect(calls).toBe(1);
   stop();
   resolve(true);
-  await pause(10);
+  await Promise.resolve();
   expect(changes).toEqual([]);
 });
