@@ -34,13 +34,6 @@ export function openEditMessageModal(state: RenderState): void {
   const includedMessages = new Set<object>();
   const submittedVoiceMessage = state.voiceMessage?.message;
 
-  // A first prompt can be refused after the owner has already left it.
-  // Only a blank draft on this route can recall it, never a live chat.
-  if (state.convId === null) for (const message of state.keptDrafts) {
-    items.push({ userMessageIndex: EDIT_INDEX_QUEUED, keptDraft: true, text: message.text,
-      images: message.images, message, isQueued: false });
-  }
-
   // Collect sent user messages
   let userIdx = state.historyStartUserIndex;
   for (const msg of state.messages) {
@@ -93,6 +86,14 @@ export function openEditMessageModal(state: RenderState): void {
       images: submittedVoiceMessage.images,
       message: submittedVoiceMessage,
     });
+  }
+
+  // These prompts never went to the daemon. Offer them only at the
+  // original destination, without rewinding any real messages.
+  for (const [message, convId] of state.keptDrafts) {
+    if (convId !== state.convId) continue;
+    items.push({ userMessageIndex: EDIT_INDEX_QUEUED, keptDraft: true, text: message.text,
+      images: message.images, message, isQueued: false });
   }
 
   // Collect queued messages
@@ -253,7 +254,7 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   // stays open. Never cut at that slot on the strength of its clock alone.
   let target: UserMessage | undefined;
   if (item.keptDraft) {
-    if (!item.message || state.convId !== null || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
+    if (!item.message || state.keptDrafts.get(item.message) !== state.convId || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
     target = item.message;
     state.messages = state.messages.filter(row => row !== target);
   } else if (item.waitingForSignIn) {

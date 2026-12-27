@@ -136,9 +136,9 @@ export function getVoicePromptRanges(
 export function renderSubmittedVoicePrompt(
   buffer: string,
   voice: VoicePromptState | VoicePromptState[] | null,
+  trim = true,
 ): string {
   const voices = sortVoicePromptJobs(voice);
-  if (voices.length === 0) return buffer.trim();
   let rendered = "";
   let cursor = 0;
   for (let i = 0; i < voices.length; i++) {
@@ -147,7 +147,8 @@ export function renderSubmittedVoicePrompt(
     rendered += buffer.slice(cursor, insertionPos) + voicePromptSubmittedText(item, includeVoicePromptSuffix(voices, i));
     cursor = insertionPos;
   }
-  return (rendered + buffer.slice(cursor)).trim();
+  rendered += buffer.slice(cursor);
+  return trim ? rendered.trim() : rendered;
 }
 
 export function insertVoiceTranscriptPreservingCursor(

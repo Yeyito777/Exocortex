@@ -72,6 +72,7 @@ export interface SubmitVoiceTranscriptionOptions {
 
 interface SubmittedVoiceSession {
   submission: SubmittedVoiceTranscription;
+  failure?: string;
   buffer: string;
   jobs: VoicePromptState[];
 }
@@ -103,7 +104,7 @@ interface VoiceInputDeps {
   now?: () => number;
   submitPendingTranscription?: (placeholderText: string, options?: SubmitVoiceTranscriptionOptions) => SubmittedVoiceTranscription | null;
   completePendingTranscription?: (submission: SubmittedVoiceTranscription, finalText: string) => void;
-  failPendingTranscription?: (submission: SubmittedVoiceTranscription, message: string) => void;
+  failPendingTranscription?: (submission: SubmittedVoiceTranscription, message: string, recovery: string) => void;
   recallPendingTranscription?: (submission: SubmittedVoiceTranscription) => void;
   shouldQueuePendingTranscription?: () => boolean;
   openPendingTranscriptionQueuePrompt?: (previewText: string) => void;
@@ -224,14 +225,6 @@ export function createVoiceInputController(
     }, VOICE_SPINNER_INTERVAL_MS);
   }
 
-  function failSubmittedTranscription(message: string): void {
-    const submitted = session.submitted;
-    if (!submitted) return;
-    deps.failPendingTranscription?.(submitted.submission, message);
-    resetVoiceOverlay();
-    scheduleRender();
-  }
-
   function updateSubmittedMessageText(): void {
     if (!session.submitted) return;
     const text = renderSubmittedPreview(
@@ -248,8 +241,11 @@ export function createVoiceInputController(
   function maybeCompleteSubmittedTranscription(): void {
     const submitted = session.submitted;
     if (!submitted || submitted.jobs.some(job => job.completedText === undefined)) return;
-    const finalText = renderSubmittedVoicePrompt(submitted.buffer, submitted.jobs);
-    deps.completePendingTranscription?.(submitted.submission, finalText);
+    // A missing clip can reverse the meaning of the remaining words. Wait
+    // for every other clip and return the whole draft for review.
+    const finalText = renderSubmittedVoicePrompt(submitted.buffer, submitted.jobs, !submitted.failure);
+    if (submitted.failure) deps.failPendingTranscription?.(submitted.submission, submitted.failure, finalText);
+    else deps.completePendingTranscription?.(submitted.submission, finalText);
     resetVoiceOverlay();
     scheduleRender();
   }
@@ -292,7 +288,8 @@ export function createVoiceInputController(
     if (jobId === null) return;
     const submitted = session.submitted;
     if (submitted?.jobs.some(item => item.id === jobId)) {
-      applySubmittedJobTranscript(jobId, text);
+      if (text.trim()) applySubmittedJobTranscript(jobId, text);
+      else failSubmittedJob(jobId, "No speech detected.");
       return;
     }
     applyPromptTranscript(jobId, text);
@@ -301,16 +298,8 @@ export function createVoiceInputController(
   function failSubmittedJob(jobId: number | null, message: string): void {
     const submitted = session.submitted;
     if (!submitted || jobId === null) return;
-    const job = submitted.jobs.find(item => item.id === jobId);
-    if (!job) return;
-    job.completedText = "";
-    updateSubmittedMessageText();
-    if (submitted.jobs.every(item => item.completedText !== undefined)) {
-      maybeCompleteSubmittedTranscription();
-    } else {
-      scheduleRender();
-    }
-    pushSystemMessage(state, `✗ ${message}`, theme.error);
+    submitted.failure ??= message || "Voice transcription failed.";
+    applySubmittedJobTranscript(jobId, "[dictation failed]");
   }
 
   function failTranscriptionJob(jobId: number | null, message: string): void {
@@ -589,7 +578,7 @@ export function createVoiceInputController(
     if (recordingDurationMs < VOICE_MIN_RECORDING_MS) {
       recorder.abort();
       if (session.submitted) {
-        applySubmittedJobTranscript(recordingJobId, "");
+        failSubmittedJob(recordingJobId, "Recording too short.");
       } else if (promptJobId !== null) {
         removePromptJob(promptJobId);
         scheduleRender();
@@ -615,7 +604,7 @@ export function createVoiceInputController(
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       const message = `Voice ${clip ? "transcription" : "capture"} failed: ${reason}`;
-      if (inSubmission()) failSubmittedTranscription(message);
+      if (inSubmission()) failSubmittedJob(jobId, message);
       else if (jobId !== null && inPrompt()) failPromptJob(jobId, message);
     }
   }

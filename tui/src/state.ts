@@ -361,8 +361,8 @@ export interface RenderState {
   unconfirmedSends: UnconfirmedSend[];
   /** Messages blocked on login; auto-sent after successful authentication. */
   pendingAuthQueue: AuthQueuedMessage[];
-  /** Unsent prompts from refused new chats on this route. Manual recall only. */
-  keptDrafts: Set<UserMessage>;
+  /** Unsent prompts for manual recall on this route, by chat (null for a blank draft). */
+  keptDrafts: Map<UserMessage, string | null>;
   /** Pending system instructions to apply after a conversation is created. */
   pendingSystemInstructions: string | null;
   /** Whether a just-created conversation should auto-generate its title. */
@@ -1016,7 +1016,7 @@ export function createInitialState(): RenderState {
     pendingSend: { active: false, text: "" },
     unconfirmedSends: [],
     pendingAuthQueue: [],
-    keptDrafts: new Set(),
+    keptDrafts: new Map(),
     pendingSystemInstructions: null,
     pendingGenerateTitleOnCreate: false,
     pendingQueuedDraftConvId: null,

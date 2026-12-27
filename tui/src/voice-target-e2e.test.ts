@@ -24,7 +24,7 @@ async function recording() {
       return waitFor(() => commands.find(isUserMessageDispatchCommand));
     };
   };
-  return { type, rows, commands, open, submit, broadcast };
+  return { type, rows, commands, open, submit, broadcast, prompt: () => screen.plainRows().slice(17).join("") };
 }
 
 test("an inline effort in submitted draft audio cannot change the next chat", async () => {
@@ -146,3 +146,43 @@ test("a submitted recording can replace its streaming placeholder with a delayed
   });
   await waitFor(() => !rows().includes("Transcribing…"));
 }, 15_000);
+
+for (const destination of ["draft", "queued", "another chat", "newer typing"] as const) {
+  test(`a failed submitted dictation restores only the original prompt (${destination})`, async () => {
+    if (process.platform === "win32") return;
+    const { type, rows, commands, open, submit, broadcast, prompt } = await recording();
+    if (destination !== "draft") await open("first");
+    if (destination === "queued") broadcast({ type: "streaming_started", convId: "first", provider: "openai", model: "gpt-5.5", startedAt: Date.now() });
+    type("please");
+    await waitFor(() => prompt().includes("please"));
+    await submit();
+    const upload = commands.find(isTranscribeAudioCommand)!;
+    if (destination === "another chat") {
+      type("\x10");
+      await waitFor(() => commands.some(c => c.type === "unsubscribe" && c.convId === "first"));
+      await open("other");
+    }
+    if (destination === "newer typing") {
+      type("\x1b[200~newer\x1b[201~");
+      await waitFor(() => prompt().includes("newer"));
+    }
+    broadcast({ type: "error", reqId: upload.reqId, message: "ASR failed" });
+    await waitFor(() => rows().includes("ASR failed") || commands.some(isUserMessageDispatchCommand));
+    expect(commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+    if (destination === "another chat") {
+      expect(rows()).not.toContain("please");
+      broadcast({ type: "conversation_loaded", convId: "first", provider: "openai", model: "gpt-5.5", effort: "high",
+        fastMode: false, entries: [{ type: "user", text: "opened first" }], contextTokens: 0, toolOutputsIncluded: false });
+      await waitFor(() => rows().includes("opened first"));
+    } else if (destination === "newer typing") {
+      expect(prompt()).toContain("newer");
+      expect(prompt()).not.toContain("please");
+      type("\x17");
+      await waitFor(() => rows().includes("Edit message:"));
+      type("\r");
+      await waitFor(() => !rows().includes("Edit message:"));
+    }
+    expect(prompt()).toContain("please [dictation failed]");
+    expect(commands.filter(c => c.type === "unwind_conversation" || c.type === "unqueue_message")).toEqual([]);
+  }, 15_000);
+}

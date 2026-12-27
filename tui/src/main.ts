@@ -772,7 +772,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   routeSends.delete(newRouteKey);
   state.pendingAuthQueue = returning?.pendingAuthQueue ?? [];
   state.failedSends = returning?.failedSends ?? [];
-  state.keptDrafts = returning?.keptDrafts ?? new Set();
+  state.keptDrafts = returning?.keptDrafts ?? new Map();
   state.replyTarget = null;
   state.pendingSend = { active: false, text: "" };
   state.pendingImages = [];
@@ -2071,7 +2071,7 @@ function restoreVoiceTranscript(submission: SubmittedVoiceTranscription, finalTe
     restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
       message: { ...submission.message, text: finalText } }, failure);
   } else if (!visible) {
-    state.keptDrafts.add({ ...submission.message, text: finalText });
+    state.keptDrafts.set({ ...submission.message, text: finalText }, null);
     pushSystemMessage(state, `✗ Message not sent. Kept in this window. ${failure}`, theme.error);
   } else {
     state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
@@ -2202,12 +2202,21 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
   scheduleRender();
 }
 
-function failPendingVoiceTranscription(submission: SubmittedVoiceTranscription, message: string): void {
-  pendingVoiceSubmissions.delete(submission);
-  removePendingVoiceEcho(submission);
-  pushSystemMessage(state, `✗ ${message}`, theme.error);
-  invalidateHistoryRenderCache(state);
-  scheduleRender();
+function failPendingVoiceTranscription(submission: SubmittedVoiceTranscription, message: string, recovery: string): void {
+  const visible = isPendingVoiceVisible(submission);
+  const occupied = state.inputBuffer || state.pendingImages.length || state.replyTarget || state.queuePrompt;
+  if (visible && occupied) {
+    // New typing and its attachments belong to a different message.
+    pendingVoiceSubmissions.delete(submission);
+    removePendingVoiceEcho(submission);
+    state.keptDrafts.set({ ...submission.message, text: recovery }, submission.convId);
+    invalidateHistoryRenderCache(state);
+    scheduleRender();
+  } else {
+    restoreVoiceTranscript(submission, recovery, message);
+    if (!visible && !submission.convId) return;
+  }
+  pushSystemMessage(state, `✗ Message not sent. Draft kept. ${message}`, theme.error);
 }
 
 function recallSelectedPendingVoiceTranscription(): boolean {

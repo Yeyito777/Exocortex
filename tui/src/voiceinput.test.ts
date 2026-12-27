@@ -954,6 +954,63 @@ describe("voice input controller", () => {
     }
   });
 
+  for (const outcome of ["error", "no speech", "capture", "short", "upload"] as const) {
+    test(`a submitted ${outcome} keeps the typed text, photo and later clip without sending a partial prompt`, async () => {
+      const state = createInitialState();
+      state.panelFocus = "chat";
+      state.chatFocus = "prompt";
+      state.vim.mode = "normal";
+      state.inputBuffer = "  please continue  ";
+      state.cursorPos = 9;
+      const images = [{ mediaType: "image/png" as const, base64: "aQ==", sizeBytes: 1 }];
+      let clock = 0;
+      let index = 0;
+      let uploads = 0;
+      const delivered: string[] = [], recovered: string[] = [];
+      const answers: Array<{ succeed: (text: string) => void; fail: (message: string) => void }> = [];
+      const first = Promise.withResolvers<{ bytes: Buffer; mimeType: string }>();
+      const clip = { bytes: Buffer.from([1]), mimeType: "audio/wav" };
+      const controller = createVoiceInputController(state, {
+        transcribeAudio(_audio, _mime, succeed, fail) {
+          if (!uploads++ && outcome === "upload") throw new Error("offline");
+          answers.push({ succeed, fail: fail! });
+        },
+      }, () => {}, {
+        startRecorder: () => ({ stop: () => index++ === 0 ? first.promise : Promise.resolve(clip), abort() {} }),
+        now: () => clock,
+        submitPendingTranscription: text => ({
+          message: { role: "user", text, metadata: null, images }, images, startedAt: clock,
+          convId: state.convId, provider: state.provider, model: state.model,
+          effort: state.effort, fastMode: state.fastMode, folderId: null, wasStreaming: false,
+        }),
+        completePendingTranscription(_submission, text) { delivered.push(text); },
+        failPendingTranscription(submission, _error, text) {
+          expect(submission.images).toEqual(images);
+          recovered.push(text);
+        },
+      });
+      try {
+        controller.handleKey({ type: "char", char: " ", event: "press" });
+        clock += 600;
+        controller.handleKey({ type: "char", char: " ", event: "release" });
+        controller.handleKey({ type: "char", char: " ", event: "press" });
+        clock += outcome === "short" ? 100 : 600;
+        controller.handleKey({ type: "enter" });
+        if (outcome === "capture") first.reject(new Error("device busy"));
+        else first.resolve(clip);
+        await Promise.resolve();
+        if (outcome === "error") answers[1]!.fail("upload failed");
+        if (outcome === "no speech") answers[1]!.succeed("  ");
+        expect(recovered).toEqual([]);
+        answers[0]!.succeed("the working part");
+        expect(delivered).toEqual([]);
+        const gap = outcome === "short" || outcome === "upload" ? "the working part [dictation failed]" : "[dictation failed] the working part";
+        expect(recovered).toEqual([`  please ${gap} continue  `]);
+        expect(state.voiceMessage).toBeNull();
+      } finally { controller.cleanup(); }
+    });
+  }
+
   for (const failure of ["transcription", "start", "stop"] as const) {
     test(`a recorder or ASR failure keeps the other clip intact (${failure})`, async () => {
       const state = createInitialState();

@@ -76,8 +76,8 @@ export function recallWaitingMessage(state: RenderState, echo: UserMessage): boo
 export function keepRefusedDraft(state: RenderState, convId: string, first?: UserMessage): boolean {
   const held = state.pendingAuthQueue.filter(entry => entry.convId === convId);
   if (!first && !held.length) return false;
-  if (first) state.keptDrafts.add(first);
-  for (const entry of held) state.keptDrafts.add(entry.echo);
+  if (first) state.keptDrafts.set(first, null);
+  for (const entry of held) state.keptDrafts.set(entry.echo, null);
   if (held.length) {
     state.pendingAuthQueue = state.pendingAuthQueue.filter(entry => entry.convId !== convId);
     if (convId === state.convId) dropLoginRequiredNotices(state);
