@@ -158,6 +158,7 @@ import {
 } from "./conversationscroll";
 import { writeFileSync } from "node:fs";
 import { STALL_PROFILE, stallMark, stallSpan } from "./stallprofile";
+import { switchFrame, switchReply, type SwitchPaint } from "./switchpaint";
 /** History payloads the stall profiler marks on arrival (first content, whole window). */
 const HISTORY_PROFILE_EVENTS = new Set(["conversation_loaded", "conversation_history_loaded", "history_updated", "display_blocks_loaded", "tool_outputs_loaded"]);
 import { takeEarlySshProcess } from "./early-ssh";
@@ -852,6 +853,7 @@ function onDaemonEvent(event: Event): void {
   // The switched status is the final frame from the old endpoint. Ignore any
   // already-in-flight old-route events until a fresh local socket reconnects.
   if (daemonRouteSwitchPending && event.type !== "ssh_status") return;
+  if (PERFORMANCE_PROFILING_ENABLED && switchPaint && event.type === "error") switchPaint = switchReply(switchPaint, event);
   if (event.type === "pong" && state.daemonLinkDown) {
     state.daemonLinkDown = false;
     // Only now do we know whether this socket supports direct send ids.
@@ -1171,6 +1173,7 @@ function onDaemonEvent(event: Event): void {
   if (event.type === "conversation_loaded") {
     // Paint the latest rows immediately. Only a saved scroll position can
     // require older pages before we know which rows the reader should see.
+    if (PERFORMANCE_PROFILING_ENABLED && switchPaint) switchReply(switchPaint, event);
     const applyMs = PERFORMANCE_PROFILING_ENABLED ? performance.now() - eventStartedAt : 0;
     const restoreWaitingForBackfill = isConversationScrollRestoreWaitingForInitialBackfill(state);
     let renderMs = renderImmediately();
@@ -1341,7 +1344,7 @@ function openConversation(convId: string, input: "keyboard" | "mouse"): void {
   maybePrewarmOpenAI();
   const backfillTurns = copyBackfillTurns(state, convId, cached, current || !daemon.remoteAlias);
   const reqId = loadConversationWindow(convId, !cached && isActiveConversationLoading(state) && chatViewActive(state), backfillTurns);
-  switchPaint = { convId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
+  switchPaint = { convId, reqId, input, startedAt: switchedAt, copy: cached ? current ? "current" : "stale" : daemon.remoteAlias ? "none" : "local" };
   if (cached) paintCachedView(cached, reqId, current);
   viewCache.opened(convId);
   const renderMs = renderAfterLocalUiMutation();
@@ -1380,19 +1383,17 @@ function paintPrefetchedCopy(convId: string): void {
  * one prefetched after the click, a preview, none (the answer), or a local load). Slow
  * ones are logged without profiling, so the owner's TUI shows them.
  */
-let switchPaint: { convId: string; input: "keyboard" | "mouse"; startedAt: number; copy: "current" | "stale" | "prefetched" | "none" | "local" } | null = null;
+let switchPaint: SwitchPaint | null = null;
 const SLOW_SWITCH_PAINT_MS = 100;
 
 function noteSwitchPainted(): void {
   const pending = switchPaint;
   if (!pending) return;
-  if (state.convId !== pending.convId) {
-    switchPaint = null;
-    return;
-  }
-  const preview = currentChatPreview(state);
-  if (isActiveConversationLoading(state) && !preview) return;
+  const preview = state.convId === pending.convId ? currentChatPreview(state) : null;
+  const outcome = switchFrame(pending, state, preview?.messages.length, PERFORMANCE_PROFILING_ENABLED);
+  if (outcome === "wait") return;
   switchPaint = null;
+  if (outcome === "discard") return;
   const paintMs = Math.round((performance.now() - pending.startedAt) * 10) / 10;
   if (paintMs < SLOW_SWITCH_PAINT_MS && !PERFORMANCE_PROFILING_ENABLED) return;
   log(paintMs >= SLOW_SWITCH_PAINT_MS ? "warn" : "info", `perf: conversation_switch ${JSON.stringify({
