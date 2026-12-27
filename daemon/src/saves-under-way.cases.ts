@@ -10,6 +10,7 @@ import * as convStore from "./conversations";
 import * as loader from "./conversation-loader";
 import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
+import * as auth from "./auth";
 import * as orchestrator from "./orchestrator";
 import { runDirectSendOnce } from "./direct-send";
 import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
@@ -166,6 +167,61 @@ test("a prompt is acknowledged and sent to the model once it is stored, and nobo
   await idle(id);
   expect(requests).toHaveLength(1);
   expect(stored(id).slice(-2)).toEqual(["second", "hello"]);
+});
+
+test.each(["send", "stop", "refuse"])("an atomic first prompt waits for storage before confirmation (%s)", async mode => {
+  const client = await connect(), other = await connect();
+  const id = convStore.generateId(), startedAt = ++clock;
+  ids.push(id);
+  const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
+  const replay = spyOn(orchestrator, "orchestrateReplayConversation").mockImplementation(async () =>
+    ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
+  const allow = mode === "refuse" ? refuseMessages(path, "atomic first") : undefined;
+  const disk = await stopDisk(path);
+  convStore.suspendQueuedMessageDelivery(id);
+  try {
+    const create = { type: "new_conversation", convId: id, provider: "openai", model: "gpt-6.1-sol", title: "chat",
+      initialMessage: { text: "atomic first", startedAt } };
+    client.send({ ...create, reqId: "first" });
+    await underWay(id);
+    client.send({ type: "queue_message", reqId: "next", convId: id, text: "follow-up", timing: "message-end", queueId: crypto.randomUUID() });
+    if (mode === "stop") client.send({ type: "abort", reqId: "stop", convId: id, reason: "user", expectedStartedAt: startedAt });
+    if (mode === "send") other.send({ ...create, reqId: "retry" });
+    other.send({ type: "get_conversation_info", reqId: "info", convId: id });
+    other.send({ type: "list_conversations", reqId: "list" });
+    const list = await other.wait(event => event.reqId === "list", "another client's sidebar");
+    expect(list.conversations.some((row: Json) => row.id === id)).toBe(false);
+    expect(client.events.filter(event => event.reqId)).toEqual([]);
+    expect(other.events.some(event => event.reqId === "info")).toBe(false);
+    expect(replay).not.toHaveBeenCalled();
+    if (mode === "stop") await until(() => !convStore.isStreaming(id), "early cancellation");
+    disk.release();
+    const reply = await client.wait(event => event.reqId === "first", "the creation result");
+    const next = await client.wait(event => event.reqId === "next", "the queued send");
+    const info = await other.wait(event => event.reqId === "info", "the reconnect lookup");
+    if (mode === "refuse") {
+      expect([reply.type, next.type, info.type]).toEqual(["error", "error", "error"]);
+      expect(convStore.hasConversation(id)).toBe(false);
+      expect(stored(id)).toEqual([]);
+      expect(replay).not.toHaveBeenCalled();
+    } else {
+      expect([reply.type, next.type, info.type]).toEqual(["conversation_created", "ack", "conversation_info"]);
+      expect(stored(id)).toContain("atomic first");
+      expect(convStore.listQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.text)).toEqual(["follow-up"]);
+      if (mode === "stop") {
+        const stop = await client.wait(event => event.reqId === "stop", "the Stop receipt");
+        expect(stop.type).toBe("ack");
+        expect(client.events.indexOf(stop)).toBeGreaterThan(client.events.indexOf(reply));
+      } else expect((await other.wait(event => event.reqId === "retry", "the duplicate")).type).toBe("error");
+      expect(replay).toHaveBeenCalledTimes(mode === "stop" ? 0 : 1);
+    }
+  } finally {
+    disk.release();
+    allow?.();
+    credentials.mockRestore();
+    replay.mockRestore();
+    convStore.resumeQueuedMessageDelivery(id);
+  }
 });
 
 test("a turn's end is announced once its answer is stored, and the next prompt is taken at once", async () => {

@@ -2510,7 +2510,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     if (deferAside(client, cmd)) return;
     // Any command on a temporary app conversation keeps it from expiring.
     if (convId !== null && isAppConversation(convId)) touchAppConversation(convId);
-    const earlier = convId === null ? undefined : startingConversationCommands.get(convId);
+    const firstPrompt = convId ? convStore.firstPromptSave(convId) : undefined;
+    const earlier = convId === null || (cmd.type === "abort" && firstPrompt) ? undefined : startingConversationCommands.get(convId);
     // Keep instruction reads ordered with saves, without loading the transcript.
     let conversationInstructions: string | null = null;
     const warms = warmCommands.has(cmd.type) || cmd.type === "load_instructions"
@@ -2536,7 +2537,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       answered = () => { underWay.delete(promise); resolve(); };
     }
     let markStarted: (() => void) | undefined;
-    if (convId !== null && (earlier || warms || lookup || readsPages || waitsForSave())) {
+    if (convId !== null && (earlier || (firstPrompt && cmd.type !== "abort") || warms || lookup || readsPages || waitsForSave())) {
       const started = new Promise<void>(resolve => { markStarted = resolve; });
       startingConversationCommands.set(convId, started);
       if (queueId) joiningQueue.set(queueId, started);
@@ -2546,7 +2547,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       });
     }
     try {
+      // Follow-ups and reconnect lookups must see either a stored chat or a
+      // refused creation. Stop can cancel the reservation during the wait.
       if (earlier) await earlier;
+      if (convId && cmd.type !== "abort") {
+        const first = convStore.firstPromptSave(convId);
+        if (first) await first.catch(() => {});
+      }
       for (let tries = 0; tries < 5 && waitsForSave(); tries++) await convStore.saved(convId!).catch(() => {});
       if (cmd.type === "load_conversation" || cmd.type === "load_conversation_history") {
         read = await readPagesFor(client, cmd);
@@ -3044,8 +3051,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           goal: goalObjective ? { status: "active", objective: goalObjective } : null,
           folderAgents: convStore.currentFolderAgents(id, { folderId }),
         }), model, initialMessage.startedAt) : [];
+        let stopped = false;
         if (initialMessage) {
-          convStore.createWithInitialUserMessage(
+          const created = convStore.createWithInitialUserMessage(
             id,
             provider,
             model,
@@ -3058,6 +3066,21 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             folderId,
             notices,
           );
+          const reservation = convStore.tryBeginStreamHandoff(id, initialMessage.startedAt);
+          try {
+            await convStore.confirmFirstPrompt(created);
+          } catch (error) {
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id,
+              message: `Could not save the message: ${error instanceof Error ? error.message : String(error)}` });
+            break;
+          } finally {
+            stopped = !reservation || convStore.getStreamHandoffToken(id) !== reservation;
+            if (!stopped) convStore.clearStreamHandoff(id);
+          }
+          if (!convStore.hasConversation(id)) {
+            server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: id, message: "The conversation was deleted." });
+            break;
+          }
         } else if (appSpec) {
           try {
             convStore.create(id, provider, model, title?.trim().slice(0, 200), effort, fastMode, folderId);
@@ -3123,6 +3146,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // soon as it processes the preceding conversation_created event.
           server.subscribe(client, id);
           announceTurnNotices(server, id, notices);
+          if (stopped) break;
           const turn = orchestrateReplayConversation(
             server,
             client,
@@ -3301,7 +3325,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // A retry can arrive after cleanup, when the same Stop looks stale.
         if (cmd.reason !== "daemon-restart") {
           try {
-            await Promise.all([diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs), pendingSubagentNotificationsStored(cmd.convId)]);
+            await Promise.all([
+              diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs), pendingSubagentNotificationsStored(cmd.convId),
+              // Otherwise a reconnect could replay a still-unconfirmed first prompt without its Stop.
+              convStore.firstPromptSave(cmd.convId)?.catch(() => {}),
+            ]);
           } catch (error) {
             server.sendTo(client, {
               type: "error", reqId: cmd.reqId, convId: cmd.convId,

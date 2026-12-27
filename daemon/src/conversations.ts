@@ -818,6 +818,11 @@ export function create(id: string, provider: ProviderId, model: ModelId, title?:
   return conv;
 }
 
+// A first prompt reserves its id and sidebar position, but a client seeing
+// the row can retire its only copy. Publish it only once the save commits.
+const firstPromptSaves = new Map<string, Promise<void>>();
+export function firstPromptSave(id: string): Promise<void> | undefined { return firstPromptSaves.get(id); }
+
 export function createWithInitialUserMessage(
   id: string,
   provider: ProviderId,
@@ -844,8 +849,22 @@ export function createWithInitialUserMessage(
   }));
   retainConversation(conv, true);
   markDirty(id);
-  flush(id);
+  try { flush(id); } catch (error) {
+    removeConversationState(id);
+    throw error;
+  }
   return conv;
+}
+
+/** For IPC, a refusal returns the entire first prompt to its sender. */
+export function confirmFirstPrompt(conv: Conversation): Promise<void> {
+  const { id } = conv;
+  const save = persistence.saved(id, { newChat: true }).catch(error => {
+    if (conversations.get(id) === conv) removeConversationState(id);
+    throw error;
+  }).finally(() => firstPromptSaves.delete(id));
+  firstPromptSaves.set(id, save);
+  return save;
 }
 
 export function setSubagentPolicy(id: string, policy: SubagentPolicy): boolean {
@@ -2916,7 +2935,7 @@ export const saveEvents: persistence.SaveEvents = {
   },
   failed(conv, error) {
     const { id } = conv;
-    if (conversations.get(id) !== conv) return false;
+    if (conversations.get(id) !== conv || firstPromptSaves.has(id)) return false;
     // What was sent is compared with its rows again: it may have been edited in place.
     contextAttributionDirty.delete(id);
     messageContentDirty.add(id);
@@ -3051,7 +3070,7 @@ export function* summaryRows(ids?: ReadonlySet<string>): Generator<ConversationS
   for (const { id } of sortSidebarEntries(selectedRows(summaries, ids))) {
     const summary = summaries.get(id);
     // Temporary and ephemeral app conversations are never listed.
-    if (!summary || isHiddenConversation(id)) continue;
+    if (!summary || isHiddenConversation(id) || firstPromptSaves.has(id)) continue;
     const folderId = (conversations.get(id) ?? summary).folderId ?? null;
     let folderMuted = mutedFolders.get(folderId);
     if (folderMuted === undefined) mutedFolders.set(folderId, folderMuted = areFolderNotificationsMuted(folderId));
@@ -3624,6 +3643,7 @@ function loadedMessageCount(messages: StoredMessage[]): number {
 
 /** Get a single conversation's summary. */
 export function getSummary(id: string): ConversationSummary | null {
+  if (firstPromptSaves.has(id)) return null;
   const loaded = conversations.get(id);
   const summary = loaded ? summarizeConversation(loaded, loadedMessageCount(loaded.messages)) : summaries.get(id);
   if (!summary) return null;
@@ -3641,7 +3661,7 @@ export function getIndexedSummary(id: string): PersistedConversationSummary | nu
 /** Single-conversation metadata. Sidebar messageCount counts provider rounds,
  * whereas info has always counted displayed entries after those rounds merge. */
 export function getConversationInfo(id: string) {
-  if (!hasConversation(id)) return null;
+  if (!hasConversation(id) || firstPromptSaves.has(id)) return null;
   let runtime = conversations.get(id);
   // As for display paging, an archived runtime holds only part of the transcript.
   if (runtime && dirty.has(id) && archiveWindow(runtime.messages)) flush(id);
