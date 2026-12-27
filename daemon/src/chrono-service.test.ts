@@ -1030,6 +1030,37 @@ describe("Chrono scheduler", () => {
     expect(replays).toBe(0);
   });
 
+  test.each(["message", "replay"] as const)(
+    "a %s arriving after a crash between wake intent and tool result owns the repaired wake", async by => {
+      const conversationId = makeConversation("resume-before-result");
+      const toolCallId = "interrupted-call";
+      sleepCall(conversationId, toolCallId);
+      let replays = 0;
+      configureChronoService(null, () => { replays++; });
+      await startChronoService();
+      const now = Date.now();
+      const sleep = deferChronoSleep({ conversationId, toolCallId, startedAt: now - 5_000, durationMs: 600_000 }).sleep!;
+      const append = spyOn(conversations, "appendMessages").mockReturnValueOnce(false);
+      try {
+        expect(() => interruptDeferredChronoSleep(conversationId, now)).toThrow("Could not attach");
+      } finally {
+        append.mockRestore();
+      }
+      stopChronoService();
+      await chronoSaved();
+      await startChronoService();
+
+      const receipt = interruptDeferredChronoSleep(conversationId, now + 1_000, by);
+      expect(receipt?.id).toBe(sleep.id);
+      expect(waitResult(conversationId).content).toContain("Sleep interrupted after 5s because the user sent a message");
+      completeDeferredChronoSleepResume(receipt!);
+      await chronoInternalsForTest.processPendingAndDue(now + 60_000);
+      expect(replays).toBe(0);
+      expect(get(conversationId)!.messages).toHaveLength(2);
+      expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
+    },
+  );
+
   test("a crash after recording Stop repairs the sleep result without replaying", async () => {
     const owner = makeConversation("stopped-sleep-recovery");
     appendMessages(owner, [{

@@ -984,10 +984,13 @@ export function interruptDeferredChronoSleep(
   // turn's preflight, or a replay refused while logged out), is waiting for its
   // retry replay. This turn is that replay: owning the record lets its
   // finalizer retire it instead of chrono replaying again.
-  const pendingRetry = [...deferredSleeps.values()].find((candidate) =>
-    candidate.conversationId === conversationId && candidate.state === "resuming"
-    && conversationHasSleepToolResult(candidate));
-  if (pendingRetry) {
+  for (const pendingRetry of deferredSleeps.values()) {
+    if (pendingRetry.conversationId !== conversationId || pendingRetry.state !== "resuming") continue;
+    // A refused append can leave only the wake intent. Repair the result
+    // with its original reason and time before admitting another prompt.
+    if (!conversationHasSleepToolResult(pendingRetry) && !prepareDeferredSleepResume(
+      pendingRetry, pendingRetry.resumeReason ?? "elapsed", pendingRetry.resumedAt ?? resumedAt,
+    )) continue;
     // Replace the record even on another user-message retry. A replay held
     // at the startup gate no longer owns this wake or its finalizer.
     const owned: DeferredChronoSleep = {
