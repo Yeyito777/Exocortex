@@ -114,6 +114,8 @@ function logFableLimit(what: string, raw: unknown): void {
 /** How an app conversation's own tool call is recorded (docs/app-api.md). */
 export type ClaudeAppToolCallView = (name: string, input: Record<string, unknown>) => { summary: string; presentation: import("../../messages").ToolCallPresentation } | undefined;
 
+interface HostReply { output: string; isError: boolean; attachments?: ImageRef[] }
+
 export interface ClaudeStreamState {
   callbacks: StreamCallbacks;
   cwd: string;
@@ -157,7 +159,9 @@ export interface ClaudeStreamState {
   /** Possible start of an answer while the SDK still owes a tool result. */
   toolAnswer?: { blockStart: number; contentStart: number; uuid?: string };
   /** Local replies until their SDK tool_result arrives or the turn is interrupted. */
-  hostResults: Map<string, { output: string; isError: boolean; attachments?: ImageRef[] }>;
+  hostResults: Map<string, HostReply>;
+  /** MCP can return before the SDK reader reaches the corresponding tool_use. */
+  earlyHostResults?: Map<string, HostReply & { toolName: string }>;
   /** Output tokens already reported with committed rounds. */
   committedOutputTokens: number;
   now: () => number;
@@ -530,11 +534,16 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
       const rawName = str(block.name) ?? "tool";
       const name = exocortexToolName(rawName, state.appToolCall !== undefined);
       const input = asRecord(block.input) ?? {};
+      state.toolNames.set(id, name);
+      state.openToolUses.add(id);
+      const early = state.earlyHostResults?.get(id);
+      if (early) {
+        state.earlyHostResults?.delete(id);
+        if (early.toolName === name) state.hostResults.set(id, early);
+      }
       const appCall = name !== rawName ? state.appToolCall?.(name, input) : undefined;
       if (appCall) {
         const { summary, presentation } = appCall;
-        state.toolNames.set(id, name);
-        state.openToolUses.add(id);
         state.blocks.push({ type: "tool_call", id, name, input, summary, presentation });
         pushMessageContent(state, "assistant", { type: "tool_use", id, name, input, presentation });
         state.callbacks.onToolCall?.({ type: "tool_call", toolCallId: id, toolName: name, input, summary, presentation });
@@ -549,9 +558,7 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
       const presentation = { ...bashStyles, ...namedDetail, ...(name === "chrono" ? chronoCallPresentation(input) : undefined) };
       const named = Object.keys(presentation).length > 0 ? { presentation } : {};
       const shown = presentation.detail || summary;
-      state.toolNames.set(id, name);
       if ((name === "Agent" || name === "Task") && typeof input.description === "string") state.agentCalls.set(id, input.description);
-      state.openToolUses.add(id);
       state.blocks.push({ type: "tool_call", id, name, input, summary: shown, ...named });
       pushMessageContent(state, "assistant", { type: "tool_use", id, name, input, ...named });
       state.callbacks.onToolCall?.({ type: "tool_call", toolCallId: id, toolName: name, input, summary: shown, ...named });
@@ -924,6 +931,11 @@ export function pushClaudeMessage(state: ClaudeStreamState, message: SdkRecord):
 function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
   // Subagent (Task tool) traffic: keep the watchdog alive, don't render it.
   if (message.parent_tool_use_id) {
+    // A child can use the same MCP server but never contributes a main-thread reply.
+    if (state.earlyHostResults?.size && message.type === "user") {
+      const content = asRecord(message.message)?.content;
+      if (Array.isArray(content)) for (const block of content) state.earlyHostResults.delete(str(asRecord(block)?.tool_use_id) ?? "");
+    }
     state.callbacks.onActivity?.();
     return;
   }

@@ -962,9 +962,11 @@ export class ClaudeCodeSession {
               const remember = () => {
                 if (state.openToolUses.has(id) && state.toolNames.get(id) === toolName) {
                   state.hostResults.set(id, { output, isError, attachments });
-                } else if (turn.backlog && !state.toolNames.has(id)) {
-                  // Its tool_use may itself be held behind an input save.
-                  turn.backlog.push(remember);
+                } else if (id && !state.toolNames.has(id)) {
+                  // Preserve wire order during a save. Even without a pending
+                  // save, the SDK reader can be behind the MCP connection.
+                  if (turn.backlog) turn.backlog.push(remember);
+                  else (state.earlyHostResults ??= new Map()).set(id, { toolName, output, isError, attachments });
                 }
               };
               remember();

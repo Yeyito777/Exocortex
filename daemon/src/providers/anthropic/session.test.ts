@@ -1051,6 +1051,28 @@ describe("Claude Code processes outliving a turn", () => {
     expect(current.signal?.aborted).toBe(true);
   });
 
+  test.each(["lost", "echoed", "mismatched", "child"])("a host reply can arrive before its SDK tool call (%s)", async mode => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const turn = session.run(createClaudeStreamState(callbacks(rounds), "/work", "p1"), "go", async () => [
+      { toolCallId: "local", toolName: "exo", output: "Sent.", isError: false },
+    ], undefined);
+    const host = await bind();
+    await host.execute([{ id: "local", name: "exo", input: {} }], host.signal);
+    if (mode === "child") runtime().emit({ ...output("reply", "local", "Child."), parent_tool_use_id: "agent" });
+    runtime().emit(init, toolCall("call", "local", mode === "mismatched" ? "Read" : "mcp__exocortex__exo", {}));
+    if (mode === "echoed") runtime().emit(output("reply", "local", "Echo."));
+    await runtime().flush();
+    runtime().close();
+    await expect(turn).rejects.toThrow("exited before finishing");
+    expect(rounds).toHaveLength(1);
+    const unmatched = mode === "mismatched" || mode === "child";
+    expect(rounds[0].messages[1].content).toMatchObject([{
+      tool_use_id: "local", is_error: unmatched,
+      content: unmatched ? "Interrupted before this tool call finished." : mode === "echoed" ? "Echo." : "Sent.",
+    }]);
+  });
+
   test.each(["lost echo", "received echo", "two saves"])("EOF keeps a completed host reply behind a pending input save (%s)", async mode => {
     const { session, runtime, bind } = open();
     const queue = new FakeQueue();
