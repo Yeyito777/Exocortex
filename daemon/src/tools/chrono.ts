@@ -12,7 +12,6 @@ import {
   listChronoSchedules,
   type CreateScheduleInput,
   type RepeatInput,
-  chronoSaved,
   savedSchedule,
   savedSleep,
 } from "../chrono-service";
@@ -474,20 +473,9 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
   if (selected === "adopt") {
     const scheduleId = typeof input.schedule_id === "string" ? scheduleIdFrom(input.schedule_id) : "";
     if (!scheduleId) return { output: "adopt requires schedule_id.", isError: true };
-    const hardWakeRaw = input.hard_wake;
-    const hardWake = hardWakeRaw && typeof hardWakeRaw === "object" && !Array.isArray(hardWakeRaw)
-      ? hardWakeRaw as { when?: "failure" | "always"; message?: string; include_output?: boolean }
-      : undefined;
-    const result = adoptChronoSchedule({
-      scheduleId,
-      ownerConversationId: convId,
-      hardWake: hardWake ? {
-        when: hardWake.when,
-        message: hardWake.message,
-        includeOutput: hardWake.include_output,
-      } : undefined,
-    });
-    if (result.schedule) await chronoSaved();
+    const fields = wakeScheduleInput({ hard_wake: input.hard_wake }, convId);
+    if ("error" in fields) return { output: fields.error, isError: true };
+    const result = await adoptChronoSchedule({ scheduleId, ownerConversationId: convId, hardWake: fields.hardWake });
     return result.schedule
       ? { output: `Adopted Chrono schedule:\n${formatSchedule(result.schedule)}`, isError: false }
       : { output: result.error ?? "Could not adopt Chrono schedule.", isError: true };

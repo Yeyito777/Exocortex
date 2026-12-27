@@ -7,6 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { copyFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "@exocortex/shared/paths";
@@ -1148,16 +1149,54 @@ export function installMigratedSchedule(schedule: ChronoSchedule): boolean {
   return true;
 }
 
+// Recurrence advances nextAt while keeping the target. A cancellation,
+// replacement or reload cannot lend its receipt to another adoption.
+const unconfirmedAdoptions = new WeakSet<ChronoTarget>();
+
+async function confirmAdoption(schedule: ChronoSchedule): Promise<{ schedule?: ChronoSchedule; error?: string }> {
+  const failed = await chronoSaved({ retryFailed: true }).then(() => null, error => String(error));
+  const current = schedules.get(schedule.id);
+  if (current?.target !== schedule.target || current.ownerConversationId !== schedule.ownerConversationId) {
+    // A one-shot may have become due during the write. Its pending occurrence
+    // carries the exact escalation, and cannot run until that save completes.
+    const due = pending.get(`${schedule.id}:${schedule.nextAt}`);
+    if (!failed && !current && due && due.ownerConversationId === schedule.ownerConversationId
+        && isDeepStrictEqual(due.target, schedule.target)) {
+      unconfirmedAdoptions.delete(schedule.target);
+      return { schedule: { ...structuredClone(schedule), status: "pending" } };
+    }
+    return { error: `Chrono schedule ${schedule.id} changed or ran while adoption was being saved. Check its current state.` };
+  }
+  if (failed) {
+    return { error: `Adopted ${schedule.id} in memory, but could not confirm the change on disk. It may be lost after restart. Retry the same adoption. ${failed}` };
+  }
+  unconfirmedAdoptions.delete(schedule.target);
+  return { schedule: structuredClone(current) };
+}
+
 /**
  * Attach an ownerless daemon command schedule to the active conversation.
  * Adoption is deliberately limited to idle command schedules: conversation
  * wakes already have an owner, and mutating an in-flight occurrence would make
  * its escalation destination timing-dependent.
  */
-export function adoptChronoSchedule(input: AdoptScheduleInput): { schedule?: ChronoSchedule; error?: string } {
+export async function adoptChronoSchedule(input: AdoptScheduleInput): Promise<{ schedule?: ChronoSchedule; error?: string }> {
   const schedule = schedules.get(input.scheduleId);
   if (!schedule) return { error: `Chrono schedule not found: ${input.scheduleId}` };
+  const hardWake: CommandHardWake = {
+    conversationId: input.ownerConversationId,
+    when: input.hardWake?.when ?? "failure",
+    message: input.hardWake?.message?.trim()
+      || `The Chrono automation '${schedule.title}' failed. Investigate and recover it.`,
+    includeOutput: input.hardWake?.includeOutput ?? true,
+  };
   if (schedule.ownerConversationId) {
+    if (schedule.ownerConversationId === input.ownerConversationId && schedule.target.kind === "command"
+        && unconfirmedAdoptions.has(schedule.target)) {
+      return isDeepStrictEqual(schedule.target.hardWake, hardWake)
+        ? confirmAdoption(schedule)
+        : { error: `Adoption of ${schedule.id} is unconfirmed. Retry with the original escalation settings.` };
+    }
     return { error: schedule.ownerConversationId === input.ownerConversationId
       ? `Chrono schedule is already owned by this conversation: ${input.scheduleId}`
       : `Chrono schedule is owned by another conversation: ${input.scheduleId}` };
@@ -1173,22 +1212,14 @@ export function adoptChronoSchedule(input: AdoptScheduleInput): { schedule?: Chr
     ...schedule,
     ownerConversationId: input.ownerConversationId,
     source: "model",
-    target: {
-      ...schedule.target,
-      hardWake: {
-        conversationId: input.ownerConversationId,
-        when: input.hardWake?.when ?? "failure",
-        message: input.hardWake?.message?.trim()
-          || `The Chrono automation '${schedule.title}' failed. Investigate and recover it.`,
-        includeOutput: input.hardWake?.includeOutput ?? true,
-      },
-    },
+    target: { ...schedule.target, hardWake },
   };
+  unconfirmedAdoptions.add(adopted.target);
   schedules.set(adopted.id, adopted);
   persist();
   publishSchedule(adopted.ownerConversationId, adopted.id);
   armTimer();
-  return { schedule: structuredClone(adopted) };
+  return confirmAdoption(adopted);
 }
 
 export function listChronoSchedules(ownerConversationId?: string): ChronoSchedule[] {

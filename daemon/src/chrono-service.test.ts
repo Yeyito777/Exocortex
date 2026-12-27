@@ -1084,7 +1084,110 @@ describe("Chrono scheduler", () => {
     expect(readFileSync(artifact, "utf8").trim()).toBe(conversationWorkspaceDir(owner));
   });
 
-  test("adopts an ownerless command schedule and assigns failure escalation", () => {
+  test.each([false, { when: "sometimes" }, { message: 42 }, { include_output: "false" }])(
+    "adoption refuses invalid escalation settings before changing ownership (%p)", async hard_wake => {
+      const { chrono } = await import("./tools/chrono");
+      const owner = makeConversation("adoption"), id = "chrono:migrated:bad-adoption";
+      expect(installMigratedSchedule({
+        id, title: "Local probe", createdAt: Date.now(), nextAt: Date.now() + 60_000,
+        target: { kind: "command", command: "fake-probe", timeoutMs: 30_000 }, source: "legacy-cron",
+      })).toBe(true);
+      const result = await chrono.execute({ action: "adopt", schedule_id: id, hard_wake }, { conversationId: owner });
+      expect(result.isError).toBe(true);
+      expect(result.output).toContain("hard_wake");
+      expect(listChronoSchedules(owner)).toEqual([]);
+      await chronoSaved();
+      const stored = JSON.parse(readFileSync(chronoInternalsForTest.statePath(), "utf8")).schedules[0];
+      expect(stored.ownerConversationId).toBeUndefined();
+      expect(stored.target.hardWake).toBeUndefined();
+    },
+  );
+
+  test.each(["stored", "refused", "cancelled", "replaced", "due"])(
+    "only an identical adoption can confirm the original write (%s)", async mode => {
+      const { chrono } = await import("./tools/chrono");
+      const owner = makeConversation("adoption"), other = makeConversation("other");
+      const id = "chrono:migrated:adoption", file = chronoInternalsForTest.statePath();
+      const schedule = {
+        id, title: "Synthetic probe", createdAt: Date.now(), nextAt: Date.now() + 60_000,
+        target: { kind: "command", command: "fake-probe", timeoutMs: 30_000 }, source: "legacy-cron",
+      } as const;
+      const request = { action: "adopt", schedule_id: id, hard_wake: { when: "always", message: "original escalation" } };
+      const adopt = (conversationId = owner, updates = {}) => chrono.execute({
+        ...request, hard_wake: { ...request.hard_wake, ...updates },
+      }, { conversationId });
+      const writing = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "result", isError: false });
+      await startChronoService();
+      expect(installMigratedSchedule(schedule)).toBe(true);
+      await chronoSaved();
+      const rename = fs.rename;
+      const write = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (to === file) {
+          writing.resolve();
+          await release.promise;
+          if (mode === "refused") throw new Error("state file unavailable");
+        }
+        return rename(from, to);
+      });
+      try {
+        const first = adopt();
+        await writing.promise;
+        let answered = false;
+        const also = adopt(owner, { include_output: true, message: " original escalation " }).finally(() => { answered = true; });
+        expect((await adopt(other)).isError).toBe(true);
+        for (const change of [{ when: "failure" }, { message: "other escalation" }, { include_output: false }]) {
+          expect((await adopt(owner, change)).isError).toBe(true);
+        }
+        expect(answered).toBe(false);
+        let replacement: Promise<ToolResult> | undefined;
+        if (mode === "cancelled" || mode === "replaced") {
+          expect(cancelChronoSchedule(id, owner).cancelled).toBeDefined();
+          if (mode === "replaced") {
+            expect(installMigratedSchedule(schedule)).toBe(true);
+            replacement = adopt(other, { message: "replacement" });
+          }
+        }
+        const due = mode === "due" ? chronoInternalsForTest.processPendingAndDue(schedule.nextAt) : undefined;
+        if (due) expect(listChronoSchedules(owner)[0]?.status).toBe("pending");
+        release.resolve();
+        for (const result of await Promise.all([first, also])) {
+          expect(result.isError).toBe(mode !== "stored" && mode !== "due");
+          if (mode === "refused") expect(result.output).toContain("lost after restart");
+          if (mode === "cancelled" || mode === "replaced") expect(result.output).toContain("changed or ran");
+        }
+        if (mode === "refused") {
+          expect(JSON.parse(readFileSync(file, "utf8")).schedules[0].ownerConversationId).toBeUndefined();
+          expect((await adopt()).isError).toBe(true);
+          write.mockRestore();
+          expect((await adopt()).isError).toBe(false);
+        }
+        if (replacement) expect((await replacement).isError).toBe(false);
+        const stored = JSON.parse(readFileSync(file, "utf8")).schedules;
+        if (mode === "cancelled") {
+          expect(stored).toHaveLength(0);
+          return;
+        }
+        const recipient = replacement ? other : owner;
+        if (!due) expect(stored).toMatchObject([{
+          id, ownerConversationId: recipient,
+          target: { hardWake: { conversationId: recipient, message: replacement ? "replacement" : "original escalation" } },
+        }]);
+        expect((await adopt()).isError).toBe(true); // No retry once durable.
+        await (due ?? chronoInternalsForTest.processPendingAndDue(schedule.nextAt));
+        await waitUntil(() => getQueuedMessages(recipient).length > 0);
+        expect(run).toHaveBeenCalledTimes(1);
+        expect(getQueuedMessages(recipient)).toHaveLength(1);
+        expect(getQueuedMessages(recipient === other ? owner : other)).toEqual([]);
+      } finally {
+        release.resolve();
+        write.mockRestore();
+        run.mockRestore();
+      }
+    },
+  );
+
+  test("adopts an ownerless command schedule and assigns failure escalation", async () => {
     const owner = makeConversation("adopt");
     const id = "chrono:migrated:test-adopt";
     expect(installMigratedSchedule({
@@ -1097,7 +1200,7 @@ describe("Chrono scheduler", () => {
       source: "legacy-cron",
     })).toBe(true);
 
-    const result = adoptChronoSchedule({
+    const result = await adoptChronoSchedule({
       scheduleId: id,
       ownerConversationId: owner,
       hardWake: { message: "Investigate the recorder." },
