@@ -191,6 +191,8 @@ export class ProviderProxyLink {
   private helloTimer: ReturnType<typeof setTimeout> | null = null;
   private attemptWaiters = new Set<{ resolve(): void; reject(error: Error): void }>();
   private readonly requests = new Map<string, RequestHandler>();
+  /** A route change may discard probes but must let dispatched commands and resets report back. */
+  private pendingActions = 0;
   /** remote_bash commands in flight that the remote reports alive (`exec-alive`). */
   private readonly execAlive = new Map<string, () => void>();
   /** The remote's client_bash commands running on this machine. */
@@ -224,6 +226,7 @@ export class ProviderProxyLink {
 
   get isClosed(): boolean { return this.closed; }
   get activeStreams(): number { return this.streams.size; }
+  get hasActiveWork(): boolean { return this.activeStreams > 0 || this.pendingActions > 0; }
   /** Whether the link is down for a reason that may clear up by itself. */
   get downTransient(): boolean { return !this.closed && this.failureTransient; }
 
@@ -476,9 +479,14 @@ export class ProviderProxyLink {
   }
 
   async consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }> {
-    const event = await this.request({ type: "provider_proxy_consume_reset", reqId: randomUUID(), provider }, "provider_proxy_consume_reset_result");
-    if (typeof event.error === "string") throw new Error(event.error);
-    return event.result as { outcome: string; windowsReset: number; remainingResets?: number };
+    this.pendingActions++;
+    try {
+      const event = await this.request({ type: "provider_proxy_consume_reset", reqId: randomUUID(), provider }, "provider_proxy_consume_reset_result");
+      if (typeof event.error === "string") throw new Error(event.error);
+      return event.result as { outcome: string; windowsReset: number; remainingResets?: number };
+    } finally {
+      this.pendingActions--;
+    }
   }
 
   /**
@@ -531,6 +539,7 @@ export class ProviderProxyLink {
     const host = this.host;
     const execId = randomUUID();
     const reportsAlive = this.features.includes("exec-alive");
+    this.pendingActions++;
     return new Promise(resolve => {
       let finished = false;
       const finish = (outcome: ProviderProxyExecOutcome | { failure: string }) => {
@@ -539,6 +548,7 @@ export class ProviderProxyLink {
         clearTimeout(deadline);
         liveness?.stop();
         signal?.removeEventListener("abort", onAbort);
+        this.pendingActions--;
         this.requests.delete(execId);
         this.execAlive.delete(execId);
         resolve(outcome);

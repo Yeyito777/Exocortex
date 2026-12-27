@@ -379,15 +379,26 @@ export class ProviderProxyManager {
     return `${label} no longer goes through ${alias}; it uses this machine's own login again.`;
   }
 
+  /** Another provider can keep a superseded link connected through a route change. */
+  private requireCurrent(provider: ProxyableProviderId, link: ProviderProxyLink): void {
+    if (this.linkFor(provider) !== link) {
+      throw new ProviderProxyUnavailableError(`The ${PROVIDER_LABELS[provider]} proxy changed while waiting for ${link.alias}.`, false);
+    }
+  }
+
   async ready(provider: ProxyableProviderId, signal?: AbortSignal): Promise<ProviderProxyRemoteStatus> {
     const alias = this.proxies.get(provider);
     const link = alias ? this.links.get(alias) : undefined;
     if (!alias || !link) throw new ProviderProxyUnavailableError(`${PROVIDER_LABELS[provider]} is not proxied.`);
     const fallback = provider === "anthropic" ? proxyDownCreditInMs() : null;
     await link.waitReady(fallback === null ? READY_TIMEOUT_MS : Math.max(1, Math.min(fallback, READY_TIMEOUT_MS)), signal);
+    this.requireCurrent(provider, link);
     let status = link.remote[provider];
     // A remote that was not logged in may have been since: ask again rather than trusting the hello.
-    if (!status || !status.loggedIn) status = await link.status(provider);
+    if (!status || !status.loggedIn) {
+      status = await link.status(provider);
+      this.requireCurrent(provider, link);
+    }
     if (!status.loggedIn) {
       throw new AuthError(`${alias} cannot serve ${PROVIDER_LABELS[provider]} through /proxy: ${status.error ?? "it is not logged in."}`);
     }
@@ -451,6 +462,7 @@ export class ProviderProxyManager {
     const link = this.linkFor(provider);
     if (!link) throw new Error(`${PROVIDER_LABELS[provider]} is not proxied.`);
     await link.waitReady(READY_TIMEOUT_MS);
+    this.requireCurrent(provider, link);
     return link.consumeReset(provider);
   }
 
@@ -510,7 +522,7 @@ export class ProviderProxyManager {
     return [...this.proxies.values()].includes(alias) || [...this.pending.values()].some(change => change.alias === alias);
   }
 
-  /** Close a link no provider uses once its in-flight streams end, so toggling does not cut a running turn. */
+  /** Close a link no provider uses once its in-flight work ends, so toggling does not cut a running turn. */
   private retireIfUnused(alias: string): void {
     const link = this.links.get(alias);
     if (!link || this.isAliasUsed(alias) || this.retiring.has(alias)) return;
@@ -521,7 +533,7 @@ export class ProviderProxyManager {
         this.retiring.delete(alias);
         return;
       }
-      if (link.activeStreams > 0 && Date.now() - startedAt < RETIRE_GRACE_MS) return;
+      if (link.hasActiveWork && Date.now() - startedAt < RETIRE_GRACE_MS) return;
       clearInterval(timer);
       this.retiring.delete(alias);
       link.close();

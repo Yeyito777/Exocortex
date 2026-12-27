@@ -165,6 +165,79 @@ describe("/proxy manager", () => {
     expect(ssh.spawned[1].commands.some(command => command.type === "provider_proxy_accounts")).toBe(false);
   });
 
+  test("turning OpenAI off during shared reconnect cancels a pending usage reset", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("anthropic", "box");
+    await manager.set("openai", "box");
+    ssh.spawned[0].kill();
+    const reset = manager.consumeReset("openai");
+    manager.off("openai");
+    await expect(reset).rejects.toThrow(/changed/);
+    expect(ssh.spawned[1].commands.some(command => command.type === "provider_proxy_consume_reset")).toBe(false);
+    expect(manager.linkFor("anthropic")?.state).toBe("connected");
+  });
+
+  test("retiring a link keeps the result of an already sent usage reset", async () => {
+    const sent = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ consumeReset: async () => {
+      sent.resolve();
+      await release.promise;
+      return { outcome: "reset", windowsReset: 1 };
+    } }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    const reset = manager.consumeReset("openai");
+    await sent.promise;
+    manager.off("openai");
+    release.resolve();
+    await expect(reset).resolves.toEqual({ outcome: "reset", windowsReset: 1 });
+    expect(ssh.spawned[0].commands.filter(command => command.type === "provider_proxy_consume_reset")).toHaveLength(1);
+  });
+
+  test("retiring a link lets an already running remote_bash return its output", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_exec"] });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "box");
+    const link = manager.linkFor("openai")!;
+    const pending = link.exec({ command: "fixture", timeoutMs: 10_000 });
+    const remote = ssh.spawned[0];
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const execId = remote.commands.find(command => command.type === "provider_proxy_exec")?.execId;
+    expect(execId).toBeString();
+    manager.off("openai");
+    expect(manager.remoteExecAliases()).toEqual([]);
+    (remote.process.stdout as PassThrough).write(JSON.stringify({
+      type: "provider_proxy_exec_result", execId, output: "finished", exitCode: 0,
+    }) + "\n");
+    expect(await pending).toMatchObject({ output: "finished", exitCode: 0 });
+    expect(link.hasActiveWork).toBe(false);
+  });
+
+  test("a delayed account check cannot supply a session for a superseded proxy", async () => {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = false;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ status: async provider => {
+      if (hold && provider === "openai") {
+        checking.resolve();
+        await release.promise;
+      }
+      return loggedIn;
+    } }) } });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("anthropic", "box");
+    await manager.set("openai", "box");
+    manager.linkFor("openai")!.remote.openai = { ...loggedIn, loggedIn: false };
+    hold = true;
+    const session = getVerifiedSession();
+    await checking.promise;
+    manager.off("openai");
+    release.resolve();
+    await expect(session).rejects.toThrow(/changed/);
+  });
+
   test("a saved proxy is routed at start, before its link is up, so it never falls back to the direct API", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const config: ExocortexConfig = { providers: { openai: { proxy: { ssh: "whale" } } as never, anthropic: { proxy: { ssh: "bad alias!" } } as never } };
