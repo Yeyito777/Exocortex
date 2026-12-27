@@ -574,6 +574,36 @@ describe("DaemonClient SSH routing", () => {
     }
   });
 
+  test("a live SSH connection releases replayed payloads after acknowledgement", async () => {
+    const remote = respondingProbe();
+    const client = new DaemonClient(() => {}, "/tmp/local.sock", false, { spawnSshProcess: () => remote });
+    try {
+      client.ssh("connect", "mock");
+      await waitFor(() => client.remoteAlias === "mock");
+      remote.stdin.on("data", data => {
+        const command = JSON.parse(data.toString());
+        if (command.type === "send_message") remote.stdout.write(JSON.stringify({ type: "ack", reqId: command.reqId }) + "\n");
+      });
+      const bootstrap = new WeakRef((client as unknown as { pendingSshConnection: { bufferedStdout: Buffer } }).pendingSshConnection.bufferedStdout);
+      client.sendMessage("c", "queued payload", 1);
+      const replay = await client.connect().then(result => {
+        result.releaseBootstrapEvents?.();
+        return new WeakRef(result.replayedCommands[0]!);
+      });
+      await waitFor(() => !client.hasUnresolvedSend("c", 1));
+      for (let i = 0; i < 5; i++) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        Bun.gc(true);
+        if (!replay.deref() && !bootstrap.deref()) break;
+      }
+      expect(client.connected).toBe(true);
+      expect(replay.deref()).toBeUndefined();
+      expect(bootstrap.deref()).toBeUndefined();
+    } finally {
+      client.disconnect();
+    }
+  });
+
   test("a blackholed reconnect times out without consuming queued commands and can retry", async () => {
     const first = respondingProbe();
     const stalled = new FakeProcess();

@@ -503,6 +503,9 @@ export class DaemonClient {
     }
     return new Promise((resolve, reject) => {
       const process = probed.process;
+      // Like the local socket, the SSH listeners outlive setup. Do not let
+      // them retain the promise and every upload in its replay list.
+      let opening: { resolve: typeof resolve; reject: typeof reject } | null = { resolve, reject };
 
       let active!: ActiveSshConnection;
       const transport: ClientTransport = {
@@ -551,9 +554,10 @@ export class DaemonClient {
         }
         try { process.kill(); } catch { /* already gone */ }
         this.handleSocketClose(transport, active.connected);
-        if (!active.connected) reject(new Error(
+        opening?.reject(new Error(
           `Could not connect through SSH alias ${alias}: ${reason}${sshStderrSuffix(active.stderr)}`,
         ));
+        opening = null;
       };
 
       process.stderr.on("data", chunk => {
@@ -572,8 +576,10 @@ export class DaemonClient {
       const releaseBootstrapEvents = () => {
         if (bootstrapEventsReleased) return;
         bootstrapEventsReleased = true;
+        const buffered = probed.bufferedStdout;
+        probed.bufferedStdout = Buffer.alloc(0);
         if (active.finished || this.socket !== transport || !this._connected) return;
-        if (probed.bufferedStdout) this.onData(probed.bufferedStdout);
+        if (buffered.length) this.onData(buffered);
         process.stdout.resume();
       };
       const activate = () => {
@@ -594,11 +600,12 @@ export class DaemonClient {
         const replayedCommands = this.flushPendingCommands();
         if (active.finished) return;
         active.connected = true;
-        resolve({
+        opening?.resolve({
           replayedCommands,
           bootstrapAlreadyRequested: true,
           releaseBootstrapEvents,
         });
+        opening = null;
       };
       process.once("error", error => finish(error.message));
       process.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
