@@ -744,7 +744,7 @@ function maybeRequestOlderHistory(): void {
 
 /** A switch or exit drops the client's replay queue. Leave the owner's
  * pending prompts on their original route for manual recall only. */
-function keepPendingPrompts(): void {
+function keepPendingPrompts(questions: Iterable<{ convId: string; query: string }>): void {
   for (const { resend } of pendingEdits.values()) {
     if (resend) state.routeDrafts.set(resend.message, resend.convId);
   }
@@ -757,6 +757,9 @@ function keepPendingPrompts(): void {
     if (!queued.optimistic || !queued.id || queued.command || queued.automation) continue;
     const blank = queued.creationRefused || isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
     state.routeDrafts.set(queueDraft(state, queued), blank ? null : queued.convId);
+  }
+  for (const { convId, query } of questions) {
+    state.routeDrafts.set({ role: "user", text: `/btw ${query}`, metadata: null }, reserved.has(convId) ? null : convId);
   }
 }
 
@@ -798,15 +801,12 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   const updateStatus = state.sidebar.updateStatus;
   // Folder ids belong to the old daemon; the folder view preference does not.
   const leaving = captureRouteViewState(state);
-  keepPendingPrompts();
+  keepPendingPrompts(leavingQuestions.splice(0));
   pendingEdits.clear();
   const reserved = state.sidebar.optimisticConversations;
   for (const id of reserved.keys()) {
     keepRefusedDraft(state, id);
     if (leaving.focusedConversationId === id) leaving.focusedConversationId = null;
-  }
-  for (const { convId, query } of leavingQuestions.splice(0)) {
-    state.routeDrafts.set({ role: "user", text: `/btw ${query}`, metadata: null }, reserved.has(convId) ? null : convId);
   }
   const added = state.routeDrafts.size - previousCount;
   state.routeNotices = [];
@@ -3396,7 +3396,7 @@ function cleanup(): void {
   state.scratchpads.flushSync();
   switchedDrafts.observePrompt(promptDrafts, state);
   const previousCount = state.routeDrafts.size;
-  keepPendingPrompts();
+  keepPendingPrompts(daemon?.unconfirmedBtwQuestions() ?? []);
   if (state.routeDrafts.size !== previousCount) switchedDrafts.save();
   promptDrafts.flushSync();
   switchedDrafts.flushSync();

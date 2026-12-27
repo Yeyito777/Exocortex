@@ -819,6 +819,13 @@ export class DaemonClient {
     this.send({ type: "compact_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt, expectedLastUser });
   }
 
+  /** For manual recall when a switch or exit ends transport replay. */
+  *unconfirmedBtwQuestions() {
+    for (const { command } of this.btwMutationReplay.values()) {
+      if (command.type !== "btw_close") yield { convId: command.convId, query: command.query };
+    }
+  }
+
   pendingBtwQuestion(convId: string) {
     return this.btwMutationReplay.pendingQuestion(convId);
   }
@@ -1095,9 +1102,7 @@ export class DaemonClient {
     this.unresolvedStops.clear();
     this.unresolvedUnwindCommands.clear();
     this.unresolvedSendCommands.clear();
-    for (const { command } of this.btwMutationReplay.values()) {
-      if (command.type !== "btw_close") this.returnedBtw?.(command.convId, command.query, "switch");
-    }
+    for (const { convId, query } of this.unconfirmedBtwQuestions()) this.returnedBtw?.(convId, query, "switch");
     this.btwMutationReplay.clear();
     if (dropped > 0) log("info", `ssh transport: dropped ${dropped} unsent/unresolved command(s) for the previous route`);
   }

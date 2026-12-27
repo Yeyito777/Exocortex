@@ -29,7 +29,7 @@ describe("direct sends during reconnect", () => {
       .toEqual([["first offline", convId], ["second offline", convId]]);
   }, 15_000);
 
-  test.each(["first", "queued", "direct"])("an unconfirmed %s prompt survives a local restart without resending", async kind => {
+  test.each(["first", "queued", "direct", "aside"])("an unconfirmed %s prompt survives a local restart without resending", async kind => {
     if (process.platform === "win32") return;
     const { proc, fakeDaemon, relaunch } = await launch("local");
     const convId = "held-send";
@@ -38,22 +38,24 @@ describe("direct sends during reconnect", () => {
       await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
     }
     const sent = () => fakeDaemon.commands.filter(c =>
-      c.type === "send_message" || c.type === "new_conversation" || c.type === "queue_message");
+      c.type === "send_message" || c.type === "new_conversation" || c.type === "queue_message" || c.type === "btw_query");
     if (kind === "queued") {
       proc.stdin.write("already accepted\r");
       const direct = await waitFor(() => fakeDaemon.commands.find(c => c.type === "send_message"));
       fakeDaemon.broadcast({ type: "ack", convId, reqId: direct.reqId });
     }
     const count = sent().length + 1;
-    proc.stdin.write("keep this" + (kind === "queued" ? " /queue 5m" : "") + "\r");
+    const prompt = kind === "aside" ? "/btw keep this" : "keep this";
+    proc.stdin.write(prompt + (kind === "queued" ? " /queue 5m" : "") + "\r");
     await waitFor(() => sent().length === count);
-    expect(sent().at(-1)?.type).toBe(kind === "first" ? "new_conversation" : kind === "queued" ? "queue_message" : "send_message");
+    expect(sent().at(-1)?.type).toBe(kind === "first" ? "new_conversation" : kind === "queued" ? "queue_message"
+      : kind === "aside" ? "btw_query" : "send_message");
     proc.kill("SIGTERM");
     await proc.exited;
     const next = await relaunch();
     const rows = () => next.screen.plainRows().join("\n");
     await waitFor(() => rows().includes("Delivery unconfirmed"));
-    expect(rows().split("keep this")).toHaveLength(2);
+    expect(rows().split(prompt)).toHaveLength(2);
     expect(rows()).not.toContain("already accepted");
     expect(sent()).toHaveLength(count);
   }, 15_000);
