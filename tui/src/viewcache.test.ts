@@ -302,6 +302,33 @@ describe("view cache session", () => {
     expect(store.ids()).toEqual(before);
   });
 
+  test.each(["error", "timeout"])("a refresh %s leaves slots for other chats until a new revision arrives", reason => {
+    jest.useFakeTimers();
+    const { cache, store, sent, send, context } = session();
+    try {
+      for (const [i, id] of ["good", "slow", "bad"].entries()) store.put(view(id), i + 1);
+      context.onScreen = () => ["bad", "slow", "other"];
+      cache.connected(send);
+      cache.receive({ type: "history_revisions", revs: { bad: "e.2", slow: "e.2", good: "e.2" } });
+      const loads = () => sent.filter(command => command.type === "load_conversation");
+      jest.advanceTimersByTime(5);
+      expect(loads().map(cmd => cmd.convId)).toEqual(["bad", "slow"]);
+      if (reason === "timeout") jest.advanceTimersByTime(30_000);
+      else for (const cmd of loads()) cache.receive({ type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Read failed" });
+      jest.advanceTimersByTime(5);
+      expect(loads().map(cmd => cmd.convId)).toEqual(["bad", "slow", "good"]);
+      cache.receive(loaded("good", loads()[2]!.reqId!, "e.2"));
+      jest.advanceTimersByTime(5);
+      expect(loads()[3]?.convId).toBe("other");
+      cache.receive({ type: "history_revisions", revs: { bad: "e.3" } });
+      jest.advanceTimersByTime(5);
+      expect(loads().slice(4).map(cmd => cmd.convId)).toEqual(["bad"]);
+    } finally {
+      cache.disconnected();
+      jest.useRealTimers();
+    }
+  });
+
   test("a dropped SSH backfill releases the next selection even without further activity", () => {
     jest.useFakeTimers();
     const { cache, sent, send, store } = session();

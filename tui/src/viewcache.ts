@@ -603,6 +603,8 @@ export class ViewCache {
   private copySeqs = new Map<string, number>();
   /** Copies whose pushes could not be applied: peeked again. */
   private forced = new Set<string>();
+  /** Two failing refreshes would otherwise monopolize both background slots. */
+  private failedRefreshes = new Set<string>();
   /** Conversations just left: their copy is from when they were opened until the daemon's next push confirms it. */
   private awaitingPush = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -664,6 +666,7 @@ export class ViewCache {
     this.revisionsAsked.clear();
     this.copySeqs.clear();
     this.forced.clear();
+    this.failedRefreshes.clear();
     this.awaitingPush.clear();
     for (const peek of this.peeks.values()) {
       clearTimeout(peek.timer);
@@ -727,6 +730,7 @@ export class ViewCache {
     // An idle sidebar may never schedule another refresh. Release the
     // slot even if the daemon sent just the first of the two pages.
     const timer = setTimeout(() => {
+      if (command.watch) this.failedRefreshes.add(convId);
       this.cancelLoad(reqId, initialBackfill?.reqId);
       this.peekDone(convId, false);
     }, PEEK_TIMEOUT_MS);
@@ -889,7 +893,10 @@ export class ViewCache {
           this.revisionsAsked.clear();
         }
         this.supported = true;
-        for (const [convId, rev] of Object.entries(event.revs)) this.latest.set(convId, rev);
+        for (const [convId, rev] of Object.entries(event.revs)) {
+          if (this.latest.get(convId) !== rev) this.failedRefreshes.delete(convId);
+          this.latest.set(convId, rev);
+        }
         // The selection can settle before the SSH handshake, or survive
         // reconnect after its peek was dropped. No selection change follows.
         if (initial) this.prefetch();
@@ -911,6 +918,7 @@ export class ViewCache {
           this.loads.delete(event.reqId!);
           if (/not found/i.test(event.message) && !this.supersededPeek(load)) this.store.remove(load.convId);
           if (load.peek) {
+            if (load.command.watch) this.failedRefreshes.add(load.convId);
             this.peekDone(load.convId);
             return true;
           }
@@ -1007,6 +1015,7 @@ export class ViewCache {
     this.revisionsAsked.delete(convId);
     this.awaitingPush.delete(convId);
     this.forced.delete(convId);
+    this.failedRefreshes.delete(convId);
     this.onScreenFetched.delete(convId);
     // An initial backfill can still be reading when another client deletes the
     // chat. Neither its page nor its error may put the opening page back.
@@ -1072,6 +1081,7 @@ export class ViewCache {
 
   private keep(view: CachedView, load: TrackedLoad | undefined, copySeq: number | undefined): void {
     if (this.supersededPeek(load)) return;
+    this.failedRefreshes.delete(view.convId);
     const onScreen = load?.peek === true && this.peeks.get(view.convId)?.onScreen === true;
     // A refresh is not a use: it must not keep a conversation nobody opens.
     // A prefetch is about to be one: kept as used, or a full cache would drop it at once.
@@ -1126,7 +1136,7 @@ export class ViewCache {
     // the working set would immediately reload running chats with watch.
     for (const convId of this.store.ids({ openedOnly: true }).slice(0, WARM_SET)) {
       if (this.peeks.size >= PEEK_CONCURRENCY) break;
-      if (this.peeks.has(convId) || convId === context.openConvId) continue;
+      if (this.peeks.has(convId) || convId === context.openConvId || this.failedRefreshes.has(convId)) continue;
       const summary = context.summary(convId);
       if (!summary || !this.wantsPeek(convId, summary)) continue;
       this.sendPeek(this.peekCommand(convId, context.request(convId)), send);
@@ -1138,7 +1148,7 @@ export class ViewCache {
   private fetchOnScreen(context: ViewCacheContext, send: (command: Command) => void): void {
     for (const convId of context.onScreen?.() ?? []) {
       const summary = convId === context.openConvId ? null : context.summary(convId);
-      if (!summary) continue;
+      if (!summary || this.failedRefreshes.has(convId)) continue;
       const latest = this.latest.get(convId);
       if (this.onScreenFetched.has(convId) && this.onScreenFetched.get(convId) === latest) continue;
       // A running turn's copy is out of date again at once: having one is enough, until the turn ends.
