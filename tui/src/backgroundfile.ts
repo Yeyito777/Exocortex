@@ -19,6 +19,7 @@ export class BackgroundFile {
   private flushes = 0;
   private readonly temp: string;
   private retiring?: string;
+  private waiting?: (() => void)[];
 
   constructor(readonly path: string, private readonly mode = 0o600) {
     this.temp = join(dirname(path), `.${process.pid}.${basename(path)}.tmp`);
@@ -28,6 +29,19 @@ export class BackgroundFile {
   save(contents: string | null): void {
     this.unsaved = contents;
     if (!this.writing) void this.write();
+  }
+
+  /** Run only once the newest save (or a replacement) has actually landed. */
+  whenSaved(fn: () => void): void {
+    if (this.unsaved === undefined) fn();
+    else (this.waiting ??= []).push(fn);
+  }
+
+  private saved(): void {
+    this.unsaved = undefined;
+    const waiting = this.waiting;
+    this.waiting = undefined;
+    if (waiting) for (const fn of waiting) fn();
   }
 
   private async write(): Promise<void> {
@@ -44,7 +58,7 @@ export class BackgroundFile {
           if (flushed()) throw new Error("the flush wrote something newer");
           await rename(this.temp, this.path);
         }
-        if (!flushed() && this.unsaved === contents) this.unsaved = undefined;
+        if (!flushed() && this.unsaved === contents) this.saved();
       } catch {
         await rm(this.temp, { force: true }).catch(() => {});
         // After a real failure the next save, or the exit, tries again.
@@ -72,13 +86,13 @@ export class BackgroundFile {
   flushSync(): void {
     const contents = this.unsaved;
     if (contents === undefined) return;
-    this.unsaved = undefined;
     this.flushes++;
     try {
       // First, so a write still under way can no longer put its older version in place.
       rmSync(this.temp, { force: true });
       if (contents === null) {
         rmSync(this.path, { force: true });
+        this.saved();
         return;
       }
       mkdirSync(dirname(this.path), { recursive: true });
@@ -91,6 +105,7 @@ export class BackgroundFile {
       const temp = this.temp.replace(/tmp$/, "exit.tmp");
       writeFileSync(temp, contents, { mode: this.mode });
       renameSync(temp, this.path);
+      this.saved();
     } catch { /* keeping a file must never get in the way of the exit */ }
   }
 }

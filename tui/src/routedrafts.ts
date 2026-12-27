@@ -1,9 +1,11 @@
 import type { ImageAttachment, MessageQuote, UserMessage } from "./messages";
-import { DraftFile, type PromptDraftStoreOptions } from "./promptdrafts";
+import type { RenderState } from "./state";
+import { DraftFile, MAX_DRAFT_BYTES, type PromptDraftStore, type PromptDraftStoreOptions } from "./promptdrafts";
 
 /** A local copy to review. Never part of the daemon queue or its replay log.
  * A null destination belongs to a blank chat on the specified daemon. */
 type Drafts = Map<UserMessage, string | null>;
+type Prompt = Pick<RenderState, "inputBuffer" | "cursorPos" | "pendingImages" | "replyTarget">;
 interface SavedDraft {
   route: string;
   convId: string | null;
@@ -40,6 +42,7 @@ export function unconfirmedNotice(route: string, count: number): string {
 export class RouteDraftStore {
   private readonly disk: DraftFile;
   private readonly routes = new Map<string, Drafts>();
+  private recall?: { saved: SavedDraft; writing: boolean; needsOriginal: boolean };
 
   constructor(dir: string, options: PromptDraftStoreOptions = {}) {
     this.disk = new DraftFile(dir, options);
@@ -55,8 +58,40 @@ export class RouteDraftStore {
     return drafts;
   }
 
+  /** Ctrl-W removed this entry from the visible list. Keep its disk copy
+   * through any other route saves until the prompt takes ownership. */
+  recalled(route: string, convId: string | null, message: UserMessage): void {
+    const { text, images, metadata } = message;
+    const saved = { route, convId, text, images, replyTo: metadata?.replyTo };
+    this.recall = { saved, writing: false,
+      needsOriginal: !!images?.length || !!saved.replyTo || Buffer.byteLength(text) > MAX_DRAFT_BYTES };
+  }
+
+  observePrompt(prompt: PromptDraftStore, state: Prompt): void {
+    const recall = this.recall;
+    if (!recall || recall.writing) {
+      prompt.observe(state.inputBuffer, state.cursorPos);
+      return;
+    }
+    const { text, images, replyTo } = recall.saved;
+    // An ordinary prompt file cannot hold photos, replies or a huge paste.
+    // Leave an untouched one in its original chat on a crash or restart.
+    if (recall.needsOriginal && state.inputBuffer === text
+      && state.pendingImages.length === (images?.length ?? 0) && state.pendingImages.every((image, i) => image === images?.[i])
+      && (!recall.saved.convId || state.replyTarget?.quote === replyTo)) {
+      prompt.observe("", 0);
+      return;
+    }
+    recall.writing = true;
+    prompt.saveNow(state.inputBuffer, state.cursorPos, () => {
+      if (this.recall !== recall) return;
+      this.recall = undefined;
+      this.save();
+    });
+  }
+
   save(): void {
-    const drafts: SavedDraft[] = [];
+    const drafts: SavedDraft[] = this.recall ? [this.recall.saved] : [];
     for (const [route, entries] of this.routes) {
       for (const [{ text, images, metadata }, convId] of entries) {
         drafts.push({ route, convId, text, images, replyTo: metadata?.replyTo });

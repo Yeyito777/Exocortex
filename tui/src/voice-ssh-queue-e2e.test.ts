@@ -165,6 +165,13 @@ describe("voice recall real TUI flow", () => {
       next.proc.stdin.write("\r");
       await waitFor(() => !rows().includes("Delivery unconfirmed") && !existsSync(path(next.proc.pid)));
       expect(rows()).toContain(text);
+      if (signal === "SIGKILL") {
+        // Once the old route file has gone, a crash must still leave the recalled text.
+        next.proc.kill("SIGKILL");
+        await next.proc.exited;
+        const afterRecall = await relaunch();
+        expect(afterRecall.screen.plainRows().join("\n")).toContain(text);
+      }
       expect(commands()).toHaveLength(1);
       expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
     }, 20_000);

@@ -528,7 +528,7 @@ function performRender(): number {
   const cpuBefore = PERFORMANCE_PROFILING_ENABLED ? cpuMs() : 0;
   const renderStartedAt = performance.now();
   const framePresented = stallSpan("render", renderFrames);
-  promptDrafts.observe(state.inputBuffer, state.cursorPos);
+  switchedDrafts.observePrompt(promptDrafts, state);
   const renderMs = performance.now() - renderStartedAt;
   // A page that landed before the history had a layout keeps paging from its first frame.
   if (olderHistoryDueAfterLayout(state)) requestOlderHistory(olderHistoryPageTurns(state));
@@ -2390,7 +2390,10 @@ function confirmSelectedEditMessage(): void {
   const before = selected?.queuedMessage?.id ? promptSnapshot() : null;
   const recovering = selected?.message && state.routeDrafts.has(selected.message);
   const er = confirmEditMessage(state);
-  if (recovering && er.action === "edit_waiting") switchedDrafts.save();
+  if (recovering && er.action === "edit_waiting") {
+    switchedDrafts.recalled(activeRouteKey, state.convId, selected.message!);
+    switchedDrafts.observePrompt(promptDrafts, state);
+  }
   if (er.action === "stale_queue") {
     pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
   } else if (er.action === "stale_message") {
@@ -3375,7 +3378,7 @@ function cleanup(): void {
   remoteFileLinks?.cancel();
   daemon?.flushViewCaches();
   state.scratchpads.flushSync();
-  promptDrafts.observe(state.inputBuffer, state.cursorPos);
+  switchedDrafts.observePrompt(promptDrafts, state);
   promptDrafts.flushSync();
   switchedDrafts.flushSync();
   resourcesShapes.flushSync();
@@ -3402,7 +3405,7 @@ function persistStartingStateOnce(): void {
 
 process.on("exit", () => {
   persistStartingStateOnce();
-  promptDrafts.observe(state.inputBuffer, state.cursorPos);
+  switchedDrafts.observePrompt(promptDrafts, state);
   promptDrafts.flushSync();
   switchedDrafts.flushSync();
   restoreTerminal();

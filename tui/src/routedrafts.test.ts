@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { confirmEditMessage, openEditMessageModal } from "./editmessage";
@@ -90,4 +90,67 @@ test("a newer unconfirmed-message format survives startup and another route save
   const next = new RouteDraftStore(dir, { pid: 200, isAlive: dead });
   expect([...next.forRoute("local").keys()].map(m => m.text)).toEqual(["new text"]);
   expect(readFileSync(path, "utf8")).toBe(raw);
+});
+
+test("a failed prompt write leaves the recalled message recoverable through other route changes", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const path = join(dir, "123.json");
+  const root = join(dir, "unconfirmed");
+  const source = join(root, "123.json");
+  const options = { pid: 123, isAlive: dead };
+  const store = new RouteDraftStore(root, options);
+  const prompt = new PromptDraftStore(dir, options);
+  const state = createInitialState();
+  const message = { role: "user" as const, text: "unsent", metadata: null };
+  const route = store.forRoute("ssh:away");
+  route.set(message, null);
+  store.save();
+  store.flushSync();
+  mkdirSync(path); // refuse the prompt's atomic replacement
+  route.delete(message);
+  state.inputBuffer = message.text;
+  state.cursorPos = message.text.length;
+  store.recalled("ssh:away", null, message);
+  store.observePrompt(prompt, state);
+  store.forRoute("local").set({ role: "user", text: "other", metadata: null }, "second");
+  store.save();
+  prompt.flushSync();
+  store.flushSync();
+  expect(JSON.parse(readFileSync(source, "utf8")).drafts.map((d: { text: string }) => d.text))
+    .toEqual(["unsent", "other"]);
+  rmdirSync(path);
+  prompt.flushSync();
+  store.flushSync();
+  expect(JSON.parse(readFileSync(path, "utf8")).text).toBe("unsent");
+  expect(JSON.parse(readFileSync(source, "utf8")).drafts.map((d: { text: string }) => d.text)).toEqual(["other"]);
+});
+
+test("an untouched recalled photo and reply stay in their chat when the prompt cannot store them", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const root = join(dir, "unconfirmed");
+  const state = createInitialState();
+  const options = { pid: 123, isAlive: dead };
+  const store = new RouteDraftStore(root, options);
+  const prompt = new PromptDraftStore(dir, options);
+  const images = [{ mediaType: "image/png" as const, base64: "YQ==", sizeBytes: 1 }];
+  const replyQuote = { author: "agent" as const, id: "prior", excerpt: "earlier", at: 23 };
+  const message = queueDraft(state, { convId: "here", text: "caption", images, replyQuote,
+    replyTo: replyQuote.id, timing: "message-end", source: "daemon" });
+  state.routeDrafts = store.forRoute("ssh:away");
+  state.routeDrafts.set(message, "here");
+  store.save();
+  store.flushSync();
+  state.convId = "here";
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state)).toEqual({ action: "edit_waiting" });
+  store.recalled("ssh:away", state.convId, message);
+  store.observePrompt(prompt, state);
+  prompt.flushSync();
+  store.flushSync();
+  expect(existsSync(join(dir, "123.json"))).toBe(false);
+  const next = new RouteDraftStore(root, { pid: 234, isAlive: dead });
+  expect([...next.forRoute("ssh:away").keys()]).toMatchObject([
+    { text: "caption", images, metadata: { replyTo: replyQuote } },
+  ]);
+  expect(next.forRoute("local").size).toBe(0);
 });

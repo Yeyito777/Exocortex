@@ -23,7 +23,7 @@ import { BackgroundFile } from "./backgroundfile";
 export const PROMPT_DRAFT_WRITE_DELAY_MS = 300;
 const FORMAT = 1;
 /** A prompt bigger than this is not kept (it would be a paste of a file, not typing). */
-const MAX_DRAFT_BYTES = 4 * 1024 * 1024;
+export const MAX_DRAFT_BYTES = 4 * 1024 * 1024;
 /** Orphaned drafts kept at most; the oldest go first. */
 const MAX_DRAFT_FILES = 16;
 /** Orphaned drafts older than this are dropped. */
@@ -213,6 +213,14 @@ export class PromptDraftStore {
     this.disk.file.save(text === "" || Buffer.byteLength(text) > MAX_DRAFT_BYTES
       ? null
       : JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.disk.now() }));
+  }
+
+  /** Hand off an existing saved message without a gap between the two files. */
+  saveNow(text: string, cursor: number, onSaved: () => void): void {
+    this.text = text;
+    this.cursor = cursor;
+    this.save();
+    this.disk.file.whenSaved(onSaved);
   }
 
   /** Have the draft on disk (or gone) now. Used on exit. */
