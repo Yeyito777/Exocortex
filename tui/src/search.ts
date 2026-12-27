@@ -238,6 +238,13 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
   const search = state.search;
   if (!search?.query) return false;
 
+  // A page can still be arriving after Ctrl+I shows the first screen.
+  if (state.chatFocus !== "btw" && hasElidedBlocks(state)) {
+    // Enter moves focus to history before the fetch answers. Prompt searches still start at the bottom.
+    state.searchAfterElidedLoad = { direction, fromPrompt };
+    return true;
+  }
+
   let index = buildSearchIndex(state);
   if (!index.buffer.length) return false;
 
@@ -248,12 +255,6 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
     return rowColToPos(index, cursor.row, cursor.col);
   };
   const cursor = posToRowCol(index, startPos());
-  // Folded pages leave out the work's content: search it once that is in.
-  if (state.chatFocus !== "btw" && !state.showTurnWork && !state.showToolOutput && hasElidedBlocks(state)) {
-    // Enter moves focus to history before the fetch answers. Prompt searches still start at the bottom.
-    state.searchAfterElidedLoad = { direction, fromPrompt };
-    return true;
-  }
   if (showFoldedMatch(state, search.query, cursor, direction)) index = buildSearchIndex(state);
   const fromPos = startPos();
   const matchPos = findNextMatch(index.buffer, search.query, fromPos, direction);

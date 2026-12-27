@@ -340,6 +340,20 @@ describe("elided history blocks", () => {
     expect(state.searchAfterElidedLoad).toBeNull();
   });
 
+  test("search in expanded work waits for tool calls still arriving below the view", () => {
+    const state = foldedState();
+    state.showTurnWork = true;
+    layOut(state);
+    const { daemon, requests } = fakeDaemon();
+    requestElidedBlocksIfNeeded(state, daemon);
+    openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "paste", text: "needle-1" });
+    handleSearchBarKey(state, { type: "enter" });
+    answer(state, daemon, "blocks-1", requests[0]!);
+    expect(state.historyLines[state.historyCursor.row]).toContain("needle-1");
+    expect(state.searchAfterElidedLoad).toBeNull();
+  });
+
   test("a backward search from the prompt still starts at the bottom after the fetch", () => {
     const state = foldedState();
     const { daemon, requests } = fakeDaemon();
