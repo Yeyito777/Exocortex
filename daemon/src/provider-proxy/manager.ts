@@ -124,6 +124,8 @@ export class ProviderProxyManager {
   private readonly proxies = new Map<ProxyableProviderId, string>();
   /** Each pending switch owns its link until it fails, commits or is superseded. */
   private readonly pending = new Map<ProxyableProviderId, PendingSwitch>();
+  /** A shared SSH link outlives a provider switched away from it. Only pre-dispatch checks follow this lifetime. */
+  private readonly checks = { openai: new AbortController(), anthropic: new AbortController() };
   private readonly links = new Map<string, ProviderProxyLink>();
   private readonly retiring = new Map<string, ReturnType<typeof setInterval>>();
   private readonly forwarder: ProviderProxyForwarder;
@@ -341,6 +343,7 @@ export class ProviderProxyManager {
     setProxiedUsage(provider, status.usage);
     if (provider === "anthropic") link.watchAccounts();
     if (previous && previous !== alias) {
+      this.cancelChecks(provider);
       if (provider === "anthropic") this.links.get(previous)?.watchAccounts(false);
       this.retireIfUnused(previous);
     }
@@ -370,6 +373,7 @@ export class ProviderProxyManager {
     if (!alias) return `${label} is not proxied.`;
     if (provider !== "gemini") {
       this.proxies.delete(provider);
+      this.cancelChecks(provider);
       setProviderProxyRoute(provider, null);
       setProxiedUsage(provider, null);
       if (provider === "anthropic") this.links.get(alias)?.watchAccounts(false);
@@ -382,6 +386,25 @@ export class ProviderProxyManager {
   }
 
   /** Another provider can keep a superseded link connected through a route change. */
+  private cancelChecks(provider: ProxyableProviderId): void {
+    const previous = this.checks[provider];
+    this.checks[provider] = new AbortController();
+    previous.abort();
+  }
+
+  private async checkRoute<T>(
+    provider: ProxyableProviderId, link: ProviderProxyLink, signal: AbortSignal | undefined,
+    probe: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const route = this.checks[provider].signal;
+    try {
+      return await probe(signal ? AbortSignal.any([signal, route]) : route);
+    } catch (error) {
+      if (route.aborted) this.requireCurrent(provider, link);
+      throw error;
+    }
+  }
+
   private requireCurrent(provider: ProxyableProviderId, link: ProviderProxyLink): void {
     if (this.linkFor(provider) !== link) {
       throw new ProviderProxyUnavailableError(`The ${PROVIDER_LABELS[provider]} proxy changed while waiting for ${link.alias}.`, false);
@@ -394,12 +417,13 @@ export class ProviderProxyManager {
     const link = alias ? this.links.get(alias) : undefined;
     if (!alias || !link) throw new ProviderProxyUnavailableError(`${PROVIDER_LABELS[provider]} is not proxied.`);
     const fallback = provider === "anthropic" ? proxyDownCreditInMs() : null;
-    await link.waitReady(fallback === null ? READY_TIMEOUT_MS : Math.max(1, Math.min(fallback, READY_TIMEOUT_MS)), signal);
+    const timeout = fallback === null ? READY_TIMEOUT_MS : Math.max(1, Math.min(fallback, READY_TIMEOUT_MS));
+    await this.checkRoute(provider, link, signal, current => link.waitReady(timeout, current));
     this.requireCurrent(provider, link);
     let status = link.remote[provider];
     // A remote that was not logged in may have been since: ask again rather than trusting the hello.
     if (!status || !status.loggedIn) {
-      status = await link.status(provider, false, signal);
+      status = await this.checkRoute(provider, link, signal, current => link.status(provider, false, current));
       this.requireCurrent(provider, link);
     }
     if (!status.loggedIn) {
@@ -463,7 +487,7 @@ export class ProviderProxyManager {
   async consumeReset(provider: ProxyableProviderId): Promise<{ outcome: string; windowsReset: number; remainingResets?: number }> {
     const link = this.linkFor(provider);
     if (!link) throw new Error(`${PROVIDER_LABELS[provider]} is not proxied.`);
-    await link.waitReady(READY_TIMEOUT_MS);
+    await this.checkRoute(provider, link, undefined, current => link.waitReady(READY_TIMEOUT_MS, current));
     this.requireCurrent(provider, link);
     return link.consumeReset(provider);
   }

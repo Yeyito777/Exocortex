@@ -202,16 +202,20 @@ describe("/proxy manager", () => {
   });
 
   test("turning OpenAI off during shared reconnect cancels a pending usage reset", async () => {
-    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const ignoredCommands: string[] = [];
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands });
     const { manager } = makeManager(ssh.spawn);
     await manager.set("anthropic", "box");
     await manager.set("openai", "box");
+    ignoredCommands.push("provider_proxy_hello");
     ssh.spawned[0].kill();
-    const reset = manager.consumeReset("openai");
+    const reset = manager.consumeReset("openai").then(() => "sent", error => error.message);
     manager.off("openai");
-    await expect(reset).rejects.toThrow(/changed/);
+    expect(await Promise.race([reset, new Promise(resolve => setImmediate(() => resolve("waiting")))])).toMatch(/changed/);
     expect(ssh.spawned[1].commands.some(command => command.type === "provider_proxy_consume_reset")).toBe(false);
-    expect(manager.linkFor("anthropic")?.state).toBe("connected");
+    ignoredCommands.length = 0;
+    ssh.spawned[1].kill();
+    expect(await manager.ready("anthropic")).toEqual(loggedIn);
   });
 
   test("retiring a link keeps the result of an already sent usage reset", async () => {
@@ -260,7 +264,7 @@ describe("/proxy manager", () => {
     await expect(session).rejects.toThrow(/connection to box was lost/);
   });
 
-  test("a delayed account check cannot supply a session for a superseded proxy", async () => {
+  test.each(["off", "switch"])("a %s releases a delayed session check on a shared proxy", async action => {
     const checking = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     let hold = false;
@@ -276,11 +280,19 @@ describe("/proxy manager", () => {
     await manager.set("openai", "box");
     manager.linkFor("openai")!.remote.openai = { ...loggedIn, loggedIn: false };
     hold = true;
-    const session = getVerifiedSession();
-    await checking.promise;
-    manager.off("openai");
-    release.resolve();
-    await expect(session).rejects.toThrow(/changed/);
+    const session = getVerifiedSession().then(() => "accepted", error => error.message);
+    try {
+      await checking.promise;
+      hold = false;
+      if (action === "off") manager.off("openai");
+      else await manager.set("openai", "next");
+      // The link remains in service for Claude. Its login probe can stall for a minute.
+      expect(await Promise.race([session, new Promise(resolve => setImmediate(() => resolve("waiting")))])).toMatch(/changed/);
+      expect(await manager.ready("anthropic")).toEqual(loggedIn);
+    } finally {
+      release.resolve();
+      await session;
+    }
   });
 
   test("a saved proxy is routed at start, before its link is up, so it never falls back to the direct API", async () => {
