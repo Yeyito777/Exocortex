@@ -57,8 +57,9 @@ const editing = new Map<string, QueueEdit>();
 const taken = new Map<string, Promise<void>>();
 /** Outstanding provider sends, before the provider tells us what it took. */
 const offersByConversation = new Map<string, QueuedInputOffers>();
-/** Entries whose prompt this daemon stored, by ID. */
-const delivered = new Set<string>();
+// A retry of an enqueue cannot undo a successful pullback, just as it
+// cannot deliver a stored prompt again. Keep only the stable client ID.
+const settledIds = new Set<string>();
 const startedAt = Date.now();
 /** Clients stamp entries with their own clock. */
 const CLOCK_MARGIN_MS = 10 * 60_000, AHEAD_MS = 60_000;
@@ -442,7 +443,7 @@ export function removeQueuedMessagesById(ids: Iterable<string>): number {
 
 /** These entries' prompts are stored in their conversations. */
 export function removeDeliveredMessages(ids: readonly string[]): void {
-  for (const id of ids) delivered.add(id);
+  for (const id of ids) settledIds.add(id);
   removeQueuedMessagesById(ids);
 }
 
@@ -452,12 +453,12 @@ export function madeSinceStart(at: number | undefined): boolean {
 }
 
 /**
- * Whether an entry a client sends (again?) was delivered before. Undefined when
- * only its conversation knows: it was made before this daemon started, or its
- * time, by which that is told, is missing or wrong.
+ * Whether a replayed enqueue is already settled by prompt delivery or this
+ * daemon's strict pullback. Undefined when the conversation needs checking
+ * for delivery before startup. Only delivered prompts leave history there.
  */
 export function queuedMessageDelivered(id: string, createdAt: number | undefined): boolean | undefined {
-  if (delivered.has(id)) return true;
+  if (settledIds.has(id)) return true;
   return madeSinceStart(createdAt) ? false : undefined;
 }
 
@@ -516,7 +517,10 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
   };
   const finish = (stored: boolean) => {
     release();
-    if (stored) applyEdit(messages, edit);
+    if (stored) {
+      if (after === null) settledIds.add(before.id);
+      applyEdit(messages, edit);
+    }
     changed();
   };
   let saving: Promise<void> | undefined;

@@ -810,6 +810,57 @@ test.each(["saved", "refused"])("replay admission waits for a strict pullback (%
   }
 });
 
+test.each(["in flight", "after ACK", "enqueue in flight", "enqueue after ACK"])("a reconnect cannot turn one strict withdrawal into two drafts (%s)", async mode => {
+  const { id, client } = await opened();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  const queueId = crypto.randomUUID();
+  const enqueue = { type: "queue_message", reqId: "enqueue", convId: id, text: "original", timing: "next-turn", queueId, createdAt: ++clock };
+  const pull = { type: "unqueue_message", queueId, requirePresent: true, reqId: "exact-operation" };
+  // Simulate a sender missing the original enqueue acknowledgement.
+  const sender = await connect();
+  const joining = await stopDisk(path);
+  try {
+    sender.send(enqueue);
+    await until(() => !!convStore.getQueuedMessageById(queueId), "the enqueue saving");
+    sockets.at(-1)!.destroy();
+  } finally { joining.release(); }
+  await convStore.queuedMessageSettled(queueId);
+  const first = await connect();
+  const socket = sockets.at(-1)!;
+  const disk = await stopDisk(path);
+  try {
+    first.send(pull);
+    await until(() => !!convStore.queuedMessageEdit(queueId), "the first pullback saving");
+    socket.destroy(); // The client missed the definitive reply.
+    if (mode.endsWith("after ACK")) {
+      disk.release();
+      await until(() => !convStore.getQueuedMessageById(queueId), "the first successful pullback");
+    }
+    const reconnect = await connect();
+    if (mode.startsWith("enqueue")) reconnect.send(enqueue);
+    else reconnect.send(pull);
+    reconnect.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await reconnect.wait(event => event.reqId === "barrier", "the unrelated command");
+    disk.release();
+    if (mode.startsWith("enqueue")) {
+      expect((await reconnect.wait(event => event.reqId === enqueue.reqId, "the original enqueue's retry")).type).toBe("ack");
+      reconnect.send(pull);
+    }
+    expect((await reconnect.wait(event => event.reqId === pull.reqId, "the pullback's retry")).type).toBe("error");
+    expect(convStore.getQueuedMessageById(queueId)).toBeUndefined();
+    expect(persistence.loadQueuedMessages().map(entry => entry.id)).not.toContain(queueId);
+    // Submitting the text again intentionally gets a new ID.
+    const next = crypto.randomUUID();
+    client.send({ ...enqueue, queueId: next, reqId: "fresh" });
+    expect((await client.wait(event => event.reqId === "fresh", "a fresh enqueue")).type).toBe("ack");
+    expect(convStore.getQueuedMessages(id).map(entry => entry.id)).toEqual([next]);
+  } finally {
+    disk.release();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
 test("a refused cancellation is not acknowledged on retry just because the prompt left memory", async () => {
   const { id, client, queue, finish } = await busy();
   queue("cancel");
