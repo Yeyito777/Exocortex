@@ -81,7 +81,7 @@ export class RowPages {
     return asked;
   }
 
-  /** Follow only the branches containing prompts. Stop at the leaves:
+  /** Follow only the branches containing chat messages. Stop at the leaves:
    * walking overflow for every assistant reply in between costs more
    * than the query. Return the bytes left for the rest of this scan. */
   askPrompts(root: number, keys: Key[], budget: number): number {
@@ -400,23 +400,36 @@ export class ChatReadAhead {
     private readonly laneFull?: () => boolean,
   ) {}
 
-  /** Follow an exact lookup's forward cursor, one batch ahead. */
-  promptScan(id: string, before: number): ((sequence: number) => void) | undefined {
-    if (process.platform !== "linux" || before <= 2 * STEP_ROWS) return;
-    let through = 0, budget = 128 * 1024 * 1024;
+  /** One allowance for both prompts and sent messages in an id lookup. */
+  messageHints(id: string): ((sequences: number[]) => boolean) | undefined {
+    if (process.platform !== "linux") return;
+    let budget = 128 * 1024 * 1024;
+    return sequences => {
+      if (!budget || !sequences.length) return false;
+      try {
+        this.open();
+        budget = this.pages!.askPrompts(this.roots[0]!, sequences.map(sequence => [id, sequence]), budget);
+      } catch { budget = 0; } // File replaced or unavailable. SQLite still gives the answer.
+      return budget > 0;
+    };
+  }
+
+  /** Follow the exact lookup's cursor, one batch ahead. */
+  promptScan(id: string, before: number, reverse = false, hints = this.messageHints(id)): ((sequence: number) => void) | undefined {
+    if (!hints || before <= 2 * STEP_ROWS) return;
+    let through = reverse ? Infinity : 0;
     return sequence => {
-      if (sequence < through) return;
-      through = Infinity;
+      if (reverse ? sequence > through : sequence < through) return;
+      through = reverse ? -1 : Infinity;
       try {
         const rows = this.db.query<{ sequence: number }, [string, number, number]>(`
           SELECT sequence FROM messages INDEXED BY messages_page_idx
-          WHERE conversation_id=? AND is_real_user=1 AND sequence>? AND sequence<? ORDER BY sequence LIMIT 128
-        `).all(id, sequence, before);
-        if (!rows.length) return;
-        this.open();
-        budget = this.pages!.askPrompts(this.roots[0]!, rows.map(row => [id, row.sequence]), budget);
-        if (budget && rows.length === 128) through = rows.at(-1)!.sequence;
-      } catch { /* File replaced or unavailable. Only the SQLite cursor gives the answer. */ }
+          WHERE conversation_id=? AND is_real_user=1 AND sequence>? AND sequence<?
+          ORDER BY sequence ${reverse ? "DESC" : "ASC"} LIMIT 128
+        `).all(id, reverse ? -1 : sequence, reverse ? sequence : before);
+        const keys = rows.map(row => row.sequence);
+        if (hints(reverse ? keys.reverse() : keys) && rows.length === 128) through = rows.at(-1)!.sequence;
+      } catch { /* The covering index is only a hint. */ }
     };
   }
 

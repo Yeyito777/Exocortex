@@ -94,6 +94,49 @@ test.skipIf(process.platform !== "linux")("cold receipt hints follow the exact p
   }
 });
 
+test("a chat reply verifies the latest matching prompt or sent message even when ids and clocks repeat", () => {
+  const path = pathFor("reply-id").path;
+  const writer = openEmptyTestStore({ path });
+  const chat = createConversation("replies", "openai", "gpt-5.6-sol", 0);
+  const metadata = { startedAt: 7, endedAt: 7, model: chat.model, tokens: 0 };
+  for (let i = 0; i < 300; i++) {
+    const messageId = i === 1 || i === 50 ? "owner" : i === 2 ? "agent" : `prompt-${i}`;
+    const id = i === 3 || i === 200 ? "agent" : i === 25 ? "owner" : `sent-${i}`;
+    chat.messages.push(
+      { role: "user", content: `prompt ${i}`, metadata: { ...metadata, messageId } },
+      { role: "system", content: `sent ${i}`, metadata: { ...metadata, kind: "sent_message", sent: { route: "chat", id } } },
+    );
+  }
+  writer.save(chat);
+  const reader = new SqliteConversationStore({ path, readonly: true, readAhead: true });
+  let elapsed = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed += 2);
+  const ask = spyOn(RowPages.prototype, "askPrompts");
+  const lookup = (id: string) => reader.findChatMessage(chat.id, id)?.content;
+  try {
+    expect(lookup("owner")).toBe("prompt 50");
+    if (process.platform === "linux") {
+      const batches = ask.mock.calls.map(([, keys]) => [keys[0]![1], keys.at(-1)![1]]);
+      expect(batches).toEqual([[248, 502], [0, 246], [33, 287], [289, 543], [545, 599]]);
+    }
+    expect(lookup("agent")).toBe("sent 200");
+    expect(lookup("missing")).toBeUndefined();
+    writer.db.run("UPDATE messages SET content_json='null' WHERE sequence=401");
+    expect(() => lookup("agent")).toThrow(/checksum/);
+    // Stop at the newest owner match. Keep checking all sent candidates.
+    writer.db.run("UPDATE messages SET metadata_json='{' WHERE sequence=0");
+    expect(lookup("owner")).toBe("prompt 50");
+    expect(() => lookup("missing")).toThrow(/malformed JSON/);
+    writer.db.run("UPDATE messages SET metadata_json='{' WHERE sequence=1");
+    expect(() => lookup("owner")).toThrow(/malformed JSON/);
+  } finally {
+    ask.mockRestore();
+    clock.mockRestore();
+    reader.close();
+    writer.close();
+  }
+});
+
 test("a queue change preserves the identical prefix and atomically replaces the remaining positions", () => {
   const store = new SqliteConversationStore({ path: pathFor("queue-prefix").path });
   const entry = (id: string) => ({ id, convId: "chat", text: id, timing: "message-end" as const, source: "daemon" as const, createdAt: 1 });

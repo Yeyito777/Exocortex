@@ -2442,10 +2442,15 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** Sequence is delivery order. A client's clock or the time a prompt
    * waited offline says nothing about the order of the preceding prompts.
-   * Check likely receipts at the tail, then read older prompts forwards. */
-  private findPrompt(id: string, match: string, params: SQLQueryBindings[], order: "first" | "last" | "any" = "any"): number | null {
+   * Check likely receipts at the tail, then read older prompts forwards.
+   * Chat replies search backwards throughout, stopping at the first match. */
+  private findPrompt(
+    id: string, match: string, params: SQLQueryBindings[], order: "first" | "last" | "any" | "descending" = "any",
+    hints?: (sequences: number[]) => boolean,
+  ): number | null {
     let before = Number.MAX_SAFE_INTEGER;
-    if (order !== "first") {
+    const reverse = order === "descending";
+    if (order !== "first" && !reverse) {
       const recent = 16;
       let count = 0;
       for (const row of this.iterateRows<{ sequence: number; found: number | null }, SQLQueryBindings[]>(`
@@ -2458,14 +2463,16 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       if (count < recent || !before) return null;
     }
-    const source = "FROM messages m INDEXED BY messages_page_idx WHERE conversation_id=? AND is_real_user=1 AND sequence<?";
-    let advance = this.ahead?.promptScan(id, before);
+    const source = "FROM messages m INDEXED BY messages_page_idx WHERE conversation_id=? AND is_real_user=1"
+      + (reverse ? "" : " AND sequence<?");
+    const range = reverse ? [id] : [id, before], direction = reverse ? "DESC" : "ASC";
+    let advance = this.ahead?.promptScan(id, before, reverse, hints);
     if (advance) {
       const start = performance.now();
       let seen = 0, last = null;
       for (const row of this.iterateRows<{ sequence: number; found: number | null }, SQLQueryBindings[]>(`
-        SELECT sequence, CASE WHEN ${match} THEN 1 END AS found ${source} ORDER BY sequence
-      `, ...params, id, before)) {
+        SELECT sequence, CASE WHEN ${match} THEN 1 END AS found ${source} ORDER BY sequence ${direction}
+      `, ...params, ...range)) {
         if (row.found) {
           if (order !== "last") return row.sequence;
           last = row.sequence;
@@ -2483,8 +2490,8 @@ export class SqliteConversationStore implements ConversationRepository {
       `).get(...params, id, before)?.sequence ?? null;
     }
     return this.db.query<{ sequence: number }, SQLQueryBindings[]>(`
-      SELECT sequence ${source} AND (${match}) ORDER BY sequence LIMIT 1
-    `).get(id, before, ...params)?.sequence ?? null;
+      SELECT sequence ${source} AND (${match}) ORDER BY sequence ${direction} LIMIT 1
+    `).get(...range, ...params)?.sequence ?? null;
   }
 
   /** Whether a prompt has this metadata. With `role`, check messages of that role instead. */
@@ -2635,24 +2642,37 @@ export class SqliteConversationStore implements ConversationRepository {
 
   /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */
   findChatMessage(id: string, chatId: string): StoredMessage | null {
-    const prompt = this.db.query<{ sequence: number }, [string, string]>(`
-      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 AND json_extract(metadata_json,'$.messageId')=?
-      ORDER BY sequence DESC LIMIT 1
-    `).get(id, chatId);
-    const total = this.row(id)?.stored_message_count ?? 0;
-    const replayed = new Set(this.db.query<{ sequence: number }, [string]>(
-      "SELECT sequence FROM messages WHERE conversation_id=? AND is_replay_history=1",
-    ).all(id).map(row => row.sequence));
-    const shown = Array.from({ length: total }, (_, sequence) => sequence).filter(sequence => !replayed.has(sequence));
+    let hints = this.ahead?.messageHints(id);
+    const prompt = this.findPrompt(id, "json_extract(metadata_json,'$.messageId')=?", [chatId], "descending", hints);
+    const total = this.counters(id)?.stored_message_count ?? 0;
+    // Sent messages occupy gaps in the replay index. Keep those gaps
+    // instead of allocating the entire history as both an array and a set.
+    try { this.ahead?.countBefore(id, total, "replay"); }
+    catch { /* A stale file hint must not prevent the SQLite read. */ }
+    const shown: number[] = [];
+    let next = 0;
+    for (const { sequence } of this.iterateRows<{ sequence: number }, [string]>(
+      "SELECT sequence FROM messages WHERE conversation_id=? AND is_replay_history=1 ORDER BY sequence", id,
+    )) {
+      while (next < sequence && next < total) shown.push(next++);
+      next = sequence + 1;
+    }
+    while (next < total) shown.push(next++);
     let sent = -1;
-    for (let start = 0; start < shown.length; start += 128) {
-      const batch = shown.slice(start, start + 128);
+    // Check a small batch before speculating. The earlier prompt
+    // scan may already have brought these messages into memory.
+    const clock = performance.now();
+    for (let start = 0; start < shown.length;) {
+      const batch = shown.slice(start, start + (!start && hints && shown.length > 32 ? 16 : 128));
+      if (start === 16 && performance.now() - clock < 1) hints = undefined;
+      if (start && hints && !hints(batch)) hints = undefined;
+      start += batch.length;
       for (const { sequence } of this.db.query<{ sequence: number }, string[]>(`
         SELECT sequence FROM messages WHERE conversation_id=? AND sequence IN (${sqlPlaceholders(batch.length)})
         AND role='system' AND json_extract(metadata_json,'$.sent.id')=?
       `).all(id, ...batch.map(String), chatId)) sent = Math.max(sent, sequence);
     }
-    const sequence = Math.max(sent, prompt?.sequence ?? -1);
+    const sequence = Math.max(sent, prompt ?? -1);
     return sequence < 0 ? null : this.verifiedMessages(id, [sequence]).get(sequence)!;
   }
 
