@@ -558,7 +558,7 @@ export function handleEvent(
           if (eventHistoryStartBlockIndex > 0) joinSplitAssistantEntry(preservedPrefix, incomingMessages);
           state.messages = [
             ...state.messages.slice(0, incomingPinnedCount),
-            ...removeRepeatedPrompts(state, preservedPrefix, incomingMessages),
+            ...removeRepeatedPrompts(state, preservedPrefix, incomingMessages, event.historyStartUserIndex),
             ...incomingMessages,
           ];
           state.historyStartIndex = previousHistoryStartIndex;

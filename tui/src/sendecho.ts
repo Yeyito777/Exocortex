@@ -215,7 +215,7 @@ function restoreToPrompt(state: RenderState, message: UserMessage): void {
  * prefix. Remove only copies across that boundary. Rows inside a canonical
  * window are authoritative even on older daemons without message ids.
  */
-export function removeRepeatedPrompts(state: RenderState, prefix: Message[], incoming: Message[]): Message[] {
+export function removeRepeatedPrompts(state: RenderState, prefix: Message[], incoming: Message[], firstIncomingUser?: number): Message[] {
   const users = new Map<string | number, UserMessage[]>();
   for (const row of incoming) {
     if (row.role !== "user" || !row.metadata) continue;
@@ -225,10 +225,19 @@ export function removeRepeatedPrompts(state: RenderState, prefix: Message[], inc
     else users.set(key, [row]);
   }
   if (!users.size) return prefix;
+  let index = state.historyStartUserIndex;
   return prefix.filter(row => {
-    if (row.role !== "user" || !row.metadata) return true;
-    const candidates = users.get(row.metadata.queueEntryId ?? row.metadata.startedAt);
-    return !candidates || isClientOnlyHistoryRow(state, row) || !candidates.some(other => sameHistoryPrompt(row, other));
+    if (row.role !== "user" || isClientOnlyHistoryRow(state, row)) return true;
+    const earlier = firstIncomingUser !== undefined && index < firstIncomingUser;
+    index++;
+    const meta = row.metadata;
+    if (!meta) return true;
+    const candidates = users.get(meta.queueEntryId ?? meta.startedAt);
+    if (!candidates) return true;
+    // A clock and identical text can repeat at different user indices.
+    // Only an exact receipt or an optimistic echo can cross that boundary.
+    const allowLegacyMatch = !earlier || state.unconfirmedSends.some(send => send.message === row);
+    return !candidates.some(other => sameHistoryPrompt(row, other, allowLegacyMatch));
   });
 }
 

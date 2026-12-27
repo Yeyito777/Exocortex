@@ -6,7 +6,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type User
 import type { DisplayEntry, Event } from "./protocol";
 import { cancelQueuePrompt, confirmQueueMessage, openQueuePrompt } from "./queue";
 import { turnRequestId } from "./request-ids";
-import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, noteOwnerSend, restoreUnconfirmedSends, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
+import { reviewedLastUser, UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, noteOwnerSend, restoreUnconfirmedSends, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
 import { createInitialState, isStreaming, type RenderState } from "./state";
 
 const CONV = "conv-send";
@@ -535,6 +535,32 @@ describe("prompt receipts with a shared client clock", () => {
     handleEvent({ type: "user_message", convId: CONV, startedAt: 1000, text: "yes", replyTo: { ...quote, id: "peer" } }, state, daemon);
     expect(state.unconfirmedSends).toHaveLength(1);
     expect(userTexts(state)).toEqual(["yes", "yes"]);
+  });
+
+  test.each([0, 7])("a bounded refresh keeps identical legacy prompts at separate user indices starting at %i", first => {
+    const state = openState(), daemon = fakeDaemon();
+    const again = () => userEntry("again", 1000);
+    const start = first * 2;
+    const refresh = (entries: DisplayEntry[], offset: number) => handleEvent({
+      ...historyUpdated(entries), historyStartIndex: start + offset * 2,
+      historyStartUserIndex: first + offset, historyTotalEntries: start + 3,
+    } as Event, state, daemon);
+    refresh([again(), earlierAnswer, again()], 0);
+    refresh([again()], 1);
+    expect(userTexts(state)).toEqual(["again", "again"]);
+    expect(reviewedLastUser(state)?.index).toBe(first + 1);
+    expect(state.messages.map(m => m.role)).toEqual(["user", "assistant", "user"]);
+  });
+
+  test("a repeated legacy send can overlap the new page without erasing an even earlier identical prompt", () => {
+    const state = openState(), daemon = fakeDaemon();
+    handleEvent(historyUpdated([userEntry("again", 1000), earlierAnswer]), state, daemon);
+    send(state, "again", 1000);
+    handleEvent({ ...historyUpdated([userEntry("again", 1000)]),
+      historyStartIndex: 3, historyStartUserIndex: 1, historyTotalEntries: 4 } as Event, state, daemon);
+    expect(userTexts(state)).toEqual(["again", "again"]);
+    expect(state.unconfirmedSends).toHaveLength(0);
+    expect(reviewedLastUser(state)?.index).toBe(1);
   });
 
   test("two canonical legacy turns can share an identical timestamp and content", () => {

@@ -28,12 +28,12 @@ export function admitsPrompt(sent: Prompt, id: string | undefined, event: UserMe
 }
 
 /** Compare a retained copy with a user row from the incoming history. */
-export function sameHistoryPrompt(a: UserMessage, b: UserMessage): boolean {
+export function sameHistoryPrompt(a: UserMessage, b: UserMessage, allowLegacyMatch = true): boolean {
   const left = a.metadata, right = b.metadata;
   if (!left || !right) return false;
   if (left.queueEntryId || right.queueEntryId) return left.queueEntryId === right.queueEntryId;
   if (left.startedAt !== right.startedAt) return false;
   if (left.directSendId || right.directSendId) return left.directSendId === right.directSendId;
   if (left.messageId && right.messageId) return left.messageId === right.messageId;
-  return left.automation?.kind === right.automation?.kind && samePrompt(a, b);
+  return allowLegacyMatch && left.automation?.kind === right.automation?.kind && samePrompt(a, b);
 }
