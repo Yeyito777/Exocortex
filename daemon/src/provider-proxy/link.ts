@@ -188,6 +188,8 @@ export class ProviderProxyLink {
   private failureTransient = true;
   /** Request that started the current watch. A shared connection can stop and start watching again. */
   private accountsWatchId: string | null = null;
+  private statusSequence = 0;
+  private readonly lastAppliedStatus = new Map<ProxyableProviderId, number>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private helloTimer: ReturnType<typeof setTimeout> | null = null;
   private attemptWaiters = new Set<{ resolve(): void; reject(error: Error): void }>();
@@ -473,8 +475,18 @@ export class ProviderProxyLink {
 
   /** The remote's login and usage for `provider` (and refresh the cached copy). */
   async status(provider: ProxyableProviderId, refreshUsage = false): Promise<ProviderProxyRemoteStatus> {
+    const generation = this.generation;
+    const sequence = ++this.statusSequence;
     const event = await this.request({ type: "provider_proxy_status", reqId: randomUUID(), provider, refreshUsage }, "provider_proxy_status_result");
+    if (this.generation !== generation) {
+      throw new ProviderProxyUnavailableError(`The SSH connection to ${this.alias} changed while checking ${provider}.`, this.downTransient);
+    }
+    // The remote snapshots the login before refreshing usage. A faster,
+    // later probe may already have seen a different login (or logout).
+    const current = this.remote[provider];
+    if (current && (this.lastAppliedStatus.get(provider) ?? 0) > sequence) return current;
     const status = event.status as ProviderProxyRemoteStatus;
+    this.lastAppliedStatus.set(provider, sequence);
     this.remote[provider] = status;
     return status;
   }

@@ -459,6 +459,44 @@ describe("provider proxy link + remote endpoint", () => {
     expect(await link.consumeReset("openai")).toEqual({ outcome: "reset", windowsReset: 1 });
   });
 
+  test("a slow usage refresh cannot restore a login superseded by a later status check", async () => {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const signedOut = { loggedIn: false, authInfo: null, accountScope: null, usage: null };
+    const ssh = fakeSsh({ deps: { auth: stubAuth({
+      async status(_provider, options) {
+        if (!options) return loggedIn; // hello
+        if (!options.refreshUsage) return signedOut;
+        checking.resolve();
+        await release.promise;
+        return loggedIn;
+      },
+    }) } });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const refresh = link.status("openai", true);
+    await checking.promise;
+    expect(await link.status("openai")).toEqual(signedOut);
+    release.resolve();
+    expect(await refresh).toEqual(signedOut);
+    expect(link.remote.openai).toEqual(signedOut);
+  });
+
+  test("a status reply from a dropped SSH connection cannot certify the route", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_status"] });
+    const link = makeLink(ssh.spawn, ["openai"], [60_000]);
+    await link.waitReady(2_000);
+    const pending = link.status("openai");
+    const old = ssh.spawned[0];
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const reqId = old.commands.find(command => command.type === "provider_proxy_status")!.reqId;
+    const status = { ...loggedIn, accountScope: "retired" };
+    old.process.stdout.emit("data", JSON.stringify({ type: "provider_proxy_status_result", reqId, provider: "openai", status }) + "\n");
+    old.kill();
+    await expect(pending).rejects.toBeInstanceOf(ProviderProxyUnavailableError);
+    expect(link.remote.openai).toEqual(loggedIn);
+  });
+
   test("remote_bash runs on the remote, with output caps, timeouts and a clear failure when the link drops", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const link = makeLink(ssh.spawn);
