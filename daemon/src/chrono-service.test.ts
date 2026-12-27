@@ -953,6 +953,34 @@ describe("Chrono scheduler", () => {
     );
   }
 
+  test.each(["stop", "retry"])("a live %s during re-suspension cannot answer a new wait with the previous sleep", async action => {
+    const conversationId = makeConversation("live-handoff");
+    const toolCallId = "call_0", now = Date.now();
+    await startChronoService({ deferWaitSubscriptions: true });
+    const input = { conversationId, toolCallId, startedAt: now, durationMs: 600_000 };
+    sleepCall(conversationId, toolCallId);
+    deferChronoSleep(input);
+    const first = interruptDeferredChronoSleep(conversationId, now)!;
+    setActiveJob(conversationId, new AbortController(), now);
+    try {
+      // The new wait is committed just before the old turn's finalizer.
+      const next = deferChronoSleep({ ...input, startedAt: now + 1, wait: { taskId: "bash:build", maxWait: "10m" } }).sleep!;
+      waitCall(conversationId, toolCallId);
+      if (action === "retry") {
+        await chronoInternalsForTest.processPendingAndDue(now + 31_000);
+        expect(get(conversationId)!.messages).toHaveLength(3);
+        completeDeferredChronoSleepResume(first);
+        expect(listDeferredChronoSleeps(conversationId)).toEqual([next]);
+      }
+      expect(cancelDeferredChronoSleep(conversationId)).toBe(true);
+      expect(get(conversationId)!.messages).toHaveLength(4);
+      expect(waitResult(conversationId).content).toContain("wait_cancelled");
+      expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
+    } finally {
+      clearActiveJob(conversationId);
+    }
+  });
+
   test("a failed cold lookup leaves both sides retryable while another chat wakes", async () => {
     const conversationId = makeConversation("cold-handoff");
     const other = makeConversation("independent");

@@ -801,10 +801,11 @@ function removeDeferredSleep(sleep: DeferredChronoSleep): void {
 /**
  * The replay that accepted an earlier wake can suspend again. A crash may
  * leave both records in insertion order, even if the second call was never
- * committed. Decide against the loaded transcript before either wake runs.
+ * committed. Stop can also arrive before the previous owner retires its
+ * record. At either boundary only the last committed call needs a result.
  */
-function reconcileRestoredSleeps(conversationId: string): void {
-  if (!restoredSleepHandoffs.has(conversationId)) return;
+function reconcileSleepHandoff(conversationId: string, stopping = false): void {
+  if (!stopping && !restoredSleepHandoffs.has(conversationId)) return;
   const chain = [...deferredSleeps.values()].filter(sleep => sleep.conversationId === conversationId);
   while (chain.length > 1) {
     const next = chain.pop()!;
@@ -973,7 +974,7 @@ export function interruptDeferredChronoSleep(
   resumedAt = Date.now(),
   by: "message" | "replay" = "message",
 ): DeferredChronoSleep | null {
-  reconcileRestoredSleeps(conversationId);
+  reconcileSleepHandoff(conversationId);
   // A cancel recorded while the conversation was cold, its result still unattached.
   for (const stopped of listDeferredChronoSleeps(conversationId)) {
     if (stopped.state !== "resuming" || stopped.resumeReason !== "user_stop") continue;
@@ -1018,7 +1019,7 @@ export function completeDeferredChronoSleepResume(receipt: DeferredChronoSleep):
 
 /** User Stop closes the pending tool call without scheduling another model turn. */
 export function cancelDeferredChronoSleep(conversationId: string): boolean {
-  if (!convStore.needsAsyncLoad(conversationId)) reconcileRestoredSleeps(conversationId);
+  if (!convStore.needsAsyncLoad(conversationId)) reconcileSleepHandoff(conversationId, true);
   const sleeps = listDeferredChronoSleeps(conversationId);
   for (const sleep of sleeps) {
     // Stop never waits for a load: a cold conversation's result is attached by
@@ -1637,7 +1638,7 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
   try {
     // Attaching the result needs the conversation loaded: after a restart it is cold.
     if (convStore.needsAsyncLoad(sleep.conversationId)) await convStore.getAsync(sleep.conversationId);
-    reconcileRestoredSleeps(sleep.conversationId);
+    reconcileSleepHandoff(sleep.conversationId);
     // A wait's target may have finished in time without its subscription seeing
     // it: a deadline that passed while the daemon was down comes due at boot first.
     const unresolved = (item: DeferredChronoSleep | undefined) => item?.state === "sleeping" && item.wait?.output === undefined ? item.wait : undefined;
@@ -1651,9 +1652,11 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
     }
     // Task completion may happen before the agent commits the assistant
     // tool_use and closes its provider turn. Do not prune it as an orphan or
-    // launch a competing replay during that narrow handoff.
-    if (current.state === "sleeping" && convStore.isStreaming(current.conversationId)) {
-      current.retryAt = Date.now() + 100;
+    // launch a competing replay during that narrow handoff. A user turn
+    // still owns its early wake until its finalizer runs. Even attaching
+    // that result again could answer the next call with a reused id.
+    if ((current.state === "sleeping" || current.resumeReason === "user_message") && convStore.isStreaming(current.conversationId)) {
+      current.retryAt = Date.now() + (current.state === "sleeping" ? 100 : DEFERRED_SLEEP_ACTIVE_RETRY_MS);
       persist();
       return;
     }
@@ -1668,20 +1671,6 @@ async function executeDeferredSleep(sleep: DeferredChronoSleep): Promise<void> {
     if (prepared.resumeReason === "user_stop") {
       removeDeferredSleep(prepared);
       deferredSleepCancelledListener?.(prepared.conversationId);
-      return;
-    }
-    // An early user-message wake is consumed by the user turn that changed the
-    // sleep to `resuming`. Keep its durable recovery record, but never launch a
-    // competing replay while that owning turn is still active. The owner
-    // removes the record in its finalizer; after a crash there is no active job
-    // and this retry safely resumes the unfinished history instead.
-    if (prepared.resumeReason === "user_message" && convStore.isStreaming(prepared.conversationId)) {
-      const latest = deferredSleeps.get(prepared.id);
-      if (latest) {
-        latest.retryAt = Date.now() + DEFERRED_SLEEP_ACTIVE_RETRY_MS;
-        deferredSleeps.set(latest.id, latest);
-        persist();
-      }
       return;
     }
     if (!deferredSleepReadyListener) {
