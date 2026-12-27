@@ -44,9 +44,8 @@ interface AdoptedTask {
 
 const CURRENT_DAEMON_COMPLETION_GRACE_MS = 1_000;
 
-/** The task's own runner is alive, not another process that got its pid. */
+/** Called only after the process identity check succeeds. */
 function runnerVerified(record: PersistedBackgroundTask): boolean {
-  if (!processIdentityMatches(record.runnerPid, record.runnerStartTime)) return false;
   if (process.platform === "linux") return true;
   // Only Linux records a start time to match.
   try {
@@ -56,11 +55,15 @@ function runnerVerified(record: PersistedBackgroundTask): boolean {
   }
 }
 
-/** Stop a recovered task's processes; false if none of them is left. */
-function stopTaskProcesses(record: PersistedBackgroundTask): boolean {
-  if (processIdentityMatches(record.pid, record.processStartTime)) return killProcessGroup(record.pid);
+/** Stop a recovered task's processes. Retry later on an inconclusive identity check. */
+function stopTaskProcesses(record: PersistedBackgroundTask): boolean | undefined {
+  const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
+  if (commandAlive === undefined) return undefined;
+  if (commandAlive) return killProcessGroup(record.pid);
   // The shell has exited, so its group's id is no longer proof of anything
   // here. The runner knows whether the group is still the command's.
+  const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
+  if (!runnerAlive) return runnerAlive;
   if (process.platform === "win32" || !runnerVerified(record)) return false;
   try { return process.kill(record.runnerPid, "SIGTERM"); } catch { return false; }
 }
@@ -145,7 +148,7 @@ export class BackgroundTaskRecovery {
     if (this.leftToRunner(recordPath, record) || this.delivering.has(recordPath)) return true;
     if (record.state === "completed") return (!this.deliveryEnabled || backgroundStopPending(recordPath)) && !this.adopted.has(recordPath);
     return this.adopted.has(recordPath) && this.hasConversation(record.ownerConversationId)
-      && processIdentityMatches(record.runnerPid, record.runnerStartTime);
+      && processIdentityMatches(record.runnerPid, record.runnerStartTime) !== false;
   }
 
   private leftToRunner(recordPath: string, record: PersistedBackgroundTask): boolean {
@@ -183,10 +186,12 @@ export class BackgroundTaskRecovery {
         const cancelledBeforeDetach = record.toolName === "bash" && wasCancelledBeforeDetach(recordPath);
         if (record.state === "running") {
           const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
+          if (runnerAlive === undefined) continue;
           // Leave the marker in place until the runner can no longer replace
           // its record. The foreground call already requested a stop.
           if (cancelledBeforeDetach && runnerAlive) continue;
           const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
+          if (commandAlive === undefined) continue;
           // A runner outlives its shell while a job the shell left behind
           // holds the output, and records the completion itself after that.
           if (runnerAlive && (commandAlive || this.adopted.has(recordPath) || runnerVerified(record))) {
@@ -320,7 +325,7 @@ export class BackgroundTaskRecovery {
   private stopOrphan(recordPath: string, record: PersistedBackgroundTask): void {
     const adopted = this.adopted.get(recordPath);
     if (adopted) this.clearAdopted(adopted);
-    if (record.state === "running") stopTaskProcesses(record);
+    if (record.state === "running" && stopTaskProcesses(record) === undefined) return;
     removeBackgroundTaskRecord(recordPath);
     log("warn", `background-task-recovery: stopped task ${record.taskId} for missing conversation ${record.ownerConversationId}`);
   }

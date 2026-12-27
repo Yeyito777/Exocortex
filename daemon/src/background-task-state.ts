@@ -178,22 +178,32 @@ export function removeBackgroundTaskRecord(recordPath: string): void {
 /** Linux process start ticks make persisted PIDs safe to act on after a restart. */
 export function readProcessStartTime(pid: number): string | undefined {
   if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
+  return linuxStartTime(pid) ?? undefined;
+}
+
+// null means the process disappeared. An unreadable stat file (undefined)
+// gives recovery no evidence either way.
+function linuxStartTime(pid: number): string | null | undefined {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     const commandEnd = stat.lastIndexOf(")");
     if (commandEnd < 0) return undefined;
     // The first token after comm is field 3 (state); starttime is field 22.
     return stat.slice(commandEnd + 2).trim().split(/\s+/)[19];
-  } catch {
-    return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" || code === "ESRCH" ? null : undefined;
   }
 }
 
-export function processIdentityMatches(pid: number, expectedStartTime?: string): boolean {
+/** undefined means retry the identity check before acting on the record. */
+export function processIdentityMatches(pid: number, expectedStartTime?: string): boolean | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   if (process.platform === "linux") {
-    const actual = readProcessStartTime(pid);
-    return actual !== undefined && expectedStartTime !== undefined && actual === expectedStartTime;
+    const actual = linuxStartTime(pid);
+    if (actual === null) return false;
+    if (actual === undefined) return undefined;
+    return actual === expectedStartTime;
   }
   try {
     process.kill(pid, 0);

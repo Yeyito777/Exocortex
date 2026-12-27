@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as fs from "fs";
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -256,6 +257,48 @@ describe("background task restart recovery", () => {
         expect(listActiveConversationTasks("read-owner")).toHaveLength(1);
       } finally {
         chmodSync(directory, 0o700);
+        rmSync(directory, { recursive: true, force: true });
+        recovery.scan();
+        recovery.stop();
+      }
+    },
+  );
+
+  test.skipIf(process.platform !== "linux").each(["runner", "command", "orphan"])(
+    "a failed %s identity read leaves the task for the next scan", target => {
+      const directory = mkdtempSync(join(tmpdir(), "exocortex-background-identity-"));
+      const taskId = "bash:123:identity";
+      const path = backgroundTaskRecordPath(taskId, directory);
+      const runnerPid = target === "runner" ? process.pid : 0;
+      const pid = target === "runner" ? 0 : 2147483647;
+      writeBackgroundTaskRecord(path, {
+        version: 1, state: "running", taskId, ownerConversationId: "identity-owner",
+        toolName: "bash", title: "build", startedAt: 100, backgroundedAt: 110,
+        originDaemonPid: process.pid + 1, runnerPid, runnerStartTime: readProcessStartTime(runnerPid),
+        pid, processStartTime: "123", outputPath: join(directory, "output"), cwd: directory,
+      });
+      const read = spyOn(fs, "readFileSync");
+      let failed = false;
+      const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete() {} }, {
+        directory,
+        hasConversation: () => {
+          if (!failed) read.mockImplementationOnce(file => {
+            failed = String(file) === `/proc/${runnerPid || pid}/stat`;
+            throw Object.assign(new Error("I/O error"), { code: "EIO" });
+          });
+          return target !== "orphan";
+        },
+      });
+      try {
+        recovery.scan();
+        expect(failed).toBe(true);
+        expect(readBackgroundTaskRecord(path)?.state).toBe("running");
+        recovery.scan();
+        if (target === "runner") expect(listActiveConversationTasks("identity-owner")).toHaveLength(1);
+        if (target === "command") expect(readBackgroundTaskRecord(path)?.state).toBe("completed");
+        if (target === "orphan") expect(existsSync(path)).toBe(false);
+      } finally {
+        read.mockRestore();
         rmSync(directory, { recursive: true, force: true });
         recovery.scan();
         recovery.stop();
