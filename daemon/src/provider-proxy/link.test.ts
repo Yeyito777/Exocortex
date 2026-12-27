@@ -1,11 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import type { SshProcess } from "@exocortex/shared/ssh-transport";
 import type { ProxyableProviderId } from "@exocortex/shared/provider-proxy";
+import { ClientExecutor, type ClientExecOutcome } from "@exocortex/shared/command-exec";
+import { gate } from "../tools/bash-test-helpers";
 import { ProviderProxyLink, ProviderProxyUnavailableError } from "./link";
 import { UpstreamAuthError } from "./upstream-auth";
 import { fakeSsh, loggedIn, stubAuth, type UpstreamCall } from "./testing";
@@ -347,12 +347,29 @@ describe("provider proxy link + remote endpoint", () => {
     expect(Date.now() - started).toBeLessThan(2_000);
   });
 
+  /** Keep the real shell running while the link's liveness timers advance. */
+  async function finishAfter(link: ProviderProxyLink, ms: number) {
+    const held = gate();
+    jest.useFakeTimers({ now: Date.now() });
+    try {
+      const ran = link.exec({ command: `${held.wait}; echo done`, timeoutMs: 30_000 });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      jest.advanceTimersByTime(ms);
+      held.release();
+      return await ran;
+    } finally {
+      jest.useRealTimers();
+      held.cleanup();
+    }
+  }
+
   test("a long remote_bash command stays alive on the remote's heartbeats", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const link = makeLink(ssh.spawn, undefined, undefined, { execLiveness: { ackMs: 200, silenceMs: 11_000 } });
     await link.waitReady(2_000);
-    // Longer than the acknowledgement limit; heartbeats come every 10 s.
-    const ran = await link.exec({ command: "sleep 0.4; echo done", timeoutMs: 10_000 });
+    // Past the 11 s silence limit: the initial acknowledgment alone would
+    // not suffice. The real heartbeat after 10 s must have extended it.
+    const ran = await finishAfter(link, 12_000);
     expect(ran).toMatchObject({ output: "done\n", exitCode: 0 });
   });
 
@@ -360,26 +377,46 @@ describe("provider proxy link + remote endpoint", () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() }, noFeatures: true });
     const link = makeLink(ssh.spawn, undefined, undefined, { execLiveness: { ackMs: 10, silenceMs: 10 } });
     await link.waitReady(2_000);
-    expect(await link.exec({ command: "sleep 0.2; echo ok", timeoutMs: 5_000 })).toMatchObject({ output: "ok\n" });
+    expect(await finishAfter(link, 200)).toMatchObject({ output: "done\n" });
   });
 });
 
 describe("a connection that stops moving without dropping", () => {
   const stall = { checkMs: 30, afterMs: 150, minBytes: 4096 };
+  const reconnectMs = 20;
+  beforeEach(() => { jest.useFakeTimers({ now: Date.now() }); });
+  afterEach(() => { jest.useRealTimers(); });
+
+  // PassThrough finishes writes on the next tick. Let the connection
+  // drain between checks, or even a healthy link looks backed up.
+  async function advance(ms: number): Promise<void> {
+    while (ms > 0) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const step = Math.min(ms, stall.checkMs);
+      jest.advanceTimersByTime(step);
+      ms -= step;
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
 
   test("is dropped and reconnected; requests in flight fail like a dropped connection", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth(), fetch: (async () => new Response(sseBody(["ok"]).body)) as unknown as typeof fetch } });
-    const link = makeLink(ssh.spawn, ["anthropic"], [20], { stall });
+    const link = makeLink(ssh.spawn, ["anthropic"], [reconnectMs], { stall });
     await link.waitReady(2_000);
     expect(link.features).toContain("link-ping");
     ssh.spawned[0].freeze();
     const started = Date.now();
-    const error = await link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {}, body: new Uint8Array(64 * 1024) }).catch((e: unknown) => e);
+    const pending = link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {}, body: new Uint8Array(64 * 1024) }).catch((e: unknown) => e);
+    await advance(stall.afterMs - 1);
+    expect(ssh.spawned[0].signals).toEqual([]);
+    await advance(stall.checkMs + 1);
+    const error = await pending;
     expect(error).toBeInstanceOf(ProviderProxyUnavailableError);
     expect((error as ProviderProxyUnavailableError).transient).toBe(true);
     expect((error as Error).message).toMatch(/^The SSH connection to whale stalled \(.+; \d+ (B|KB) moved\); reconnecting\.$/);
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(ssh.spawned[0].signals).toEqual(["SIGKILL"]);
+    await advance(reconnectMs);
     await link.waitReady(2_000);
     expect(ssh.spawned).toHaveLength(2);
     const response = await link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {} });
@@ -388,50 +425,49 @@ describe("a connection that stops moving without dropping", () => {
 
   test("an idle link whose remote stops answering pings is reconnected", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
-    const link = makeLink(ssh.spawn, ["anthropic"], [20], { stall });
+    const link = makeLink(ssh.spawn, ["anthropic"], [reconnectMs], { stall });
     await link.waitReady(2_000);
-    await Bun.sleep(100);
+    await advance(stall.checkMs);
     expect(ssh.spawned[0].commands.some(command => command.type === "provider_proxy_ping")).toBe(true);
     expect(ssh.spawned).toHaveLength(1);
     ssh.spawned[0].freeze();
-    for (let i = 0; i < 100 && ssh.spawned.length < 2; i++) await Bun.sleep(10);
+    await advance(stall.checkMs + stall.afterMs + reconnectMs);
     expect(ssh.spawned).toHaveLength(2);
     await link.waitReady(2_000);
   });
 
   test("a busy link is not a stuck one, even while its pings go unanswered", async () => {
-    let stop = false;
-    const body = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (stop) { controller.close(); return; }
-        await Bun.sleep(10);
-        controller.enqueue(new Uint8Array(2048).fill(120));
-      },
-    });
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({ start(controller) { source = controller; } });
     const ssh = fakeSsh({ ignoredCommands: ["provider_proxy_ping"], deps: { auth: stubAuth(), fetch: (async () => new Response(body)) as unknown as typeof fetch } });
-    const link = makeLink(ssh.spawn, ["anthropic"], [20], { stall });
+    const link = makeLink(ssh.spawn, ["anthropic"], [reconnectMs], { stall });
     await link.waitReady(2_000);
     const response = await link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {} });
     const reader = response.body.getReader();
     let received = 0;
-    const until = Date.now() + 600;
-    while (Date.now() < until) received += (await reader.read()).value?.length ?? 0;
     // Four times the stall limit, pings unanswered, but data kept coming.
+    for (let elapsed = 0; elapsed < 4 * stall.afterMs; elapsed += 10) {
+      await advance(10);
+      source.enqueue(new Uint8Array(2048).fill(120));
+      received += (await reader.read()).value?.length ?? 0;
+    }
+    expect(ssh.spawned[0].commands.some(command => command.type === "provider_proxy_ping")).toBe(true);
     expect(received).toBeGreaterThan(20_000);
     expect(ssh.spawned).toHaveLength(1);
     expect(link.state).toBe("connected");
-    stop = true;
+    source.close();
     for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) { /* drain */ }
     // Idle now, and the pings still go unanswered: that is a stall.
-    for (let i = 0; i < 100 && ssh.spawned.length < 2; i++) await Bun.sleep(10);
+    // One window to credit the last data, then a full idle window.
+    await advance(2 * stall.afterMs + reconnectMs);
     expect(ssh.spawned).toHaveLength(2);
   });
 
   test("an older remote without link-ping is not pinged", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() }, noFeatures: true });
-    const link = makeLink(ssh.spawn, ["anthropic"], [20], { stall });
+    const link = makeLink(ssh.spawn, ["anthropic"], [reconnectMs], { stall });
     await link.waitReady(2_000);
-    await Bun.sleep(300);
+    await advance(2 * stall.afterMs);
     expect(ssh.spawned[0].commands.map(command => command.type)).not.toContain("provider_proxy_ping");
     expect(ssh.spawned).toHaveLength(1);
     expect(link.state).toBe("connected");
@@ -487,7 +523,6 @@ describe("client_bash over the link (the remote runs commands on this machine)",
   });
 
   test("the remote can cancel a command, and a lost link stops the rest", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "client-exec-link-"));
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const link = makeLink(ssh.spawn);
     await link.waitReady(2_000);
@@ -496,11 +531,25 @@ describe("client_bash over the link (the remote runs commands on this machine)",
     remoteSends(ssh, { type: "provider_proxy_client_exec_cancel", execId: "c1" });
     expect(await commandOfType(ssh, "provider_proxy_client_exec_result", "c1")).toMatchObject({ signal: "SIGTERM" });
 
-    const marker = join(dir, "ran");
-    remoteSends(ssh, { type: "provider_proxy_client_exec", execId: "c2", command: `sleep 0.5; touch ${marker}`, timeoutMs: 60_000 });
-    await commandOfType(ssh, "provider_proxy_client_exec_alive", "c2");
-    ssh.spawned[0].kill();
-    await Bun.sleep(900);
-    expect(existsSync(marker)).toBe(false);
+    // The closed connection can't return the result. Observe the real
+    // executor finishing so a slow process launch can't pass the check.
+    const stopped = Promise.withResolvers<ClientExecOutcome>();
+    const run = ClientExecutor.prototype.run;
+    const observe = spyOn(ClientExecutor.prototype, "run").mockImplementation(function (this: ClientExecutor, request, done) {
+      run.call(this, request, result => { done(result); stopped.resolve(result); });
+    });
+    const held = gate();
+    const marker = `${held.path}.ran`;
+    try {
+      remoteSends(ssh, { type: "provider_proxy_client_exec", execId: "c2", command: `${held.wait}; touch '${marker}'`, timeoutMs: 60_000 });
+      await commandOfType(ssh, "provider_proxy_client_exec_alive", "c2");
+      ssh.spawned[0].kill();
+      held.release();
+      expect(await stopped.promise).toMatchObject({ signal: "SIGTERM" });
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      observe.mockRestore();
+      held.cleanup();
+    }
   });
 });
