@@ -52,6 +52,8 @@ export interface CodexStreamState {
   heldResults: ApiContentBlock[];
   pendingText: string;
   pendingThinking: string;
+  /** A complete final answer still in pendingText while earlier tools drain. */
+  answerBoundary?: { outputTokens: number; contextTokens?: number };
   /** Item the streaming text/thinking block belongs to. */
   textItem: string | null;
   thinkingItem: string | null;
@@ -170,6 +172,7 @@ function flushPending(state: CodexStreamState): void {
     pushMessageContent(state, "assistant", { type: "text", text });
   }
   state.textItem = null;
+  state.answerBoundary = undefined;
 }
 
 /**
@@ -177,6 +180,7 @@ function flushPending(state: CodexStreamState): void {
  * off mid-stream comes back whole as a new item, so its partial text is not kept.
  */
 export function discardUnfinishedText(state: CodexStreamState): void {
+  if (state.answerBoundary) return;
   for (const itemId of [state.thinkingItem, state.textItem]) if (itemId !== null) state.streamed.delete(itemId);
   state.pendingThinking = "";
   state.pendingText = "";
@@ -225,15 +229,17 @@ export function commitRound(state: CodexStreamState): void {
   releaseHeldResults(state);
   if (!onProviderRound || state.messages.length === 0) return;
   state.messages[state.messages.length - 1].providerData = resumePoint(state);
+  const outputTokens = state.answerBoundary?.outputTokens ?? state.usage.outputTokens;
+  const inputTokens = state.answerBoundary ? state.answerBoundary.contextTokens : state.contextTokens;
   const round: ProviderRound = {
     blocks: state.blocks,
     messages: state.messages,
-    outputTokens: state.usage.outputTokens - state.committedOutputTokens,
-    ...(state.contextTokens ? { inputTokens: state.contextTokens } : {}),
+    outputTokens: outputTokens - state.committedOutputTokens,
+    ...(inputTokens ? { inputTokens } : {}),
   };
   state.blocks = [];
   state.messages = [];
-  state.committedOutputTokens = state.usage.outputTokens;
+  state.committedOutputTokens = outputTokens;
   onProviderRound(round);
   // Committing clears the live tail. A background tool can end while the
   // next reply is streaming, so restore the unfinished item for subscribers.
@@ -453,7 +459,12 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
   switch (item.type) {
     case "agentMessage":
       completeStreamed(state, id, str(item.text) ?? "", text => streamText(state, id, text));
-      if (state.textItem === id) flushPending(state);
+      if (state.textItem !== id) return;
+      if (item.phase === "final_answer" && (state.openToolUses.size || state.yieldableTools.size)) {
+        // The answer's usage follows its completed item. A late command
+        // result must commit neither the final text nor its tokens.
+        state.answerBoundary = { outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens };
+      } else flushPending(state);
       return;
     case "reasoning": {
       const summary = Array.isArray(item.summary) ? (item.summary as unknown[]).filter((part): part is string => typeof part === "string").join("\n\n") : "";
@@ -567,7 +578,7 @@ export function pushCodexNotification(state: CodexStreamState, method: string, p
  * a finished turn's (a command left running) with its output so far.
  */
 export function closeOpenTools(state: CodexStreamState, reason: "interrupted" | "ended"): void {
-  flushPending(state);
+  if (!state.answerBoundary) flushPending(state);
   // A host RPC can finish before its item arrives, or after a steer
   // backgrounded it. If Codex exits without item/completed, close the
   // result through the same path, including attachments and completion ids.

@@ -21,7 +21,7 @@ import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape, codexToolShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
 import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
-import { codexToolCall, codexToolResult, createCodexStreamState, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
+import { codexToolCall, codexToolResult, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
 import { codexEffort, codexServiceTier, codexTurnRunning, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
 const FIXTURES = join(import.meta.dir, "test-fixtures");
@@ -152,6 +152,32 @@ describe("Codex turn translation", () => {
       { type: "tool_result", content: "tick 1\ntick 2\ntick 3\ntick 4\ntick 5\ntick 6\n" },
     ]);
     expect(result.text).toContain("notes.md");
+  });
+
+  test.each(["still running", "late result", "yielded"])("a finished final answer stays after the background command and its usage (%s)", end => {
+    const rounds: ProviderRound[] = [];
+    const state = createCodexStreamState({
+      onText: () => {}, onThinking: () => {}, onProviderRound: round => { rounds.push(round); },
+    }, { cwd: "/work", threadId: "late", fingerprint: "fp", model: "gpt-6.3-astra", accountKey: null });
+    const command = { type: "commandExecution", id: "c1", command: "build", source: "unifiedExecStartup" };
+    const answer = { type: "agentMessage", id: "m1", phase: "final_answer" };
+    pushCodexNotification(state, "item/started", { item: command });
+    pushCodexNotification(state, "thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 100, outputTokens: 7 } } });
+    if (end === "yielded") noteQueuedInputTaken(state);
+    pushCodexNotification(state, "item/started", { item: answer });
+    pushCodexNotification(state, "item/agentMessage/delta", { itemId: answer.id, delta: "Built" });
+    pushCodexNotification(state, "item/completed", { item: { ...answer, text: "Built." } });
+    pushCodexNotification(state, "thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 120, outputTokens: 2 } } });
+    if (end !== "still running") pushCodexNotification(state, "item/completed", { item: { ...command, exitCode: 0, aggregatedOutput: "ok" } });
+    discardUnfinishedText(state);
+    const result = finishCodexTurn(state, "turn-1");
+    expect(result.text).toBe("Built.");
+    expect(result.transcriptMessages?.[0].content).toEqual([{ type: "text", text: "Built." }]);
+    expect(result.assistantProviderData?.codex?.completedTurnId).toBe("turn-1");
+    expect(rounds.map(round => round.outputTokens)).toEqual(end === "yielded" ? [7, 0] : [7]);
+    expect(rounds.at(-1)?.inputTokens).toBe(100);
+    expect(rounds.at(-1)?.messages[1].content).toMatchObject([{ type: "tool_result", content: end === "still running" ? "[Still running when the turn ended.]" : "ok" }]);
+    expect(result.accountedUsage).toMatchObject({ requests: 2, inputTokens: 220, outputTokens: 9 });
   });
 
   test("an already returned host result joins before the report and its late notification does not duplicate it", () => {
