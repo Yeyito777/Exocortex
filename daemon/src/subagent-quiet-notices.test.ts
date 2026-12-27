@@ -575,14 +575,14 @@ describe("quiet subagent notices", () => {
     }
   });
 
-  test("a repeated withdrawal retries a failed notice write without dropping another edited entry", async () => {
+  test.each([false, true])("a repeated withdrawal retries a failed notice write without dropping another edited entry (strict %s)", async strict => {
     const { top, child, grandchild, runtime, handle } = family();
     setActiveJob(top, new AbortController(), Date.now());
     runtime.complete(child, text("Take this one back."));
     const kept = runtime.begin({ convId: top }, grandchild, "separate task", 2, 0);
     runtime.complete(grandchild, text("Keep this one."));
     const [first, second] = getQueuedMessages(top);
-    const cancel = () => handle({} as never, { type: "unqueue_message", queueId: first.id });
+    const cancel = () => handle({} as never, { type: "unqueue_message", queueId: first.id, ...(strict ? { requirePresent: true } : {}) });
     await handle({} as never, { type: "update_queued_message", queueId: second.id, text: "Edited.", timing: "next-turn" });
     await diskSettled(pendingSubagentNotificationsPath());
     const tmp = `${pendingSubagentNotificationsPath()}.${process.pid}.tmp`;
@@ -590,6 +590,7 @@ describe("quiet subagent notices", () => {
     try {
       await expect(cancel()).rejects.toThrow();
       await expect(cancel()).rejects.toThrow();
+      expect(getQueuedMessageById(first.id)).toEqual(strict ? first : undefined);
     } finally {
       rmSync(tmp, { recursive: true });
     }

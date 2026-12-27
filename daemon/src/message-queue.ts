@@ -48,7 +48,10 @@ const deliverySuspended = new Set<string>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
-interface QueueEdit { before: QueuedMessage; after: QueuedMessage; swap?: true; stored?: Promise<void> }
+type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
+  | { after: QueuedMessage; swap?: true }
+  | { after: null; swap?: false }
+);
 const editing = new Map<string, QueueEdit>();
 /** A provider has consumed the entry or the daemon is writing its prompt. */
 const taken = new Map<string, Promise<void>>();
@@ -211,8 +214,8 @@ export function storingTakenMessage(id: string): Promise<void> | undefined { ret
 
 export function isSubagentNotificationInFlight(convId: string, notificationId: string): boolean {
   const offers = offersByConversation.get(convId);
-  return (taken.size > 0 || !!offers) && messages.some(entry => entry.convId === convId &&
-    entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id)));
+  return (taken.size > 0 || !!offers || editing.size > 0) && messages.some(entry => entry.convId === convId &&
+    entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id) || editing.get(entry.id)?.after === null));
 }
 
 /** The writer's receipt for an edit whose delivery is still gated. */
@@ -490,6 +493,10 @@ export function steerGlobalIdleQueuedMessage(id: string): boolean {
 function applyEdit(queue: QueuedMessage[], { before, after, swap }: QueueEdit): void {
   const index = queue.indexOf(before);
   if (index === -1) return;
+  if (after === null) {
+    queue.splice(index, 1);
+    return;
+  }
   if (swap) {
     const other = queue.indexOf(after);
     if (other === -1) return;
@@ -498,8 +505,8 @@ function applyEdit(queue: QueuedMessage[], { before, after, swap }: QueueEdit): 
   queue[index] = after;
 }
 
-/** Content edits and adjacent swaps are invisible until their save succeeds. */
-function stageEdit(edit: QueueEdit): Promise<void> | undefined {
+/** Edits, swaps and pullbacks are invisible until their saves succeed. */
+function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined): Promise<void> | undefined {
   const { before, after, swap } = edit;
   editing.set(before.id, edit);
   if (swap) editing.set(after.id, edit);
@@ -515,6 +522,7 @@ function stageEdit(edit: QueueEdit): Promise<void> | undefined {
   let saving: Promise<void> | undefined;
   try {
     if (!isEphemeralConversation(before.convId) || (swap && !isEphemeralConversation(after.convId))) saving = saveQueue();
+    if (afterSave) saving = saving ? saving.then(afterSave) : afterSave();
   } catch (error) { release(); throw error; }
   if (!saving) finish(true);
   else {
@@ -529,6 +537,16 @@ function stageEdit(edit: QueueEdit): Promise<void> | undefined {
     notifyObservers();
   }
   return edit.stored;
+}
+
+/** A failed pullback gives the client no draft. Keep the original queued for retry. */
+export function pullBackQueuedMessage(id: string, withdrawNotice: () => Promise<void> | undefined): Promise<void> | false {
+  const before = messages.find(entry => entry.id === id);
+  if (!before || editing.has(id)) return false;
+  return Promise.resolve(stageEdit({ before, after: null }, () => {
+    if (!messages.includes(before)) throw new Error("This message is no longer queued.");
+    return withdrawNotice();
+  }));
 }
 
 /** Replace user-editable content while retaining identity, dependencies, and FIFO position. */

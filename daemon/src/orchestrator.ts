@@ -726,6 +726,12 @@ async function orchestrateAdmittedAssistantTurn(
   }
   // Preserve the asynchronous admission boundary: queued input/Stop can win.
   await Promise.resolve();
+  // A strict pullback may still be saving. Commands have no prompt save
+  // below to wait for it, so settle their queue changes here.
+  if (replaying && options.queueEntryId) {
+    let edit;
+    while ((edit = convStore.queuedMessageEdit(options.queueEntryId))) await edit.catch(() => {});
+  }
   // The preflight above can yield: Stop, a goal edit, or queued user input wins
   // over a continuation selected before that await.
   if (acceptedHandoffToken && convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken) {

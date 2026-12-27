@@ -4330,13 +4330,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const remove = () => {
           // A provider withdrawal or a peer's save can yield between the
           // initial lookup and this last point where removal can be refused.
-          if (entry && cmd.requirePresent && cmd.expectedContent !== undefined) {
+          if (entry && cmd.requirePresent) {
             const current = convStore.getQueuedMessageById(entry.id);
             if (!current) return false;
-            if (queueContentHash(current) !== cmd.expectedContent) {
+            if (cmd.expectedContent !== undefined && queueContentHash(current) !== cmd.expectedContent) {
               changed = true;
               return false;
             }
+            const pullback = convStore.pullBackQueuedMessage(entry.id, () => withdrawQueuedSubagentNotification(current.id, current.subagentNotificationId));
+            if (!pullback) return false;
+            saving = pullback;
+            return true;
           }
           const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
           // A queued child report also has a durable retry record. Cancel both

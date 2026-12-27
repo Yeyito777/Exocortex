@@ -719,6 +719,84 @@ test("only the client that removed an entry can pull it back into a draft", asyn
   }
 });
 
+test.each(["success", "refusal", "later snapshot", "other client"])("a strict pullback keeps the draft until its save settles (%s)", async mode => {
+  const { id, client } = await opened();
+  const peer = await connect();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  for (const key of ["draft", "next"]) await convStore.pushQueuedMessage(id, key, "next-turn", undefined, null, undefined, key);
+  const refused = mode === "refusal" || mode === "later snapshot";
+  let allow = refused ? refuseWrites(path, "INSERT ON queued_messages", "NEW.id='next' AND NEW.position=0") : undefined;
+  const pull = { type: "unqueue_message", requirePresent: true, queueId: "draft" };
+  const disk = await stopDisk(path);
+  try {
+    client.send({ ...pull, reqId: "pull" });
+    await until(() => !!convStore.queuedMessageEdit("draft"), "the pullback to start");
+    if (mode === "later snapshot") convStore.removeQueuedMessageById("next");
+    if (mode === "other client") peer.send({ ...pull, reqId: "other" });
+    peer.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await peer.wait(event => event.reqId === "barrier", "the unrelated command");
+    expect(client.events.some(event => event.reqId === "pull")).toBe(false);
+    expect(peer.events.some(event => event.reqId === "other")).toBe(false);
+    expect(convStore.listQueuedMessages()[0].text).toBe("draft");
+    expect(convStore.getQueuedMessages(id, { forDelivery: true }).some(entry => entry.id === "draft")).toBe(false);
+    disk.release();
+    expect((await client.wait(event => event.reqId === "pull", "the strict removal")).type).toBe(refused ? "error" : "ack");
+    if (mode === "other client") expect((await peer.wait(event => event.reqId === "other", "the second pullback")).type).toBe("error");
+    allow?.();
+    allow = undefined;
+    const kept = mode === "later snapshot" ? [] : ["next"];
+    const expected = refused ? ["draft", ...kept] : kept;
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(expected);
+    expect([...queued()]).toEqual(expected);
+    if (refused) {
+      await convStore.pushQueuedMessage(id, "later", "next-turn");
+      expect([...queued()]).toEqual([...expected, "later"]);
+      client.send({ ...pull, reqId: "retry" });
+      expect((await client.wait(event => event.reqId === "retry", "the retry")).type).toBe("ack");
+      expect([...queued()]).toEqual([...kept, "later"]);
+    }
+  } finally {
+    allow?.();
+    disk.release();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
+test.each(["saved", "refused"])("replay admission waits for a strict pullback (%s)", async mode => {
+  const { id, client } = await opened();
+  convStore.suspendQueuedMessageDelivery(id); // Start the command explicitly below.
+  const { id: queueId } = await convStore.pushGlobalIdleQueuedMessage(id, "/replay", undefined, { command: { name: "/replay" } });
+  const gate = Promise.withResolvers<void>();
+  const save = persistence.saveQueuedMessages;
+  const blocked = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+    await gate.promise;
+    if (mode === "refused") throw new Error("refused removal");
+    await save(entries);
+  });
+  const pending = spyOn(convStore, "queuedMessageEdit");
+  try {
+    client.send({ type: "unqueue_message", reqId: "pull", queueId, requirePresent: true });
+    await until(() => !!convStore.queuedMessageEdit(queueId), "the command pullback to start");
+    pending.mockClear();
+    const turn = orchestrator.orchestrateReplayConversation(server, null, undefined, id, ++clock, callbacks, { queueEntryId: queueId });
+    await until(() => pending.mock.calls.some(([key]) => key === queueId) || requests.length > 0, "replay preflight");
+    gate.resolve();
+    const result = await turn;
+    expect((await client.wait(event => event.reqId === "pull", "the command pullback")).type).toBe(mode === "saved" ? "ack" : "error");
+    if (mode === "saved") expect(result.queueWithdrawn).toBe(true);
+    else expect(result.ok).toBe(true);
+    expect(requests).toHaveLength(mode === "saved" ? 0 : 1);
+    expect(convStore.getQueuedMessageById(queueId)).toBeUndefined();
+  } finally {
+    gate.resolve();
+    pending.mockRestore();
+    blocked.mockRestore();
+    convStore.clearQueuedMessages(id);
+    convStore.resumeQueuedMessageDelivery(id);
+  }
+});
+
 test("a refused cancellation is not acknowledged on retry just because the prompt left memory", async () => {
   const { id, client, queue, finish } = await busy();
   queue("cancel");
