@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { isTranscribeAudioCommand, isUserMessageDispatchCommand, toolsAvailableEvent, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
-const launch = useVoiceTui();
+const launch = useVoiceTui({ bundle: true });
 async function recording() {
   const { proc, fakeDaemon, localDaemon, holdSpace, screen } = await launch("local");
   const { broadcast, commands } = fakeDaemon;

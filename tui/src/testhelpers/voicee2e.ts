@@ -3,8 +3,9 @@
  * recorders on PATH, for the voice e2e files (split so they run on separate
  * workers).
  */
-import { afterEach } from "bun:test";
+import { afterAll, afterEach, beforeAll } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createServer, type Socket } from "node:net";
 import { fixtureDaemonPaths } from "./daemonpaths";
@@ -218,7 +219,38 @@ async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
 }
 
 /** Registers the cleanup in the calling file; returns the launcher. */
-export function useVoiceTui() {
+export function useVoiceTui({ bundle = false } = {}) {
+  const repoRoot = resolve(import.meta.dir, "../../..");
+  const entry = join(repoRoot, "tui/src/main.ts");
+  let command = [process.execPath, "--preload", "./tui/src/testhelpers/voice-clock.ts", entry];
+  // Only the large suites amortize a build. Share the read-only program
+  // within one file, never a process, daemon, recorder or config directory.
+  if (bundle && process.platform !== "win32") {
+    let dir: string | undefined;
+    beforeAll(async () => {
+      dir = mkdtempSync(join(tmpdir(), "exo-voice-build-"));
+      let installedClock = false;
+      const result = await Bun.build({
+        entrypoints: [entry], outdir: dir, target: "bun", format: "cjs", bytecode: true, external: ["sharp"],
+        // The preload's module mock cannot intercept an inlined import.
+        // Route only main's controller import through the same clock.
+        plugins: [{
+          name: "voice-clock",
+          setup(build) {
+            build.onResolve({ filter: /^\.\/voiceinput$/ }, ({ importer }) => {
+              if (importer !== entry) return;
+              installedClock = true;
+              return { path: join(repoRoot, "tui/src/testhelpers/voice-controller.ts") };
+            });
+          },
+        }],
+      });
+      if (!result.success) throw new Error(result.logs.join("\n"));
+      if (!installedClock) throw new Error("Voice input controller missing from TUI bundle");
+      command = [process.execPath, join(dir, "main.js")];
+    }, 15_000);
+    afterAll(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+  }
   let cleanupFns: Array<() => void | Promise<void>> = [];
 
   afterEach(async () => {
@@ -227,7 +259,6 @@ export function useVoiceTui() {
   });
 
   async function launchVoiceTui(route: "local" | "ssh") {
-    const repoRoot = resolve(import.meta.dir, "../../..");
     // Keep the fixture socket below sockaddr_un's limit, including the worktree
     // namespace. Longer macOS tmpdir paths otherwise trigger production hashing.
     const tempRoot = mkdtempSync("/tmp/exo-voice-e2e-");
@@ -258,7 +289,7 @@ socket.on("close", () => process.exit(0));
       chmodSync(fakeSsh, 0o755);
     }
 
-    const proc = Bun.spawn(["bun", "--preload", "./tui/src/testhelpers/voice-clock.ts", "tui/src/main.ts", ...(route === "ssh" ? ["--ssh", "fixture"] : [])], {
+    const proc = Bun.spawn([...command, ...(route === "ssh" ? ["--ssh", "fixture"] : [])], {
       cwd: repoRoot,
       env: {
         ...process.env,
@@ -279,12 +310,13 @@ socket.on("close", () => process.exit(0));
       proc.kill("SIGTERM");
       await Promise.race([proc.exited.catch(() => {}), delay(500)]);
       proc.kill("SIGKILL");
+      await proc.exited.catch(() => {});
     });
     const screen = new TerminalScreen();
     const stdoutText = await readStream(proc.stdout, chunk => screen.feed(chunk));
     const stderrText = await readStream(proc.stderr);
 
-    // Starting a TUI from source is the slow part of these tests under load.
+    // Starting the TUI is the slow part of these tests under load.
     await waitFor(() => fakeDaemon.commands.some(command => command.type === "client_capabilities"), 8_000);
     // Keys sent before the UI is up on its route (the SSH progress view, the
     // route-switch reset) don't reach the prompt.

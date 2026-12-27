@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { isTranscribeAudioCommand, isUserMessageDispatchCommand, toolsAvailableEvent, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
-const launch = useVoiceTui();
+const launch = useVoiceTui({ bundle: true });
 const convId = "original";
 const selection = { provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false } as const;
 
