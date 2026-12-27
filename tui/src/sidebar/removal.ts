@@ -1,5 +1,5 @@
 import type { SidebarItemRef } from "../messages";
-import { descendantFolderIds } from "./folders";
+import { selectedFolderSubtrees } from "./folders";
 import { sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import type { SidebarState } from "./state";
@@ -21,15 +21,6 @@ function displayRowPinned(sidebar: SidebarState, row: DisplayRow): boolean | nul
     return sidebar.folders[row.folderIdx]?.pinned ?? null;
   }
   return null;
-}
-
-/** Folders whose rows leave the view with the removed items, nested ones included. */
-function removedFolderIds(sidebar: SidebarState, items: SidebarItemRef[]): Set<string> {
-  const ids = new Set<string>();
-  for (const item of items) {
-    if (item.type === "folder") for (const id of descendantFolderIds(sidebar, item.id)) ids.add(id);
-  }
-  return ids;
 }
 
 function leavesWithRemovedFolder(sidebar: SidebarState, row: DisplayRow, folderIds: Set<string>): boolean {
@@ -65,7 +56,7 @@ export function focusTargetAfterRemovingSidebarItems(
     && (!tree || displayRowContainer(sidebar, row) === container);
 
   // A removed folder takes the rows listed inside it (tree view, search) along.
-  const goneFolders = removedFolderIds(sidebar, items);
+  const goneFolders = selectedFolderSubtrees(sidebar, items);
   let below: SidebarSelectableItem | null = null;
   for (let i = index + 1; i < rows.length; i++) {
     const row = rows[i];

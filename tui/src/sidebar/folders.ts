@@ -1,6 +1,6 @@
 /** Folder/path helpers for the conversations sidebar. */
 
-import { folderById } from "./state";
+import { conversationById, folderById } from "./state";
 import { touchSidebar } from "./version";
 import type { ConversationSummary, FolderSummary, SidebarItemRef } from "../messages";
 import type { CompletionItem } from "../commands";
@@ -37,18 +37,32 @@ export function folderPath(state: SidebarFolderViewState, folderId: string | nul
   return names.join("/");
 }
 
-export function descendantFolderIds(state: SidebarFolderViewState, folderId: string): Set<string> {
-  const ids = new Set<string>([folderId]);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const folder of state.folders) {
-      if (folder.parentId && ids.has(folder.parentId) && !ids.has(folder.id)) {
-        ids.add(folder.id);
-        changed = true;
-      }
-    }
+function addDescendants(state: SidebarFolderViewState, ids: Set<string>): void {
+  const children = new Map<string, string[]>();
+  for (const { id, parentId } of state.folders) {
+    if (!parentId) continue;
+    const siblings = children.get(parentId);
+    if (siblings) siblings.push(id);
+    else children.set(parentId, [id]);
   }
+  // Set iteration visits newly added children once, even with a cycle.
+  for (const id of ids) {
+    const nested = children.get(id);
+    if (nested) for (const child of nested) ids.add(child);
+  }
+}
+
+export function descendantFolderIds(state: SidebarFolderViewState, folderId: string): Set<string> {
+  const ids = new Set([folderId]);
+  addDescendants(state, ids);
+  return ids;
+}
+
+/** Folders that move or leave the view together, including nested ones. */
+export function selectedFolderSubtrees(state: SidebarFolderViewState, items: SidebarItemRef[]): Set<string> {
+  const ids = new Set<string>();
+  for (const item of items) if (item.type === "folder") ids.add(item.id);
+  if (ids.size) addDescendants(state, ids);
   return ids;
 }
 
@@ -91,18 +105,18 @@ export function normalizeMoveDestinationInput(input: string): string {
   return trimmed.length > 1 ? trimmed.replace(/\/$/, "") : trimmed;
 }
 
-function movePromptItemParent(state: SidebarFolderViewState, item: SidebarItemRef): string | null | undefined {
-  if (item.type === "conversation") return state.conversations.find(c => c.id === item.id)?.folderId ?? null;
-  return state.folders.find(f => f.id === item.id)?.parentId ?? null;
-}
-
-function movePromptCanTargetFolder(state: SidebarFolderViewState, folderId: string, items: SidebarItemRef[]): boolean {
-  if (items.length > 0 && items.every(item => movePromptItemParent(state, item) === folderId)) return false;
-  for (const item of items) {
-    if (item.type !== "folder") continue;
-    if (item.id === folderId || descendantFolderIds(state, item.id).has(folderId)) return false;
+/** Resolve the selection once per edit, before considering destinations. */
+function excludedMoveFolders(ctx: MovePromptContext): Set<string> {
+  const excluded = selectedFolderSubtrees(ctx, ctx.items);
+  let commonParent: string | undefined;
+  for (const item of ctx.items) {
+    const parent = item.type === "folder" ? folderById(ctx, item.id)?.parentId : conversationById(ctx, item.id)?.folderId;
+    if (!parent || (commonParent && parent !== commonParent)) return excluded;
+    commonParent = parent;
   }
-  return true;
+  // Moving to the common parent is a no-op. Its other children remain valid.
+  if (commonParent) excluded.add(commonParent);
+  return excluded;
 }
 
 function currentFolderDescendantDepth(state: SidebarFolderViewState, folderId: string): number | null {
@@ -130,8 +144,9 @@ export function movePromptMatches(ctx: MovePromptContext): CompletionItem[] {
     ...(ctx.currentFolderId ? [{ name: "..", desc: "parent folder" }] : []),
   ].filter(item => matchesPrefix(item.name));
 
+  const excluded = excludedMoveFolders(ctx);
   const folders = ctx.folders
-    .filter(folder => movePromptCanTargetFolder(ctx, folder.id, ctx.items))
+    .filter(folder => !excluded.has(folder.id))
     .map(folder => {
       const path = folderPath(ctx, folder.id);
       return { folder, path, name: path || folder.name, localDepth: currentFolderDescendantDepth(ctx, folder.id) };
