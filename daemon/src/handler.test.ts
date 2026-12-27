@@ -1343,6 +1343,37 @@ describe("handler daemon-owned queue", () => {
     removeQueuedMessageById("idle-dispatch");
   });
 
+  test("a suspended turn waits for an earlier message being retimed to wake it", async () => {
+    const id = mkId("retiming-suspended");
+    create(id, "openai", "gpt-6.3-astra");
+    const handle = createHandler({ sendTo() {}, broadcast() {}, sendToSubscribers() {} } as never);
+    const queue = await import("./message-queue");
+    const gate = Promise.withResolvers<void>();
+    const saving = spyOn(await import("./persistence"), "saveQueuedMessages");
+    const prompts = () => orchestrateSendMessage.mock.calls.filter(call => call[3] === id).map(call => call[4]);
+    try {
+      expect(deferChronoSleep({
+        conversationId: id, toolCallId: "retiming", startedAt: Date.now(), durationMs: 3_600_000,
+      }).error).toBeUndefined();
+      const first = await pushQueuedMessage(id, "first", "message-end");
+      await pushQueuedMessage(id, "second", "next-turn");
+      saving.mockImplementationOnce(() => gate.promise);
+      expect(queue.updateQueuedMessage(first.id, "edited", "next-turn")).toBe(true);
+      await queuePumps();
+      expect(prompts()).toEqual([]);
+      gate.resolve();
+      await queue.queuedMessageEdit(first.id);
+      await queueSettles(() => prompts().length === 2);
+      expect(prompts()).toEqual(["edited", "second"]);
+    } finally {
+      gate.resolve();
+      saving.mockRestore();
+      chronoInternalsForTest.reset();
+      queue.clearQueuedMessages(id);
+      await handle.stop();
+    }
+  });
+
   test.each(["sleep", "wait"] as const)("a person's message-end input waits out a suspended chrono %s; automated input behind it wakes it", async (operation) => {
     const id = mkId(`queue-suspended-${operation}`);
     create(id, "openai", "gpt-6.3-astra");

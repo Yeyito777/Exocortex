@@ -406,8 +406,7 @@ export function getQueuedMessages(convId: string, { forDelivery = false, forDisp
       else if (edit) {
         // A refused pullback or a retimed edit can leave this prompt
         // first at the next tool boundary. Explicit steers still interrupt.
-        if (edit.after ? !waitsForTurnEnd(entry) || !waitsForTurnEnd(edit.after)
-          : !edit.transferring && !waitsForTurnEnd(entry)) waitingForEdit = true;
+        if ((edit.after || !edit.transferring) && !waitsForTurnEnd(entry)) waitingForEdit = true;
         continue;
       }
       // Keep offers already on the wire visible to avoid withdrawing them.
@@ -422,9 +421,12 @@ export function getQueuedMessages(convId: string, { forDelivery = false, forDisp
   return result;
 }
 
-/** A suspended sleep is part of the current response. */
-export function waitsForTurnEnd(entry: Pick<QueuedMessage, "timing">): boolean {
-  return entry.timing === "message-end";
+/** A suspended sleep is part of the current response. Its handoff and
+ * the idle pump may skip a prompt only if it still waits after an edit. */
+export function waitsForTurnEnd(entry: Pick<QueuedMessage, "id" | "timing">): boolean {
+  if (entry.timing !== "message-end") return false;
+  const edit = editing.get(entry.id);
+  return !edit?.after || edit.swap === true || edit.after.timing === "message-end";
 }
 
 /** Any pending input for this turn can be taken at its next tool boundary. */
