@@ -115,6 +115,77 @@ describe("provider proxy link + remote endpoint", () => {
     } finally { write.mockRestore(); }
   });
 
+  test("aborting work queued behind an SSH write never starts it on the remote", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_open", "provider_proxy_exec"] });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const remote = ssh.spawned[0]!;
+    remote.process.stdin.cork();
+    const blocker = link.status("openai");
+    const abort = new AbortController();
+    const request = { provider: "openai" as const, target: "/test", headers: {} };
+    const http = link.openHttp({ ...request, method: "POST" }, abort.signal);
+    const ws = link.openWebSocket(request, { onClose() {}, onMessage() {} }, abort.signal);
+    const exec = link.exec({ command: "true", timeoutMs: 5_000 }, abort.signal);
+    const settled = Promise.allSettled([http, ws, exec]);
+    abort.abort();
+    remote.process.stdin.uncork();
+    await blocker;
+    await link.status("openai"); // drains everything queued ahead of it
+    expect(await settled).toMatchObject([
+      { status: "rejected", reason: { name: "AbortError" } },
+      { status: "rejected", reason: { name: "AbortError" } },
+      { status: "fulfilled", value: { failure: expect.stringContaining("Interrupted") } },
+    ]);
+    expect(remote.commands.map(c => c.type)).toEqual(["provider_proxy_hello", "provider_proxy_status", "provider_proxy_status"]);
+    expect(link.hasActiveWork).toBe(false);
+  });
+
+  test("a timed-out queued reset cannot spend a reset when the SSH writer unblocks", async () => {
+    let spent = 0;
+    const ssh = fakeSsh({ deps: { auth: stubAuth({ async consumeReset() {
+      spent++;
+      return { outcome: "reset", windowsReset: 1 };
+    } }) } });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const writer = ssh.spawned[0]!.process.stdin;
+    writer.cork();
+    const blocker = link.status("openai");
+    jest.useFakeTimers();
+    try {
+      const reset = link.consumeReset("openai");
+      jest.advanceTimersByTime(60_000);
+      await expect(reset).rejects.toThrow("did not answer");
+    } finally {
+      jest.useRealTimers();
+      writer.uncork();
+    }
+    await blocker;
+    await link.status("openai");
+    expect(spent).toBe(0);
+  });
+
+  test("aborting a partially written frame leaves framing intact and sends a cancel", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_open"] });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    // Wait for the hello write callback, so the first slice is already in SSH.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const remote = ssh.spawned[0]!;
+    remote.process.stdin.cork();
+    const abort = new AbortController();
+    const request = link.openHttp({
+      provider: "openai", method: "POST", target: "/test", headers: {}, body: new Uint8Array(300_000),
+    }, abort.signal);
+    abort.abort();
+    remote.process.stdin.uncork();
+    await expect(request).rejects.toMatchObject({ name: "AbortError" });
+    await link.status("openai");
+    expect(remote.commands.map(c => c.type)).toEqual(["provider_proxy_hello", "provider_proxy_open", "provider_proxy_cancel", "provider_proxy_status"]);
+    expect(remote.commands[2]?.streamId).toBe(remote.commands[1]?.streamId);
+  });
+
   test("tells failures that may clear up from ones that will not", async () => {
     const failing = (stderr: string, code = 255) => () => {
       const emitter = new EventEmitter();

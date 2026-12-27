@@ -206,7 +206,7 @@ export class ProviderProxyLink {
   private readonly stall: NonNullable<ProviderProxyLinkOptions["stall"]>;
 
   // Per connection: what is still to be written, and how much has moved.
-  private outbox: Buffer[] = [];
+  private outbox: Array<{ bytes: Buffer; unsentId?: string }> = [];
   private writing = false;
   private bytesSent = 0;
   private bytesReceived = 0;
@@ -828,6 +828,7 @@ export class ProviderProxyLink {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.requests.delete(command.reqId);
+        this.withdrawUnsent(command.reqId);
         reject(new Error(`${this.alias} did not answer within ${REQUEST_TIMEOUT_MS / 1000}s.`));
       }, REQUEST_TIMEOUT_MS);
       this.requests.set(command.reqId, (event) => {
@@ -844,10 +845,23 @@ export class ProviderProxyLink {
     return this.state === "connected" && this.process !== null;
   }
 
+  /** Don't start work after it was cancelled or timed out waiting for SSH. */
+  private withdrawUnsent(id: string): boolean {
+    const index = this.outbox.findIndex(frame => frame.unsentId === id);
+    if (index < 0) return false;
+    this.outbox.splice(index, 1);
+    return true;
+  }
+
   private send(command: ProviderProxyLinkCommand): void {
     if (!this.process) throw this.unavailable();
+    if (command.type === "provider_proxy_cancel" && this.withdrawUnsent(command.streamId)) return;
+    if (command.type === "provider_proxy_exec_cancel" && this.withdrawUnsent(command.execId)) return;
+    const unsentId = command.type === "provider_proxy_open" ? command.streamId
+      : command.type === "provider_proxy_exec" ? command.execId
+      : "reqId" in command ? command.reqId : undefined;
     if (!this.writing && this.outbox.length === 0) this.backlog = this.mark();
-    this.outbox.push(Buffer.from(`${JSON.stringify(command)}\n`));
+    this.outbox.push({ bytes: Buffer.from(`${JSON.stringify(command)}\n`), unsentId });
     this.pump(this.generation);
   }
 
@@ -855,14 +869,16 @@ export class ProviderProxyLink {
   private pump(generation: number): void {
     const process = this.process;
     if (this.writing || !process || generation !== this.generation) return;
-    const head = this.outbox[0];
+    const head = this.outbox[0]?.bytes;
     if (!head) {
       this.backlog = null;
       return;
     }
     const slice = head.length > WRITE_SLICE_BYTES ? head.subarray(0, WRITE_SLICE_BYTES) : head;
     if (slice === head) this.outbox.shift();
-    else this.outbox[0] = head.subarray(WRITE_SLICE_BYTES);
+    // Once even one slice has gone to SSH the line must finish, followed
+    // by a remote cancel if necessary. Its tail is no longer withdrawable.
+    else this.outbox[0] = { bytes: head.subarray(WRITE_SLICE_BYTES) };
     this.writing = true;
     try {
       process.stdin.write(slice, (error) => {
