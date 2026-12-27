@@ -372,6 +372,31 @@ export function outstandingToolCallIds(...parts: (readonly Block[])[]): string[]
   return [...running];
 }
 
+export interface ToolCallState {
+  open: Map<string, ToolCallBlock>;
+  failed: Set<ToolCallBlock>;
+}
+
+/**
+ * Match each result to its call in transcript order. A provider can reuse a
+ * call id in a later round, so failures belong to individual blocks. Pass the
+ * returned state on to the next fragment when a notice splits a round.
+ */
+export function trackToolCalls(
+  blocks: readonly Block[],
+  calls: ToolCallState = { open: new Map(), failed: new Set() },
+): ToolCallState {
+  for (const block of blocks) {
+    if (block.type === "tool_call") calls.open.set(block.toolCallId, block);
+    else if (block.type === "tool_result") {
+      const call = calls.open.get(block.toolCallId);
+      if (call && block.isError) calls.failed.add(call);
+      calls.open.delete(block.toolCallId);
+    }
+  }
+  return calls;
+}
+
 // ── Message metadata ────────────────────────────────────────────────
 
 /** Machine-readable identity and fallback text for persisted compaction dividers. */
