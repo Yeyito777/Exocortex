@@ -11,6 +11,7 @@ import {
   clearActiveGoalRestartMarker,
   clearInterruptedStreamIds,
   clearLiveTurns,
+  liveTurnsPath,
   consumeActiveGoalRestartMarker,
   normalizeConvIds,
   PREPARE_RESTART_MAX_SETTLE_MS,
@@ -626,6 +627,9 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   }
 
   journalReplayHandoffs(replays);
+  // The old marker is gone. Publish this one batch before opening the
+  // startup gate, even if the daemon dies before the next disk-queue tick.
+  if (replays.length) flushDiskSync(liveTurnsPath());
   if (scheduled.length > 0) {
     log("info", `restart-recovery: scheduled ${scheduled.length} interrupted conversation replay(s): ${scheduled.join(", ")}`);
   }

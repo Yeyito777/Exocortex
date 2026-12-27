@@ -13,7 +13,7 @@ import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-li
 import * as orchestrator from "./orchestrator";
 import * as claude from "./providers/anthropic/session";
 import * as fs from "fs";
-import { readInterruptedTurns, takeLiveTurnsLeftByUncleanExit, writeInterruptedTurns } from "./restart-markers";
+import { liveTurnsPath, readInterruptedTurns, takeLiveTurnsLeftByUncleanExit, writeInterruptedTurns } from "./restart-markers";
 import { setRestartRecoverableJobsListener } from "./streaming";
 import {
   clearInterruptedStreamIds, journalLiveTurns, prepareCatchableShutdownForReplay, readInterruptedStreamIds, recoverInterruptedStreams,
@@ -282,6 +282,9 @@ test("a crash while replay is loading preserves the original turn but not cancel
     writeInterruptedTurns(new Map([[cold, { turnId: "accepted" }], [stopped, { turnId: "cancelled" }]]));
     setRestartRecoverableJobsListener(journalLiveTurns);
     expect(recoverInterruptedStreams(server)).toEqual([cold, stopped]);
+    // A second SIGKILL can land before disk-queue runs a single microtask.
+    // Read the actual journal: takeLiveTurnsLeftByUncleanExit flushes it first.
+    expect(JSON.parse(fs.readFileSync(liveTurnsPath(), "utf-8")).convIds).toEqual([cold, stopped]);
     // Both replays are still awaiting getAsync. Stop one, reserve a new
     // send, and let another chat replace the live journal with its own start.
     convStore.clearStreamHandoff(stopped);
