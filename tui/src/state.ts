@@ -75,7 +75,7 @@ export interface QueuedMessage {
   images?: ImageAttachment[];
   /** The chat id of the message his replies to (QueuedMessageInfo.replyTo). */
   replyTo?: string;
-  /** Preserve the quote until the daemon accepts or refuses the optimistic send. */
+  /** Local excerpt for a reply whose target has scrolled out of loaded history. */
   replyQuote?: import("./messages").MessageQuote;
   /**
    * The daemon owns both stream-relative delivery and the global-idle `/queue`

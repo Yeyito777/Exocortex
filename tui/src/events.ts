@@ -7,7 +7,7 @@
  */
 
 import { editConversation } from "./sidebar/version";
-import type { RenderState } from "./state";
+import type { QueuedMessage, RenderState } from "./state";
 import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, pushSystemMessage, releaseLocalStop } from "./state";
 import { handleInstructionsEvent } from "./instructions/controller";
 import { buildTokenStatsViewMessage } from "./commands/tokens";
@@ -391,13 +391,22 @@ export function handleEvent(
           // yet the unqueue settlement, so keep its optimistic removal tombstone.
           if (!canonicalIds.has(id)) state.pendingQueueRemovalIds.delete(id);
         }
-        const pendingLocal = state.queuedMessages.filter(message =>
-          !message.id || (message.optimistic && !canonicalIds.has(message.id) && !settledIds.has(message.id)),
-        );
+        // The server stores only a reply id. Keep the picked excerpt
+        // for as long as this same queue entry still targets that id.
+        const quoted = new Map<string, QueuedMessage>();
+        const pendingLocal = state.queuedMessages.filter(message => {
+          if (message.id && message.replyQuote) quoted.set(message.id, message);
+          return !message.id || (message.optimistic && !canonicalIds.has(message.id) && !settledIds.has(message.id));
+        });
         state.queuedMessages = [
           ...event.messages
             .filter(message => !state.pendingQueueRemovalIds.has(message.id))
-            .map(message => ({ ...message })),
+            .map(message => {
+              const prior = message.replyTo ? quoted.get(message.id) : undefined;
+              return prior && prior.convId === message.convId && prior.replyQuote?.id === message.replyTo
+                ? { ...message, replyQuote: prior.replyQuote }
+                : { ...message };
+            }),
           ...pendingLocal,
         ];
         noteImmediateQueuedDeliveries(state);

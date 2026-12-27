@@ -13,6 +13,7 @@ import { loadAllMessagesPreference, saveAllMessagesPreference, saveTurnWorkPrefe
 import { PRESENCE_INPUT_REFRESH_MS, PresenceTracker, daemonTakesPresence } from "./presence";
 import type { ClientPresenceCommand } from "./protocol";
 import { olderHistoryDue } from "./historypagination";
+import { handleEvent, type DaemonActions } from "./events";
 import { confirmQueueMessage, openQueuePrompt, settleRejectedQueueRequest } from "./queue";
 import { queueRequestId, turnRequestId } from "./request-ids";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend, trackDirectSend } from "./sendecho";
@@ -1279,6 +1280,31 @@ describe("sending while a turn runs", () => {
     state.pendingAI = createPendingAI(Date.now() - 3_000, MODEL);
     return state;
   }
+
+  test.each(["chat", "messages", "work"])("a scheduled reply keeps the picked excerpt across a queue snapshot in %s", view => {
+    const state = chatState();
+    state.showTurnWork = view === "messages";
+    state.showToolOutput = view === "work";
+    const quote = { id: "asked", author: "agent" as const, excerpt: "which photo?", at: 5 };
+    const entry = { id: "queued", convId: state.convId!, createdAt: 9, text: "this one", timing: "message-end" as const,
+      source: "global-idle" as const, replyTo: quote.id };
+    state.queuedMessages = [{ ...entry, optimistic: true, replyQuote: quote }];
+    const show = () => {
+      const lines = rows(state);
+      expect(lines.some(row => row.includes("▎ which photo?"))).toBe(true);
+      expect(lines.some(row => row.includes("this one"))).toBe(true);
+    };
+    show();
+    const snapshot = (row: typeof entry) => handleEvent({ type: "queue_updated", messages: [row] }, state, {} as DaemonActions);
+    snapshot(entry);
+    snapshot({ ...entry, text: "no, this one" });
+    show();
+    snapshot({ ...entry, replyTo: "different" });
+    expect(shows(state, "which photo?")).toBe(false);
+    expect(shows(state, "(earlier message)")).toBe(true);
+    snapshot({ ...entry, convId: "other" });
+    expect(state.queuedMessages[0].replyQuote).toBeUndefined();
+  });
 
   test("the chat shows his message as sent at once: no queue row, no timing, no automated entries", () => {
     const state = running();

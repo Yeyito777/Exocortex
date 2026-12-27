@@ -2050,6 +2050,8 @@ export function buildMessageLines(
     const background = ownerWords(qm.text, qm.automation) ? theme.userBg : theme.automatedUserBg;
     const titles = titlesFor(qm, queuedText);
     const qr = renderUserMessageCached(qm, queuedText, availableWidth, qm.images, background, bubbleSide, titles);
+    const quote = !qm.automation && !qm.command && waitingQuote(state, qm);
+    if (quote) pushLine(quoteRow(quote, availableWidth, hisQuoteRight(qr.lines)), qm, "reply_quote");
     const queuedPushedFrom = lines.length;
     for (let i = 0; i < qr.lines.length; i++) {
       const line = delivering ? qr.lines[i] : `${theme.muted}${qr.lines[i]}${theme.reset}`;

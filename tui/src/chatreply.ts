@@ -77,8 +77,11 @@ export function quoteForChatId(state: Pick<RenderState, "unconfirmedSends" | "qu
 }
 
 /** What his waiting reply quotes; the message may be on a page not loaded yet. */
-export function waitingQuote(state: RenderState, entry: { replyTo?: string }): MessageQuote | null {
-  return entry.replyTo ? quoteForChatId(state, entry.replyTo) ?? { id: entry.replyTo, author: "agent", excerpt: "", at: 0 } : null;
+export function waitingQuote(state: RenderState, entry: { replyTo?: string; replyQuote?: MessageQuote }): MessageQuote | null {
+  const id = entry.replyTo;
+  if (!id) return null;
+  return quoteForChatId(state, id)
+    ?? (entry.replyQuote?.id === id ? entry.replyQuote : { id, author: "agent", excerpt: "", at: 0 });
 }
 
 /** r in the history: reply to the chat message under the cursor. Whether r was taken. */
