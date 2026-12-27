@@ -60,7 +60,9 @@ test("conversation info returns current metadata and its own queue without openi
   markDirty(id, "messages");
   markUnread(id);
   pushQueuedMessage(other, "unrelated", "next-turn");
-  const queued = await pushQueuedMessage(id, "next", "next-turn");
+  const { subagentMaxDepth, subagentNotificationId, ...queued } =
+    await pushQueuedMessage(id, "next", "next-turn", undefined, 2, "notice");
+  expect([subagentMaxDepth, subagentNotificationId]).toEqual([2, "notice"]);
   setActiveJob(id, new AbortController(), Date.now());
   const { run, server } = harness();
   const events = await run({ type: "get_conversation_info", convId: id, reqId: "info" });
@@ -70,6 +72,8 @@ test("conversation info returns current metadata and its own queue without openi
     fastMode: "ultrafast", streaming: true, contextTokens: 234, messageCount: 3,
     queuedMessages: [queued],
   });
+  expect(events[0]).not.toHaveProperty("queuedMessages.0.subagentMaxDepth");
+  expect(events[0]).not.toHaveProperty("queuedMessages.0.subagentNotificationId");
   expect(events[0]).not.toHaveProperty("entries");
   expect(events[0]).not.toHaveProperty("pendingAI");
   expect(server.subscribe).not.toHaveBeenCalled();
