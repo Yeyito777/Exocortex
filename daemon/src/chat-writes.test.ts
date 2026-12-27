@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LoadedChats, type ChatWrite, type PreparedChatWrite } from "./chat-writes";
-import { createConversation, type Conversation, type StoredMessage } from "./messages";
+import { archiveHashesAreCurrent, archiveWindow } from "./conversation-window";
+import { createConversation, createStoredUserContextCheckpoint, type Conversation, type StoredMessage } from "./messages";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
 
 const cleanup: Array<() => void> = [];
@@ -123,4 +124,50 @@ test("only the attribution that changed is written", () => {
   conv.messages[1]!.contextTokens = { total: 5 } as unknown as StoredMessage["contextTokens"];
   const { write } = loaded.tokens(conv);
   expect(write).toMatchObject({ kind: "tokens", tokens: [{ sequence: 1, json: '{"total":5}', has: true }] });
+});
+
+test("a whole chat sent from a worker binds its verified hashes on adoption", () => {
+  const store = open("transfer");
+  const conv = createConversation("chat", "openai", "gpt-5.6-sol");
+  conv.messages.push(user("first"), ...round(1));
+  store.save(conv);
+  const direct = store.loadRuntimeWindow(conv.id, "h")!.result;
+  expect(archiveHashesAreCurrent(direct.conversation.messages)).toBe(true);
+  const worker = new SqliteConversationStore({ path: store.path, readonly: true, transferRuntimeReads: true });
+  try {
+    const read = worker.loadRuntimeWindow(conv.id, "h")!.result;
+    expect(archiveWindow(read.conversation.messages)).toBeNull();
+    expect(read).toEqual(direct);
+    const arrived = structuredClone(read);
+    expect(store.adoptLoadedConversation(arrived)).toBe(true);
+    const messages = arrived.conversation.messages;
+    expect(archiveHashesAreCurrent(messages)).toBe(true);
+    expect(Object.isFrozen(messages[1]!.content)).toBe(true);
+    expect(Object.isFrozen(messages[1]!.content[0])).toBe(true);
+    messages[0]!.content = "changed";
+    expect(archiveHashesAreCurrent(messages)).toBe(false);
+  } finally { worker.close(); }
+});
+
+test("message snapshots distinguish absent fields and notice in-place checkpoint edits", () => {
+  const loaded = new LoadedChats(), conv = createConversation("chat", "openai", "gpt-5.6-sol");
+  const message = user("second");
+  conv.messages.push(user("first"), message);
+  let generation = 0;
+  const record = () => loaded.wrote(conv, loaded.save(conv), ++generation);
+  record();
+  for (const key of ["providerData", "contextTokens", "contextCheckpoint"] as const) {
+    expect(loaded.save(conv).write).toMatchObject({ from: null });
+    Object.assign(message, { [key]: undefined });
+    expect(loaded.save(conv).write).toMatchObject({ from: 1 });
+    record();
+    expect(loaded.save(conv).write).toMatchObject({ from: null });
+    delete message[key];
+    expect(loaded.save(conv).write).toMatchObject({ from: 1 });
+    record();
+  }
+  message.contextCheckpoint = createStoredUserContextCheckpoint(conv)!;
+  record();
+  message.contextCheckpoint.contextTokens = 42;
+  expect(loaded.save(conv).write).toMatchObject({ from: 1 });
 });

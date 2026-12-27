@@ -43,6 +43,8 @@ test("worker keeps a checkpoint and actual tail, never a huge single-user group"
   expect(storedMessageCount(loaded.messages)).toBe(conv.messages.length);
   expect(JSON.stringify(loaded).length).toBeLessThan(15_000);
   expect(isValidActiveContextCached(loaded.activeContext!, loaded.messages)).toBe(true);
+  expect(Object.isFrozen(loaded.activeContext!.messages)).toBe(true);
+  expect(Object.isFrozen(loaded.activeContext!.messages[0])).toBe(true);
   expect(buildConversationApiContext(loaded)).toEqual(buildConversationApiContext(conv));
   expect(currentReplayHistoryPrefix(loaded.messages)).toEqual(checkpointPrefix(conv));
   expect(createStoredUserContextCheckpoint(loaded)).toMatchObject({

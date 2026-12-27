@@ -152,6 +152,8 @@ export interface SqliteConversationStoreOptions {
   inMemory?: boolean;
   /** Have the system read a chat's rows ahead of a load, or a page's (chat-read-ahead.ts). */
   readAhead?: boolean | { file: number };
+  /** The loader sends runtime reads to another thread for adoption. */
+  transferRuntimeReads?: boolean;
   /** Test-only schema checkpoint builder. Production always migrates to the latest version. */
   targetSchemaVersion?: number;
   /** Test-only crash/fault boundary hook; throwing rolls back the active transaction. */
@@ -495,6 +497,7 @@ export class SqliteConversationStore implements ConversationRepository {
   private writtenBefore: Map<string, WrittenChat | undefined> | null = null;
   private closed = false;
   private readonly readOnly: boolean;
+  private readonly transferRuntimeReads: boolean;
   private readonly faultInjection?: (point: string) => void;
   private verifiedRuntimeSchema: number | null = null;
   private readonly openFileIdentity: string;
@@ -504,6 +507,7 @@ export class SqliteConversationStore implements ConversationRepository {
   constructor(options: SqliteConversationStoreOptions = {}) {
     this.path = options.inMemory ? ":memory:" : resolve(options.path ?? sqliteConversationStorePath());
     this.readOnly = options.readonly ?? false;
+    this.transferRuntimeReads = options.transferRuntimeReads ?? false;
     this.faultInjection = options.faultInjection;
     if (!this.readOnly && !options.inMemory) mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     this.db = new Database(this.path, { create: !options.readonly, readonly: options.readonly ?? false });
@@ -2308,7 +2312,10 @@ export class SqliteConversationStore implements ConversationRepository {
         `).get(id, prefixSequence)!.bytes,
       };
       const boundaries = [...hashes];
-      adoptArchiveWindow(messages, window, boundaries);
+      // Validating a checkpoint needs a bound proof here. Otherwise the
+      // load worker can send the hashes directly: adoption binds them to
+      // the foreground objects, which are all copies.
+      if (active || !this.transferRuntimeReads) adoptArchiveWindow(messages, window, boundaries);
       const valid = active == null || isValidActiveContextCached(active, messages);
       if (active && !valid && !normalize && !full) {
         // Raw fragments are trusted only after the checkpoint hashes validate.

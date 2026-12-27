@@ -76,18 +76,19 @@ export interface PreparedChatWrite {
   after(): Omit<LoadedConversationState, "generation" | "readRevision" | "row">;
 }
 
+// Keep presence separate from value: an own property can be undefined.
+// A loaded chat holds one snapshot per message, often tens of thousands.
+const PROVIDER_DATA = 1, CONTEXT_TOKENS = 2, CONTEXT_CHECKPOINT = 4;
+
 export interface LoadedMessageSnapshot {
   ref: StoredMessage;
   role: StoredMessage["role"];
   contentRef: unknown;
-  contentString: string | null;
   metadataRef: StoredMessage["metadata"];
   providerDataRef: unknown;
-  hasProviderData: boolean;
   contextTokensRef: StoredMessage["contextTokens"];
-  hasContextTokens: boolean;
   checkpointJson: string | null;
-  hasCheckpoint: boolean;
+  present: number;
 }
 
 export interface LoadedConversationState {
@@ -113,14 +114,13 @@ export function messageSnapshot(message: StoredMessage): LoadedMessageSnapshot {
     ref: message,
     role: message.role,
     contentRef: message.content,
-    contentString: typeof message.content === "string" ? message.content : null,
     metadataRef: message.metadata,
     providerDataRef: message.providerData,
-    hasProviderData: Object.hasOwn(message, "providerData"),
     contextTokensRef: message.contextTokens,
-    hasContextTokens: Object.hasOwn(message, "contextTokens"),
     checkpointJson: optionalJson(message.contextCheckpoint),
-    hasCheckpoint: Object.hasOwn(message, "contextCheckpoint"),
+    present: (Object.hasOwn(message, "providerData") ? PROVIDER_DATA : 0)
+      | (Object.hasOwn(message, "contextTokens") ? CONTEXT_TOKENS : 0)
+      | (Object.hasOwn(message, "contextCheckpoint") ? CONTEXT_CHECKPOINT : 0),
   };
 }
 
@@ -154,15 +154,14 @@ const differs = (stored: object | null | undefined, now: object | null | undefin
 function messageChangedExceptContextAttribution(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
   if (snapshot.ref !== message || snapshot.role !== message.role) return true;
   if (snapshot.contentRef !== message.content) return true;
-  if (typeof message.content === "string" && snapshot.contentString !== message.content) return true;
-  if (snapshot.providerDataRef !== message.providerData || snapshot.hasProviderData !== Object.hasOwn(message, "providerData")) return true;
+  if (snapshot.providerDataRef !== message.providerData || !!(snapshot.present & PROVIDER_DATA) !== Object.hasOwn(message, "providerData")) return true;
   if (differs(snapshot.metadataRef, message.metadata)) return true;
-  return snapshot.hasCheckpoint !== Object.hasOwn(message, "contextCheckpoint")
+  return !!(snapshot.present & CONTEXT_CHECKPOINT) !== Object.hasOwn(message, "contextCheckpoint")
     || snapshot.checkpointJson !== optionalJson(message.contextCheckpoint);
 }
 
 function messageContextAttributionChanged(snapshot: LoadedMessageSnapshot, message: StoredMessage): boolean {
-  return snapshot.hasContextTokens !== Object.hasOwn(message, "contextTokens")
+  return !!(snapshot.present & CONTEXT_TOKENS) !== Object.hasOwn(message, "contextTokens")
     || differs(snapshot.contextTokensRef, message.contextTokens);
 }
 
