@@ -11,6 +11,7 @@ import {
   renderDisplayMath,
   renderInlineMath,
   renderInlineMathChunks,
+  renderInlineMathLines,
   takeDisplayMathBlock,
 } from "./math";
 import { setCombiningMarksSupported } from "./mathlayout";
@@ -333,6 +334,17 @@ c &= d
     expect(performance.now() - started).toBeLessThan(2000);
   });
 
+  test("long indentation and trailing padding still distinguish standalone displays from prose", () => {
+    const pad = " \t".repeat(12_000);
+    expect(findMathFragments(pad + "before $$x\n\ny$$")).toEqual([]);
+    expect(findMathFragments("$$x\n\ny$$" + pad + "after")).toEqual([]);
+    const quote = pad + "> > ";
+    expect(findMathFragments(quote + "$$x\n\ny$$" + pad + "." + pad).map(fragment => fragment.tex)).toEqual(["x\n\ny"]);
+    const result = extractDisplayMath("A \\[a\\]" + pad + "sentence\nB \\[b\\]" + pad + "!" + pad);
+    expect(result?.blocks.map(block => block.trailing)).toEqual(["", "!"]);
+    expect(result?.text).toContain("\nsentence\nB\n");
+  });
+
   test("moves display fragments onto their own placeholder lines", () => {
     const extracted = extractDisplayMath("Therefore \\[ b = 8.4 \\] so.\n\nThe answer is $$x=1$$.");
     expect(extracted?.text.replace(/\uE0F0(\d+)\uE0F1/g, "<$1>")).toBe("Therefore\n<0>\nso.\n\nThe answer is\n<1>");
@@ -344,6 +356,17 @@ c &= d
 });
 
 describe("inline math in prose", () => {
+  test("prices and shell arguments between formulas stay on their own lines and in the copy", () => {
+    const line = "export X=$1 $2 $3; ".repeat(500);
+    const rows = renderInlineMathLines([
+      line + "\\$5 for $x$ and \\$6", "open $x", "y$ plus \\$7 and \\(a" + " ".repeat(20_000) + "\t", "  b\\), \\$8",
+    ]);
+    expect(rows.sources).toEqual([line + "$5 for $x$ and $6", null, "y$ plus $7 and \\(a b\\), $8"]);
+    expect(rows.lines[1]).toBe("open $x");
+    const padded = "\\(x" + " ".repeat(20_000) + "y\\)";
+    expect(renderInlineMathLines([padded]).sources).toEqual([padded]);
+  });
+
   test("renders slash and dollar delimiters and unescapes \\$", () => {
     expect(renderInlineMath(String.raw`Use \(P\land Q\), then $x^2 + y_1$; fee \$5.`))
       .toBe("Use P ∧ Q, then x² + y₁; fee $5.");

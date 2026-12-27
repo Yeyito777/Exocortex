@@ -79,6 +79,9 @@ interface MathScan {
 }
 
 const QUOTE_PREFIX = /^[ \t]*(?:>[ \t]?)+/;
+// Only check a second run of padding when a punctuation mark separates
+// it from the first. Splitting one long run every way is quadratic.
+const DISPLAY_TRAILING = /^[ \t]*(?:[.,;:!?][ \t]*)?$/;
 
 function isEscaped(input: string, index: number): boolean {
   let backslashes = 0;
@@ -193,12 +196,12 @@ class Scanner {
 
   isStandaloneOpener(start: number): boolean {
     const lineStart = this.text.lastIndexOf("\n", start - 1) + 1;
-    return /^[ \t]*(?:>[ \t]?)*[ \t]*$/.test(this.text.slice(lineStart, start));
+    return /^[ \t]*(?:(?:>[ \t]?)+[ \t]*)?$/.test(this.text.slice(lineStart, start));
   }
 
   isStandaloneCloser(end: number): boolean {
     const lineEnd = this.text.indexOf("\n", end);
-    return /^[ \t]*[.,;:!?]?[ \t]*$/.test(this.text.slice(end, lineEnd < 0 ? this.text.length : lineEnd));
+    return DISPLAY_TRAILING.test(this.text.slice(end, lineEnd < 0 ? this.text.length : lineEnd));
   }
 }
 
@@ -303,10 +306,10 @@ function scanMath(text: string): MathScan {
         i += 2;
         continue;
       }
-      const lineEnd = text.indexOf("\n", i);
-      const limit = lineEnd < 0 ? text.length : lineEnd;
+      // Stop at the next dollar or newline. Looking up the line end
+      // separately would rescan the whole tail for each shell argument.
       let close = -1;
-      for (let j = i + 1; j < limit; j++) {
+      for (let j = i + 1; j < text.length && text[j] !== "\n"; j++) {
         if (text[j] === "$" && !isEscaped(text, j)) {
           close = j;
           break;
@@ -395,10 +398,13 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
   const rendered: string[] = [""];
   const raw: string[] = [""];
   const mathSources: string[][] = [[]];
+  // The scanner reports escapes and fragments in source order. An escape
+  // inside a fragment belongs to its TeX and is never in escapedDollars.
+  let nextEscape = 0;
   const appendText = (from: number, to: number) => {
     let cursor = from;
-    for (const escape of escapedDollars) {
-      if (escape < from || escape >= to) continue;
+    while (nextEscape < escapedDollars.length && escapedDollars[nextEscape]! < to) {
+      const escape = escapedDollars[nextEscape++]!;
       appendPlain(text.slice(cursor, escape) + "$");
       cursor = escape + 2;
     }
@@ -422,7 +428,7 @@ function renderInline(text: string, nbsp: boolean): InlineRender {
     appendText(cursor, fragment.start);
     const sources = mathSources[mathSources.length - 1];
     const placeholder = String.fromCodePoint(PLACEHOLDER_BASE + Math.min(sources.length, 0x17FF));
-    sources.push(text.slice(fragment.start, fragment.end).replace(/\s*\n\s*/g, " "));
+    sources.push(text.slice(fragment.start, fragment.end).replace(/(?<!\s)\s*\n\s*/g, " "));
     rendered[rendered.length - 1] += inlineMath(fragment.tex, nbsp);
     raw[raw.length - 1] += placeholder;
     cursor = fragment.end;
@@ -662,7 +668,7 @@ export function extractDisplayMath(text: string, keepInline: (line: string) => b
 
     const nextOnLine = fragments[index + 1] !== undefined && fragments[index + 1].start < lineEnd;
     const after = text.slice(fragment.end, lineEnd);
-    const trailing = !nextOnLine && /^[ \t]*[.,;:!?]?[ \t]*$/.test(after) ? after.trim() : "";
+    const trailing = !nextOnLine && DISPLAY_TRAILING.test(after) ? after.trim() : "";
     blocks.push({ tex: fragment.tex, source: blockSource(text.slice(fragment.start, fragment.end), prefix), prefix, trailing });
     afterFragment = nextOnLine || after.trim() !== "" && !trailing;
     cursor = afterFragment ? fragment.end : lineEnd;
