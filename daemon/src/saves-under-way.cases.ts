@@ -976,6 +976,40 @@ test.each(["saved", "refused"])("replay admission waits for a strict pullback (%
   }
 });
 
+test("a lost enqueue acknowledgement cannot resurrect a follow-up superseded by an unwind", async () => {
+  const { id } = await opened();
+  const queueId = crypto.randomUUID();
+  const enqueue = { type: "queue_message", reqId: "enqueue", convId: id, text: "original", timing: "next-turn", queueId, createdAt: ++clock };
+  // The client disconnects before the original acknowledgement. A peer
+  // rewinds this chat before the reconnect can replay that enqueue.
+  convStore.suspendQueuedMessageDelivery(id);
+  try {
+    const sender = await connect();
+    const disk = await stopDisk(path);
+    try {
+      sender.send(enqueue);
+      await until(() => !!convStore.getQueuedMessageById(queueId), "the pending enqueue");
+      sockets.at(-1)!.destroy();
+    } finally { disk.release(); }
+    await convStore.queuedMessageSettled(queueId);
+    expect(await convStore.unwindTo(id, 0)).toMatchObject({ status: "applied" });
+    expect(convStore.getQueuedMessageById(queueId)).toBeUndefined();
+    convStore.setActiveJob(id, new AbortController(), ++clock);
+    const reconnect = await connect();
+    reconnect.send(enqueue);
+    expect((await reconnect.wait(event => event.reqId === enqueue.reqId, "the old enqueue")).type).toBe("ack");
+    const next = crypto.randomUUID();
+    reconnect.send({ ...enqueue, queueId: next, reqId: "fresh" });
+    expect((await reconnect.wait(event => event.reqId === "fresh", "a fresh enqueue")).type).toBe("ack");
+    expect(convStore.getQueuedMessages(id).map(entry => entry.id)).toEqual([next]);
+    expect(persistence.loadQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.id)).toEqual([next]);
+  } finally {
+    convStore.resumeQueuedMessageDelivery(id);
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
 test.each(["in flight", "after ACK", "enqueue in flight", "enqueue after ACK"])("a reconnect cannot turn one strict withdrawal into two drafts (%s)", async mode => {
   const { id, client } = await opened();
   convStore.setActiveJob(id, new AbortController(), ++clock);

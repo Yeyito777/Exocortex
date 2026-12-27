@@ -12,7 +12,7 @@ import { CLAUDE_CODE_TRIM_NOTE } from "./conversation-trim";
 import { HistoryUnwindRefreshRequiredError, appendExternalInboxNotification, appendMessages, clearUnread, clone, conversationCacheInternalsForTest, create, createFolder, createWithInitialUserMessage, currentFolderAgents, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, flush, flushAll, get, getDisplayData, getEffectiveFolderInstructions, getEffectiveSystemInstructions, getFolderInstructions, getPendingStreamSnapshot, getQueuedMessageById, getRenderSnapshot, getStoredDisplayPage, getSummary, getToolOutputs, hasConversation, isUnread, listSidebarState, listRunningConversationIds, loadFromDisk, loadQueuedMessagesFromDisk, mark, markDirty, markUnread, unreadCount, moveConversationToFolder, moveSidebarItem, moveSidebarItemWithUpdates, moveSidebarItems, mute, muteFolder, onChunk, pin, pinFolder, pinSidebarItems, pushQueuedMessage, redoDelete, releaseHistoryUnwindLease, remove, removeMany, rename, renameFolder, setFolderInstructions, setMessageQueuePersistenceFailureForTest, setModel, setSystemInstructions, trimConversation, undoDelete, unwindTo } from "./conversations";
 import { setActiveJob, replaceCurrentStreamingBlocks, setStreamingCommittedBlockCount, setStreamingCommittedMessageCount, clearActiveJob, initStreamingState, isHistoryUnwindPending } from "./streaming";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, LEGACY_CALL_STATUS_KIND, historyPrefixHash } from "./messages";
-import { isSqliteConversationStore, load as loadPersisted } from "./persistence";
+import { isSqliteConversationStore, load as loadPersisted, loadUnwindQueueTombstones } from "./persistence";
 import { ensureConversationWorkspace } from "./workspace-service";
 
 const legacyFileTest = isSqliteConversationStore() ? test.skip : test;
@@ -1533,7 +1533,7 @@ describe("unwindTo", () => {
     expect(getQueuedMessageById(laterQueueId)).toBeDefined();
   });
 
-  test("an edit keeps queued completions, wakes and notifications, and drops only the user's own follow-ups", async () => {
+  test.each(["stored", "refused"])("an edit keeps queued completions, wakes and notifications, and drops only the user's own follow-ups (cleanup %s)", async mode => {
     const id = mkId("unwind-keeps-obligations");
     const conv = create(id, "openai", "gpt-5.6-sol", "unwind obligations");
     conv.messages.push(
@@ -1548,17 +1548,21 @@ describe("unwindTo", () => {
     const completion = `${id}-subagent`;
     const background = `${id}-background`;
     const wake = `${id}-wake`;
-    pushQueuedMessage(id, "my follow-up", "message-end", undefined, undefined, undefined, own);
-    pushQueuedMessage(id, "[notification] Subagent completed", "next-turn", undefined, null, "notification-1", completion, Date.now(),
+    await pushQueuedMessage(id, "my follow-up", "message-end", undefined, undefined, undefined, own);
+    await pushQueuedMessage(id, "[notification] Subagent completed", "next-turn", undefined, null, "notification-1", completion, Date.now(),
       { kind: "subagent_completion", sourceId: "child" });
-    pushQueuedMessage(id, "[notification] task done", "next-turn", undefined, null, undefined, background, Date.now(),
+    await pushQueuedMessage(id, "[notification] task done", "next-turn", undefined, null, undefined, background, Date.now(),
       { kind: "background_task_completion", sourceId: "task-1" });
-    pushQueuedMessage(id, "wake up", "next-turn", undefined, null, undefined, wake, Date.now(),
+    await pushQueuedMessage(id, "wake up", "next-turn", undefined, null, undefined, wake, Date.now(),
       { kind: "chrono_wake", sourceId: "schedule-1" });
 
-    expect(await unwindTo(id, 1)).not.toBeNull();
+    if (mode === "refused") setMessageQueuePersistenceFailureForTest(new Error("queue cleanup refused"));
+    try {
+      expect(await unwindTo(id, 1)).not.toBeNull();
+    } finally { setMessageQueuePersistenceFailureForTest(null); }
 
     expect(getQueuedMessageById(own)).toBeUndefined();
+    if (mode === "refused") expect(loadUnwindQueueTombstones().has(own)).toBe(true);
     expect(getQueuedMessageById(completion)?.subagentNotificationId).toBe("notification-1");
     expect(getQueuedMessageById(background)).toBeDefined();
     expect(getQueuedMessageById(wake)).toBeDefined();

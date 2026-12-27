@@ -2364,11 +2364,7 @@ async function performUnwindTo(
     contextAttributionDirty.delete(id);
     updateSummaryFromConversation(conv);
     try {
-      const removedQueueEntries = messageQueue.removeQueuedMessagesById(supersededQueueIds);
-      // A prior queue write may have failed after its in-memory entry was removed.
-      // Even when this cut sees no such entry, durably rewrite the canonical queue
-      // before acknowledging the inherited tombstone union.
-      if (removedQueueEntries === 0) messageQueue.persistQueuedMessagesSnapshot();
+      messageQueue.discardUnwoundMessages(supersededQueueIds);
       persistence.acknowledgeUnwindQueueCleanup(id, operationId);
     } catch (err) {
       // The committed sidecar carries these exact tombstones, so restart recovery

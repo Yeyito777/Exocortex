@@ -61,8 +61,8 @@ const taken = new Map<string, Promise<void>>();
 const unverified = new Set<string>();
 /** Outstanding provider sends, before the provider tells us what it took. */
 const offersByConversation = new Map<string, QueuedInputOffers>();
-// A retry of an enqueue cannot undo a successful pullback, just as it
-// cannot deliver a stored prompt again. Keep only the stable client ID.
+// A retry of an enqueue cannot undo a successful pullback or unwind, just
+// as it cannot deliver a stored prompt again. Keep only the stable client ID.
 const settledIds = new Set<string>();
 const startedAt = Date.now();
 /** Clients stamp entries with their own clock. */
@@ -287,6 +287,7 @@ export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string
   unverified.clear();
   const loaded = persistence.loadQueuedMessages();
   const unwindTombstones = persistence.loadUnwindQueueTombstones();
+  for (const id of unwindTombstones) settledIds.add(id);
   const seen = new Set<string>();
   const kept = loaded.filter((entry) => {
     if (seen.has(entry.id) || deliveredQueueIds.has(entry.id) || unwindTombstones.has(entry.id)) return false;
@@ -464,30 +465,39 @@ export function removeQueuedMessageById(id: string): boolean {
   return true;
 }
 
-function removeEntries(ids: Iterable<string>, promptStored: boolean): number {
+function removeEntries(ids: Iterable<string>, reason: "withdrawal" | "delivery" | "unwind"): number {
   const remove = new Set(ids);
-  if (remove.size === 0) return 0;
+  if (remove.size === 0 && reason !== "unwind") return 0;
   const remaining = messages.filter(entry => !remove.has(entry.id));
   const removed = messages.length - remaining.length;
-  if (removed === 0) return 0;
-  if (!promptStored) {
+  if (removed === 0 && reason !== "unwind") return 0;
+  if (reason === "withdrawal") {
     mutateAndCommit(() => { messages = remaining; });
   } else {
-    // History already owns these prompts. Even if the cleanup write fails
-    // synchronously, restoring them would allow a second delivery or edit.
+    // History has committed the prompt or the cut. A failed cleanup
+    // cannot put these entries back into circulation.
     messages = remaining;
     try { void saveQueue(); }
     catch (error) {
       pendingSnapshot = null;
+      if (reason === "unwind") throw error; // Keep the cut's recovery tombstones.
       log("warn", `message queue: delivered prompt cleanup will retry: ${error instanceof Error ? error.message : error}`);
+    } finally {
+      if (removed) changed();
     }
-    changed();
   }
   return removed;
 }
 
 export function removeQueuedMessagesById(ids: Iterable<string>): number {
-  return removeEntries(ids, false);
+  return removeEntries(ids, "withdrawal");
+}
+
+/** A committed cut supersedes these exact enqueues. Rewrite even an
+ * unchanged queue before retiring tombstones inherited from an earlier cut. */
+export function discardUnwoundMessages(ids: readonly string[]): void {
+  for (const id of ids) settledIds.add(id);
+  removeEntries(ids, "unwind");
 }
 
 /** Apply confirmed receipts even when another failed. Boot will fail, but
@@ -509,7 +519,7 @@ export function finishReceiptChecks(entries: readonly QueuedMessage[], checks: r
 
 /** Only commands such as /compact can be consumed without storing a prompt. */
 export function removeDeliveredMessages(ids: readonly string[], promptStored = true): number {
-  const removed = removeEntries(ids, promptStored);
+  const removed = removeEntries(ids, promptStored ? "delivery" : "withdrawal");
   for (const id of ids) settledIds.add(id);
   return removed;
 }
@@ -521,7 +531,7 @@ export function madeSinceStart(at: number | undefined): boolean {
 
 /**
  * Whether a replayed enqueue is already settled by prompt delivery or this
- * daemon's strict pullback. Undefined when the conversation needs checking
+ * daemon's strict pullback or unwind. Undefined when the conversation needs checking
  * for delivery before startup. Only delivered prompts leave history there.
  */
 export function queuedMessageDelivered(id: string, createdAt: number | undefined): boolean | undefined {
