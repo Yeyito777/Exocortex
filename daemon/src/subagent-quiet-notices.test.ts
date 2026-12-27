@@ -292,7 +292,7 @@ describe("quiet subagent notices", () => {
     }
   });
 
-  test.each(["idle", "owner stop", "active", "later question", "refused"])("a late report pays only its own held notice (%s)", async mode => {
+  test.each(["idle", "owner stop", "active", "later question", "refused", "wake", "wake refused"])("a late report pays only its own held notice (%s)", async mode => {
     const { top, child, grandchild, runtime, server: s, handle } = family();
     setActiveJob(top, new AbortController(), Date.now());
     setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
@@ -305,7 +305,7 @@ describe("quiet subagent notices", () => {
     const save = persistence.saveQueuedMessages;
     const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
       await gate.promise;
-      if (mode === "refused") throw new Error("report refused");
+      if (mode.endsWith("refused")) throw new Error("report refused");
       await save(entries);
     });
     try {
@@ -318,8 +318,21 @@ describe("quiet subagent notices", () => {
       expect(held(child)).toHaveLength(1);
       if (mode === "active") setActiveJob(child, new AbortController(), Date.now());
       if (mode === "later question") runtime.begin({ convId: top }, child, "follow up", 3, 1, true, undefined, true);
+      if (mode.startsWith("wake")) {
+        setSubagentActive(child, grandchild, false);
+        runtime.relayFollowUp!(child, { kind: "subagent_completion", sourceId: grandchild }, "[lane done]", 4);
+      }
       gate.resolve();
-      expect(!!(await report).isError).toBe(mode === "refused");
+      expect(!!(await report).isError).toBe(mode.endsWith("refused"));
+      if (mode.startsWith("wake") || mode === "later question") {
+        setSubagentActive(child, grandchild, false);
+        runtime.complete(child, text("New work log."));
+        await queuedChangesStored();
+        const entries = getQueuedMessages(top).map(item => item.automation?.kind);
+        expect(entries).toEqual(mode === "later question" ? ["exo_send", "subagent_completion"]
+          : mode === "wake refused" ? ["subagent_completion"] : ["exo_send"]);
+        return;
+      }
       expect(held(child)).toHaveLength(mode === "refused" ? 1 : 0);
       expect(getConversationActivityCounts(top).subagentCount).toBe(mode === "idle" || mode === "owner stop" ? 0 : 1);
     } finally {
@@ -329,7 +342,7 @@ describe("quiet subagent notices", () => {
     }
   });
 
-  test.each(["queued", "received", "held", "refused", "refused after finish", "receipt unavailable", "held receipt unavailable"])(
+  test.each(["queued", "received", "held", "refused", "refused after finish", "receipt unavailable", "held receipt unavailable", "held wake receipt unavailable"])(
     "an explicit report survives a crash before its notice file catches up (%s)", async mode => {
       const { top, child, grandchild, server: s, runtime, handle } = family();
       const store = await import("./conversations");
@@ -363,6 +376,9 @@ describe("quiet subagent notices", () => {
             queueEntryId: entry.id, automation: entry.automation,
           })]);
           removeQueuedMessageById(entry.id);
+          // The first report can predate the new wake by many prompts.
+          if (mode.startsWith("held wake")) appendMessages(top, Array.from({ length: 20 }, (_, i) =>
+            createStoredUserMessage("Later work", "gpt-5.4", 5 + i)));
         }
         if (mode === "refused after finish") {
           runtime.deliverReady();
@@ -398,6 +414,10 @@ describe("quiet subagent notices", () => {
             expect(getQueuedMessages(top)).toHaveLength(0);
           }
         } finally { fault.mockRestore(); }
+        if (mode.startsWith("held wake")) {
+          runtime.relayFollowUp!(child, { kind: "subagent_completion", sourceId: grandchild }, "[lane done]", Date.now());
+          runtime.complete(child, text("Private progress since the answer."));
+        }
         await resolveUncertainNotifications();
         runtime.deliverReady();
         await queuedChangesStored();

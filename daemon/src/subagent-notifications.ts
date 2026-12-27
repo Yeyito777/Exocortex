@@ -30,7 +30,7 @@ import { log } from "./log";
 
 const FILE_VERSION = 1;
 
-type PendingReport = { queueId: string; parentConvId: string };
+type PendingReport = { queueId: string; parentConvId: string; since: number };
 // A delayed receipt check may overlap a new report that has not reached
 // its queue yet. Only the previous daemon's attempts need reconciliation.
 const restoredReports = new WeakSet<PendingReport>();
@@ -211,7 +211,9 @@ function normalizeRecord(raw: unknown): PendingSubagentNotification | null {
     ...(record.contract === 2 && Array.isArray(record.pendingReports) && record.pendingReports.length
       && record.pendingReports.every(item => typeof item?.queueId === "string" && item.queueId
         && typeof item.parentConvId === "string" && item.parentConvId)
-      ? { pendingReports: record.pendingReports } : {}),
+      ? { pendingReports: record.pendingReports.map(({ queueId, parentConvId, since }) => ({
+        queueId, parentConvId, since: Number.isFinite(since) ? since : Number(record.childStartedAt),
+      })) } : {}),
     state: record.state,
     ...(record.state !== "running" ? { text: record.text! } : {}),
     ...(record.state === "ready" && record.textFromQueue === true ? { textFromQueue: true as const } : {}),
@@ -338,8 +340,18 @@ export function beginPendingSubagentNotification(
     createdAt: now,
     updatedAt: now,
   };
+  // A wake inherits the same debt and any answer still being written or
+  // checked. A fresh task or parent question needs a new answer.
+  if (contract === 2 && trigger && !asked && superseded.length) {
+    const reports = superseded.flatMap(held => held.pendingReports ?? []);
+    if (reports.length) record.pendingReports = reports;
+    if (reports.some(report => restoredReports.has(report))) uncertain.set(record.id, Symbol());
+  }
   // One write replaces the held notice.
-  for (const held of superseded) notifications.delete(held.id);
+  for (const held of superseded) {
+    notifications.delete(held.id);
+    uncertain.delete(held.id);
+  }
   notifications.set(record.id, record);
   save();
   return { ...record };
@@ -569,12 +581,21 @@ function clearReport(record: PendingSubagentNotification, queueId: string): bool
   return true;
 }
 
+function reportOwner(target: PendingSubagentNotification, queueId?: string): PendingSubagentNotification | undefined {
+  const original = notifications.get(target.id);
+  if (original || !queueId) return original;
+  // A wake can take over a held notice while the queue write is in flight.
+  for (const record of notifications.values()) {
+    if (record.childConvId === target.childConvId && record.pendingReports?.some(report => report.queueId === queueId)) return record;
+  }
+}
+
 /** Pay the questions this message could answer when it was written. */
 function markReported(targets: PendingSubagentNotification[], queueId?: string): PendingSubagentNotification[] {
   const dropped: PendingSubagentNotification[] = [];
   let changed = false;
   for (const target of targets) {
-    const record = notifications.get(target.id);
+    const record = reportOwner(target, queueId);
     if (!record) continue;
     const confirmed = queueId && clearReport(record, queueId);
     if (!confirmed && record !== target) continue;
@@ -607,7 +628,7 @@ export function prepareSubagentReport(childConvId: string, parentConvId: string)
     || (record.state === "running" && record.owesReport && !record.reported));
   const queueId = owed.length ? crypto.randomUUID() : undefined;
   const prepare = async (id: string) => {
-    for (const record of owed) record.pendingReports = [...record.pendingReports ?? [], { queueId: id, parentConvId }];
+    for (const record of owed) record.pendingReports = [...record.pendingReports ?? [], { queueId: id, parentConvId, since: record.childStartedAt }];
     try {
       save();
       await diskSettled(pendingSubagentNotificationsPath());
@@ -619,7 +640,7 @@ export function prepareSubagentReport(childConvId: string, parentConvId: string)
     queueId,
     ready: queueId ? prepare(queueId) : undefined,
     current: () => owed.some(target => {
-      const record = notifications.get(target.id);
+      const record = reportOwner(target, queueId);
       return record?.parentConvId === parentConvId && record.pendingReports?.some(report => report.queueId === queueId);
     }),
     sent: () => markReported(targets, queueId),
@@ -627,7 +648,7 @@ export function prepareSubagentReport(childConvId: string, parentConvId: string)
       if (!queueId) return;
       let changed = false;
       for (const target of owed) {
-        const record = notifications.get(target.id);
+        const record = reportOwner(target, queueId);
         if (record && clearReport(record, queueId)) changed = true;
       }
       if (changed) save();
@@ -985,10 +1006,10 @@ async function explicitReportAccepted(record: PendingSubagentNotification, repor
     if (entry?.convId === parentConvId && entry.automation?.kind === "exo_send"
       && entry.automation.sourceId === record.childConvId) return true;
   }
-  for (const { queueId, parentConvId } of reports) {
+  for (const { queueId, parentConvId, since } of reports) {
     if (await convStore.askOffThread("hasMessageMetadata", parentConvId, {
       queueEntryId: queueId, "automation.kind": "exo_send", "automation.sourceId": record.childConvId,
-    }, { since: record.childStartedAt })) return true;
+    }, { since })) return true;
   }
   return false;
 }
