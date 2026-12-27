@@ -1,5 +1,5 @@
 import { spyOn, describe, expect, test } from "bun:test";
-import { handleFocusedKey } from "./focus";
+import { continuesPromptEdit, handleFocusedKey } from "./focus";
 import { parseInput, type KeyEvent } from "./input";
 import { buildMessageLines } from "./conversation";
 import { getViewStartFor } from "./chatscroll";
@@ -161,6 +161,26 @@ test("Ctrl-R redoes a deletion when the sidebar is focused", () => {
   state.vim.mode = "normal";
 
   expect(handleFocusedKey({ type: "ctrl-r" }, state)).toEqual({ type: "redo_delete" });
+});
+
+test("paint same-read prompt edits at the last key of each run, before a motion or submit", () => {
+  const state = createInitialState();
+  state.vim.mode = "insert";
+  const events = parseInput("a👩‍💻bc\x7f\x7f!\r");
+  const paints: string[] = [];
+  for (const [i, event] of events.entries()) {
+    if (event.type === "mouse" || event.type === "modifiers" || event.type === "enter") continue;
+    handleFocusedKey(event, state);
+    if (!continuesPromptEdit(state, event, events[i + 1])) paints.push(state.inputBuffer);
+  }
+  expect(paints).toEqual(["a👩‍💻bc", "a👩‍💻", "a👩‍💻!"]);
+
+  const ch: KeyEvent = { type: "char", char: "q" };
+  expect(continuesPromptEdit(state, ch, undefined)).toBe(false);
+  expect(continuesPromptEdit(state, ch, { type: "left" })).toBe(false);
+  expect(continuesPromptEdit(state, ch, { ...ch, event: "release" })).toBe(false);
+  state.vim.mode = "normal";
+  expect(continuesPromptEdit(state, ch, ch)).toBe(false);
 });
 
 test("Ctrl-R redoes a prompt edit in normal mode", () => {

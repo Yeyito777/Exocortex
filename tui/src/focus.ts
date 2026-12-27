@@ -11,7 +11,7 @@
  * for key handling.
  */
 
-import type { KeyEvent } from "./input";
+import type { InputEvent, KeyEvent } from "./input";
 import type { MoveSidebarItemsOptions, SidebarItemRef } from "./protocol";
 import type { RenderState } from "./state";
 import { focusBtw, offersChatView, sidebarChatView, focusPrompt, focusHistory, focusSidebar, modelSupportsImages, pushSystemMessage } from "./state";
@@ -122,6 +122,13 @@ function isPromptFocused(state: RenderState): boolean {
 
 function isPromptTyping(state: RenderState): boolean {
   return isPromptFocused(state) && state.vim.mode === "insert";
+}
+
+/** Adjacent raw edits in one terminal read share a paint. A motion, release or command needs its own frame. */
+export function continuesPromptEdit(state: RenderState, key: KeyEvent, next: InputEvent | undefined): boolean {
+  return (key.type === "char" || key.type === "backspace") && next?.type === key.type
+    && !key.event && !next.event && isPromptTyping(state)
+    && !state.voicePrompt && state.voicePromptJobs.length === 0;
 }
 
 function ensureSidebarReady(state: RenderState): void {

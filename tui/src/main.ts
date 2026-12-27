@@ -14,7 +14,7 @@ import { ScratchpadStore } from "./scratchpadstore";
 import { randomUUID } from "node:crypto";
 import { queryLocalUpdateStatus, UpdateStatusMonitor } from "./update-status";
 import { setWireTrace, DaemonClient } from "./client";
-import { parseInput, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
+import { parseInput, type InputEvent, type KeyEvent, type ModifierEvent, type MouseEvent } from "./input";
 import { PresenceTracker, daemonTakesPresence } from "./presence";
 import { beginImagePaste, imagesReady, submitAfterPaste, type ImagePasteSink } from "./imagepaste";
 import { TerminalClipboardClient, TerminalControlBuffer } from "./terminalclipboard";
@@ -44,7 +44,7 @@ import {
   openToolInstructions,
   prefetchCurrentInstructions,
 } from "./instructions/controller";
-import { handleFocusedKey, toggleSidebar, type KeyResult } from "./focus";
+import { continuesPromptEdit, handleFocusedKey, toggleSidebar, type KeyResult } from "./focus";
 import { resolveAction } from "./keybinds";
 import { modelLadderFrameDelay, pressModelLadder } from "./modelladder";
 import { handleModifierEvent, handleMouseEvent, isInsideResourcesBlock, refreshMouseCursor, trackMouseCursor } from "./mouse";
@@ -2134,7 +2134,7 @@ function deleteConversationFromUi(convId: string): void {
   }
 }
 
-function handleKey(key: KeyEvent): void {
+function handleKey(key: KeyEvent, next?: InputEvent): void {
   if (key.event !== "release") inputGeneration++;
   if (state.sshConnecting) {
     if (key.event === "release") return;
@@ -2322,6 +2322,9 @@ function handleKey(key: KeyEvent): void {
   }
 
   maybeRequestOlderHistory();
+  // Keep every editor operation and its side effects, then paint immediately
+  // on the last edit already in hand. Never wait for another stdin read.
+  if (result.type === "handled" && state.inputBuffer !== promptBefore && continuesPromptEdit(state, key, next)) return;
   renderAfterLocalUiMutation();
 }
 
@@ -2954,7 +2957,7 @@ async function main(): Promise<void> {
       } else if (ev.type === "modifiers") {
         handleModifiers(ev);
       } else {
-        handleKey(ev);
+        handleKey(ev, events[i + 1]);
       }
       if (!running) break;
     }
