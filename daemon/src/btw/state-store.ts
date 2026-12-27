@@ -8,6 +8,11 @@ import {
 import type { BtwPersistenceDependencies } from "./types";
 import { cloneBtw, ensureConversationBtwTurns, syncConversationBtwFromTurn } from "./blocks";
 
+// A second, tagged receipt distinguishes a refused question after a lost
+// reply. Keep the plain id too so older daemons still suppress the replay.
+// Client-generated question ids are UUIDs. No prompt text is stored here.
+const refusedId = (id: string) => `btw:refused:${id}`;
+
 /**
  * Owns durable panel state and accepted-session receipts.
  *
@@ -54,12 +59,17 @@ export class BtwStateStore {
     return this.seenSessionIds.get(convId)?.has(sessionId) ?? false;
   }
 
+  wasRefused(convId: string, id: string): boolean {
+    return this.hasSeen(convId, refusedId(id));
+  }
+
   /** Add a durable operation receipt and return the value needed to roll it back. */
-  remember(convId: string, sessionId: string): Set<string> | null {
+  remember(convId: string, sessionId: string, refused = false): Set<string> | null {
     const previous = this.seenSessionIds.get(convId);
     const snapshot = previous ? new Set(previous) : null;
     const next = previous ?? new Set<string>();
     next.add(sessionId);
+    if (refused) next.add(refusedId(sessionId));
     this.seenSessionIds.set(convId, next);
     return snapshot;
   }

@@ -3229,7 +3229,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "btw_close": {
-        const result = btwManager.close(client, cmd.convId, cmd.sessionId);
+        const result = btwManager.close(client, cmd.convId, cmd.sessionId, true, cmd);
         if (result === "already_closed" && !cmd.sessionId) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
         }

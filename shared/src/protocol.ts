@@ -272,6 +272,8 @@ export interface CompactConversationCommand {
 export interface BtwQueryCommand {
   type: "btw_query";
   reqId?: string;
+  /** Do not replace an aside another client opened in the meantime. */
+  requireAbsent?: true;
   /** Client-generated identity used to reject stale events and closes. */
   sessionId: string;
   convId: string;
@@ -296,6 +298,8 @@ export interface BtwFollowupCommand {
 export interface BtwCloseCommand {
   type: "btw_close";
   reqId?: string;
+  /** Close only if this is still the session's latest question. */
+  expectedTurnId?: string;
   convId: string;
   sessionId?: string;
 }
@@ -2128,6 +2132,9 @@ export interface BtwClosedEvent {
 /** Durable acknowledgement for replayable BTW mutations. */
 export interface BtwMutationSettledEvent {
   type: "btw_mutation_settled";
+  reqId?: string;
+  /** A definite refusal. The command must not be replayed. */
+  refusal?: string;
   convId: string;
   sessionId: string;
   /** Present for follow-up settlements; the panel keeps its original sessionId. */

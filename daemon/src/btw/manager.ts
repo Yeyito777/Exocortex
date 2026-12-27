@@ -5,7 +5,7 @@
 // allowlist. Its questions/answers are not appended to model-visible chat history,
 // but the panel state is persisted by conversation until explicitly closed.
 
-import type { BtwFollowupCommand, BtwQueryCommand, Event } from "../protocol";
+import type { BtwCloseCommand, BtwFollowupCommand, BtwQueryCommand, Event } from "../protocol";
 import type { DaemonServer, ConnectedClient } from "../server";
 import { runAgentLoop } from "../agent";
 import { hasConfiguredCredentials } from "../auth";
@@ -76,7 +76,8 @@ export class BtwSessionManager {
     this.stateStore.dispose();
   }
 
-  close(client: ConnectedClient, convId: string, requestedSessionId?: string, notify = true): BtwCloseResult {
+  close(client: ConnectedClient, convId: string, requestedSessionId?: string, notify = true,
+    target: Pick<BtwCloseCommand, "expectedTurnId" | "reqId"> = {}): BtwCloseResult {
     const state = this.stateStore.get(convId);
     if (!state || (requestedSessionId && requestedSessionId !== state.sessionId)) {
       // A targeted close is idempotent. A replay after an ambiguous disconnect
@@ -97,15 +98,22 @@ export class BtwSessionManager {
         }
         this.server.sendTo(client, {
           type: "btw_mutation_settled",
+          reqId: target.reqId,
           convId,
           sessionId: requestedSessionId,
           mutation: "close",
         });
         this.emit(convId, { type: "btw_closed", convId, sessionId: requestedSessionId }, [client]);
+        if (state && target.expectedTurnId !== undefined) this.sendSnapshot(client, convId);
       }
       return "already_closed";
     }
 
+    if (target.expectedTurnId !== undefined && target.expectedTurnId !== (state.turns?.at(-1)?.id ?? state.sessionId)) {
+      if (notify) this.refuse(client, { type: "btw_close", convId, sessionId: state.sessionId, reqId: target.reqId },
+        "The aside has a newer question. It is still open.");
+      return "failed";
+    }
     const session = this.runtime.get(convId);
     const previousSeen = this.stateStore.remember(convId, state.sessionId);
     this.stateStore.delete(convId);
@@ -125,6 +133,7 @@ export class BtwSessionManager {
     if (notify) {
       this.server.sendTo(client, {
         type: "btw_mutation_settled",
+        reqId: target.reqId,
         convId,
         sessionId: state.sessionId,
         mutation: "close",
@@ -157,6 +166,10 @@ export class BtwSessionManager {
 
     const existingState = this.stateStore.get(command.convId);
     if (this.stateStore.hasSeen(command.convId, command.sessionId)) {
+      if (this.stateStore.wasRefused(command.convId, command.sessionId)) {
+        this.refuse(client, command, "The earlier aside question was not sent.");
+        return;
+      }
       // Session ids are stable mutation ids. Replaying an ambiguous query must
       // catch the requester up, not restart provider work, overwrite a newer
       // session, or resurrect a panel that another client already closed.
@@ -166,6 +179,7 @@ export class BtwSessionManager {
       if (existingSession) this.runtime.addRequester(existingSession, client);
       this.server.sendTo(client, {
         type: "btw_mutation_settled",
+        reqId: command.reqId,
         convId: command.convId,
         sessionId: command.sessionId,
         mutation: "start",
@@ -175,6 +189,11 @@ export class BtwSessionManager {
         convId: command.convId,
         btw: this.stateStore.getSnapshot(command.convId),
       });
+      return;
+    }
+
+    if (command.requireAbsent && existingState) {
+      this.rejectQuestion(client, command, "Another aside is already open. Your question was not sent.");
       return;
     }
 
@@ -259,6 +278,7 @@ export class BtwSessionManager {
     if (previousSession?.running) previousSession.abort.abort("btw-replaced");
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
+      reqId: command.reqId,
       convId: command.convId,
       sessionId: command.sessionId,
       mutation: "start",
@@ -280,12 +300,17 @@ export class BtwSessionManager {
     const existing = this.stateStore.get(command.convId);
 
     if (this.stateStore.hasSeen(command.convId, command.turnId)) {
+      if (this.stateStore.wasRefused(command.convId, command.turnId)) {
+        this.refuse(client, command, "The earlier follow-up was not sent.");
+        return;
+      }
       const live = this.runtime.get(command.convId);
       if (live?.id === command.sessionId && live.turnId === command.turnId) {
         this.runtime.addRequester(live, client);
       }
       this.server.sendTo(client, {
         type: "btw_mutation_settled",
+        reqId: command.reqId,
         convId: command.convId,
         sessionId: command.sessionId,
         turnId: command.turnId,
@@ -296,13 +321,13 @@ export class BtwSessionManager {
     }
 
     if (!conv || !existing || existing.sessionId !== command.sessionId) {
-      this.rejectFollowup(client, command, !conv
+      this.rejectQuestion(client, command, !conv
         ? `Conversation ${command.convId} not found`
         : "That /btw session is no longer open.");
       return;
     }
     if (existing.phase === "running" || this.runtime.get(command.convId)?.running) {
-      this.rejectFollowup(client, command, "Wait for the current /btw answer before asking a follow-up.");
+      this.rejectQuestion(client, command, "Wait for the current /btw answer before asking a follow-up.");
       return;
     }
 
@@ -366,6 +391,7 @@ export class BtwSessionManager {
 
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
+      reqId: command.reqId,
       convId: command.convId,
       sessionId: command.sessionId,
       turnId: command.turnId,
@@ -557,23 +583,27 @@ export class BtwSessionManager {
     });
   }
 
-  private rejectFollowup(client: ConnectedClient, command: BtwFollowupCommand, message: string): void {
-    const previousSeen = this.stateStore.remember(command.convId, command.turnId);
+  private rejectQuestion(client: ConnectedClient, command: BtwFollowupCommand | BtwQueryCommand, message: string): void {
+    const id = command.type === "btw_query" ? command.sessionId : command.turnId;
+    const previousSeen = this.stateStore.remember(command.convId, id, true);
     if (!this.stateStore.persistNow()) {
       this.stateStore.restoreRemembered(command.convId, previousSeen);
       this.sendSnapshot(client, command.convId);
-      this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to settle BTW follow-up; it will be retried after reconnect." });
+      this.server.sendTo(client, { type: "error", convId: command.convId, message: "Failed to save the aside receipt. It will be retried after reconnect." });
       return;
     }
+    this.refuse(client, command, message);
+  }
+
+  private refuse(client: ConnectedClient, command: BtwFollowupCommand | BtwQueryCommand | (BtwCloseCommand & { sessionId: string }), message: string): void {
+    const { reqId, convId, sessionId } = command;
     this.server.sendTo(client, {
-      type: "btw_mutation_settled",
-      convId: command.convId,
-      sessionId: command.sessionId,
-      turnId: command.turnId,
-      mutation: "followup",
+      type: "btw_mutation_settled", convId, sessionId, reqId, refusal: message,
+      mutation: command.type === "btw_query" ? "start" : command.type === "btw_followup" ? "followup" : "close",
+      ...(command.type === "btw_followup" ? { turnId: command.turnId } : {}),
     });
-    this.sendSnapshot(client, command.convId);
-    this.server.sendTo(client, { type: "error", convId: command.convId, message });
+    this.sendSnapshot(client, convId);
+    this.server.sendTo(client, { type: "error", reqId, convId, message });
   }
 
   private appendFollowupError(
@@ -609,6 +639,7 @@ export class BtwSessionManager {
     }
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
+      reqId: command.reqId,
       convId: command.convId,
       sessionId: command.sessionId,
       turnId: command.turnId,
@@ -684,6 +715,7 @@ export class BtwSessionManager {
     if (previousSession?.running) previousSession.abort.abort("btw-replaced");
     this.server.sendTo(client, {
       type: "btw_mutation_settled",
+      reqId: command.reqId,
       convId: command.convId,
       sessionId: command.sessionId,
       mutation: "start",

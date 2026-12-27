@@ -862,3 +862,110 @@ describe("conversation-owned BTW sessions", () => {
     }
   });
 });
+
+describe("reviewed aside mutations", () => {
+  function setup() {
+    const convId = `test-btw-peer-${crypto.randomUUID()}`;
+    convStore.create(convId, "deepseek", "deepseek-v4-pro", "peer", "high", false);
+    const client = testClient("reader");
+    const events = new Map<string, Event[]>();
+    const query = { type: "btw_query" as const, sessionId: "new", convId, reqId: "start-new", query: "new question", startedAt: 100, requireAbsent: true as const };
+    const peer = { id: "peer", query: "another question", startedAt: 10, endedAt: 15, phase: "complete" as const, text: "answered", status: "Complete" };
+    let saved = emptyPersistenceState();
+    saved.btws.set(convId, { sessionId: "panel", provider: "deepseek", model: "deepseek-v4-pro", ...peer,
+      turns: [{ ...peer, id: "panel", query: "first" }, peer] });
+    saved.seenSessionIds.set(convId, new Set(["panel", "peer"]));
+    let blocked = false;
+    const make = () => new BtwSessionManager(testServer([client], events), { onHeaders() {}, onComplete() {} }, {
+      hasConfiguredCredentials: () => false,
+      loadConversationBtwState: () => clonePersistenceState(saved),
+      saveConversationBtwState(state) {
+        if (blocked) throw new Error("storage full");
+        saved = clonePersistenceState(state);
+      },
+    });
+    let manager = make();
+    return {
+      get manager() { return manager; }, client, convId, query,
+      events: () => events.get(client.id) ?? [],
+      block(value: boolean) { blocked = value; },
+      reload() {
+        manager.dispose();
+        try {
+          saveConversationBtwState(saved);
+          saved = loadConversationBtwState();
+        } finally { saveConversationBtwState(emptyPersistenceState()); }
+        manager = make();
+        events.clear();
+      },
+      cleanup() { manager.dispose(); convStore.remove(convId); },
+    };
+  }
+
+  test("a close for an earlier question refuses without deleting its successor", () => {
+    const f = setup();
+    try {
+      f.manager.close(f.client, f.convId, "panel", true, { reqId: "end", expectedTurnId: "panel" });
+      expect(f.manager.getSnapshot(f.convId)?.query).toBe("another question");
+      expect(f.events()).toMatchObject([
+        { type: "btw_mutation_settled", reqId: "end", mutation: "close", refusal: expect.any(String) },
+        { type: "btw_snapshot", btw: { sessionId: "panel" } },
+        { type: "error", reqId: "end" },
+      ]);
+      expect(f.manager.close(f.client, f.convId, "panel", true, { reqId: "end-peer", expectedTurnId: "peer" })).toBe("closed");
+      expect(f.manager.getSnapshot(f.convId)).toBeNull();
+    } finally { f.cleanup(); }
+  });
+
+  for (const start of [true, false]) test(`a refused ${start ? "new aside" : "follow-up"} stays refused across a lost reply and restart`, () => {
+    const f = setup();
+    const send = () => start ? f.manager.start(f.client, f.query)
+      : f.manager.followup(f.client, { ...f.query, type: "btw_followup", sessionId: "other", turnId: "late" });
+    const refused = { type: "btw_mutation_settled", mutation: start ? "start" : "followup", refusal: expect.any(String), reqId: "start-new" };
+    try {
+      send();
+      expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("panel");
+      expect(f.events()).toMatchObject([refused, { type: "btw_snapshot", btw: { sessionId: "panel" } }, { type: "error", reqId: "start-new" }]);
+      f.manager.close(f.client, f.convId, "panel");
+      f.reload();
+      send();
+      expect(f.events()[0]).toMatchObject(refused);
+      expect(f.manager.getSnapshot(f.convId)).toBeNull();
+    } finally { f.cleanup(); }
+  });
+
+  test("a targeted close catches up an already replaced panel", () => {
+    const f = setup();
+    try {
+      expect(f.manager.close(f.client, f.convId, "old", true, { reqId: "end", expectedTurnId: "old" })).toBe("already_closed");
+      expect(f.events().at(-1)).toMatchObject({ type: "btw_snapshot", btw: { sessionId: "panel" } });
+    } finally { f.cleanup(); }
+  });
+
+  test("an accepted start is still accepted on replay with a panel open", () => {
+    const f = setup();
+    try {
+      f.manager.close(f.client, f.convId, "panel");
+      f.manager.start(f.client, f.query);
+      expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("new");
+      f.reload();
+      f.manager.start(f.client, f.query);
+      expect(f.events()[0]).toMatchObject({ type: "btw_mutation_settled", mutation: "start", reqId: "start-new" });
+      expect(f.events()[0]).not.toHaveProperty("refusal");
+    } finally { f.cleanup(); }
+  });
+
+  test("a refused start cannot settle before its receipt can be saved", () => {
+    const f = setup();
+    try {
+      f.block(true);
+      f.manager.start(f.client, f.query);
+      expect(f.events().some(event => event.type === "btw_mutation_settled")).toBe(false);
+      expect(f.events().at(-1)).not.toHaveProperty("reqId");
+      f.block(false);
+      f.manager.start(f.client, f.query);
+      expect(f.manager.getSnapshot(f.convId)?.sessionId).toBe("panel");
+      expect(f.events().at(-3)).toMatchObject({ type: "btw_mutation_settled", refusal: expect.any(String) });
+    } finally { f.cleanup(); }
+  });
+});
