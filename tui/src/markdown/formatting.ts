@@ -122,8 +122,10 @@ function scanStyledTokens(
   let i = start;
   // Between possible emphasis, code and link openers the style cannot change.
   const opener = /[*`\[<]|https?:\/\//gi;
+  let labels: Map<number, number> | undefined;
   while (i < end) {
-    const link = !style.link ? inlineLinkAt(src, i, end) : null;
+    if (!style.link && src[i] === "[") labels ??= new Map();
+    const link = !style.link ? inlineLinkAt(src, i, end, labels) : null;
     if (link) {
       const linkStyle = withStyle(style, { link: link.target });
       if (src[i] === "[") {

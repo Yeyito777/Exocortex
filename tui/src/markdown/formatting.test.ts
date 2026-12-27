@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { formatMarkdown, formatMarkdownChunksWithLinks, stripMarkdown } from "./formatting";
+import { inlineLinkAt } from "../links";
 
 describe("markdown inline code formatting", () => {
   test("supports triple-backtick inline code spans without mangling content", () => {
@@ -26,6 +27,21 @@ describe("markdown inline code formatting", () => {
 
 describe("inline spans across visual rows", () => {
   const plain = (lines: string[]) => lines.map(line => line.replace(/\x1b\[[0-9;]*m/g, ""));
+
+  test("one label scan resolves the rest of a log with unclosed color codes and a nested link", () => {
+    const log = "\\u001b[31m**error** \\u001b[0m";
+    const link = "[see [notes] and \\]](https://example.com)";
+    const lines = [...Array<string>(60).fill(log), link];
+    const src = lines.join("\n");
+    const labels = new Map<number, number>();
+    expect(inlineLinkAt(src, src.indexOf("["), src.length, labels)).toBeNull();
+    expect(labels.get(src.lastIndexOf("[0m"))).toBe(-1);
+    expect(labels.get(src.indexOf("[see"))).toBe(src.indexOf("]("));
+    const formatted = formatMarkdownChunksWithLinks(lines, lines.map((_, i) => i ? "\n" : ""), "\x1b[0m");
+    expect(plain(formatted.lines)[0]).toBe("\\u001b[31merror \\u001b[0m");
+    expect(plain(formatted.lines).at(-1)).toBe("see [notes] and \\]");
+    expect(formatted.links.flat().map(span => span.target)).toEqual(["https://example.com"]);
+  });
 
   test("preserves link offsets through emphasis, code, Unicode and invisible joins", () => {
     const target = "https://example.com";

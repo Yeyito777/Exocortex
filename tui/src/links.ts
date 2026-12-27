@@ -31,17 +31,30 @@ export interface InlineLink {
   target: string;
 }
 
-/** Inline web/local Markdown links, plus HTTP(S) autolinks and bare URLs. */
-export function inlineLinkAt(src: string, start: number, end = src.length): InlineLink | null {
+/** A failed outer label can contain other candidates. Remember their
+ * ends too so a log full of unclosed brackets takes a single scan. */
+function labelEndAt(src: string, start: number, end: number, labels?: Map<number, number>): number {
+  const known = labels?.get(start);
+  if (known !== undefined) return known;
+  const open = [start];
+  for (let i = start + 1; i < end; i++) {
+    if (src[i] === "\\") { i++; continue; }
+    if (src[i] === "[") open.push(i);
+    if (src[i] !== "]") continue;
+    const index = open.pop()!;
+    if (!open.length) return i;
+    labels?.set(index, i);
+  }
+  if (labels) for (const index of open) labels.set(index, -1);
+  return -1;
+}
+
+/** Inline web/local Markdown links, plus HTTP(S) autolinks and bare URLs.
+ * Share label ends only within one scan of the same source and end. */
+export function inlineLinkAt(src: string, start: number, end = src.length, labels?: Map<number, number>): InlineLink | null {
   if (!/[\[<hH]/.test(src[start] ?? "")) return null;
   if (src[start] === "[" && src[start - 1] !== "!" && src[start - 1] !== "\\") {
-    let depth = 1;
-    let labelEnd = start + 1;
-    for (; labelEnd < end; labelEnd++) {
-      if (src[labelEnd] === "\\") { labelEnd++; continue; }
-      if (src[labelEnd] === "[") depth++;
-      if (src[labelEnd] === "]" && --depth === 0) break;
-    }
+    const labelEnd = labelEndAt(src, start, end, labels);
     if (labelEnd > start + 1 && src.slice(labelEnd, labelEnd + 2) === "](") {
       let pos = labelEnd + 2;
       while (/\s/.test(src[pos] ?? "") && pos < end) pos++;
