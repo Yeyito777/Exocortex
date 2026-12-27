@@ -107,6 +107,18 @@ describe("edit tool", () => {
     expect(readText(filePath)).toBe("\uFEFFalpha\r\nBETA\r\n");
   });
 
+  test("maps adjacent edits back to the original bytes across mixed line endings", async () => {
+    const path = join(tempWorkspace(), "adjacent.txt");
+    writeFileSync(path, "\uFEFFkeep\r\r\nα\r\n🍱\nnext\r\nend\r\n");
+    const result = await edit.execute({ path, edits: [
+      { oldText: "\nend\n", newText: "\nlast\n" },
+      { oldText: "🍱\n", newText: "two\n" },
+      { oldText: "α\n", newText: "one\n" },
+    ] });
+    expect(result.isError).toBe(false);
+    expect(readText(path)).toBe("\uFEFFkeep\r\r\none\r\ntwo\nnext\r\nlast\r\n");
+  });
+
   test("rejects fuzzy punctuation matches without changing unrelated content", async () => {
     const cwd = tempWorkspace();
     const filePath = join(cwd, "unicode.txt");

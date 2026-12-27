@@ -222,6 +222,25 @@ function applyEditsToNormalizedContent(
   return { baseContent, newContent, matches: matchedEdits };
 }
 
+function sourceSpans(content: string, matches: MatchedEdit[]) {
+  // Matches are sorted and disjoint, so both boundaries advance in order.
+  // Only CRLF pairs lost a byte during normalization. A lone CR kept its width.
+  let skipped = 0;
+  let crlf = content.indexOf("\r\n");
+  function sourceOffset(index: number): number {
+    while (crlf >= 0 && crlf < index + skipped) {
+      skipped++;
+      crlf = content.indexOf("\r\n", crlf + 2);
+    }
+    return index + skipped;
+  }
+  return matches.map(({ matchIndex, matchLength, newText }) => ({
+    start: sourceOffset(matchIndex),
+    end: sourceOffset(matchIndex + matchLength),
+    newText,
+  }));
+}
+
 function resolveEditPath(path: string, cwd: string): string {
   if (path.includes("\0")) throw new Error("path must not contain a NUL byte.");
   return isAbsolute(path) ? path : resolve(cwd, path);
@@ -330,18 +349,9 @@ async function executeEdit(
       );
       throwIfAborted();
 
-      // Map normalized LF positions back to the original byte
-      // positions, including mixed CRLF/LF and lone CR terminators.
-      const sourcePositions: number[] = [];
-      for (let at = 0; at < content.length; at++) {
-        sourcePositions.push(at);
-        if (content[at] === "\r" && content[at + 1] === "\n") at++;
-      }
-      sourcePositions.push(content.length);
       let newContent = content;
-      for (const match of [...matches].reverse()) {
-        const start = sourcePositions[match.matchIndex];
-        const end = sourcePositions[match.matchIndex + match.matchLength];
+      for (const match of sourceSpans(content, matches).reverse()) {
+        const { start, end } = match;
         const removed = content.slice(start, end);
         const ending = removed.includes("\n") ? detectLineEnding(removed) : originalEnding;
         newContent = newContent.slice(0, start) + restoreLineEndings(match.newText, ending) + newContent.slice(end);
