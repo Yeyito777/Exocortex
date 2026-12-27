@@ -17,7 +17,7 @@
  */
 
 import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { decodePagePush } from "@exocortex/shared/history-push";
@@ -61,6 +61,8 @@ export const DEFAULT_VIEW_CACHE_LIMITS: ViewCacheLimits = {
 const FORMAT = 1;
 /** Copies are written to disk at most this often (and on exit): an open or a push never waits for the disk. */
 const WRITE_DELAY_MS = 5_000;
+/** As in the image cache, leave other TUIs time to publish their files. */
+const STALE_TEMP_MS = 60_000;
 /** Parsed copies held in memory, by about their JSON size. */
 const MEMORY_BYTES = 24 * 1024 * 1024;
 
@@ -84,7 +86,7 @@ function fileName(convId: string, rev: string | null, folded: boolean): string {
 }
 
 function parseFileName(name: string): { convId: string; rev: string | null; folded: boolean } | null {
-  const match = /^([^@]+)@([^@]*)@([fu])\.json$/.exec(name);
+  const match = /^([^@]+)@([^@]*)@([fu])(?:\.exit)?\.json$/.exec(name);
   if (!match) return null;
   try {
     return { convId: decodeURIComponent(match[1]!), rev: match[2] ? decodeURIComponent(match[2]) : null, folded: match[3] === "f" };
@@ -107,8 +109,11 @@ export class ViewCacheStore {
   private viewBytes = 0;
   /** Views not on disk yet. */
   private unwritten = new Map<string, StoredEntry>();
-  /** The file each conversation has on disk (or queued to be), which the next write replaces. */
+  /** The file each conversation has on disk, which the next successful write replaces. */
   private onDisk = new Map<string, string>();
+  /** A rename already in flight must not publish stale content over an exit flush. */
+  private staging = new Map<string, string>();
+  private removing = new Set<string>();
   private writeTimer: ReturnType<typeof setTimeout> | null = null;
   private writes = new Map<string, Promise<void>>();
   /** Hashes of the texts this store wrote: a file not matching is another TUI's copy, written over this one's. */
@@ -132,19 +137,23 @@ export class ViewCacheStore {
     for (const name of names) {
       const parsed = parseFileName(name);
       if (!parsed) {
-        // A write that never got renamed into place.
-        if (name.includes(".tmp-")) rmSync(join(dir!, name), { force: true });
+        // A concurrent writer sets mtime to the last open (possibly years
+        // ago) before renaming. Use the time it changed the file instead.
+        if (name.includes(".json.tmp-")) this.queueWrite(name, async () => {
+          const file = this.path(name);
+          if (Date.now() - (await stat(file)).ctimeMs > STALE_TEMP_MS) await rm(file, { force: true });
+        });
         continue;
       }
-      let stat;
-      try { stat = statSync(join(dir!, name)); } catch { continue; }
-      const entry = { file: name, rev: parsed.rev, folded: parsed.folded, bytes: stat.size, usedAt: stat.mtimeMs };
+      let info;
+      try { info = statSync(join(dir!, name)); } catch { continue; }
+      const entry = { file: name, rev: parsed.rev, folded: parsed.folded, bytes: info.size, usedAt: info.mtimeMs };
       const existing = entries.get(parsed.convId);
       if (existing && existing.usedAt >= entry.usedAt) {
-        rmSync(join(dir!, name), { force: true });
+        this.removeObsolete(parsed.convId, name);
         continue;
       }
-      if (existing) rmSync(join(dir!, existing.file), { force: true });
+      if (existing) this.removeObsolete(parsed.convId, existing.file);
       entries.set(parsed.convId, entry);
       this.onDisk.set(parsed.convId, name);
     }
@@ -271,9 +280,25 @@ export class ViewCacheStore {
     if (!entry) return;
     this.entries!.delete(convId);
     this.bytes -= entry.bytes;
+    // Remember it until removal finishes. An intervening exit flush may
+    // need to replace it with another revision, even one with an older mtime.
     const file = this.onDisk.get(convId);
-    this.onDisk.delete(convId);
-    if (file) this.queueWrite(convId, () => rm(this.path(file), { force: true }));
+    if (file) this.removeObsolete(convId, file);
+  }
+
+  private removeObsolete(convId: string, file: string): void {
+    this.queueWrite(convId, () => this.removeFile(convId, file));
+  }
+
+  private async removeFile(convId: string, file: string): Promise<void> {
+    if (this.onDisk.get(convId) === file && this.entries?.get(convId)?.file === file) return;
+    this.removing.add(file);
+    try {
+      await rm(this.path(file), { force: true });
+      if (this.onDisk.get(convId) === file) this.onDisk.delete(convId);
+    } finally {
+      this.removing.delete(file);
+    }
   }
 
   /** Everything on disk (tests, and a clean exit). */
@@ -290,7 +315,19 @@ export class ViewCacheStore {
       const replaced = this.onDisk.get(convId);
       try {
         mkdirSync(this.dir!, { recursive: true });
-        const tmp = this.path(`${entry.file}.tmp-${process.pid}`);
+        // As in BackgroundFile, take away any outstanding rename's source
+        // and write through a different temporary file.
+        const staged = this.staging.get(convId);
+        if (staged) rmSync(staged, { force: true });
+        // An eviction already submitted to the I/O thread cannot be
+        // canceled. Publish this revision under a name it won't unlink.
+        if (this.removing.has(entry.file)) {
+          // The eviction may never finish. Do not leave two copies whose
+          // last-opened times could favor the old one on the next start.
+          rmSync(this.path(entry.file), { force: true });
+          entry.file = entry.file.replace(/\.json$/, ".exit.json");
+        }
+        const tmp = this.path(`${entry.file}.tmp-${process.pid}-exit`);
         writeFileSync(tmp, serialize(this.views.get(convId)!));
         renameSync(tmp, this.path(entry.file));
         const time = new Date(entry.usedAt);
@@ -316,22 +353,38 @@ export class ViewCacheStore {
   }
 
   private queueFileWrite(convId: string, json: string, entry: StoredEntry): void {
-    const replaced = this.onDisk.get(convId);
-    const stale = replaced && replaced !== entry.file ? replaced : null;
-    this.onDisk.set(convId, entry.file);
     this.queueWrite(convId, async () => {
+      // A newer push can follow this snapshot in the next batch. A removal
+      // or exit flush takes it out of the pending set entirely.
+      if (!this.unwritten.has(convId)) return;
       await mkdir(this.dir!, { recursive: true });
       const tmp = this.path(`${entry.file}.tmp-${process.pid}`);
-      await writeFile(tmp, json);
-      const time = new Date(entry.usedAt);
-      await utimes(tmp, time, time);
-      await rename(tmp, this.path(entry.file));
+      this.staging.set(convId, tmp);
+      try {
+        await writeFile(tmp, json);
+        const time = new Date(entry.usedAt);
+        await utimes(tmp, time, time);
+        if (!this.unwritten.has(convId)) {
+          await rm(tmp, { force: true });
+          return;
+        }
+        await rename(tmp, this.path(entry.file));
+      } finally {
+        this.staging.delete(convId);
+      }
+      if (!this.unwritten.has(convId)) {
+        // Removed or flushed while the rename was completing.
+        await this.removeFile(convId, entry.file);
+        return;
+      }
+      const replaced = this.onDisk.get(convId);
+      this.onDisk.set(convId, entry.file);
       if (this.unwritten.get(convId) === entry) {
         this.unwritten.delete(convId);
         this.written.set(convId, Bun.hash(json));
         this.trimMemory();
       }
-      if (stale) await rm(this.path(stale), { force: true });
+      if (replaced && replaced !== entry.file) await this.removeFile(convId, replaced);
     });
   }
 

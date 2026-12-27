@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, jest, test } from "bun:test";
+import { afterEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,6 +38,62 @@ const open = (convId: string, reqId: string, peek = false): Extract<Command, { t
 });
 
 describe("on-disk view store", () => {
+  test("starting another TUI leaves a live writer's temporary view alone", async () => {
+    const dir = tempDir();
+    const temp = `c@e.1@f.json.tmp-${process.pid}`;
+    writeFileSync(join(dir, temp), "publishing");
+    // Refreshes copy the old last-opened time before the atomic rename.
+    utimesSync(join(dir, temp), new Date(0), new Date(0));
+    const other = new ViewCacheStore(dir);
+    expect(other.ids()).toEqual([]);
+    await other.flush();
+    expect(readdirSync(dir)).toEqual([temp]);
+  });
+
+  test("an exit flush wins over a queued write of the same revision", async () => {
+    const dir = tempDir();
+    const store = new ViewCacheStore(dir);
+    store.put(view("c", "e.1", [entry("old")]));
+    const earlier = store.flush();
+    store.put(view("c", "e.1", [entry("fresh")]));
+    store.flushSync();
+    await earlier;
+    expect(new ViewCacheStore(dir).get("c")?.loaded.entries).toEqual([entry("fresh")]);
+  });
+
+  test("a live push during a periodic write still leaves a complete snapshot on disk", async () => {
+    const dir = tempDir();
+    const store = new ViewCacheStore(dir);
+    store.put(view("c", "e.1"));
+    const earlier = store.flush();
+    store.put(view("c", "e.2"));
+    await earlier;
+    expect(new ViewCacheStore(dir).rev("c")).toBe("e.1");
+    await store.flush();
+    expect(readdirSync(dir)).toEqual(["c@e.2@f.json"]);
+  });
+
+  test.each([
+    ["queued", "e.1"], ["queued", "e.2"], ["in flight", "e.1"], ["in flight", "e.2"],
+  ])("an exit flush wins over an eviction (%s, reopening at %s)", async (phase, rev) => {
+    const dir = tempDir();
+    const store = new ViewCacheStore(dir);
+    store.put(view("c"));
+    await store.flush();
+    store.remove("c");
+    // queueWrite submits its removal in a microtask, before the I/O completes.
+    if (phase === "in flight") await Promise.resolve();
+    store.put(view("c", rev, [entry("fresh")]), 1_000);
+    store.flushSync();
+    // The process can exit before the asynchronous eviction finishes.
+    const reopened = new ViewCacheStore(dir);
+    expect(reopened.get("c")?.loaded.entries).toEqual([entry("fresh")]);
+    await store.flush();
+    reopened.put(view("c", "e.3"));
+    await reopened.flush();
+    expect(readdirSync(dir)).toEqual(["c@e.3@f.json"]);
+  });
+
   test("keeps views across TUI restarts, keyed by conversation, revision and fold", async () => {
     const dir = tempDir();
     const store = new ViewCacheStore(dir);
@@ -79,11 +135,16 @@ describe("on-disk view store", () => {
     writeFileSync(join(dir, "dup@e.2@f.json"), JSON.stringify({ format: 1, convId: "dup", loaded: view("dup").loaded, backfill: null }));
     utimesSync(join(dir, "dup@e.1@f.json"), new Date(1_000), new Date(1_000));
     writeFileSync(join(dir, "other@e.1@f.json"), JSON.stringify({ format: 1, convId: "someone-else", loaded: view("x").loaded }));
-    const store = new ViewCacheStore(dir);
-    expect(store.rev("dup")).toBe("e.2");
-    expect(store.get("bad")).toBeNull();
-    expect(store.get("other")).toBeNull();
-    await store.flush();
+    setSystemTime(Date.now() + 120_000);
+    try {
+      const store = new ViewCacheStore(dir);
+      expect(store.rev("dup")).toBe("e.2");
+      expect(store.get("bad")).toBeNull();
+      expect(store.get("other")).toBeNull();
+      await store.flush();
+    } finally {
+      setSystemTime();
+    }
     expect(readdirSync(dir)).toEqual(["dup@e.2@f.json"]);
   });
 });
