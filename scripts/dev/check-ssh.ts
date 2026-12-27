@@ -1,0 +1,51 @@
+import { checkInputs } from "./check-coordination";
+
+const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+
+/** Use a trusted machine's existing Git objects. Only a tracked diff crosses
+ * SSH. In particular never rsync a checkout containing live config or logins. */
+export async function checkOverSsh(root: string, host: string, base: string | undefined, args: string[]): Promise<number> {
+  if (!/^[a-z0-9_][a-z0-9._@:-]*$/i.test(host)) throw new Error("expected an SSH host or user@host");
+  function git(...args: string[]) {
+    const result = Bun.spawnSync(["git", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(result.stderr.toString().trim());
+    return result.stdout;
+  }
+  const before = checkInputs(root);
+  const untracked = git("ls-files", "--others", "--exclude-standard", "-z").toString().split("\0")[0];
+  if (untracked) throw new Error(`untracked file: ${untracked}. Review new source files and git add -N those to include.`);
+  const ref = base === undefined
+    ? git("merge-base", "HEAD", "origin/main").toString().trim()
+    : git("rev-parse", "--verify", "--end-of-options", base + "^{commit}").toString().trim();
+  const diff = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none"];
+  for (const path of git(...diff, "--name-only", "-z", ref, "--").toString().split("\0")) {
+    if (/^(?:config\/(?!system\.base\.md$|config\.example\.json$|chrono\/\.gitkeep$)|(?:external|helper)-tools\/.*\/)|(?:^|\/)(?:\.env(?:\..*)?|secrets?|node_modules)(?:\/|$)|\.(?:env|secrets?|pem|key|sqlite3?)$/i.test(path)) {
+      throw new Error(`refusing to send local data over SSH: ${path}`);
+    }
+  }
+  const patch = git(...diff, "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", ref, "--");
+  if (before !== checkInputs(root)) throw new Error("checkout changed while preparing the SSH check");
+  const seed = process.env.EXOCORTEX_CHECK_REPO;
+  if (seed && !seed.startsWith("/")) throw new Error("EXOCORTEX_CHECK_REPO must be an absolute path on the remote host");
+  const command = `set -eu
+umask 077
+work=$(mktemp -d "\${TMPDIR:-/tmp}/exck.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+cat > "$work/changes"
+test "$(wc -c < "$work/changes")" -eq ${patch.length} || { echo 'check: incomplete patch' >&2; exit 1; }
+test "$(bun -e 'console.log(Bun.revision)')" = ${quote(Bun.revision)} || { echo 'check: use the same Bun revision on both machines' >&2; exit 1; }
+git -c core.hooksPath=/dev/null clone -q --no-checkout --shared -- ${seed ? quote(seed) : '"$HOME/Workspace/exocortex"'} "$work/repo"
+cd "$work/repo"
+git -c core.hooksPath=/dev/null checkout -q --detach ${ref} || { echo 'check: fetch the base in the remote clone first' >&2; exit 1; }
+if test -s "$work/changes"; then git apply --whitespace=nowarn --index "$work/changes"; fi
+bun install --frozen-lockfile
+bun run check ${args.map(quote).join(" ")}`;
+  console.log(`check: ${host} at ${ref.slice(0, 8)} + ${patch.length} bytes`);
+  const proc = Bun.spawn(["ssh", "-T", "-oBatchMode=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "--", host, "sh -c " + quote(command)], {
+    stdin: patch.length ? patch : "ignore", stdout: "inherit", stderr: "inherit",
+  });
+  const status = await proc.exited;
+  if (status === 0 && before !== checkInputs(root)) throw new Error("checkout changed during the SSH check");
+  return status;
+}

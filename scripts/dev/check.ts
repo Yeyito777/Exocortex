@@ -4,7 +4,7 @@
  * TUI test suites, all at once. The pre-merge check: `bun run check` at the repo root.
  *
  * Usage:
- *   bun run check [--changed [--base REF]] [--jobs N (per suite; default: defaultJobs)] [--timeout SECONDS] [--update-timings] [STEP...]
+ *   bun run check [--ssh HOST] [--changed [--base REF]] [--jobs N (per suite; default: defaultJobs)] [--timeout SECONDS] [--update-timings] [STEP...]
  *
  * STEP is any of: typecheck, shared, daemon, tui (default: all four).
  *
@@ -40,7 +40,7 @@ const CACHE = join(ROOT, "node_modules/.cache/exocortex-check");
 const STEPS = ["typecheck", "shared", "daemon", "tui"] as const;
 type StepName = (typeof STEPS)[number];
 
-interface Options { jobs?: number; timeoutMs: number; updateTimings: boolean; steps: StepName[]; changed: boolean; base?: string }
+interface Options { ssh?: string; jobs?: number; timeoutMs: number; updateTimings: boolean; steps: StepName[]; changed: boolean; base?: string }
 
 /**
  * Workers per suite. The daemon suite holds most of the file time and its
@@ -67,7 +67,8 @@ function parseArgs(argv: string[]): Options {
       if (next === undefined) usage(`${arg} needs a value`);
       return next;
     };
-    if (arg === "--jobs" || arg === "-j") options.jobs = positiveInt(value(), arg);
+    if (arg === "--ssh") options.ssh = value();
+    else if (arg === "--jobs" || arg === "-j") options.jobs = positiveInt(value(), arg);
     else if (arg === "--timeout") options.timeoutMs = positiveInt(value(), arg) * 1000;
     else if (arg === "--update-timings") options.updateTimings = true;
     else if (arg === "--changed") options.changed = true;
@@ -88,7 +89,7 @@ function positiveInt(text: string, flag: string): number {
 
 function usage(error?: string): never {
   if (error) console.error(`check: ${error}`);
-  console.error("Usage: bun run check [--changed [--base REF]] [--jobs N] [--timeout SECONDS] [--update-timings] [typecheck] [shared] [daemon] [tui]");
+  console.error("Usage: bun run check [--ssh HOST] [--changed [--base REF]] [--jobs N] [--timeout SECONDS] [--update-timings] [typecheck] [shared] [daemon] [tui]");
   process.exit(error ? 2 : 0);
 }
 
@@ -393,6 +394,22 @@ function stopWhenLauncherGoes(stop: (why: string) => void): void {
 // ── Main ──────────────────────────────────────────────────────────
 
 const options = parseArgs(process.argv.slice(2));
+if (options.ssh !== undefined) {
+  if (options.updateTimings) usage("--update-timings writes local files and cannot run over SSH");
+  const { checkOverSsh } = await import("./check-ssh");
+  const args = [
+    ...(options.changed ? ["--base", "HEAD"] : []),
+    ...(options.jobs ? ["--jobs", String(options.jobs)] : []),
+    ...(process.argv.includes("--timeout") ? ["--timeout", String(options.timeoutMs / 1000)] : []),
+    ...options.steps,
+  ];
+  try {
+    process.exit(await checkOverSsh(ROOT, options.ssh, options.base, args));
+  } catch (error) {
+    console.error("check:", error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
+}
 const scoped = await runInCpuScope();
 if (scoped !== null) process.exit(scoped);
 mkdirSync(CACHE, { recursive: true });

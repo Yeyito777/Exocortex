@@ -3,6 +3,7 @@
 ```bash
 bun run check                      # everything, including all three typechecks
 bun run check --changed            # only what this branch's changes can reach
+bun run check --ssh HOST --changed # do that work on a trusted SSH host
 bun run check daemon tui           # some steps: typecheck, shared, daemon, tui
 scripts/dev/test-select.ts --explain FILE   # which change picked FILE, and through what
 bun run check --jobs 4             # workers per suite
@@ -19,6 +20,25 @@ with its file and test name and the error, and exits 1 on any failure.
 
 While iterating, run `bun run check --changed`; before merging, run the full
 `bun run check`.
+
+## Checking on another machine
+
+`bun run check --ssh HOST` runs the full check there. Add `--changed`, a step
+or `--jobs N` as locally. Use a trusted Unix host with noninteractive SSH, the
+same Bun revision, Git, ImageMagick 7, ffmpeg and the other test dependencies.
+It needs an existing clone at `~/Workspace/exocortex` containing the base
+commit. Set `EXOCORTEX_CHECK_REPO` locally to use a different absolute path
+on the host. Fetch on the host first if its clone is behind the branch point.
+
+The only source upload is the tracked Git diff from the local merge base
+with `origin/main` (or `--base REF`). Review it before sending. This includes
+uncommitted edits. Untracked files stop the check, so review new source files
+and use `git add -N path` to include them. Ignored local data and the local
+environment stay here. A fresh temporary clone on the host uses its own
+dependencies from `bun install --frozen-lockfile`. It disappears after the
+check, without switching the host's working copy or copying artifacts back.
+Use `--update-timings` locally. SSH errors fail the command without starting
+a local suite.
 
 ## What it does
 
