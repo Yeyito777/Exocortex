@@ -440,6 +440,9 @@ test("opening the first block does not walk the headers of all later parts", () 
     fold_hash, full_hash, fold_json, full_json FROM main.display_parts`);
   const answer = store.readDisplayBlocks(conv.id, { ranges: [{ entry: 1, start: 0, end: 1 }], folded: false, maxBytes: 32_768 })!;
   expect(JSON.parse(answer.ranges).blocks).toEqual(blocksOf(expected(conv)[1]!).slice(0, 1));
+  const options = { byteBudget, beforeBlockIndex: 1 };
+  const page = store.loadDisplayPage(conv.id, 5, 1, options)!;
+  expect(page.entries).toEqual(pageDisplayHistory(expected(conv), 5, 1, options).entries);
 });
 
 test("blocks by reference come a stored part at a time, none read twice", () => {

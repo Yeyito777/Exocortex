@@ -1188,6 +1188,30 @@ export class SqliteConversationStore implements ConversationRepository {
     }) };
   }
 
+  private displayPartLocator(id: string, pinned: number) {
+    // Only part is indexed. Searching by first_block alone scans every
+    // later part, a separate disk read apiece in a cold turn. Each part
+    // contains at least one block, so block n cannot be past part n.
+    const header = this.db.query<{ part: number; first_block: number }, [string, number, number, number]>(`
+      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? AND part<=?
+      ORDER BY part DESC LIMIT 1
+    `);
+    return (entry: number, block: number): number => {
+      if (block === 0) return 0;
+      let low = 0, high = block, at = high, found = -1, probes = 0;
+      while (low <= high) {
+        const row = header.get(id, pinned, entry, at);
+        if (!row || row.first_block <= block) {
+          if (row) found = row.part;
+          low = at + 1;
+        } else high = row.part - 1;
+        // Try the newest four parts first (an open screen), then bisect.
+        at = ++probes < 4 ? high : Math.floor((low + high) / 2);
+      }
+      return found;
+    };
+  }
+
   /** Read one display entry, only as much of a long one as `options` ask for. */
   private readDisplay(id: string, row: ProjectionRow, options: DisplayReadOptions = {}): Omit<HistoryWindowCandidate, "index"> {
     const head = this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
@@ -1205,13 +1229,17 @@ export class SqliteConversationStore implements ConversationRepository {
     let next: number | null = null;
     let bytes = 0;
     let full = false;
-    // Newest first, so a window's tail is read without what is before it.
+    // Start at the cursor's own part, then walk back only as far as the
+    // window needs. Looking for the cursor by first_block scans later rows.
+    const last = endBlock < blockCount
+      ? this.displayPartLocator(id, row.pinned)(row.entry_index, endBlock - 1)
+      : Number.MAX_SAFE_INTEGER;
     const sql = `
       SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts
-      WHERE conversation_id=? AND pinned=? AND entry_index=? AND first_block<?
+      WHERE conversation_id=? AND pinned=? AND entry_index=? AND part<=?
       ORDER BY part DESC
     `;
-    const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
+    const bound = [id, row.pinned, row.entry_index, last] as const;
     if (!tail && blockCount > 0) this.ahead?.displayParts(id, row.pinned, row.entry_index, !!options.folded);
     if (blockCount > 0) for (const part of tail ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
       : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
@@ -1220,7 +1248,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (foldedLengths) foldedLengths.set(part.part, read.length);
       else unpackBlocks(read);
       const end = part.first_block + read.length;
-      if (next !== null ? end !== next : endBlock < blockCount ? end < endBlock : end !== blockCount) {
+      if (next !== null ? end !== next : part.first_block >= endBlock || end < endBlock || end > blockCount) {
         throw broken("parts are not contiguous");
       }
       for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
@@ -3958,27 +3986,7 @@ export class SqliteConversationStore implements ConversationRepository {
     type PartRow = { part: number; first_block: number; json: string; hash: string };
     const select = `SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?`;
     const byPart = this.db.query<PartRow, [string, number, number]>(`${select} AND part=?`);
-    // Only part is indexed. Searching by first_block alone scans every
-    // later part, a separate disk read apiece in a cold turn. Each part
-    // contains at least one block, so block n cannot be past part n.
-    const header = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
-      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part<=?
-      ORDER BY part DESC LIMIT 1
-    `);
-    const locate = (entry: number, block: number): number => {
-      if (block === 0) return 0;
-      let low = 0, high = block, at = high, found = -1, probes = 0;
-      while (low <= high) {
-        const row = header.get(id, entry, at);
-        if (!row || row.first_block <= block) {
-          if (row) found = row.part;
-          low = at + 1;
-        } else high = row.part - 1;
-        // Try the newest four parts first (an open screen), then bisect.
-        at = ++probes < 4 ? high : Math.floor((low + high) / 2);
-      }
-      return found;
-    };
+    const locate = this.displayPartLocator(id, 0);
     let index = -1, count = 0, whole: Block[] | null = null;
     let part = -1, first = 0, read: Block[] = [], partBytes = 0, hintedUntil = 0;
     return (entry, from, until, remainingBytes) => {
