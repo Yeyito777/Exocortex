@@ -43,6 +43,9 @@ const SLOW_MS = 10_000;
 const START_MS = 30_000;
 const DOWN = "Not saved: the database writer is not running";
 
+/** The commit may have succeeded even though the worker never answered. */
+export class WriterLost extends Error {}
+
 export class ConversationWriter {
   readonly path: string;
   /** Told, before anything else is sent, which writes were under way when the worker was lost. Answers which of them are stored. */
@@ -102,7 +105,7 @@ export class ConversationWriter {
     else if (!this.stopping) this.restart = setTimeout(() => this.start(), this.options.restartMs ?? 1000);
     for (const write of unanswered) {
       if (stored.has(write.n)) write.resolve(undefined);
-      else write.reject(new Error(`Not saved: the database writer stopped (${reason})`));
+      else write.reject(new WriterLost(`Not saved: the database writer stopped (${reason})`));
     }
   }
 

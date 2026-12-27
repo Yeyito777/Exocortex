@@ -13,7 +13,7 @@ import type { Conversation } from "./messages";
 import type { UnreadChange, UnreadState } from "./unread-counts";
 import type { ChatBase, ChatWriteResult, LoadedConversationState, PreparedChatWrite } from "./chat-writes";
 import { OUR_LAST_WRITE, savedRow } from "./chat-writes";
-import type { ConversationWriter } from "./conversation-writer";
+import { type ConversationWriter, WriterLost } from "./conversation-writer";
 import { job } from "./freeze-monitor";
 import { log } from "./log";
 import type { ConversationLoadResult } from "./conversation-load-protocol";
@@ -63,7 +63,7 @@ const NEVER_BEHIND = new Set<string>(["hasMessageMetadata", "hasConversationUnwi
 const NEITHER = new Set<string>([
   "constructor", "close", "save", "appendMessages", "saveContextAttribution", "saveUnwind", "storeChat", "configure", "assertOpen",
   "cloneSmallConversation", "storeCopyPiece", "finishCopy", "discardCopy", "updateConversationPresentation", "saveConversationSidebarState", "hasConversationSidebarState", "restoreConversationsFromTrash",
-  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "applyUnreadState", "applyBtwChange", "remove", "readPages", "ownSubagentTest", "displayBlocks",
+  "sqliteVersion", "storeSplitEntry", "finishSplitting", "applyChatColumns", "applyUnreadState", "remove", "readPages", "ownSubagentTest", "displayBlocks",
 ]);
 
 /** A posted write that is not stored yet. */
@@ -372,6 +372,27 @@ export class WriterConversationStore extends SqliteConversationStore {
     finally {
       const ms = performance.now() - started;
       if (ms >= LOG_BLOCKED_MS) log("info", `sqlite: waited ${Math.round(ms)} ms: ${what}`);
+    }
+  }
+
+  /** A lost answer alone does not mean a question can be sent again.
+   * The manager serializes proposals per panel, so compare both halves of
+   * the transaction before any later command can replace it. */
+  override async applyBtwChange(...args: Parameters<SqliteConversationStore["applyBtwChange"]>): Promise<void> {
+    try {
+      await this.later<void>("applyBtwChange", args);
+    } catch (error) {
+      if (!(error instanceof WriterLost)) throw error;
+      const [id, panel, receipts] = args;
+      if (panel !== undefined) {
+        const row = this.db.query<{ payload_json: string }, [string]>(
+          "SELECT payload_json FROM btw_sessions WHERE conversation_id=?",
+        ).get(id);
+        if (row?.payload_json !== (panel === null ? undefined : JSON.stringify(panel))) throw error;
+      }
+      for (const receipt of receipts) {
+        if (!this.db.query("SELECT 1 FROM btw_receipts WHERE conversation_id=? AND session_id=?").get(id, receipt)) throw error;
+      }
     }
   }
 

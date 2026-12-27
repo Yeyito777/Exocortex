@@ -14,3 +14,10 @@ SqliteConversationStore.prototype.applyChatWrite = function (write) {
   if (title === "die after") process.exit(1);
   return result;
 };
+
+const aside = SqliteConversationStore.prototype.applyBtwChange;
+SqliteConversationStore.prototype.applyBtwChange = function (convId, panel, ids) {
+  if (convId === "die before") process.exit(1);
+  aside.call(this, convId, panel, ids);
+  if (convId === "die after") process.exit(1);
+};

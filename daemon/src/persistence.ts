@@ -340,9 +340,7 @@ export function loadConversationBtwState(): ConversationBtwPersistenceState {
 /** A panel mutation is a proposal, unlike an already accepted progress
  * snapshot. The writer must report its outcome and never retry it on its own. */
 export function btwWriter() {
-  const target = written;
-  return target && ((...args: Parameters<SqliteConversationStore["applyBtwChange"]>) =>
-    target.later<void>("applyBtwChange", args));
+  return written?.applyBtwChange.bind(written);
 }
 
 export function saveConversationBtwState(state: ConversationBtwPersistenceState): void {

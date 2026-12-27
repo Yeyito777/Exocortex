@@ -130,6 +130,33 @@ test("a save that was stored when the writer died is not made again", async () =
   expect([failed, storedTexts(path, "a")]).toEqual([[], ["one", "two"]]);
 });
 
+for (const change of ["start", "close", "refusal"] as const) {
+  for (const when of ["die before", "die after"] as const) {
+    test(`a writer lost at an aside ${change} confirms exactly the committed change (${when})`, async () => {
+      const { store } = await open(true);
+      const panel = {
+        sessionId: "panel", provider: "deepseek" as const, model: "deepseek-v4-pro" as const, phase: "running" as const,
+        startedAt: 1, endedAt: null, status: "", text: "", query: "why?",
+      };
+      // A close repeats the session id and a refusal can require two
+      // receipts. Seeing just one of those cannot prove this change stuck.
+      if (change !== "start") {
+        await store.later("saveConversationBtwState", [{
+          btws: new Map([[when, panel]]), seenSessionIds: new Map([[when, new Set(["panel"])]]),
+        }]);
+      }
+      const next = change === "start" ? panel : change === "close" ? null : undefined;
+      const ids = change === "refusal" ? ["panel", "btw:refused:panel"] : ["panel"];
+      const result = await store.applyBtwChange(when, next, ids).then(() => "committed", () => "failed");
+      const saved = store.loadConversationBtwState();
+      const committed = when === "die after";
+      expect(saved.btws.get(when)).toEqual(change === "refusal" || (change === "start") === committed ? panel : undefined);
+      if (change === "refusal") expect(saved.seenSessionIds.get(when)?.has(ids[1]!)).toBe(committed);
+      expect(result).toBe(committed ? "committed" : "failed");
+    });
+  }
+}
+
 test("a write that blocks outlives the writer: it throws, and the next one is made", async () => {
   const { store, writer, path } = await open(true);
   const a = chat(store, "a");
