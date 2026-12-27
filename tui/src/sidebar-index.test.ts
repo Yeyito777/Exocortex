@@ -3,7 +3,7 @@ import { handleConversationDeleted } from "./events/conversations";
 import type { ConversationSummary } from "./messages";
 import { addOptimisticConversation, removeOptimisticConversation } from "./sidebar/optimisticconversations";
 import { conversationById } from "./sidebar/state";
-import { updateConversation, updateConversationList } from "./sidebar/updates";
+import { syncSelectedIndex, updateConversation, updateConversationList } from "./sidebar/updates";
 import { clearUnreadLocally, createInitialState, focusedConversation, markStoppedLocally } from "./state";
 
 function summary(id: string, extra: Partial<ConversationSummary> = {}): ConversationSummary {
@@ -21,6 +21,28 @@ function expectIndexMatchesList(state: ReturnType<typeof createInitialState>, go
 }
 
 describe("the sidebar's conversation index", () => {
+  test("activity updates preserve order until a pin, reorder or replacement", () => {
+    const { sidebar } = createInitialState();
+    const a = summary("a", { sortOrder: 1 });
+    const b = summary("b", { sortOrder: 2 });
+    const ids = () => sidebar.conversations.map(c => c.id);
+    updateConversationList(sidebar, [b, a]);
+    updateConversation(sidebar, { ...b, streaming: true });
+    expect(ids()).toEqual(["a", "b"]);
+    updateConversation(sidebar, { ...b, pinned: true });
+    expect(ids()).toEqual(["b", "a"]);
+    expect(sidebar.selectedIndex).toBe(1);
+    updateConversation(sidebar, { ...a, pinned: true, sortOrder: 0 });
+    expect(ids()).toEqual(["a", "b"]);
+    sidebar.conversations = [b, a];
+    syncSelectedIndex(sidebar);
+    expect(ids()).toEqual(["a", "b"]);
+
+    // As for the row cache, the test build must catch an in-place reorder without a version bump.
+    sidebar.conversations.reverse();
+    expect(() => syncSelectedIndex(sidebar)).toThrow(/without touchSidebar/);
+  });
+
   test("follows the list replaced, patched, extended, reordered and shrunk", () => {
     const state = createInitialState();
     updateConversationList(state.sidebar, ["a", "b", "c"].map(id => summary(id)));

@@ -137,7 +137,7 @@ import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
 import { applyMachineResources, machineResourcesDisconnected, machineResourcesRouteSwitched, ResourcesShapes } from "./machine-resources";
 import { applyTuiStartingState, availableStartingConversationId, applyRouteViewState, captureRouteViewState, captureTuiStartingState, daemonRouteKey, loadTuiStartingState, RouteViewStates, saveTuiStartingState } from "./startingstate";
 import { closeBtwSession, startBtwSession } from "./btw/controller";
-import { createSidebarState } from "./sidebar/state";
+import { conversationById, createSidebarState } from "./sidebar/state";
 import { DONE_FOLDER_NAME } from "./sidebar/doneaction";
 import { addOptimisticConversation, focusConversationById, rememberEnteredConversation, sidebarConversationsOnScreen } from "./sidebar";
 import { newConversationFolderId } from "./sidebar/tree";
@@ -903,7 +903,7 @@ function onDaemonEvent(event: Event): void {
 
   const activeConvIdBeforeEvent = state.convId;
   const wasUpdatedConversationStreaming = event.type === "conversation_updated" && event.summary
-    ? state.sidebar.conversations.find((c) => c.id === event.summary.id)?.streaming ?? false
+    ? conversationById(state.sidebar, event.summary.id)?.streaming ?? false
     : false;
 
   // With --ssh the block is the remote's from the first frame; the local daemon's samples don't show.
@@ -1253,7 +1253,7 @@ function noteSwitchPainted(): void {
 
 /** Show a conversation's cached copy as if `reqId` had been answered (cachedopen.ts). */
 function paintCachedView(view: CachedView, reqId: string, current: boolean): void {
-  const summary = state.sidebar.conversations.find(conversation => conversation.id === view.convId);
+  const summary = conversationById(state.sidebar, view.convId);
   const { loaded, backfill, catchup } = cachedOpenEvents(view, reqId, summary);
   beginProvisionalOpen(state, view, reqId, current, backfill?.reqId ?? null, loaded.pendingAI ?? null);
   invalidateHistoryRenderCache(state);
@@ -2782,7 +2782,7 @@ async function main(): Promise<void> {
     openConvId: state.convId,
     request: convId => ({ turns: openingHistoryTurns(state.rows), viewport: openingViewport(state), backfillTurns: openingBackfillTurns(state, convId) }),
     summary: convId => {
-      const summary = state.sidebar.conversations.find(conversation => conversation.id === convId);
+      const summary = conversationById(state.sidebar, convId);
       return summary ? { streaming: summary.streaming } : null;
     },
     onScreen: () => state.sidebar.open ? sidebarConversationsOnScreen(state.rows, state.sidebar) : [],

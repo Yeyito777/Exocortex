@@ -1,5 +1,5 @@
 import type { ConversationSummary, FolderSummary } from "../messages";
-import { touchSidebar } from "./version";
+import { SIDEBAR_VERSION_CHECK, sidebarLayoutVersion, touchSidebar } from "./version";
 import type { SidebarItemOrderUpdate, SidebarStatePatchedEvent } from "../protocol";
 import { isMovableSidebarItem, sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
 import { compareSidebarOrder } from "./order";
@@ -11,7 +11,7 @@ import {
   getSearchableConversationTitle,
 } from "../sidebarsearch";
 import { focusSidebarItem } from "./selection";
-import { insertConversation, replaceConversationAt, type SidebarState } from "./state";
+import { conversationById, insertConversation, replaceConversationAt, type SidebarState } from "./state";
 import { isSidebarItemVisibleInTree, isTreeFolderView, sidebarItemContainer, syncTreeFolderContext } from "./tree";
 
 function sidebarSort<T extends { pinned: boolean; sortOrder: number }>(items: T[]): T[] {
@@ -23,12 +23,27 @@ function inSidebarOrder(items: ReadonlyArray<{ pinned: boolean; sortOrder: numbe
   return true;
 }
 
-/** Usually already sorted: opening a chat asks too, and must not make the whole layout anew. */
+// Every activity update resolves the cursor. Only a placement change or a
+// new list can put the rows out of order between two such updates.
+const sorted = new WeakMap<SidebarState, {
+  conversations: ConversationSummary[];
+  folders: FolderSummary[];
+  version: number;
+}>();
+
 function sortSidebarCollections(sidebar: SidebarState): void {
-  if (inSidebarOrder(sidebar.conversations) && inSidebarOrder(sidebar.folders)) return;
-  sidebarSort(sidebar.conversations);
-  sidebarSort(sidebar.folders);
-  touchSidebar(sidebar);
+  const cached = sorted.get(sidebar);
+  const { conversations, folders } = sidebar;
+  const hit = cached?.conversations === conversations && cached.folders === folders
+    && cached.version === sidebarLayoutVersion(sidebar);
+  if (hit && !SIDEBAR_VERSION_CHECK) return;
+  if (!inSidebarOrder(conversations) || !inSidebarOrder(folders)) {
+    if (hit) throw new Error("sidebar order: the lists changed in place without touchSidebar/editConversation/editFolder");
+    sidebarSort(conversations);
+    sidebarSort(folders);
+    touchSidebar(sidebar);
+  }
+  sorted.set(sidebar, { conversations, folders, version: sidebarLayoutVersion(sidebar) });
 }
 
 /** Apply an authoritative two-item order delta without replacing every summary. */
@@ -90,7 +105,7 @@ function isSidebarItemVisible(sidebar: SidebarState, item: SidebarSelectableItem
         : (folder!.parentId ?? null) === sidebar.currentFolderId);
   }
 
-  const conv = sidebar.conversations.find(c => c.id === item.id);
+  const conv = conversationById(sidebar, item.id);
   if (!conv) return false;
   if (!lowerQuery) return (conv.folderId ?? null) === sidebar.currentFolderId;
   return conversationMatchesQuery(conv, lowerQuery);
@@ -223,7 +238,8 @@ export function updateConversationList(
 export function updateConversation(sidebar: SidebarState, summary: ConversationSummary | null | undefined): void {
   if (!summary) return;
   sidebar.optimisticConversationIds.delete(summary.id);
-  const idx = sidebar.conversations.findIndex(c => c.id === summary.id);
+  const previous = conversationById(sidebar, summary.id);
+  const idx = previous ? sidebar.conversations.indexOf(previous) : -1;
   if (idx !== -1) {
     replaceConversationAt(sidebar, idx, summary);
   } else {
