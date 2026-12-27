@@ -1256,6 +1256,8 @@ export interface UnwindConversationCommand {
   targetFingerprint?: string;
   /** Last canonical prompt in the reviewed suffix. Refuse to remove newer prompts. */
   expectedLastUser?: { index: number; startedAt?: number; messageId?: string; fingerprint?: string };
+  /** Queued follow-ups the requester saw and agreed to discard. Content uses queueContentHash. */
+  expectedQueue?: { id: string; timing: QueueTiming; content: string }[];
 }
 
 export interface SetSystemInstructionsCommand {

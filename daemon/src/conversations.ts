@@ -2029,9 +2029,13 @@ export function releaseHistoryUnwindLease(id: string, operationId: string): void
   streaming.clearHistoryUnwindPending(id, operationId);
 }
 
-type ReviewedPrompt = UnwindConversationCommand["expectedLastUser"];
+type UnwindReview = Pick<UnwindConversationCommand, "expectedLastUser" | "expectedQueue">;
 
-function requireReviewedTail(conv: Conversation, expected: ReviewedPrompt): void {
+function requireReviewedTail(conv: Conversation, review: UnwindReview): void {
+  if (review.expectedQueue && !messageQueue.canDiscardReviewedQueue(conv.id, review.expectedQueue)) {
+    throw new Error("The queue changed. Review it before rewinding.");
+  }
+  const expected = review.expectedLastUser;
   if (!expected) return;
   const window = archiveWindow(conv.messages);
   let index = archivedUserCount(conv.messages) - 1;
@@ -2065,7 +2069,7 @@ export function unwindTo(
   targetFingerprint?: string,
   deferLeaseRelease = false,
   onCommitted?: (result: ConversationUnwindResult) => void,
-  expectedLastUser?: ReviewedPrompt,
+  review: UnwindReview = {},
 ): Promise<ConversationUnwindResult | null> {
   const inFlight = inFlightUnwinds.get(id);
   if (inFlight) {
@@ -2081,7 +2085,7 @@ export function unwindTo(
     targetFingerprint,
     deferLeaseRelease,
     onCommitted,
-    expectedLastUser,
+    review,
   );
   inFlightUnwinds.set(id, { operationId, promise });
   const clear = () => {
@@ -2105,7 +2109,7 @@ async function stopForUnwind(id: string, job: AbortController): Promise<boolean>
  */
 async function conversationReaching(
   conv: Conversation, userMessageIndex: number, operationId: string, expectedStartedAt: number | undefined,
-  expectedLastUser: ReviewedPrompt,
+  review: UnwindReview,
 ): Promise<{ conv: Conversation; stopped: boolean } | null> {
   const id = conv.id, before = archivedUserCount(conv.messages), why = "unwind to an older prompt";
   if (!isRecentPart(conv.messages) || userMessageIndex >= before
@@ -2120,11 +2124,12 @@ async function conversationReaching(
   const job = streaming.getActiveJob(id);
   if (!job) return { conv: await getWholeAsync(conv, why), stopped: false };
   // Reaching a prompt outside the recent window may itself stop a turn.
-  if (expectedLastUser?.fingerprint && !displayPageStore.isPagedUserFingerprint(expectedLastUser.fingerprint)) {
+  const fingerprint = review.expectedLastUser?.fingerprint;
+  if (fingerprint && !displayPageStore.isPagedUserFingerprint(fingerprint)) {
     await prepareArchiveHashes(conv.messages);
     if (streaming.getActiveJob(id) !== job || conversations.get(id) !== conv) return null;
   }
-  requireReviewedTail(conv, expectedLastUser);
+  requireReviewedTail(conv, review);
   if (!streaming.requestHistoryUnwind(id, operationId, job)) return null;
   messageQueue.suspendQueuedMessageDelivery(id);
   const continueGoal = streaming.consumeGoalContinuationAfterStream(id);
@@ -2152,7 +2157,7 @@ async function performUnwindTo(
   targetFingerprint: string | undefined,
   deferLeaseRelease: boolean,
   onCommitted: ((result: ConversationUnwindResult) => void) | undefined,
-  expectedLastUser: ReviewedPrompt,
+  review: UnwindReview,
 ): Promise<ConversationUnwindResult | null> {
   let loaded = conversations.get(id) ?? await getAsync(id);
   if (loaded && isRecentPart(loaded.messages)) {
@@ -2160,7 +2165,7 @@ async function performUnwindTo(
     await startingTurnSettled(id);
     loaded = conversations.get(id) ?? await getAsync(id);
   }
-  const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt, expectedLastUser);
+  const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt, review);
   if (!reaching) return null;
   const conv = reaching.conv;
   if (archiveWindow(conv.messages)) await prepareArchiveHashes(conv.messages);
@@ -2178,7 +2183,7 @@ async function performUnwindTo(
   }
 
   // An already-committed operation above is safe to replay even after later turns.
-  requireReviewedTail(conv, expectedLastUser);
+  requireReviewedTail(conv, review);
 
   // Validate the index before doing anything destructive.
   // Only count real user messages — tool_result messages also have
@@ -2257,7 +2262,7 @@ async function performUnwindTo(
       if (!await stopForUnwind(id, ac)) return null;
       stoppedAbortedStream = true;
       // A mid-turn delivery may have won the race with the interrupt.
-      requireReviewedTail(conv, expectedLastUser);
+      requireReviewedTail(conv, review);
     }
 
     // A compaction or another destructive mutation can win the race with abort.

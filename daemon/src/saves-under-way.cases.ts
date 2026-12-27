@@ -405,6 +405,64 @@ async function busy() {
 }
 const queued = () => new Set(persistence.loadQueuedMessages().map(entry => entry.text));
 
+const delayed = { type: "delay", delayMs: 60_000, label: "later" } as const;
+
+test("rewind removes only the queued follow-ups the client reviewed", async () => {
+  const { id, client } = await opened();
+  const seen = clock;
+  const later = await convStore.pushGlobalIdleQueuedMessage(id, "peer", undefined, { waitTarget: delayed });
+  const queuedGuard = { id: later.id, timing: later.timing, content: queueContentHash(later) };
+  const unwind = async (expectedQueue: object[]) => {
+    const reqId = crypto.randomUUID();
+    client.send({ type: "unwind_conversation", convId: id, reqId, operationId: reqId, userMessageIndex: 0,
+      expectedStartedAt: seen, expectedQueue });
+    return client.wait(event => event.reqId === reqId, "the queued rewind");
+  };
+  for (const unseen of [[], [{ ...queuedGuard, timing: "steer" }], [{ ...queuedGuard, content: queueContentHash({ ...later, text: "older" }) }]]) {
+    expect((await unwind(unseen)).type).toBe("error");
+    expect([...queued()]).toEqual(["peer"]);
+    expect(prompts(id)).toEqual(["first"]);
+  }
+  await convStore.pushGlobalIdleQueuedMessage(id, "notice", undefined, { waitTarget: delayed, automation: { kind: "chrono_wake" } });
+  expect((await unwind([queuedGuard])).status).toBe("applied");
+  await convStore.queuedChangesStored();
+  expect([...queued()]).toEqual(["notice"]);
+  expect(prompts(id)).toEqual([]);
+});
+
+test("a queued correction being stored cannot be cut by a rewind of the previously visible row", async () => {
+  const { id, client } = await opened();
+  const before = await convStore.pushGlobalIdleQueuedMessage(id, "original", undefined, { waitTarget: delayed });
+  const disk = await stopDisk(path, 500);
+  try {
+    expect(convStore.updateQueuedMessage(before.id, "corrected", before.timing)).toBe(true);
+    const changed = convStore.queuedMessageEdit(before.id);
+    client.send({ type: "unwind_conversation", convId: id, reqId: "cut", operationId: "cut", userMessageIndex: 0, expectedStartedAt: clock,
+      expectedQueue: [{ id: before.id, timing: before.timing, content: queueContentHash(before) }] });
+    const result = await client.wait(event => event.reqId === "cut", "the guarded rewind");
+    disk.release();
+    await changed;
+    expect(result.type).toBe("error");
+    expect([...queued()]).toEqual(["corrected"]);
+    expect(prompts(id)).toEqual(["first"]);
+  } finally { disk.release(); }
+});
+
+test("a new queue arrival during the interrupt survives an older rewind", async () => {
+  const { id, client } = await opened();
+  const seen = clock;
+  const job = new AbortController();
+  convStore.setActiveJob(id, job, ++clock);
+  client.send({ type: "unwind_conversation", convId: id, reqId: "cut", operationId: "cut", userMessageIndex: 0,
+    expectedStartedAt: seen, expectedQueue: [] });
+  try {
+    await until(() => job.signal.aborted, "the interrupt");
+    await convStore.pushGlobalIdleQueuedMessage(id, "peer", undefined, { waitTarget: delayed });
+  } finally { convStore.clearActiveJob(id); }
+  const result = await client.wait(event => event.reqId === "cut", "the interrupted rewind");
+  expect([result.type, [...queued()], prompts(id)]).toEqual(["error", ["peer"], ["first"]]);
+});
+
 test("an unwind refused during queue admission leaves the acknowledged message for the next turn", async () => {
   const { id, client, say } = await opened();
   const send = orchestrator.orchestrateSendMessage;

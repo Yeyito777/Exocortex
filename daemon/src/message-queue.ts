@@ -1,5 +1,5 @@
 import { isEphemeralConversation } from "./app-registry";
-import { isFastMode, type FastMode } from "@exocortex/shared/messages";
+import { isFastMode, isQueuedObligation, type FastMode } from "@exocortex/shared/messages";
 /**
  * Durable daemon-owned message queue.
  *
@@ -14,7 +14,8 @@ import { randomUUID } from "node:crypto";
 import { log } from "./log";
 import type { ImageAttachment } from "./messages";
 import type { QueuedInputOffers } from "./providers/types";
-import type { QueueTiming, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation } from "./protocol";
+import { queueContentHash } from "@exocortex/shared/history-delta";
+import type { QueueTiming, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation, UnwindConversationCommand } from "./protocol";
 import * as persistence from "./persistence";
 
 export interface QueuedMessage extends QueuedMessageInfo {
@@ -306,6 +307,20 @@ export function listQueuedMessages(): QueuedMessageInfo[] {
 /** Internal snapshot including delegation/notification metadata. */
 export function listInternalQueuedMessages(): QueuedMessage[] {
   return messages.map(cloneEntry);
+}
+
+/** A rewind supersedes follow-ups, including those hidden during the interrupt.
+ * Check the live queue rather than the last public snapshot. A pending write
+ * can still change what deleting an apparently unchanged row would discard. */
+export function canDiscardReviewedQueue(convId: string, expected: NonNullable<UnwindConversationCommand["expectedQueue"]>): boolean {
+  const seen = new Map(expected.map(item => [item.id, item]));
+  for (const entry of messages) {
+    if (entry.convId !== convId || isQueuedObligation(entry.automation)) continue;
+    const id = entry.id, item = seen.get(id);
+    if (!item || item.timing !== entry.timing || arriving.has(id) || editing.has(id) || taken.has(id) || unverified.has(id)
+        || item.content !== queueContentHash(entry)) return false;
+  }
+  return true;
 }
 
 /** Pending work includes stream-relative entries temporarily hidden by an unwind. */
