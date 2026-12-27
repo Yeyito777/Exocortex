@@ -274,12 +274,19 @@ export function visibleLength(s: string): number {
   return termWidth(s.replace(ANSI_ESCAPE_RE, ""));
 }
 
+/** Wrapping must advance by a whole glyph even when a one-column row
+ * cannot fit it. Truncation still uses the strict sliceByWidthFrom. */
+export function fitWrappedRow(text: string, start: number, width: number): [end: number, width: number] {
+  const fit = sliceByWidthFrom(text, start, width);
+  if (fit[0] > start || start >= text.length) return fit;
+  const [glyphWidth, end] = nextGrapheme(text, start);
+  return [end, glyphWidth];
+}
+
 export function hardBreak(word: string, width: number, result: string[]): string {
   let start = 0;
   while (start < word.length) {
-    const [fit] = sliceByWidthFrom(word, start, width);
-    // Even a one-column wrap has to consume a whole wide glyph.
-    const end = fit > start ? fit : nextGrapheme(word, start)[1];
+    const [end] = fitWrappedRow(word, start, width);
     if (end >= word.length) break;
     result.push(word.slice(start, end));
     start = end;

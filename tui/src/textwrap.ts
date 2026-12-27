@@ -5,7 +5,7 @@
  * logical text without adding or losing separators at soft-wrap boundaries.
  */
 import type { ChatRef } from "./chatrefs";
-import { sliceByWidthFrom } from "./textwidth";
+import { fitWrappedRow } from "./textwidth";
 import type { LinkSpan } from "./links";
 import type { KittyImageData } from "./kittyimages";
 
@@ -69,12 +69,6 @@ export interface WrapCopyLine {
   atomic?: object;
 }
 
-function firstCodePointEnd(text: string, start: number): number {
-  const cp = text.codePointAt(start);
-  if (cp === undefined) return start;
-  return start + (cp > 0xFFFF ? 2 : 1);
-}
-
 function trimStartIndex(text: string, start: number): number {
   let i = start;
   while (i < text.length) {
@@ -104,7 +98,7 @@ export function wordWrap(text: string, width: number): WrapResult {
     let first = true;
     let pendingJoin = "";
     for (;;) {
-      const [fitEnd] = sliceByWidthFrom(rawLine, lineStart, width);
+      const [fitEnd] = fitWrappedRow(rawLine, lineStart, width);
       if (fitEnd >= rawLine.length) break;
 
       const fit = rawLine.slice(lineStart, fitEnd);
@@ -120,12 +114,7 @@ export function wordWrap(text: string, width: number): WrapResult {
         nextJoin = " ";
       }
 
-      if (breakAt <= lineStart) {
-        // If the first grapheme is wider than the wrap width, sliceByWidth()
-        // returns an empty prefix. Still consume one codepoint so wrapping makes
-        // progress; extremely narrow terminals may display that glyph as wide.
-        breakAt = fitEnd > lineStart ? fitEnd : firstCodePointEnd(rawLine, lineStart);
-      }
+      if (breakAt <= lineStart) breakAt = fitEnd;
 
       lines.push(rawLine.slice(lineStart, breakAt));
       cont.push(!first);

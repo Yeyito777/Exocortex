@@ -15,7 +15,7 @@ import { markdownWordWrap } from "./markdown";
 import { theme } from "./theme";
 import { wrapAnsiLine } from "./ansiwrap";
 import { sanitizeUntrustedText, sanitizeUntrustedTextKeepingSgr } from "./terminaltext";
-import { sliceByWidthFrom, termWidth, truncateToWidth } from "./textwidth";
+import { fitWrappedRow, termWidth, truncateToWidth } from "./textwidth";
 import { wordWrap, type WrapCopyLine, type WrapImage, type WrapResult } from "./textwrap";
 import { createDisplayMathImageRenderer, mathImageCacheKey, mathImageGeneration, type DisplayMathImageRenderer } from "./mathimages";
 import { renderToolCallLogicalLines, type ToolCallLogicalLine } from "./toolcalllogical";
@@ -906,7 +906,7 @@ function trimUserTextStart(text: string, start: number, end: number): number {
  * space just past the width (a row that ends exactly at the width).
  */
 function takeUserTextRow(text: string, sourceStart: number, sourceEnd: number, width: number): UserTextRowTake {
-  const [fitEnd, fitWidth] = sliceByWidthFrom(text, sourceStart, Math.max(1, width));
+  const [fitEnd, fitWidth] = fitWrappedRow(text, sourceStart, Math.max(1, width));
   if (fitEnd >= sourceEnd) {
     const line = text.slice(sourceStart, sourceEnd);
     return { text: line, textWidth: fitEnd === sourceEnd ? fitWidth : termWidth(line), sourceStart, nextOffset: sourceEnd };
@@ -919,14 +919,7 @@ function takeUserTextRow(text: string, sourceStart: number, sourceEnd: number, w
   if (fitEnd > sourceStart && text[fitEnd] === " " && text[fitEnd - 1] !== " ") {
     breakAt = fitEnd;
   }
-  if (breakAt <= sourceStart) {
-    if (fitEnd > sourceStart) {
-      breakAt = fitEnd;
-    } else {
-      const cp = text.codePointAt(sourceStart)!;
-      breakAt = sourceStart + (cp > 0xFFFF ? 2 : 1);
-    }
-  }
+  if (breakAt <= sourceStart) breakAt = fitEnd;
 
   const line = text.slice(sourceStart, breakAt);
   return {

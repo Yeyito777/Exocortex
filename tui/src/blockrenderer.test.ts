@@ -69,12 +69,20 @@ describe("rehydrated block render caching", () => {
     }
   });
 
+  test("a narrow user bubble advances whole flags and accented wide letters", () => {
+    const text = "🇵🇦 中\u0301b";
+    const bubble = renderUserMessage(text, 6);
+    expect(bubble.lines.map(line => stripAnsi(line).trim())).toEqual(["🇵🇦", "中\u0301", "b"]);
+    expect(bubble.join).toEqual(["", " ", ""]);
+    expect(userMessageTextRowOffsets(text, 6)?.starts.map(cursor => cursor.offset)).toEqual([0, 5, 7]);
+  });
+
   test("a complete user bubble measures its width from the rows it just wrapped", () => {
-    const wrap = spyOn(textwidth, "sliceByWidthFrom");
+    const wrap = spyOn(textwidth, "fitWrappedRow");
     try {
       const result = renderUserMessage("reply 🦋\n".repeat(100), 100);
       expect(result.lines).toHaveLength(101);
-      expect(wrap.mock.calls.length).toBeLessThanOrEqual(result.lines.length);
+      expect(wrap.mock.calls.length).toBe(100); // The final empty line needs no measurement.
     } finally {
       wrap.mockRestore();
     }
