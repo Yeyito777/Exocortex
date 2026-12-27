@@ -1334,7 +1334,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
   exocortexRuntime = createExocortexToolRuntime({
     server,
-    runTurn: (convId, text, maxDepth, startedAt, automation) => {
+    runTurn: (convId, text, maxDepth, startedAt, automation, resumedQuestion) => {
       const turn = startup.start(() => orchestrateSendMessage(
         server,
         null,
@@ -1344,7 +1344,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         startedAt,
         buildOrchestrationCallbacks(convId),
         undefined,
-        { subagentMaxDepth: maxDepth, automation },
+        { subagentMaxDepth: maxDepth, automation, resumedQuestion },
       ));
       maybeStartAutoTitleGeneration(convId);
       return turn;

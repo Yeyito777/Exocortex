@@ -2656,7 +2656,74 @@ describe("subagent completion is owned by the turn, not its starter", () => {
     }
   });
 
-  test("only queued parent questions on an already paid child task carry proof into replay", async () => {
+  test.each([false, true])("a direct question waking a paid child counts once and survives a stale notice file (reported=%s)", async reported => {
+    const { createExocortexToolRuntime } = await import("./exocortex-tool-runtime");
+    const { markSubagentNotificationsReported, recoverSubagentQuestion, taskProgressFromHistory } = await import("./subagent-notifications");
+    const { setSubagentActive } = await import("./conversation-activity");
+    const parent = id("sleep-parent"), child = id("sleep-child");
+    for (const convId of [parent, child]) create(convId, "openai", "gpt-5.6-sol");
+    setSubagentPolicy(child, { parentConversationId: parent, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+    const started = Date.now() - 100;
+    const pending = beginPendingSubagentNotification({ convId: parent }, child, "original", started, 1);
+    const fake = server();
+    registerSubagentNotificationRuntime(fake, {
+      begin: beginPendingSubagentNotification,
+      complete: (convId, outcome) => { settlePendingSubagentNotifications(convId, outcome); },
+      deliverReady: () => {},
+      relayFollowUp: (convId, automation, text, startedAt) => {
+        if (automation.sourceId === parent) markSubagentNotificationsAsked(convId, parent, startedAt);
+      },
+    });
+    try {
+      const sleepStream = (async () => {
+        markSubagentNotificationsReported(child, parent);
+        return {
+          text: "", thinking: "", stopReason: "tool_use", blocks: [],
+          toolCalls: [{ id: "sleep-paid", name: "chrono", input: { action: "sleep", duration: "10m" } }],
+          inputTokens: 10, outputTokens: 2,
+        };
+      }) as typeof streamMessage;
+      expect(await orchestrateSendMessage(fake as never, null, undefined, child, "original", started, callbacks(sleepStream), undefined,
+        { automation: { kind: "exo_send", sourceId: parent } }))
+        .toMatchObject({ ok: true, suspended: true });
+      const [paid] = listPendingSubagentNotifications({ childConvId: child });
+      expect(paid).toMatchObject({ id: pending.id, reported: true });
+      let recovered: ReturnType<typeof taskProgressFromHistory> | undefined, live: number | undefined;
+      const resumeStream = (async () => {
+        recovered = taskProgressFromHistory(paid);
+        live = listPendingSubagentNotifications({ childConvId: child })[0]?.questionNumber;
+        if (reported) {
+          markSubagentNotificationsReported(child, parent);
+          // Startup can observe the same prompt after its answer was sent.
+          recoverSubagentQuestion(pending.id, 1);
+        }
+        return {
+          text: "done", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "done" }],
+          toolCalls: [], inputTokens: 1, outputTokens: 1,
+        };
+      }) as typeof streamMessage;
+      let turn: ReturnType<typeof orchestrateSendMessage> | undefined;
+      const runtime = createExocortexToolRuntime({
+        server: fake as never, hasCredentials: () => true,
+        runTurn: (convId, text, subagentMaxDepth, startedAt, automation, resumedQuestion) =>
+          turn = orchestrateSendMessage(fake as never, null, undefined, convId, text, startedAt, callbacks(resumeStream),
+            undefined, { subagentMaxDepth, automation, resumedQuestion }),
+      });
+      const result = await runtime.execute({ message: { conversation: child, text: "status?" } }, parent);
+      expect(JSON.parse(result.output)).toMatchObject({ status: "delivered" });
+      expect((await turn)?.ok).toBe(true);
+      expect({ recovered, live }).toMatchObject({ recovered: { started: true, questionNumber: 1 }, live: 1 });
+      expect(listPendingSubagentNotifications({ childConvId: child }).map(record => record.state)).toEqual(reported ? [] : ["ready"]);
+      expect(loadPersisted(child)!.messages.at(-1)?.metadata).toMatchObject({
+        subagentTaskResult: pending.id, subagentTaskQuestion: 1,
+      });
+    } finally {
+      setSubagentActive(parent, child, false);
+      removePendingSubagentNotificationsForConversation(child);
+    }
+  });
+
+  test("of queued follow-ups on a paid task, only parent questions carry proof into replay", async () => {
     const { markSubagentNotificationsReported } = await import("./subagent-notifications");
     const parent = id("question-parent"), child = id("paid-child");
     for (const convId of [parent, child]) create(convId, "openai", "gpt-5.6-sol");

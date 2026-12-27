@@ -74,6 +74,9 @@ export interface ApiMessage {
   contextCheckpoint?: StoredUserContextCheckpoint;
 }
 
+/** A particular follow-up within a delegated task. */
+export interface SubagentQuestion { id: string; number: number }
+
 /** A message with optional metadata for persistence. */
 export interface StoredMessage {
   // `metadata` and `contextTokens` are replaced, never edited: a save finds what changed by reference (chat-writes.ts).
@@ -87,8 +90,8 @@ export interface StoredMessage {
     subagentTaskTurnId?: string;
     /** The last follow-up question admitted for this exact child notification. */
     subagentTaskQuestion?: number;
-    /** A queued question reopens a prior obligation even if the child has not answered yet. */
-    subagentPromptQuestion?: { id: string; number: number };
+    /** A question reopens a prior obligation even if the child has not answered yet. */
+    subagentPromptQuestion?: SubagentQuestion;
   }> | null;
   providerData?: AssistantProviderData;
   contextTokens?: Readonly<MessageContextTokenAttribution> | null;

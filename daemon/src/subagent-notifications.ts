@@ -23,7 +23,7 @@ import { copyFileSync, existsSync, readFileSync } from "fs";
 import { join } from "path";
 import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
-import { MAX_EXO_SUBAGENT_DEPTH, type Block, type StoredMessage, type TaskReply, type UserMessageAutomation } from "./messages";
+import { MAX_EXO_SUBAGENT_DEPTH, type Block, type StoredMessage, type SubagentQuestion, type TaskReply, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
 import { hasMessageMetadata } from "./persistence";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
@@ -760,9 +760,10 @@ export function recoverSubagentQuestion(notificationId: string, questionNumber: 
  * message joined the turn. A record whose own task was admitted at
  * `messageStartedAt` is that message, not a question about it.
  */
-export function markSubagentNotificationsAsked(childConvId: string, parentConvId: string, messageStartedAt?: number): void {
+export function markSubagentNotificationsAsked(childConvId: string, parentConvId: string, messageStartedAt?: number): SubagentQuestion | undefined {
   ensureLoaded();
   let changed = false;
+  let question: SubagentQuestion | undefined;
   for (const record of notifications.values()) {
     if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running") continue;
     // A legacy record asked once is asked; under contract 2 each question resets the report.
@@ -772,10 +773,13 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
     // can share this timestamp, but the parent's question is a separate ask.
     if (isTaskPrompt(record, messageStartedAt)) continue;
     // Contract 2: the question needs an answer, even if the turn reported before it came.
-    markAsked(record, (record.questionNumber ?? 0) + 1);
+    const number = (record.questionNumber ?? 0) + 1;
+    markAsked(record, number);
+    if (record.contract === 2) question = { id: record.id, number };
     changed = true;
   }
   if (changed) save();
+  return question;
 }
 
 /** Record which ready notices are known not to be in flight. This file must

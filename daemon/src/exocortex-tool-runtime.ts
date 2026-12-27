@@ -25,7 +25,7 @@ import { log } from "./log";
 import { requestDaemonRestart, type RestartRequestOptions } from "./requested-restart";
 import {
   MAX_ACTIVE_EXO_SUBAGENTS_GLOBAL, MAX_ACTIVE_EXO_SUBAGENTS_PER_PARENT, SUBAGENTS_FOLDER_NAME,
-  type Conversation, type EffortLevel, type ProviderId, type SubagentPolicy,
+  type Conversation, type EffortLevel, type ProviderId, type SubagentPolicy, type SubagentQuestion,
 } from "./messages";
 import type { UserMessageAutomation } from "@exocortex/shared/protocol";
 import type { AssistantTurnOutcome } from "./orchestrator";
@@ -46,7 +46,7 @@ export function getExocortexToolRuntime(server: DaemonServer): ExocortexToolRunt
 export interface ExocortexToolRuntimeDependencies {
   server: DaemonServer;
   runTurn(convId: string, text: string, maxDepth: number | null, startedAt: number,
-    automation: UserMessageAutomation): Promise<AssistantTurnOutcome>;
+    automation: UserMessageAutomation, resumedQuestion?: SubagentQuestion): Promise<AssistantTurnOutcome>;
   beginParentNotification?(parent: { convId: string; maxChars?: number }, childConvId: string,
     task: string, childStartedAt: number, subagentMaxDepth: number | null, trackAsSubagent: boolean, trigger?: string,
     asked?: boolean): unknown;
@@ -628,9 +628,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           // Its reply answers this caller, so it reports even if the child is still working.
           // A conversation it doesn't parent learns who asks and how to answer; a child knows its parent.
           const prompt = ownChild ? text : `${askHeader(parentId)}\n\n${text}`;
-          if (!continuesSleepingTask) deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
+          let resumedQuestion: SubagentQuestion | undefined;
+          if (continuesSleepingTask) resumedQuestion = markSubagentNotificationsAsked(convId, parentId);
+          else deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
             ownChild ? "your message" : undefined, true);
-          else markSubagentNotificationsAsked(convId, parentId);
           const notificationId = runningSubagentNotificationId(convId);
           const title = convStore.subagentTaskTitle(convId) || "Subagent task";
           if (ownChild) track(parentId, convId, true, { title, startedAt });
@@ -645,7 +646,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           };
           // Admission is synchronous, so no other turn can start in between.
           let turn: Promise<AssistantTurnOutcome>;
-          try { turn = deps.runTurn(convId, prompt, maxDepth, startedAt, automation); }
+          try { turn = deps.runTurn(convId, prompt, maxDepth, startedAt, automation, resumedQuestion); }
           catch (error) { turn = Promise.reject(error); }
           void turn.then(finish).catch(error => {
             log("error", `exo message to ${convId} failed: ${error instanceof Error ? error.message : String(error)}`);

@@ -31,7 +31,7 @@ import { formatModelDisplayName } from "@exocortex/shared/model-display";
 import { buildExecutor, summarizeTool, toolCallsRequireWatchdogPause } from "./tools/registry";
 import * as convStore from "./conversations";
 import type { DaemonServer, ConnectedClient } from "./server";
-import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, MAX_EXO_SUBAGENT_DEPTH, PROVIDER_NOTICE_KIND, createMessageMetadata, createStoredUserContextCheckpoint, createStoredUserMessage, currentReplayHistoryPrefix, isHistoryMessage, isRealUserMessage, isReplayHistoryMessage, isValidActiveContextCached, type ActiveContext, type StoredMessage, type ApiContentBlock, type ApiMessage, type Block, type Conversation, type UserMessageAutomation, type MessageBilling } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, MAX_EXO_SUBAGENT_DEPTH, PROVIDER_NOTICE_KIND, createMessageMetadata, createStoredUserContextCheckpoint, createStoredUserMessage, currentReplayHistoryPrefix, isHistoryMessage, isRealUserMessage, isReplayHistoryMessage, isValidActiveContextCached, type ActiveContext, type StoredMessage, type SubagentQuestion, type ApiContentBlock, type ApiMessage, type Block, type Conversation, type UserMessageAutomation, type MessageBilling } from "./messages";
 import type { ContentBlock as ProviderContentBlock, QueuedInput, QueuedInputSource, StreamRetryMetadata } from "./providers/types";
 import type { QueuedMessage } from "./message-queue";
 import type { ImageAttachment } from "@exocortex/shared/messages";
@@ -273,6 +273,8 @@ interface AssistantTurnOptions {
   /** Durable detached-child notification accepted by this user turn. */
   subagentNotificationId?: string;
   directSendId?: string;
+  /** A direct message waking a suspended child already marked this question. */
+  resumedQuestion?: SubagentQuestion;
   /** Durable daemon queue identity accepted by this user turn. */
   queueEntryId?: string;
   /** His message replies to this chat id (SendMessageCommand.replyTo); a queue entry's own replyTo wins. */
@@ -316,7 +318,7 @@ export async function orchestrateSendMessage(
   startedAt: number,
   ext: OrchestrationCallbacks,
   images?: ImageAttachment[],
-  policy: SubagentTurnPolicy = {},
+  policy: SubagentTurnPolicy & Pick<AssistantTurnOptions, "resumedQuestion"> = {},
 ): Promise<AssistantTurnOutcome> {
   return await orchestrateAssistantTurn(server, client, reqId, convId, startedAt, ext, {
     ...policy,
@@ -951,7 +953,11 @@ async function orchestrateAdmittedAssistantTurn(
         ...(prompt.messageId ? { messageId: prompt.messageId } : {}),
         ...(prompt.replyTo ? { replyTo: prompt.replyTo } : {}),
       });
-      if (!blockedByKey && !options.replyAwaited) stampQueuedSubagentQuestion(convId, acceptedUserMessage, admittedText);
+      if (options.resumedQuestion && runningSubagentNotificationId(convId) === options.resumedQuestion.id) {
+        // A crash can leave the earlier report on disk alongside
+        // this new prompt. Recovery must see which question the prompt asks.
+        acceptedUserMessage.metadata = { ...acceptedUserMessage.metadata!, subagentPromptQuestion: options.resumedQuestion };
+      } else if (!blockedByKey && !options.replyAwaited) stampQueuedSubagentQuestion(convId, acceptedUserMessage, admittedText);
     } catch (error) {
       return couldNotLoad(error, "prepare");
     }
@@ -990,7 +996,9 @@ async function orchestrateAdmittedAssistantTurn(
     }
     // A subagent woken by automated input after its task reported: its reply goes up too.
     if (automation) {
-      if (!blockedByKey && !options.replyAwaited) getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
+      if (!blockedByKey && !options.replyAwaited && !options.resumedQuestion) {
+        getSubagentNotificationRuntime(server)?.relayFollowUp?.(convId, automation, admittedText, startedAt);
+      }
     } else {
       ownerInTurn = true;
       convStore.noteOwnerTurnInChain(convId);
