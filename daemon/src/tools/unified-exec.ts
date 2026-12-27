@@ -15,6 +15,7 @@ import type { Tool, ToolExecutionContext, ToolResult } from "./types";
 import { safeSlice } from "./util";
 import { spawnShellRunner, toolOutputPath, waitForShellStart } from "./shell-runner";
 import { bash, killProcessGroup } from "./bash";
+import { raceAbort } from "../abort";
 import { getDaemonShutdownMode } from "../daemon-lifecycle";
 import { recordBackgroundTaskCompletion } from "../conversation-activity";
 import { toolTextSource } from "./tool-text";
@@ -312,7 +313,9 @@ async function executeCommand(input: Record<string, unknown>, context?: ToolExec
     try { await waitFor(active, Promise.race([active.done, manual.promise]), Math.max(0, yieldMs - (Date.now() - startedAt)), signal); }
     finally { context?.registerBackgrounder?.(null); }
     await detach(active, signal);
-    return await result(active, startedAt, tokens);
+    // Until this first response returns, nobody has the session id. The
+    // registry drops an interrupted result, so stop even if disk I/O stalls.
+    return await raceAbort(result(active, startedAt, tokens), signal);
   } catch (error) {
     if (session && !session.closed) stop(session);
     return { output: `exec_command: ${error instanceof Error ? error.message : String(error)}`, isError: true };

@@ -315,6 +315,35 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     expect(second.output).toStartWith("€ RESULT=42\n");
   });
 
+  test("an abort during the initial capture read stops a detached session whose id was never returned", async () => {
+    const controller = new AbortController();
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const openFile = fs.open;
+    const open = spyOn(fs, "open").mockImplementationOnce(async (...args) => {
+      reading.resolve();
+      await release.promise;
+      return openFile(...args);
+    });
+    const command = run("read -r forever", { yield_time_ms: 0 }, context, controller.signal);
+    const observed = raceAbort(command, controller.signal);
+    try {
+      await reading.promise;
+      const session = [...internals.sessions.values()].at(-1)!;
+      expect(session.backgrounded).toBe(true);
+      controller.abort();
+      await expect(observed).rejects.toThrow("Aborted");
+      // The file read can block independently of the process or its pipes.
+      for (let i = 0; i < 200 && !session.closed; i++) await Bun.sleep(5);
+      expect(session.closed).toBe(true);
+    } finally {
+      open.mockRestore();
+      release.resolve();
+      internals.stopAll();
+      await command;
+    }
+  });
+
   test("an interrupted poll cannot consume unread output while the capture is being read", async () => {
     const dir = await mkdtemp(join(tmpdir(), "exec-poll-"));
     const outputPath = join(dir, "capture");
