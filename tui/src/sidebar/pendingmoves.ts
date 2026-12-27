@@ -2,7 +2,7 @@ import type { SidebarItemRef } from "../messages";
 import { editConversation, editFolder } from "./version";
 import type { SidebarItemOrderUpdate, SidebarStatePatchedEvent } from "../protocol";
 import { sidebarItemKey as itemKey } from "./items";
-import type { SidebarState } from "./state";
+import { folderById, type SidebarState } from "./state";
 
 /** How long an unanswered move keeps masking authoritative state. */
 const PENDING_MOVE_TTL_MS = 10_000;
@@ -97,6 +97,14 @@ export function acknowledgePatchEcho(sidebar: SidebarState, patch: SidebarStateP
       && (placement.pinned === undefined || placement.pinned === upsert.pinned);
   }));
   if (exact) {
+    // A move also changes the inherited instructions in the folder menu.
+    // Keep the daemon's text only while it describes the current parent.
+    for (const row of patch.folders ?? []) {
+      const folder = folderById(sidebar, row.id);
+      if (folder && folder.parentId === row.parentId && folder.effectiveInstructions !== row.effectiveInstructions) {
+        editFolder(sidebar, folder, { effectiveInstructions: row.effectiveInstructions });
+      }
+    }
     exact.acknowledged = true;
     prune(sidebar);
     return true;

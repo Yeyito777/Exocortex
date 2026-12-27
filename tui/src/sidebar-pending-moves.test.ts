@@ -5,6 +5,7 @@ import type { ConversationSummary, FolderSummary } from "./messages";
 import type { Event } from "./protocol";
 import { buildDisplayRows } from "./sidebar";
 import { addOptimisticConversation, createSidebarState } from "./sidebar";
+import { folderOwnInstructions } from "./sidebar/actionmenu";
 import { applyPendingSidebarItemsMove } from "./sidebar/optimisticmove";
 import { overlayPendingSidebarMoves } from "./sidebar/pendingmoves";
 import type { SidebarFolderView } from "./sidebar/tree";
@@ -291,6 +292,28 @@ for (const view of ["navigate", "tree"] as const) {
 }
 
 describe("optimistic sidebar moves", () => {
+  test.each(["once", "twice", "reverse"])("a moved folder keeps the correct instructions preview after its patch (%s)", order => {
+    const state = setup("tree");
+    const { sidebar } = state;
+    const item = { type: "folder", id: "delta" } as const;
+    const own = "# Context from AGENTS.md:\nFolder rules";
+    const move = (id: string): Event => {
+      const parent = sidebar.folders.find(folder => folder.id === id)!;
+      parent.effectiveInstructions = `# Context from AGENTS.md:\nRules for ${id}`;
+      expect(applyPendingSidebarItemsMove(sidebar, [item], id, undefined, {})).not.toBeNull();
+      const moved = sidebar.folders.find(folder => folder.id === item.id)!;
+      return { type: "sidebar_state_patched", folders: [{ ...moved, effectiveInstructions: parent.effectiveInstructions + "\n\n" + own }] };
+    };
+    sidebar.folders.find(folder => folder.id === item.id)!.effectiveInstructions = own;
+    const patches = [move("alpha")];
+    if (order !== "once") patches.push(move("gamma"));
+    if (order === "reverse") patches.reverse();
+    for (const patch of patches) handleEvent(patch, state, daemon);
+    expect(sidebar.pendingMoves).toHaveLength(0);
+    expect(sidebar.folders.find(folder => folder.id === item.id)?.parentId).toBe(order === "once" ? "alpha" : "gamma");
+    expect(folderOwnInstructions(sidebar, item.id)).toBe("Folder rules");
+  });
+
   test("a folder move can also patch its newly muted children", () => {
     const state = setup("tree");
     const sidebar = state.sidebar;
