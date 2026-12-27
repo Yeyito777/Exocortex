@@ -2053,6 +2053,26 @@ describe("sidebar Ctrl scrolling", () => {
     expect(press(0)).toEqual({ type: "load_conversation", convId: "conv-3" });
   });
 
+  test("scrolling near the bottom locates the selected row without scanning the hidden prefix", () => {
+    const state = setupSidebarScrollState();
+    const sidebar = state.sidebar;
+    sidebar.conversations = Array.from({ length: 500 }, (_, i) => conversation(`conv-${i}`, i));
+    sidebar.scrollOffset = 490;
+    sidebar.selectedIndex = 490;
+    sidebar.selectedId = "conv-490";
+    let reads = 0;
+    sidebar.selectedItem = { type: "conversation", get id() { reads++; return "conv-490"; } };
+    renderSidebar(sidebar, state.rows, true, state.convId);
+    expect(sidebar.scrollOffset).toBe(490);
+    handleFocusedKey({ type: "ctrl-e" }, state);
+    expect(sidebar.selectedId).toBe("conv-491");
+    expect(reads).toBeLessThan(20);
+    // A jump or a newly shortened list can leave the selection before the old viewport.
+    focusConversationById(sidebar, "conv-10");
+    renderSidebar(sidebar, state.rows, true, state.convId);
+    expect(sidebar.scrollOffset).toBe(10);
+  });
+
   test("the last sidebar row is reachable when its full viewport starts on the pinned divider", () => {
     const state = setupSidebarScrollState();
     // Six slots, so the only full view of the last five chats has

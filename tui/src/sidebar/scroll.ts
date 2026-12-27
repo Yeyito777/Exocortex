@@ -56,7 +56,9 @@ function applySidebarCursorViewport(
   const target = nearestDisplayEntry(displayRows, edgeCursorRow, preferredStep);
   if (target == null) return;
 
-  focusSidebarItem(sidebar, target);
+  // A label or divider can push the target off this row. focusSidebarItem
+  // checks the ID before using the row's conversation index.
+  focusSidebarItem(sidebar, target, displayRows[edgeCursorRow]?.convIdx);
 
   // Keep the shared scroll result, then re-run the shared visibility clamp using
   // the actual entry row we landed on (labels/delimiters are skipped by selection).

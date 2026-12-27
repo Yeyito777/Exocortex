@@ -1,12 +1,11 @@
 import { conversationActivityState, unreadMessageCount, sidebarConversationActivityContext, type SidebarActivityInputs } from "./activityindicator";
-import { sameSidebarItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
-import { focusSidebarItem } from "./selection";
+import { findSelectedRow, focusSidebarItem } from "./selection";
 import type { SidebarState } from "./state";
 
 export function moveSelection(sidebar: SidebarState, delta: number): void {
   const rows = buildDisplayRows(sidebar);
-  const current = rows.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem));
+  const current = findSelectedRow(rows, sidebar);
   if (current !== -1 && delta === 0) return;
   const step = delta < 0 ? -1 : 1;
   const start = current === -1 ? (step > 0 ? 0 : rows.length - 1) : current + step;
@@ -30,7 +29,7 @@ function moveToEntry(
   delta: 1 | -1,
   matches: (row: DisplayRow) => boolean,
 ): void {
-  const anchor = rows.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem));
+  const anchor = findSelectedRow(rows, sidebar);
   // Only check activity (including inherited mutes) as far as the next match.
   const count = anchor < 0 ? rows.length : rows.length - 1;
   let index = anchor < 0 && delta < 0 ? rows.length : anchor;
@@ -87,7 +86,7 @@ export function finishedUnreadConversationFrom(
 ): string | null {
   const entries = buildDisplayRows(sidebar);
   const count = entries.length;
-  let anchor = sidebar.selectedItem ? entries.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem)) : -1;
+  let anchor = findSelectedRow(entries, sidebar);
   if (anchor === -1 && currentConvId) {
     anchor = entries.findIndex(row => row.item?.type === "conversation" && row.item.id === currentConvId);
   }

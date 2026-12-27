@@ -74,6 +74,17 @@ export function focusPreviousEnteredConversation(sidebar: SidebarState): boolean
   return focusConversationById(sidebar, sidebar.previousEnteredId);
 }
 
+/** The cursor stays on screen as we scroll, or one row above it just
+ * before scrolling up. A jump or a layout change can put it anywhere. */
+export function findSelectedRow(rows: readonly DisplayRow[], sidebar: SidebarState): number {
+  const item = sidebar.selectedItem;
+  if (!item) return -1;
+  const start = Math.max(0, Math.min(rows.length, sidebar.scrollOffset - 1));
+  for (let i = start; i < rows.length; i++) if (sameItem(rows[i].item ?? null, item)) return i;
+  for (let i = 0; i < start; i++) if (sameItem(rows[i].item ?? null, item)) return i;
+  return -1;
+}
+
 export function selectedDisplayRow(displayRows: readonly DisplayRow[], sidebar: SidebarState): number {
   if (!sidebar.selectedItem) {
     const legacyConv = sidebar.selectedId
@@ -81,7 +92,7 @@ export function selectedDisplayRow(displayRows: readonly DisplayRow[], sidebar: 
       : sidebar.conversations[sidebar.selectedIndex];
     if (legacyConv) focusSidebarItem(sidebar, { type: "conversation", id: legacyConv.id });
   }
-  const row = displayRows.findIndex(dr => sameItem(dr.item ?? null, sidebar.selectedItem));
+  const row = findSelectedRow(displayRows, sidebar);
   if (row !== -1) return row;
   const firstEntry = displayRows.findIndex((dr) => dr.type === "entry");
   return firstEntry === -1 ? 0 : firstEntry;
