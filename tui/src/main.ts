@@ -2592,6 +2592,15 @@ function handleKey(key: KeyEvent, next?: InputEvent): void {
           // the daemon; that successor must not inherit the stale interrupt.
           const expectedStartedAt = state.pendingAI?.metadata?.startedAt;
           const expectedTurnId = state.pendingAI?.metadata?.streamTurnId;
+          // A correction can show as running before its rewind receipt.
+          // Only this client has the send, so aborting the daemon cannot stop it.
+          const edit = currentEdit();
+          if (edit?.resend && edit.resend.startedAt === expectedStartedAt && !expectedTurnId) {
+            clearStreamTick();
+            restoreDeferredEditResend(edit.resend, "Interrupted");
+            delete edit.resend;
+            break;
+          }
           if (isStreaming(state)) stopLocally(convId, expectedStartedAt ?? null);
           daemon.abort(convId, expectedStartedAt, expectedTurnId);
         }

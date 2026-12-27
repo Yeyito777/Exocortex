@@ -31,23 +31,26 @@ async function edits(leave = true) {
     type("\x10");
     await waitFor(() => commands.some(c => c.type === "unsubscribe" && c.convId === first.convId));
   }
-  return { prompt, type, edit, broadcast, commands, first, screen, fakeDaemon };
+  function confirmFirst() {
+    const { convId, reqId, operationId } = first;
+    broadcast({ type: "conversation_unwound", convId, reqId, operationId, status: "applied",
+      userMessageIndex: 0, historyTotalEntries: 0, contextTokens: 0,
+      summary: { id: convId, title: convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+        createdAt: 1, updatedAt: 1, marked: false, pinned: false, streaming: false, unread: false, messageCount: 0, sortOrder: 0 } });
+    broadcast({ type: "system_message", convId, text: "cut accepted" });
+  }
+  return { prompt, type, edit, broadcast, commands, first, confirmFirst, screen, fakeDaemon };
 }
 
 test("a replayed rewind can confirm before the new daemon negotiates send receipts", async () => {
   if (process.platform === "win32") return;
-  const { prompt, type, commands, first, screen, broadcast, fakeDaemon } = await edits(false);
+  const { prompt, type, commands, confirmFirst, screen, broadcast, fakeDaemon } = await edits(false);
   type(" again\r");
   await waitFor(() => !prompt().includes("original") && screen.plainRows().join("").includes("original again"));
   fakeDaemon.holdPong();
   fakeDaemon.dropConnections();
   await waitFor(() => commands.filter(c => c.type === "unwind_conversation").length === 2);
-  const { convId, reqId, operationId } = first;
-  broadcast({ type: "conversation_unwound", convId, reqId, operationId, status: "applied",
-    userMessageIndex: 0, historyTotalEntries: 0, contextTokens: 0,
-    summary: { id: convId, title: convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
-      createdAt: 1, updatedAt: 1, marked: false, pinned: false, streaming: false, unread: false, messageCount: 0, sortOrder: 0 } });
-  broadcast({ type: "system_message", convId, text: "cut accepted" });
+  confirmFirst();
   await waitFor(() => screen.plainRows().some(row => row.includes("cut accepted")));
   const sends = () => commands.filter(c => c.type === "send_message");
   expect(sends()).toEqual([]);
@@ -170,5 +173,19 @@ test("signing in cannot release a correction after the rewind failed", async () 
   broadcast({ type: "auth_status", message: "status restored" });
   await waitFor(() => seen("status restored"));
   expect(commands.filter(c => c.type === "send_message")).toEqual([]);
+  expect(prompt()).toContain("original again");
+}, 15_000);
+
+test("Stop cancels an edited message still waiting for its rewind", async () => {
+  if (process.platform === "win32") return;
+  const { prompt, type, commands, confirmFirst, screen } = await edits(false);
+  const seen = (text: string) => screen.plainRows().join(" ").includes(text);
+  type(" again\r");
+  await waitFor(() => !prompt().includes("original") && seen("original again"));
+  type("\x11");
+  await waitFor(() => seen("Interrupted") || prompt().includes("original again"));
+  confirmFirst();
+  await waitFor(() => seen("cut accepted"));
+  expect(commands.filter(c => c.type === "send_message" || c.type === "abort")).toEqual([]);
   expect(prompt()).toContain("original again");
 }, 15_000);
