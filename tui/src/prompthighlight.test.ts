@@ -159,6 +159,26 @@ describe("prompt highlighting", () => {
     }
   });
 
+  test("case-insensitive /queue matches end at word boundaries in the original input", () => {
+    const state = createInitialState();
+    state.sidebar.conversations = [conversation("team", "İstanbul"), conversation("short", "i")];
+    state.sidebar.folders = [folder("logs", "i\u0307")];
+    const resolve = (text: string) => matchQueueTargetAfterCommand(state, "/queue " + text, 6);
+    expect(resolve("i\u0307stanbul after")).toEqual({
+      target: { type: "conversation", convId: "team", label: "İstanbul" }, end: "/queue i\u0307stanbul".length,
+    });
+    expect(resolve("İ after")).toEqual({
+      target: { type: "folder", folderId: "logs", label: "i\u0307" }, end: "/queue İ".length,
+    });
+    expect(resolve("İx after")).toBeNull();
+    const input = "/queue 📁 İ\nask /go";
+    expect(highlightPromptInput(state, [input], input, [0])).toEqual([
+      theme.command + "/queue 📁 İ" + theme.reset + "\nask " + theme.command + "/go" + theme.reset,
+    ]);
+    state.sidebar.folders = [];
+    expect(resolve("İ after")).toBeNull();
+  });
+
   test("highlighting /queue avoids sorting unrelated conversations or counting their folders", () => {
     const state = createInitialState();
     let reads = 0;

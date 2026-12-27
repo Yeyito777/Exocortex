@@ -121,17 +121,18 @@ function isBoundary(text: string, index: number): boolean {
  * without sorting matches, looking up their locations or counting children. */
 function bestQueueTargetPrefixMatch(state: RenderState, text: string): { target: QueueWaitTarget; length: number } | null {
   const lower = text.toLowerCase();
-  const matches = (form: string) => form.length > 0 && form.length <= lower.length
-    && isBoundary(text, form.length) && lower.startsWith(form.toLowerCase());
+  // Compare boundaries and rank lengths in the same string. Lowercasing
+  // İ, for example, produces two code points and shifts every later index.
+  const ascii = !/[^\x00-\x7F]/.test(lower);
+  const matchLength = (form: string) => {
+    if (!form || form.length > lower.length || (ascii && !isBoundary(lower, form.length))) return 0;
+    const folded = form.toLowerCase();
+    return lower.startsWith(folded) && isBoundary(lower, folded.length) ? folded.length : 0;
+  };
   let length = 0;
   let conversation: ConversationSummary | undefined;
   for (const conv of state.sidebar.conversations) {
-    const title = conversationTitle(conv);
-    const id = conv.id.trim();
-    let size = matches(title) ? title.length : 0;
-    // As in uniqueStrings, an ID identical to the title after case folding
-    // is one form even if lowercasing changes its length.
-    if (id.length > size && matches(id) && id.toLowerCase() !== title.toLowerCase()) size = id.length;
+    const size = Math.max(matchLength(conversationTitle(conv)), matchLength(conv.id.trim()));
     if (size && (size > length || (size === length && conversation && newestConversationFirst(conv, conversation) < 0))) {
       conversation = conv;
       length = size;
@@ -141,11 +142,21 @@ function bestQueueTargetPrefixMatch(state: RenderState, text: string): { target:
   for (const item of state.sidebar.folders) {
     const label = folderLabel(state, item);
     for (const form of uniqueStrings([`${FOLDER_ICON} ${label}`, label, item.name, item.id])) {
-      if (!matches(form)) continue;
-      if (form.length > length || (form.length === length && folder && compareFolders(item, folder) < 0)) {
+      const size = matchLength(form);
+      if (size > length || (size === length && folder && compareFolders(item, folder) < 0)) {
         folder = item;
-        length = form.length;
+        length = size;
       }
+    }
+  }
+  // Convert only the winning boundary back to the typed UTF-16 offset.
+  if (length && lower.length !== text.length) {
+    let remaining = length;
+    length = 0;
+    for (const char of text) {
+      length += char.length;
+      remaining -= char.toLowerCase().length;
+      if (remaining === 0) break;
     }
   }
   if (folder) return { target: { type: "folder", folderId: folder.id, label: folderLabel(state, folder) }, length };
