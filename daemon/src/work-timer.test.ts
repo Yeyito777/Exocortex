@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { configuredCaseStore, runSqliteCases } from "./sqlite-cases-test-helper";
 import { interruptedRunWorkTimer, sleptLong } from "./work-timer";
 import { CONTEXT_COMPACTION_FINISHED_KIND, createMessageMetadata, type StoredMessage } from "./messages";
 
@@ -11,13 +13,12 @@ const user = (): StoredMessage => ({
 });
 
 describe("work timer", () => {
-  test("passes isolated daemon lifecycle checks", () => {
-    const child = Bun.spawnSync([process.execPath, "test", `${import.meta.dir}/work-timer-integration.cases.ts`], {
-      cwd: `${import.meta.dir}/..`, env: process.env, stdout: "pipe", stderr: "pipe",
-      timeout: 60_000, killSignal: "SIGKILL",
-    });
-    expect(child.exitCode, child.stdout.toString() + child.stderr.toString()).toBe(0);
-  });
+  // The eight cases have individual timeouts. Give the wrapper time to
+  // start the isolated orchestrator as well as to collect their results.
+  test("passes isolated daemon lifecycle checks", () =>
+    runSqliteCases(join(import.meta.dir, "work-timer-integration.cases.ts"), 8, {
+      stores: [configuredCaseStore()],
+    }), 60_000);
 
   test("a replay after a restart continues the interrupted run without charging the downtime", () => {
     // 110 s of work in the run before the daemon went down at 134 s.

@@ -28,14 +28,20 @@ const toolRound = (id: string, name: string, input: Record<string, unknown>) => 
 const advance = (ms: number) => setSystemTime(new Date(Date.now() + ms));
 const latestOrigin = (events: any[]) => events.findLast(event => event.type === "streaming_started").workTimerStartedAt;
 
-/** Resolve once the conversation's whole turn chain is over; fail fast otherwise. */
-async function untilIdle(id: string, ms = 2_000): Promise<void> {
-  const deadline = performance.now() + ms;
-  while (conversations.isStreaming(id)) {
-    if (performance.now() > deadline) throw new Error(`${id} still streaming after ${ms} ms`);
+// These cases advance the system clock inside a turn. Bound every wait
+// with the monotonic clock, including when a tool never registers.
+async function waitFor(ready: () => boolean | undefined, label: string): Promise<void> {
+  const deadline = performance.now() + 2_000;
+  while (!ready()) {
+    if (performance.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
     await Bun.sleep(1);
   }
 }
+
+const untilIdle = (id: string) => waitFor(() => !conversations.isStreaming(id), `${id} to stop streaming`);
+const untilChrono = (id: string) => waitFor(() => conversations.getActiveBackgroundableToolName(id) === "chrono", `${id} to start chrono`);
+const untilTask = (id: string, taskId: string) =>
+  waitFor(() => conversations.getSummary(id)?.tasks?.some(task => task.id === taskId), taskId);
 
 test("a run from idle starts at 0 whatever starts it, even seconds after the last run", async () => {
   const id = `work-timer-idle-${Date.now()}`;
@@ -254,7 +260,7 @@ test("a long chrono sleep inside a Claude Code call is never charged: work after
   // Claude Code runs chrono over MCP inside its own call, never suspending.
   async function sleepInsideCall(callId: string, sleptMs: number, toolExecutor: any, signal?: AbortSignal) {
     const pending = toolExecutor([{ id: callId, name: "chrono", input: { action: "sleep", duration: "2h" } }], signal);
-    while (conversations.getActiveBackgroundableToolName(id) !== "chrono") await Bun.sleep(1);
+    await untilChrono(id);
     advance(sleptMs);
     conversations.backgroundActiveTool(id, "steer");
     await pending;
@@ -312,7 +318,7 @@ test("a long limit that ends early is no long sleep: the timer picks up where it
     streamMessageFn: async (_provider, _messages, _model, _streamCallbacks, options: any) => {
       // As a `chrono wait` with a 30 minute limit whose task finishes at once.
       const pending = options.toolExecutor([{ id: "toolu_early", name: "chrono", input: { action: "sleep", duration: "30m" } }], options.signal);
-      while (conversations.getActiveBackgroundableToolName(id) !== "chrono") await Bun.sleep(1);
+      await untilChrono(id);
       frozenAt = conversations.getSummary(id)!.tasks!.find(task => task.id === "chrono:sleep:toolu_early")!.startedAt;
       advance(sleptMs);
       wokeAt = Date.now();
@@ -357,12 +363,11 @@ test("overlapping chrono sleeps inside a Claude Code call are one sleep", async 
           .catch(() => {});
         return { stop: () => stop.abort(), done };
       };
-      const sleeping = (callId: string) => conversations.getSummary(id)?.tasks?.some(task => task.id === `chrono:sleep:${callId}`);
       const first = sleep("toolu_first");
-      while (!sleeping("toolu_first")) await Bun.sleep(1);
+      await untilTask(id, "chrono:sleep:toolu_first");
       advance(120_000);
       const second = sleep("toolu_second");
-      while (!sleeping("toolu_second")) await Bun.sleep(1);
+      await untilTask(id, "chrono:sleep:toolu_second");
       advance(120_000);
       first.stop();
       await first.done;
@@ -402,7 +407,7 @@ test("a long chrono wait inside a Claude Code call is work: the timer runs throu
       setBackgroundTaskActive(id, "bash:suite", true, { title: "test suite", startedAt: Date.now() });
       const pending = options.toolExecutor([{ id: "toolu_wait", name: "chrono",
         input: { action: "wait", task_id: "bash:suite", max_wait: "9m" } }], options.signal);
-      while (!conversations.getSummary(id)?.tasks?.some(task => task.id === "chrono:wait:toolu_wait")) await Bun.sleep(1);
+      await untilTask(id, "chrono:wait:toolu_wait");
       advance(6 * 60_000);
       setBackgroundTaskActive(id, "bash:suite", false);
       await pending;

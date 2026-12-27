@@ -1,6 +1,11 @@
 import { expect } from "bun:test";
 import { basename, join } from "node:path";
 
+/** The backend of a plain daemon test, unless the caller opted into SQLite. */
+export function configuredCaseStore(): "inline" | "json" {
+  return process.env.EXOCORTEX_CONVERSATION_STORE?.trim().toLowerCase() === "sqlite" ? "inline" : "json";
+}
+
 /**
  * Run related .cases.ts files in one isolated process per store. Each gets
  * a fresh config dir. The two defaults exercise SQLite writes on the main
