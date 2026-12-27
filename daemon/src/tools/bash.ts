@@ -33,6 +33,7 @@ import {
   removeBackgroundTaskRecord,
   restoreBackgroundTaskNotification,
   suppressBackgroundTaskNotification,
+  trackBackgroundTaskChannel,
 } from "../background-task-state";
 import { toolTextSource } from "./tool-text";
 import { jsonLine } from "./json-line";
@@ -656,6 +657,7 @@ async function executeBashImpl(
       recoveryRecordPath = context?.conversationId
         ? backgroundTaskRecordPath(taskId)
         : undefined;
+      if (recoveryRecordPath) trackBackgroundTaskChannel(recoveryRecordPath, runner);
       if (!writeRunnerRequest({
         type: "background",
         ...(context?.conversationId && recoveryRecordPath ? {

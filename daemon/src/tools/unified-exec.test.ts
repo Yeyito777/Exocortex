@@ -9,6 +9,8 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { execCommand, writeStdin, unifiedExecInternalsForTest as internals } from "./unified-exec";
 import { readBackgroundTaskRecord, removeBackgroundTaskRecord } from "../background-task-state";
+import { BackgroundTaskRecovery } from "../background-task-recovery";
+import * as taskState from "../background-task-state";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "../daemon-lifecycle";
 import type { ActiveToolBackgrounder, BackgroundTaskCompletion, ToolExecutionContext } from "./types";
 import { waitForConversationTask } from "../conversation-activity";
@@ -257,9 +259,17 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
   test.skipIf(process.platform !== "linux")("runner failure kills its detached command and retains recovery evidence", async () => {
     const completions: BackgroundTaskCompletion[] = [];
     const ctx = { ...context, onBackgroundTaskComplete: (value: BackgroundTaskCompletion) => { completions.push(value); } };
-    const initial = JSON.parse((await run(`${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'`, { yield_time_ms: 100 }, ctx)).output);
-    const session = internals.sessions.get(initial.session_id)!;
+    const directory = await mkdtemp(join(tmpdir(), "exec-lost-runner-"));
+    const record = spyOn(taskState, "backgroundTaskRecordPath").mockReturnValue(join(directory, "task.json"));
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged: () => { throw new Error("recovery took over a live runner"); },
+      onComplete: () => { throw new Error("recovered exec should stay silent"); },
+    }, { directory, hasConversation: () => true });
     try {
+      const initial = JSON.parse((await run(`${JSON.stringify(process.execPath)} -e 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'`, { yield_time_ms: 100 }, ctx)).output);
+      const session = internals.sessions.get(initial.session_id)!;
+      recovery.enableCompletionDelivery();
+      expect(readBackgroundTaskRecord(session.recordPath!)?.state).toBe("running");
       session.runner!.kill("SIGKILL");
       await session.done;
       expect(session.runnerFailed).toBe(true);
@@ -268,10 +278,21 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
       expect(polled.isError).toBe(true);
       expect(JSON.parse(polled.output).error).toContain("Shell runner");
       expect(readBackgroundTaskRecord(session.recordPath!)).not.toBeNull();
-      await new Promise(resolve => setTimeout(resolve, 350)); // process-group SIGKILL grace period
-      const stat = await readFile(`/proc/${session.pid}/stat`, "utf8").catch(() => "");
-      expect(stat === "" || stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ")).toBe(true);
-    } finally { removeBackgroundTaskRecord(session.recordPath!); }
+      const stopped = async () => {
+        const stat = await readFile(`/proc/${session.pid}/stat`, "utf8").catch(() => "");
+        return stat === "" || stat.slice(stat.lastIndexOf(")") + 2).startsWith("Z ");
+      };
+      for (let i = 0; i < 200 && !await stopped(); i++) await Bun.sleep(10);
+      expect(await stopped()).toBe(true);
+      // The same daemon can now verify the runner is gone. It must not
+      // leave this running record behind until a future daemon restart.
+      recovery.scan();
+      expect(taskState.listBackgroundTaskRecordPaths(directory)).toEqual([]);
+    } finally {
+      record.mockRestore();
+      recovery.stop();
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test.skipIf(process.platform !== "linux")("a stop kills a worker that ignores SIGTERM and holds neither pipe", async () => {

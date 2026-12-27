@@ -1,6 +1,7 @@
 import {
   backgroundTaskCompletion,
   backgroundTasksDir,
+  hasBackgroundTaskChannel,
   isBackgroundTaskNotificationSuppressed,
   wasCancelledBeforeDetach,
   listBackgroundTaskRecordPaths,
@@ -141,19 +142,18 @@ export class BackgroundTaskRecovery {
   }
 
   private nothingToDo(recordPath: string, record: PersistedBackgroundTask): boolean {
-    if (this.leftToRunner(record) || this.delivering.has(recordPath)) return true;
+    if (this.leftToRunner(recordPath, record) || this.delivering.has(recordPath)) return true;
     if (record.state === "completed") return (!this.deliveryEnabled || backgroundStopPending(recordPath)) && !this.adopted.has(recordPath);
     return this.adopted.has(recordPath) && this.hasConversation(record.ownerConversationId)
       && processIdentityMatches(record.runnerPid, record.runnerStartTime);
   }
 
-  /**
-   * The originating daemon still has the runner's live IPC channel and owns its
-   * normal completion callback. Adoption starts only after PID generation changes.
-   */
-  private leftToRunner(record: PersistedBackgroundTask): boolean {
-    return record.originDaemonPid === this.daemonPid
-      && (record.state === "running" || Date.now() - (record.completion?.endedAt ?? Date.now()) < CURRENT_DAEMON_COMPLETION_GRACE_MS);
+  private leftToRunner(recordPath: string, record: PersistedBackgroundTask): boolean {
+    if (record.originDaemonPid !== this.daemonPid) return false;
+    // PID equality cannot tell us whether this daemon still owns a running
+    // task after launcher loss or PID reuse. The live channel can.
+    if (record.state === "running") return hasBackgroundTaskChannel(recordPath);
+    return Date.now() - (record.completion?.endedAt ?? Date.now()) < CURRENT_DAEMON_COMPLETION_GRACE_MS;
   }
 
   scan(): void {
@@ -173,7 +173,7 @@ export class BackgroundTaskRecovery {
           continue;
         }
 
-        if (this.leftToRunner(record)) continue;
+        if (this.leftToRunner(recordPath, record)) continue;
 
         if (!this.hasConversation(record.ownerConversationId)) {
           this.stopOrphan(recordPath, record);

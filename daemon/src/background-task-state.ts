@@ -1,3 +1,4 @@
+import type { ChildProcess } from "child_process";
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, type Dirent } from "fs";
 import { readdir, readFile } from "fs/promises";
@@ -62,6 +63,22 @@ function recordFileName(taskId: string): string {
 
 export function backgroundTaskRecordPath(taskId: string, directory = backgroundTasksDir()): string {
   return join(directory, recordFileName(taskId));
+}
+
+// A record can be visible before the runner acknowledges detaching. Leave
+// it to that control channel until close, even if the launcher's PID differs
+// from the runner's under systemd. A restart starts with an empty map.
+const liveChannels = new Map<string, ChildProcess>();
+
+export function trackBackgroundTaskChannel(recordPath: string, runner: ChildProcess): void {
+  liveChannels.set(recordPath, runner);
+  runner.once("close", () => {
+    if (liveChannels.get(recordPath) === runner) liveChannels.delete(recordPath);
+  });
+}
+
+export function hasBackgroundTaskChannel(recordPath: string): boolean {
+  return liveChannels.has(recordPath);
 }
 
 export function backgroundTaskSuppressionPath(recordPath: string): string {

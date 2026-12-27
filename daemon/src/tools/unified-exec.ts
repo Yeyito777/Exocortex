@@ -10,7 +10,7 @@ import { open } from "fs/promises";
 import { resolve } from "path";
 import { socketPath } from "@exocortex/shared/paths";
 import { sandboxedShell } from "../app-sandbox-bwrap";
-import { backgroundTaskRecordPath, removeBackgroundTaskRecord } from "../background-task-state";
+import { backgroundTaskRecordPath, removeBackgroundTaskRecord, trackBackgroundTaskChannel } from "../background-task-state";
 import type { Tool, ToolExecutionContext, ToolResult } from "./types";
 import { safeSlice } from "./util";
 import { spawnShellRunner, toolOutputPath, waitForShellStart } from "./shell-runner";
@@ -150,6 +150,7 @@ async function detach(session: Session, signal?: AbortSignal): Promise<void> {
   if (!session.runner || session.backgrounded) return;
   const now = Date.now();
   session.recordPath = session.owner ? backgroundTaskRecordPath(session.taskId) : undefined;
+  if (session.recordPath) trackBackgroundTaskChannel(session.recordPath, session.runner);
   session.runner.stdin.write(jsonLine({
     type: "background",
     ...(session.recordPath ? { recovery: {

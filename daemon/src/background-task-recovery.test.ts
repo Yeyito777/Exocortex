@@ -107,6 +107,32 @@ describe("background task restart recovery", () => {
     }
   });
 
+  test("a prior daemon with the same PID cannot hide a task that lost its runner", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-reused-daemon-"));
+    const taskId = "bash:123:reused-daemon";
+    const path = backgroundTaskRecordPath(taskId, directory);
+    writeBackgroundTaskRecord(path, {
+      version: 1, state: "running", taskId, ownerConversationId: "reused-owner",
+      toolName: "bash", title: "test", startedAt: 10, backgroundedAt: 20,
+      originDaemonPid: process.pid, runnerPid: 0, pid: 0,
+      outputPath: join(directory, "output"), cwd: directory,
+    });
+    const completions: BackgroundTaskCompletion[] = [];
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged() {},
+      onComplete: (_owner, task) => { completions.push(task); },
+    }, { directory, hasConversation: () => true, hasDeliveredCompletion: async () => false });
+    try {
+      recovery.enableCompletionDelivery();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(completions).toMatchObject([{ taskId, failure: "background runner exited before recording command completion" }]);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test.each(["success", "failure", "lost-runner"] as const)("recovers exec %s silently without losing task status", async outcome => {
     const directory = mkdtempSync(join(tmpdir(), `exocortex-exec-recovery-${process.pid}-`));
     const taskId = `exec:123:${outcome}`;
