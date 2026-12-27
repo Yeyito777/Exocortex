@@ -287,6 +287,38 @@ function logicalState(store: SqliteConversationStore, id: string) {
 }
 
 describe("SQLite transaction fault boundaries", () => {
+  test("a checkpoint counts archived bytes during the summary scan, retaining SQLite overflow checks", () => {
+    const store = openEmptyTestStore({ path: pathFor("checkpoint-bytes").path });
+    try {
+      const conv = savedFixture(store, "checkpoint-bytes");
+      const sum = () => store.db.query<{ n: number }, []>("SELECT SUM(content_bytes) AS n FROM messages").get()!.n;
+      const receipt = () => store.db.query<{ archived_bytes: number }, []>("SELECT archived_bytes FROM checkpoint_integrity").get()!;
+      const save = (windowNumber: number) => {
+        conv.activeContext = {
+          version: 1, kind: "openai_native", provider: "openai", model: conv.model,
+          messages: [{ role: "assistant", content: [], providerData: { openai: { compactionItems: [{ encryptedContent: "opaque" }] } } }],
+          transcriptHistoryCount: 2, transcriptPrefixHash: historyPrefixHash(conv.messages, 2),
+          windowId: `${conv.id}:${windowNumber}`, windowNumber, compactedAt: 1, compactionCount: 1,
+        };
+        store.saveContextAttribution(conv);
+      };
+      const queries = spyOn(store.db, "query");
+      try {
+        save(1);
+        expect(queries.mock.calls.filter(([sql]) => /SUM\(content_bytes\)/i.test(sql))).toHaveLength(0);
+      } finally { queries.mockRestore(); }
+      expect(receipt().archived_bytes).toBe(sum());
+
+      // SQLite can sum integers exactly where JavaScript would round an operand.
+      store.db.run("UPDATE messages SET content_bytes=CASE sequence WHEN 0 THEN 9007199254740993 ELSE -9007199254740992 END");
+      save(2);
+      expect(receipt().archived_bytes).toBe(1);
+      store.db.run("UPDATE messages SET content_bytes=9223372036854775807");
+      expect(() => save(3)).toThrow(/integer overflow/);
+      expect(receipt().archived_bytes).toBe(1);
+    } finally { store.close(); }
+  });
+
   test("retains invalid checkpoints across load/save so replay cannot silently rebuild the archive", () => {
     const { path } = pathFor("invalid-checkpoint");
     const store = openEmptyTestStore({ path });

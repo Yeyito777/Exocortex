@@ -1340,28 +1340,41 @@ export class SqliteConversationStore implements ConversationRepository {
     return checkpoint;
   }
 
-  private prefixSummary(id: string, floor: number): string {
+  private prefixSummary(id: string, floor: number): { json: string; bytes?: number } {
     let userCount = 0, messageCount = 0;
+    let bytes: number | undefined = 0;
     const instructions: number[] = [];
     // Only at checkpoint creation / one-time upgrade, never at runtime load.
-    for (const row of this.iterateRows<{ sequence: number; role: StoredMessage["role"]; metadata_json: string | null; is_real_user: number }, [string, number]>(`
-      SELECT sequence,role,metadata_json,is_real_user FROM messages
+    for (const row of this.iterateRows<{
+      sequence: number; role: StoredMessage["role"]; metadata_json: string | null; is_real_user: number; content_bytes: number;
+    }, [string, number]>(`
+      SELECT sequence,role,metadata_json,is_real_user,content_bytes FROM messages
       WHERE conversation_id=? AND sequence<? ORDER BY sequence
     `, id, floor)) {
+      // Ordinary byte counts are exact here. Leave anomalous totals and
+      // integer overflow to SQLite, as on stores without a prefix summary.
+      if (bytes !== undefined) {
+        bytes += row.content_bytes;
+        if (row.content_bytes < 0 || !Number.isSafeInteger(bytes)) bytes = undefined;
+      }
       userCount += row.is_real_user;
       if (row.role === "system_instructions") instructions.push(row.sequence);
       let metadata: StoredMessage["metadata"] = null;
       try { metadata = parseOptional(row.metadata_json); } catch { /* archived bytes are checked on request */ }
       messageCount += countConversationMessages([{ role: row.role, content: "", metadata }]);
     }
-    return JSON.stringify({ userCount, messageCount, instructions });
+    return { json: JSON.stringify({ userCount, messageCount, instructions }), bytes };
   }
 
-  private writeCheckpointReceipt(id: string, payload: string, floor: number, historyFloor: number, titleJson: string, bytes: number, summary?: string): void {
+  private writeCheckpointReceipt(id: string, payload: string, floor: number, historyFloor: number, titleJson: string, archivedBytes?: number): void {
     const payloadHash = integritySha(payload);
     const sparseSchema = this.db.query<{ name: string }, []>("PRAGMA table_info(checkpoint_integrity)").all()
       .some(column => column.name === "prefix_summary_json");
-    const summaryJson = sparseSchema ? summary ?? this.prefixSummary(id, floor) : undefined;
+    const prefix = sparseSchema ? this.prefixSummary(id, floor) : undefined;
+    const summaryJson = prefix?.json;
+    const bytes = archivedBytes ?? prefix?.bytes ?? this.db.query<{ n: number }, [string, number]>(
+      "SELECT COALESCE(SUM(content_bytes),0) AS n FROM messages WHERE conversation_id=? AND sequence<?",
+    ).get(id, floor)!.n;
     const receiptHash = integritySha(JSON.stringify([id, floor, historyFloor, payloadHash, titleJson, bytes,
       ...(sparseSchema ? [summaryJson] : [])]));
     if (sparseSchema) this.db.query("INSERT OR REPLACE INTO checkpoint_integrity VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
@@ -1406,8 +1419,7 @@ export class SqliteConversationStore implements ConversationRepository {
       } catch { /* archival title is optional; bad source is refused on access */ }
     }
     const titleJson = JSON.stringify(title);
-    const bytes = this.db.query<{ n: number }, [string, number]>("SELECT COALESCE(SUM(content_bytes),0) AS n FROM messages WHERE conversation_id=? AND sequence<?").get(id, floor)!.n;
-    this.writeCheckpointReceipt(id, row.payload_json, floor, historyFloor, titleJson, bytes);
+    this.writeCheckpointReceipt(id, row.payload_json, floor, historyFloor, titleJson);
   }
 
   private verifyMessage(row: MessageRow, blobs: MessageBlobRow[]): StoredMessage {
