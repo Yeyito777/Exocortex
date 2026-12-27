@@ -386,9 +386,33 @@ export function rememberHistoryRender(
   return result;
 }
 
+/** Notices and sent messages leave a gap below the spinner. */
+function loadingRows(anchors: RenderState["historyLineAnchors"]): number {
+  if (anchors[0]?.segment !== "history_loading") return 0;
+  return anchors[1]?.segment === "sent_margin_top" || anchors[1]?.segment === "day_margin" ? 2 : 1;
+}
+
 /** Lay the history out (its newest rows first, where that is enough) and keep the rows for scrolling and the cursor. */
 export function layoutHistory(state: RenderState, width: number, messageAreaHeight: number): BuildMessageLinesResult {
+  // The arrays may be reused in place. Capture the row above which the
+  // spinner appears before asking for another layout.
+  const before = loadingRows(state.historyLineAnchors);
+  const first = state.historyLineAnchors[before];
   const result = getHistoryRender(state, width, messageAreaHeight);
+  const after = loadingRows(result.lineAnchors);
+  if (before !== after && first && first.owner === result.lineAnchors[after]?.owner) {
+    // The page itself is remapped on arrival. While it is in flight, a
+    // cursor on the oldest prompt must not become a cursor on Loading...
+    // or { will skip a prompt stacked immediately above it.
+    const move = (cursor: RenderState["historyCursor"]) => ({
+      ...cursor, row: Math.max(0, Math.min(result.lines.length - 1, cursor.row + after - before)),
+    });
+    state.historyCursor = move(state.historyCursor);
+    state.historyVisualAnchor = move(state.historyVisualAnchor);
+    if (state.search?.barOpen && state.search.originChatFocus !== "btw") {
+      state.search.savedHistoryCursor = move(state.search.savedHistoryCursor);
+    }
+  }
   state.historyLines = result.lines;
   state.historyWrapContinuation = result.wrapContinuation;
   state.historyWrapJoiners = result.wrapJoiners;

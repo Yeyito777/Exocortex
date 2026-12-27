@@ -5,6 +5,8 @@ import { advanceDeferredHistoryRender, invalidateHistoryRenderCache, layoutHisto
 import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue, olderHistoryDueAfterLayout } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
+import { applyHistoryAction } from "./historycursor";
+import { closeSearchBar, openSearchBar } from "./search";
 import { createInitialState, type RenderState } from "./state";
 import { createPendingAI, type Message, type MessageMetadata } from "./messages";
 import { handleEvent, type DaemonActions } from "./events";
@@ -278,6 +280,70 @@ describe("scrolling through chat pages", () => {
       expect(cursorLine()).toBe(before);
       expect(state.historyLines === remapped).toBe(true);
     }
+  });
+
+  test("jumping to the previous prompt at a page edge includes the adjacent grouped prompt", () => {
+    const state = chat();
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    state.messages = [user("newest", 3_000), reply("answer", true, 3_000)];
+    state.historyStartIndex = state.historyStartUserIndex = 2;
+    state.historyHasOlder = true;
+    renderSilently(state);
+    state.historyCursor = { row: state.historyMessageBounds[0]!.contentStart, col: 0 };
+    applyHistoryAction("history_prev_message", state);
+    expect(state.pendingHistoryNavigation).toBe("history_prev_message");
+    beginOlderHistoryLoad(state, 15);
+    state.historyLoadingRequestId = "page";
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBe(0);
+    handleEvent({
+      type: "conversation_history_loaded", reqId: "page", convId: state.convId!, requestSource: "viewport",
+      entries: [{ type: "user", text: "first", metadata: meta(1_000) }, { type: "user", text: "middle", metadata: meta(2_000) }],
+      historyStartIndex: 0, historyEndIndex: 2, historyStartUserIndex: 0, historyTotalEntries: 4, hasOlderHistory: false,
+    }, state, daemon);
+    expect(plain(state.historyLines[state.historyCursor.row])).toContain("middle");
+  });
+
+  test("a loading row at the top keeps the visual selection and search origin on their messages", () => {
+    const state = bufferedChat();
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    scrollToTop(state);
+    renderSilently(state);
+    state.historyCursor = { row: state.historyMessageBounds[0]!.contentStart, col: 0 };
+    state.historyVisualAnchor = { row: state.historyMessageBounds[1]!.contentStart, col: 0 };
+    const anchor = () => state.historyLines[state.historyVisualAnchor.row];
+    const before = anchor();
+    openSearchBar(state, "forward");
+    renderSilently(state);
+    scrollToTop(state);
+    beginOlderHistoryLoad(state, 15);
+    renderSilently(state);
+    expect(rowOf(state, "Loading...")).toBe(0);
+    closeSearchBar(state, true);
+    expect(plain(state.historyLines[state.historyCursor.row])).toContain("older question 0");
+    expect(anchor()).toBe(before);
+    state.historyLoadingOlder = false;
+    renderSilently(state);
+    expect(plain(state.historyLines[state.historyCursor.row])).toContain("older question 0");
+    expect(anchor()).toBe(before);
+  });
+
+  test("the extra gap below Loading before a notice also moves the cursor", () => {
+    const state = chat();
+    state.panelFocus = "chat";
+    state.chatFocus = "history";
+    state.historyStartIndex = 4;
+    state.historyHasOlder = true;
+    state.messages = [{ role: "system", text: "aborted", metadata: null }, user("again")];
+    renderSilently(state);
+    state.historyCursor = { row: 0, col: 0 };
+    expect(plain(state.historyLines[0])).toContain("aborted");
+    beginOlderHistoryLoad(state, 15);
+    state.historyLoadingStartedAt = Date.now() - 1000;
+    renderSilently(state);
+    expect(plain(state.historyLines[state.historyCursor.row])).toContain("aborted");
   });
 });
 
