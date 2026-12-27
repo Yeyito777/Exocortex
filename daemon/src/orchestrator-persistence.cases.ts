@@ -2747,6 +2747,119 @@ describe("subagent completion is owned by the turn, not its starter", () => {
     }
   });
 
+  test.each(["load refused", "write uncertain", "stored", "moved", "replaced"])(
+    "a sleeping child's question waits only for prompt acceptance (%s)", async mode => {
+      const { createExocortexToolRuntime } = await import("./exocortex-tool-runtime");
+      const { cancelRunningSubagentNotifications, markSubagentNotificationsReported, retargetSubagentNotifications,
+        pendingSubagentNotificationsStored } = await import("./subagent-notifications");
+      const { setSubagentActive } = await import("./conversation-activity");
+      const { deferChronoSleep, chronoSaved } = await import("./chrono-service");
+      const store = await import("./conversations");
+      const parent = id("sleep-manager"), child = id("sleep-worker"), manager = id("new-manager");
+      for (const chat of [parent, child, manager]) create(chat, "openai", "gpt-5.6-sol");
+      const policy = { parentConversationId: parent, allowEdits: true, parentSystemInstructions: "", depth: 1 };
+      setSubagentPolicy(child, policy);
+      const old = beginPendingSubagentNotification({ convId: parent }, child, "original", 1, 1);
+      markSubagentNotificationsReported(child, parent);
+      appendMessages(child, [
+        createStoredUserMessage("original", "gpt-5.6-sol", 1),
+        { role: "assistant", content: [{ type: "tool_use", id: "sleep", name: "chrono", input: { action: "sleep", duration: "10m" } }], metadata: null },
+      ]);
+      deferChronoSleep({ conversationId: child, toolCallId: "sleep", startedAt: Date.now(), durationMs: 600_000 });
+      await Promise.all([chronoSaved(), pendingSubagentNotificationsStored(), saved(child)]);
+      const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+      const generating = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
+      const loading = mode === "load refused" || mode === "replaced";
+      const read = store.getAsync, save = store.saved;
+      const stalled = spyOn(store, "getAsync").mockImplementation(async (convId, ...args) => {
+        if (convId === child && loading) {
+          entered.resolve();
+          await gate.promise;
+          if (mode === "load refused") throw new Error("Conversation loader queue is full");
+        }
+        return read(convId, ...args);
+      });
+      const writing = spyOn(store, "saved").mockImplementation(async convId => {
+        await save(convId);
+        if (convId === child && !loading && get(child)?.messages.at(-1)?.content === "Another question.") {
+          entered.resolve();
+          await gate.promise;
+          if (mode === "write uncertain") throw new Error("Lost write receipt");
+        }
+      });
+      const stream = mock(async () => {
+        generating.resolve();
+        await answer.promise;
+        return { text: "", thinking: "", stopReason: "stop" as const, blocks: [], toolCalls: [], inputTokens: 1, outputTokens: 1 };
+      });
+      const s = server() as never;
+      let turn: ReturnType<typeof orchestrateSendMessage> | undefined, attempts = 0;
+      const exo = createExocortexToolRuntime({
+        server: s, hasCredentials: () => true,
+        completeParentNotification: (convId, outcome) => { settlePendingSubagentNotifications(convId, outcome); },
+        runTurn: (convId, text, subagentMaxDepth, startedAt, automation, resumedQuestion, onUserMessageCommitted) => {
+          attempts++;
+          return turn = orchestrateSendMessage(s, null, undefined, convId, text, startedAt, callbacks(stream as typeof streamMessage),
+            undefined, { subagentMaxDepth, automation, resumedQuestion, onUserMessageCommitted });
+        },
+      });
+      const running = () => listPendingSubagentNotifications({ childConvId: child, state: "running" });
+      try {
+        let returned = false;
+        const reply = exo.execute({ message: { conversation: child, text: "Another question." } }, parent).finally(() => { returned = true; });
+        await Promise.race([entered.promise, reply]);
+        await pendingSubagentNotificationsStored();
+        expect(returned).toBe(false);
+        expect(running()).toMatchObject([{ id: old.id, reported: true }]);
+        if (mode === "moved") {
+          setSubagentPolicy(child, { ...policy, parentConversationId: manager, reparented: true });
+          retargetSubagentNotifications(child, parent, manager, 1);
+        }
+        if (mode === "replaced") {
+          clearStreamHandoff(child);
+          cancelRunningSubagentNotifications(child);
+          beginPendingSubagentNotification({ convId: parent }, child, "replacement", 2, 1);
+        }
+        gate.resolve();
+        if (mode === "stored" || mode === "moved") {
+          await Promise.race([generating.promise, reply]);
+          for (let i = 0; i < 100 && !returned; i++) await Bun.sleep(2);
+          expect(returned).toBe(true);
+        }
+        const result = await reply;
+        expect(attempts).toBe(1);
+        if (mode === "stored" || mode === "moved") {
+          expect(JSON.parse(result.output)).toMatchObject({ status: "delivered" });
+          await Promise.race([generating.promise, turn!]);
+          expect(stream).toHaveBeenCalledTimes(1);
+          expect(running()).toMatchObject([{
+            id: old.id, parentConvId: mode === "moved" ? manager : parent, questionNumber: 1, reported: false,
+          }]);
+          expect(loadPersisted(child)!.messages.at(-1)?.metadata?.subagentPromptQuestion).toEqual({ id: old.id, number: 1 });
+        } else {
+          expect(result.isError).toBe(true);
+          expect(stream).not.toHaveBeenCalled();
+          expect(running()).toMatchObject(mode === "replaced" ? [{ task: "replacement" }] : [{ id: old.id, reported: true }]);
+          expect(running()[0]?.questionNumber).toBeUndefined();
+          if (mode === "write uncertain") expect(result.output).toContain("Delivery is uncertain");
+          if (mode === "load refused") {
+            expect(result.output).toContain("Conversation loader queue is full");
+            expect(listDeferredChronoSleeps(child)).toMatchObject([{ state: "sleeping" }]);
+            expect(loadPersisted(child)!.messages).toHaveLength(2);
+          }
+        }
+      } finally {
+        gate.resolve();
+        answer.resolve();
+        await turn?.catch(() => {});
+        writing.mockRestore();
+        stalled.mockRestore();
+        for (const id of [parent, manager]) setSubagentActive(id, child, false);
+        removePendingSubagentNotificationsForConversation(child);
+      }
+    },
+  );
+
   test.each([false, true])("a direct question waking a paid child counts once and survives a stale notice file (reported=%s)", async reported => {
     const { createExocortexToolRuntime } = await import("./exocortex-tool-runtime");
     const { markSubagentNotificationsReported, recoverSubagentQuestion, taskProgressFromHistory } = await import("./subagent-notifications");
@@ -2796,9 +2909,9 @@ describe("subagent completion is owned by the turn, not its starter", () => {
       let turn: ReturnType<typeof orchestrateSendMessage> | undefined;
       const runtime = createExocortexToolRuntime({
         server: fake as never, hasCredentials: () => true,
-        runTurn: (convId, text, subagentMaxDepth, startedAt, automation, resumedQuestion) =>
+        runTurn: (convId, text, subagentMaxDepth, startedAt, automation, resumedQuestion, onUserMessageCommitted) =>
           turn = orchestrateSendMessage(fake as never, null, undefined, convId, text, startedAt, callbacks(resumeStream),
-            undefined, { subagentMaxDepth, automation, resumedQuestion }),
+            undefined, { subagentMaxDepth, automation, resumedQuestion, onUserMessageCommitted }),
       });
       const result = await runtime.execute({ message: { conversation: child, text: "status?" } }, parent);
       expect(JSON.parse(result.output)).toMatchObject({ status: "delivered" });

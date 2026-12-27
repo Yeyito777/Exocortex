@@ -1,7 +1,7 @@
 /** Native delegation only. Administration uses the daemon's JSON-lines IPC. */
 import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
-import { chronoSaved, hasPendingDeferredChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
+import { chronoSaved, hasPendingDeferredChronoSleep } from "./chrono-service";
 import { diskSettled } from "./disk-queue";
 import { liveTurnsPath } from "./restart-markers";
 import { refreshRestartRecoverableJobs } from "./streaming";
@@ -9,7 +9,7 @@ import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
   canFinishSubagentAdmission, markSubagentNotificationsReported, mayHaveBeenDelivered, pendingSubagentNotificationsStored, prepareNoticeTransfer, prepareSubagentReport,
-  resolveUncertainNotifications, runningSubagentNotification, runningSubagentNotificationId,
+  recoverSubagentQuestion, resolveUncertainNotifications, runningSubagentNotification, runningSubagentNotificationId,
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
@@ -46,7 +46,7 @@ export function getExocortexToolRuntime(server: DaemonServer): ExocortexToolRunt
 export interface ExocortexToolRuntimeDependencies {
   server: DaemonServer;
   runTurn(convId: string, text: string, maxDepth: number | null, startedAt: number,
-    automation: UserMessageAutomation, resumedQuestion?: SubagentQuestion): Promise<AssistantTurnOutcome>;
+    automation: UserMessageAutomation, resumedQuestion?: SubagentQuestion, onUserMessageCommitted?: () => void): Promise<AssistantTurnOutcome>;
   beginParentNotification?(parent: { convId: string; maxChars?: number }, childConvId: string,
     task: string, childStartedAt: number, subagentMaxDepth: number | null, trackAsSubagent: boolean, trigger?: string,
     asked?: boolean): unknown;
@@ -621,22 +621,42 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           // A child suspended in a deferred chrono sleep still owes this caller
           // its task's result. This turn ends the sleep and continues that task,
           // so its outcome settles the existing notification.
-          const continuesSleepingTask = listDeferredChronoSleeps(convId).length > 0
-            && listPendingSubagentNotifications({ childConvId: convId, state: "running" })
-              .some(record => record.parentConvId === parentId);
+          const sleeping = hasPendingDeferredChronoSleep(convId) ? runningSubagentNotification(convId, parentId) : null;
           // A follow-up notice names what woke the child, as a queued message's does.
           // Its reply answers this caller, so it reports even if the child is still working.
           // A conversation it doesn't parent learns who asks and how to answer; a child knows its parent.
           const prompt = ownChild ? text : `${askHeader(parentId)}\n\n${text}`;
-          let resumedQuestion: SubagentQuestion | undefined;
-          if (continuesSleepingTask) resumedQuestion = markSubagentNotificationsAsked(convId, parentId);
-          else deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
+          const resumedQuestion = sleeping?.contract === 2
+            ? { id: sleeping.id, number: (sleeping.questionNumber ?? 0) + 1 } : undefined;
+          if (!sleeping) deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
             ownChild ? "your message" : undefined, true);
           const notificationId = runningSubagentNotificationId(convId);
           const title = convStore.subagentTaskTitle(convId) || "Subagent task";
-          if (ownChild) track(parentId, convId, true, { title, startedAt });
+          if (ownChild && !sleeping) track(parentId, convId, true, { title, startedAt });
+          // A fresh task has its own replayable prompt. A sleeping task's
+          // durable record still names the old one, so wait for the new
+          // prompt's own receipt before acknowledging or opening its debt.
+          const receipt = sleeping ? Promise.withResolvers<AssistantTurnOutcome | null>() : undefined;
+          let committed = false;
+          const confirm = () => {
+            if (!receipt || committed) return;
+            committed = true;
+            receipt.resolve(null);
+            if (resumedQuestion) recoverSubagentQuestion(resumedQuestion.id, resumedQuestion.number);
+            if (runningSubagentNotification(convId, parentId)?.id !== notificationId) return;
+            if (!resumedQuestion) markSubagentNotificationsAsked(convId, parentId);
+            if (ownChild) track(parentId, convId, true, { title, startedAt });
+          };
           let finished = false;
           const finish = (outcome: AssistantTurnOutcome) => {
+            if (receipt && !committed) {
+              if (outcome.ok) confirm();
+              else {
+                receipt.resolve(outcome);
+                // Refusing the new question cannot fail the earlier sleep.
+                if (hasPendingDeferredChronoSleep(convId) || runningSubagentNotificationId(convId) !== notificationId) return;
+              }
+            }
             // Settled by the turn itself; a queued successor may still be running or awaiting replay.
             if (outcome.suspended || outcome.notificationsSettled || finished || !canFinishSubagentAdmission(convId, notificationId)) return;
             finished = true;
@@ -646,13 +666,20 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           };
           // Admission is synchronous, so no other turn can start in between.
           let turn: Promise<AssistantTurnOutcome>;
-          try { turn = deps.runTurn(convId, prompt, maxDepth, startedAt, automation, resumedQuestion); }
+          try { turn = deps.runTurn(convId, prompt, maxDepth, startedAt, automation, resumedQuestion, receipt && confirm); }
           catch (error) { turn = Promise.reject(error); }
           void turn.then(finish).catch(error => {
             log("error", `exo message to ${convId} failed: ${error instanceof Error ? error.message : String(error)}`);
             finish({ ok: false, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now(),
               error: error instanceof Error ? error.message : String(error) });
           });
+          const refusal = receipt && await receipt.promise;
+          if (refusal) {
+            const failed = refusal.retryableAdmission;
+            const message = failed ? "The message could not start a turn." : "Delivery is uncertain. Check the conversation before sending again.";
+            return result({ conversation_id: convId, status: failed ? "refused" : "unconfirmed",
+              error: refusal.error ? `${message} ${refusal.error}` : message }, true);
+          }
           return result({
             conversation_id: convId, status: "delivered", target_status: "idle",
             delivers: ownChild
