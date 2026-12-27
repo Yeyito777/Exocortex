@@ -317,6 +317,8 @@ export function exoMessageOf(block: Block): { to: string; text: string } | null 
 
 export interface ToolResultBlock {
   type: "tool_result";
+  /** Opaque result position in this history, for provider IDs reused across calls. */
+  outputRef?: string;
   toolCallId: string;
   toolName: string;
   output: string;
@@ -326,6 +328,37 @@ export interface ToolResultBlock {
 }
 
 export type Block = ThinkingBlock | TextBlock | ToolCallBlock | ToolResultBlock;
+
+/**
+ * Providers may reuse a call ID. A compact window may show just one of its
+ * occurrences. For older projections without positions, use chronological
+ * order only when the two lists account for the same occurrences.
+ */
+export function matchToolOutputs<T extends Pick<ToolResultBlock, "toolCallId" | "outputRef" | "output">>(
+  blocks: readonly ToolResultBlock[], outputs: readonly T[], apply: (block: ToolResultBlock, output: T) => void,
+): void {
+  const groups = new Map<string, { bodies: T[]; results: ToolResultBlock[] }>();
+  for (const body of outputs) {
+    const group = groups.get(body.toolCallId);
+    if (group) group.bodies.push(body);
+    else groups.set(body.toolCallId, { bodies: [body], results: [] });
+  }
+  for (const block of blocks) groups.get(block.toolCallId)?.results.push(block);
+  for (const { bodies, results } of groups.values()) {
+    if (!results.length) continue;
+    if (results.length === bodies.length && results.every(({ outputRef }, i) =>
+      outputRef === undefined || bodies[i].outputRef === undefined || outputRef === bodies[i].outputRef)) {
+      for (let i = 0; i < results.length; i++) apply(results[i], bodies[i]);
+    } else {
+      const positions = new Map<string, T>();
+      for (const body of bodies) if (body.outputRef !== undefined) positions.set(body.outputRef, body);
+      for (const block of results) {
+        const body = block.outputRef !== undefined && positions.get(block.outputRef);
+        if (body) apply(block, body);
+      }
+    }
+  }
+}
 
 /** Open calls can span a prompt, a notice, or another split in a live reply. */
 export function outstandingToolCallIds(...parts: (readonly Block[])[]): string[] {

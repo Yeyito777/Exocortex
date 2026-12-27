@@ -37,6 +37,8 @@ export interface ConversationDisplayData {
 
 export interface BuildDisplayOptions {
   includeToolOutputs?: boolean;
+  /** First stored message in this display suffix. */
+  sequenceOffset?: number;
   /** Include daemon-authored identities used by interactive history editing. */
   includeUnwindFingerprints?: boolean;
   /** Canonical history preceding `messages` when rendering a split stream suffix. */
@@ -63,18 +65,27 @@ function stringifyToolResultContent(raw: string | ContentPart[]): string {
       : String(raw ?? "");
 }
 
+/** Same position in a compact display and in the tool-output index. */
+export function toolOutputRef(sequence: number, ordinal: number): string {
+  return ordinal ? sequence.toString(36) + "." + ordinal.toString(36) : sequence.toString(36);
+}
+
 export function collectToolOutputs(
   messages: StoredMessage[],
   toolCallIds?: ReadonlySet<string>,
 ): ToolOutputInfo[] {
   const outputs: ToolOutputInfo[] = [];
-  for (const msg of messages) {
+  for (let sequence = 0; sequence < messages.length; sequence++) {
+    const msg = messages[sequence];
     if (!Array.isArray(msg.content)) continue;
+    let ordinal = 0;
     for (const part of msg.content) {
       if (part.type !== "tool_result") continue;
+      const index = ordinal++;
       if (toolCallIds && !toolCallIds.has(part.tool_use_id)) continue;
       outputs.push({
         toolCallId: part.tool_use_id,
+        outputRef: toolOutputRef(sequence, index),
         output: stringifyToolResultContent(part.content as string | ContentPart[]),
       });
     }
@@ -136,8 +147,9 @@ export function buildDisplayData(
   }
 
   /** `sentAt`: when the stored round ended, kept on its exo messages (Chat shows when an agent sent them). */
-  function extractBlocks(content: string | ApiContentBlock[], sentAt?: number | null): Block[] {
+  function extractBlocks(content: string | ApiContentBlock[], sequence: number, sentAt?: number | null): Block[] {
     const blocks: Block[] = [];
+    let ordinal = 0;
     if (typeof content === "string") {
       blocks.push({ type: "text", text: content });
     } else {
@@ -161,6 +173,7 @@ export function buildDisplayData(
           blocks.push({
             type: "tool_result",
             toolCallId: c.tool_use_id,
+            ...(!includeToolOutputs ? { outputRef: toolOutputRef(sequence, ordinal++) } : {}),
             toolName: "",
             output: includeToolOutputs ? stringifyToolResultContent(c.content as string | ContentPart[]) : "",
             isError: c.is_error ?? false,
@@ -172,7 +185,9 @@ export function buildDisplayData(
     return blocks;
   }
 
-  for (const msg of messages) {
+  const offset = options?.sequenceOffset ?? 0;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
     const historyCountBeforeMessage = replayHistoryCount;
     if (isReplayHistoryMessage(msg)) replayHistoryCount++;
     if (msg.role === "system_instructions") {
@@ -233,7 +248,7 @@ export function buildDisplayData(
           // tool_use and fold into the open AI entry, but retry/system notices
           // can flush currentAI between tool_use and tool_result. In that case
           // start a new AI entry instead of rendering raw JSON as a user bubble.
-          const blocks = extractBlocks(contentArr);
+          const blocks = extractBlocks(contentArr, offset + i);
           if (currentAI) {
             currentAI.blocks.push(...blocks);
             currentAI.canMergeNextAssistant = true;
@@ -281,12 +296,12 @@ export function buildDisplayData(
     } else if (msg.role === "assistant") {
       const sentAt = msg.metadata?.endedAt ?? msg.metadata?.startedAt;
       if (currentAI?.canMergeNextAssistant) {
-        currentAI.blocks.push(...extractBlocks(msg.content, sentAt));
+        currentAI.blocks.push(...extractBlocks(msg.content, offset + i, sentAt));
         currentAI.metadata = combineMessageMetadata(currentAI.metadata, msg.metadata);
         currentAI.canMergeNextAssistant = false;
       } else {
         flushAI();
-        currentAI = { blocks: extractBlocks(msg.content, sentAt), metadata: msg.metadata, canMergeNextAssistant: false };
+        currentAI = { blocks: extractBlocks(msg.content, offset + i, sentAt), metadata: msg.metadata, canMergeNextAssistant: false };
       }
     }
   }

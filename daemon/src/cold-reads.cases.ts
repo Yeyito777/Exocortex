@@ -69,6 +69,18 @@ spyOn(loader, "askStoreOffThread").mockImplementation((async (question: never, a
 const queue = (convId: string, queueId: string, createdAt = LONG_AGO) =>
   handle(client, { type: "queue_message", reqId: queueId, queueId, convId, text: queueId, timing: "message-end", createdAt } as Command);
 
+test("a cold full snapshot resolves each reused provider call ID independently", () => {
+  const messages = ["first", "second"].flatMap((content, i): StoredMessage[] => [
+    prompt(content, LONG_AGO + i),
+    { role: "assistant", content: [{ type: "tool_use", id: "call_0", name: "read", input: {} }], metadata: null },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_0", content }], metadata: null },
+  ]);
+  const id = cold(...messages);
+  const results = convStore.getRenderSnapshot(id)!.entries.flatMap(entry => entry.type === "ai"
+    ? entry.blocks.flatMap(block => block.type === "tool_result" ? [block.output] : []) : []);
+  expect(results).toEqual(["first", "second"]);
+});
+
 test("a queued message sent again after a restart is not delivered twice, and the main thread reads nothing for it", async () => {
   const id = cold(prompt("before", LONG_AGO - 1), prompt("sent once", LONG_AGO + 1, "sent-once"));
   await queue(id, "sent-once");

@@ -24,7 +24,7 @@ import { API_CREDIT_ACCOUNT_KEY_PREFIX } from "./providers/anthropic/api-credits
 import { setCreditSyncListener } from "./providers/anthropic/credit-sync";
 import { emitClaudeAccountsChanged } from "./providers/anthropic/account-events";
 import { encodeHistoryDelta, queueContentHash, type HistoryResponse } from "@exocortex/shared/history-delta";
-import { compactLiveBlock, describeLiveBlocks, encodeLiveBlocks, isLiveBlocksBase } from "@exocortex/shared/live-delta";
+import { describeLiveBlocks, encodeLiveBlocks, isLiveBlocksBase } from "@exocortex/shared/live-delta";
 import { chatPreview } from "./chat-preview";
 import { encodePagePush, pageBase, type PageBase } from "@exocortex/shared/history-push";
 import { effectiveConversationDefaults } from "@exocortex/shared/config";
@@ -1486,11 +1486,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     throughUserIndex: Number.isSafeInteger(cmd.throughUserIndex) && cmd.throughUserIndex! >= 0 ? cmd.throughUserIndex : undefined,
   });
 
+  // Distinct from stored positions, including while an earlier call with
+  // the same provider ID is already in the committed part of this turn.
+  const liveOutputRef = (pending: AIMessagePayload, index: number) =>
+    `~${pending.metadata?.streamTurnId ?? pending.metadata?.startedAt}.${(pending.blockOffset ?? 0) + index}`;
+
   /** A running turn's live part as `target` takes it: history-push clients get it without tool output, with its status rows. */
   const livePayload = (target: ConnectedClient, convId: string, pending: AIMessagePayload): AIMessagePayload => {
     if (!target.capabilities?.has("history-push")) return pending;
     return {
-      blocks: pending.blocks.map(compactLiveBlock),
+      blocks: pending.blocks.map((block, index) => block.type === "tool_result"
+        ? { ...block, output: "", outputRef: liveOutputRef(pending, index) }
+        : block),
       ...(pending.blockOffset !== undefined ? { blockOffset: pending.blockOffset } : {}),
       metadata: pending.metadata,
       compactionStartedAt: convStore.getContextCompactionStartedAt(convId) ?? null,
@@ -4802,10 +4809,15 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         // A running round's results are not stored yet; history-push clients get its live blocks without them.
         if (cmd.toolCallIds?.length) {
-          const found = new Set(outputs.map(output => output.toolCallId));
-          const wanted = new Set(cmd.toolCallIds.filter(id => !found.has(id)));
-          for (const block of wanted.size ? convStore.getPendingStreamSnapshot(cmd.convId)?.blocks ?? [] : []) {
-            if (block.type === "tool_result" && wanted.has(block.toolCallId)) outputs = [...outputs, { toolCallId: block.toolCallId, output: block.output }];
+          const compact = client.capabilities?.has("history-push");
+          const wanted = new Set(cmd.toolCallIds);
+          if (!compact) for (const output of outputs) wanted.delete(output.toolCallId);
+          const pending = wanted.size ? convStore.getPendingStreamSnapshot(cmd.convId) : null;
+          if (pending) {
+            const live = pending.blocks.flatMap((block, i) => block.type === "tool_result" && wanted.has(block.toolCallId)
+              ? [{ toolCallId: block.toolCallId, output: block.output, ...(compact ? { outputRef: liveOutputRef(pending, i) } : {}) }]
+              : []);
+            if (live.length) outputs = outputs.concat(live);
           }
         }
         const sendStartedAt = PERFORMANCE_PROFILING_ENABLED ? performance.now() : 0;

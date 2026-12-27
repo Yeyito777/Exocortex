@@ -7,6 +7,7 @@ import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConver
 import { SqliteConversationStore, sqliteConversationStoreIsCurrent } from "./sqlite-conversation-store";
 import { openEmptyTestStore } from "./sqlite-store-test-helper";
 import { clonedConversationValue } from "./conversation-clone";
+import { collectToolOutputs } from "./display";
 import { buildConversationApiContext } from "./context-compaction";
 
 const roots: string[] = [];
@@ -483,6 +484,7 @@ describe("SQLite transaction fault boundaries", () => {
     expect(store.load("clone-deferred-target")?.messages).toEqual(source.messages);
     expect(store.loadToolOutputs("clone-deferred-target")).toEqual([{
       toolCallId: "deferred-tool",
+      outputRef: "2",
       output: "durable payload".repeat(1_000),
     }]);
     expect(store.integrityCheck().ok).toBe(true);
@@ -993,6 +995,7 @@ describe("SQLite maintenance", () => {
     expect(store.load("blobs")?.messages[0]?.content).toEqual(content);
     expect(store.loadToolOutputs("blobs")).toEqual([{
       toolCallId: "tool-1",
+      outputRef: "0",
       output: "tool-output".repeat(10_000),
     }]);
     expect(store.diagnostics()).toMatchObject({ messageBlobs: 2, toolOutputReferences: 1 });
@@ -1046,10 +1049,11 @@ describe("SQLite maintenance", () => {
     if (!resultBlock || resultBlock.type !== "tool_result") throw new Error("missing fixture tool result");
     resultBlock.content = "new payload";
     store.save(source, { forceMessages: true });
-    expect(store.loadToolOutputs(source.id)).toEqual([{ toolCallId: "cow-tool", output: "new payload" }]);
+    expect(store.loadToolOutputs(source.id)).toEqual([{ toolCallId: "cow-tool", outputRef: "2", output: "new payload" }]);
     for (const id of targets) {
       expect(store.loadToolOutputs(id)).toEqual([{
         toolCallId: "cow-tool",
+        outputRef: "2",
         output: "old payload".repeat(10_000),
       }]);
     }
@@ -1069,6 +1073,7 @@ describe("SQLite maintenance", () => {
     store.db.query("DELETE FROM conversations WHERE id=?").run(ownerId);
     expect(store.loadToolOutputs(survivorId)).toEqual([{
       toolCallId: "cow-tool",
+      outputRef: "2",
       output: "old payload".repeat(10_000),
     }]);
     expect(store.db.query<{ count: number }, [string]>(`
@@ -1078,6 +1083,35 @@ describe("SQLite maintenance", () => {
       SELECT COUNT(*) AS count FROM message_blob_aliases WHERE conversation_id=?
     `).get(survivorId)!.count).toBe(0);
     expect(store.integrityCheck().ok).toBe(true);
+    store.close();
+  });
+
+  test("reused provider call IDs identify separate bodies across appends, pages and batches", () => {
+    const { path } = pathFor("repeated-tool-outputs");
+    const store = openEmptyTestStore({ path });
+    const conv = createConversation("repeated", "openai", "gpt-5.6-sol", 0, "Repeated");
+    const add = (label: string) => {
+      conv.messages.push(
+        { role: "user", content: label, metadata: null },
+        { role: "assistant", content: [{ type: "tool_use", id: "call_0", input: {}, name: "read" }], metadata: null },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "call_0", content: label }], metadata: null },
+      );
+    };
+    for (let i = 0; i < 33; i++) add(String(i));
+    store.save(conv);
+    add("last");
+    store.save(conv);
+    const all = store.loadToolOutputs(conv.id, ["call_0"])!;
+    expect(all).toHaveLength(34);
+    const refs = all.map(item => item.outputRef);
+    expect(new Set(refs).size).toBe(all.length);
+    expect(refs.every(Boolean)).toBe(true);
+    expect(collectToolOutputs(conv.messages)).toEqual(all);
+    expect([...store.readAllToolOutputs(conv.id)]).toEqual([true, ...all]);
+    const pageRefs = (turns: number) => store.loadDisplayPage(conv.id, turns)!.entries.flatMap(entry =>
+      entry.type === "ai" ? entry.blocks.flatMap(b => b.type === "tool_result" ? [b.outputRef] : []) : []);
+    expect(pageRefs(1)).toEqual(refs.slice(-1));
+    expect(pageRefs(40)).toEqual(refs);
     store.close();
   });
 
@@ -1096,12 +1130,12 @@ describe("SQLite maintenance", () => {
     store.save(conv);
 
     expect(store.loadToolOutputs(conv.id, ["tool-2", "missing", "tool-2"])).toEqual([
-      { toolCallId: "tool-2", output: "second output" },
+      { toolCallId: "tool-2", outputRef: "0.1", output: "second output" },
     ]);
     expect(store.loadToolOutputs(conv.id, [])).toEqual([]);
     expect(store.loadToolOutputs(conv.id)).toEqual([
-      { toolCallId: "tool-1", output: "first output" },
-      { toolCallId: "tool-2", output: "second output" },
+      { toolCallId: "tool-1", outputRef: "0", output: "first output" },
+      { toolCallId: "tool-2", outputRef: "0.1", output: "second output" },
     ]);
     store.close();
   });

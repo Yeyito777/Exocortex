@@ -4764,7 +4764,7 @@ describe("handler load_conversation late-join streaming snapshots", () => {
       type: "tool_outputs_loaded",
       reqId: undefined,
       convId,
-      outputs: [{ toolCallId: "call-2", output: "visible body" }],
+      outputs: [{ toolCallId: "call-2", outputRef: "0.1", output: "visible body" }],
     }]);
   });
 

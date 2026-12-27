@@ -522,6 +522,7 @@ describe("tool-result folding", () => {
     expect(ai.blocks[1]).toEqual({
       type: "tool_result",
       toolCallId: "tu-1",
+      outputRef: "1",
       toolName: "",
       output: "",
       isError: false,

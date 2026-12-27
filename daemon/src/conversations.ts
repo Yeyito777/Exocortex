@@ -10,7 +10,7 @@ import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/c
 
 import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, ExternalIntegrationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, MetadataSearch, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
 import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, taskReplyIndex, messageHasMetadata, taskReplyFromHistory, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
-import type { ImageAttachment } from "@exocortex/shared/messages";
+import { matchToolOutputs, type ImageAttachment, type ToolResultBlock } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent, UnwindConversationCommand } from "./protocol";
 import { trimConversationInPlace, type TrimConversationResult } from "./conversation-trim";
@@ -3801,6 +3801,7 @@ function displayPinnedEntries(
   id: string,
   folderId: string | null,
   pinned: StoredDisplayHistoryPage["pinnedEntries"],
+  includeFolderInstructions = true,
 ): StoredDisplayHistoryPage["pinnedEntries"] {
   const pending = pendingSystemInstructions.get(id);
   if (pending !== undefined) {
@@ -3808,17 +3809,9 @@ function displayPinnedEntries(
     const replacement = pending ? [{ type: "system_instructions" as const, text: pending }] : [];
     pinned = own === -1 ? [...replacement, ...pinned] : [...pinned.slice(0, own), ...replacement, ...pinned.slice(own + 1)];
   }
+  if (!includeFolderInstructions) return pinned;
   const folderInstructionsText = formatFolderInstructionsForDisplay(folderId);
   return folderInstructionsText ? [{ type: "system_instructions" as const, text: folderInstructionsText }, ...pinned] : pinned;
-}
-
-/** Messages as shown: instructions saved mid-turn replace the conversation's first instructions entry. */
-function withPendingSystemInstructions(id: string, messages: StoredMessage[]): StoredMessage[] {
-  const pending = pendingSystemInstructions.get(id);
-  if (pending === undefined) return messages;
-  const own = messages.findIndex(message => message.role === "system_instructions");
-  const replacement = pending ? [{ role: "system_instructions" as const, content: pending, metadata: null }] : [];
-  return own === -1 ? [...replacement, ...messages] : [...messages.slice(0, own), ...replacement, ...messages.slice(own + 1)];
 }
 
 function buildSnapshotDisplayData(
@@ -3829,11 +3822,6 @@ function buildSnapshotDisplayData(
   unwindFingerprintPrefix?: StoredMessage[],
   includeUnwindFingerprints = true,
 ): ConversationDisplayData {
-  const folderInstructionsText = includeFolderInstructions ? formatFolderInstructionsForDisplay(conv.folderId ?? null) : null;
-  const shownMessages = withPendingSystemInstructions(conv.id, messages);
-  const displayMessages = folderInstructionsText
-    ? [{ role: "system_instructions" as const, content: folderInstructionsText, metadata: null }, ...shownMessages]
-    : shownMessages;
   const validActiveContext = conv.activeContext != null
     && isValidActiveContextCached(conv.activeContext, conv.messages);
   const editableUserHistoryStart = validActiveContext
@@ -3844,23 +3832,27 @@ function buildSnapshotDisplayData(
   const editableHistoryStart = validActiveContext
     ? editableUserHistoryStart
     : hasLostCompactionBoundary ? null : undefined;
-  return buildDisplayData(
+  const data = buildDisplayData(
     conv.id,
     conv.provider,
     conv.model,
     conv.effort,
     conv.fastMode ?? false,
-    displayMessages,
+    messages,
     conv.lastContextTokens,
     summarizeTool,
     {
       includeToolOutputs,
       includeUnwindFingerprints,
       unwindFingerprintPrefix,
+      sequenceOffset: unwindFingerprintPrefix?.length ?? 0,
       replayHistoryPrefixCount: unwindFingerprintPrefix?.filter(isReplayHistoryMessage).length ?? 0,
       editableUserHistoryStart: editableHistoryStart,
     },
   );
+  // Display-only instructions cannot shift the stored positions of tool results.
+  data.entries = displayPinnedEntries(conv.id, conv.folderId ?? null, data.entries, includeFolderInstructions);
+  return data;
 }
 
 /**
@@ -3999,13 +3991,11 @@ export function getRenderSnapshot(
     if (!page) return null;
     const entries = [...page.pinnedEntries, ...page.entries];
     if (includeToolOutputs) {
-      const outputs = new Map((persistence.loadToolOutputs(id) ?? []).map(output => [output.toolCallId, output]));
+      const results: ToolResultBlock[] = [];
       for (const entry of entries) if (entry.type === "ai") {
-        for (const block of entry.blocks) if (block.type === "tool_result") {
-          const output = outputs.get(block.toolCallId);
-          if (output) block.output = output.output;
-        }
+        for (const block of entry.blocks) if (block.type === "tool_result") results.push(block);
       }
+      matchToolOutputs(results, persistence.loadToolOutputs(id) ?? [], (block, body) => { block.output = body.output; });
     }
     const pending = getPendingStreamSnapshot(id);
     return {

@@ -45,7 +45,7 @@ import {
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
-import { buildDisplayData, type ToolSummarizerFn } from "./display";
+import { buildDisplayData, toolOutputRef, type ToolSummarizerFn } from "./display";
 import type { DisplayEntry } from "./display";
 import type {
   ConversationBtwPersistenceState,
@@ -3051,6 +3051,7 @@ export class SqliteConversationStore implements ConversationRepository {
       {
         includeToolOutputs: false,
         includeUnwindFingerprints: false,
+        sequenceOffset: startSequence,
         replayHistoryPrefixCount: replayOffset,
         editableUserHistoryStart: options.editableStart,
       },
@@ -3147,6 +3148,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const { entries } = buildDisplayData(conv.id, conv.provider, conv.model, conv.effort, conv.fastMode, appended, conv.lastContextTokens, summarizeTool, {
       includeToolOutputs: false,
       includeUnwindFingerprints: false,
+      sequenceOffset: sequence,
       replayHistoryPrefixCount: replay,
       editableUserHistoryStart: editableStart,
       ...(open ? { openTurn: { metadata: open.metadata, canMergeNextAssistant: results } } : {}),
@@ -4025,7 +4027,7 @@ export class SqliteConversationStore implements ConversationRepository {
         : Array.isArray(raw)
           ? raw.filter((item: any) => item?.type === "text").map((item: any) => item.text ?? "").join("\n")
           : String(raw ?? "");
-      return { toolCallId: row.tool_call_id, output };
+      return { toolCallId: row.tool_call_id, outputRef: toolOutputRef(row.message_sequence, row.ordinal), output };
     });
   }
 

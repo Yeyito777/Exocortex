@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { describeLiveBlocks } from "@exocortex/shared/live-delta";
-import { pushQueuedMessage, removeQueuedMessageById, appendMessages, appendToStreamingBlock, clearActiveJob, clearCurrentStreamingBlocks, create, initStreamingState, pushStreamingBlock, remove, setActiveJob, setStreamingCommittedBlockCount } from "./conversations";
+import { getDisplayData, setSystemInstructions, pushQueuedMessage, removeQueuedMessageById, appendMessages, appendToStreamingBlock, clearActiveJob, clearCurrentStreamingBlocks, create, initStreamingState, pushStreamingBlock, remove, setActiveJob, setStreamingCommittedBlockCount } from "./conversations";
 import { createHandler, setHistoryPushDelayForTest } from "./handler";
 import type { Block } from "./messages";
 
@@ -150,7 +150,33 @@ describe("watched copies (history_push)", () => {
     expect(JSON.stringify(tools).length).toBeLessThan(1_000);
     sent.length = 0;
     const [outputs] = await run({ type: "load_tool_outputs", reqId: "o", convId: id, toolCallIds: ["t1"] });
-    expect(outputs.outputs).toEqual([{ toolCallId: "t1", output: "a big output ".repeat(500) }]);
+    expect(outputs.outputs).toEqual([{ toolCallId: "t1", outputRef: tools.live.blocks[1].outputRef, output: "a big output ".repeat(500) }]);
+  });
+
+  test("a reused provider call ID in a running turn has its own retrievable output", async () => {
+    const id = conversation();
+    const { run, open } = harness();
+    startTurn(id, "Thinking");
+    commitRound(id, 1);
+    pushStreamingBlock(id, { type: "tool_call", toolCallId: "tu-1", toolName: "bash", input: {}, summary: "again" });
+    pushStreamingBlock(id, { type: "tool_result", toolCallId: "tu-1", toolName: "bash", output: "live", isError: false });
+    const [loaded] = await run(open(id, { peek: true }));
+    const [reply] = await run({ type: "load_tool_outputs", reqId: "o", convId: id, toolCallIds: ["tu-1"] });
+    expect(reply.outputs.map((body: { output: string }) => body.output)).toEqual(["output 1 ".repeat(30), "live"]);
+    expect(loaded.pendingAI.blocks[1].outputRef).toBeString();
+    expect(reply.outputs[1].outputRef).toBe(loaded.pendingAI.blocks[1].outputRef);
+    expect(reply.outputs[0].outputRef).not.toBe(reply.outputs[1].outputRef);
+  });
+
+  test("a pending instructions overlay preserves stored output positions", () => {
+    const id = conversation();
+    startTurn(id, "Thinking");
+    commitRound(id, 1);
+    const before = getDisplayData(id, false)!.entries;
+    expect(setSystemInstructions(id, "instructions")).toBe(true);
+    const after = getDisplayData(id, false)!.entries;
+    expect(after[0]).toEqual({ type: "system_instructions", text: "instructions" });
+    expect(after.slice(1)).toEqual(before);
   });
 
   test("send a committed round as the page's new blocks, not the whole turn again", async () => {
