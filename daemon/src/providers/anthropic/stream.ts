@@ -406,11 +406,26 @@ function reportCallRate(state: ClaudeStreamState): void {
   if (seconds > 0) state.callbacks.onGenerationRate?.(state.currentCallOutputTokens / seconds);
 }
 
-function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): void {
+/** Check each block against earlier blocks in the same frame as well as
+ * prior frames. A wholly repeated tool message cannot move the resume point. */
+function* newMessageBlocks(state: ClaudeStreamState, message: SdkRecord): Generator<SdkRecord> {
   const content = asRecord(message.message)?.content;
-  for (const raw of Array.isArray(content) ? content : []) {
+  if (!Array.isArray(content) || !content.length) {
+    if (message.uuid) state.lastChainUuid = String(message.uuid);
+    return;
+  }
+  for (const raw of content) {
     const block = asRecord(raw);
     if (!block) continue;
+    const id = block.type === "tool_use" ? str(block.id) : block.type === "tool_result" ? str(block.tool_use_id) : undefined;
+    if (id && state.toolNames.has(id) && (block.type === "tool_use" || !state.openToolUses.has(id))) continue;
+    if (message.uuid) state.lastChainUuid = String(message.uuid);
+    yield block;
+  }
+}
+
+function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): void {
+  for (const block of newMessageBlocks(state, message)) {
     if (block.type === "text") {
       state.pendingText = "";
       const text = str(block.text) ?? "";
@@ -527,12 +542,9 @@ function noteAgentTitle(state: ClaudeStreamState, toolUseId: string, toolUseResu
 }
 
 function handleUserMessage(state: ClaudeStreamState, message: SdkRecord): void {
-  const content = asRecord(message.message)?.content;
-  if (!Array.isArray(content)) return;
   let closedToolUse = false;
-  for (const raw of content) {
-    const block = asRecord(raw);
-    if (block?.type !== "tool_result") continue;
+  for (const block of newMessageBlocks(state, message)) {
+    if (block.type !== "tool_result") continue;
     const toolUseId = str(block.tool_use_id) ?? "";
     closedToolUse = state.openToolUses.delete(toolUseId) || closedToolUse;
     const toolName = state.toolNames.get(toolUseId) ?? "";
@@ -739,7 +751,6 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       return;
     }
     case "assistant": {
-      if (message.uuid) state.lastChainUuid = String(message.uuid);
       if (noteSubscriptionBlock(state, message)) return;
       if (noteFableApiError(state, message)) return;
       // A refusal echoed by the CLI isn't the completed text block for a
@@ -750,7 +761,6 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
     }
     case "user": {
       if (message.isReplay) return;
-      if (message.uuid) state.lastChainUuid = String(message.uuid);
       handleUserMessage(state, message);
       return;
     }

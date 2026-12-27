@@ -400,6 +400,36 @@ describe("Claude Code stream translation", () => {
     expect(rounds[0].messages[1].providerData?.anthropic?.resumeAt).toBe("u-2");
   });
 
+  test("late duplicate tool frames cannot reopen a committed call or move the final resume point backwards", () => {
+    const { callbacks, events } = recorder();
+    const rounds: ProviderRound[] = [];
+    callbacks.onProviderRound = round => { rounds.push(round); };
+    const state = createClaudeStreamState(callbacks, "/work");
+    const use = TOOL_TURN[4], reply = TOOL_TURN[6], answer = TOOL_TURN[16];
+    for (const frame of [use, reply, answer, reply, use, reply, TOOL_TURN.at(-1)!]) pushClaudeMessage(state, frame);
+    const done = finalizeClaudeStream(state);
+    expect(events).toEqual(["call:Bash:echo hi", "result:Bash:hi"]);
+    expect(rounds).toHaveLength(1);
+    expect(done.text).toBe("It printed hi.");
+    expect(done.transcriptMessages).toHaveLength(1);
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe("a-3");
+  });
+
+  test("a repeated result inside a parallel batch leaves each new result and commits once", () => {
+    const { callbacks } = recorder();
+    const rounds: ProviderRound[] = [];
+    callbacks.onProviderRound = round => { rounds.push(round); };
+    const state = createClaudeStreamState(callbacks, "/work");
+    const call = (id: string) => ({ type: "tool_use", id, name: "Read", input: { file_path: `/${id}` } });
+    const result = (id: string) => ({ type: "tool_result", tool_use_id: id, content: id });
+    pushClaudeMessage(state, { type: "assistant", uuid: "a1", session_id: SESSION, message: { content: [call("t1"), call("t2")] } });
+    pushClaudeMessage(state, { type: "user", uuid: "u1", message: { content: [result("t1")] } });
+    pushClaudeMessage(state, { type: "user", uuid: "u2", message: { content: [result("t1"), result("t2"), result("t2")] } });
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages[1].content).toMatchObject([{ tool_use_id: "t1" }, { tool_use_id: "t2" }]);
+    expect(rounds[0].messages[1].providerData?.anthropic?.resumeAt).toBe("u2");
+  });
+
   test("keeps streaming past a result Claude Code produced for its own turn", () => {
     const { events, callbacks } = recorder();
     const state = createClaudeStreamState(callbacks, "/work", "prompt-1");

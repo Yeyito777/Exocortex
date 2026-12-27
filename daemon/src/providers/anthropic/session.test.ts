@@ -1004,6 +1004,17 @@ describe("moving a running tool call to the background", () => {
     expect(runtime().moved).toEqual(["t1"]);
   });
 
+  test("a repeated shell call cannot make a finished command movable again", async () => {
+    const { session, runtime } = open();
+    const command = call("a1", "t1", "build");
+    const { turn } = await runningTurn(session, runtime, command, output("u1", "t1", "done"), command, foregroundTask("b1", "t1"));
+    const moving = session.backgroundForegroundCalls();
+    runtime().emit(text("a2", "Done."), result("p1"));
+    await turn;
+    expect(moving).toBe(false);
+    expect(runtime().moved).toEqual([]);
+  });
+
   test("a refusal is reported, and the call can be asked for again", async () => {
     const { convId, session, runtime } = open();
     const { turn } = await runningTurn(session, runtime, call("a1", "t1", "sleep 60"), foregroundTask("b1", "t1"));

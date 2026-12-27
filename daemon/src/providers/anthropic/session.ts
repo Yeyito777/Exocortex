@@ -1166,7 +1166,7 @@ export class ClaudeCodeSession {
       for (const block of contentBlocks(message)) {
         const id = str(block.id);
         if (block.type !== "tool_use" || !id || !SHELL_TOOLS.has(str(block.name) ?? "") || asRecord(block.input)?.run_in_background === true) continue;
-        if (this.foregroundCalls.has(id)) continue;
+        if (this.foregroundCalls.has(id) || this.turn?.state.toolNames.has(id)) continue;
         const startedAt = Date.now();
         this.foregroundCalls.set(id, { startedAt, taskStarted: this.earlyTaskIds.has(id), moving: false });
         const taskId = this.earlyTaskIds.get(id);
