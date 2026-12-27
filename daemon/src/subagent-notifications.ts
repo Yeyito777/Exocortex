@@ -439,6 +439,24 @@ function settleContract2(record: PendingSubagentNotification, outcome: SubagentN
 }
 
 /**
+ * Before startup rebuilds Tasks, a running child or a pending notification
+ * can still wake its parent. Two stored answers may be recovered together.
+ * A silent one owes no further wake, regardless of their order on disk.
+ */
+export function parentsAwaitingSubagentReports(completed: ReadonlyMap<string, SubagentNotificationOutcome>): Set<string> {
+  const awaiting = new Set<string>();
+  for (const record of listPendingSubagentNotifications()) {
+    if (record.state === "running") {
+      const outcome = completed.get(record.childConvId);
+      if (!outcome && !record.trackAsSubagent) continue;
+      if (outcome && record.contract === 2 && settleContract2(record, outcome) === null) continue;
+    }
+    awaiting.add(record.parentConvId);
+  }
+  return awaiting;
+}
+
+/**
  * Atomically settle every running notification associated with one child.
  * Daemon-restart aborts deliberately remain running for replay by the next
  * process, and an outcome its turn already settled is not applied again (it

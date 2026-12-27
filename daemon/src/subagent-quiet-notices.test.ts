@@ -371,6 +371,54 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toEqual([]);
   });
 
+  test.each(["queue", "soon", "running", "ready", "also stored", "reported", "distant", "asked"])(
+    "a stored answer recovered before notice settlement respects outstanding work (%s)", async mode => {
+      const { top, child, grandchild, runtime, server, handle } = family();
+      const [record] = listPendingSubagentNotifications({ childConvId: child });
+      const progress = new Map([[record.id, { started: true, outcome: text("Intermediate result.") }]]);
+      try {
+        if (mode === "queue" || mode === "asked") {
+          if (mode === "asked") runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "status?", 2);
+          setActiveJob(child, new AbortController(), 1);
+          await pushQueuedMessage(child, "Next step", "next-turn", undefined, null, undefined, undefined, undefined,
+            { kind: "exo_send", sourceId: grandchild });
+          clearActiveJob(child);
+        } else if (mode === "soon" || mode === "distant") {
+          createChronoSchedule({ ownerConversationId: child, afterSeconds: mode === "soon" ? 60 : 36_000, message: "check" });
+        } else {
+          const other = runtime.begin({ convId: child }, grandchild, "lane", 2, 1);
+          if (mode === "running") setActiveJob(grandchild, new AbortController(), 2);
+          else if (mode === "ready") settlePendingSubagentNotifications(grandchild, text("Done."));
+          else {
+            if (mode === "reported") markSubagentNotificationsReported(grandchild, child);
+            progress.set(other.id, { started: true, outcome: text("Done.") });
+          }
+        }
+        // The worker saw final replies on disk. The sidecar still says
+        // "running", and the daemon has yet to rebuild Tasks or deliver.
+        resetConversationActivityForTest();
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual([]);
+        const waiting = !["reported", "distant", "asked"].includes(mode);
+        const notices = listPendingSubagentNotifications({ childConvId: child });
+        expect(notices).toMatchObject([{ state: waiting ? "held" : "ready" }]);
+        expect(notices[0].text).toContain("Intermediate result.");
+        expect(notices[0].text).not.toContain("waited on ,");
+        expect(getConversationActivityCounts(top).subagentCount).toBe(waiting ? 1 : 0);
+        expect(noticesTo(top)).toEqual([]);
+        if (mode === "queue") {
+          runtime.releaseHeld!(child);
+          expect(noticesTo(top)).toEqual([]);
+          removeQueuedMessageById(getQueuedMessages(child)[0].id);
+          runtime.releaseHeld!(child);
+          runtime.releaseHeld!(child);
+          expect(noticesTo(top)).toHaveLength(1);
+        }
+      } finally {
+        await handle.stop();
+      }
+    },
+  );
+
   test("a held notice survives a daemon restart: still listed as working, then sent once", async () => {
     const { top, child, runtime, server: s } = family();
     const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 600, message: "next step" }).schedule!;

@@ -30,6 +30,7 @@ import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { broadcastConversationUpdated } from "./conversation-events";
 import { setSubagentActive } from "./conversation-activity";
 import { subagentTaskLabel } from "./subagent-policy";
+import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import {
   canFinishSubagentAdmission,
   clearPendingSubagentNotifications,
@@ -37,6 +38,8 @@ import {
   getSubagentNotificationRuntime,
   hasSubagentTaskStarted,
   type SubagentProgress,
+  type SubagentNotificationOutcome,
+  parentsAwaitingSubagentReports,
   listPendingSubagentNotifications,
   pendingSubagentNotificationsPath,
   settlePendingSubagentNotifications,
@@ -349,18 +352,25 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   // A child suspended in a deferred Chrono sleep/wait is still working: its
   // suspended turn stamped turn-end metadata, but the sleep replays it later.
   const sleepingChildren = new Set(listDeferredChronoSleeps().map((sleep) => sleep.conversationId));
-  const completedBeforeSettlement = new Set<string>();
+  const completedBeforeSettlement = new Map<string, SubagentNotificationOutcome>();
   const runningNotifications = persistedRunningNotifications.filter((record) => {
     if (sleepingChildren.has(record.childConvId)) return true;
     const known = progress.get(record.id);
     const completedOutcome = known ? known.outcome : completedSubagentOutcomeFromHistory(record);
     if (!completedOutcome) return true;
-    settlePendingSubagentNotifications(record.childConvId, completedOutcome);
-    completedBeforeSettlement.add(record.childConvId);
+    completedBeforeSettlement.set(record.childConvId, completedOutcome);
     log("info", `restart-recovery: recovered completed subagent outcome from durable history for ${record.childConvId}`);
     return false;
   });
   if (completedBeforeSettlement.size > 0) {
+    // The answer is durable but its notice is not. Apply the same hold rule
+    // as a live completion before any parent starts replaying or gets woken.
+    const waiting = parentsAwaitingSubagentReports(completedBeforeSettlement);
+    for (const [id, outcome] of completedBeforeSettlement) {
+      const pendingWork = describeSubagentPendingWork(id);
+      if (waiting.has(id) && !pendingWork.length) pendingWork.push("a pending notification");
+      settlePendingSubagentNotifications(id, { ...outcome, pendingWork, awaitsWake: waiting.has(id) || subagentAwaitsWake(id) });
+    }
     convIds = convIds.filter((convId) => !completedBeforeSettlement.has(convId));
   }
   convIds = normalizeConvIds([...convIds, ...runningNotifications.map((record) => record.childConvId)])
