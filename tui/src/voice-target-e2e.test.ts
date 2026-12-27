@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { isTranscribeAudioCommand, isUserMessageDispatchCommand, toolsAvailableEvent, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 const launch = useVoiceTui();
 async function recording() {
@@ -226,3 +226,25 @@ for (const when of ["idle", "queue drained", "offscreen"] as const) {
     expect(sends()).toEqual([expect.objectContaining({ type: "send_message", convId, text: "original audio" })]);
   }, 15_000);
 }
+
+test("leaving a new recording does not skip sign-in or attach it to the next draft", async () => {
+  if (process.platform === "win32") return;
+  const { type, rows, commands, submit, broadcast } = await recording();
+  const signedOut = toolsAvailableEvent();
+  signedOut.authByProvider!.openai = false;
+  broadcast(signedOut);
+  await submit();
+  type("\x10");
+  await waitFor(() => !rows().includes("Transcribing…"));
+  const upload = commands.find(isTranscribeAudioCommand)!;
+  broadcast({ type: "transcription_result", reqId: upload.reqId, text: "original dictation" });
+  broadcast({ type: "auth_status", message: "after transcription" });
+  const sends = () => commands.filter(isUserMessageDispatchCommand);
+  await waitFor(() => rows().includes("after transcription") || sends().length);
+  expect(sends()).toEqual([]);
+  expect(rows()).not.toContain("original dictation");
+  broadcast(toolsAvailableEvent());
+  await waitFor(() => sends().length);
+  expect(sends()).toEqual([expect.objectContaining({ type: "new_conversation", initialMessage: expect.objectContaining({ text: "original dictation" }) })]);
+  expect(rows()).not.toContain("original dictation");
+}, 15_000);

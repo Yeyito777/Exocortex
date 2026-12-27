@@ -2209,6 +2209,17 @@ function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText:
     return;
   }
 
+  // Like an already transcribed draft left while waiting for sign-in,
+  // this one must still go to its own model and folder.
+  if (!state.authByProvider[submission.provider]) {
+    const { provider, model, effort, fastMode, folderId } = submission;
+    state.pendingAuthQueue.push({
+      convId: null, echo: submission.message, draft: { provider, model, effort, fastMode, folderId },
+    });
+    scheduleRender();
+    return;
+  }
+
   // The user left the draft while it transcribed: create it in the background.
   const convId = generateClientConversationId();
   addOptimisticConversation(state.sidebar, {

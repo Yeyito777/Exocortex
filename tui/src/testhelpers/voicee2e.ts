@@ -94,7 +94,7 @@ while true; do sleep 0.05; done
   }
 }
 
-function toolsAvailableEvent(): Extract<Event, { type: "tools_available" }> {
+export function toolsAvailableEvent(): Extract<Event, { type: "tools_available" }> {
   return {
     type: "tools_available",
     providers: [{
