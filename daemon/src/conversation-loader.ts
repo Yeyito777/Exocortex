@@ -27,14 +27,19 @@ const PROFILE_RUNTIME_LOADS = performanceProfilingEnabled();
 let nextId = 0;
 let prewarmTimer: ReturnType<typeof setTimeout> | undefined;
 let backgroundKey: string | null = null;
-const pending = new Map<number, {
+interface Pending {
   lane: number; resolve: (response: ConversationLoadResponse) => void;
   reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>;
   arrived: ArrivedMessages; hashes: Array<[number, string]>;
-}>();
+  questionKey?: string;
+  waiting?: Extract<ConversationRead, { type: "ask" }>;
+}
+const pending = new Map<number, Pending>();
 
 function stopLane(lane: number, reason: string) {
-  workers[lane]?.terminate(); workers[lane] = null;
+  const worker = workers[lane];
+  workers[lane] = null;
+  worker?.terminate();
   for (const [id, request] of pending) if (request.lane === lane) {
     clearTimeout(request.timer); request.reject(new Error(reason)); pending.delete(id);
   }
@@ -73,13 +78,14 @@ function getWorker(lane: number): Worker {
       return;
     }
     pending.delete(data.requestId); clearTimeout(request.timer);
-    if (data.error) { request.reject(new Error(data.error)); return; }
     if ("result" in data && data.result) {
       data.result.conversation.messages = request.arrived.messages;
       data.result.arrived = request.arrived;
       data.result.hashes = request.hashes;
     }
-    request.resolve(data);
+    if (data.error) request.reject(new Error(data.error));
+    else request.resolve(data);
+    if (request.questionKey && pending.size) dispatchQuestions();
   });
   current.onmessage = ({ data }: MessageEvent<ConversationLoadResponse | ConversationLoadPiece>) => {
     // Keep the request pending until delivery. A lane that stops in the
@@ -95,17 +101,61 @@ function getWorker(lane: number): Worker {
   workers[lane] = current;
   return current;
 }
+function post(requestId: number, entry: Pending, request: ConversationRead): boolean {
+  try {
+    workers[entry.lane]!.postMessage({ ...request, requestId, readAhead: readAheadSlot(request.path) } satisfies ConversationLoadRequest);
+    return true;
+  } catch (error) {
+    pending.delete(requestId); clearTimeout(entry.timer);
+    entry.reject(error instanceof Error ? error : new Error(String(error)));
+    return false;
+  }
+}
+
+// A question can scan thousands of cold prompts synchronously. Give each
+// free worker a small batch from the pending FIFO, preserving deadlines
+// and order within a chat. Four amortizes the round trip on warm bursts
+// without stranding a whole burst behind a single cold read.
+function dispatchQuestions() {
+  const active = new Map<string, number>();
+  const slots = workers.map<number>(worker => worker ? 4 : 0);
+  for (const entry of pending.values()) {
+    if (entry.questionKey && !entry.waiting) {
+      active.set(entry.questionKey, entry.lane);
+      // When only one worker has started there is nowhere to redistribute.
+      if (workers[1 - entry.lane]) slots[entry.lane] = 0;
+    }
+  }
+  for (const [id, entry] of pending) {
+    if (!entry.waiting) continue;
+    const key = entry.questionKey!, owner = active.get(key);
+    if (owner !== undefined) entry.lane = owner;
+    else if (!slots[entry.lane] && slots[1 - entry.lane]) entry.lane = 1 - entry.lane;
+    if (!slots[entry.lane]) continue;
+    const request = entry.waiting;
+    entry.waiting = undefined;
+    if (post(id, entry, request)) {
+      active.set(key, entry.lane);
+      slots[entry.lane]! -= 1;
+    }
+  }
+}
+
 function rpc(request: ConversationRead, lane: number): Promise<ConversationLoadResponse> {
   if (pending.size >= 128) return Promise.reject(new Error("Conversation loader queue is full"));
-  const current = getWorker(lane), requestId = ++nextId;
+  getWorker(lane);
+  const requestId = ++nextId;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => stopLane(lane, "Conversation loader timed out"), 120_000);
-    pending.set(requestId, { lane, resolve, reject, timer, arrived: new ArrivedMessages(), hashes: [] });
-    try { current.postMessage({ ...request, requestId, readAhead: readAheadSlot(request.path) } satisfies ConversationLoadRequest); }
-    catch (error) {
-      pending.delete(requestId); clearTimeout(timer);
-      reject(error instanceof Error ? error : new Error(String(error)));
-    }
+    // Snapshot delayed arguments on submission just as postMessage would.
+    const waiting = request.type === "ask" && pending.size ? structuredClone(request) : undefined;
+    const entry: Pending = {
+      lane, resolve, reject, waiting, arrived: new ArrivedMessages(), hashes: [],
+      questionKey: request.type === "ask" ? keyFor(request.path, String(request.args[0] ?? "")) : undefined,
+      timer: setTimeout(() => stopLane(entry.lane, "Conversation loader timed out"), 120_000),
+    };
+    pending.set(requestId, entry);
+    if (waiting) dispatchQuestions();
+    else post(requestId, entry, request);
   });
 }
 function keyFor(path: string, id: string) { return JSON.stringify([path, id]); }

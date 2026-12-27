@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import type { ConversationLoadPiece, ConversationLoadRequest, ConversationLoadResponse } from "./conversation-load-protocol";
-import { loadConversationOffThread, loadInstructionsOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
+import { askStoreOffThread, loadConversationOffThread, loadInstructionsOffThread, loadToolOutputsOffThread, prefetchConversation, prepareArchiveHashes, releaseArchiveWindow, stopConversationLoader } from "./conversation-loader";
 import { openWholeDisplay, stopStoredReads } from "./stored-reads";
 import { storedMessageCount } from "./conversation-window";
 import { createConversation, currentReplayHistoryPrefix, isValidActiveContextCached } from "./messages";
@@ -299,6 +299,61 @@ test("instruction reads distinguish missing and empty chats and select the first
   expect((await loadInstructionsOffThread(tail.id, store.path))!.text).toBe("instructions");
 });
 
+test("an idle worker drains unrelated questions while one chat keeps its order", async () => {
+  stopConversationLoader();
+  const posted: Array<{ worker: Worker; request: Extract<ConversationLoadRequest, { type: "ask" }> }> = [];
+  const post = spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, request: ConversationLoadRequest) {
+    if (request.type === "ask") posted.push({ worker: this, request });
+  });
+  const finish = (index: number, answer = true) => {
+    const { worker, request } = posted[index]!;
+    worker.onmessage?.(new MessageEvent("message", { data: { requestId: request.requestId, answer } }));
+  };
+  const ask = (id: string, path = "test", fields = { startedAt: 1 }) => askStoreOffThread("hasMessageMetadata", [id, fields], path);
+  try {
+    const names = Array.from({ length: 32 }, (_, i) => String(i));
+    const [busy, peer] = names.filter(name => Bun.hash.crc32(name) % 2 === 0);
+    const other = names.find(name => Bun.hash.crc32(name) % 2 === 1)!;
+    const free = ask(other), first = ask(busy!), second = ask(busy!);
+    const fields = { startedAt: 2 };
+    const unrelated = ask(peer!, "test", fields), anotherFile = ask(busy!, "elsewhere");
+    fields.startedAt = 3;
+    expect(posted).toHaveLength(2);
+    finish(0);
+    await free;
+    expect(posted[2]!.worker).toBe(posted[0]!.worker);
+    expect(posted[2]!.request.args).toEqual([peer!, { startedAt: 2 }]);
+    finish(2);
+    await unrelated;
+    expect(posted[3]!.request.path).toBe("elsewhere");
+    finish(3);
+    await anotherFile;
+    expect(posted).toHaveLength(4);
+    finish(1, false);
+    await expect(first).resolves.toBe(false);
+    expect(posted[4]!.request.args[0]).toBe(busy!);
+    finish(4);
+    await expect(second).resolves.toBe(true);
+
+    const waiting = Promise.allSettled(Array.from({ length: 128 }, () => ask(busy!)));
+    await rejects(ask(peer!), /queue is full/);
+    const terminate = Worker.prototype.terminate;
+    const stop = spyOn(Worker.prototype, "terminate").mockImplementation(function (this: Worker) {
+      if (this === posted[5]!.worker) finish(5);
+      terminate.call(this);
+    });
+    try { stopConversationLoader("cancel questions"); }
+    finally { stop.mockRestore(); }
+    expect((await waiting).every(r => r.status === "rejected" && r.reason.message === "cancel questions")).toBe(true);
+    expect(posted).toHaveLength(6);
+    const next = ask(busy!);
+    finish(5); // Late answer from the old worker.
+    expect(posted[6]!.worker).not.toBe(posted[5]!.worker);
+    finish(6, false);
+    await expect(next).resolves.toBe(false);
+  } finally { post.mockRestore(); stopConversationLoader(); }
+});
+
 test("asking for another piece yields to other clients and stops with its request", async () => {
   // A busy worker can have its next piece ready before this turn ends.
   const rows = Array.from({ length: 40 }, (_, i) => String(i));
@@ -390,11 +445,14 @@ test("a reader exiting without an error releases pending and paused reads and pe
   try {
     const first = (await openWholeDisplay(conv.id, store.path))!;
     const paused = (await openWholeDisplay(conv.id, store.path))!;
-    const pending = Promise.allSettled([first.next(), loadConversationOffThread(conv.id, false, store.path)]);
+    const ask = () => askStoreOffThread("hasMessageMetadata", [conv.id, { startedAt: 0 }], store.path);
+    const pending = Promise.allSettled([first.next(), loadConversationOffThread(conv.id, false, store.path), ask(), ask()]);
     await Promise.all(exits);
     // Fail on the next turn if either reader is still waiting for its watchdog.
     expect(await Promise.race([pending, new Promise<void>(resolve => setImmediate(resolve))])).toMatchObject([
       { status: "rejected", reason: new Error("Stored read worker exited") },
+      { status: "rejected", reason: new Error("Conversation loader exited") },
+      { status: "rejected", reason: new Error("Conversation loader exited") },
       { status: "rejected", reason: new Error("Conversation loader exited") },
     ]);
     globalThis.Worker = NativeWorker;
@@ -403,6 +461,7 @@ test("a reader exiting without an error releases pending and paused reads and pe
     expect(await fresh.next()).not.toBeNull();
     fresh.close();
     expect((await loadConversationOffThread(conv.id, false, store.path))?.conversation.id).toBe(conv.id);
+    expect(typeof await ask()).toBe("boolean");
   } finally {
     globalThis.Worker = NativeWorker;
     stopStoredReads();
