@@ -341,6 +341,7 @@ function searchAnchoredArgs(raw: string, registry: ArgRegistry): RankedCompletio
   const keys = Object.keys(registry).sort((a, b) => b.length - a.length);
   for (const key of keys) {
     if (raw.slice(0, key.length).toLowerCase() !== key.toLowerCase() || !/\s/.test(raw[key.length] ?? "")) continue;
+    if (!registry[key]?.length) return [];
     const rest = raw.slice(key.length).trimStart();
     const typedPrefix = raw.slice(0, raw.length - rest.length);
     const query = parseSlashQuery(rest);
@@ -396,6 +397,28 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   return ranked.sort(compareRank).map(ranked => ranked.completion);
 }
 
+/** The target can be followed by a pasted message. Grow the normalized
+ * phrase only as far as the longest name or alias we actually encounter. */
+function queuePhraseFilter(text: string) {
+  if (!/\S/.test(text)) return undefined;
+  const words = /\S+/g;
+  let phrase = "";
+  let complete = false;
+  return (form: string) => {
+    const lower = form.toLowerCase();
+    while (!complete && phrase.length <= lower.length) {
+      const word = words.exec(text);
+      if (word) {
+        phrase += (phrase ? " " : "") + word[0].toLowerCase();
+      } else {
+        if (/\s$/.test(text)) phrase += " ";
+        complete = true;
+      }
+    }
+    return complete && lower.includes(phrase);
+  };
+}
+
 /** Merge macro arguments with one command registry; macros are discovered at most once per search. */
 function slashArgRegistry(
   state: RenderState,
@@ -407,8 +430,7 @@ function slashArgRegistry(
     // requires consecutive words separated by exactly one space. Avoid
     // building thousands of popup entries while typing the message.
     if (rootName === "/queue" && typedArgs) {
-      const { phrase } = parseSlashQuery(typedArgs);
-      return { "/queue": queueTargetCompletionItems(state, phrase ? form => form.toLowerCase().includes(phrase) : undefined) };
+      return { "/queue": queueTargetCompletionItems(state, queuePhraseFilter(typedArgs)) };
     }
     // Only built-in macros have nested arguments. Avoid tool discovery for
     // unrelated roots, including file paths and commands such as /model.

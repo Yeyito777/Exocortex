@@ -256,6 +256,20 @@ describe("slash shorthand resolution", () => {
     expect(state.autocomplete?.matches[0]?.name).toBe("Build task");
   });
 
+  test("a later, longer /queue name can fit the whole phrase even after case folding", () => {
+    const state = fixture();
+    state.sidebar.conversations = ["İ", "İ tipi", "İ tipi roadmap", "İ tipi roadmap status"].map((title, i) => ({
+      id: String(i), title, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: i, updatedAt: i, messageCount: 0, marked: false, pinned: false, streaming: false, unread: false, sortOrder: i,
+    }));
+    for (const completions of [commandCompletions, inlineSlashCompletions]) {
+      const prefix = "/queue i\u0307\t tipi   roadMAP";
+      expect(completions(state, prefix).map(item => item.name)).toEqual(["İ tipi roadmap status", "İ tipi roadmap"]);
+      expect(completions(state, prefix + "\t ").map(item => item.name)).toEqual(["İ tipi roadmap status"]);
+      expect(completions(state, prefix + " status" + " prose".repeat(20_000))).toEqual([]);
+    }
+  });
+
   test("a pasted /queue title matches as one phrase, even with thousands of words", () => {
     const state = fixture();
     const title = "build ".repeat(20_000) + "done";
