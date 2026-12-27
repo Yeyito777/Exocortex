@@ -589,8 +589,9 @@ test("queue edits, moves and repeated cancellation only settle once stored", asy
     client.send({ type: "unqueue_message", reqId: "retry", queueId: id + ":a" });
     client.send({ type: "update_queued_message", reqId: "edit", queueId: id + ":b", text: "edited", timing: "message-end" });
     client.send({ type: "move_queued_message", reqId: "move", queueId: id + ":d", direction: "up" });
-    await until(() => convStore.getQueuedMessages(id, { forDelivery: true }).map(message => message.text).join() === "d,c", "the move and pending edit");
-    expect(convStore.listQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.text)).toEqual(["b", "d", "c"]);
+    await until(() => !!convStore.queuedMessageEdit(id + ":b") && !!convStore.queuedMessageEdit(id + ":d"), "the pending move and edit");
+    expect(convStore.listQueuedMessages().filter(entry => entry.convId === id).map(entry => entry.text)).toEqual(["b", "c", "d"]);
+    expect(convStore.getQueuedMessages(id, { forDelivery: true })).toEqual([]);
     client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
     await client.wait(e => e.reqId === "barrier", "an unrelated answer");
     early = client.events.filter(e => e.type === "ack" || e.settledQueueIds?.includes(id + ":a"));
@@ -715,6 +716,66 @@ test("a refused cancellation is not acknowledged on retry just because the promp
   expect((await cancel("retry after recovery")).type).toBe("ack");
   expect([...queued()]).toEqual([]);
   await finish();
+});
+
+test.each(["up", "down", "refused", "later snapshot", "same pair", "next pair", "removed", "already offered"])("a move changes only a stored pair (%s)", async mode => {
+  const { id, client } = await opened();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  for (const key of ["a", "b", "c"]) await convStore.pushQueuedMessage(id, key, "next-turn", undefined, null, undefined, key);
+  const refused = mode === "refused" || mode === "later snapshot";
+  const allow = refused ? refuseWrites(path, "INSERT ON queued_messages",
+    "NEW.id='c' AND EXISTS (SELECT 1 FROM queued_messages WHERE id='b' AND position=0)") : undefined;
+  const stop = mode === "already offered" ? convStore.observeQueuedMessages(() => {}, id, { has: key => key === "a" }) : undefined;
+  const disk = await stopDisk(path);
+  try {
+    const move = (reqId: string, queueId: string, direction = "up") => client.send({ type: "move_queued_message", reqId, queueId, direction });
+    if (mode === "down") move("first", "a", "down");
+    else move("first", "b");
+    if (mode === "same pair") move("second", "a");
+    if (mode === "next pair") move("second", "c");
+    client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+    await client.wait(event => event.reqId === "barrier", "an unrelated answer");
+    expect(client.events.some(event => event.reqId === "first" || event.reqId === "second")).toBe(false);
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["a", "b", "c"]);
+    // The third message must not jump over the two being moved.
+    expect(convStore.getQueuedMessages(id, { forDelivery: true }).map(entry => entry.id)).toEqual(stop ? ["a"] : []);
+    if (mode === "later snapshot") convStore.removeQueuedMessageById("c");
+    if (mode === "removed") convStore.removeQueuedMessageById("a");
+    disk.release();
+    expect((await client.wait(event => event.reqId === "first", "the move")).type).toBe(refused ? "error" : "ack");
+    if (mode.endsWith("pair")) expect((await client.wait(event => event.reqId === "second", "the second move")).type).toBe("ack");
+    const expected = mode === "later snapshot" ? ["a", "b"] : mode === "removed" ? ["b", "c"]
+      : mode === "next pair" ? ["b", "c", "a"] : refused || mode === "same pair" ? ["a", "b", "c"] : ["b", "a", "c"];
+    expect(convStore.getQueuedMessages(id, { forDelivery: true }).map(entry => entry.text)).toEqual(expected);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(expected);
+  } finally {
+    disk.release();
+    allow?.();
+    stop?.();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
+test("a refused global move retains both chats' queue positions", async () => {
+  const { id, client } = await opened();
+  const other = convStore.generateId();
+  ids.push(other);
+  convStore.create(other, "openai", "gpt-6.1-sol", "other");
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  await convStore.pushGlobalIdleQueuedMessage(id, "first", undefined, { id: "first" });
+  await convStore.pushGlobalIdleQueuedMessage(other, "second", undefined, { id: "second" });
+  const allow = refuseWrites(path, "INSERT ON queued_messages", "NEW.id = 'second' AND NEW.position = 0");
+  try {
+    client.send({ type: "move_queued_message", reqId: "move", queueId: "first", direction: "down" });
+    expect((await client.wait(event => event.reqId === "move", "the refused move")).type).toBe("error");
+    expect(convStore.listQueuedMessages().map(entry => entry.id)).toEqual(["first", "second"]);
+    expect([...queued()]).toEqual(["first", "second"]);
+  } finally {
+    allow();
+    for (const chat of [id, other]) convStore.clearQueuedMessages(chat);
+    convStore.clearActiveJob(id);
+  }
 });
 
 test("a move immediately following queue admission waits for the new entry", async () => {

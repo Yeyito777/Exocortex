@@ -48,7 +48,7 @@ const deliverySuspended = new Set<string>();
 /** Entries added whose save is under way. A turn may take one already: what it does is stored behind them. */
 const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
-interface QueueEdit { before: QueuedMessage; after: QueuedMessage; stored?: Promise<void> }
+interface QueueEdit { before: QueuedMessage; after: QueuedMessage; swap?: true; stored?: Promise<void> }
 const editing = new Map<string, QueueEdit>();
 /** A provider has consumed the entry or the daemon is writing its prompt. */
 const taken = new Map<string, Promise<void>>();
@@ -116,11 +116,9 @@ function saveQueue(): Promise<void> | undefined {
   if (persistenceFailureForTest) throw persistenceFailureForTest;
   // Other entries can change during a save. Every later snapshot must also
   // carry the proposed edit until its own write succeeds or is withdrawn.
-  const durable = durableMessages(messages);
-  const saving = pendingSnapshot = persistence.saveQueuedMessages(editing.size ? durable.map(entry => {
-    const edit = editing.get(entry.id);
-    return edit?.before === entry ? edit.after : entry;
-  }) : durable);
+  const snapshot = editing.size ? messages.slice() : messages;
+  if (editing.size) for (const edit of new Set(editing.values())) applyEdit(snapshot, edit);
+  const saving = pendingSnapshot = persistence.saveQueuedMessages(durableMessages(snapshot));
   if (saving) void saving.then(
     () => { if (pendingSnapshot === saving) pendingSnapshot = undefined; },
     () => { if (pendingSnapshot === saving) pendingSnapshot = null; },
@@ -289,9 +287,20 @@ export function listInternalQueuedMessages(): QueuedMessage[] {
  */
 export function getQueuedMessages(convId: string, { forDelivery = false } = {}): QueuedMessage[] {
   if (deliverySuspended.has(convId)) return [];
-  return messages
-    .filter(entry => entry.convId === convId && entry.source === "daemon" && (!forDelivery || !editing.has(entry.id)))
-    .map(cloneEntry);
+  const result: QueuedMessage[] = [];
+  let moving = false;
+  for (const entry of messages) {
+    if (entry.convId !== convId || entry.source !== "daemon") continue;
+    if (forDelivery) {
+      const edit = editing.get(entry.id);
+      if (edit?.swap) moving = true;
+      // No new input jumps over an unsettled swap. Keep offers already on
+      // the wire visible, or a move would accidentally withdraw them.
+      if (moving ? !offersByConversation.get(convId)?.has(entry.id) : !!edit) continue;
+    }
+    result.push(cloneEntry(entry));
+  }
+  return result;
 }
 
 /** A suspended sleep is part of the current response. */
@@ -461,6 +470,51 @@ export function steerGlobalIdleQueuedMessage(id: string): boolean {
   return true;
 }
 
+/** Apply by identity: a separate deletion or delivery must not be undone. */
+function applyEdit(queue: QueuedMessage[], { before, after, swap }: QueueEdit): void {
+  const index = queue.indexOf(before);
+  if (index === -1) return;
+  if (swap) {
+    const other = queue.indexOf(after);
+    if (other === -1) return;
+    queue[other] = before;
+  }
+  queue[index] = after;
+}
+
+/** Content edits and adjacent swaps are invisible until their save succeeds. */
+function stageEdit(edit: QueueEdit): Promise<void> | undefined {
+  const { before, after, swap } = edit;
+  editing.set(before.id, edit);
+  if (swap) editing.set(after.id, edit);
+  const release = () => {
+    editing.delete(before.id);
+    if (swap) editing.delete(after.id);
+  };
+  const finish = (stored: boolean) => {
+    release();
+    if (stored) applyEdit(messages, edit);
+    changed();
+  };
+  let saving: Promise<void> | undefined;
+  try {
+    if (!isEphemeralConversation(before.convId) || (swap && !isEphemeralConversation(after.convId))) saving = saveQueue();
+  } catch (error) { release(); throw error; }
+  if (!saving) finish(true);
+  else {
+    edit.stored = saving.then(() => finish(true), async error => {
+      finish(false);
+      // A snapshot already following this one can still contain the refused
+      // edit. Restore just these entries while keeping other pending changes.
+      if (pendingSnapshot !== null && messages.includes(before)) await saveQueue();
+      throw error;
+    });
+    void edit.stored.catch(() => {});
+    notifyObservers();
+  }
+  return edit.stored;
+}
+
 /** Replace user-editable content while retaining identity, dependencies, and FIFO position. */
 export function updateQueuedMessage(
   id: string,
@@ -473,50 +527,24 @@ export function updateQueuedMessage(
   const after: QueuedMessage = { ...before, text, timing: before.source === "global-idle" ? "message-end" : timing };
   if (images?.length) after.images = images;
   else delete after.images;
-  const edit: QueueEdit = { before, after };
-  editing.set(id, edit);
-  const finish = (stored: boolean) => {
-    editing.delete(id);
-    const index = messages.indexOf(before);
-    if (index === -1) return; // A simultaneous removal wins.
-    if (stored) messages[index] = after;
-    changed();
-  };
-  let saving: Promise<void> | undefined;
-  try { if (!isEphemeralConversation(before.convId)) saving = saveQueue(); }
-  catch (error) { editing.delete(id); throw error; }
-  if (!saving) finish(true);
-  else {
-    edit.stored = saving.then(() => finish(true), async error => {
-      finish(false);
-      // A snapshot already following this one can still contain the refused
-      // edit. Restore just this entry while keeping other pending changes.
-      if (pendingSnapshot !== null && messages.includes(before)) await saveQueue();
-      throw error;
-    });
-    void edit.stored.catch(() => {});
-    notifyObservers();
-  }
+  stageEdit({ before, after });
   return true;
 }
 
 /** Reorder within the entry's FIFO: per-conversation for daemon queues, global for `/queue`. */
-export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean {
-  const index = messages.findIndex(entry => entry.id === id);
-  if (index === -1) return false;
-  const entry = messages[index];
-  const candidates = messages
-    .map((candidate, candidateIndex) => ({ candidate, candidateIndex }))
-    .filter(({ candidate }) => entry.source === "global-idle"
-      ? candidate.source === "global-idle"
-      : candidate.source === "daemon" && candidate.convId === entry.convId);
-  const position = candidates.findIndex(candidate => candidate.candidateIndex === index);
-  const swap = candidates[position + (direction === "up" ? -1 : 1)];
-  if (!swap) return false;
-  mutateAndCommit(() => {
-    [messages[index], messages[swap.candidateIndex]] = [messages[swap.candidateIndex], messages[index]];
-  });
-  return true;
+export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean | Promise<boolean> {
+  const entry = messages.find(candidate => candidate.id === id);
+  if (!entry) return false;
+  const candidates = messages.filter(candidate => entry.source === "global-idle"
+    ? candidate.source === "global-idle"
+    : candidate.source === "daemon" && candidate.convId === entry.convId);
+  const other = candidates[candidates.indexOf(entry) + (direction === "up" ? -1 : 1)];
+  // A prior edit or move can change either entry or which neighbour it has.
+  const pending = queuedMessageSettled(id) ?? (other && queuedMessageSettled(other.id));
+  if (pending) return pending.then(() => moveQueuedMessage(id, direction));
+  if (!other) return false;
+  const storing = stageEdit({ before: entry, after: other, swap: true });
+  return storing ? storing.then(() => true) : true;
 }
 
 /** Drain ordinary stream-relative entries, optionally by timing. */
