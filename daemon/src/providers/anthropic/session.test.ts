@@ -2045,21 +2045,25 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(session.isClosed).toBe(true);
   });
 
-  test.each(["saved", "save failed", "no result"] as const)("runtime EOF during an adopted input save (%s)", async outcome => {
+  test.each(["saved", "save failed", "no result", "start only"] as const)("runtime EOF during an adopted input save (%s)", async outcome => {
     const { session, runtime, queue, uuid } = await detachWithQueue();
     const save = Promise.withResolvers<ApiMessage[]>();
     const state = createClaudeStreamState({ ...callbacks(), onQueuedInput: () => save.promise }, "/work");
     const turn = session.run(state, null, undefined, undefined, [], queue);
     // Handle a rejection even if it arrives before we finish the save.
     const answer = turn.then(done => done.text, (error: Error) => error.message);
-    runtime().emit(lifecycle(uuid, "started"), text("a2", "Done."));
-    if (outcome !== "no result") runtime().emit(answered("p1", uuid));
+    runtime().emit(lifecycle(uuid, "started"));
+    if (outcome !== "start only") {
+      runtime().emit(text("a2", "Done."));
+      if (outcome !== "no result") runtime().emit(answered("p1", uuid));
+    }
     await runtime().flush();
     runtime().close();
     await new Promise<void>(resolve => setImmediate(resolve));
-    if (outcome === "save failed") save.reject(new Error("not saved"));
+    const failed = outcome === "save failed" || outcome === "start only";
+    if (failed) save.reject(new Error("not saved"));
     else save.resolve([{ role: "user", content: "and test it" }]);
-    const expected = outcome === "saved" ? "Done." : outcome === "save failed" ? "not saved" : "Claude Code exited before finishing the turn.";
+    const expected = outcome === "saved" ? "Done." : failed ? "not saved" : "Claude Code exited before finishing the turn.";
     expect(await answer).toBe(expected);
     expect(session.isClosed).toBe(true);
   });

@@ -1141,9 +1141,9 @@ export class ClaudeCodeSession {
       // No fresh input or retry can reach this process. Still apply received
       // frames in order, including any other inputs Claude Code took in.
       turn.input?.end();
-      // A replay may end at the start itself. Settle its save even when
-      // there is no following frame, so a write failure is not masked by EOF.
-      if (turn.backlog?.length || (this.heldExit && turn.backlog)) {
+      // Even an empty backlog means the last start is still being saved.
+      // Finish that save before reporting EOF or dispatching a successor.
+      if (turn.backlog) {
         turn.exit = { error };
         turn.hostLifetime.abort();
         return;
