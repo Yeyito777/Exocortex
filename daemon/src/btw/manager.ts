@@ -166,19 +166,6 @@ export class BtwSessionManager {
   }
 
   private async startTurn(client: ConnectedClient, command: BtwQueryCommand, older?: readonly StoredMessage[]): Promise<void> {
-    const conv = convStore.get(command.convId);
-    const query = command.query.trim();
-    if (!conv) {
-      this.server.sendTo(client, {
-        type: "btw_error",
-        convId: command.convId,
-        sessionId: command.sessionId,
-        message: `Conversation ${command.convId} not found`,
-        endedAt: Date.now(),
-      });
-      return;
-    }
-
     const existingState = this.stateStore.get(command.convId);
     if (this.stateStore.hasSeen(command.convId, command.sessionId)) {
       if (this.stateStore.wasRefused(command.convId, command.sessionId)) {
@@ -207,6 +194,11 @@ export class BtwSessionManager {
       return;
     }
 
+    // Deletion retains the receipts above through undo. An unseen
+    // question has no panel to display its text, so return it to its author.
+    const conv = convStore.get(command.convId);
+    if (!conv) return this.rejectQuestion(client, command, "This conversation is gone. Your question was not sent.");
+    const query = command.query.trim();
     if (command.requireAbsent && existingState) {
       return this.rejectQuestion(client, command, "Another aside is already open. Your question was not sent.");
     }

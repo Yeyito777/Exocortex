@@ -942,6 +942,23 @@ describe("reviewed aside mutations", () => {
     };
   }
 
+  for (const accepted of [false, true]) test(`a deleted chat distinguishes a ${accepted ? "settled" : "new"} question from an accepted error panel`, async () => {
+    const f = setup();
+    const query = accepted ? { ...f.query, sessionId: "panel" } : f.query;
+    try {
+      convStore.remove(f.convId);
+      for (let i = 0; i < 2; i++) {
+        await f.manager.start(f.client, query);
+        const receipt = f.events().find(e => e.type === "btw_mutation_settled");
+        expect(receipt).toMatchObject({ reqId: query.reqId, sessionId: query.sessionId, mutation: "start" });
+        if (accepted) expect(receipt?.refusal).toBeUndefined();
+        else expect(receipt?.refusal).toMatch(/not sent/);
+        expect(f.manager.getSnapshot(f.convId)).toBeNull();
+        f.reload();
+      }
+    } finally { f.cleanup(); }
+  });
+
   test("a follow-up cannot attach to an unseen answer in the same session, including after a lost refusal", async () => {
     const f = setup();
     const follow = { ...f.query, type: "btw_followup" as const, sessionId: "panel", turnId: "late", expectedTurnId: "panel" };
