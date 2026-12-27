@@ -12,6 +12,7 @@ import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
+import { queueTargetCompletionItems } from "./queuetargets";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -43,7 +44,7 @@ export interface SlashShorthand {
 type ArgRegistry = Record<string, CompletionItem[]>;
 
 /** Nested argument completions available below a slash root, keyed by "/root arg …". */
-type ArgRegistryFor = (rootName: string) => ArgRegistry;
+type ArgRegistryFor = (rootName: string, typedArgs?: string) => ArgRegistry;
 
 interface SlashQuery {
   /** Lowercased whitespace-separated words. */
@@ -295,7 +296,7 @@ function searchSlashCompletions(raw: string, roots: readonly CompletionItem[], a
   if (space === 1) return [];
   const base = space < 0 ? raw : raw.slice(0, space);
   if (space >= 0) {
-    const anchored = searchAnchoredArgs(raw, argsFor(base));
+    const anchored = searchAnchoredArgs(raw, argsFor(base, raw.slice(space)));
     if (anchored) return anchored.map(ranked => ranked.completion);
   }
 
@@ -319,7 +320,14 @@ function slashArgRegistry(
   commandArgs: (state: RenderState, commandName: string) => ArgRegistry,
 ): ArgRegistryFor {
   let macroArgs: ArgRegistry | undefined;
-  return (rootName) => {
+  return (rootName, typedArgs) => {
+    // /queue targets are one segment. Within a segment the matcher
+    // requires consecutive words separated by exactly one space. Avoid
+    // building thousands of popup entries while typing the message.
+    if (rootName === "/queue" && typedArgs) {
+      const phrase = parseSlashQuery(typedArgs).words.join(" ");
+      return { "/queue": queueTargetCompletionItems(state, phrase ? form => form.toLowerCase().includes(phrase) : undefined) };
+    }
     // Only built-in macros have nested arguments. Avoid tool discovery for
     // unrelated roots, including file paths and commands such as /model.
     if (!isBuiltInMacroName(rootName.toLowerCase())) return commandArgs(state, rootName);

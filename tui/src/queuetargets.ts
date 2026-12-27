@@ -97,8 +97,8 @@ export function queueTargetCandidates(state: RenderState, keep?: TargetFilter): 
   return [...conversationCandidates(state, keep), ...folderCandidates(state, keep)];
 }
 
-export function queueTargetCompletionItems(state: RenderState): CompletionItem[] {
-  return queueTargetCandidates(state).map((candidate) => ({
+export function queueTargetCompletionItems(state: RenderState, keep?: TargetFilter): CompletionItem[] {
+  return queueTargetCandidates(state, keep).map((candidate) => ({
     name: candidate.completionName,
     desc: candidate.desc,
     aliases: candidate.aliases,

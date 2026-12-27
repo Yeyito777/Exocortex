@@ -117,6 +117,21 @@ describe("slash shorthand resolution", () => {
     expect(resolveSlashShorthands(state, "do it /queue fix")).toBe("do it /queue fix");
   });
 
+  test("both /queue popups rank only possible matches, including chat IDs", () => {
+    const state = fixture();
+    let reads = 0;
+    state.sidebar.conversations = Array.from({ length: 100 }, (_, i) => ({
+      id: "job-" + i, title: "Build task " + i, provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
+      createdAt: i, get updatedAt() { reads++; return i; }, messageCount: 0,
+      marked: false, pinned: false, streaming: false, unread: false, sortOrder: i,
+    }));
+    for (const completions of [commandCompletions, inlineSlashCompletions]) {
+      expect(completions(state, "/queue sk   81").map(item => item.name)).toEqual(["Build task 81"]);
+      expect(completions(state, "/queue JOB-24").map(item => item.name)).toEqual(["Build task 24"]);
+    }
+    expect(reads).toBe(0);
+  });
+
   test("resolved text runs as the full command or inline modifier", () => {
     const state = fixture();
     expect(tryCommand(resolveSlashShorthands(state, "/mod opus"), state)).toEqual({ type: "handled" });
