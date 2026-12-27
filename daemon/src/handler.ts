@@ -284,7 +284,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   const visibleHistoryRevs = (ids: Iterable<string>): Record<string, string> => {
     const revs: Record<string, string> = {};
     for (const id of ids) {
-      if (!isHiddenConversation(id) && convStore.getSummary(id)) revs[id] = convStore.getHistoryRev(id);
+      if (!isHiddenConversation(id) && convStore.hasConversation(id)) revs[id] = convStore.getHistoryRev(id);
     }
     return revs;
   };
@@ -1755,7 +1755,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * chat that changes meanwhile is pushed once, as it is by then.
    */
   function pushCopyUpdate(client: ConnectedClient, records: Map<string, CopyRecord>, convId: string, record: CopyRecord): void {
-    if (!convStore.getSummary(convId) || isHiddenConversation(convId) || convStore.getHistoryRev(convId) === record.rev) {
+    if (!convStore.hasConversation(convId) || isHiddenConversation(convId) || convStore.getHistoryRev(convId) === record.rev) {
       return sendCopyUpdate(client, records, convId, record);
     }
     if (record.waitsForPage) return;
@@ -1788,7 +1788,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       records.delete(convId);
       server.sendTo(client, { type: "history_push", convId, unwatched: true });
     };
-    if (!convStore.getSummary(convId) || isHiddenConversation(convId)) return unwatch();
+    if (!convStore.hasConversation(convId) || isHiddenConversation(convId)) return unwatch();
     const push: HistoryPushEvent = { type: "history_push", convId, base: record.seq };
     let live: AIMessagePayload | null;
     const previous = copyBase(record);

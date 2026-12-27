@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { historyEntryHash } from "@exocortex/shared/history-delta";
 import { appendMessages, clearUnread, create, deleteFolder, ensureTopLevelFolder, findTopLevelFolderByName, get, getHistoryRev, getSummary, markDirty, markUnread, moveConversationToFolder, pushQueuedMessage, remove, setSystemInstructions, trimConversation, unwindTo } from "./conversations";
 import { clearActiveJob, setActiveJob } from "./streaming";
@@ -139,8 +139,12 @@ describe("history revisions", () => {
     setHistoryRevPushDelayForTest(5);
     const a = conversation(1), b = conversation(1);
     const { run, pushes } = harness();
-    const [answer] = await run({ type: "get_history_revisions", reqId: "revs", convIds: [a, b, "missing"] });
-    expect(answer).toEqual({ type: "history_revisions", reqId: "revs", revs: { [a]: getHistoryRev(a), [b]: getHistoryRev(b) } });
+    const summary = spyOn(await import("./conversations"), "getSummary");
+    try {
+      const [answer] = await run({ type: "get_history_revisions", reqId: "revs", convIds: [a, b, "missing"] });
+      expect(answer).toEqual({ type: "history_revisions", reqId: "revs", revs: { [a]: getHistoryRev(a), [b]: getHistoryRev(b) } });
+      expect(summary).not.toHaveBeenCalled();
+    } finally { summary.mockRestore(); }
     const [refused] = await run({ type: "get_history_revisions", reqId: "bad", convIds: Array(513).fill(a) });
     expect(refused).toMatchObject({ type: "error", reqId: "bad" });
 
