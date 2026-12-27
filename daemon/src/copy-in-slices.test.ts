@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { currentReplayHistoryPrefix, createConversation, createStoredUserContextCheckpoint, CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, type Conversation } from "./messages";
@@ -14,9 +14,11 @@ const TABLES = ["messages", "message_integrity", "tool_outputs", "message_blobs"
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const step of cleanup.splice(0).reverse()) step(); });
 
-function database(): SqliteConversationStore {
+function database(seed?: Buffer): SqliteConversationStore {
   const root = mkdtempSync(join(tmpdir(), "copy-in-slices-"));
-  const store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  const path = join(root, "store.sqlite3");
+  if (seed) writeFileSync(path, seed);
+  const store = new SqliteConversationStore({ path });
   cleanup.push(() => rmSync(root, { recursive: true, force: true }), () => store.close());
   return store;
 }
@@ -55,6 +57,17 @@ function source(store: SqliteConversationStore, compacted = false): Conversation
   }
   store.save(conv);
   return conv;
+}
+
+// The equivalence checks below copy a freshly saved conversation. Give
+// the interruption tests private copies of the same 150-round starting state.
+let seed: { db: Buffer; conv: Conversation } | undefined;
+function seededSource() {
+  const store = database(seed?.db);
+  if (seed) return { store, conv: structuredClone(seed.conv) };
+  const conv = source(store);
+  seed = { db: store.db.serialize(), conv: structuredClone(conv) };
+  return { store, conv };
 }
 
 /** Copy with the store as its own writer; `at` runs before each piece. */
@@ -111,8 +124,8 @@ for (const compacted of [false, true]) {
 }
 
 test("until it is finished it is nowhere to be seen, and the source and others go on", async () => {
-  const store = database();
-  let conv = source(store);
+  const { store, conv: original } = seededSource();
+  let conv = original;
   const other = createConversation("other", "openai", "gpt-6.1-sol", 1, "other");
   const before = conv.messages.length;
   await copy(store, (_piece, nth) => {
@@ -141,7 +154,7 @@ test("until it is finished it is nowhere to be seen, and the source and others g
 });
 
 test("a source whose tail is taken back meanwhile is copied again, as it is then", async () => {
-  const store = database(), conv = source(store);
+  const { store, conv } = seededSource();
   let starts = 0;
   await copy(store, piece => {
     if (piece.table !== "conversations" || ++starts > 1) return;
@@ -156,7 +169,7 @@ test("a source whose tail is taken back meanwhile is copied again, as it is then
 
 test("a source deleted for good meanwhile: the copy has its outputs if it got that far, else there is none", async () => {
   for (const soon of [true, false]) {
-    const store = database(), conv = source(store);
+    const { store, conv } = seededSource();
     let gone = false;
     const summary = await copy(store, piece => {
       if (gone || piece.table !== (soon ? "messages" : "display_entries")) return;
@@ -176,8 +189,7 @@ test("a source deleted for good meanwhile: the copy has its outputs if it got th
 });
 
 test("a copy that is refused leaves nothing, and can be made again", async () => {
-  const store = database();
-  source(store);
+  const { store } = seededSource();
   const allow = refuseWrites(store.path, "INSERT ON display_entries", "NEW.conversation_id='copy' AND NEW.entry_index=150");
   await expect(copy(store)).rejects.toThrow("the disk is full");
   nothingLeft(store);
@@ -187,8 +199,7 @@ test("a copy that is refused leaves nothing, and can be made again", async () =>
 });
 
 test("a copy whose conversation is gone stores no more rows", async () => {
-  const store = database();
-  source(store);
+  const { store } = seededSource();
   const pieces: CopySlice[] = [];
   await copy(store, piece => { pieces.push(piece); });
   store.purgeConversations([target.id]);
@@ -206,8 +217,7 @@ test("a copy whose conversation is gone stores no more rows", async () => {
 });
 
 test("what an interrupted copy left is removed, a little at a time, and one under way is not", async () => {
-  const store = database();
-  source(store);
+  const { store } = seededSource();
   // A daemon that stops can neither go on nor clean up.
   let nth = 0;
   const stops: CopyWrite = async (method, args) => {
