@@ -114,10 +114,12 @@ a local suite.
   changed and the packages that import from them. When a modified TypeScript
   module emits identical JavaScript, the selector still includes tests reading
   the source or its directory. Runtime edits in other files still propagate
-  through that module. A changed test always runs. It runs everything, and
-  says why, for package, lock, bunfig or tsconfig files, `test/`, the check
-  scripts, a file deleted or renamed in a package, or a package file no code
-  names. Files outside the packages that no code names (docs) pick nothing.
+  through that module. A changed test always runs. Deleting or moving a test
+  still selects importers and readers of the old file and its directory.
+  The selector runs everything and says why for package, lock, bunfig or
+  tsconfig files, `test/`, the check scripts, non-test files deleted or
+  renamed in a package, or a package file no code names. Files outside the
+  packages that no code names (docs) pick nothing.
 - **Nothing hangs.** Each test has a 5 s timeout by default. Each step runs in its own
   session. A step still running after `--timeout` (default 90 s) is listed
   with its processes and killed along with them. Under load, both default

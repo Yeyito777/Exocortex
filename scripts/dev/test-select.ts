@@ -17,8 +17,8 @@
  *
  * It picks every test, and says why, when it can't tell: no diff base, a
  * package, lock, bunfig or tsconfig file, the test setup (test/), check.ts or
- * this file, a file deleted or renamed inside shared/, daemon/ or tui/, or a
- * file there that's neither code nor named by any code. Files outside the
+ * this file, a non-test file deleted or renamed inside a package, or a file
+ * there that is neither code nor named by any code. Files outside the
  * packages that no code names (docs, clients, external tools) pick nothing.
  *
  * The default base is where this branch left origin/main, plus uncommitted
@@ -290,12 +290,30 @@ function sameJavaScript(change: Change, tree: Tree): boolean {
 export function select(changes: Change[], tree: Tree, explain?: string): Selection {
   const why: string[] = [];
   const empty = (): Record<Suite, string[]> => ({ shared: [], daemon: [], tui: [] });
+  const removedTests = new Set<string>();
   for (const change of changes) {
-    for (const [pattern, reason] of RUN_ALL) if (pattern.test(change.path)) return { all: `${reason}: ${change.path}`, suites: empty(), typecheck: [...SUITES], why };
     const gone = change.status.startsWith("D") ? change.path : change.status.startsWith("R") ? change.from : undefined;
-    if (gone && inPackage(gone)) return { all: `a file was deleted or renamed: ${gone}`, suites: empty(), typecheck: [...SUITES], why };
+    for (const path of gone && gone !== change.path ? [change.path, gone] : [change.path]) {
+      for (const [pattern, reason] of RUN_ALL) if (pattern.test(path)) return { all: `${reason}: ${path}`, suites: empty(), typecheck: [...SUITES], why };
+    }
+    if (gone && inPackage(gone)) {
+      if (!TEST.test(gone)) return { all: `a file was deleted or renamed: ${gone}`, suites: empty(), typecheck: [...SUITES], why };
+      removedTests.add(gone);
+    }
   }
 
+  // A staged rename can leave a replacement untracked at the old path.
+  for (const change of changes) if (!change.status.startsWith("D")) removedTests.delete(change.path);
+  if (removedTests.size) {
+    // Keep each old name for resolution, even after git add removes it
+    // from ls-files. Importers, literal readers and directory listings must
+    // still run, but the old entry point itself no longer exists.
+    const current = tree;
+    tree = {
+      ...current, files: [...new Set([...current.files, ...removedTests])],
+      read: file => removedTests.has(file) ? "" : current.read(file),
+    };
+  }
   const graph = buildGraph(tree);
   if (graph.unparsed.length) return { all: `couldn't read the imports of ${graph.unparsed[0]}`, suites: empty(), typecheck: [...SUITES], why };
   // Reverse edges: who reaches each file, and who names each directory.
@@ -304,7 +322,10 @@ export function select(changes: Change[], tree: Tree, explain?: string): Selecti
   const dirNamedBy = new Map<string, string[]>();
   for (const [from, dirs] of graph.dirEdges) for (const dir of dirs) dirNamedBy.set(dir, [...(dirNamedBy.get(dir) ?? []), from]);
 
-  const start = new Set<string>();
+  const start = new Set(removedTests);
+  for (const path of removedTests) {
+    for (let d = posix.dirname(path); d !== "."; d = posix.dirname(d)) for (const f of dirNamedBy.get(d) ?? []) start.add(f);
+  }
   let erased = 0;
   for (const change of changes) {
     const path = change.path;
@@ -336,14 +357,15 @@ export function select(changes: Change[], tree: Tree, explain?: string): Selecti
   }
   const suites = empty();
   for (const file of affected) {
-    if (!TEST.test(file)) continue;
+    if (!TEST.test(file) || removedTests.has(file)) continue;
     const suite = SUITES.find(s => file.startsWith(`${s}/`));
     if (suite) suites[suite].push(file.slice(suite.length + 1));
   }
   for (const suite of SUITES) suites[suite].sort();
   // tsc follows imports, type-only ones too: a package is checked when its own
   // code changed or code in a package it imports from did.
-  const changedPackages = new Set(changes.filter(c => CODE.test(c.path)).map(c => SUITES.find(s => c.path.startsWith(`${s}/`))).filter(Boolean));
+  const paths = [...changes.map(change => change.path), ...removedTests];
+  const changedPackages = new Set(paths.filter(path => CODE.test(path)).map(path => SUITES.find(s => path.startsWith(`${s}/`))).filter(Boolean));
   const typecheck = SUITES.filter(pkg => changedPackages.has(pkg) || [...changedPackages].some(other => importsFrom(tree, pkg, other!)));
   if (erased) why.push(`${erased} with unchanged JavaScript`);
   why.push(`${changes.length} changed file${changes.length === 1 ? " reaches" : "s reach"} ${SUITES.map(s => `${suites[s].length} ${s}`).join(", ")} test files`);

@@ -86,3 +86,46 @@ test("reused scans follow edits, path resolution, workspace exports and raw read
     run(edit);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("retiring a test keeps importers and source or directory readers without running every suite", () => {
+  const old = "daemon/src/retired/case.test.ts";
+  const files: Record<string, string> = {
+    "daemon/src/importer.ts": 'import "./retired/case.test";',
+    "daemon/src/uses.test.ts": 'import "./importer";',
+    "shared/src/raw.test.ts": 'Bun.file("../../daemon/src/retired/case.test.ts");',
+    "shared/src/list.test.ts": 'readdirSync("../../daemon/src/retired");',
+    "shared/src/other.test.ts": 'expect(1).toBe(1);',
+    "tui/src/new.test.ts": 'expect(2).toBe(2);',
+  };
+  for (const unstaged of [false, true]) {
+    const tree: Tree = {
+      // ls-files --cached still lists a deletion until git add.
+      files: [...Object.keys(files), ...(unstaged ? [old] : [])],
+      read: path => files[path] ?? "",
+    };
+    const deleted = select([{ status: "D", path: old }], tree);
+    expect(deleted.all).toBeUndefined();
+    expect(deleted.suites).toEqual({
+      daemon: ["src/uses.test.ts"], shared: ["src/list.test.ts", "src/raw.test.ts"], tui: [],
+    });
+    expect(deleted.typecheck).toEqual(["daemon"]);
+    const moved = select([{ status: "R100", path: "tui/src/new.test.ts", from: old }], tree);
+    expect(moved.all).toBeUndefined();
+    expect(moved.suites).toEqual({ ...deleted.suites, tui: ["src/new.test.ts"] });
+    expect(moved.typecheck).toEqual(["daemon", "tui"]);
+  }
+});
+
+test("deleting production code or moving test configuration still runs everything", () => {
+  expect(check({ status: "D", path: modulePath }).all).toContain(modulePath);
+  expect(check({ status: "R078", from: "test/setup.ts", path: "docs/setup.ts" }).all).toContain("test/setup.ts");
+  expect(check({ status: "R100", from: "shared/package.json", path: "docs/template" }).all).toContain("shared/package.json");
+});
+
+test("a test recreated as an untracked file at the old name still runs", () => {
+  const old = "shared/src/wire.test.ts";
+  const replacement = select([{ status: "R100", path: "shared/src/moved.test.ts", from: old }, { status: "A", path: old }], {
+    files: [old, "shared/src/moved.test.ts"], read: () => 'test("ok", () => {});',
+  });
+  expect(replacement.suites.shared).toEqual(["src/moved.test.ts", "src/wire.test.ts"]);
+});
