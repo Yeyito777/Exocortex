@@ -122,17 +122,30 @@ function isPlain(buffer: string, pos: number): boolean {
   return code === 0x0a || (code >= 0x20 && code <= 0x7e);
 }
 
+// A find motion, counted edit or input read can walk thousands of adjacent
+// clusters. Keep only the last line's segmenter view for this synchronous
+// work. Neither the line nor its backing prompt should outlive the turn.
+let currentLine: { buffer: string; from: number; end: number; segments: Intl.Segments } | undefined;
+function releaseLine(): void {
+  currentLine = undefined;
+}
+
 /**
  * Only segment the line containing this UTF-16 code unit. A grapheme never
  * reaches past "\n". Ask for the enclosing cluster directly so a key near
  * the end of a long wrapped paragraph doesn't visit every preceding cluster.
  */
 function graphemeContaining(segmenter: Intl.Segmenter, buffer: string, index: number): { start: number; end: number } {
-  const from = index === 0 ? 0 : buffer.lastIndexOf("\n", index - 1) + 1;
-  const newline = buffer.indexOf("\n", index);
-  const line = buffer.slice(from, newline === -1 ? buffer.length : newline + 1);
-  const part = segmenter.segment(line).containing(index - from)!;
-  const start = from + part.index;
+  if (currentLine?.buffer !== buffer || index < currentLine.from || index >= currentLine.end) {
+    const from = index === 0 ? 0 : buffer.lastIndexOf("\n", index - 1) + 1;
+    const newline = buffer.indexOf("\n", index);
+    const end = newline === -1 ? buffer.length : newline + 1;
+    const segments = segmenter.segment(buffer.slice(from, end));
+    if (!currentLine) queueMicrotask(releaseLine);
+    currentLine = { buffer, from, end, segments };
+  }
+  const part = currentLine.segments.containing(index - currentLine.from)!;
+  const start = currentLine.from + part.index;
   return { start, end: start + part.segment.length };
 }
 
