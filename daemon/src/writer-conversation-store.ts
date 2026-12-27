@@ -51,7 +51,7 @@ const CALLS = [
 /** Reads of the one conversation their first argument names; every other method reads anything. */
 const READS_ONE = new Set<string>([
   "has", "hasDeleted", "getSummary", "load", "loadRuntimeWindow", "runtimeCacheToken", "storedGeneration", "loadSystemInstructions",
-  "loadPrefixHash", "hasMessageMetadata", "hasToolBlock", "hasUserTask", "completedTaskText", "findChatMessage",
+  "loadPrefixHash", "hasMessageMetadata", "hasToolBlock", "hasUserTask", "completedTaskText", "completedTaskReply", "findChatMessage",
   "displayMetadata", "displayEntryCountBeforeUser", "hasConversationUnwindReceipt", "loadToolOutputs",
   "loadDisplayPage", "readDisplayBlocks", "exportConversation",
 ] satisfies ReadonlyArray<keyof SqliteConversationStore>);

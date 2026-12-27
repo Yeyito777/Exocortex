@@ -353,12 +353,21 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
   // suspended turn stamped turn-end metadata, but the sleep replays it later.
   const sleepingChildren = new Set(listDeferredChronoSleeps().map((sleep) => sleep.conversationId));
   const completedBeforeSettlement = new Map<string, SubagentNotificationOutcome>();
+  const finishedTurns = new Set<string>();
+  for (const { completed } of progress.values()) {
+    if (!completed || completed.newerPrompt) continue;
+    const recorded = interrupted.get(completed.childConvId)?.turnId;
+    // Old rows lack a journal identity. A newer prompt still proves that a
+    // distinct turn started. A manual replay can have only the new identity.
+    if (!recorded || !completed.turnId || recorded === completed.turnId) finishedTurns.add(completed.childConvId);
+  }
   const runningNotifications = persistedRunningNotifications.filter((record) => {
     if (sleepingChildren.has(record.childConvId)) return true;
     const known = progress.get(record.id);
     const completedOutcome = known ? known.outcome : completedSubagentOutcomeFromHistory(record);
     if (!completedOutcome) return true;
     completedBeforeSettlement.set(record.childConvId, completedOutcome);
+    if (!known?.completed) finishedTurns.add(record.childConvId);
     log("info", `restart-recovery: recovered completed subagent outcome from durable history for ${record.childConvId}`);
     return false;
   });
@@ -371,8 +380,8 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       if (waiting.has(id) && !pendingWork.length) pendingWork.push("a pending notification");
       settlePendingSubagentNotifications(id, { ...outcome, pendingWork, awaitsWake: waiting.has(id) || subagentAwaitsWake(id) });
     }
-    convIds = convIds.filter((convId) => !completedBeforeSettlement.has(convId));
   }
+  convIds = convIds.filter(convId => !finishedTurns.has(convId));
   convIds = normalizeConvIds([...convIds, ...runningNotifications.map((record) => record.childConvId)])
     .filter((convId) => !sleepingChildren.has(convId));
   for (const record of runningNotifications) {

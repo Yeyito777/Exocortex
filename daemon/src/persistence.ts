@@ -6,7 +6,7 @@
  * like-for-like performance baselines.
  */
 
-import { isTaskReplyCandidate, messageHasMetadata, taskReplyText, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
+import { isRealUserMessage, isTaskReplyCandidate, messageHasMetadata, taskReply, type TaskReply, summarizeConversation, type Conversation, type ConversationSummary, type MetadataSearch, type PersistedConversationSummary, type PersistedFolderSummary, type StoredMessage } from "./messages";
 import type { LeftLoadStart } from "./load-start";
 import { log } from "./log";
 import type { ToolOutputInfo } from "./protocol";
@@ -196,12 +196,16 @@ export function hasUserTask(id: string, startedAt: number, task: string): boolea
 }
 
 export function completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
-  if (backend === "sqlite") return store().completedTaskText(id, startedAt, notificationId);
+  return completedTaskReply(id, startedAt, notificationId)?.text ?? null;
+}
+
+export function completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
+  if (backend === "sqlite") return store().completedTaskReply(id, startedAt, notificationId);
   const messages = jsonPersistence.load(id)?.messages;
   const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
   if (!messages || index < 0 || messages.slice(index + 1).some(message => message.role === "system"
     && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-  return taskReplyText(messages[index].content, messages[index].metadata, notificationId);
+  return taskReply(messages[index].content, messages[index].metadata, messages.slice(index + 1).some(isRealUserMessage), notificationId);
 }
 
 /** Whether an ID is still reserved by a recoverable soft-deleted conversation. */

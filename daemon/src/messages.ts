@@ -83,6 +83,8 @@ export interface StoredMessage {
     /** A child turn's final answer carries its notification ID. Intermediate rounds carry false.
      * Legacy rows have neither. A replay can finish with a different startedAt than the task. */
     subagentTaskResult?: string | false;
+    /** Journal identity of the completed child turn, even on a manual replay with no new prompt. */
+    subagentTaskTurnId?: string;
   }> | null;
   providerData?: AssistantProviderData;
   contextTokens?: Readonly<MessageContextTokenAttribution> | null;
@@ -973,14 +975,21 @@ export function isTaskReplyCandidate(message: StoredMessage, startedAt: number, 
     && (metadata.startedAt === startedAt || (notificationId !== undefined && metadata.subagentTaskResult === notificationId));
 }
 
-export function taskReplyText(content: StoredMessage["content"], metadata: StoredMessage["metadata"], notificationId?: string): string[] | null {
+export interface TaskReply {
+  text: string[];
+  newerPrompt: boolean;
+  turnId?: string;
+}
+
+export function taskReply(content: StoredMessage["content"], metadata: StoredMessage["metadata"], newerPrompt: boolean, notificationId?: string): TaskReply | null {
   // Old daemons stamped endedAt even on a tool call awaiting its next round.
   const result = metadata?.subagentTaskResult;
   if (result === undefined) {
     if (Array.isArray(content) && content.some(block => block.type === "tool_use")) return null;
   } else if (result === false || (notificationId !== undefined && result !== notificationId)) return null;
-  return typeof content === "string" ? (content ? [content] : [])
+  const text = typeof content === "string" ? (content ? [content] : [])
     : content.flatMap(block => block.type === "text" ? [block.text] : []);
+  return { text, newerPrompt, turnId: metadata?.subagentTaskTurnId };
 }
 
 export interface MetadataSearch {

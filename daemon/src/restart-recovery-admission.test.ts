@@ -434,9 +434,11 @@ for (const interrupted of [false, true]) {
     // Model a process that never settled its sidecar after the final save.
     registerSubagentNotificationRuntime(server, { begin: beginPendingSubagentNotification, complete() {}, deliverReady() {} });
     const statuses: unknown[] = [];
+    let turnId: string | undefined;
     const callbacks: orchestrator.OrchestrationCallbacks = {
       onHeaders() {}, onComplete() {},
       streamMessageFn: async (_provider, _messages, _model, stream) => {
+        turnId = convStore.getStreamTurnId(child);
         stream.onProviderRound!({
           messages: [
             { role: "assistant", content: [{ type: "text", text: "still working" }, { type: "tool_use", name: "read", id: "a", input: {} }] },
@@ -469,6 +471,8 @@ for (const interrupted of [false, true]) {
           { automation: { kind: "exo_send", sourceId: parent } });
       expect(outcome.ok).toBe(true);
       expect(statuses).toEqual([null, null, null]);
+      expect(turnId).toBeDefined();
+      expect(persistence.completedTaskReply(child, record.childStartedAt, record.id)?.turnId).toBe(turnId);
       expect(completedSubagentOutcomeFromHistory(record)?.blocks).toEqual([{ type: "text", text: "done" }]);
       // A new child turn that happened to start in the same millisecond cannot inherit this answer.
       expect(completedSubagentOutcomeFromHistory({ ...record, id: "other" })).toBeNull();
@@ -478,7 +482,7 @@ for (const interrupted of [false, true]) {
       expect(persistence.completedTaskText(child, record.childStartedAt, "other")).toBeNull();
       const progress = await readSubagentProgress();
       expect(progress.get(record.id)?.outcome?.blocks).toEqual([{ type: "text", text: "done" }]);
-      writeInterruptedTurns(new Map([[child, { turnId: "already-finished" }]]));
+      writeInterruptedTurns(new Map([[child, { turnId }]]));
       expect(recoverInterruptedStreams(server, [], progress)).toEqual([]);
       expect(reloadPendingSubagentNotifications()).toEqual([
         expect.objectContaining({ state: "ready", text: expect.stringContaining("done") }),

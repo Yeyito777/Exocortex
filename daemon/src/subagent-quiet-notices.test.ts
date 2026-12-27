@@ -12,6 +12,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { diskSettled } from "./disk-queue";
+import { clearInterruptedStreamIds, writeInterruptedTurns } from "./restart-markers";
 import * as persistence from "./persistence";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as orchestrator from "./orchestrator";
@@ -418,6 +419,41 @@ describe("quiet subagent notices", () => {
           expect(noticesTo(top)).toHaveLength(1);
         }
       } finally {
+        await handle.stop();
+      }
+    },
+  );
+
+  test.each(["running", "queued", "delivered", "running newer", "queued newer", "delivered newer", "manual replay"])(
+    "an interrupted journal entry is matched to the finished child's turn (%s)", async mode => {
+      const { top, child, server, handle } = family();
+      const { id, task, childStartedAt } = listPendingSubagentNotifications({ childConvId: child })[0];
+      const store = await import("./conversations");
+      const newer = mode.endsWith("newer"), manual = mode === "manual replay";
+      setActiveJob(top, new AbortController(), Date.now());
+      try {
+        appendMessages(child, [
+          createStoredUserMessage(task, "gpt-5.4", childStartedAt),
+          { role: "assistant", content: "done", metadata: {
+            startedAt: childStartedAt, endedAt: childStartedAt + 1, model: "gpt-5.4", tokens: 1,
+            subagentTaskResult: id, ...(manual || mode === "queued" ? { subagentTaskTurnId: "old" } : {}),
+          } },
+        ]);
+        if (newer) appendMessages(child, [createStoredUserMessage("new input", "gpt-5.4", childStartedAt + 2)]);
+        if (mode.startsWith("queued")) await pushQueuedMessage(top, "done", "next-turn", undefined, null, id, undefined, undefined,
+          { kind: "subagent_completion", sourceId: child });
+        if (mode.startsWith("delivered")) appendMessages(top, [
+          createStoredUserMessage("done", "gpt-5.4", childStartedAt + 2, undefined, { subagentNotificationId: id }),
+        ]);
+        await diskSettled(pendingSubagentNotificationsPath());
+        store.flushAll();
+        store.conversationCacheInternalsForTest.evictClean();
+        reloadPendingSubagentNotifications();
+        writeInterruptedTurns(new Map([[child, { turnId: newer || manual ? "new" : "old" }]]));
+        const progress = await readSubagentProgress();
+        expect(recoverInterruptedStreams(server as never, [], progress)).toEqual(newer || manual ? [child] : []);
+      } finally {
+        clearInterruptedStreamIds();
         await handle.stop();
       }
     },

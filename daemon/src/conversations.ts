@@ -9,7 +9,7 @@ import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/c
  */
 
 import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, ExternalIntegrationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, MetadataSearch, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
-import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReplyText, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReply, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent } from "./protocol";
@@ -1001,13 +1001,13 @@ const inMemory = {
       && (typeof message.content === "string" ? message.content === task
         : message.content.some(block => block.type === "text" && block.text === task))) || undefined;
   },
-  completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null | undefined {
+  completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null | undefined {
     const messages = conversations.get(id)?.messages;
     const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
     if (!messages || index < 0 || isArchivedMessage(messages[index])) return undefined;
     if (messages.slice(index + 1).some(message => message.role === "system"
       && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-    return taskReplyText(messages[index].content, messages[index].metadata, notificationId);
+    return taskReply(messages[index].content, messages[index].metadata, messages.slice(index + 1).some(isRealUserMessage), notificationId);
   },
 };
 
@@ -1021,8 +1021,8 @@ export function hasUserTask(id: string, startedAt: number, task: string): boolea
   return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
 }
 export function completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
-  const known = inMemory.completedTaskText(id, startedAt, notificationId);
-  return known === undefined ? persistence.completedTaskText(id, startedAt, notificationId) : known;
+  const known = inMemory.completedTaskReply(id, startedAt, notificationId);
+  return (known === undefined ? persistence.completedTaskReply(id, startedAt, notificationId) : known)?.text ?? null;
 }
 /**
  * hasMessageMetadata (whether a prompt with this metadata is stored; give

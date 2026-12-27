@@ -722,7 +722,13 @@ function outcomeOf(text: string[] | null): SubagentNotificationOutcome | null {
 }
 
 /** How far each running subagent's task had come when the daemon stopped, by notification ID. */
-export type SubagentProgress = ReadonlyMap<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>;
+interface TaskProgress {
+  started: boolean;
+  outcome: SubagentNotificationOutcome | null;
+  /** A completed answer can outlive its report record while the journal still names its turn. */
+  completed?: { childConvId: string; newerPrompt: boolean; turnId?: string };
+}
+export type SubagentProgress = ReadonlyMap<string, TaskProgress>;
 
 /** A matching queued notice proves that a formerly running or held turn
  * has already reported. Its queue also records the recipient after a move. */
@@ -745,19 +751,26 @@ function restoreQueuedNotices(): void {
 
 /** hasSubagentTaskStarted and completedSubagentOutcomeFromHistory of all running records, and what became of the ready ones, read in the loader's workers. */
 export async function readSubagentProgress(): Promise<SubagentProgress> {
-  ensureLoaded();
+  // Keep the old running records through the journal check, including any
+  // whose queued or delivered reports retire them during this read.
+  const records = listPendingSubagentNotifications({ state: "running" });
+  const restored = new Set(records.filter(record => uncertain.has(record.id)).map(record => record.id));
+  const remaining = records.values();
   restoreQueuedNotices();
-  const progress = new Map<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>();
-  const records = listPendingSubagentNotifications({ state: "running" }).values();
+  const progress = new Map<string, TaskProgress>();
   // A failed receipt read leaves that notice uncertain. Delivery will retry
   // it. Handle the failure now, while the other workers check running tasks.
   const ready = resolveUncertainNotifications().catch(error => {
     log("error", `subagent notifications: could not check delivery: ${error instanceof Error ? error.message : error}`);
   });
   await Promise.all(Array.from({ length: 4 }, async () => {
-    for (const { id, childConvId, childStartedAt, task } of records) {
+    for (const { id, childConvId, childStartedAt, task } of remaining) {
       const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
-      progress.set(id, { started, outcome: started ? outcomeOf(await convStore.askOffThread("completedTaskText", childConvId, childStartedAt, id)) : null });
+      const reply = started ? await convStore.askOffThread("completedTaskReply", childConvId, childStartedAt, id) : null;
+      progress.set(id, {
+        started, outcome: outcomeOf(reply?.text ?? null),
+        ...(reply && restored.has(id) ? { completed: { childConvId, newerPrompt: reply.newerPrompt, turnId: reply.turnId } } : {}),
+      });
     }
   })).finally(() => ready); // Even the synchronous fallback must see which notices were already received.
   return progress;

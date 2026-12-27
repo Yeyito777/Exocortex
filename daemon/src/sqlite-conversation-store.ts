@@ -41,7 +41,7 @@ import {
   rememberValidatedActiveContext,
   summarizeConversation,
   summaryPolicyFields,
-  taskReplyText,
+  taskReply, type TaskReply,
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
 import type { ToolOutputInfo } from "./protocol";
@@ -2494,6 +2494,10 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
+    return this.completedTaskReply(id, startedAt, notificationId)?.text ?? null;
+  }
+
+  completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
     // A task's replies follow the prompt that started it.
     const prompt = this.findPrompt(id, "json_extract(metadata_json, '$.startedAt')=?", [startedAt], startedAt);
     if (prompt === null) return null;
@@ -2507,7 +2511,9 @@ export class SqliteConversationStore implements ConversationRepository {
       SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND role='system'
       AND json_type(content_json)='text' AND substr(json_extract(content_json, '$'), 1, 1)='✗' LIMIT 1
     `).get(id, row.sequence)) return null;
-    return taskReplyText(JSON.parse(row.content_json), JSON.parse(row.metadata_json), notificationId);
+    const newerPrompt = this.db.query("SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND is_real_user=1 LIMIT 1")
+      .get(id, row.sequence) !== null;
+    return taskReply(JSON.parse(row.content_json), JSON.parse(row.metadata_json), newerPrompt, notificationId);
   }
 
   /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */

@@ -36,7 +36,7 @@ const client = {
   id: "c", lines: new LineSplitter(), capabilities: new Set(), subscriptions: new Set(),
   socket: { destroyed: false, write: (line: string) => events.push(JSON.parse(line)) } as unknown as Socket,
 } as ConnectedClient;
-const onMainThread = (["hasMessageMetadata", "hasUserTask", "completedTaskText"] as const).map(name => spyOn(persistence, name));
+const onMainThread = (["hasMessageMetadata", "hasUserTask", "completedTaskReply"] as const).map(name => spyOn(persistence, name));
 
 beforeEach(() => { events.length = 0; for (const read of onMainThread) read.mockClear(); });
 afterEach(() => { convStore.clearAllQueuedMessages(); resetPendingSubagentNotificationsForTest(); });

@@ -1821,7 +1821,10 @@ async function orchestrateAdmittedAssistantTurn(
         };
       }
       if (notificationId) {
-        message.metadata = { ...message.metadata, subagentTaskResult: message === answer ? notificationId : false };
+        message.metadata = {
+          ...message.metadata, subagentTaskResult: message === answer ? notificationId : false,
+          ...(message === answer ? { subagentTaskTurnId: convStore.getStreamTurnId(convId) } : {}),
+        };
       }
     }
     if (!convStore.appendMessages(convId, appended, { updatedAt, preservePendingAssistant: !final })) {
