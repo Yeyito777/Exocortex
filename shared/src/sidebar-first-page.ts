@@ -110,16 +110,29 @@ export function sidebarFolderConversationCounts(
   conversations: readonly ConversationRow[],
   folders: readonly FolderRow[],
 ): Record<string, number> {
-  const parentById = new Map(folders.map(folder => [folder.id, folder.parentId ?? null] as const));
+  if (!folders.length) return {};
+  const byId = new Map<string, { parentId: string | null; direct: number }>();
   const counts: Record<string, number> = {};
-  for (const folder of folders) counts[folder.id] = 0;
+  for (const folder of folders) {
+    byId.set(folder.id, { parentId: folder.parentId ?? null, direct: 0 });
+    counts[folder.id] = 0;
+  }
   for (const conversation of conversations) {
+    const folder = conversation.folderId && byId.get(conversation.folderId);
+    if (folder) folder.direct++;
+  }
+  // Chats in a folder share the same ancestors. Walk them once per
+  // occupied folder, counting each at most once even if there's a cycle.
+  for (const [id, { direct }] of byId) {
+    if (!direct) continue;
     const seen = new Set<string>();
-    let folderId = conversation.folderId ?? null;
-    while (folderId && parentById.has(folderId) && !seen.has(folderId)) {
+    let folderId: string | null = id;
+    while (folderId && !seen.has(folderId)) {
+      const folder = byId.get(folderId);
+      if (!folder) break;
       seen.add(folderId);
-      counts[folderId]!++;
-      folderId = parentById.get(folderId) ?? null;
+      counts[folderId]! += direct;
+      folderId = folder.parentId;
     }
   }
   return counts;

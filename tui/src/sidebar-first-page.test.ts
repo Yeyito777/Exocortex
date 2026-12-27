@@ -71,4 +71,16 @@ describe("incremental sidebar first page", () => {
       expect(counts[folder.id]).toBe(conversations.filter(conversation => inSubtree(conversation.folderId)).length);
     }
   });
+
+  test("every chat reaches each ancestor once across cycles and missing parents", () => {
+    const row = { pinned: false, sortOrder: 0 };
+    const folders = [
+      { ...row, id: "a", parentId: "b" }, { ...row, id: "b", parentId: "a" },
+      { ...row, id: "child", parentId: "a" }, { ...row, id: "orphan", parentId: "gone" },
+      { ...row, id: "empty" },
+    ];
+    const chats = ["a", "b", "b", "child", "child", "child", "orphan", "gone", null]
+      .map((folderId, i) => ({ ...row, id: String(i), folderId }));
+    expect(sidebarFolderConversationCounts(chats, folders)).toEqual({ a: 6, b: 6, child: 3, orphan: 1, empty: 0 });
+  });
 });
