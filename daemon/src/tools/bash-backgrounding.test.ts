@@ -11,7 +11,7 @@ import * as shellRunner from "./shell-runner";
 import type { ActiveToolBackgrounder, BackgroundTaskCompletion } from "./types";
 import * as taskState from "../background-task-state";
 import { BackgroundTaskRecovery } from "../background-task-recovery";
-import { getCompletedConversationTask } from "../conversation-activity";
+import { getCompletedConversationTask, stopBackgroundTask } from "../conversation-activity";
 import { backgroundTaskRecordPath, isBackgroundTaskNotificationSuppressed } from "../background-task-state";
 
 const isWindows = process.platform === "win32";
@@ -425,6 +425,105 @@ describe("bash explicit backgrounding", () => {
       task.dispose();
       record.mockRestore();
       rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  function recoveredTask() {
+    const directory = mkdtempSync(join(tmpdir(), "exo-recovered-stop-"));
+    const taskId = "bash:2147483647:adopted";
+    const recordPath = backgroundTaskRecordPath(taskId, directory);
+    const record: taskState.PersistedBackgroundTask = {
+      version: 1, taskId, state: "running", toolName: "bash", title: "fixture", startedAt: 1, backgroundedAt: 2,
+      originDaemonPid: process.pid + 1, runnerPid: 42, pid: 2147483647, ownerConversationId: "owner",
+      outputPath: join(directory, "output"), cwd: directory,
+    };
+    taskState.writeBackgroundTaskRecord(recordPath, record);
+    const identity = spyOn(taskState, "processIdentityMatches").mockReturnValue(true);
+    const completions: BackgroundTaskCompletion[] = [];
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged: () => {},
+      onComplete: (_, completion) => { completions.push(completion); },
+    }, { directory, hasConversation: () => true, hasDeliveredCompletion: async () => false });
+    recovery.enableCompletionDelivery();
+    return {
+      recovery, completions, taskId, recordPath,
+      finish() {
+        taskState.writeBackgroundTaskRecord(recordPath, {
+          ...record, state: "completed", completion: { endedAt: 3, exitCode: 0, signal: null, byteTruncated: false },
+        });
+        recovery.scan();
+      },
+      dispose() {
+        recovery.stop();
+        identity.mockRestore();
+        rmSync(directory, { recursive: true, force: true });
+        recovery.scan();
+      },
+    };
+  }
+
+  test.skipIf(process.platform !== "linux")("a rejected managed stop on an adopted task preserves the completion", async () => {
+    const task = recoveredTask();
+    const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("already gone"); });
+    try {
+      expect(stopBackgroundTask(task.taskId, true).result).toBe("failed");
+      task.finish();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(task.completions).toHaveLength(1);
+    } finally {
+      kill.mockRestore();
+      task.dispose();
+    }
+  });
+
+  test("PID reuse keeps a replacement stoppable after an adopted task finishes", async () => {
+    const old = recoveredTask();
+    const current = await mockTask("current");
+    try {
+      old.finish();
+      const stopped = current.stop(true);
+      current.finish();
+      expect(stopped).toBe(true);
+      expect(current.completions).toHaveLength(0);
+    } finally {
+      current.dispose();
+      old.dispose();
+    }
+  });
+
+  test("an adopted completion waits for an in-flight kill that fails", async () => {
+    const task = recoveredTask();
+    const attempt = mockRunner();
+    try {
+      const pending = executeBashBackgroundable({ command: "kill 2147483647" }, undefined, undefined, { conversationId: "owner" });
+      task.finish();
+      const held = existsSync(task.recordPath);
+      attempt.stdout.write('{"type":"close","code":1,"signal":null}\n');
+      await pending;
+      task.recovery.scan();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(task.completions).toHaveLength(1);
+      expect(held).toBe(true);
+      expect(existsSync(task.recordPath)).toBe(false);
+    } finally {
+      attempt.dispose();
+      task.dispose();
+    }
+  });
+
+  test("a failed kill cannot undo a successful managed stop", async () => {
+    const task = await mockTask("owner");
+    const attempt = mockRunner();
+    try {
+      const pending = executeBashBackgroundable({ command: "kill 2147483647" }, undefined, undefined, { conversationId: "owner" });
+      expect(task.stop(true)).toBe(true);
+      task.finish();
+      attempt.stdout.write('{"type":"close","code":1,"signal":null}\n');
+      await pending;
+      expect(task.completions).toHaveLength(0);
+    } finally {
+      attempt.dispose();
+      task.dispose();
     }
   });
 

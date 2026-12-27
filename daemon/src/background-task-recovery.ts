@@ -9,7 +9,6 @@ import {
   readBackgroundTaskRecord,
   readBackgroundTaskRecordAsync,
   removeBackgroundTaskRecord,
-  suppressBackgroundTaskNotification,
   writeBackgroundTaskRecord,
   type PersistedBackgroundTask,
 } from "./background-task-state";
@@ -20,7 +19,7 @@ import {
 import * as convStore from "./conversations";
 import { log } from "./log";
 import { job } from "./freeze-monitor";
-import { killProcessGroup, trackRecoveredBackgroundProcess, untrackRecoveredBackgroundProcess } from "./tools/bash";
+import { backgroundStopPending, killProcessGroup, trackRecoveredBackgroundProcess } from "./tools/bash";
 import type { BackgroundTaskCompletion } from "./tools/types";
 
 export interface BackgroundTaskRecoveryCallbacks {
@@ -37,6 +36,7 @@ export interface BackgroundTaskRecoveryOptions {
 }
 
 interface AdoptedTask {
+  untrack(): void;
   recordPath: string;
   record: PersistedBackgroundTask;
 }
@@ -141,7 +141,7 @@ export class BackgroundTaskRecovery {
 
   private nothingToDo(recordPath: string, record: PersistedBackgroundTask): boolean {
     if (this.leftToRunner(record) || this.delivering.has(recordPath)) return true;
-    if (record.state === "completed") return !this.deliveryEnabled && !this.adopted.has(recordPath);
+    if (record.state === "completed") return (!this.deliveryEnabled || backgroundStopPending(recordPath)) && !this.adopted.has(recordPath);
     return this.adopted.has(recordPath) && this.hasConversation(record.ownerConversationId)
       && processIdentityMatches(record.runnerPid, record.runnerStartTime);
   }
@@ -232,20 +232,20 @@ export class BackgroundTaskRecovery {
       return;
     }
 
+    const tracking = trackRecoveredBackgroundProcess(record.pid, record.ownerConversationId, record.taskId, recordPath);
     const stop = (suppressCompletionNotification: boolean): boolean => {
       const current = readBackgroundTaskRecord(recordPath) ?? record;
-      if (!processIdentityMatches(current.pid, current.processStartTime) && !runnerVerified(current)) return false;
+      if (current.state !== "running" || !stopTaskProcesses(current)) return false;
       if (suppressCompletionNotification) {
-        try { suppressBackgroundTaskNotification(recordPath); }
+        try { tracking.suppress(); }
         catch (err) {
           log("warn", `background-task-recovery: could not suppress notification for ${current.taskId}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
-      return stopTaskProcesses(current);
+      return true;
     };
 
-    this.adopted.set(recordPath, { recordPath, record });
-    trackRecoveredBackgroundProcess(record.pid, record.ownerConversationId, record.taskId, recordPath);
+    this.adopted.set(recordPath, { recordPath, record, untrack: tracking.untrack });
     if (setBackgroundTaskActive(record.ownerConversationId, record.taskId, true, {
       title: record.title,
       startedAt: record.startedAt,
@@ -268,9 +268,7 @@ export class BackgroundTaskRecovery {
     const adopted = this.adopted.get(recordPath);
     if (adopted) this.clearAdopted(adopted);
 
-    if (!this.deliveryEnabled) {
-      return;
-    }
+    if (!this.deliveryEnabled || backgroundStopPending(recordPath)) return;
 
     // Codex exec sessions use polling, including after a daemon restart. Keep
     // catalog/waiter updates above, without converting recovery into a model wake.
@@ -300,7 +298,7 @@ export class BackgroundTaskRecovery {
 
   private clearAdopted(task: AdoptedTask): void {
     this.adopted.delete(task.recordPath);
-    untrackRecoveredBackgroundProcess(task.record.pid);
+    task.untrack();
     if (setBackgroundTaskActive(task.record.ownerConversationId, task.record.taskId, false)) {
       this.callbacks.onConversationChanged(task.record.ownerConversationId);
     }

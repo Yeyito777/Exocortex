@@ -29,6 +29,7 @@ import { spawnShellRunner, toolOutputPath } from "./shell-runner";
 import { getDaemonShutdownMode } from "../daemon-lifecycle";
 import {
   backgroundTaskRecordPath,
+  isBackgroundTaskNotificationSuppressed,
   removeBackgroundTaskRecord,
   restoreBackgroundTaskNotification,
   suppressBackgroundTaskNotification,
@@ -51,6 +52,7 @@ interface TrackedBackgroundProcess {
   conversationId?: string;
   taskId?: string;
   recordPath?: string;
+  /** At least one stop succeeded, even if other attempts failed. */
   suppressCompletionNotification: boolean;
   /** Bash calls running a kill of this process; until they end, a completion waits on their outcome. */
   stopsInFlight?: number;
@@ -62,23 +64,35 @@ interface TrackedBackgroundProcess {
 const trackedBackgroundProcesses = new Map<number, TrackedBackgroundProcess>();
 let isolatedRunnerPathForTest: string | null = null;
 
+/** A provisional suppression must not let recovery discard a completion before the kill returns. */
+const pendingStopRecords = new Set<string>();
+export function backgroundStopPending(recordPath: string): boolean {
+  return pendingStopRecords.has(recordPath);
+}
+
 /** Rebuild intentional-stop suppression after a replacement daemon adopts a runner. */
 export function trackRecoveredBackgroundProcess(
   pid: number,
   conversationId: string,
   taskId: string,
   recordPath: string,
-): void {
-  trackedBackgroundProcesses.set(pid, {
+) {
+  const tracked: TrackedBackgroundProcess = {
     conversationId,
     taskId,
     recordPath,
-    suppressCompletionNotification: false,
-  });
-}
-
-export function untrackRecoveredBackgroundProcess(pid: number): void {
-  trackedBackgroundProcesses.delete(pid);
+    suppressCompletionNotification: isBackgroundTaskNotificationSuppressed(recordPath),
+  };
+  trackedBackgroundProcesses.set(pid, tracked);
+  return {
+    suppress() {
+      tracked.suppressCompletionNotification = true;
+      suppressBackgroundTaskNotification(recordPath);
+    },
+    untrack() {
+      if (trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
+    },
+  };
 }
 
 /**
@@ -146,9 +160,9 @@ function markIntentionalBackgroundTaskStops(command: string, conversationId?: st
   for (const pid of intentionalBackgroundTaskStopPidsForTest(command)) {
     const tracked = trackedBackgroundProcesses.get(pid);
     if (tracked?.conversationId === conversationId) {
-      tracked.suppressCompletionNotification = true;
       tracked.stopsInFlight = (tracked.stopsInFlight ?? 0) + 1;
       if (tracked.recordPath) {
+        pendingStopRecords.add(tracked.recordPath);
         try { suppressBackgroundTaskNotification(tracked.recordPath); } catch { /* in-memory suppression still applies */ }
       }
       marked.push({ pid, tracked });
@@ -158,31 +172,21 @@ function markIntentionalBackgroundTaskStops(command: string, conversationId?: st
   return marked;
 }
 
-function restoreBackgroundTaskNotifications(stops: IntentionalStop[]): void {
+function settleBackgroundTaskStops(stops: IntentionalStop[], succeeded: boolean): void {
   for (const { pid, tracked } of stops.splice(0)) {
+    if (succeeded) tracked.suppressCompletionNotification = true;
     tracked.stopsInFlight = Math.max(0, (tracked.stopsInFlight ?? 1) - 1);
-    tracked.suppressCompletionNotification = false;
+    if (tracked.stopsInFlight) continue;
     if (tracked.recordPath) {
-      try { restoreBackgroundTaskNotification(tracked.recordPath); } catch { /* best effort */ }
+      pendingStopRecords.delete(tracked.recordPath);
+      if (!tracked.suppressCompletionNotification) restoreBackgroundTaskNotification(tracked.recordPath);
     }
-    releaseHeldCompletion(pid, tracked);
+    if (!tracked.heldCompletion) continue;
+    const held = tracked.heldCompletion;
+    tracked.heldCompletion = undefined;
+    if (trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
+    held(tracked.suppressCompletionNotification);
   }
-}
-
-/** The stop commands for these processes succeeded: a completion held for them stays suppressed. */
-function settleBackgroundTaskStops(stops: IntentionalStop[]): void {
-  for (const { pid, tracked } of stops.splice(0)) {
-    tracked.stopsInFlight = Math.max(0, (tracked.stopsInFlight ?? 1) - 1);
-    releaseHeldCompletion(pid, tracked);
-  }
-}
-
-function releaseHeldCompletion(pid: number, tracked: TrackedBackgroundProcess): void {
-  if (!tracked.heldCompletion || tracked.stopsInFlight) return;
-  const held = tracked.heldCompletion;
-  tracked.heldCompletion = undefined;
-  if (trackedBackgroundProcesses.get(pid) === tracked) trackedBackgroundProcesses.delete(pid);
-  held(tracked.suppressCompletionNotification);
 }
 
 // ── Output limiting ───────────────────────────────────────────────
@@ -419,7 +423,7 @@ async function executeBashImpl(
   try {
     sandboxed = context?.sandbox ? sandboxedShell(context.sandbox, cwd, commandEnv) : undefined;
   } catch (err) {
-    restoreBackgroundTaskNotifications(intentionalStops);
+    settleBackgroundTaskStops(intentionalStops, false);
     return { output: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
   }
 
@@ -433,7 +437,7 @@ async function executeBashImpl(
         env: sandboxed ? { ...commandEnv, ...sandboxed.env } : commandEnv,
       });
     } catch (err) {
-      restoreBackgroundTaskNotifications(intentionalStops);
+      settleBackgroundTaskStops(intentionalStops, false);
       const message = err instanceof Error ? err.message : String(err);
       resolve({ output: `Error starting isolated bash runner: ${message}`, isError: true, failureKind: "infrastructure" });
       return;
@@ -521,7 +525,7 @@ async function executeBashImpl(
       const tracked = ownTracking;
       // A kill of this task is still running (it may be what ended it): whether
       // the model hears of the completion depends on that kill's outcome.
-      if (tracked?.suppressCompletionNotification && tracked.stopsInFlight) {
+      if (tracked?.stopsInFlight) {
         tracked.heldCompletion = suppressed => deliverBackgroundTaskCompletion(code, signal, endedAt, suppressed);
         return;
       }
@@ -670,7 +674,7 @@ async function executeBashImpl(
         if (bgTimer) clearTimeout(bgTimer);
         if (timeoutTimer) clearTimeout(timeoutTimer);
         clearRegisteredBackgrounder();
-        restoreBackgroundTaskNotifications(intentionalStops);
+        settleBackgroundTaskStops(intentionalStops, false);
         // The runner also releases output held open by descendants that left
         // the group, so it exits instead of lingering with them.
         writeRunnerRequest({ type: "stop" });
@@ -715,8 +719,7 @@ async function executeBashImpl(
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (helperKillTimer) clearTimeout(helperKillTimer);
       removeAbortListener();
-      if (code !== 0) restoreBackgroundTaskNotifications(intentionalStops);
-      else settleBackgroundTaskStops(intentionalStops);
+      settleBackgroundTaskStops(intentionalStops, code === 0);
       clearRegisteredBackgrounder();
       if (outputError) processFailure ??= outputError;
       notifyBackgroundTaskCompletion(code, sig);
@@ -853,7 +856,7 @@ async function executeBashImpl(
     });
     runner.stdin.on("error", () => { /* runner lifecycle handles the failure */ });
     runner.on("error", (err) => {
-      restoreBackgroundTaskNotifications(intentionalStops);
+      settleBackgroundTaskStops(intentionalStops, false);
       processFailure = err.message;
       if (commandPid) killCommandGroup(commandPid);
       if (wasBackgrounded) {
@@ -867,7 +870,7 @@ async function executeBashImpl(
       if (bgTimer) clearTimeout(bgTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
       clearRegisteredBackgrounder();
-      restoreBackgroundTaskNotifications(intentionalStops);
+      settleBackgroundTaskStops(intentionalStops, false);
       processFailure ??= timedOut
         ? "command timed out before the isolated runner completed startup"
         : "isolated bash runner exited unexpectedly";
