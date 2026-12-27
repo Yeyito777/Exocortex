@@ -2084,7 +2084,7 @@ describe("DB-first orchestrator persistence", () => {
     expect(loadPersisted(convId)?.goal).toMatchObject({ status: "active", turns: 1 });
   });
 
-  test.each(["manual sleep", "queued sleep", "manual wait", "queued wait", "withdrawn", "refused cleanup", "cancelled", "compact", "automatic"])(
+  test.each(["manual sleep", "queued sleep", "manual wait", "queued wait", "withdrawn", "refused cleanup", "cancelled", "compact", "automatic", "stale review"])(
     "an explicit replay owns its suspended Chrono wake only after admission (%s)", async mode => {
       const convId = id("replayed-sleep");
       create(convId, "openai", "gpt-5.6-sol");
@@ -2112,7 +2112,8 @@ describe("DB-first orchestrator persistence", () => {
         const client = queued || mode === "automatic" ? null : {} as never;
         const started = mode === "compact" ? orchestrateCompactConversation(s, client, undefined, convId, Date.now(), replay)
           : orchestrateReplayConversation(s, client, undefined, convId, Date.now(), replay,
-            entry ? { queueEntryId: entry.id } : mode === "automatic" ? { resumesInterruptedRun: true } : {});
+            entry ? { queueEntryId: entry.id } : mode === "automatic" ? { resumesInterruptedRun: true }
+              : mode === "stale review" ? { expectedLastUser: { index: 99 } } : {});
         if (mode === "withdrawn") removeQueuedMessageById(entry!.id);
         if (mode === "cancelled") clearStreamHandoff(convId);
         if (mode === "refused cleanup") {
@@ -2120,7 +2121,8 @@ describe("DB-first orchestrator persistence", () => {
           await expect(started).rejects.toThrow("queue save refused");
         } else {
           const outcome = await started;
-          expect(outcome.ok).toBe(mode !== "withdrawn" && mode !== "cancelled");
+          if (mode === "stale review") expect(outcome).toMatchObject({ ok: false, error: expect.stringContaining("conversation changed") });
+          else expect(outcome.ok).toBe(mode !== "withdrawn" && mode !== "cancelled");
         }
         if (!mode.startsWith("manual") && !mode.startsWith("queued")) {
           expect(listDeferredChronoSleeps(convId)).toEqual(before);
