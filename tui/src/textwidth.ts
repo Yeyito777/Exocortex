@@ -301,13 +301,19 @@ export function getViewportByWidth(
     return { visibleText: "", cursorCol: 0, startIndex: safeCursor };
   }
 
+  // A pasted search can run far past the edge. Measure it once, then
+  // subtract each glyph that scrolls off the left instead of rescanning
+  // the remaining suffix for every column.
+  let cursorCol = termWidth(text.slice(0, safeCursor));
   let startIndex = 0;
-  while (startIndex < safeCursor && termWidth(text.slice(startIndex, safeCursor)) > safeMax) {
-    startIndex = nextGrapheme(text, startIndex)[1];
+  while (startIndex < safeCursor && cursorCol > safeMax) {
+    const [width, end] = nextGrapheme(text, startIndex);
+    startIndex = end;
+    // Search cursor offsets can fall inside a surrogate pair or flag.
+    cursorCol = end >= safeCursor ? 0 : cursorCol - width;
   }
 
   const [visibleText] = sliceByWidth(text.slice(startIndex), safeMax);
-  const cursorCol = Math.min(safeMax, termWidth(text.slice(startIndex, safeCursor)));
 
   return { visibleText, cursorCol, startIndex };
 }

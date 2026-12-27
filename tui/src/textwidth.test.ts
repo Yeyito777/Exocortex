@@ -38,6 +38,25 @@ describe("textwidth", () => {
     expect(viewport.cursorCol).toBe(4);
   });
 
+  test("sliding a search viewport past a long paste measures the prefix only once", () => {
+    const pasted = "🦋文e\u0301".repeat(200) + "tail";
+    let measured = 0;
+    // Count substring lengths locally, without timing the test or spying on other strings.
+    const input = Object.assign(new String(pasted), {
+      slice(start?: number, end?: number) {
+        const part = pasted.slice(start, end);
+        measured += part.length;
+        return part;
+      },
+    });
+    expect(getViewportByWidth(input as unknown as string, pasted.length - 2, 5)).toEqual({
+      visibleText: "文e\u0301ta",
+      startIndex: pasted.length - 7,
+      cursorCol: 5,
+    });
+    expect(measured).toBeLessThanOrEqual(2 * pasted.length);
+  });
+
   test("matches glibc wcwidth (what st uses) for newer wide and zero-width code points", () => {
     // Emoji and symbols from Unicode 13-17, trigrams, enclosed ideographs.
     for (const glyph of ["🩷", "🩵", "🫨", "🛜", "🪭", "🫟", "☰", "⚊", "🈀", "🈐", "🉠", "ꥠ", "𖿠", "𛀀", "𝌀"]) {
