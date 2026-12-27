@@ -158,3 +158,46 @@ for (const failure of ["upload failure", "silent clip"] as const) {
     expect(rows()).toContain("do this [dictation failed]");
   }, 15_000);
 }
+
+for (const receipt of ["refused", "approved", "refused in picker", "legacy ack in picker"] as const) {
+  test(`a queued correction transcribed in the timing picker waits for the pullback (${receipt})`, async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon: { broadcast, commands } } = await launch("local");
+    const rows = () => screen.plainRows().join("\n");
+    const sends = () => commands.filter(isUserMessageDispatchCommand);
+    broadcast({ type: "conversation_created", convId, ...selection });
+    broadcast({ type: "streaming_started", convId, ...selection, startedAt: Date.now() });
+    broadcast({ type: "queue_updated", messages: [
+      { id: "queued", convId, text: "original words", createdAt: 14, timing: "message-end", source: "daemon" },
+    ] });
+    await waitFor(() => rows().includes("original words") && rows().includes("Working"));
+    proc.stdin.write("\x17");
+    await waitFor(() => rows().includes("Edit message:"));
+    proc.stdin.write("\r");
+    const edit = await waitFor(() => commands.find(c => c.type === "unqueue_message"));
+    await holdSpace();
+    proc.stdin.write("\x1b[32;1:3u");
+    const upload = await waitFor(() => commands.find(isTranscribeAudioCommand));
+    proc.stdin.write("\r");
+    await waitFor(() => rows().includes("steer now"));
+    const reject = () => broadcast({ type: "error", reqId: edit.reqId, convId, message: "already delivered" });
+    if (receipt === "refused in picker") reject();
+    if (receipt === "legacy ack in picker") broadcast({ type: "ack", reqId: edit.reqId });
+    broadcast({ type: "transcription_result", reqId: upload.reqId, text: "spoken change" });
+    await waitFor(() => rows().includes("spoken change"));
+    if (rows().includes("steer now")) proc.stdin.write("\r");
+    await waitFor(() => !rows().includes("steer now"));
+    if (receipt === "approved") {
+      expect(sends()).toEqual([]);
+      broadcast({ type: "ack", reqId: edit.reqId, removedQueueId: "queued" });
+      await waitFor(() => sends().length);
+      expect(sends()).toEqual([expect.objectContaining({ type: "queue_message", timing: "steer", text: "original words spoken change" })]);
+    } else {
+      if (receipt === "refused") reject();
+      const warning = receipt === "legacy ack in picker" ? "Queue removal unconfirmed" : "already delivered";
+      await waitFor(() => rows().includes(warning) && (sends().length || screen.plainRows().slice(17).join("").includes("spoken change")));
+      expect(sends()).toEqual([]);
+      expect(screen.plainRows().slice(17).join("")).toContain("original words spoken change");
+    }
+  }, 15_000);
+}

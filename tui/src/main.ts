@@ -946,7 +946,10 @@ function onDaemonEvent(event: Event): void {
       // The local transcript was only an optimistic projection. Restore the
       // daemon's untouched canonical history when validation or abort cleanup
       // made the durable unwind fail.
-      if (state.convId === pending.convId) loadConversationWindow(pending.convId);
+      if (state.convId === pending.convId) {
+        cancelPendingVoiceQueuePrompt();
+        loadConversationWindow(pending.convId);
+      }
     }
   }
   if (reconnectNavigationTarget && (event.type === "conversation_loaded" || event.type === "error")
@@ -1061,6 +1064,9 @@ function onDaemonEvent(event: Event): void {
       recall.voice?.settle(event.type === "error" ? event.message
         : event.removedQueueId === recall.queueId ? null : "Queue removal unconfirmed.");
       if (state.convId === recall.convId) {
+        // Enter already opened the picker. A failed pullback must
+        // leave the correction for review even if the clip is still running.
+        const cancelledPicker = (event.type === "error" || event.removedQueueId !== recall.queueId) && cancelPendingVoiceQueuePrompt();
         if (event.type === "error") {
           // After a lost reply the original pull may have worked. Never
           // erase that text, or a correction typed before a refusal.
@@ -1068,7 +1074,7 @@ function onDaemonEvent(event: Event): void {
             replacePrompt(state, recall.before.inputBuffer);
             Object.assign(state, recall.before);
           }
-        } else if (awaitingVoiceCorrection(recall) && event.removedQueueId !== recall.queueId) {
+        } else if (cancelledPicker || (awaitingVoiceCorrection(recall) && event.removedQueueId !== recall.queueId)) {
           pushSystemMessage(state, "Queue removal unconfirmed. The draft was not sent.", theme.warning);
         } else if (recall.submit && inputGeneration === recall.submit.generation && stillInPrompt(recall.submit.prompt)) {
           if (event.removedQueueId === recall.queueId) handleSubmit();
@@ -1881,7 +1887,6 @@ function confirmPendingVoiceQueuePrompt(): boolean {
   if (!pendingVoiceQueuePrompt || !state.queuePrompt) return false;
 
   const timing = state.queuePrompt.selection;
-  const images = state.queuePrompt.images;
   state.queuePrompt = null;
   pendingVoiceQueuePrompt = false;
 
@@ -1891,50 +1896,11 @@ function confirmPendingVoiceQueuePrompt(): boolean {
     return true;
   }
 
-  // The transcription may have completed while the queue modal was open. In
-  // that case the prompt now contains plain text; confirm it through the normal
-  // queued-message path using the timing the user selected.
-  const inlineCommands = applyInlineCommands(state.inputBuffer.trim(), state);
-  if (inlineCommands.error) {
-    scheduleRender();
-    return true;
-  }
-  syncInlineCommandChanges(inlineCommands);
-  if (!canSendImages(images)) {
-    scheduleRender();
-    return true;
-  }
-  const messageText = expandMacros(inlineCommands.text.trim(), macroEnvironmentForState(state));
-  if (!messageText && !images?.length) {
-    clearPrompt(state);
-    state.pendingImages = [];
-    scheduleRender();
-    return true;
-  }
-
-  if (inlineCommands.queue) {
-    sendWhenIdle(messageText, images, inlineCommands.queue);
-    clearPrompt(state);
-    state.pendingImages = [];
-  } else if (state.convId && isStreaming(state)) {
-    const queueId = randomUUID();
-    const replyQuote = takeReplyTarget(state);
-    noteOwnerSend(state, state.convId);
-    state.queuedMessages.push({
-      id: queueId, optimistic: true, convId: state.convId, text: messageText, timing, images, source: "daemon",
-      createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}),
-      ...(replyQuote ? { replyQuote, replyTo: replyQuote.id } : {}),
-    });
-    noteImmediateQueuedDeliveries(state);
-    clearPrompt(state);
-    state.pendingImages = [];
-    daemon.queueMessage(state.convId, messageText, timing, images, { queueId, replyTo: replyQuote?.id });
-  } else {
-    clearPrompt(state);
-    state.pendingImages = [];
-    sendDirectly(messageText, images);
-  }
-  scheduleRender();
+  // The clip finished while the picker was open. Use the same receipt,
+  // destination and timing as a clip that finishes after confirmation.
+  const text = state.inputBuffer;
+  const submission = submitPendingVoiceTranscription(text, { queueTiming: timing });
+  if (submission) completePendingVoiceTranscription(submission, text);
   return true;
 }
 
