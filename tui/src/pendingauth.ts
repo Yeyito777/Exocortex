@@ -74,6 +74,14 @@ export function recallWaitingMessage(state: RenderState, echo: UserMessage): boo
 /** The reserved chat never existed. Neither auto-send its waiting
  * follow-ups on a later sign-in nor strand them under its unused id. */
 export function keepRefusedDraft(state: RenderState, convId: string, first?: UserMessage): boolean {
+  // A queue refusal can arrive on either side of the creation refusal.
+  // Keep the queue id until its own result, even across a reconnect.
+  for (const [draft, id] of state.keptDrafts) {
+    if (id === convId) state.keptDrafts.set(draft, null);
+  }
+  for (const queued of state.queuedMessages) {
+    if (queued.optimistic && queued.convId === convId) queued.creationRefused = true;
+  }
   const held = state.pendingAuthQueue.filter(entry => entry.convId === convId);
   if (!first && !held.length) return false;
   if (first) state.keptDrafts.set(first, null);

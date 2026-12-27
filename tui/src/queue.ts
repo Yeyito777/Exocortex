@@ -221,11 +221,11 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   const at = rejected.createdAt ?? Date.now();
   const draft = queueDraft(state, rejected);
   const quote = draft.metadata?.replyTo;
-  const first = isNewConversationQueuedMessage(rejected);
-  if (!rejected.fromChat || first) {
+  const blank = rejected.creationRefused || isNewConversationQueuedMessage(rejected);
+  if (!rejected.fromChat || blank) {
     // A reserved conversation never came into existence. Like a refused
     // first send, its prompt belongs to the blank draft on this daemon.
-    state.keptDrafts.set(draft, first ? null : convId);
+    state.keptDrafts.set(draft, blank ? null : convId);
     return "kept";
   }
   // The chat keeps the failed bubble where it was sent. Never overwrite

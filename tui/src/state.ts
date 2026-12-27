@@ -63,6 +63,8 @@ export interface QueuedMessage {
   id?: string;
   /** Local shadow awaiting its first authoritative daemon snapshot. */
   optimistic?: boolean;
+  /** Its chat was refused before this enqueue settled. Recover on a blank draft. */
+  creationRefused?: true;
   /** Sent from the chat view: shown as delivered; a refusal stays on its bubble (failedSends). */
   fromChat?: true;
   convId: string;

@@ -21,6 +21,37 @@ test("a failed follow-up cannot reject an unresolved creation or send the next m
   expect(sends()[2]).toMatchObject({ type: "queue_message", convId });
 }, 15_000);
 
+test.each(["creation first", "queue first", "exit before queue reply"])("follow-up stays recoverable when its chat is refused (%s)", async order => {
+  if (process.platform === "win32") return;
+  const { proc, screen, relaunch, fakeDaemon: { broadcast, commands } } = await launch("local");
+  const rows = () => screen.plainRows().join("\n");
+  proc.stdin.write("first prompt\ra follow-up /queue 5m\r");
+  const create = await waitFor(() => commands.find(c => c.type === "new_conversation"));
+  const follow = await waitFor(() => commands.find(c => c.type === "queue_message"));
+  const convId = create.convId!;
+  expect(follow.convId).toBe(convId);
+  const rejectFollow = () => broadcast({ type: "error", convId, reqId: follow.reqId, message: `Conversation ${convId} not found` });
+  if (order === "queue first") rejectFollow();
+  broadcast({ type: "error", convId, reqId: create.reqId, message: "first refused" });
+  if (order === "creation first") rejectFollow();
+  await waitFor(() => rows().includes("first refused"));
+  if (order === "exit before queue reply") {
+    proc.kill("SIGTERM");
+    await proc.exited;
+    const next = await relaunch();
+    next.proc.stdin.write("\x10\x17");
+    await waitFor(() => next.screen.plainRows().join("\n").includes("Edit message:"));
+    expect(next.screen.plainRows().join("\n")).toContain("a follow-up");
+    expect(commands.filter(c => c.type === "queue_message")).toHaveLength(1);
+    return;
+  }
+  proc.stdin.write("\x10\x17");
+  await waitFor(() => rows().includes("Edit message:"));
+  expect(rows()).toContain("first prompt");
+  expect(rows()).toContain("a follow-up");
+  expect(commands.filter(c => c.type === "queue_message")).toHaveLength(1);
+}, 15_000);
+
 test("a rejection carrying only the creation request ID still releases its optimistic chat", async () => {
   if (process.platform === "win32") return;
   const { proc, screen, fakeDaemon } = await launch("local");

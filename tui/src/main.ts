@@ -755,7 +755,7 @@ function keepPendingPrompts(): void {
   keepUnconfirmedSends(state);
   for (const queued of state.queuedMessages) {
     if (!queued.optimistic || !queued.id || queued.command || queued.automation) continue;
-    const blank = isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
+    const blank = queued.creationRefused || isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
     state.routeDrafts.set(queueDraft(state, queued), blank ? null : queued.convId);
   }
 }
