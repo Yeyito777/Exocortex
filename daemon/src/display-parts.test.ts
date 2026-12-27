@@ -17,7 +17,12 @@ import { WriterConversationStore } from "./writer-conversation-store";
 
 let root: string;
 let store: SqliteConversationStore;
+let calls: number;
 beforeEach(() => {
+  // Call numbers are repeated in image and command payloads. Use three
+  // digits even when a test runs alone so the v15 image exceeds 48 KiB
+  // and the long reply still fills more than ten parts.
+  calls = 100;
   root = mkdtempSync(join(tmpdir(), "exocortex-display-parts-"));
   store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
 });
@@ -33,7 +38,6 @@ function random(seed: number) {
   return { next, below: (n: number) => Math.floor(next() * n), chance: (p: number) => next() < p };
 }
 
-let calls = 0;
 function toolRound(r: ReturnType<typeof random>, big: boolean): StoredMessage[] {
   const metadata = { startedAt: 1_000 + calls, endedAt: 2_000 + calls, model: "m", tokens: 1 };
   const uses = Array.from({ length: 1 + r.below(2) }, () => ({ id: `call-${++calls}`, name: r.chance(.15) ? "exo" : "Bash" }));
@@ -121,12 +125,13 @@ for (const seed of [1, 2, 4, 6]) test(`every view of appended and cut history ma
   check(conv, "cut");
 }, 15_000);
 
-/** A conversation as schema v15 stored it: every entry whole, pasted images included, none in parts yet. */
-function storedWhole(id: string): Conversation {
+/** A conversation as schema v15 stored it: every entry whole, pasted images included.
+ * 18 extra rounds make the last reply span several parts and two 256 KiB writes. */
+function storedWhole(id: string, extraRounds = 18): Conversation {
   const r = random(9);
   const conv = createConversation(id, "anthropic", "claude-opus-5-5");
   for (let turns = 0; turns < 6; turns++) conv.messages.push(...turn(r).flat());
-  conv.messages.push(...turn(random(3)).flat(), ...Array.from({ length: 30 }, () => toolRound(r, true)).flat());
+  conv.messages.push(...turn(random(3)).flat(), ...Array.from({ length: extraRounds }, () => toolRound(r, true)).flat());
   store.save(conv);
   // As v15 wrote them: whole, pasted images included.
   store.db.query("DELETE FROM display_parts").run();
@@ -148,7 +153,7 @@ const split = () => new Promise<boolean>(resolve => { splitStoredDisplay(store, 
 
 test("entries stored whole before v16 read the same before and after they are split, cloned too", async () => {
   const r = random(9);
-  const conv = storedWhole("whole");
+  const conv = storedWhole("whole", 30);
   check(conv, "whole");
   expect(store.unsplitEntries(conv.id).length).toBeGreaterThan(1);
   expect(await split()).toBe(true);
@@ -193,7 +198,9 @@ test("splitting stopped at any point goes on from there, and what it left is nev
     const ended = await new Promise<boolean | "stopped">(resolve => {
       const stop = splitStoredDisplay(store, resolve);
       store.storeSplitEntry = (id, index, copy) => {
-        // In two halves, so that it stops within an entry too.
+        // The last reply needs another write after this one, even without
+        // the artificial half-write interruption below.
+        if (stops === 0) expect(copy.payload).toBeUndefined();
         const half = Math.ceil(copy.parts.length / 2);
         insert(id, index, { ...copy, parts: copy.parts.slice(0, half), payload: undefined });
         const end = () => { stop(); resolve("stopped"); return false; };
