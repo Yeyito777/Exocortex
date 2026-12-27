@@ -394,18 +394,18 @@ class TurnInput {
     replayOnly: boolean,
   ) {
     this.unsubscribe = source.subscribe(() => this.scheduleSync(), {
-      has: id => this.taken.has(id) || [...this.sent.values()].some(input => input.id === id),
+      has: id => this.taken.has(id) || (!this.ended && [...this.sent.values()].some(input => input.id === id)),
       withdraw: (id, change) => this.withdrawForEdit(id, change),
     });
     // At EOF bind only known UUIDs. No fresh sends, withdrawals or retries.
-    if (replayOnly) this.end();
+    if (replayOnly) this.stopSending();
     this.sync();
   }
 
   /** Only a positive cancellation reply or lifecycle event makes it safe to edit. */
   private async withdrawForEdit(id: string, change: () => boolean): Promise<boolean> {
     const uuid = [...this.sent].find(([, input]) => input.id === id)?.[0];
-    if (!uuid || this.ended || this.withdrawing.has(uuid)) return false;
+    if (!uuid || this.ended || this.taken.has(id) || this.withdrawing.has(uuid)) return false;
     this.withdrawing.add(uuid);
     const edit = Promise.withResolvers<boolean>();
     const timer = setTimeout(() => this.edits.get(uuid)?.(false), RELAY_RECEIPT_GRACE_MS);
@@ -441,9 +441,14 @@ class TurnInput {
     return [...this.sent.keys()];
   }
 
-  acknowledge(uuid: string): void {
+  acknowledge(uuid: string, started: boolean): void {
     const input = this.sent.get(uuid);
-    if (input) this.acknowledged.set(uuid, input);
+    if (input) {
+      this.acknowledged.set(uuid, input);
+      // A started frame can wait behind another prompt's save. Protect the
+      // original from edits as soon as we see it, including during Stop.
+      if (started) this.taken.add(input.id);
+    }
     const restored = this.restored?.get(uuid);
     if (restored) restored.acknowledged = true;
   }
@@ -494,10 +499,15 @@ class TurnInput {
     this.dropped();
   }
 
-  end(): void {
+  /** Leave the taken entries protected until their buffered starts drain. */
+  stopSending(): void {
     if (this.ended) return;
     this.ended = true;
     for (const finish of this.edits.values()) finish(false);
+  }
+
+  end(): void {
+    this.stopSending();
     this.unsubscribe();
   }
 
@@ -1157,16 +1167,17 @@ export class ClaudeCodeSession {
     if (turn) {
       // No fresh input or retry can reach this process. Still apply received
       // frames in order, including any other inputs Claude Code took in.
-      turn.input?.end();
       // Even an empty backlog means the last start is still being saved.
       // Finish that save before reporting EOF or dispatching a successor.
       if (turn.backlog) {
+        turn.input?.stopSending();
         turn.exit = { error };
         turn.hostLifetime.abort();
         return;
       }
       // No more starts can arrive. Untaken entries stay queued. A started
       // entry still needs its own result, regardless of when its save finished.
+      turn.input?.end();
       turn.input = null;
       this.complete(turn);
     }
@@ -1285,7 +1296,7 @@ export class ClaudeCodeSession {
     if (this.turn) {
       // Record receipt even if a preceding input is still being saved.
       if (message.type === "command_lifecycle" && (message.state === "queued" || message.state === "started")) {
-        this.turn.input?.acknowledge(str(message.command_uuid) ?? "");
+        this.turn.input?.acknowledge(str(message.command_uuid) ?? "", message.state === "started");
       }
       if (this.turn.backlog) this.turn.backlog.push(message);
       else this.deliver(this.turn, message);
@@ -1463,12 +1474,12 @@ export class ClaudeCodeSession {
       this.detach("the daemon is restarting");
       return;
     }
-    turn.input?.end();
     const through = this.lastSeenUuid;
     if (!turn.backlog) return this.finishAbort(turn, through);
     // Stop the runtime now, but commit the inputs and replies already
     // received before cutting off the transcript at this exact frame.
     turn.stopping = true;
+    turn.input?.stopSending();
     turn.hostLifetime.abort();
     const interrupt = this.heldExit || turn.exit ? undefined
       : this.runtime.interrupt(turn.input?.untaken.length ? { cancelQueued: true } : undefined);
@@ -1484,6 +1495,7 @@ export class ClaudeCodeSession {
 
   private finishAbort(turn: Turn, through: string | null, interrupt?: Promise<unknown>): void {
     this.turn = null;
+    turn.input?.end();
     const untaken = turn.input?.untaken ?? [];
     turn.finish(null, createAbortError());
     if (this.closed) return;

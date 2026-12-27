@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { isDetachedTurnError } from "../../abort";
 import { getConversationTasks, stopBackgroundTask } from "../../conversation-activity";
+import * as queueStore from "../../message-queue";
 import type { ApiMessage } from "../../messages";
 import type { ProviderRound, QueuedInput, QueuedInputOffers, QueuedInputSource, StreamCallbacks } from "../types";
 import {
@@ -1138,7 +1139,6 @@ describe("Claude Code processes outliving a turn", () => {
     controller.abort();
     const interrupts = runtime().interrupts;
     expect(host.signal?.aborted).toBe(true);
-    expect(queue.subscribed).toBe(false);
     if (mode !== "EOF" && mode !== "end") {
       runtime().emit(call("late", "late", "unwanted"), result(ids.at(-1)!));
       await runtime().flush();
@@ -1146,6 +1146,7 @@ describe("Claude Code processes outliving a turn", () => {
     if (mode === "failed") save.reject(new Error("save failed"));
     else save.resolve();
     await expect(turn).rejects.toThrow();
+    expect(queue.subscribed).toBe(false);
     expect(events).toEqual(mode === "failed" ? [] : [...queue.pending().map(q => q.text), "round:assistant,user"]);
     if (mode === "failed") return;
     expect(interrupts).toBe(mode === "EOF" ? 0 : 1);
@@ -1514,6 +1515,55 @@ describe("moving a running tool call to the background", () => {
 });
 
 describe("queued next-turn messages", () => {
+  test.each(["Stop", "EOF"])("%s keeps a buffered input receipt protected from edits", async reason => {
+    const { session, runtime, convId } = open();
+    const controller = new AbortController();
+    const save = Promise.withResolvers<void>();
+    const stored: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(),
+      async onQueuedInput(inputs) {
+        await save.promise;
+        stored.push(...inputs.map(input => input.text));
+        queueStore.removeDeliveredMessages(inputs.map(input => input.id));
+        return inputs.map(input => ({ role: "user", content: input.text }));
+      },
+    }, "/work", "p1");
+    const queue: QueuedInputSource = {
+      pending: () => queueStore.getQueuedMessages(convId).map(({ id, text }) => ({ id, text })),
+      subscribe: (listener, offers) => queueStore.observeQueuedMessages(listener, convId, offers),
+    };
+    try {
+      await queueStore.pushQueuedMessage(convId, "one", "next-turn");
+      const second = await queueStore.pushQueuedMessage(convId, "two", "next-turn");
+      const third = await queueStore.pushQueuedMessage(convId, "three", "next-turn");
+      const turn = session.run(state, "go", undefined, controller.signal, [], queue);
+      runtime().emit(lifecycle("p1", "started"));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const sent = sentInput(runtime());
+      expect(sent).toHaveLength(3);
+      runtime().emit(...sent.map((input, i) => lifecycle(String(input.uuid), i < 2 ? "started" : "queued")));
+      await runtime().flush();
+      if (reason === "Stop") controller.abort();
+      else runtime().close();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      // Only the first receipt has reached onQueuedInput. Both original
+      // prompts will be saved, so accepting an edit here would lose it.
+      const edit = (id: string) => queueStore.tryChangeQueuedInput(id, () =>
+        queueStore.updateQueuedMessage(id, "edited", "next-turn"));
+      const edited = [await edit(second.id), await edit(third.id)];
+      save.resolve();
+      await expect(turn).rejects.toThrow();
+      expect(stored).toEqual(["one", "two"]);
+      expect(queueStore.getQueuedMessages(convId)).toMatchObject([{ id: third.id, text: "edited" }]);
+      expect(edited).toEqual([false, true]);
+      expect(sentInput(runtime())).toHaveLength(3);
+    } finally {
+      save.resolve();
+      queueStore.clearQueuedMessages(convId);
+    }
+  });
+
   test("are sent once the turn has started and join it at Claude Code's next tool boundary", async () => {
     const { session, runtime } = open();
     const queue = new FakeQueue();
