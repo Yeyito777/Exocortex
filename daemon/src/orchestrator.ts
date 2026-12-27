@@ -239,8 +239,9 @@ export interface AssistantTurnOutcome {
   shutdownRefused?: boolean;
   /** This attempt failed before accepting input. A queue or wake can retry it. */
   retryableAdmission?: true;
-  /** This attempt failed before it consumed the queued command or message. */
-  queueRefused?: true;
+  /** Failed before consumption. Only "unchecked" allows a changed prompt
+   * to be considered afresh. Stop or already checking its contents is final. */
+  queueRefused?: "unchecked" | "final";
   /** A queued turn was withdrawn before it could accept its input. */
   queueWithdrawn?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
@@ -604,7 +605,9 @@ async function orchestrateAdmittedAssistantTurn(
 ): Promise<AssistantTurnOutcome> {
   using position = options.queueEntryId ? convStore.holdQueuedPosition(options.queueEntryId) : null;
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
-  let queuePreflight = !!options.queueEntryId;
+  const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken
+    || recoveryCurrent?.() === false;
+  let queuePreflight: AssistantTurnOutcome["queueRefused"] = options.queueEntryId ? "unchecked" : undefined;
   const buildErrorOutcome = (message: string): AssistantTurnOutcome => ({
     ok: false,
     blocks: [],
@@ -612,15 +615,13 @@ async function orchestrateAdmittedAssistantTurn(
     durationMs: Date.now() - startedAt,
     endedAt: Date.now(),
     error: message,
-    ...(queuePreflight ? { queueRefused: true } : {}),
+    ...(queuePreflight ? { queueRefused: handoffLost() ? "final" : queuePreflight } : {}),
   });
 
   const refuse = (message: string): AssistantTurnOutcome => {
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
     return buildErrorOutcome(message);
   };
-  const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken
-    || recoveryCurrent?.() === false;
   const couldNotLoad = (error: unknown, phase: "load" | "prepare" = "load"): AssistantTurnOutcome => {
     const reason = error instanceof Error ? error.message : String(error);
     const message = `Could not ${phase} verified conversation: ${reason}`;
@@ -869,6 +870,7 @@ async function orchestrateAdmittedAssistantTurn(
     // through preparation. Ordinary prompts stay editable until their save.
     const wakeId = options.queueEntryId && hasPendingDeferredChronoSleep(convId) ? options.queueEntryId : undefined;
     if (wakeId) {
+      queuePreflight = "final";
       let edit;
       while ((edit = convStore.queuedMessageEdit(wakeId))) await edit.catch(() => {});
       if (handoffLost()) return refuse("Turn handoff cancelled.");
@@ -929,6 +931,7 @@ async function orchestrateAdmittedAssistantTurn(
       // Admission yielded since this queue entry was selected: the user may
       // have withdrawn or edited it meanwhile. Commit what the queue holds now.
       if (options.queueEntryId) {
+        queuePreflight = "final";
         const current = convStore.getQueuedMessageById(options.queueEntryId);
         if (!current) return { ...buildErrorOutcome("Queued message was withdrawn before its turn started."), queueWithdrawn: true };
         admittedQueuedAt = current.createdAt;
@@ -1059,7 +1062,7 @@ async function orchestrateAdmittedAssistantTurn(
   // only after that flush closes the message-loss window on daemon crashes.
   if (options.queueEntryId) {
     convStore.removeDeliveredMessages([options.queueEntryId], acceptedUserMessage !== null);
-    queuePreflight = false;
+    queuePreflight = undefined;
   }
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
 

@@ -350,6 +350,76 @@ test.each(["pressure", "provider error", "stop", "replacement", "assignment", "r
   },
 );
 
+test.each(["strict", "refused", "edit", "stored", "image", "timing", "unchanged", "still invalid", "stopped", "legacy"])(
+  "a cold refusal cannot consume a pending pullback or replacement (%s)", async mode => {
+    const id = cold(prompt("original", LONG_AGO)), key = crypto.randomUUID();
+    const reading = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const writing = Promise.withResolvers<void>(), commit = Promise.withResolvers<void>();
+    const loaderCall = loader.loadConversationOffThread;
+    const attempts: string[] = [];
+    const load = spyOn(loader, "loadConversationOffThread").mockImplementation(async (...args) => {
+      if (args[0] !== id) return loaderCall(...args);
+      attempts.push(convStore.getQueuedMessageById(key)!.text);
+      reading.resolve();
+      await release.promise;
+      if (attempts.length > 1 && mode !== "still invalid") throw new Error("Conversation loader queue is full");
+      throw new Error("stored message failed verification");
+    });
+    const saveQueued = persistence.saveQueuedMessages;
+    const save = spyOn(persistence, "saveQueuedMessages");
+    const broadcast = spyOn(server, "broadcast");
+    const pull = mode === "strict" || mode === "refused" || mode === "legacy";
+    const retry = ["edit", "stored", "image", "timing", "still invalid"].includes(mode);
+    const text = ["unchanged", "image", "timing"].includes(mode) ? "before" : "replacement";
+    const timing = mode === "timing" ? "next-turn" : "message-end";
+    const images = mode === "image" ? [{ mediaType: "image/png" as const, base64: "AA==", sizeBytes: 1 }] : undefined;
+    const retained = retry && mode !== "still invalid";
+    setQueuePumpDelayForTest(1);
+    try {
+      await convStore.pushQueuedMessage(id, "before", "message-end", undefined, undefined, undefined, key, LONG_AGO);
+      await reading.promise;
+      save.mockImplementationOnce(async entries => {
+        writing.resolve();
+        await commit.promise;
+        if (mode === "refused") throw new Error("write refused");
+        await saveQueued(entries);
+      });
+      const change = handle(client, pull ? {
+        type: "unqueue_message", queueId: key, ...(mode !== "legacy" ? { requirePresent: true } : {}), reqId: "change",
+      } : {
+        type: "update_queued_message", queueId: key, text, timing, images, reqId: "change",
+      }).catch((error: Error) => error.message);
+      await writing.promise;
+      if (mode === "stored") {
+        commit.resolve();
+        await change;
+      }
+      if (mode === "stopped") await handle(client, { type: "abort", convId: id, reqId: "stop", reason: "user" });
+      release.resolve();
+      await until(() => !convStore.isStreaming(id));
+      if (mode !== "legacy" && mode !== "stored") expect(convStore.getQueuedMessageById(key)?.text).toBe("before");
+      commit.resolve();
+      expect(await change).toBe(mode === "refused" ? "write refused" : undefined);
+      if (mode !== "refused") expect(events.find(e => e.reqId === "change")?.type).toBe("ack");
+      await until(() => retained ? attempts.length >= 2 && !convStore.isStreaming(id) : !convStore.getQueuedMessageById(key));
+      await convStore.queuedChangesStored();
+      expect(attempts).toEqual(retry ? ["before", text] : ["before"]);
+      const row = persistence.loadQueuedMessages().find(entry => entry.id === key);
+      if (retained) expect(row).toMatchObject({ text, timing, ...(images ? { images } : {}) });
+      else expect(row).toBeUndefined();
+      const notices = broadcast.mock.calls.map(([event]) => event).filter(event => event.type === "queue_notice" && event.queueId === key);
+      expect(notices).toHaveLength(retained || mode === "strict" || mode === "legacy" ? 0 : 1);
+    } finally {
+      release.resolve();
+      commit.resolve();
+      broadcast.mockRestore();
+      save.mockRestore();
+      load.mockRestore();
+      setQueuePumpDelayForTest(null);
+    }
+  },
+);
+
 test.each(["transient", "verification", "unstarted", "legacy", "saving", "refused", "still present"])(
   "queued replay settles the child after an early load failure only if the command still stands (%s)", async mode => {
     const task = "original";

@@ -10,6 +10,7 @@ import { daybreakSelectionError } from "./providers/registry";
  * in usage.ts.
  */
 
+import { isDeepStrictEqual } from "node:util";
 import { log } from "./log";
 import { job } from "./freeze-monitor";
 import { isSqliteConversationStore } from "./persistence";
@@ -2159,7 +2160,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Preflight failures happen before orchestration accepts/removes
       // the queue entry. Drop it with an explicit shared notice rather than
       // retrying forever and blocking FIFO progress.
-      if (!outcome.ok && !outcome.queueWithdrawn && convStore.getQueuedMessageById(entry.id)) {
+      if (!outcome.ok && !outcome.queueWithdrawn) {
+        // A staged pullback needs this exact row until its write finishes.
+        // Likewise, let an edit finish before deciding which attempt failed.
+        let edit;
+        while ((edit = convStore.queuedMessageEdit(entry.id))) await edit.catch(() => {});
+        const current = convStore.getQueuedMessageById(entry.id);
+        if (!current) return;
         const error = outcome.error ?? "unknown error";
         if (isRetryableRefusal(outcome)) {
           // A cold read or an account change can recover. Keep the
@@ -2176,6 +2183,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // Its Claude Code process would otherwise wait for this wake's turn forever.
           getClaudeCodeSession(entry.convId)?.close("its app working directory is gone");
           log("info", `handler: dropped queued ${entry.automation.kind} ${entry.id} for ${entry.convId}: its app working directory is gone`);
+        } else if (outcome.queueRefused === "unchecked" && !entry.command
+            && (current.text !== entry.text || current.timing !== entry.timing || !isDeepStrictEqual(current.images, entry.images))) {
+          // The failure preceded even a read of the replacement. Let the pump
+          // select it afresh. An unchanged failure or a Stop stays terminal.
+          queueRetryAfter.delete(entry.id);
         } else {
           queueRetryAfter.delete(entry.id);
           convStore.removeQueuedMessageById(entry.id);
