@@ -372,8 +372,16 @@ describe("quota refusal", () => {
     const error = await streamMessage([{ role: "user", content: "title this" }], "gemini-4-neon", callbacks([], text), {}).then(() => null, e => e as Error);
     expect(error?.name).toBe("GeminiQuotaError");
     expect(geminiUsageAvailability("gemini-4-neon").ready).toBe(false);
-    // The fake CLI's /usage screen: five-hour spent, weekly at 80% left.
-    await until(() => lastGeminiQuota()?.account === "someone@example.com", 8000);
+    // The fake terminal needs no pauses between keystrokes or for redraw.
+    // Keep the real PTY and the waits for the prompt and /usage screen.
+    const sleep = Bun.sleep;
+    const pauses = spyOn(Bun, "sleep").mockImplementation(ms =>
+      sleep(typeof ms === "number" && [500, 300, 600, 800].includes(ms) ? 0 : ms));
+    try {
+      await until(() => lastGeminiQuota()?.account === "someone@example.com", 8000);
+    } finally {
+      pauses.mockRestore();
+    }
     const shared = geminiQuotaLimits(lastGeminiQuota()!).shared!;
     expect(shared.fiveHour!.utilization).toBe(100);
     expect(shared.weekly!.utilization).toBe(20);
