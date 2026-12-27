@@ -2239,6 +2239,26 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(session.planInput([first]).kind).toBe("prompt");
   });
 
+  test("an adopted queue never resends a third fully answered command", async () => {
+    const extra = [{ id: "q2", text: "publish" }, { id: "q3", text: "verify" }];
+    const { session, runtime, queue, uuids } = await detachWithQueue("sent", undefined, extra);
+    await finishWithoutReceipt(session, runtime(), queue);
+    const pending = queue.pending().map((item): ApiMessage => ({
+      role: "user", content: item.text, metadata: { queueEntryId: item.id } as ApiMessage["metadata"],
+    }));
+    queue.set();
+    for (const uuid of uuids) runtime().emit(init, text("reply-" + uuid, "Done."), result(uuid));
+    runtime().emit(init, text("other", "Other."), result("unrelated"));
+    await runtime().flush();
+    const input = session.planInput(pending);
+    expect(input.kind).toBe("wake");
+    if (input.kind !== "wake") throw new Error("Unexpected resend");
+    const done = await session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined, [], queue, input.through);
+    expect(done.text).toBe("Done.\n\nDone.\n\nDone.");
+    expect(runtime().prompts).toHaveLength(0);
+    expect((await session.run(createClaudeStreamState(callbacks(), "/work"), null, undefined, undefined)).text).toBe("Other.");
+  });
+
   test.each(["pair", "fresh", "trailing", "reversed", "gap", "partial", "duplicate", "cancelled", "failed", "subagent",
     "task", "malformed", "bad first", "conflict", "empty", "mixed", "edited"] as const)("separate late answers (%s)", async mode => {
     const { session, runtime, queue, uuids } = await detachWithQueue("sent", undefined, [{ id: "q2", text: "publish" }]);

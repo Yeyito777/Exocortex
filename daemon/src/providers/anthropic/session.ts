@@ -614,7 +614,7 @@ interface Turn {
   receiptTimer?: ReturnType<typeof setTimeout> | null;
   /** Runtime exit behind frames waiting for an input save. */
   exit?: { error: unknown };
-  /** A wake showing two already buffered answers ends at the second result. */
+  /** The last consecutive buffered answer belonging to this wake. */
   wakeThrough?: SdkRecord;
   /** The result that ended the turn, once it has. */
   through?: string;
@@ -867,18 +867,23 @@ export class ClaudeCodeSession {
     const first = this.buffer.findIndex(frame => frame.type === "result");
     const ids = successfulAnswer(this.buffer[first]);
     const uuids = ids.filter(uuid => expired.has(uuid));
-    // Extend a wake only for two consecutive single-command successes.
-    // They must match both the expired sends and the admitted queue in order.
-    if (pending.length >= 2 && expired.size >= 2 && ids.length === 1 && uuids.length === 1) {
-      const through = this.buffer.find((frame, i) => i > first && frame.type === "result");
-      const next = successfulAnswer(through);
-      const [a, b] = expired;
-      if (a === ids[0] && next.length === 1 && b === next[0]
-          && this.answeredEntry(pending[0], ids) && this.answeredEntry(pending[1], next)) {
-        return { uuids: [a, b], through };
+    // Extend only across consecutive single-command successes matching
+    // both the expired sends and the admitted queue in order.
+    let through: SdkRecord | undefined;
+    if (pending.length > 1 && ids.length === 1 && uuids.length === 1) {
+      const order = expired.values();
+      if (order.next().value === ids[0] && this.answeredEntry(pending[0], ids)) {
+        for (let i = first + 1; i < this.buffer.length && uuids.length < pending.length; i++) {
+          const frame = this.buffer[i];
+          if (frame.type !== "result") continue;
+          const next = successfulAnswer(frame);
+          if (next.length !== 1 || order.next().value !== next[0] || !this.answeredEntry(pending[uuids.length], next)) break;
+          uuids.push(next[0]);
+          through = frame;
+        }
       }
     }
-    return { uuids };
+    return { uuids, through };
   }
 
   private answeredEntry(message: ApiMessage, uuids: string[]): boolean {
@@ -893,7 +898,7 @@ export class ClaudeCodeSession {
     const tail = trailingUserMessages(pending);
     const unsent = tail.filter(message => !this.delivered.has(deliveryKey(message)));
     const { uuids, through } = this.lateAnswers(unsent);
-    const fresh = through ? unsent.slice(2) : unsent.filter(message => {
+    const fresh = through ? unsent.slice(uuids.length) : unsent.filter(message => {
       const id = message.metadata?.queueEntryId;
       if (this.held && id) return !this.delivered.has(`taking:${queuedDigest(id, message.content)}`);
       return !this.answeredEntry(message, uuids);
