@@ -128,6 +128,29 @@ describe("sidebar conversation search", () => {
     expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "handled" });
   });
 
+  test("a new match between delete keys cannot join the confirmed range", () => {
+    const state = setupSidebarState();
+    searchSidebar(state, "beta");
+    for (const char of ["v", "j", "d"]) handleFocusedKey({ type: "char", char }, state);
+    expect(state.sidebar.pendingDeleteId).toBe("conv-4");
+    updateConversation(state.sidebar, conversation("conv-3", "Beta follow-up", 3));
+    expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "handled" });
+    expect(state.sidebar.conversations).toHaveLength(4);
+    expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({
+      type: "delete_conversations", convIds: ["conv-2", "conv-3", "conv-4"],
+    });
+  });
+
+  test("losing a search result between delete keys cannot turn a batch delete into recursive folder deletion", () => {
+    const state = setupSidebarState();
+    state.sidebar.folders = [folder("project", "Beta project", 5)];
+    searchSidebar(state, "beta");
+    for (const char of ["v", "j", "j", "d"]) handleFocusedKey({ type: "char", char }, state);
+    expect(state.sidebar.pendingDeleteItem).toMatchObject({ type: "folder", id: "project" });
+    updateConversation(state.sidebar, conversation("conv-4", "Changed", 4));
+    expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "handled" });
+  });
+
   test.each([true, false])("move from a search result into a named folder when the source remains visible = %s", visible => {
     const state = setupSidebarState();
     state.sidebar.listLoaded = true;

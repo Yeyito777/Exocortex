@@ -30,7 +30,7 @@ export interface SidebarState {
   selectedItem: SidebarSelectableItem | null;
   scrollOffset: number;
   pendingDeleteId: string | null;
-  pendingDeleteItem: SidebarItemRef | null;
+  pendingDeleteItem: (SidebarItemRef & { visualItems?: SidebarItemRef[] }) | null;
   visualAnchor: SidebarItemRef | null;
   pendingFocusItem: SidebarSelectableItem | null;
   pendingFocusFolder: { name: string; parentId: string | null } | null;

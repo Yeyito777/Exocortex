@@ -288,10 +288,15 @@ export function handleSidebarAction(
     case "delete": {
       const item = getSelectedSidebarItem(sidebar);
       if (!item || item.type === "up") return { type: "handled" };
-      if (sameItem(sidebar.pendingDeleteItem, item)) {
+      // A rename, pin or move can change a visual range between the two
+      // presses of d without changing the cursor. Confirm the same rows.
+      const selectedItems = sidebar.visualAnchor ? selectedVisualItems(sidebar) : [item];
+      const pending = sidebar.pendingDeleteItem;
+      const previousItems = pending?.visualItems ?? (pending ? [pending] : []);
+      if (sameItem(pending, item) && previousItems.length === selectedItems.length
+          && previousItems.every((previous, index) => sameItem(previous, selectedItems[index]))) {
         sidebar.pendingDeleteId = null;
         sidebar.pendingDeleteItem = null;
-        const selectedItems = sidebar.visualAnchor ? selectedVisualItems(sidebar) : [item];
         const selectedConvIds = selectedItems
           .filter((selected): selected is SidebarItemRef & { type: "conversation" } => selected.type === "conversation")
           .map(selected => selected.id);
@@ -315,7 +320,7 @@ export function handleSidebarAction(
         requestFocusAfterRecursivelyDeletingFolder(sidebar, item);
         return { type: "delete_folder", folderId: item.id, mode: "recursive" };
       }
-      sidebar.pendingDeleteItem = item;
+      sidebar.pendingDeleteItem = sidebar.visualAnchor ? { ...item, visualItems: selectedItems } : item;
       sidebar.pendingDeleteId = item.type === "conversation" ? item.id : null;
       return { type: "handled" };
     }
