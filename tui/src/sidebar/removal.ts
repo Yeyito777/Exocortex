@@ -3,7 +3,6 @@ import { selectedFolderSubtrees } from "./folders";
 import { sidebarItemKey as itemKey, type SidebarSelectableItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import type { SidebarState } from "./state";
-import { isTreeFolderView } from "./tree";
 
 // Display rows already carry the indices in these lists. Looking each id up
 // again made selecting a fallback during a full refresh quadratic.
@@ -50,7 +49,7 @@ export function focusTargetAfterRemovingSidebarItems(
   if (index === -1) return rows.find(row => row.item)?.item ?? null;
 
   const pinned = displayRowPinned(sidebar, rows[index]);
-  const tree = isTreeFolderView(sidebar);
+  const tree = rows[index].depth !== undefined; // Search results are flat in both views.
   const container = displayRowContainer(sidebar, rows[index]);
   const sameSection = (row: DisplayRow) => displayRowPinned(sidebar, row) === pinned
     && (!tree || displayRowContainer(sidebar, row) === container);
@@ -67,7 +66,7 @@ export function focusTargetAfterRemovingSidebarItems(
   let above: SidebarSelectableItem | null = null;
   for (let i = index - 1; i >= 0; i--) {
     const row = rows[i];
-    if (!row.item) continue;
+    if (!row.item || leavesWithRemovedFolder(sidebar, row, goneFolders)) continue;
     if (sameSection(row)) return row.item;
     above ??= row.item;
   }

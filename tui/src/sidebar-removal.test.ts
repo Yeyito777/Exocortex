@@ -6,6 +6,7 @@ import { buildDisplayRows, handleSidebarAction, handleSidebarKey, handleSidebarP
 import { handleConversationDeleted } from "./events/conversations";
 import { requestFocusAfterMovingItemsOutOfView } from "./sidebar/folderactions";
 import { focusSidebarItem } from "./sidebar/selection";
+import { handleSidebarSearchBarKey, openSidebarSearchBar } from "./sidebarsearch";
 import { createSidebarState } from "./sidebar/state";
 import { createInitialState } from "./state";
 
@@ -112,6 +113,28 @@ describe("sidebar focus after removing items", () => {
     expect(handleSidebarAction("delete", sidebar)).toEqual({ type: "delete_conversation", convId: "target" });
 
     expect(sidebar.selectedItem).toEqual({ type: "conversation", id: "below" });
+  });
+
+  test.each(["navigate", "tree"] as const)("deletion respects the flat search order in %s view", view => {
+    const sidebar = createSidebarState(view);
+    const chats = [
+      conversation("match above", 0, { pinned: true }),
+      conversation("match first", 1, { pinned: true }),
+      conversation("match child", 2, { pinned: true, folderId: "match folder" }),
+      conversation("match below", 4),
+    ];
+    updateConversationList(sidebar, chats, [folder("match folder", 3, { pinned: true })]);
+    openSidebarSearchBar(sidebar, "forward");
+    handleSidebarSearchBarKey(sidebar, { type: "paste", text: "match" });
+    handleSidebarSearchBarKey(sidebar, { type: "enter" });
+    select(sidebar, conv("match first"));
+    removals.dd(sidebar);
+    expect(sidebar.selectedItem).toEqual(conv("match child"));
+
+    select(sidebar, dir("match folder"));
+    removals.dd(sidebar);
+    updateConversationList(sidebar, sidebar.conversations.filter(chat => !chat.folderId), []);
+    expect(sidebar.selectedItem).toEqual(conv("match above"));
   });
 
   test("moving the first unpinned conversation away requests focus below it", () => {
