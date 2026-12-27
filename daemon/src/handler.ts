@@ -225,7 +225,7 @@ export function setHeldNoticeTimingForTest(timing: { sweepMs: number; releaseDel
   heldReleaseDelayMs = timing?.releaseDelayMs ?? 250;
 }
 
-let stopHeldNoticeWatch: (() => void) | null = null;
+let stopNoticeWatch: (() => void) | null = null;
 
 /** Revision changes within this window go out as one history_revisions push. */
 let historyRevPushDelayMs = 250;
@@ -980,11 +980,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   let notificationRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleNotificationRetry = (): void => {
-    if (notificationRetryTimer) return;
+    if (notificationRetryTimer || stopNoticeWatch !== stopThisWatch) return;
     notificationRetryTimer = setTimeout(async () => {
+      if (stopNoticeWatch !== stopThisWatch) return;
       try { await resolveUncertainNotifications(); }
       catch (error) { log("error", `handler: could not read whether subagent notices were delivered: ${error instanceof Error ? error.message : String(error)}`); }
       notificationRetryTimer = null;
+      // An off-thread receipt read can finish after shutdown or replacement.
+      if (stopNoticeWatch !== stopThisWatch) return;
       deliverReadyParentNotifications();
       deliverPendingBackgroundNotifications();
     }, 1_000);
@@ -1253,7 +1256,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    */
   const releaseHeldNotifications = (childConvId?: string): void => {
     // A task-ended timeout can already be pending when this handler is stopped or replaced.
-    if (stopHeldNoticeWatch !== stopThisWatch || getDaemonShutdownMode() || !startup.recovered) return;
+    if (stopNoticeWatch !== stopThisWatch || getDaemonShutdownMode() || !startup.recovered) return;
     const held = listPendingSubagentNotifications({ childConvId, state: "held" });
     for (const convId of new Set(held.map((record) => record.childConvId))) {
       if (convStore.isStreaming(convId) || convStore.getActiveJob(convId) || hasPendingDeferredChronoSleep(convId)) continue;
@@ -1285,12 +1288,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // Waits that end without any event here (a wake cancelled, queued input
   // withdrawn) and held notices restored at boot are found by a sweep. One
   // handler runs per daemon; a newer one (tests) takes these over.
-  stopHeldNoticeWatch?.();
+  stopNoticeWatch?.();
   const stopTaskWatch = onConversationTaskEnded((ownerId) => scheduleHeldRelease(ownerId));
   const heldSweep = setInterval(() => releaseHeldNotifications(), heldSweepMs);
   heldSweep.unref?.();
-  const stopThisWatch = () => { stopTaskWatch(); clearInterval(heldSweep); };
-  stopHeldNoticeWatch = stopThisWatch;
+  const stopThisWatch = () => {
+    stopTaskWatch();
+    clearInterval(heldSweep);
+    if (notificationRetryTimer) clearTimeout(notificationRetryTimer);
+  };
+  stopNoticeWatch = stopThisWatch;
 
   const retargetParentNotifications = (childConvId: string, fromParentId: string, toParentId: string, subagentMaxDepth: number | null): number => {
     const moved = retargetSubagentNotifications(childConvId, fromParentId, toParentId, subagentMaxDepth, deliveringNotificationIds);
@@ -5525,9 +5532,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     startScratchpads: () => scratchpads.start(),
     stop: async () => {
       startup.stop();
-      if (stopHeldNoticeWatch === stopThisWatch) {
+      if (stopNoticeWatch === stopThisWatch) {
         stopThisWatch();
-        stopHeldNoticeWatch = null;
+        stopNoticeWatch = null;
       }
       await shutdownAppConversations();
       stopAppApi();

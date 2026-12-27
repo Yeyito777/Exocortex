@@ -396,6 +396,44 @@ describe("quiet subagent notices", () => {
     expect(noticesTo(top)).toHaveLength(1);
   });
 
+  test.each(["stop", "replace"])("an old handler's pending retry cannot deliver after %s", async mode => {
+    const { top, child, runtime, server: s, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Retry me."));
+    const [entry] = getQueuedMessages(top);
+    await queuedChangesStored();
+    removeQueuedMessageById(entry.id);
+    notificationDeliveryFailed(entry.subagentNotificationId!);
+    const timers = spyOn(globalThis, "setTimeout");
+    let retry: () => Promise<void>;
+    try {
+      runtime.deliverReady(child);
+      retry = timers.mock.calls.find(call => call[1] === 1000)![0] as () => Promise<void>;
+    } finally { timers.mockRestore(); }
+    const store = await import("./conversations");
+    const gate = Promise.withResolvers<void>();
+    const lookup = store.askOffThread;
+    const read = spyOn(store, "askOffThread").mockImplementation(async (question, ...args) => {
+      if (question === "hasMessageMetadata") await gate.promise;
+      return lookup(question, ...args);
+    });
+    try {
+      const tick = retry();
+      expect(read).toHaveBeenCalled();
+      if (mode === "stop") await handle.stop();
+      else createHandler(s as never);
+      gate.resolve();
+      await tick;
+      expect(getQueuedMessages(top)).toEqual([]);
+      if (mode === "stop") createHandler(s as never);
+      getSubagentNotificationRuntime(s)!.deliverReady(child);
+      expect(getQueuedMessages(top)).toHaveLength(1);
+    } finally {
+      gate.resolve();
+      read.mockRestore();
+    }
+  });
+
   test("a cancelled wake releases it on the sweep, not while a turn is in flight", async () => {
     const { top, child, runtime } = family();
     const wake = createChronoSchedule({ ownerConversationId: child, afterSeconds: 600, message: "check the replay" }).schedule!;
