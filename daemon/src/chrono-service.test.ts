@@ -705,6 +705,32 @@ describe("Chrono scheduler", () => {
     expect(listDeferredChronoSleeps()).toEqual([]);
   });
 
+  test.each(["sleep", "wait"] as const)("a repeated provider id in the same chat still gets its own %s result", async mode => {
+    const conversationId = makeConversation("repeat-id");
+    const toolCallId = "call_0";
+    await startChronoService({ deferWaitSubscriptions: true });
+    sleepCall(conversationId, toolCallId);
+    const first = deferChronoSleep({ conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000 }).sleep!;
+    expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(first.id);
+    completeDeferredChronoSleepResume(first.id);
+
+    const second = deferChronoSleep({
+      conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000,
+      ...(mode === "wait" ? { wait: { taskId: "bash:build", maxWait: "10m" } } : {}),
+    }).sleep!;
+    (mode === "sleep" ? sleepCall : waitCall)(conversationId, toolCallId);
+    await chronoSaved();
+    stopChronoService();
+    await startChronoService({ deferWaitSubscriptions: true });
+    expect(interruptDeferredChronoSleep(conversationId, Date.now(), "replay")?.id).toBe(second.id);
+    expect(get(conversationId)!.messages.map(item => item.role)).toEqual(["assistant", "user", "assistant", "user"]);
+    expect(waitResult(conversationId).content).toContain(mode === "wait" ? "user_replay" : "requested a replay");
+    // A retry after refused admission sees the result attached on the first attempt.
+    expect(interruptDeferredChronoSleep(conversationId)?.id).toBe(second.id);
+    expect(get(conversationId)!.messages).toHaveLength(4);
+    completeDeferredChronoSleepResume(second.id);
+  });
+
   test("an older replay finalizer cannot clear a sleep reusing its provider id", async () => {
     const first = makeConversation("finishing");
     const next = makeConversation("replacement");

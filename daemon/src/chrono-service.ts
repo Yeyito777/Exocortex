@@ -20,6 +20,7 @@ import {
   type IntervalRecurrence,
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
+import { isArchivedMessage } from "./conversation-window";
 import {
   conversationTaskIdInUse, onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive,
   type CompletedConversationTask,
@@ -689,12 +690,24 @@ export function defaultChronoTitle(input: Pick<CreateScheduleInput, "message" | 
   return `${cut.replace(/[\s,;:]+$/, "")}…`;
 }
 
-function conversationHasSleepToolCall(sleep: DeferredChronoSleep): boolean {
-  return convStore.hasToolBlock(sleep.conversationId, "tool_use", sleep.toolCallId, "chrono");
+/** A provider may reuse a call id in the next round. An older result cannot close a newer call. */
+function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_result" | undefined {
+  const messages = convStore.getCached(sleep.conversationId)?.messages;
+  if (!messages) return;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isArchivedMessage(messages[i])) break;
+    const blocks = messages[i].content;
+    if (!Array.isArray(blocks)) continue;
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      const block = blocks[j];
+      if (block.type === "tool_use" && block.id === sleep.toolCallId && block.name === "chrono") return block.type;
+      if (block.type === "tool_result" && block.tool_use_id === sleep.toolCallId) return block.type;
+    }
+  }
 }
 
-function conversationHasSleepToolResult(sleep: DeferredChronoSleep): boolean {
-  return convStore.hasToolBlock(sleep.conversationId, "tool_result", sleep.toolCallId);
+function conversationHasSleepToolResult(sleep: DeferredChronoSleep, latest = latestChronoBlock(sleep)): boolean {
+  return latest ? latest === "tool_result" : convStore.hasToolBlock(sleep.conversationId, "tool_result", sleep.toolCallId);
 }
 
 export function formatElapsedDuration(durationMs: number): string {
@@ -856,7 +869,9 @@ function prepareDeferredSleepResume(
   reason: "elapsed" | "user_message" | "user_stop",
   resumedAt: number,
 ): DeferredChronoSleep | null {
-  if (!convStore.hasConversation(sleep.conversationId) || !conversationHasSleepToolCall(sleep)) {
+  const latest = latestChronoBlock(sleep);
+  if (!convStore.hasConversation(sleep.conversationId)
+      || (latest !== "tool_use" && !convStore.hasToolBlock(sleep.conversationId, "tool_use", sleep.toolCallId, "chrono"))) {
     log("warn", `chrono: dropping orphaned deferred sleep ${sleep.id}; its tool call is not in conversation history`);
     removeDeferredSleep(sleep);
     return null;
@@ -874,7 +889,7 @@ function prepareDeferredSleepResume(
   // Persist wake intent before the tool result. A crash in between retries this
   // exact idempotent attachment and replay on startup.
   persist();
-  if (!conversationHasSleepToolResult(resuming)) {
+  if (!conversationHasSleepToolResult(resuming, latest)) {
     const appended = convStore.appendMessages(resuming.conversationId, [{
       role: "user",
       content: [{
