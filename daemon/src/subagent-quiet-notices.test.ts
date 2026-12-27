@@ -16,6 +16,7 @@ import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, 
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
 import { createStoredUserMessage } from "./messages";
 import { clearActiveJob, setActiveJob } from "./streaming";
+import { getQueuedMessageById, pushGlobalIdleQueuedMessage } from "./message-queue";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
@@ -108,6 +109,27 @@ afterEach(() => {
 });
 
 describe("quiet subagent notices", () => {
+  test("a failed restore after accepting queued /replay still reports the failure", async () => {
+    const { child, top, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    // Some terminal refusals accept the prompt and remove its queue entry,
+    // but never install a stream that can run the finalizer.
+    orchestrateSendMessage.mockImplementationOnce(async (...args) => {
+      const accepted = await acceptTurn(...args);
+      return { ...accepted, ok: false, error: "No hardware key" };
+    });
+    try {
+      const { id } = await pushGlobalIdleQueuedMessage(child, "/replay", undefined, {
+        command: { name: "/replay" }, waitTarget: { type: "conversation", convId: child, label: "child" },
+      });
+      await until(() => !getQueuedMessageById(id));
+      expect(getQueuedMessages(top).map(entry => entry.text)).toEqual([expect.stringContaining("No hardware key")]);
+      expect(getConversationActivityCounts(top).subagentCount).toBe(0);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test("an unreported task stays owed across turns; the parent hears once, with the latest work log", async () => {
     const { top, child, grandchild, runtime } = family();
     // The task's own prompt (an exo_send from the parent, admitted at the record's start) is not the parent asking.

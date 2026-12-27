@@ -1956,14 +1956,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     text.trim() === name ? null : `Usage: ${name}`
   );
 
-  // A refused replay never owned the running turn. Its report belongs to the
-  // winner, which might even have started another task by the time we return.
-  const finishReplay = (pending: PendingSubagentNotification | undefined, outcome: AssistantTurnOutcome, queueId?: string) => {
-    if (!pending || outcome.notificationsSettled || outcome.error === "Already streaming") return;
-    // A queued retry will still run, and a withdrawn command didn't run at all.
-    if (queueId && (isRetryableRefusal(outcome.error ?? "") || !convStore.getQueuedMessageById(queueId))) return;
-    const running = listPendingSubagentNotifications({ childConvId: pending.childConvId, state: "running" });
-    if (running.some(record => record.id === pending.id)) notificationRuntime.complete(pending.childConvId, outcome);
+  // A replay that lost admission cannot settle the winner's report. Preserve
+  // ordinary preflight cleanup (including an owner's unreported task) unless
+  // another turn took over, the command was withdrawn, or the queue will retry.
+  const finishReplay = (convId: string, pending: PendingSubagentNotification | undefined, outcome: AssistantTurnOutcome) => {
+    if (outcome.notificationsSettled || outcome.queueWithdrawn || outcome.error === "Already streaming") return;
+    const running = listPendingSubagentNotifications({ childConvId: convId, state: "running" })[0];
+    if (running?.id === pending?.id && !convStore.isStreaming(convId)) notificationRuntime.complete(convId, outcome);
   };
 
   const queuedCommandDefinitions = new Map<string, QueuedCommandDefinition>([
@@ -1999,7 +1998,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 queueEntryId: entry.id,
               },
             );
-        finishReplay(pending, outcome, entry.id);
+        const retrying = !outcome.ok && isRetryableRefusal(outcome.error ?? "") && convStore.getQueuedMessageById(entry.id);
+        if (!retrying) finishReplay(entry.convId, pending, outcome);
         return outcome;
       },
     }],
@@ -3646,7 +3646,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               buildOrchestrationCallbacks(cmd.convId),
               { subagentMaxDepth: pending?.subagentMaxDepth ?? null },
             );
-        finishReplay(pending, outcome);
+        finishReplay(cmd.convId, pending, outcome);
         break;
       }
 

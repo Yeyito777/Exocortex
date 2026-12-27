@@ -231,6 +231,8 @@ export interface AssistantTurnOutcome {
   daemonRestart?: boolean;
   /** Shutdown refused admission before the turn could install a job. */
   shutdownRefused?: boolean;
+  /** A queued turn was withdrawn before it could accept its input. */
+  queueWithdrawn?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
   suspended?: boolean;
   /** No route it may use could run it, and it may not wait (an app's `route.whenLimited: "error"`). */
@@ -731,7 +733,7 @@ async function orchestrateAdmittedAssistantTurn(
   // Queued /replay and /compact have no prompt to commit. Like ordinary
   // messages, they can be withdrawn while the conversation is loading.
   if (replaying && options.queueEntryId && !convStore.getQueuedMessageById(options.queueEntryId)) {
-    return buildErrorOutcome("Queued command was withdrawn before its turn started.");
+    return { ...buildErrorOutcome("Queued command was withdrawn before its turn started."), queueWithdrawn: true };
   }
   if (replaying && !goalContinuation && !hasReplayableHistory(conv.messages)) {
     return reportSendError("No conversation history to replay.");
@@ -816,7 +818,7 @@ async function orchestrateAdmittedAssistantTurn(
       // have withdrawn or edited it meanwhile. Commit what the queue holds now.
       if (options.queueEntryId) {
         const current = convStore.getQueuedMessageById(options.queueEntryId);
-        if (!current) return buildErrorOutcome("Queued message was withdrawn before its turn started.");
+        if (!current) return { ...buildErrorOutcome("Queued message was withdrawn before its turn started."), queueWithdrawn: true };
         admittedQueuedAt = current.createdAt;
         if (!current.command) {
           admittedText = current.text;

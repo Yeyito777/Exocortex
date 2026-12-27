@@ -1,5 +1,6 @@
 import { expect, mock, spyOn, test } from "bun:test";
 import { createHandler } from "./handler";
+import { getConversationActivityCounts, setSubagentActive } from "./conversation-activity";
 import * as convStore from "./conversations";
 import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
 import * as orchestrator from "./orchestrator";
@@ -396,5 +397,24 @@ test("manual replay refused while a child streams does not complete its pending 
       convStore.clearActiveJob(id);
       convStore.remove(id);
     }
+  }
+});
+
+test("a terminal replay preflight error clears a tracked child even without a pending notice", async () => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  const sendTo = mock(() => {});
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo } as never;
+  const handle = createHandler(server);
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5");
+    setSubagentActive(parent, child, true, { title: "owner turn", startedAt: 1000 });
+    expect(getConversationActivityCounts(parent).subagentCount).toBe(1);
+    await handle({} as never, { type: "replay_conversation", convId: child, startedAt: 2000 });
+    expect(sendTo).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ type: "error" }));
+    expect(getConversationActivityCounts(parent).subagentCount).toBe(0);
+  } finally {
+    setSubagentActive(parent, child, false);
+    await handle.stop();
+    for (const id of [child, parent]) convStore.remove(id);
   }
 });
