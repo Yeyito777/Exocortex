@@ -1537,16 +1537,15 @@ test.each(["edit", "pullback", "refused edit", "refused pullback"])(
       return 0;
     });
     let change: Promise<void> | undefined;
-    // The admission reads the reply target, then yields. Start the command
-    // then, so the prompt enters the writer as the command's lookup resumes.
-    const get = convStore.getQueuedMessageById;
-    const read = spyOn(convStore, "getQueuedMessageById").mockImplementationOnce(key => {
-      queueMicrotask(() => {
-        change = handle(target, edit
-          ? { type: "update_queued_message", reqId: "change", queueId, text: "correction", timing: "next-turn" }
-          : { type: "unqueue_message", reqId: "change", queueId, requirePresent: true });
-      });
-      return get(key);
+    // Let the command look up the entry before it is reserved. The
+    // prompt then starts saving while the command resumes from its lookup.
+    const hold = convStore.holdQueuedInputs;
+    const read = spyOn(convStore, "holdQueuedInputs").mockImplementationOnce(inputs => {
+      expect(inputs).toEqual([{ id: queueId }]);
+      change = handle(target, edit
+        ? { type: "update_queued_message", reqId: "change", queueId, text: "correction", timing: "next-turn" }
+        : { type: "unqueue_message", reqId: "change", queueId, requirePresent: true });
+      return hold(inputs);
     });
     try {
       const turn = orchestrator.orchestrateSendMessage(server, null, undefined, id, "original", ++clock, callbacks, undefined, { queueEntryId: queueId });
