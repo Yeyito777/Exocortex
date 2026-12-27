@@ -3957,8 +3957,28 @@ export class SqliteConversationStore implements ConversationRepository {
     const column = folded ? "fold" : "full";
     type PartRow = { part: number; first_block: number; json: string; hash: string };
     const select = `SELECT part, first_block, ${column}_json AS json, ${column}_hash AS hash FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=?`;
-    const holding = this.db.query<PartRow, [string, number, number]>(`${select} AND first_block<=? ORDER BY part DESC LIMIT 1`);
-    const following = this.db.query<PartRow, [string, number, number]>(`${select} AND part=?`);
+    const byPart = this.db.query<PartRow, [string, number, number]>(`${select} AND part=?`);
+    // Only part is indexed. Searching by first_block alone scans every
+    // later part, a separate disk read apiece in a cold turn. Each part
+    // contains at least one block, so block n cannot be past part n.
+    const header = this.db.query<{ part: number; first_block: number }, [string, number, number]>(`
+      SELECT part, first_block FROM display_parts WHERE conversation_id=? AND pinned=0 AND entry_index=? AND part<=?
+      ORDER BY part DESC LIMIT 1
+    `);
+    const locate = (entry: number, block: number): number => {
+      if (block === 0) return 0;
+      let low = 0, high = block, at = high, found = -1, probes = 0;
+      while (low <= high) {
+        const row = header.get(id, entry, at);
+        if (!row || row.first_block <= block) {
+          if (row) found = row.part;
+          low = at + 1;
+        } else high = row.part - 1;
+        // Try the newest four parts first (an open screen), then bisect.
+        at = ++probes < 4 ? high : Math.floor((low + high) / 2);
+      }
+      return found;
+    };
     let index = -1, count = 0, whole: Block[] | null = null;
     let part = -1, first = 0, read: Block[] = [];
     return (entry, from) => {
@@ -3974,13 +3994,14 @@ export class SqliteConversationStore implements ConversationRepository {
       const end = first + read.length;
       if (part < 0 || from < first || from >= end) {
         const next = part >= 0 && from === end;
-        const found = next ? following.get(id, entry, part + 1) : holding.get(id, entry, from);
+        const number = next ? part + 1 : locate(entry, from);
+        const found = number < 0 ? null : byPart.get(id, entry, number);
         const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${entry}: ${what}`);
         if (!found) throw broken("parts are missing");
         read = this.verifiedPart<Block[]>(entry, found);
         if (!folded) unpackBlocks(read);
         ({ part, first_block: first } = found);
-        if ((next && first !== end) || from >= first + read.length || first + read.length > count) throw broken("parts are not contiguous");
+        if ((next && first !== end) || from < first || from >= first + read.length || first + read.length > count) throw broken("parts are not contiguous");
       }
       return read.slice(from - first);
     };

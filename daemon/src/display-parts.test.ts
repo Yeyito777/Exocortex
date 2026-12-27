@@ -403,6 +403,17 @@ test("a stale full part cannot cover the next folded part even with a valid chec
   expect(open).toThrow(ConversationIntegrityError);
 });
 
+test("opening the first block does not walk the headers of all later parts", () => {
+  const conv = longTurn("early-block", 30);
+  expect(parts()).toBeGreaterThan(2);
+  // A read of any later header fails. The numbered index suffices to find block zero.
+  store.db.run(`CREATE TEMP VIEW display_parts AS SELECT conversation_id, pinned, entry_index, part,
+    CASE WHEN part=0 THEN first_block ELSE json_extract('not JSON', '$') END AS first_block,
+    fold_hash, full_hash, fold_json, full_json FROM main.display_parts`);
+  const answer = store.readDisplayBlocks(conv.id, { ranges: [{ entry: 1, start: 0, end: 1 }], folded: false, maxBytes: 32_768 })!;
+  expect(JSON.parse(answer.ranges).blocks).toEqual(blocksOf(expected(conv)[1]!).slice(0, 1));
+});
+
 test("blocks by reference come a stored part at a time, none read twice", () => {
   const conv = longTurn("blocks", 100), all = blocksOf(expected(conv)[1]!);
   expect(parts()).toBeGreaterThan(8);
@@ -428,6 +439,14 @@ test("blocks by reference come a stored part at a time, none read twice", () => 
   const newest = Array.from({ length: 20 }, (_, i) => ({ entry: 1, start: all.length - 1 - i, end: all.length - i }));
   expect(read(newest, 1_000_000).ranges.map(range => range.blocks[0])).toEqual(all.slice(-20).reverse());
   expect(verified.mock.calls.length).toBeLessThan(6);
+
+  // Jump between unrelated rounds, including positions inside each part.
+  const r = random(7);
+  const sparse = Array.from({ length: 40 }, () => {
+    const start = r.below(all.length);
+    return { entry: 1, start, end: start + 1 };
+  });
+  expect(read(sparse, 1_000_000).ranges.map(range => range.blocks[0])).toEqual(sparse.map(range => all[range.start]));
 
   // One block at least; nothing past the end, of a prompt or of an entry that is not there.
   expect(read([{ entry: 1, start: 3, end: 5 }], 1).ranges).toEqual([{ entry: 1, start: 3, blocks: all.slice(3, 5) }] as never);
