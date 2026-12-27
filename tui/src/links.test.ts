@@ -55,6 +55,22 @@ describe("link parsing and rendering", () => {
     expect(at(4)).toBeNull();
   });
 
+  test("code gutters and hard splits preserve whitespace within a source row", () => {
+    const lines = ["before", "  ▎ at /tmp/sam", "  ▎ ple.md here", "after"];
+    let reads = 0;
+    for (const index of [0, 3]) Object.defineProperty(lines, index, { get: () => { reads++; return "outside"; } });
+    const surface = {
+      lines, lineAnchors: [],
+      wrapContinuation: [false, true, true, true], wrapJoiners: ["", "", "", ""],
+      copyLines: [null, { text: "at /tmp/sam", displayStart: 4 }, { text: "ple.md here", displayStart: 4 }, null],
+    };
+    for (const position of [{ row: 1, col: 9 }, { row: 2, col: 4 }]) {
+      expect(openableTargetAtHistoryPosition(surface, position)).toBe("/tmp/sample.md");
+    }
+    expect(openableTargetAtHistoryPosition(surface, { row: 2, col: 3 })).toBeNull();
+    expect(reads).toBe(0);
+  });
+
   test("local file and folder labels hide destinations and retain complete targets", () => {
     for (const target of [
       "NFC-Findings/", "NFC-Findings/README.md", "./notes.txt", "../notes.md",

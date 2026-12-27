@@ -44,6 +44,8 @@ export function openableTargetAtHistoryPosition(
   const link = surface.lineAnchors[row]?.links?.find(span => position.col >= span.start && position.col < span.end);
   if (link) return canOpenLinkTarget(link.target) ? link.target : null;
 
+  const hit = surface.copyLines[row];
+  if (hit && (hit.skip || position.col < hit.displayStart || position.col >= hit.displayStart + hit.text.length)) return null;
   // Neither bare URLs nor paths can cross whitespace. A pasted paragraph
   // can wrap to thousands of rows, and a still pointer checks every frame.
   // A skipped row contributes neither its text nor its own joiner.
@@ -52,20 +54,33 @@ export function openableTargetAtHistoryPosition(
     const joiner = surface.wrapJoiners[r] ?? " ";
     return joiner === "" || surface.copyLines[r]?.skip || /\S/.test(joiner);
   };
+  // Code wraps at the cell limit. Its spaces stay inside the projected
+  // source instead of becoming joiners between rows.
+  const hasSpace = (r: number, before: boolean) => {
+    const source = surface.copyLines[r];
+    if (!source || source.skip) return false;
+    if (r !== row) return /\s/.test(source.text);
+    const offset = position.col - source.displayStart;
+    return /\s/.test(before ? source.text.slice(0, offset + 1) : source.text.slice(offset));
+  };
   let first = row, last = row;
-  while (first > 0 && connected(first)) first--;
-  while (last + 1 < lines.length && connected(last + 1)) last++;
+  while (first > 0 && connected(first) && !hasSpace(first, true)) first--;
+  while (last + 1 < lines.length && connected(last + 1) && !hasSpace(last, false)) last++;
 
   let logicalText = "";
   let cursorOffset: number | null = null;
   for (let r = first; r <= last; r++) {
     const projection = surface.copyLines[r];
     if (projection?.skip) continue;
-    const plain = stripAnsi(lines[r] ?? "");
-    const bounds = contentBounds(plain);
     // Source projections omit code-block gutters and preserve source whitespace.
-    const displayStart = projection?.displayStart ?? bounds.start;
-    const segment = projection?.text ?? plain.slice(bounds.start, nextGraphemeEnd(plain, bounds.end));
+    let segment = projection?.text;
+    let displayStart = projection?.displayStart ?? 0;
+    if (segment === undefined) {
+      const plain = stripAnsi(lines[r] ?? "");
+      const bounds = contentBounds(plain);
+      displayStart = bounds.start;
+      segment = plain.slice(bounds.start, nextGraphemeEnd(plain, bounds.end));
+    }
     const joiner = r === first ? "" : (surface.wrapJoiners[r] ?? " ");
     logicalText += joiner;
     const segmentStart = logicalText.length;
