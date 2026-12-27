@@ -4272,12 +4272,16 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.db.transaction(() => {
       const row = this.counters(id);
       if (!row) return null;
-      return { ...answerDisplayBlocks(request, this.displayBlocks(id, request.folded)), storedMessageCount: row.stored_message_count, revision: this.runtimeCacheToken(id) };
+      return { ...answerDisplayBlocks(request, this.displayBlocks(id, request)), storedMessageCount: row.stored_message_count, revision: this.runtimeCacheToken(id) };
     })();
   }
 
   /** The blocks of a chat's display, a stored part at a time. The last one stays in hand: ranges may be a block each. */
-  private displayBlocks(id: string, folded: boolean): BlocksFrom {
+  private displayBlocks(id: string, request: DisplayBlocksRequest): BlocksFrom {
+    const { folded } = request;
+    // Forward selections already benefit from the system's sequential reads.
+    let checkForColdRead = this.ahead && request.ranges.length >= 16 && request.maxBytes >= 32 * 1024
+      && request.ranges.some((range, i, ranges) => i > 0 && range.entry < ranges[i - 1]!.entry);
     const entries = this.db.query<ProjectionRow, [string, number]>(`${DISPLAY_ROWS} WHERE d.conversation_id=? AND d.pinned=0 AND d.entry_index=?`);
     const column = folded ? "fold" : "full";
     type PartRow = { part: number; first_block: number; json: string; hash: string };
@@ -4288,7 +4292,14 @@ export class SqliteConversationStore implements ConversationRepository {
     let part = -1, first = 0, read: Block[] = [], partBytes = 0, hintedUntil = 0;
     return (entry, from, until, remainingBytes) => {
       if (entry !== index) {
+        // A warm SQLite pager can answer even with a cold file. Wait for
+        // a slow lookup before asking for the rest of the requested rows.
+        const started = checkForColdRead ? performance.now() : 0;
         const row = entries.get(id, entry);
+        if (checkForColdRead && performance.now() - started >= 0.25) {
+          checkForColdRead = false;
+          try { this.ahead?.displayBlocks(id, request); } catch { /* Only a hint. */ }
+        }
         const head = row && this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
         index = entry; part = -1; read = []; hintedUntil = 0;
         whole = head?.type === "ai" && head.parts === undefined ? head.blocks : null;

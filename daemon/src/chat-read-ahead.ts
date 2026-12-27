@@ -13,6 +13,7 @@
  * less in memory. This blocks, so it runs in a worker.
  */
 import type { Database } from "bun:sqlite";
+import type { DisplayBlocksRequest } from "./display-blocks";
 import { dlopen } from "bun:ffi";
 import { fstatSync, openSync, readSync, statSync } from "node:fs";
 
@@ -51,8 +52,9 @@ export class RowPages {
     this.page = Buffer.allocUnsafe(size);
   }
 
-  /** Ask for a range, both ends included. With sorted `only` keys, limit overflow to those rows. */
-  ask(root: number, from: Key, to: Key, only?: readonly Key[]): number {
+  /** Ask for a range, both ends included. With sorted `only` keys, limit
+   * overflow to those rows and to the pages left after asking for leaves. */
+  ask(root: number, from: Key, to: Key, only?: readonly Key[], pageLimit = MAX_RUN): number {
     const id = Buffer.from(from[0]);
     let asked = 0, level = [root];
     const runs: Array<[page: number, count: number]> = [];
@@ -73,7 +75,7 @@ export class RowPages {
     for (const [page, count] of runs) {
       // A batch of tool outputs may contain many huge results. Keep the
       // speculation for the entire batch within one long row's allowance.
-      const take = only ? Math.min(count, MAX_RUN - asked) : count;
+      const take = only ? Math.min(count, pageLimit - asked) : count;
       if (take <= 0) break;
       this.file.ask(page, take);
       asked += take;
@@ -551,6 +553,26 @@ export class ChatReadAhead {
   /** A whole display streams forward. Ask in bounded batches as it is consumed. */
   entryForward(id: string, index: number, total: number): void {
     if (index < total && index % STEP_ROWS === 0) this.askDisplayEntries(id, index, Math.min(index + STEP_ROWS, total));
+  }
+
+  /** Ctrl+O can ask for hidden work from hundreds of entries, newest first.
+   * Leave single turns to displayParts and wide gaps to SQLite. */
+  displayBlocks(id: string, { ranges, maxBytes }: DisplayBlocksRequest): void {
+    if (process.platform !== "linux") return;
+    const entries = new Set<number>();
+    for (const range of ranges) {
+      entries.add(range.entry);
+      // Estimate a few hundred bytes per reply, even for tiny folded calls.
+      if (entries.size >= maxBytes / 256) break;
+    }
+    if (entries.size < 8) return;
+    const ids = [...entries].sort((a, b) => a - b);
+    if (ids.at(-1)! - ids[0]! > Math.min(2048, 16 * ids.length)) return;
+    this.open();
+    const keys = ids.map(index => [id, 0, index] as const);
+    const first = keys[0]!, last = keys.at(-1)!;
+    this.pages!.ask(this.displayRoots[0]!, first, last, keys, Math.min(MAX_RUN, ids.length * 2));
+    this.pages!.askIndex(this.displayRoots[1]!, first, last);
   }
 
   /** The reader will use every part of this entry or a batch of a long block range. */

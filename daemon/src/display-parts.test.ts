@@ -400,6 +400,38 @@ test.skipIf(process.platform !== "linux")("the workers hint folded and whole tur
   }
 });
 
+test.skipIf(process.platform !== "linux")("cold multi-entry block reads hint selected rows without changing order or verification", () => {
+  const conv = createConversation("block-page", "anthropic", "claude-opus-5-5");
+  for (let i = 0; i < 40; i++) conv.messages.push({
+    role: i % 2 ? "assistant" : "user", content: String(i), metadata: null,
+  });
+  store.save(conv);
+  store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const reader = new SqliteConversationStore({ path: store.path, readonly: true, readAhead: true });
+  const ranges = Array.from({ length: 20 }, (_, i) => ({ entry: 39 - 2 * i, start: 0, end: 1 }));
+  const request = { ranges, folded: true, maxBytes: 256 * 1024 };
+  const expected = store.readDisplayBlocks(conv.id, request)!.ranges;
+  let now = 0, step = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now += step);
+  const hint = spyOn(RowPages.prototype, "ask");
+  try {
+    expect(reader.readDisplayBlocks(conv.id, request)!.ranges).toBe(expected);
+    step = 1;
+    reader.readDisplayBlocks(conv.id, { ...request, maxBytes: 1 });
+    reader.readDisplayBlocks(conv.id, { ...request, ranges: [...ranges].reverse() });
+    reader.readDisplayBlocks(conv.id, { ...request, ranges: Array(20).fill(ranges[0]) });
+    reader.readDisplayBlocks(conv.id, { ...request, ranges: [...ranges, { entry: 4_000, start: 0, end: 1 }] });
+    expect(hint).not.toHaveBeenCalled();
+    expect(reader.readDisplayBlocks(conv.id, request)!.ranges).toBe(expected);
+    expect(hint.mock.calls).toHaveLength(1);
+    expect(hint.mock.calls[0]![3]?.map(key => key[2])).toEqual(ranges.map(r => r.entry).reverse());
+    hint.mockImplementation(() => { throw new Error("hint unavailable"); });
+    expect(reader.readDisplayBlocks(conv.id, request)!.ranges).toBe(expected);
+    store.db.run("UPDATE display_integrity SET payload_hash='broken' WHERE entry_index=1");
+    expect(() => reader.readDisplayBlocks(conv.id, request)).toThrow("projection checksum");
+  } finally { hint.mockRestore(); clock.mockRestore(); reader.close(); }
+});
+
 test.skipIf(process.platform !== "linux")("block reads hint batches only as a long range consumes parts", () => {
   const conv = createConversation("block-hints", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 160, 8192);
