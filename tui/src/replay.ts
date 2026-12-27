@@ -1,8 +1,9 @@
 import type { RenderState } from "./state";
 import { createPendingAI } from "./messages";
+import { reviewedLastUser, type ReviewedPrompt } from "./sendecho";
 
 export interface ReplayConversationActions {
-  replayConversation(convId: string, startedAt: number): void;
+  replayConversation(convId: string, startedAt: number, expectedLastUser?: ReviewedPrompt): void;
 }
 
 /**
@@ -25,6 +26,6 @@ export function startReplayConversation(
   state.pendingAIHydratedFromSnapshot = false;
   state.pendingAICommittedIndex = null;
   state.suppressPendingAIMetadataStartedAt = null;
-  daemon.replayConversation(state.convId, startedAt);
+  daemon.replayConversation(state.convId, startedAt, reviewedLastUser(state));
   return true;
 }

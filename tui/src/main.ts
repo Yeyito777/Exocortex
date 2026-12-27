@@ -94,7 +94,7 @@ import {
   openQueuePrompt,
   removeQueuedMessageByReference,
 } from "./queue";
-import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
+import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, keepUnconfirmedSends, reviewedLastUser, trackDirectSend } from "./sendecho";
 import {
   applyOptimisticEditMessageUnwind,
   cancelEditMessage,
@@ -1610,7 +1610,7 @@ function handleSubmit(): void {
           daemon.resetConversationDefaults();
           break;
         case "trim_requested":
-          if (state.convId) daemon.trimConversation(state.convId, cmdResult.mode, cmdResult.count);
+          if (state.convId) daemon.trimConversation(state.convId, cmdResult.mode, cmdResult.count, reviewedLastUser(state));
           break;
         case "effort_changed":
           if (state.convId) daemon.setEffort(state.convId, cmdResult.effort);

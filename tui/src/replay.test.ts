@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { DaemonClient } from "./client";
+import { startManualCompaction } from "./compact";
+import { createMessageMetadata } from "./messages";
+import { holdOfflineSend, reviewedLastUser } from "./sendecho";
 import { buildMessageLines } from "./conversation";
 import { handleEvent } from "./events";
 import { createInitialState } from "./state";
@@ -13,6 +17,37 @@ function fakeDaemon(calls: Array<{ convId: string; startedAt: number }>): Replay
     },
   };
 }
+
+test.each(["replay", "compact", "trim"] as const)("immediate %s identifies the last prompt on a partial page", action => {
+  const state = createInitialState();
+  state.convId = "tail";
+  state.historyStartUserIndex = 7;
+  const offline = { role: "user" as const, text: "not sent", metadata: createMessageMetadata(103, state.model) };
+  state.messages.push(
+    { role: "user", text: "before", metadata: null },
+    { role: "user", text: "seen", metadata: { ...createMessageMetadata(101, state.model), messageId: "seen" }, unwindFingerprint: "page" },
+    { role: "assistant", blocks: [], metadata: null },
+    offline,
+  );
+  holdOfflineSend(state, state.convId, offline);
+  const expectedLastUser = { index: 8, startedAt: 101, messageId: "seen", fingerprint: "page" };
+  const client = new DaemonClient(() => {});
+  const writes: unknown[] = [];
+  Object.assign(client, { _connected: true, socket: { write: (line: string) => writes.push(JSON.parse(line)) } });
+  if (action === "compact") startManualCompaction(state, client, 104);
+  else if (action === "replay") startReplayConversation(state, client, 104);
+  else client.trimConversation(state.convId, "messages", 1, reviewedLastUser(state));
+  expect(writes).toEqual([expect.objectContaining({ type: action + "_conversation", convId: state.convId, expectedLastUser })]);
+});
+
+test("a page with no stored prompt has no last-user guard", () => {
+  const state = createInitialState();
+  state.historyStartUserIndex = 8;
+  state.messages.push({ role: "assistant", blocks: [], metadata: null });
+  expect(reviewedLastUser(state)).toBeUndefined();
+  state.messages.push({ role: "user", text: "legacy", metadata: null });
+  expect(reviewedLastUser(state)).toEqual({ index: 8 });
+});
 
 describe("startReplayConversation", () => {
   test("creates pending assistant metadata immediately before daemon events arrive", () => {

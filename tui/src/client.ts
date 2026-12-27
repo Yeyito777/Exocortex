@@ -809,12 +809,12 @@ export class DaemonClient {
     return directSendId;
   }
 
-  replayConversation(convId: string, startedAt: number): void {
-    this.send({ type: "replay_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt });
+  replayConversation(convId: string, startedAt: number, expectedLastUser?: ReplayableUnwindCommand["expectedLastUser"]): void {
+    this.send({ type: "replay_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt, expectedLastUser });
   }
 
-  compactConversation(convId: string, startedAt: number): void {
-    this.send({ type: "compact_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt });
+  compactConversation(convId: string, startedAt: number, expectedLastUser?: ReplayableUnwindCommand["expectedLastUser"]): void {
+    this.send({ type: "compact_conversation", reqId: turnRequestId(startedAt, ++this.nextReqId), convId, startedAt, expectedLastUser });
   }
 
   pendingBtwQuestion(convId: string) {
@@ -1166,8 +1166,8 @@ export class DaemonClient {
     });
   }
 
-  trimConversation(convId: string, mode: TrimMode, count: number): void {
-    this.send({ type: "trim_conversation", convId, mode, count });
+  trimConversation(convId: string, mode: TrimMode, count: number, expectedLastUser?: ReplayableUnwindCommand["expectedLastUser"]): void {
+    this.send({ type: "trim_conversation", convId, mode, count, expectedLastUser });
   }
 
   deleteConversation(convId: string): void {

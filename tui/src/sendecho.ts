@@ -23,7 +23,7 @@
 import { randomUUID } from "node:crypto";
 import type { ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
 import type { DaemonActions } from "./events/types";
-import type { Command, UserMessageEvent } from "./protocol";
+import type { Command, UnwindConversationCommand, UserMessageEvent } from "./protocol";
 import { admitsPrompt, sameHistoryPrompt } from "./send-receipt";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
@@ -92,6 +92,26 @@ export function isClientOnlyHistoryRow(state: RenderState, message: Message): bo
   if (message.role !== "user") return isLocalOnlyMessage(message);
   return state.keptDrafts.has(message) || isPendingAuthEcho(state, message) || isOfflineSend(state, message)
     || !!state.voiceMessage && samePendingVoiceEcho(message, state.voiceMessage.message);
+}
+
+export type ReviewedPrompt = NonNullable<UnwindConversationCommand["expectedLastUser"]>;
+
+export function reviewedPrompt(message: UserMessage, index: number): ReviewedPrompt {
+  return { index, startedAt: message.metadata?.startedAt, messageId: message.metadata?.messageId,
+    fingerprint: message.unwindFingerprint };
+}
+
+/** Identify the prompt behind an immediate command. Only stored rows have user ordinals. */
+export function reviewedLastUser(state: RenderState): ReviewedPrompt | undefined {
+  let index = state.historyStartUserIndex - 1;
+  let last: UserMessage | undefined;
+  for (const message of state.messages) {
+    if (message.role !== "user" || isClientOnlyHistoryRow(state, message)) continue;
+    if (state.unconfirmedSends.some(send => send.message === message)) return;
+    index++;
+    last = message;
+  }
+  return last && reviewedPrompt(last, index);
 }
 
 /**

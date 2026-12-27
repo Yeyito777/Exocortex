@@ -10,7 +10,7 @@
  */
 
 import { isPendingAuthEcho, recallWaitingMessage } from "./pendingauth";
-import { isClientOnlyHistoryRow, isOfflineSend } from "./sendecho";
+import { isClientOnlyHistoryRow, isOfflineSend, reviewedPrompt } from "./sendecho";
 import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
@@ -236,8 +236,7 @@ function reviewedTail(state: RenderState, em: NonNullable<RenderState["editMessa
     last = message;
   }
   if (!last || index !== reviewed.firstIndex + reviewed.messages.length) return null;
-  return { index: index - 1, startedAt: last.metadata?.startedAt, messageId: last.metadata?.messageId,
-    fingerprint: last.unwindFingerprint };
+  return reviewedPrompt(last, index - 1);
 }
 
 type ReviewedQueue = NonNullable<UnwindConversationCommand["expectedQueue"]>;

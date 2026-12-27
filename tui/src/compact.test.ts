@@ -19,7 +19,7 @@ describe("startManualCompaction", () => {
     });
     expect(state.contextCompactionStartedAt).toBe(123_456);
     expect(state.scrollOffset).toBe(0);
-    expect(compactConversation).toHaveBeenCalledWith("conv-compact", 123_456);
+    expect(compactConversation).toHaveBeenCalledWith("conv-compact", 123_456, undefined);
   });
 
   test("does not dispatch without a conversation or while already busy", () => {
