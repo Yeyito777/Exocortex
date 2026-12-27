@@ -87,7 +87,10 @@ test("pages that hold something else by now do no harm", () => {
     const bytes = Buffer.from(Array.from({ length: 16 * SIZE }, random));
     // Pages that claim to be of an index, with few enough entries to be looked at.
     for (let page = 0; page < 16; page++) { bytes[page * SIZE] = random() % 2 ? 0x02 : 0x0a; bytes.writeUInt16BE(random() % 8, page * SIZE + 3); bytes.writeUInt32BE(random() % 20, page * SIZE + 8); }
-    new RowPages(recorded(bytes).file, SIZE).ask(1, ["chat", 0], ["chat", 2 ** 50]);
+    const rows = new RowPages(recorded(bytes).file, SIZE);
+    rows.ask(1, ["chat", 0], ["chat", 2 ** 50]);
+    for (let page = 0; page < 16; page++) bytes[page * SIZE] = random() % 2 ? 0x05 : 0x0d;
+    rows.askFoldedParts(1, [0, 1, ...WIDE]);
   }
 });
 
@@ -131,4 +134,42 @@ test("stays ahead of a page that goes back through the display", () => withDatab
     ahead.entriesBack("z", -1);
     expect(read(3, 0)).toEqual([]);
   } finally { RowPages.prototype.ask = ask; }
+}));
+
+test("folded turns fetch the table pages and folded overflow, skipping unrelated rows and full inputs", () => withDatabase((db, path, dir) => {
+  db.run(`CREATE TABLE display_parts (
+    conversation_id TEXT, pinned INTEGER, entry_index INTEGER, part INTEGER, fold_json TEXT, full_json TEXT,
+    PRIMARY KEY (conversation_id, pinned, entry_index, part))`);
+  const insert = db.query("INSERT INTO display_parts VALUES (?, 0, 1, ?, ?, ?)");
+  db.transaction(() => {
+    for (let i = 0; i < 256; i++) {
+      // Interleaved rowids. The larger columns span several overflow pages.
+      for (const id of ["chat", "other"]) insert.run(id, i, `${id}-${i} ` + "字".repeat(i % 2 ? 500 : 30), "x".repeat(8_000));
+    }
+  })();
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+
+  const bytes = readFileSync(path);
+  const { file, pages } = recorded(bytes);
+  const read = RowPages.prototype.askFoldedParts;
+  RowPages.prototype.askFoldedParts = (root, ids) => {
+    expect(ids).toHaveLength(256);
+    read.call(new RowPages(file, SIZE), root, ids);
+  };
+  try {
+    new ChatReadAhead(db, path).foldedParts("chat", 0, 1);
+  } finally { RowPages.prototype.askFoldedParts = read; }
+  expect(pages.size).toBeGreaterThan(128);
+  expect(pages.size).toBeLessThan(256 * 4);
+
+  // Leave only the pages asked for, plus the table's root page.
+  const copy = join(dir, "folded.sqlite3");
+  const left = Buffer.from(bytes);
+  const parts = db.query<{ pageno: number }, []>("SELECT pageno FROM dbstat WHERE name='display_parts' AND path<>'/'").all();
+  for (const { pageno } of parts) if (!pages.has(pageno)) left.fill(0, (pageno - 1) * SIZE, pageno * SIZE);
+  writeFileSync(copy, left);
+  using reader = new Database(copy, { readonly: true });
+  const get = reader.query("SELECT fold_json FROM display_parts WHERE rowid=?");
+  const rows = db.query<{ rowid: number; fold_json: string }, []>("SELECT rowid, fold_json FROM display_parts WHERE conversation_id='chat'").all();
+  for (const { rowid, fold_json } of rows) expect(get.get(rowid)).toEqual({ fold_json });
 }));

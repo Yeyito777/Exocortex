@@ -1211,6 +1211,7 @@ export class SqliteConversationStore implements ConversationRepository {
       ORDER BY part DESC
     `;
     const bound = [id, row.pinned, row.entry_index, Math.max(endBlock, 1)] as const;
+    if (options.folded && !tail && blockCount > 0) this.ahead?.foldedParts(id, row.pinned, row.entry_index);
     if (blockCount > 0) for (const part of tail ? this.iterateRows<PartRow, [string, number, number, number]>(sql, ...bound)
       : this.db.query<PartRow, [string, number, number, number]>(sql).all(...bound)) {
       const read = this.verifiedPart<Block[]>(row.entry_index, part);

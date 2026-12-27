@@ -19,6 +19,7 @@ import { openSync, readSync } from "node:fs";
 const POSIX_FADV_WILLNEED = 3;
 /** SQLite's page types (file format, "B-tree Pages") of an index, which a WITHOUT ROWID table is stored as. */
 const INTERIOR_INDEX_PAGE = 0x02, LEAF_INDEX_PAGE = 0x0a;
+const INTERIOR_TABLE_PAGE = 0x05, LEAF_TABLE_PAGE = 0x0d;
 /** Deeper is no b-tree of ours but something else that page holds now. */
 const MAX_DEPTH = 12;
 /** Overflow pages of one row; nor is it one of ours if it claims far more. */
@@ -64,6 +65,68 @@ export class RowPages {
     }
     for (const [page, count] of runs) { this.file.ask(page, count); asked += count; }
     return asked;
+  }
+
+  /**
+   * display_parts is a rowid table. Its index gives us the rows in a turn,
+   * but doesn't contain their folded copies. Ask for the branches leading
+   * to those rowids together, then any overflow the folded copies need.
+   */
+  askFoldedParts(root: number, ids: readonly number[]): void {
+    const { page } = this;
+    let level = [{ number: root, from: 0, to: ids.length }];
+    for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
+      const below: typeof level = [];
+      for (const { number, from, to } of level) {
+        if (!this.file.read(number, page)) continue;
+        const leaf = page[0] === LEAF_TABLE_PAGE;
+        if (!leaf && page[0] !== INTERIOR_TABLE_PAGE) continue;
+        const cells = page.readUInt16BE(3), pointers = leaf ? 8 : 12;
+        if (pointers + cells * 2 > this.size) continue;
+        let start = from;
+        for (let i = 0; i < cells && start < to; i++) {
+          const cell = page.readUInt16BE(pointers + 2 * i);
+          this.at = cell;
+          if (leaf) {
+            const length = this.varint(), rowid = this.varint();
+            while (start < to && ids[start]! < rowid) start++;
+            if (start < to && ids[start] === rowid) {
+              this.askFoldedOverflow(length);
+              start++;
+            }
+          } else if (cell + 4 <= this.size) {
+            this.at += 4;
+            const last = this.varint(), first = start;
+            while (start < to && ids[start]! <= last) start++;
+            if (start > first) below.push({ number: page.readUInt32BE(cell), from: first, to: start });
+          }
+        }
+        if (!leaf && start < to) below.push({ number: page.readUInt32BE(8), from: start, to });
+      }
+      for (const { number } of below) this.file.ask(number, 1);
+      level = below;
+    }
+  }
+
+  private askFoldedOverflow(length: number): void {
+    // Table leaves keep up to usable - 35 bytes, more than index pages.
+    const most = this.usable - 35;
+    if (length <= most) return;
+    const kept = this.least + (length - this.least) % (this.usable - 4);
+    const local = kept <= most ? kept : this.least;
+    const pointer = this.at + local;
+    if (pointer + 4 > this.size) return;
+    // The last column is full_json. Leave its bytes out: only the
+    // prefix through fold_json is needed. The record header supplies
+    // each column's serial type (text: 13 + twice its byte length).
+    const headerEnd = this.at + this.varint();
+    if (headerEnd > pointer) return;
+    let last = 0;
+    while (this.at < headerEnd) last = this.varint();
+    const full = (last - 13) / 2;
+    if (!Number.isInteger(full) || full < 0 || this.at !== headerEnd) return;
+    const count = Math.ceil((length - full - local) / (this.usable - 4));
+    if (count > 0) this.file.ask(this.page.readUInt32BE(pointer), Math.min(count, MAX_RUN));
   }
 
   private visit(id: Buffer, from: Key, to: Key, below: number[], runs: Array<[number, number]>): void {
@@ -163,6 +226,7 @@ export class ChatReadAhead {
   private pages: RowPages | null = null;
   private roots: number[] = [];
   private displayRoots: number[] = [];
+  private partsRoot?: number;
   /** Display entries from this one on have been asked for, and how many come next. */
   private entries = { id: "", from: 0, step: 0 };
   private id = "";
@@ -197,6 +261,17 @@ export class ChatReadAhead {
     if (index < this.entries.from + this.entries.step / 4) this.askEntries();
   }
 
+  /** The folded reader will use every part of this one assistant entry. */
+  foldedParts(id: string, pinned: number, index: number): void {
+    if (process.platform !== "linux") return;
+    this.open();
+    if (!this.partsRoot) return;
+    const ids = this.db.query<{ rowid: number }, [string, number, number]>(
+      "SELECT rowid FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=?",
+    ).all(id, pinned, index);
+    if (ids.length > 1) this.pages!.askFoldedParts(this.partsRoot, ids.map(row => row.rowid).sort((a, b) => a - b));
+  }
+
   private askEntries(): void {
     const { id, from: before, step } = this.entries, from = Math.max(0, before - step);
     if (process.platform !== "linux" || before === 0) return;
@@ -212,6 +287,7 @@ export class ChatReadAhead {
     const rootsOf = (names: string[]) => names.flatMap(name =>
       this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?").get(name)?.rootpage ?? []);
     this.roots = rootsOf(["messages", "message_integrity", "message_blobs", "message_blob_aliases"]);
+    this.partsRoot = rootsOf(["display_parts"])[0];
     this.displayRoots = rootsOf(["display_entries", "display_integrity", "sqlite_autoindex_display_parts_1"]);
   }
 }

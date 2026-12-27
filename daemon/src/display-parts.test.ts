@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RowPages } from "./chat-read-ahead";
 import { ConversationIntegrityError } from "./checkpoint-tail-integrity";
 import { buildDisplayData, type DisplayEntry } from "./display";
 import { splitStoredDisplay } from "./display-splitting";
@@ -324,6 +325,25 @@ test("a folded split reply fetches each revealed display part only once per page
     expect(queries.mock.calls.filter(([sql]) => /full_json.*FROM display_parts/is.test(sql)).length).toBe(count);
   } finally {
     queries.mockRestore();
+  }
+});
+
+test.skipIf(process.platform !== "linux")("the folded worker hints the parts of a split turn and reads the current WAL snapshot", () => {
+  const conv = createConversation("prefetch", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 40, 900);
+  store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const reader = new SqliteConversationStore({ path: store.path, readonly: true, readAhead: true });
+  const hint = spyOn(RowPages.prototype, "askFoldedParts");
+  try {
+    // The raw database file still has the shorter turn.
+    saveSplitReply(conv, 64, 1800);
+    const options = { byteBudget: 128 * 1024, elideFoldedWork: true, viewport: { ...viewport, folded: true } };
+    const page = reader.loadDisplayPage(conv.id, 5, undefined, options)!;
+    expect(page.entries).toEqual(pageDisplayHistory(expected(conv), 5, undefined, options).entries);
+    expect(hint.mock.calls.map(([, ids]) => ids.length)).toEqual([parts()]);
+  } finally {
+    hint.mockRestore();
+    reader.close();
   }
 });
 
