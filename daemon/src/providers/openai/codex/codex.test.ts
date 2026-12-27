@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, jest, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,7 +20,7 @@ import { DISABLED_CODEX_FEATURES, codexHookCommand, setCodexHarnessForTest, uses
 import { setProviderProxyRoute } from "../../../provider-proxy/route";
 import { codexFingerprint, codexHistoryItems, codexInstructionsItem, codexShape, codexToolShape, planCodexPrompt, planCodexThread, resetThreadHeadsForTest, setThreadHead, splitCodexPending, threadHead } from "./prompt";
 import { codexHookOutput, codexToolDenial } from "./safety";
-import { CodexAppServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
+import { CodexAppServer, currentCodexServer, setCodexServerFactoryForTest, type CodexThreadListener } from "./server";
 import { codexToolCall, codexToolResult, createCodexStreamState, discardUnfinishedText, finishCodexTurn, noteQueuedInputTaken, patchText, pushCodexNotification, unwrapShellCommand } from "./stream";
 import { codexEffort, codexServiceTier, codexTurnRunning, runCodexTurn, setCodexTurnWatchForTest, translateCodexError } from "./turn";
 
@@ -1395,6 +1395,66 @@ describe("Codex turns on the app-server", () => {
     expect(planCodexPrompt(latest.transcriptMessages!, cwd).resume).toMatchObject({
       threadId: "source", mark: latest.assistantProviderData!.codex!.mark, completedTurnId: "newer-turn",
     });
+  });
+
+  test.each(["before", "after"])("a stopped injection releases the previously active thread even if it answers %s idle expiry", async timing => {
+    jest.useFakeTimers({ now: Date.now() });
+    setCodexTurnWatchForTest({ idleUnloadMs: 100 });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const replacement = Promise.withResolvers<CodexThreadListener>();
+    const sent = scriptedServer(async (method, params) => {
+      if (method === "thread/inject_items" && params.threadId === "t1") {
+        entered.resolve();
+        await release.promise;
+      }
+      if (method === "thread/fork") return { thread: { id: "retry" } };
+      if (method === "thread/turns/list") return { data: [{ id: "turn-1" }] };
+    }, [
+      ["item/completed", { item: { type: "agentMessage", id: "m1", text: "First." } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    ], async listener => { replacement.resolve(listener); });
+    const run = (messages: ApiMessage[], signal?: AbortSignal) => runCodexTurn("reuse", messages, "gpt-6.3-astra", turnCallbacks([]),
+      { tools: toolDefs, workingDirectory: cwd, signal }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    const unloaded = () => sent.filter(r => r.method === "thread/unsubscribe").map(r => r.params.threadId);
+    try {
+      const first = await run([{ role: "user", content: "first" }]);
+      const loaded = currentCodexServer()!.loadedThreads;
+      expect([...loaded]).toEqual(["t1"]);
+      jest.advanceTimersByTime(60);
+      const messages: ApiMessage[] = [...first.transcriptMessages!,
+        { role: "assistant", content: [{ type: "text", text: "extra" }] }, { role: "user", content: "next" }];
+      const controller = new AbortController();
+      const stopped = run(messages, controller.signal);
+      await entered.promise;
+      controller.abort();
+      await expect(stopped).rejects.toMatchObject({ name: "AbortError" });
+      const retry = run(messages);
+      const listener = await replacement.promise;
+      if (timing === "before") {
+        release.resolve();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      jest.advanceTimersByTime(40); // The original deadline was cleared by the second call.
+      const atOriginalDeadline = [...loaded];
+      jest.advanceTimersByTime(60); // A fresh idle interval from Stop.
+      const atStopDeadline = unloaded();
+      release.resolve();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      jest.advanceTimersByTime(100);
+      const whileActive = [...loaded];
+      listener.onNotification("turn/completed", { turn: { id: "turn-1", status: "completed" } });
+      await retry;
+      jest.advanceTimersByTime(100);
+      expect(atOriginalDeadline).toEqual(["t1", "retry"]);
+      expect(atStopDeadline).toEqual(["t1"]);
+      expect(whileActive).toEqual(["retry"]);
+      expect(unloaded()).toEqual(["t1", "retry"]);
+      expect(loaded.size).toBe(0);
+    } finally {
+      release.resolve();
+      jest.useRealTimers();
+    }
   });
 
   test("offline cancellation releases a blocked turn/start and interrupts the late reply by id", async () => {
