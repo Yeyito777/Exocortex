@@ -840,6 +840,55 @@ describe("handler sidebar patches", () => {
     expect(server.broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_moved" }));
   });
 
+  test("pin commands patch the selected rows and defer the full list until a legacy client needs it", async () => {
+    const store = await import("./conversations");
+    const { sidebarStateChanges } = await import("./sidebar-changes");
+    const folder = ensureTopLevelFolder("subagents", { mutedOnCreate: true })!;
+    const first = mkId("first"), second = mkId("second"), hidden = mkId("hidden");
+    const patch = mock((_event: unknown, _legacy: () => unknown) => {});
+    const handle = createHandler({
+      sendTo: mock(() => {}), broadcast: mock(() => {}), broadcastSidebarStatePatched: patch,
+      sendToSubscribers: mock(() => {}), sendToSubscribersExcept: mock(() => {}),
+      subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
+    } as never);
+    await registerAppConversation({
+      convId: hidden, app: "pin-test", lifetime: "ephemeral", createdAt: Date.now(), lastActivityAt: Date.now(),
+      system: { text: "", base: "none" }, builtin: [], appTools: [],
+    });
+    try {
+      for (const id of [first, second, hidden, mkId("unrelated")]) {
+        create(id, "openai", "gpt-5.4", id, undefined, false, id === second ? folder.id : null);
+      }
+      expect(store.pin(hidden, true)).toBe(false);
+      const commands: import("./protocol").Command[] = [
+        { type: "pin_conversation", convId: first, pinned: true },
+        { type: "pin_folder", folderId: folder.id, pinned: true },
+        { type: "pin_sidebar_items", pins: [
+          ...[second, hidden, second, "missing"].map(id => ({ item: { type: "conversation" as const, id }, pinned: true })),
+          { item: { type: "folder", id: folder.id }, pinned: false },
+          { item: { type: "conversation", id: first }, pinned: false },
+        ] },
+      ];
+      for (const cmd of commands) {
+        const before = store.listSidebarState();
+        const list = spyOn(store, "listSidebarState");
+        patch.mockClear();
+        try {
+          await handle({} as never, cmd);
+          expect(list).not.toHaveBeenCalled();
+        } finally { list.mockRestore(); }
+        const after = store.listSidebarState();
+        expect(patch).toHaveBeenCalledTimes(1);
+        expect(patch.mock.calls[0]![0]).toEqual(sidebarStateChanges(before, after));
+        expect(patch.mock.calls[0]![1]()).toEqual({ type: "conversation_moved", ...after });
+      }
+      expect(store.getSummary(hidden)?.pinned).toBe(false);
+    } finally {
+      purge(hidden);
+      removeAppConversationRecord(hidden);
+    }
+  });
+
   test("rehydrates the requesting client when a sidebar move cannot be applied", async () => {
     const sent: Array<Record<string, any>> = [];
     const server = {

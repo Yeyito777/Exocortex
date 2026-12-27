@@ -44,7 +44,7 @@ import { saveToolInstructions, ToolInstructionsSaveError } from "./tool-instruct
 import { assertDelegationModel, parseRequestedModel, resolveDelegationModel } from "./delegation-models";
 import { getConversationToolNames, getToolDisplayInfo } from "./tools/registry";
 import { getExternalToolStyles, manageExternalToolDaemon } from "./external-tools";
-import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type StoredMessage, type UserMessageAutomation } from "./messages";
+import { EFFORT_LEVELS, SUBAGENTS_FOLDER_NAME, isProviderId, isQueuedObligation, type Block, type ConversationSummary, type SidebarItemRef, type StoredMessage, type UserMessageAutomation } from "./messages";
 import { describeSubagentPendingWork, subagentAwaitsWake } from "./subagent-pending-work";
 import { getDefaultProvider, getDefaultModel, getProvider, getProviders, isKnownModel, allowsCustomModels, refreshProviders, refreshProvidersAfterRouteChange, normalizeEffort, supportsEffort, getSupportedEfforts, supportsFastMode, supportsImageInputs } from "./providers/registry";
 import { createTranscriptionHandler } from "./transcription";
@@ -364,6 +364,19 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Minimal test doubles and older embedded servers retain the full snapshot.
       server.broadcast(legacy());
     }
+  };
+
+  // Pinning changes only the selected rows, including their final order.
+  // Keep the full listing lazy for clients without patch support.
+  const pinAndBroadcast = (items: SidebarItemRef[], apply: () => boolean): void => {
+    const conversations = new Set<string>(), folders = new Set<string>();
+    for (const item of items) (item.type === "conversation" ? conversations : folders).add(item.id);
+    const snapshot = (): SidebarState => ({
+      conversations: conversations.size ? [...convStore.summaryRows(conversations)] : [],
+      folders: folders.size ? convStore.listFolders(folders) : [],
+    });
+    const before = snapshot();
+    if (apply()) broadcastSidebarStatePatch(before, snapshot());
   };
 
   const broadcastSidebarItemOrderUpdates = (updates: SidebarItemOrderUpdate[]): void => {
@@ -3936,13 +3949,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_conversation": {
-        const previousSidebarState = convStore.listSidebarState();
-        const ok = convStore.pin(cmd.convId, cmd.pinned);
-        if (ok) {
-          // One authoritative patch carries the final pinned flag and order. A
-          // separate conversation_pinned event caused flicker with stale order.
-          broadcastSidebarStatePatch(previousSidebarState);
-        }
+        pinAndBroadcast([{ type: "conversation", id: cmd.convId }], () => convStore.pin(cmd.convId, cmd.pinned));
         break;
       }
 
@@ -4042,10 +4049,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_folder": {
-        const previousSidebarState = convStore.listSidebarState();
-        if (convStore.pinFolder(cmd.folderId, cmd.pinned)) {
-          broadcastSidebarStatePatch(previousSidebarState);
-        }
+        pinAndBroadcast([{ type: "folder", id: cmd.folderId }], () => convStore.pinFolder(cmd.folderId, cmd.pinned));
         break;
       }
 
@@ -4058,10 +4062,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "pin_sidebar_items": {
-        const previousSidebarState = convStore.listSidebarState();
-        if (convStore.pinSidebarItems(cmd.pins)) {
-          broadcastSidebarStatePatch(previousSidebarState);
-        }
+        pinAndBroadcast(cmd.pins.map(pin => pin.item), () => convStore.pinSidebarItems(cmd.pins));
         break;
       }
 

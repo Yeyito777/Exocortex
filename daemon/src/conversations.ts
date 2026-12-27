@@ -2867,14 +2867,26 @@ export function visibleConversationIdsByTitle(matches: (title: string) => boolea
   return sortSidebarEntries(found).map(summary => summary.id);
 }
 
+/** Keep the listing's tie order for a selection spanning several folders. */
+function selectedRows<T extends { id: string }>(all: ReadonlyMap<string, T>, ids?: ReadonlySet<string>): T[] {
+  if (!ids) return [...all.values()];
+  if (ids.size === 1) {
+    const row = all.get(ids.values().next().value!);
+    return row ? [row] : [];
+  }
+  const selected: T[] = [];
+  for (const row of all.values()) if (ids.has(row.id)) selected.push(row);
+  return selected;
+}
+
 /** The rows of listSummaries(), each made when it is asked for; a chat deleted by then is left out. */
-export function* summaryRows(): Generator<ConversationSummary, void> {
+export function* summaryRows(ids?: ReadonlySet<string>): Generator<ConversationSummary, void> {
   const ownerChat = ownerChatEnabled();
   // Looked up once per listing: walking the folders and subscriptions for each
   // of 10k conversations took most of the time.
   const integrations = externalIntegrationsByConversation();
   const mutedFolders = new Map<string | null, boolean>();
-  for (const { id } of sortSidebarEntries([...summaries.values()])) {
+  for (const { id } of sortSidebarEntries(selectedRows(summaries, ids))) {
     const summary = summaries.get(id);
     // Temporary and ephemeral app conversations are never listed.
     if (!summary || isHiddenConversation(id)) continue;
@@ -2893,8 +2905,8 @@ export function listAllSummaries(): PersistedConversationSummary[] {
   return [...summaries.values()].map(summary => ({ ...summary }));
 }
 
-export function listFolders(): FolderSummary[] {
-  return sortSidebarEntries([...folders.values()].map(folder => ({
+export function listFolders(ids?: ReadonlySet<string>): FolderSummary[] {
+  return sortSidebarEntries(selectedRows(folders, ids).map(folder => ({
     ...folder,
     effectiveInstructions: formatFolderInstructionsForDisplay(folder.id) ?? "",
   })));
@@ -2943,6 +2955,8 @@ export function mark(id: string, marked: boolean): boolean {
 
 /** Toggle or set the pinned flag on a conversation. */
 export function pin(id: string, pinned: boolean): boolean {
+  // Memory-only app rows cannot enter sidebar undo or durable pin writes.
+  if (isEphemeralConversation(id)) return false;
   const summary = summaries.get(id);
   if (!summary) return false;
   if (summary.pinned === pinned) return true;
@@ -3095,6 +3109,7 @@ export function muteFolder(folderId: string, muted: boolean): boolean {
 export function pinSidebarItems(pins: { item: SidebarItemRef; pinned: boolean }[]): boolean {
   const mutations: { item: SidebarItemRef; pinned: boolean }[] = [];
   for (const pin of pins) {
+    if (pin.item.type === "conversation" && isEphemeralConversation(pin.item.id)) continue;
     const current = getItemPinned(pin.item);
     if (current === undefined || current === pin.pinned) continue;
     mutations.push(pin);
