@@ -13,15 +13,34 @@ export function isWebUrl(target: string): boolean {
   try { return !!new URL(target).hostname; } catch { return false; }
 }
 
-/** Strip prose punctuation, but preserve balanced parentheses in URL paths. */
+/** Strip prose punctuation, but preserve balanced delimiters in URL paths. */
 export function trimUrlPunctuation(raw: string): string {
-  let target = raw.replace(/[.,;:!?]+$/g, "");
-  for (;;) {
-    const close = target.at(-1);
-    const open = close === ")" ? "(" : close === "]" ? "[" : close === "}" ? "{" : null;
-    if (!open || target.split(close!).length <= target.split(open).length) return target;
-    target = target.slice(0, -1).replace(/[.,;:!?]+$/g, "");
+  let end = raw.length;
+  let excess: Record<")" | "]" | "}", number> | undefined;
+  while (end > 0) {
+    const last = raw[end - 1];
+    if (".,;:!?".includes(last)) {
+      end--;
+      continue;
+    }
+    if (last !== ")" && last !== "]" && last !== "}") break;
+    // Count once, only for URLs followed by a closer. Rescanning the
+    // entire path for each trailing bracket can stall a streaming log.
+    if (!excess) {
+      excess = { ")": 0, "]": 0, "}": 0 };
+      for (let i = 0; i < end; i++) {
+        const ch = raw[i];
+        if (ch === ")" || ch === "]" || ch === "}") excess[ch]++;
+        else if (ch === "(") excess[")"]--;
+        else if (ch === "[") excess["]"]--;
+        else if (ch === "{") excess["}"]--;
+      }
+    }
+    if (excess[last] <= 0) break;
+    excess[last]--;
+    end--;
   }
+  return raw.slice(0, end);
 }
 
 export interface InlineLink {

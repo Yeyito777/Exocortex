@@ -73,6 +73,15 @@ describe("link parsing and rendering", () => {
     expect(findOpenableTargetMatches("See https://example.com/a_(b)).")[0].target).toBe("https://example.com/a_(b)");
   });
 
+  test("long log URLs keep internal punctuation and balanced delimiters of each kind", () => {
+    const target = "https://[2001:db8::1]/status/" + ".".repeat(900) + "ok[a](b){c}";
+    const source = target + "].:})?!".repeat(50);
+    expect(inlineLinkAt(source, 0)).toMatchObject({ target, end: target.length });
+    const rendered = markdownWordWrap(source, 120, theme.reset);
+    expect(rendered.links?.flat().every(span => span.target === target)).toBe(true);
+    expect(rendered.links?.flat().reduce((n, span) => n + span.end - span.start, 0)).toBe(target.length);
+  });
+
   test("wrapped labels retain full targets and never wrap hidden URLs", () => {
     const url = "https://example.com/" + "very-long/".repeat(20);
     const rendered = markdownWordWrap(`See [**Working Backwards**: Learning to Place](${url}) next.`, 17, theme.reset);
