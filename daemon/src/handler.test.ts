@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, spyOn, test } from "bun:test";
 import { clearConversationDefaults, configuredConversationDefaults, productConversationDefaults, saveConversationDefaults } from "@exocortex/shared/config";
 import { localMacroEnvironment } from "@exocortex/shared/macro-environment";
 import { readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -75,13 +75,26 @@ const { createHandler, setQueuePumpDelayForTest } = await import("./handler");
 
 /** The queue's readiness poll in the tests that shorten it (120 ms by default). */
 const QUEUE_PUMP_TEST_MS = 20;
-/** Polls until `done` holds, then lets a few more queue pumps run so an extra dispatch would show. */
-async function queueSettles(done: () => boolean): Promise<void> {
-  for (let i = 0; i < 400 && !done(); i++) await Bun.sleep(2);
-  await Bun.sleep(QUEUE_PUMP_TEST_MS * 3);
+function useQueueClock(): void {
+  jest.useFakeTimers({ now: Date.now() });
+  setQueuePumpDelayForTest(QUEUE_PUMP_TEST_MS);
 }
-/** Lets a few queue pumps run, for a check that nothing was dispatched. */
-const queuePumps = () => Bun.sleep(QUEUE_PUMP_TEST_MS * 3);
+function restoreQueueClock(): void {
+  setQueuePumpDelayForTest(null);
+  jest.useRealTimers();
+}
+/** Let each pump dispatch its async jobs and schedule the next readiness poll. */
+async function queuePumps(count = 3): Promise<void> {
+  for (let i = 0; i < count; i++) {
+    jest.advanceTimersByTime(QUEUE_PUMP_TEST_MS);
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+async function queueSettles(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 40 && !done(); i++) await queuePumps(1);
+  expect(done()).toBe(true);
+  await queuePumps(); // An extra dispatch must still show up.
+}
 
 test("status-only ping returns the host's runtime status without sidebar/usage bootstrap", async () => {
   const sent: Array<Record<string, unknown>> = [];
@@ -110,8 +123,12 @@ test("status-only ping returns the host's runtime status without sidebar/usage b
 
 test("token statistics are pushed only to clients that predate get_token_stats", async () => {
   const sent: Array<Record<string, unknown>> = [];
+  const stats = Promise.withResolvers<void>();
   const server = {
-    sendTo: mock((_client: unknown, event: Record<string, unknown>) => { sent.push(event); }),
+    sendTo: mock((_client: unknown, event: Record<string, unknown>) => {
+      sent.push(event);
+      if (event.type === "token_stats") stats.resolve();
+    }),
     broadcast: mock(() => {}),
     sendToSubscribers: mock(() => {}),
     sendToSubscribersExcept: mock(() => {}),
@@ -125,7 +142,7 @@ test("token statistics are pushed only to clients that predate get_token_stats",
   await handle(capable as never, { type: "client_capabilities", capabilities: ["token-stats-on-demand"] });
   await handle(legacy as never, { type: "ping" });
   // Follows once the other instances' files are read.
-  while (!sent.some(event => event.type === "token_stats")) await Bun.sleep(1);
+  await stats.promise;
   expect(sent.filter(event => event.type === "token_stats")).toHaveLength(1);
   sent.length = 0;
   await handle(capable as never, { type: "ping" });
@@ -689,14 +706,19 @@ describe("handler shutdown preparation", () => {
     };
     const requestRestart = mock(() => {});
     const handle = createHandler(server as never, { requestRestart, preparedRestartTimeoutMs: 50 });
+    jest.useFakeTimers({ now: Date.now() });
     try {
       // E.g. `exocortexd restart` run from a turn: preparing aborts that turn,
       // its cgroup kills the script, and systemctl restart never runs.
       await handle({} as never, { type: "prepare_shutdown", reqId: "orphaned", mode: "restart", interruptForReplay: true, timeoutMs: 0 });
+      jest.advanceTimersByTime(49);
       expect(requestRestart).not.toHaveBeenCalled();
-      await new Promise(resolve => setTimeout(resolve, 120));
+      jest.advanceTimersByTime(1);
+      expect(requestRestart).toHaveBeenCalledTimes(1);
+      jest.advanceTimersByTime(70);
       expect(requestRestart).toHaveBeenCalledTimes(1);
     } finally {
+      jest.useRealTimers();
       clearInterruptedStreamIds();
       clearActiveGoalRestartMarker();
     }
@@ -736,12 +758,13 @@ describe("handler shutdown preparation", () => {
       unsubscribe: mock(() => {}),
       hasSubscribers: mock(() => false),
     };
+    const restarted = Promise.withResolvers<void>();
     const handle = createHandler(server as never, {
-      requestRestart: () => { order.push("restart"); },
+      requestRestart: () => { order.push("restart"); restarted.resolve(); },
     });
 
     await handle({} as never, { type: "restart_daemon", reqId: "restart-local" });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await restarted.promise;
 
     expect(getDaemonShutdownMode()).toBe("restart");
     expect(order).toEqual(["send:ack:restart-local", "restart"]);
@@ -1019,8 +1042,8 @@ describe("direct task-management IPC", () => {
 });
 
 describe("handler daemon-owned queue", () => {
-  beforeEach(() => setQueuePumpDelayForTest(QUEUE_PUMP_TEST_MS));
-  afterEach(() => setQueuePumpDelayForTest(null));
+  beforeEach(useQueueClock);
+  afterEach(restoreQueueClock);
   afterEach(cleanupIds);
 
   test("only an explicit OpenAI steer interrupts generation, including on edit", async () => {
@@ -1369,10 +1392,7 @@ describe("handler daemon-owned queue", () => {
     const handle = createHandler(server as never);
     const callsBefore = orchestrateSendMessage.mock.calls.length;
     try {
-      // The clock stands still until the test moves it past the delay: on a
-      // loaded machine a real 250 ms could pass before the idle entry's check.
       const queuedAt = Date.now();
-      setSystemTime(new Date(queuedAt));
       await handle({} as never, {
         type: "queue_message",
         queueId: "delayed-send",
@@ -1399,13 +1419,15 @@ describe("handler daemon-owned queue", () => {
       expect((orchestrateSendMessage.mock.calls.at(-1) as unknown as unknown[])[4]).toBe("idle turn");
       expect(getQueuedMessageById("delayed-send")).not.toBeUndefined();
 
-      setSystemTime(new Date(queuedAt + 250));
+      jest.advanceTimersByTime(queuedAt + 249 - Date.now());
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(orchestrateSendMessage.mock.calls.length).toBe(callsBefore + 1);
+      jest.advanceTimersByTime(1);
       await queueSettles(() => orchestrateSendMessage.mock.calls.length > callsBefore + 1);
       expect(orchestrateSendMessage.mock.calls.length).toBe(callsBefore + 2);
       expect((orchestrateSendMessage.mock.calls.at(-1) as unknown as unknown[])[4]).toBe("delayed turn");
       expect(getQueuedMessageById("delayed-send")).toBeUndefined();
     } finally {
-      setSystemTime();
       removeQueuedMessageById("delayed-send");
       removeQueuedMessageById("idle-after-delayed");
     }
@@ -1460,7 +1482,7 @@ describe("handler daemon-owned queue", () => {
       await handle(client, { type: "queue_message", reqId: "free", convId: free, queueId: "boot-free", text: "free", timing: "message-end", source: "global-idle", waitTarget: { type: "delay", delayMs: 3_600_000, label: "1h" } });
       await handle(client, { type: "list_conversations", reqId: "list" });
       await handle(client, { type: "rename_conversation", reqId: "rename", convId: id, title: "Renamed" });
-      await Bun.sleep(5);
+      await queuePumps();
       expect(getQueuedMessageById("boot-free")).toBeDefined();
       expect(getQueuedMessageById("boot-behind")).toBeUndefined();
       expect(sent.map(event => event.reqId).filter(Boolean)).toEqual(expect.arrayContaining(["free", "list", "rename"]));
@@ -1508,8 +1530,7 @@ describe("handler daemon-owned queue", () => {
         waitTarget: { type: "delay", delayMs: 50, label: "50ms" },
       });
       // Past the 50 ms delay, then several more pumps.
-      await Bun.sleep(60);
-      await queuePumps();
+      await queuePumps(6);
       expect(orchestrateSendMessage.mock.calls.length).toBe(callsBefore);
 
       clearActiveJob(id);
@@ -2850,7 +2871,8 @@ describe("handler subagent completion delivery", () => {
     const result = await runtime.execute({ subagent: "look into the wire protocol", args: { model: "astra" } }, parentId);
     const childId = JSON.parse(result.output).conversation_id ?? JSON.parse(result.output).conversation;
     if (childId) IDS.push(childId);
-    await new Promise(resolve => setTimeout(resolve, 50));
+    // The patch is synchronous. Let the mocked child turn finish before cleanup.
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(server.broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_moved" }));
     const subagents = findTopLevelFolderByName("subagents")!;
     expect(patched).toEqual([{ type: "sidebar_state_patched", folders: [expect.objectContaining({ id: subagents.id })] }]);
@@ -2870,7 +2892,7 @@ describe("handler subagent completion delivery", () => {
     const runtime = getExocortexToolRuntime(server as never)!;
     const sendsTo = (convId: string) => orchestrateSendMessage.mock.calls
       .map(call => call as unknown as unknown[]).filter(call => call[3] === convId);
-    setQueuePumpDelayForTest(QUEUE_PUMP_TEST_MS);
+    useQueueClock();
     try {
       setActiveJob(targetId, new AbortController(), Date.now());
       const queued = JSON.parse((await runtime.execute({ message: { conversation: targetId, text: "while busy" } }, parentId)).output);
@@ -2901,7 +2923,7 @@ describe("handler subagent completion delivery", () => {
       expect(notice).toStartWith(`[notification] Conversation finished without a reply: exo:${targetId}`);
       expect(notice).toContain("Task: while idle");
     } finally {
-      setQueuePumpDelayForTest(null);
+      restoreQueueClock();
       for (const entry of [...getQueuedMessages(targetId), ...getQueuedMessages(parentId)]) removeQueuedMessageById(entry.id);
     }
   });
