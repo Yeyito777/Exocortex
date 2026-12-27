@@ -117,7 +117,16 @@ describe("diagnostics", () => {
   });
 
   test("stops inspecting histories and tool inputs at the daily cap and resumes tomorrow", async () => {
-    const file = (kind: string, day: number) => join(diagnosticsDir(), kind, `${worktreeName() ?? "main"}-2026-03-${day}.jsonl`);
+    // A previous append can still be scanning for expired files. Keep
+    // both daily fixtures in its retention window, whatever the run date.
+    const today = new Date();
+    today.setHours(12, 0, 0, 0);
+    const tomorrow = new Date(today);
+    tomorrow.setDate(today.getDate() + 1);
+    const file = (kind: string, date: Date) => {
+      const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+      return join(diagnosticsDir(), kind, `${worktreeName() ?? "main"}-${day}.jsonl`);
+    };
     const kinds = ["model-requests", "tool-calls"];
     let reads = 0;
     const input = { get command() { reads++; return "true"; } };
@@ -132,24 +141,24 @@ describe("diagnostics", () => {
       });
     };
     try {
-      setSystemTime(new Date(2026, 2, 11, 12));
+      setSystemTime(today);
       for (const kind of kinds) {
         mkdirSync(join(diagnosticsDir(), kind), { recursive: true });
-        writeFileSync(file(kind, 11), "");
-        truncateSync(file(kind, 11), 32 * 1024 * 1024);
+        writeFileSync(file(kind, today), "");
+        truncateSync(file(kind, today), 32 * 1024 * 1024);
       }
       record();
-      await Promise.all(kinds.map(kind => diskSettled(file(kind, 11))));
-      const sizes = kinds.map(kind => statSync(file(kind, 11)).size);
+      await Promise.all(kinds.map(kind => diskSettled(file(kind, today))));
+      const sizes = kinds.map(kind => statSync(file(kind, today)).size);
       reads = 0;
       record();
       expect(reads).toBe(0);
-      setSystemTime(new Date(2026, 2, 12, 12));
+      setSystemTime(tomorrow);
       record();
-      await Promise.all(kinds.map(kind => diskSettled(file(kind, 12))));
+      await Promise.all(kinds.map(kind => diskSettled(file(kind, tomorrow))));
       expect(reads).toBeGreaterThan(0);
-      expect(kinds.map(kind => statSync(file(kind, 11)).size)).toEqual(sizes);
-      for (const kind of kinds) expect(statSync(file(kind, 12)).size).toBeGreaterThan(0);
+      expect(kinds.map(kind => statSync(file(kind, today)).size)).toEqual(sizes);
+      for (const kind of kinds) expect(statSync(file(kind, tomorrow)).size).toBeGreaterThan(0);
     } finally {
       setSystemTime();
     }
