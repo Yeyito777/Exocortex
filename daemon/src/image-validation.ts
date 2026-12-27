@@ -116,3 +116,19 @@ export function isValidImagePayload(mediaType: string, base64: string): boolean 
       return false;
   }
 }
+
+export type ImageValidator = typeof isValidImagePayload;
+
+/** A replay counts valid images before writing the newest ones. Keep the
+ * results only across those two passes of a single request. */
+export function replayImageValidator(): ImageValidator {
+  let checked: Map<string, { mediaType: string; valid: boolean }> | undefined;
+  return (mediaType, base64) => {
+    if (typeof base64 !== "string") return isValidImagePayload(mediaType, base64);
+    const previous = checked?.get(base64);
+    if (previous && previous.mediaType === mediaType) return previous.valid;
+    const valid = isValidImagePayload(mediaType, base64);
+    (checked ??= new Map()).set(base64, { mediaType, valid });
+    return valid;
+  };
+}

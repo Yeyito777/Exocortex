@@ -59,6 +59,22 @@ describe("handoff transcripts", () => {
     expect(text).not.toContain("claude private reasoning");
   });
 
+  test("image replay checks both the media type and the current payload in each request", () => {
+    const photo = { ...image, source: { ...image.source } };
+    const wrongType = { ...photo, source: { ...photo.source, media_type: "image/jpeg" as const } };
+    const history: ApiMessage[] = [{ role: "user", content: [photo, wrongType, photo] }];
+    const types = () => {
+      const [message] = buildOpenAIInput(history);
+      if (message.type !== "message" || message.role !== "user") throw new Error("Missing user image message");
+      return message.content.map(part => part.type);
+    };
+    expect(types()).toEqual(["input_image", "input_text", "input_image"]);
+    expect(renderHandoffParts(history, 1).omittedImages).toBe(1);
+    photo.source.data = "aGVsbG8=";
+    expect(types()).toEqual(["input_text", "input_text", "input_text"]);
+    expect(renderHandoffParts(history).parts.some(part => part.type === "image")).toBe(false);
+  });
+
   test("carry only the newest images", () => {
     const many: ApiMessage[] = Array.from({ length: MAX_HANDOFF_IMAGES + 3 }, (_, i) => ({ role: "user", content: [{ type: "text", text: `image ${i}` }, image] }));
     const { parts, omittedImages } = renderHandoffParts(many);

@@ -13,7 +13,7 @@ import {
 import { OPENAI_RESPONSES_LITE_WS_METADATA_KEY } from "./constants";
 import { buildCodexClientMetadata } from "./identity";
 import type { OpenAIReasoningItem } from "./types";
-import { isValidImagePayload } from "../../image-validation";
+import { replayImageValidator, type ImageValidator } from "../../image-validation";
 import { pairToolCalls } from "../handoff";
 import { openAIToolCallItem } from "./tool-wire";
 import { DAYBREAK_MODEL_ID, DAYBREAK_RETIRED_MODEL, isDaybreakModelId, isDaybreakSolModel, openAIWireModel } from "@exocortex/shared/daybreak";
@@ -100,10 +100,10 @@ function encodeImage(mediaType: string, base64: string): string {
 function buildImageInputPart(
   mediaType: string,
   base64: string,
-  imageLimiter?: ImageReplayLimiter,
+  imageLimiter: ImageReplayLimiter,
 ): { type: "input_image"; image_url: string } | { type: "input_text"; text: string } {
-  if (isValidImagePayload(mediaType, base64)) {
-    if (imageLimiter && !shouldSendNextValidImage(imageLimiter)) {
+  if (imageLimiter.validImage(mediaType, base64)) {
+    if (!shouldSendNextValidImage(imageLimiter)) {
       return { type: "input_text", text: OMITTED_OLDER_IMAGE_TEXT };
     }
     return { type: "input_image", image_url: encodeImage(mediaType, base64) };
@@ -112,19 +112,20 @@ function buildImageInputPart(
 }
 
 interface ImageReplayLimiter {
+  validImage: ImageValidator;
   firstIncludedImageIndex: number;
   seenValidImages: number;
 }
 
-function countValidReplayImages(messages: ApiMessage[]): number {
+function countValidReplayImages(messages: ApiMessage[], validImage: ImageValidator): number {
   let count = 0;
   for (const message of messages) {
     if (message.role !== "user" || typeof message.content === "string") continue;
     for (const block of message.content) {
       if (block.type === "image") {
-        if (isValidImagePayload(block.source.media_type, block.source.data)) count += 1;
+        if (validImage(block.source.media_type, block.source.data)) count += 1;
       } else if (block.type === "tool_result") {
-        count += extractToolResultImages(block.content).length;
+        count += extractToolResultImages(block.content, validImage).length;
       }
     }
   }
@@ -132,8 +133,10 @@ function countValidReplayImages(messages: ApiMessage[]): number {
 }
 
 function createImageReplayLimiter(messages: ApiMessage[]): ImageReplayLimiter {
-  const validImageCount = countValidReplayImages(messages);
+  const validImage = replayImageValidator();
+  const validImageCount = countValidReplayImages(messages, validImage);
   return {
+    validImage,
     firstIncludedImageIndex: Math.max(0, validImageCount - MAX_OPENAI_INPUT_IMAGES),
     seenValidImages: 0,
   };
@@ -155,13 +158,13 @@ function extractToolResultText(content: string | unknown[]): string {
     .join("\n");
 }
 
-function extractToolResultImages(content: string | unknown[]): Array<{ mediaType: string; base64: string }> {
+function extractToolResultImages(content: string | unknown[], validImage: ImageValidator): Array<{ mediaType: string; base64: string }> {
   if (!Array.isArray(content)) return [];
   return content
     .filter((part): part is { type?: string; source?: { type?: string; media_type?: string; data?: string } } => !!part && typeof part === "object")
     .filter((part) => part.type === "image" && part.source?.type === "base64" && !!part.source.media_type && !!part.source.data)
     .map((part) => ({ mediaType: part.source!.media_type!, base64: part.source!.data! }))
-    .filter((image) => isValidImagePayload(image.mediaType, image.base64));
+    .filter((image) => validImage(image.mediaType, image.base64));
 }
 
 export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
@@ -199,7 +202,7 @@ export function buildOpenAIInput(history: ApiMessage[]): OpenAIInputItem[] {
             output,
           });
 
-          const images = extractToolResultImages(result.content)
+          const images = extractToolResultImages(result.content, imageLimiter.validImage)
             .filter(() => shouldSendNextValidImage(imageLimiter));
           if (images.length > 0) {
             input.push({

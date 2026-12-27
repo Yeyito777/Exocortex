@@ -12,7 +12,7 @@
  */
 
 import type { ApiContentBlock, ApiMessage, ProviderId } from "../messages";
-import { isValidImagePayload } from "../image-validation";
+import { replayImageValidator, type ImageValidator } from "../image-validation";
 
 /** A transcript piece: text, or an image where it appeared in the conversation. */
 export type HandoffPart =
@@ -55,33 +55,34 @@ export function hasOtherProviderTurns(messages: ApiMessage[], provider: Provider
   return messages.some(message => message.role === "assistant" && assistantProvider(message) !== provider);
 }
 
-function imageOf(block: unknown): { mediaType: string; data: string } | null {
+function imageOf(block: unknown, validImage: ImageValidator): { mediaType: string; data: string } | null {
   const record = block as { type?: string; source?: { type?: string; media_type?: string; data?: string } } | null;
   if (record?.type !== "image" || record.source?.type !== "base64") return null;
   const mediaType = record.source.media_type ?? "";
   const data = record.source.data ?? "";
-  return mediaType && data && isValidImagePayload(mediaType, data) ? { mediaType, data } : null;
+  return mediaType && data && validImage(mediaType, data) ? { mediaType, data } : null;
 }
 
-function countImages(messages: ApiMessage[]): number {
+function countImages(messages: ApiMessage[], validImage: ImageValidator): number {
   let count = 0;
   for (const message of messages) {
     if (typeof message.content === "string") continue;
     for (const block of message.content) {
-      if (imageOf(block)) count++;
-      else if (block.type === "tool_result" && Array.isArray(block.content)) count += block.content.filter(part => imageOf(part)).length;
+      if (imageOf(block, validImage)) count++;
+      else if (block.type === "tool_result" && Array.isArray(block.content)) count += block.content.filter(part => imageOf(part, validImage)).length;
     }
   }
   return count;
 }
 
 class PartWriter {
+  readonly validImage = replayImageValidator();
   readonly parts: HandoffPart[] = [];
   private skip: number;
   omittedImages = 0;
 
-  constructor(totalImages: number, maxImages: number) {
-    this.skip = Math.max(0, totalImages - maxImages);
+  constructor(messages: ApiMessage[], maxImages: number) {
+    this.skip = Math.max(0, countImages(messages, this.validImage) - maxImages);
   }
 
   text(text: string): void {
@@ -112,7 +113,7 @@ function writeToolResult(writer: PartWriter, block: Extract<ApiContentBlock, { t
   for (const part of block.content) {
     if (!first) writer.text("\n");
     first = false;
-    const image = imageOf(part);
+    const image = imageOf(part, writer.validImage);
     if (image) {
       writer.image(image, "[image omitted]");
       continue;
@@ -140,7 +141,7 @@ function writeBlock(writer: PartWriter, block: ApiContentBlock): boolean {
       writeToolResult(writer, block);
       return true;
     case "image": {
-      const image = imageOf(block);
+      const image = imageOf(block, writer.validImage);
       if (image) writer.image(image, "[image omitted]");
       else writer.text("[image attached]");
       return true;
@@ -154,7 +155,7 @@ function writeBlock(writer: PartWriter, block: ApiContentBlock): boolean {
  * returned by a tool.
  */
 export function renderHandoffParts(messages: ApiMessage[], maxImages = MAX_HANDOFF_IMAGES): { parts: HandoffPart[]; omittedImages: number } {
-  const writer = new PartWriter(countImages(messages), maxImages);
+  const writer = new PartWriter(messages, maxImages);
   let firstMessage = true;
   for (const message of messages) {
     const blocks: ApiContentBlock[] = typeof message.content === "string"
