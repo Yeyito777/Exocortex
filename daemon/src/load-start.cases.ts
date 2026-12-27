@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
 import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -166,6 +166,20 @@ test("a chat whose prompts have no record is short from the second load on", asy
   expect(first.loadDiagnostics).toMatchObject({ loaded: "whole", why: "no field yet" });
   expect(first.leftLoadStart!.start).toEqual(recorded);
   store.saveLoadStart(conv.id, first.leftLoadStart!);
+  // The prompt can include an image. Checking a legacy record, then
+  // loading the tail it identifies, should read its body just once.
+  const parse = spyOn(JSON, "parse");
+  try {
+    const read = store.readRuntimeWindow(conv.id, "local", false, false, true);
+    let step = read.next();
+    while (!step.done) step = read.next();
+    expect(step.value?.result.window?.prefixSequence).toBe(begin);
+    const reads = [begin, ...recorded.instructions].map(index => {
+      const stored = JSON.stringify(conv.messages[index]!.content);
+      return parse.mock.calls.filter(([text]) => text === stored).length;
+    });
+    expect(reads).toEqual([1, 1]);
+  } finally { parse.mockRestore(); }
   const second = await adopted(store, conv.id, true);
   expect(second.loadDiagnostics!.loaded).toBe("short");
   expect(second.window!.prefixSequence).toBe(begin);

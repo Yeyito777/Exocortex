@@ -2051,8 +2051,7 @@ export class SqliteConversationStore implements ConversationRepository {
     if (row.stored_message_count - floor < SHORT_LOAD_MIN_ROWS) return "small chat";
     const newest = this.promptToBeginAt(row, floor);
     if (newest === null) return "no prompt to begin at";
-    const check = (sequence: number, left?: LeftLoadStart) => {
-      const prompt = this.verifiedMessages(row.id, [sequence]).get(sequence)!;
+    const check = (sequence: number, prompt: StoredMessage, left?: LeftLoadStart) => {
       const checkpoint = prompt.contextCheckpoint, found = left?.start ?? checkpoint?.loadStart;
       if (!found || !checkpoint) return "no field yet";
       const start = storedLoadStart(found, sequence);
@@ -2062,11 +2061,13 @@ export class SqliteConversationStore implements ConversationRepository {
       return matchesLoadStart(start, older) ? { prompt, start, older } : "older rows changed";
     };
     try {
-      const recorded = check(newest);
+      const prompt = this.verifiedMessages(row.id, [newest]).get(newest)!;
+      const recorded = check(newest, prompt);
       if (typeof recorded !== "string") return recorded;
       const left = parseLeftLoadStart(this.metadata(LOAD_START_KEY + row.id));
       if (!left || left.start.sequence <= floor || left.start.sequence > newest) return recorded;
-      const fromLeft = check(left.start.sequence, left);
+      const sequence = left.start.sequence;
+      const fromLeft = check(sequence, sequence === newest ? prompt : this.verifiedMessages(row.id, [sequence]).get(sequence)!, left);
       return typeof fromLeft === "string" ? recorded : fromLeft;
     } catch (error) {
       if (error instanceof ConversationIntegrityError) return "older rows unreadable";
@@ -2115,14 +2116,19 @@ export class SqliteConversationStore implements ConversationRepository {
       const prefixHashes = [...hashes];
       const messages: StoredMessage[] = [];
       let count = historyCount;
+      const append = (message: StoredMessage) => {
+        if (isReplayHistoryMessage(message)) { updateCheckpointTailHash(hash, message); count++; }
+        hashes.set(count, hash.copy().digest("hex").slice(0, 24));
+        messages.push(message);
+      };
+      // loadStart already verified the first prompt, including any image
+      // payloads, in this same transaction. Keep the batch boundaries.
+      append(found.prompt);
       for (let start = begin; start < row.stored_message_count; start += 128) {
-        const end = Math.min(start + 128, row.stored_message_count);
-        this.ahead?.messages(id, start, end, row.stored_message_count);
-        for (const message of this.verifiedMessages(id, Array.from({ length: end - start }, (_, index) => start + index)).values()) {
-          if (isReplayHistoryMessage(message)) { updateCheckpointTailHash(hash, message); count++; }
-          hashes.set(count, hash.copy().digest("hex").slice(0, 24));
-          messages.push(message);
-        }
+        const from = start === begin ? begin + 1 : start, end = Math.min(start + 128, row.stored_message_count);
+        this.ahead?.messages(id, from, end, row.stored_message_count);
+        const batch = this.verifiedMessages(id, Array.from({ length: end - from }, (_, index) => from + index));
+        for (const message of batch.values()) append(message);
         yield;
       }
       if (!messages.some(message => message.providerData?.anthropic)) return "no session in the recent part";
@@ -2131,7 +2137,8 @@ export class SqliteConversationStore implements ConversationRepository {
       if (covered && !isValidActiveContextEnvelope(covered.active, count)) throw new ConversationIntegrityError("Checkpoint envelope is invalid");
       // A checkpoint says itself which rows before it still apply.
       const covers = new Set(covered?.summary.instructions), instructions = found.start.instructions.filter((sequence: number) => sequence >= floor);
-      const older = this.verifiedMessages(id, [...covers, ...instructions]);
+      const older = this.verifiedMessages(id, [...covers]);
+      for (const sequence of instructions) older.set(sequence, found.older.get(sequence)!);
       const notices = new Map([...found.older].filter(([sequence]) => sequence >= floor && found.start.notices.includes(sequence)));
       const { archivedTitleContext, userCount, archivedBytes } = this.beforeRecentWindow(id, floor, begin, checkpoint);
       const window = {
