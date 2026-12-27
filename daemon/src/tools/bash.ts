@@ -115,11 +115,20 @@ for (const signal of ["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU", "SI
  * is only a status probe and must never suppress the eventual notification.
  */
 export function intentionalBackgroundTaskStopPidsForTest(command: string): number[] {
+  if (!/kill/i.test(command)) return [];
+  // Only consider literal commands. A quoted example, a comment or a
+  // here-document can contain whole lines of shell without executing them.
+  // Stop at a here-document rather than guessing at its closing delimiter.
+  const literal = command.replace(/(?:^|(?<=[\s;|&()]))#[^\r\n]*|'[^']*'|"[^"\\]*(?:\\[\s\S][^"\\]*)*"|\\[\\'";|&<\n#]/g,
+    token => token.startsWith("#") ? "" : "\0");
   const pids = new Set<number>();
-  const segments = command.split(/(?:\r?\n|;|&&|\|\||\|)/);
+  const segments = literal.split("<<", 1)[0].split(/(?:\r?\n|;|&&|\|\||\|)/);
 
   for (const rawSegment of segments) {
-    const segment = rawSegment.trim().replace(/^[({]\s*/, "");
+    // A redirect's descriptor and destination are not further PIDs.
+    const literalArgs = rawSegment.split(/(?:\s\d+)?[<>]/, 1)[0];
+    if (literalArgs.includes("\0") || literalArgs.includes("$")) continue;
+    const segment = literalArgs.trim().replace(/^[({]\s*/, "");
     const taskkillMatch = segment.match(/^(?:(?:command|sudo(?:\s+-\S+)*)\s+)*(?:[^\s]*[\\/])?taskkill(?:\.exe)?(?:\s+|$)(.*)$/i);
     if (taskkillMatch) {
       const args = taskkillMatch[1].trim().split(/\s+/).filter(Boolean);

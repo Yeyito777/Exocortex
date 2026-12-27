@@ -640,11 +640,17 @@ describe("bash explicit backgrounding", () => {
     }
   });
 
-  test("resuming a task does not suppress its eventual completion", async () => {
+  test.each([
+    "kill -CONT 2147483647",
+    "cat <<'EXAMPLE'\nkill 2147483647\nEXAMPLE",
+    "printf '%s' 'first; kill 2147483647; last'",
+    'echo "example; kill 2147483647; example"',
+    "echo example # stop later; kill 2147483647",
+  ])("a command that leaves the task running preserves its completion: %s", async command => {
     const task = await mockTask("owner");
     const resume = mockRunner();
     try {
-      const pending = executeBashBackgroundable({ command: "kill -CONT 2147483647" }, undefined, undefined, { conversationId: "owner" });
+      const pending = executeBashBackgroundable({ command }, undefined, undefined, { conversationId: "owner" });
       resume.stdout.write('{"type":"close","code":0,"signal":null}\n');
       expect((await pending).isError).toBe(false);
       task.finish();
@@ -988,5 +994,12 @@ describe("bash intentional background-task stop detection", () => {
   test("does not treat status probes or incidental text as stop commands", () => {
     expect(intentionalBackgroundTaskStopPidsForTest("kill -0 1234 && echo running || echo exited")).toEqual([]);
     expect(intentionalBackgroundTaskStopPidsForTest("echo kill 1234")).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("kill 1234 # also 5678")).toEqual([1234]);
+    expect(intentionalBackgroundTaskStopPidsForTest("echo \\'; kill 1234; echo \\'")).toEqual([1234]);
+    expect(intentionalBackgroundTaskStopPidsForTest("echo 'one; kill 1234; two'; kill 5678")).toEqual([5678]);
+    expect(intentionalBackgroundTaskStopPidsForTest('kill -s "CONT" 1234')).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("kill -s $signal 1234")).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("kill 1234 > 5678")).toEqual([1234]);
+    expect(intentionalBackgroundTaskStopPidsForTest('kill 1234 2> "$log"')).toEqual([1234]);
   });
 });
