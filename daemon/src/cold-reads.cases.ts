@@ -350,6 +350,68 @@ test.each(["pressure", "provider error", "stop", "replacement", "assignment", "r
   },
 );
 
+test.each(["transient", "verification", "unstarted", "legacy", "saving", "refused", "still present"])(
+  "queued replay settles the child after an early load failure only if the command still stands (%s)", async mode => {
+    const task = "original";
+    const id = cold(prompt(mode === "unstarted" ? "previous" : task, LONG_AGO));
+    const parent = cold(prompt("parent", LONG_AGO));
+    const pending = beginPendingSubagentNotification({ convId: parent }, id, task, LONG_AGO, 0);
+    convStore.suspendQueuedMessageDelivery(parent);
+    const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const loaderCall = loader.loadConversationOffThread;
+    const load = spyOn(loader, "loadConversationOffThread").mockImplementation(async (...args) => {
+      if (args[0] !== id) return loaderCall(...args);
+      ready.resolve();
+      await release.promise;
+      throw new Error(mode === "transient" ? "Conversation loader queue is full" : "stored message failed verification");
+    });
+    const key = crypto.randomUUID();
+    const saving = Promise.withResolvers<void>(), allowSave = Promise.withResolvers<void>();
+    const stored = persistence.saveQueuedMessages;
+    const save = spyOn(persistence, "saveQueuedMessages");
+    const gated = mode === "saving" || mode === "refused";
+    const withdrawn = mode !== "still present" && mode !== "refused";
+    setQueuePumpDelayForTest(1);
+    try {
+      await convStore.pushGlobalIdleQueuedMessage(id, "/replay", undefined, {
+        id: key, waitTarget: { type: "conversation", convId: id, label: "child" }, command: { name: "/replay" },
+      });
+      await ready.promise;
+      if (gated) save.mockImplementationOnce(async entries => {
+        saving.resolve();
+        await allowSave.promise;
+        if (mode === "refused") throw new Error("queue save refused");
+        await stored(entries);
+      });
+      const pull = mode === "still present" ? undefined : handle(client, {
+        type: "unqueue_message", queueId: key, ...(mode !== "legacy" ? { requirePresent: true } : {}), reqId: "pull",
+      }).catch((error: Error) => error);
+      if (gated) await saving.promise;
+      else await pull;
+      release.resolve();
+      await until(() => !convStore.isStreaming(id));
+      if (gated) {
+        expect(listPendingSubagentNotifications({ childConvId: id })[0]?.state).toBe("running");
+        allowSave.resolve();
+        if (mode === "refused") expect(await pull).toBeInstanceOf(Error);
+        else await pull;
+      }
+      if (withdrawn) expect(events.find(e => e.reqId === "pull")?.type).toBe("ack");
+      await until(() => !convStore.getQueuedMessageById(key));
+      expect(listPendingSubagentNotifications({ childConvId: id })).toMatchObject([
+        { id: pending.id, state: withdrawn ? "running" : "ready" },
+      ]);
+    } finally {
+      release.resolve();
+      allowSave.resolve();
+      load.mockRestore();
+      save.mockRestore();
+      convStore.resumeQueuedMessageDelivery(parent);
+      setQueuePumpDelayForTest(null);
+    }
+  },
+);
+
 test("taking back an entry while its reconnect retry is still being looked up", async () => {
   const id = cold(prompt("before", LONG_AGO - 1));
   const retry = Promise.withResolvers<void>();

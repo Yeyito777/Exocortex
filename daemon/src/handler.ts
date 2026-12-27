@@ -2087,6 +2087,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
                 queueEntryId: entry.id,
               },
             );
+        // A cold read can fail before orchestration checks for a pullback.
+        // After consumption the command is also gone, but the failure is real.
+        if (outcome.queueRefused) {
+          let edit;
+          while ((edit = convStore.queuedMessageEdit(entry.id))) await edit.catch(() => {});
+          if (!convStore.getQueuedMessageById(entry.id)) return { ...outcome, queueWithdrawn: true };
+        }
         const retrying = !outcome.ok && isRetryableRefusal(outcome) && convStore.getQueuedMessageById(entry.id);
         if (!retrying) finishReplay(entry.convId, pending, outcome);
         return outcome;
@@ -2152,7 +2159,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // Preflight failures happen before orchestration accepts/removes
       // the queue entry. Drop it with an explicit shared notice rather than
       // retrying forever and blocking FIFO progress.
-      if (!outcome.ok && convStore.getQueuedMessageById(entry.id)) {
+      if (!outcome.ok && !outcome.queueWithdrawn && convStore.getQueuedMessageById(entry.id)) {
         const error = outcome.error ?? "unknown error";
         if (isRetryableRefusal(outcome)) {
           // A cold read or an account change can recover. Keep the

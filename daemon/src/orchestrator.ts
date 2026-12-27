@@ -239,6 +239,8 @@ export interface AssistantTurnOutcome {
   shutdownRefused?: boolean;
   /** This attempt failed before accepting input. A queue or wake can retry it. */
   retryableAdmission?: true;
+  /** This attempt failed before it consumed the queued command or message. */
+  queueRefused?: true;
   /** A queued turn was withdrawn before it could accept its input. */
   queueWithdrawn?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
@@ -600,9 +602,20 @@ async function orchestrateAdmittedAssistantTurn(
 ): Promise<AssistantTurnOutcome> {
   using position = options.queueEntryId ? convStore.holdQueuedPosition(options.queueEntryId) : null;
   const acceptedHandoffToken = options.streamChainHandoff === true ? convStore.getStreamHandoffToken(convId) : undefined;
+  let queuePreflight = !!options.queueEntryId;
+  const buildErrorOutcome = (message: string): AssistantTurnOutcome => ({
+    ok: false,
+    blocks: [],
+    tokens: 0,
+    durationMs: Date.now() - startedAt,
+    endedAt: Date.now(),
+    error: message,
+    ...(queuePreflight ? { queueRefused: true } : {}),
+  });
+
   const refuse = (message: string): AssistantTurnOutcome => {
     if (client) server.sendTo(client, { type: "error", reqId, convId, message });
-    return { ok: false, blocks: [], tokens: 0, durationMs: Date.now() - startedAt, endedAt: Date.now(), error: message };
+    return buildErrorOutcome(message);
   };
   const handoffLost = () => !acceptedHandoffToken || convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken
     || recoveryCurrent?.() === false;
@@ -699,15 +712,6 @@ async function orchestrateAdmittedAssistantTurn(
   let interruptedSleep: DeferredChronoSleep | null = null;
 
   // ── Preflight/error helpers ───────────────────────────────────────
-
-  const buildErrorOutcome = (message: string): AssistantTurnOutcome => ({
-    ok: false,
-    blocks: [],
-    tokens: 0,
-    durationMs: Date.now() - startedAt,
-    endedAt: Date.now(),
-    error: message,
-  });
 
   const reportSendError = (message: string): AssistantTurnOutcome => {
     log("error", `orchestrator: send failed for ${convId}: ${message}`);
@@ -1033,7 +1037,10 @@ async function orchestrateAdmittedAssistantTurn(
   // compaction. A daemon crash before the first streamed block cannot lose it.
   // The transcript now durably records this queue identity. Removing the queue
   // only after that flush closes the message-loss window on daemon crashes.
-  if (options.queueEntryId) convStore.removeDeliveredMessages([options.queueEntryId], acceptedUserMessage !== null);
+  if (options.queueEntryId) {
+    convStore.removeDeliveredMessages([options.queueEntryId], acceptedUserMessage !== null);
+    queuePreflight = false;
+  }
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
 
   if (blockedByKey && acceptedUserMessage) {
