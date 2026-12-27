@@ -132,6 +132,49 @@ describe("history text objects across display wraps", () => {
     expect(select(state, "viw")).toBe(word);
   });
 
+  for (const glyph of ["🏳️‍🌈", "❤️", "🇵🇦", "e\u0301", "é", "שׁ", "東"]) {
+    test("word navigation and selection keep " + glyph + " whole", () => {
+      const text = glyph + " next";
+      for (const [key, needle] of [["w", glyph], ["b", "next"]] as const) {
+        const state = atText(text, needle, 60);
+        expect(select(state, "v" + key)).toBe(glyph + " n");
+        const line = stripAnsi(state.historyLines[state.historyCursor.row]);
+        expect(state.historyCursor.col).toBe(line.indexOf(key === "w" ? "next" : glyph));
+      }
+      for (const key of ["e", "E"]) expect(select(atText(text, glyph, 60), "v" + key)).toBe(text);
+      expect(select(atText(text, glyph, 60), "viw")).toBe(glyph);
+    });
+  }
+
+  test("an end motion onto a new history line lands on the first code unit of the final cluster", () => {
+    for (const key of ["e", "E"]) {
+      const state = atText("lead\n東京🇵🇦 next", "d", 60);
+      expect(select(state, "v" + key)).toBe(key === "e" ? "d\n東京" : "d\n東京🇵🇦");
+      const line = stripAnsi(state.historyLines[state.historyCursor.row]);
+      expect(state.historyCursor.col).toBe(line.indexOf(key === "e" ? "京" : "🇵🇦"));
+    }
+  });
+
+  test("indentation never eats the base of a marked space", () => {
+    expect(contentBounds("   \u0301  ")).toEqual({ start: 2, end: 2 });
+    expect(contentBounds("   \u0301x ")).toEqual({ start: 2, end: 4 });
+  });
+
+  test("backward selection yanks the complete emoji run before a word", () => {
+    const copies: string[] = [];
+    setTextClipboardSystemForTest({
+      platform: "darwin", env: {}, commandExists: () => true,
+      copy: (_command, text) => { copies.push(text); return Promise.resolve(0); },
+    });
+    try {
+      const state = atText("🇵🇦🏳️‍🌈 next", "next", 60);
+      for (const char of "vby") handleFocusedKey({ type: "char", char }, state);
+      expect(copies).toEqual(["🇵🇦🏳️‍🌈 n"]);
+    } finally {
+      setTextClipboardSystemForTest(null);
+    }
+  });
+
   test("viW resolves a hard-wrapped URL", () => {
     const state = atText(url, "https");
     expect(select(state, "viW")).toBe(url);

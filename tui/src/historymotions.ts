@@ -9,6 +9,7 @@
 
 import { isWordChar, isSpace } from "./chars";
 import { graphemeStartAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
+import { wordRunEnd, wordRunStart } from "./wordboundaries";
 
 export interface HistoryCursor {
   row: number;
@@ -45,7 +46,8 @@ export function contentBounds(plain: string): { start: number; end: number } {
     const pos = Math.max(0, plain.length);
     return { start: pos, end: pos };
   }
-  return { start, end: previousGraphemeStart(plain, endExclusive) };
+  // A mark just after the padding may belong to its final space.
+  return { start: graphemeStartAtOrAfter(plain, start), end: previousGraphemeStart(plain, endExclusive) };
 }
 
 /** Clamp a column to the content bounds of a line. */
@@ -141,149 +143,76 @@ export function bufferEnd(lines: string[]): HistoryCursor {
 
 // ── Word motions ──────────────────────────────────────────────────
 
-export function wordForward(cursor: HistoryCursor, lines: string[]): HistoryCursor {
+export function wordForward(cursor: HistoryCursor, lines: string[], big = false): HistoryCursor {
   const plain = stripAnsi(lines[cursor.row]);
   const { end } = contentBounds(plain);
   let pos = cursor.col;
-
-  if (pos <= end) {
-    if (isWordChar(plain[pos])) {
-      while (pos <= end && isWordChar(plain[pos])) pos++;
-    } else if (!isSpace(plain[pos])) {
-      while (pos <= end && !isWordChar(plain[pos]) && !isSpace(plain[pos])) pos++;
-    }
-    while (pos <= end && isSpace(plain[pos])) pos++;
+  if (pos < plain.length && pos <= end) {
+    if (!isSpace(plain[pos])) pos = wordRunEnd(plain, pos, big);
+    while (pos <= end && isSpace(plain[pos])) pos = nextGraphemeEnd(plain, pos);
+    if (pos <= end) return { row: cursor.row, col: pos };
   }
-
-  if (pos > end) {
-    for (let r = cursor.row + 1; r < lines.length; r++) {
-      const nb = contentBounds(stripAnsi(lines[r]));
-      if (nb.end >= nb.start) return { row: r, col: nb.start };
-    }
-    return { row: cursor.row, col: end };
-  }
-
-  return { row: cursor.row, col: pos };
-}
-
-export function wordBackward(cursor: HistoryCursor, lines: string[]): HistoryCursor {
-  const plain = stripAnsi(lines[cursor.row]);
-  const { start } = contentBounds(plain);
-  let pos = cursor.col;
-
-  if (pos > start) {
-    pos--;
-    while (pos > start && isSpace(plain[pos])) pos--;
-    if (isWordChar(plain[pos])) {
-      while (pos > start && isWordChar(plain[pos - 1])) pos--;
-    } else if (!isSpace(plain[pos])) {
-      while (pos > start && !isWordChar(plain[pos - 1]) && !isSpace(plain[pos - 1])) pos--;
-    }
-    return { row: cursor.row, col: pos };
-  }
-
-  for (let r = cursor.row - 1; r >= 0; r--) {
-    const pb = contentBounds(stripAnsi(lines[r]));
-    if (pb.end >= pb.start) return { row: r, col: pb.end };
-  }
-  return cursor;
-}
-
-export function wordEnd(cursor: HistoryCursor, lines: string[]): HistoryCursor {
-  const plain = stripAnsi(lines[cursor.row]);
-  const { end } = contentBounds(plain);
-  let pos = cursor.col;
-
-  if (pos < end) {
-    pos++;
-    while (pos <= end && isSpace(plain[pos])) pos++;
-    if (pos <= end) {
-      if (isWordChar(plain[pos])) {
-        while (pos < end && isWordChar(plain[pos + 1])) pos++;
-      } else {
-        while (pos < end && !isWordChar(plain[pos + 1]) && !isSpace(plain[pos + 1])) pos++;
-      }
-      return { row: cursor.row, col: pos };
-    }
-  }
-
-  for (let r = cursor.row + 1; r < lines.length; r++) {
-    const next = stripAnsi(lines[r]);
-    const nb = contentBounds(next);
-    if (nb.end >= nb.start) {
-      let c = nb.start;
-      if (isWordChar(next[c])) {
-        while (c < nb.end && isWordChar(next[c + 1])) c++;
-      } else {
-        while (c < nb.end && !isWordChar(next[c + 1]) && !isSpace(next[c + 1])) c++;
-      }
-      return { row: r, col: c };
-    }
+  if (cursor.row + 1 < lines.length) {
+    const row = cursor.row + 1;
+    return { row, col: contentBounds(stripAnsi(lines[row])).start };
   }
   return { row: cursor.row, col: end };
 }
 
-// ── WORD motions ──────────────────────────────────────────────────
+export function wordBackward(cursor: HistoryCursor, lines: string[], big = false): HistoryCursor {
+  const plain = stripAnsi(lines[cursor.row]);
+  const { start } = contentBounds(plain);
+  if (cursor.col > start) {
+    let pos = previousGraphemeStart(plain, cursor.col);
+    while (pos > start && isSpace(plain[pos])) pos = previousGraphemeStart(plain, pos);
+    return { row: cursor.row, col: Math.max(start, wordRunStart(plain, pos, big)) };
+  }
+  if (cursor.row === 0) return cursor;
+  const row = cursor.row - 1;
+  return { row, col: contentBounds(stripAnsi(lines[row])).end };
+}
 
-export function wordForwardBig(cursor: HistoryCursor, lines: string[]): HistoryCursor {
+/** Inclusive history cursors point to the beginning of the last cluster, even
+ * when the word ends before the row's final visible character. */
+function lastInWord(plain: string, pos: number, end: number, big: boolean): number {
+  if (pos >= end) return end;
+  // A leading tab on the next row takes adjacent punctuation with e,
+  // or any non-blank run with E. Spaces are already outside the bounds.
+  if (isSpace(plain[pos])) {
+    const next = nextGraphemeEnd(plain, pos);
+    if (next > end || isSpace(plain[next]) || (!big && isWordChar(String.fromCodePoint(plain.codePointAt(next)!)))) return pos;
+    pos = next;
+  }
+  return previousGraphemeStart(plain, wordRunEnd(plain, pos, big));
+}
+
+export function wordEnd(cursor: HistoryCursor, lines: string[], big = false): HistoryCursor {
   const plain = stripAnsi(lines[cursor.row]);
   const { end } = contentBounds(plain);
-  let pos = cursor.col;
-
-  while (pos <= end && !isSpace(plain[pos])) pos++;
-  while (pos <= end && isSpace(plain[pos])) pos++;
-
-  if (pos > end) {
-    for (let r = cursor.row + 1; r < lines.length; r++) {
-      const nb = contentBounds(stripAnsi(lines[r]));
-      if (nb.end >= nb.start) return { row: r, col: nb.start };
-    }
-    return { row: cursor.row, col: end };
+  if (cursor.col < end) {
+    let pos = nextGraphemeEnd(plain, cursor.col);
+    while (pos <= end && isSpace(plain[pos])) pos = nextGraphemeEnd(plain, pos);
+    if (pos <= end) return { row: cursor.row, col: lastInWord(plain, pos, end, big) };
   }
-  return { row: cursor.row, col: pos };
+  if (cursor.row + 1 < lines.length) {
+    const row = cursor.row + 1;
+    const next = stripAnsi(lines[row]);
+    const bounds = contentBounds(next);
+    return { row, col: lastInWord(next, bounds.start, bounds.end, big) };
+  }
+  return { row: cursor.row, col: end };
+}
+
+export function wordForwardBig(cursor: HistoryCursor, lines: string[]): HistoryCursor {
+  return wordForward(cursor, lines, true);
 }
 
 export function wordBackwardBig(cursor: HistoryCursor, lines: string[]): HistoryCursor {
-  const plain = stripAnsi(lines[cursor.row]);
-  const { start } = contentBounds(plain);
-  let pos = cursor.col;
-
-  if (pos > start) {
-    pos--;
-    while (pos > start && isSpace(plain[pos])) pos--;
-    while (pos > start && !isSpace(plain[pos - 1])) pos--;
-    return { row: cursor.row, col: pos };
-  }
-
-  for (let r = cursor.row - 1; r >= 0; r--) {
-    const pb = contentBounds(stripAnsi(lines[r]));
-    if (pb.end >= pb.start) return { row: r, col: pb.end };
-  }
-  return cursor;
+  return wordBackward(cursor, lines, true);
 }
 
 export function wordEndBig(cursor: HistoryCursor, lines: string[]): HistoryCursor {
-  const plain = stripAnsi(lines[cursor.row]);
-  const { end } = contentBounds(plain);
-  let pos = cursor.col;
-
-  if (pos < end) {
-    pos++;
-    while (pos <= end && isSpace(plain[pos])) pos++;
-    while (pos < end && !isSpace(plain[pos + 1])) pos++;
-    if (pos <= end) return { row: cursor.row, col: pos };
-  }
-
-  for (let r = cursor.row + 1; r < lines.length; r++) {
-    const next = stripAnsi(lines[r]);
-    const nb = contentBounds(next);
-    if (nb.end >= nb.start) {
-      let c = nb.start;
-      while (c < nb.end && !isSpace(next[c + 1])) c++;
-      return { row: r, col: c };
-    }
-  }
-  return { row: cursor.row, col: end };
+  return wordEnd(cursor, lines, true);
 }
 
 // ── Find motions (f/F) ─────────────────────────────────────────────
