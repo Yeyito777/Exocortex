@@ -439,7 +439,8 @@ describe("remote conversation open frames", () => {
     state.historyLoadingRequestId = "automatic";
     open.receive({
       type: "conversation_history_loaded", convId: CONV, reqId: "automatic", requestSource: "viewport",
-      entries: [...shortTurns(30, "restored"), { type: "ai", blocks: [], metadata: null }],
+      entries: [...shortTurns(30, "restored"), { type: "ai", metadata: null,
+        blocks: [{ type: "thinking", text: "", elided: { entry: 860, block: 0, end: 240 } }] }],
       historyStartIndex: 800, historyEndIndex: 860, historyEndBlockIndex: 240, historyStartUserIndex: 400,
       historyTotalEntries: 861, hasOlderHistory: true,
     });

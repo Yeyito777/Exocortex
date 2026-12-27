@@ -1074,6 +1074,54 @@ describe("paged conversation history events", () => {
     expect([state.historyStartIndex, state.historyStartBlockIndex, state.historyStartUserIndex]).toEqual([2, 0, 1]);
   });
 
+  test.each(["user", "missing", "short", "different time", "different turn", "wrong range", "folded", "local notice", "switched"])(
+    "a split history page at a reused cursor checks the actual head (%s)", mode => {
+      const state = createInitialState();
+      state.convId = "split";
+      const metadata = { startedAt: 5, endedAt: 10, tokens: 4, model: "gpt-5.6-sol" as const, streamTurnId: "old" };
+      const tail = { role: "assistant" as const, metadata, blocks: [{ type: "text" as const, text: "original tail" }] };
+      const notice = { role: "system" as const, text: "local", metadata: null, localOnly: true as const };
+      state.messages = mode === "local notice" ? [notice, tail] : [tail];
+      if (mode === "switched") noteConversationOpenRequest(state, "another", "newer");
+      state.historyStartIndex = 3;
+      state.historyStartBlockIndex = 6;
+      state.historyStartUserIndex = 2;
+      state.historyHasOlder = state.historyLoadingOlder = true;
+      state.historyLoadingRequestId = "before";
+      const reload = mock((_id: string) => "fresh");
+      const actions = { ...daemon, loadConversation: reload };
+      const page: Extract<Event, { type: "conversation_history_loaded" }> = {
+        type: "conversation_history_loaded", convId: "split", reqId: "before",
+        historyStartIndex: 3, historyStartBlockIndex: 4, historyStartUserIndex: 2,
+        historyEndIndex: 3, historyEndBlockIndex: 6, historyTotalEntries: 5, hasOlderHistory: true,
+        entries: mode === "missing" || mode === "switched" ? [] : mode === "user" ? [{ type: "user", text: "replacement" }] : [{
+          type: "ai",
+          metadata: mode === "different time" ? { ...metadata, startedAt: 8 }
+            : mode === "different turn" ? { ...metadata, streamTurnId: "new" } : metadata,
+          blocks: mode === "short" ? [{ type: "text", text: "single" }]
+            : [{ type: "thinking", text: "", elided: { entry: 3, block: mode === "wrong range" ? 3 : 4, end: 6 } }],
+        }],
+      };
+      handleEvent(page, state, actions);
+      expect(state.historyLoadingOlder).toBe(false);
+      expect(state.historyLoadingRequestId).toBeNull();
+      if (mode === "switched") {
+        expect(state.conversationOpenRequest).toEqual({ convId: "another", reqId: "newer" });
+        expect(reload).not.toHaveBeenCalled();
+      } else if (mode === "folded" || mode === "local notice") {
+        expect(state.historyStartBlockIndex).toBe(4);
+        expect(state.messages.at(-1)).toMatchObject({ role: "assistant", blocks: [{ type: "thinking" }, ...tail.blocks] });
+        if (mode === "local notice") expect(state.messages[0]).toBe(notice);
+        expect(reload).not.toHaveBeenCalled();
+      } else {
+        expect(state.messages).toEqual([tail]);
+        expect(state.historyStartBlockIndex).toBe(6);
+        expect(state.conversationOpenRequest).toEqual({ convId: "split", reqId: "fresh" });
+        handleEvent(page, state, actions);
+        expect(reload).toHaveBeenCalledTimes(1);
+      }
+    });
+
   test("subtracts persisted rounds from live blocks when the window starts inside the active entry", () => {
     const call = (id: string) => ({ type: "tool_call" as const, toolCallId: id, toolName: "Bash", input: {}, summary: "" });
     const result = (id: string) => ({ type: "tool_result" as const, toolCallId: id, toolName: "Bash", output: "", isError: false });

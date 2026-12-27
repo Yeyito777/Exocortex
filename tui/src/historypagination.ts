@@ -1,7 +1,7 @@
 import { inlineImagesActive, inlineImageCellSize } from "./inlineimages";
 import { getViewStart } from "./viewportscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
-import type { DisplayEntry, HistoryViewport } from "./protocol";
+import type { ConversationHistoryLoadedEvent, DisplayEntry, HistoryViewport } from "./protocol";
 import type { AIMessage, Block, Message } from "./messages";
 import { chatViewActive, type RenderState } from "./state";
 
@@ -256,15 +256,34 @@ export function retainedAssistantPrefix(
   return at < cut ? null : { ...loaded, blocks };
 }
 
+/** beforeBlockIndex is echoed even if a peer replaced or shortened
+ * the entry. Check that the returned blocks actually reach the tail. */
+export function splitPageFits(page: ConversationHistoryLoadedEvent, tail: Message | undefined): boolean {
+  const head = page.entries.at(-1);
+  if (tail?.role !== "assistant" || head?.type !== "ai" || !head.blocks.length
+      || page.historyStartIndex + page.entries.length - 1 !== page.historyEndIndex) return false;
+  if (head.metadata && tail.metadata) {
+    if (head.metadata.startedAt !== tail.metadata.startedAt) return false;
+    if (head.metadata.streamTurnId && tail.metadata.streamTurnId && head.metadata.streamTurnId !== tail.metadata.streamTurnId) return false;
+  }
+  let at = page.historyStartIndex === page.historyEndIndex ? page.historyStartBlockIndex ?? 0 : 0;
+  for (const block of head.blocks) {
+    const ref = block.type === "thinking" || block.type === "tool_call" ? block.elided : undefined;
+    if (ref && (ref.entry !== page.historyEndIndex || ref.block !== at || (ref.end !== undefined && ref.end <= at))) return false;
+    at = ref?.end ?? at + 1;
+  }
+  return at === page.historyEndBlockIndex;
+}
+
 /**
  * A history window may begin inside a long AI entry. When the leading blocks of
  * that entry arrive (as the last message of `older`), join them onto the loaded
  * tail (the first message of `newer`) so every display entry stays one message.
  */
-export function joinSplitAssistantEntry(older: Message[], newer: Message[]): void {
+export function joinSplitAssistantEntry(older: Message[], newer: Message[], tailIndex = 0): void {
   const head = older.at(-1);
-  const tail = newer[0];
+  const tail = newer[tailIndex];
   if (head?.role !== "assistant" || tail?.role !== "assistant") return;
   older.pop();
-  newer[0] = { ...tail, blocks: [...head.blocks, ...tail.blocks] };
+  newer[tailIndex] = { ...tail, blocks: [...head.blocks, ...tail.blocks] };
 }

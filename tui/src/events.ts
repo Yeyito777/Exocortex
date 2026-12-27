@@ -424,7 +424,7 @@ export function handleEvent(
       break;
 
     case "conversation_history_loaded":
-      handleConversationHistoryLoaded(event, state);
+      handleConversationHistoryLoaded(event, state, daemon);
       break;
 
     case "stream_retry":

@@ -27,12 +27,13 @@ import { theme } from "../theme";
 import { preserveViewportAcrossHistoryPrepend } from "../chatscroll";
 import { markRelayout } from "../smoothscroll";
 import { resumeHistoryNavigation } from "../historycursor";
-import { joinSplitAssistantEntry } from "../historypagination";
+import { joinSplitAssistantEntry, openingHistoryTurns, openingViewport, splitPageFits } from "../historypagination";
 import {
   clearPendingAI,
   clearStreamingTailMessages,
   clearToolOutputRequests,
   isActiveConversationLoading,
+  noteConversationOpenRequest,
   noConversationOpen,
   resetNewConversationDefaults,
   resetHistoryPagination,
@@ -56,7 +57,7 @@ import {
   mergeSnapshotBlocksPreservingLocalDetails,
   subtractLoadedAssistantPrefix,
 } from "./streaming-snapshot";
-import { restoreFailedSends, restoreUnconfirmedSends } from "../sendecho";
+import { isClientOnlyHistoryRow, restoreFailedSends, restoreUnconfirmedSends } from "../sendecho";
 import type { DaemonActions } from "./types";
 import {
   beginConversationScrollRestore,
@@ -531,14 +532,18 @@ export function handleConversationLoaded(
 export function handleConversationHistoryLoaded(
   event: Extract<Event, { type: "conversation_history_loaded" }>,
   state: RenderState,
+  daemon?: DaemonActions,
 ): void {
   if (event.convId !== state.convId) return;
   if (!event.reqId || event.reqId !== state.historyLoadingRequestId) return;
 
   // A canonical history refresh may have replaced the window while this page
-  // was in flight. Absolute cursors make that stale response safe to discard.
-  if (event.historyEndIndex !== state.historyStartIndex
-      || (event.historyEndBlockIndex ?? 0) !== state.historyStartBlockIndex) {
+  // was in flight. Even at the same cursor, check both parts of a split.
+  const stale = event.historyEndIndex !== state.historyStartIndex
+    || (event.historyEndBlockIndex ?? 0) !== state.historyStartBlockIndex;
+  const split = (event.historyEndBlockIndex ?? 0) > 0;
+  const tail = split ? state.messages.findIndex(row => row.role !== "system_instructions" && !isClientOnlyHistoryRow(state, row)) : -1;
+  if (stale || (split && !splitPageFits(event, state.messages[tail]))) {
     state.pendingHistoryNavigation = null;
     state.historyLoadingOlder = false;
     state.historyLoadingStartedAt = null;
@@ -546,6 +551,18 @@ export function handleConversationHistoryLoaded(
     // The expected opening page was superseded by another canonical history
     // window. Do not keep presentation blocked on a request we just discarded.
     completeInitialConversationBackfill(state, event.convId);
+    if (!stale) {
+      // Do not keep asking for the same invalid page while awaiting a fresh window.
+      state.historyHasOlder = false;
+      const wanted = state.conversationOpenRequest;
+      // If this was a cached page, let the real open replace the copy.
+      if (state.provisionalOpen?.convId === event.convId && !state.provisionalOpen.confirmed) {
+        state.provisionalOpen = null;
+      } else if (daemon?.loadConversation && (!wanted || wanted.convId === event.convId)) {
+        const request = daemon.loadConversation(event.convId, openingHistoryTurns(state.rows), openingViewport(state));
+        noteConversationOpenRequest(state, event.convId, request);
+      }
+    }
     return;
   }
 
@@ -559,7 +576,7 @@ export function handleConversationHistoryLoaded(
     const olderMessages = state.messages;
     const newerMessages = currentMessages.slice(pinnedCount);
     // A page ending inside the oldest loaded AI entry carries its leading blocks.
-    if ((event.historyEndBlockIndex ?? 0) > 0) joinSplitAssistantEntry(olderMessages, newerMessages);
+    if (split) joinSplitAssistantEntry(olderMessages, newerMessages, tail - pinnedCount);
     state.messages = [
       ...currentMessages.slice(0, pinnedCount),
       ...olderMessages,

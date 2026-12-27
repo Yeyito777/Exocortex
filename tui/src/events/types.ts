@@ -4,6 +4,8 @@ import type { UserMacro } from "@exocortex/shared/user-macros";
 // Minimal interface so event handling doesn't depend on DaemonClient.
 export interface DaemonActions {
   subscribe(convId: string): void;
+  /** Refresh the open conversation if a peer replaced an entry split across pages. */
+  loadConversation?(convId: string, turns: number, viewport: import("../protocol").HistoryViewport): string;
   unsubscribe(convId: string): void;
   hasUnresolvedCreation?(convId: string): boolean;
   hasUnresolvedSend?(convId: string, startedAt: number): boolean;
