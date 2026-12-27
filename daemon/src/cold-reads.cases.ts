@@ -218,7 +218,7 @@ test("commands that ended while the daemon was away are reported once, and their
   };
   const paths = [record(1, id), record(2, id), record(3, other), record(4, id)];
   const completions: string[] = [];
-  const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete: (_id, task) => completions.push(task.taskId) }, { directory });
+  const recovery = new BackgroundTaskRecovery({ onConversationChanged() {}, onComplete: (_id, task) => { completions.push(task.taskId); } }, { directory });
   recovery.enableCompletionDelivery();
   expect(paths.every(path => existsSync(path))).toBe(true);
   recovery.scan(); // a look at them meanwhile changes nothing

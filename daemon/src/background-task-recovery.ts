@@ -25,7 +25,7 @@ import type { BackgroundTaskCompletion } from "./tools/types";
 
 export interface BackgroundTaskRecoveryCallbacks {
   onConversationChanged(convId: string): void;
-  onComplete(convId: string, completion: BackgroundTaskCompletion): void;
+  onComplete(convId: string, completion: BackgroundTaskCompletion): void | Promise<boolean>;
 }
 
 export interface BackgroundTaskRecoveryOptions {
@@ -96,8 +96,9 @@ export class BackgroundTaskRecovery {
       if (await convStore.askOffThread("hasMessageMetadata", convId, {
         "automation.kind": "background_task_completion", "automation.sourceId": taskId,
       }, { since })) return true;
-      return convStore.getQueuedMessages(convId).some(message => (
-        message.automation?.kind === "background_task_completion"
+      // getQueuedMessages also exposes arrivals before their write has committed.
+      return convStore.listQueuedMessages().some(message => (
+        message.convId === convId && message.automation?.kind === "background_task_completion"
         && message.automation.sourceId === taskId
       ));
     });
@@ -291,7 +292,7 @@ export class BackgroundTaskRecovery {
     const delivered = await this.hasDeliveredCompletion(convId, record.taskId, record.startedAt);
     if (!this.deliveryEnabled) return;
     if (!delivered && this.hasConversation(convId) && !isBackgroundTaskNotificationSuppressed(recordPath)) {
-      this.callbacks.onComplete(convId, completion);
+      if (await this.callbacks.onComplete(convId, completion) === false) return;
       log("info", `background-task-recovery: delivered completion for ${record.taskId} to ${convId}`);
     }
     removeBackgroundTaskRecord(recordPath);

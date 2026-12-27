@@ -171,7 +171,7 @@ export interface DaemonCommandHandler {
   /** Once the chat list is loaded: read every scratchpad (clients hear of each as it is found) and follow them. */
   startScratchpads(): Promise<void>;
   stop(): Promise<void>;
-  backgroundTaskComplete(convId: string, completion: BackgroundTaskCompletion): void;
+  backgroundTaskComplete(convId: string, completion: BackgroundTaskCompletion): Promise<boolean>;
   /** /proxy links of this daemon; main.ts starts and stops them. */
   providerProxies: ProviderProxyManager;
   /** Release what `holdQueueDeliveryUntilReady` held. */
@@ -376,14 +376,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   let openAIUsageResetInFlight = false;
   let exocortexRuntime: ExocortexToolRuntime | undefined;
   let btwManager: BtwSessionManager;
-  const pendingBackgroundNotifications = new Map<string, { convId: string; completion: BackgroundTaskCompletion }>();
-  /** Tasks whose end was queued for their conversations, by both. A task an earlier daemon left comes here only if that daemon queued nothing (background-task-recovery.ts). */
+  const pendingBackgroundNotifications = new Map<string, {
+    convId: string;
+    completion: BackgroundTaskCompletion;
+    storing?: Promise<boolean>;
+  }>();
   const notifiedBackgroundTasks = new Set<string>();
-  const enqueueBackgroundTaskCompletion = (convId: string, completion: BackgroundTaskCompletion): void => {
-    const id = `${convId}:${completion.taskId}:${completion.endedAt}`;
-    pendingBackgroundNotifications.set(id, { convId, completion });
-    deliverPendingBackgroundNotifications();
-  };
   const sendBackgroundToolWarning = (convId: string, text: string): void => {
     server.sendToSubscribers(convId, {
       type: "system_message",
@@ -911,9 +909,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       refreshUsage(provider, (usage) => broadcastUsage(provider, usage));
       broadcastTokenStats();
     },
-    onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => {
-      enqueueBackgroundTaskCompletion(convId, completion);
-    },
+    onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => enqueueBackgroundTaskCompletion(convId, completion),
     exocortex: exocortexRuntime,
   });
 
@@ -969,50 +965,56 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
 
   function deliverPendingBackgroundNotifications(): void {
-    for (const [id, pending] of pendingBackgroundNotifications) {
-      const parent = convStore.getPolicyMetadata(pending.convId);
-      if (!parent) {
-        pendingBackgroundNotifications.delete(id);
-        log("warn", `handler: dropping background task notification for missing conversation ${pending.convId}`);
-        continue;
-      }
-      if (getDaemonShutdownMode()) {
-        pendingBackgroundNotifications.delete(id);
-        continue;
-      }
-
-      const text = buildBackgroundTaskNotificationText(pending.completion);
-      const automation = { kind: "background_task_completion" as const, sourceId: pending.completion.taskId };
-      const task = `${pending.convId} ${automation.sourceId}`;
-      const alreadyNotified = notifiedBackgroundTasks.has(task) || queuedEntriesFor(pending.convId).some(message => (
-        message.automation?.kind === automation.kind
-        && message.automation.sourceId === automation.sourceId
-      ));
-      if (!alreadyNotified) {
-        notifiedBackgroundTasks.add(task);
-        // Persist every completion through the daemon-owned queue before
-        // acknowledging its runner sidecar. Idle conversations drain this on the
-        // next scheduler tick; streaming or temporarily unauthenticated owners
-        // retain it safely across another restart.
-        convStore.pushQueuedMessage(
-          pending.convId,
-          text,
-          "next-turn",
-          undefined,
-          parent.subagentMaxDepth ?? null,
-          undefined,
-          undefined,
-          undefined,
-          automation,
-        ).catch(() => {
-          notifiedBackgroundTasks.delete(task);
-          pendingBackgroundNotifications.set(id, pending);
-          scheduleNotificationRetry();
-        });
-      }
-      pendingBackgroundNotifications.delete(id);
-      log("info", `${alreadyNotified ? "deduplicated" : "queued durable"} background task completion notification ${pending.completion.taskId} for ${pending.convId}`);
+    for (const { convId, completion, storing } of pendingBackgroundNotifications.values()) {
+      if (!storing) void enqueueBackgroundTaskCompletion(convId, completion);
     }
+  }
+
+  /** Both the live runner and recovery may report a task while its queue write is in flight.
+   * They share the acknowledgement. A refusal leaves the runner record for the next daemon. */
+  function enqueueBackgroundTaskCompletion(convId: string, completion: BackgroundTaskCompletion): Promise<boolean> {
+    const task = `${convId} ${completion.taskId}`;
+    const storing = pendingBackgroundNotifications.get(task)?.storing;
+    if (storing) return storing;
+    const parent = convStore.getPolicyMetadata(convId);
+    const shutdown = getDaemonShutdownMode();
+    if (!parent || shutdown) {
+      pendingBackgroundNotifications.delete(task);
+      if (!parent) log("warn", `handler: dropping background task notification for missing conversation ${convId}`);
+      return Promise.resolve(shutdown !== "restart");
+    }
+
+    const automation = { kind: "background_task_completion" as const, sourceId: completion.taskId };
+    if (notifiedBackgroundTasks.has(task) || queuedEntriesFor(convId).some(message => (
+      message.automation?.kind === automation.kind && message.automation.sourceId === automation.sourceId
+    ))) {
+      pendingBackgroundNotifications.delete(task);
+      return Promise.resolve(true);
+    }
+
+    const ack = Promise.withResolvers<boolean>();
+    pendingBackgroundNotifications.set(task, { convId, completion, storing: ack.promise });
+    void convStore.pushQueuedMessage(
+      convId,
+      buildBackgroundTaskNotificationText(completion),
+      "next-turn",
+      undefined,
+      parent.subagentMaxDepth ?? null,
+      undefined,
+      undefined,
+      undefined,
+      automation,
+    ).then(() => {
+      notifiedBackgroundTasks.add(task);
+      pendingBackgroundNotifications.delete(task);
+      ack.resolve(true);
+      log("info", `queued durable background task completion notification ${completion.taskId} for ${convId}`);
+    }, () => {
+      pendingBackgroundNotifications.set(task, { convId, completion });
+      ack.resolve(false);
+      scheduleNotificationRetry();
+    });
+    return ack.promise;
   }
 
   const isParentNotificationQueued = (record: PendingSubagentNotification): boolean => (

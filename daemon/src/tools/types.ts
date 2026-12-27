@@ -99,8 +99,8 @@ export interface ToolExecutionContext {
     active: boolean,
     details?: Pick<import("@exocortex/shared/messages").ConversationTaskSummary, "title" | "startedAt" | "dueAt" | "chronoMode">,
   ) => void;
-  /** Notify the owning conversation when a detached tool process finishes. */
-  onBackgroundTaskComplete?: (completion: BackgroundTaskCompletion) => void;
+  /** A queue-backed owner resolves false if the runner must keep its record for recovery. */
+  onBackgroundTaskComplete?: (completion: BackgroundTaskCompletion) => void | Promise<boolean>;
   /** Register the currently executing tool as user-backgroundable. */
   registerBackgrounder?: (backgrounder: ActiveToolBackgrounder | null) => void;
   /**

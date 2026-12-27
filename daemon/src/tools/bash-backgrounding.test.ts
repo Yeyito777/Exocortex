@@ -134,14 +134,14 @@ describe("bash timeout racing background acknowledgement", () => {
       });
       const recovery = new BackgroundTaskRecovery({
         onConversationChanged: () => notices.push("projection"),
-        onComplete: () => notices.push("recovered"),
+        onComplete: () => { notices.push("recovered"); },
       }, { directory, daemonPid: -1, hasConversation: () => true, hasDeliveredCompletion: async () => false });
       try {
         const pending = executeBashBackgroundable({ command: "fixture", timeout_seconds: 20 }, undefined, undefined, {
           conversationId: owner,
           registerBackgrounder: value => { if (value) handler = value; },
           setBackgroundTaskActive: (_, value) => active.push(value),
-          onBackgroundTaskComplete: () => notices.push("live"),
+          onBackgroundTaskComplete: () => { notices.push("live"); },
         });
         const deadline = timers.mock.calls.find(([, ms]) => ms === 20_000)![0] as () => void;
         stdout.write(JSON.stringify({ type: "started", pid }) + "\n");
@@ -364,7 +364,7 @@ describe("bash manual backgrounding", () => {
       {
         conversationId: "runner-failure-conversation",
         setBackgroundTaskActive: (_id, active) => activity.push(active),
-        onBackgroundTaskComplete: (completion) => completions.push(completion),
+        onBackgroundTaskComplete: (completion) => { completions.push(completion); },
       },
     );
     const commandPid = Number(result.output.match(/PID (\d+)/)?.[1]);
@@ -386,7 +386,7 @@ describe("bash manual backgrounding", () => {
 });
 
 describe("bash explicit backgrounding", () => {
-  async function mockTask(conversationId: string) {
+  async function mockTask(conversationId: string, acknowledgement?: Promise<boolean>) {
     const runner = mockRunner();
     const completions: BackgroundTaskCompletion[] = [];
     let stop!: (suppress: boolean) => boolean;
@@ -396,7 +396,7 @@ describe("bash explicit backgrounding", () => {
       setBackgroundTaskActive: (id, active, details) => {
         if (active) { stop = details!.stop!; taskId = id; }
       },
-      onBackgroundTaskComplete: completion => completions.push(completion),
+      onBackgroundTaskComplete: completion => { completions.push(completion); return acknowledgement; },
     });
     runner.stdout.write('{"type":"started","pid":2147483647}\n');
     await waitUntil(() => runner.requests.includes("background"));
@@ -405,6 +405,28 @@ describe("bash explicit backgrounding", () => {
     const finish = () => runner.stdout.write('{"type":"close","code":0,"signal":null}\n');
     return { ...runner, stop, taskId, completions, finish };
   }
+
+  test.each([true, false])("keeps the live runner record until the queue answers (stored=%s)", async stored => {
+    const ack = Promise.withResolvers<boolean>();
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-live-record-"));
+    const path = join(directory, "record.json");
+    const record = spyOn(taskState, "backgroundTaskRecordPath").mockReturnValue(path);
+    const task = await mockTask("durable-owner", ack.promise);
+    try {
+      writeFileSync(path, "runner record");
+      task.finish();
+      expect(task.completions).toHaveLength(1);
+      expect(existsSync(path)).toBe(true);
+      ack.resolve(stored);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(existsSync(path)).toBe(!stored);
+    } finally {
+      ack.resolve(false);
+      task.dispose();
+      record.mockRestore();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   for (const connected of [true, false]) {
     test.skipIf(isWindows)(connected
@@ -528,7 +550,7 @@ describe("bash explicit backgrounding", () => {
     }, undefined, 60_000, {
       conversationId: "parent-conversation",
       setBackgroundTaskActive: (id, active, details) => activity.push({ id, active, details }),
-      onBackgroundTaskComplete: (completion) => completions.push(completion),
+      onBackgroundTaskComplete: (completion) => { completions.push(completion); },
     });
 
     expect(result.isError).toBe(false);
@@ -574,7 +596,7 @@ describe("bash explicit backgrounding", () => {
     const context = {
       conversationId: "intentional-stop-conversation",
       setBackgroundTaskActive: (_id: string, active: boolean) => activity.push(active),
-      onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => completions.push(completion),
+      onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => { completions.push(completion); },
     };
     const background = await executeBashBackgroundable({
       command: "sleep 30",
@@ -599,7 +621,7 @@ describe("bash explicit backgrounding", () => {
     const context = {
       conversationId: `failed-stop-${process.pid}-${Date.now()}`,
       setBackgroundTaskActive: () => {},
-      onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => completions.push(completion),
+      onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => { completions.push(completion); },
     };
     const background = await executeBashBackgroundable({
       command: "sleep 0.3",
@@ -632,7 +654,7 @@ describe("bash explicit backgrounding", () => {
       const context = {
         conversationId: `stop-race-${outcome}-${process.pid}-${Date.now()}`,
         setBackgroundTaskActive: (_id: string, active: boolean) => { if (!active) writeFileSync(ended, ""); },
-        onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => completions.push(completion),
+        onBackgroundTaskComplete: (completion: BackgroundTaskCompletion) => { completions.push(completion); },
       };
       const background = await executeBashBackgroundable({ command: held.wait, background: true }, undefined, 60_000, context);
       const pid = Number(background.output.match(/PID (\d+)/)?.[1]);

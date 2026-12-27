@@ -49,7 +49,7 @@ describe("background task restart recovery", () => {
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: convId => changed.push(convId),
-      onComplete: (_convId, completion) => completions.push(completion),
+      onComplete: (_convId, completion) => { completions.push(completion); },
     }, {
       directory,
       daemonPid: process.pid,
@@ -135,7 +135,7 @@ describe("background task restart recovery", () => {
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: () => {},
-      onComplete: (_convId, completion) => completions.push(completion),
+      onComplete: (_convId, completion) => { completions.push(completion); },
     }, {
       directory,
       hasConversation: () => true,
@@ -166,7 +166,7 @@ describe("background task restart recovery", () => {
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: () => {},
-      onComplete: (_convId, completion) => completions.push(completion),
+      onComplete: (_convId, completion) => { completions.push(completion); },
     }, { directory, daemonPid: process.pid + 1, hasConversation: () => true, hasDeliveredCompletion: async () => false });
     const until = async (done: () => boolean) => { for (let i = 0; i < 500 && !done(); i++) await Bun.sleep(10); };
     const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -206,6 +206,44 @@ describe("background task restart recovery", () => {
     }
   });
 
+  test("retains a recovered completion through a refused save and retries it", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-background-retry-"));
+    const taskId = "bash:123:retry";
+    const path = backgroundTaskRecordPath(taskId, directory);
+    writeBackgroundTaskRecord(path, {
+      version: 1, state: "completed", taskId, ownerConversationId: "retry-owner",
+      toolName: "bash", title: "build", startedAt: 100, backgroundedAt: 110,
+      originDaemonPid: process.pid + 1, runnerPid: 0, pid: 0, outputPath: join(directory, "output"), cwd: directory,
+      completion: { endedAt: 120, exitCode: 0, signal: null, byteTruncated: false },
+    });
+    const ack = Promise.withResolvers<boolean>();
+    let attempts = 0;
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged: () => {},
+      onComplete: async () => ++attempts === 1 ? ack.promise : true,
+    }, { directory, hasConversation: () => true, hasDeliveredCompletion: async () => false });
+    const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+    try {
+      recovery.enableCompletionDelivery();
+      await flush();
+      expect(attempts).toBe(1);
+      expect(existsSync(path)).toBe(true);
+      recovery.scan();
+      ack.resolve(false);
+      await flush();
+      expect(attempts).toBe(1);
+      expect(existsSync(path)).toBe(true);
+      recovery.scan();
+      await flush();
+      expect(attempts).toBe(2);
+      expect(existsSync(path)).toBe(false);
+    } finally {
+      ack.resolve(false);
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("consumes a completed record without duplicating an already-durable notification", async () => {
     const directory = mkdtempSync(join(tmpdir(), `exocortex-background-dedup-${process.pid}-`));
     const taskId = "bash:123:already-delivered";
@@ -234,7 +272,7 @@ describe("background task restart recovery", () => {
     const completions: BackgroundTaskCompletion[] = [];
     const recovery = new BackgroundTaskRecovery({
       onConversationChanged: () => {},
-      onComplete: (_convId, completion) => completions.push(completion),
+      onComplete: (_convId, completion) => { completions.push(completion); },
     }, {
       directory,
       daemonPid: process.pid,
@@ -267,7 +305,7 @@ describe("background task restart recovery", () => {
     const path = (name: string) => backgroundTaskRecordPath(task(name).taskId, directory);
     for (const name of ["done", "gone"]) writeBackgroundTaskRecord(path(name), task(name));
     const completions: BackgroundTaskCompletion[] = [];
-    const recovery = new BackgroundTaskRecovery({ onConversationChanged: () => {}, onComplete: (_convId, completion) => completions.push(completion) },
+    const recovery = new BackgroundTaskRecovery({ onConversationChanged: () => {}, onComplete: (_convId, completion) => { completions.push(completion); } },
       { directory, daemonPid: process.pid, pollMs: 5, hasConversation: () => true, hasDeliveredCompletion: async () => false });
     const scan = recovery.scan.bind(recovery);
     let scans = 0;

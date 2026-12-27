@@ -3309,6 +3309,41 @@ describe("handler background task notifications", () => {
     ]);
   });
 
+  test.each([true, false])("a repeated completion shares the durable queue acknowledgement (stored=%s)", async stored => {
+    const convId = mkId("background-writing");
+    create(convId, "openai", "gpt-5.4", "parent");
+    const server = {
+      sendTo: mock(() => {}), broadcast: mock(() => {}), sendToSubscribers: mock(() => {}),
+      sendToSubscribersExcept: mock(() => {}), subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
+    };
+    const handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+    const completion = {
+      taskId: "bash:5678:writing", toolName: "bash", title: "build", startedAt: 1_000, endedAt: 2_500, exitCode: 0, signal: null,
+    };
+    const persistence = await import("./persistence");
+    const gate = Promise.withResolvers<void>();
+    const save = spyOn(persistence, "saveQueuedMessages").mockReturnValueOnce(gate.promise);
+    try {
+      const answers: boolean[] = [];
+      const deliver = async () => answers.push(await handle.backgroundTaskComplete(convId, completion));
+      const first = deliver();
+      const duplicate = deliver();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(answers).toEqual([]);
+      expect(save).toHaveBeenCalledTimes(1);
+      if (stored) gate.resolve();
+      else gate.reject(new Error("write refused"));
+      await Promise.all([first, duplicate]);
+      expect(answers).toEqual([stored, stored]);
+      expect(getQueuedMessages(convId)).toHaveLength(stored ? 1 : 0);
+      expect(await handle.backgroundTaskComplete(convId, completion)).toBe(true);
+      expect(getQueuedMessages(convId)).toHaveLength(1);
+    } finally {
+      gate.resolve();
+      save.mockRestore();
+    }
+  });
+
   test("deduplicates a repeated completion while the owner's queue delivery is suspended", () => {
     const convId = mkId("background-suspended");
     create(convId, "openai", "gpt-5.4", "parent");

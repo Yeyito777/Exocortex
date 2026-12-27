@@ -369,7 +369,7 @@ async function startDaemon(): Promise<void> {
   });
   backgroundTaskRecovery = new BackgroundTaskRecovery({
     onConversationChanged: (convId) => { broadcastConversationUpdated(server, convId); },
-    onComplete: (convId, completion) => { commandHandler?.backgroundTaskComplete(convId, completion); },
+    onComplete: (convId, completion) => commandHandler!.backgroundTaskComplete(convId, completion),
   });
   const adoptedBackgroundTaskCount = job("start: background tasks", () => backgroundTaskRecovery!.start());
   profileMark("background_tasks_recovered", { adoptedCount: adoptedBackgroundTaskCount });

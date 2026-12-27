@@ -526,10 +526,10 @@ async function executeBashImpl(
         return;
       }
       if (trackedBackgroundProcesses.get(commandPid) === tracked) trackedBackgroundProcesses.delete(commandPid);
-      deliverBackgroundTaskCompletion(code, signal, endedAt, tracked?.suppressCompletionNotification === true);
+      void deliverBackgroundTaskCompletion(code, signal, endedAt, tracked?.suppressCompletionNotification === true);
     }
 
-    function deliverBackgroundTaskCompletion(code: number | null, signal: string | null, endedAt: number, suppressed: boolean): void {
+    async function deliverBackgroundTaskCompletion(code: number | null, signal: string | null, endedAt: number, suppressed: boolean): Promise<void> {
       let completionAccepted = suppressed;
       if (!suppressed) {
         const completionCallback = context?.onBackgroundTaskComplete;
@@ -537,7 +537,7 @@ async function executeBashImpl(
           completionAccepted = true;
         } else {
           try {
-            completionCallback({
+            const accepted = completionCallback({
               taskId: backgroundTaskId(),
               toolName: "bash",
               title: command!,
@@ -549,7 +549,7 @@ async function executeBashImpl(
               ...(processFailure ? { outputError: processFailure } : {}),
               ...(processFailure ? { failure: processFailure } : {}),
             });
-            completionAccepted = true;
+            completionAccepted = accepted ? await accepted : true;
           } catch (err) {
             log("warn", `bash: background completion ${backgroundTaskId()} was not durably accepted: ${err instanceof Error ? err.message : String(err)}`);
           }

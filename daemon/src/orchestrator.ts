@@ -36,7 +36,7 @@ import type { ContentBlock as ProviderContentBlock, QueuedInput, QueuedInputSour
 import type { QueuedMessage } from "./message-queue";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { imagesForEcho } from "./image-requests";
-import type { BackgroundTaskCompletion, ExocortexToolRuntime, ToolExecutionContext } from "./tools/types";
+import type { ExocortexToolRuntime, ToolExecutionContext } from "./tools/types";
 import { broadcastConversationHistoryUpdated, broadcastConversationUpdated, sendNewestHistory } from "./conversation-events";
 import { quarantineActiveContext } from "./active-context-quarantine";
 import { goalContinuationPrompt as formatGoalContinuation, goalTimeLimitReason, updateGoalStatus } from "./goals";
@@ -177,7 +177,7 @@ export interface OrchestrationCallbacks {
   /** Native current-daemon operations exposed to the model-facing exo tool. */
   exocortex?: ExocortexToolRuntime;
   /** Deliver completion of a detached tool process to its owning conversation. */
-  onBackgroundTaskComplete?: (completion: BackgroundTaskCompletion) => void;
+  onBackgroundTaskComplete?: ToolExecutionContext["onBackgroundTaskComplete"];
   /** Test seam for provider streaming across compaction and assistant requests. */
   streamMessageFn?: typeof streamMessage;
   /** Test seam for the daemon's shared connectivity monitor. */
