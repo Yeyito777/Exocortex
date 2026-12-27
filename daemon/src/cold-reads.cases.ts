@@ -250,6 +250,36 @@ test("a report whose delivery failed after it was stored is not delivered again"
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
 
+test.each(["edit", "pullback", "legacy", "replay", "move", "waiting"])("a restored entry is verified before a late %s", async mode => {
+  const key = crypto.randomUUID();
+  const id = cold(prompt("sent once", LONG_AGO + 1, mode === "waiting" ? undefined : key));
+  const other = cold(prompt("unrelated", LONG_AGO));
+  for (const chat of [id, other]) convStore.setActiveJob(chat, new AbortController(), Date.now());
+  const pause = Promise.withResolvers<void>(), queried = Promise.withResolvers<void>();
+  try {
+    await convStore.pushQueuedMessage(id, "sent once", "message-end", undefined, undefined, undefined, key, LONG_AGO);
+    whileRead.set(id, () => { queried.resolve(); return pause.promise; });
+    const checked = convStore.dropDeliveredQueueEntries();
+    await queried.promise;
+    const request = mode === "edit" || mode === "waiting" ? { type: "update_queued_message", text: "revision", timing: "message-end" }
+      : mode === "replay" ? { type: "queue_message", convId: id, text: "sent once", timing: "message-end", createdAt: LONG_AGO }
+      : mode === "move" ? { type: "move_queued_message", direction: "up" }
+      : { type: "unqueue_message", ...(mode === "pullback" ? { requirePresent: true } : {}) };
+    const changed = handle(client, { ...request, queueId: key, reqId: "late" } as Command);
+    await queue(other, "still-free");
+    pause.resolve();
+    await Promise.all([changed, checked]);
+    await convStore.queuedChangesStored();
+    expect(events.find(event => event.reqId === "late")?.type).toBe(["legacy", "replay", "waiting"].includes(mode) ? "ack" : "error");
+    expect(queuedIn(id)).toEqual(mode === "waiting" ? [key] : []);
+    expect(queuedIn(other)).toEqual(["still-free"]);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(mode === "waiting" ? ["revision", "still-free"] : ["still-free"]);
+  } finally {
+    pause.resolve();
+    for (const chat of [id, other]) convStore.clearActiveJob(chat);
+  }
+});
+
 test("at the start, queued messages that are in their chats already are dropped, and no turn takes any before that is known", async () => {
   const id = cold(prompt("sent once", LONG_AGO + 1, "stored")), other = cold(prompt("p", LONG_AGO));
   for (const [convId, queueId] of [[id, "stored"], [id, "waiting"], [other, "alone"]] as const) {

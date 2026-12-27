@@ -53,7 +53,7 @@ type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
   | { after: null; swap?: false }
 );
 const editing = new Map<string, QueueEdit>();
-/** A provider has consumed the entry or the daemon is writing its prompt. */
+/** A provider took the entry, or the daemon is writing or verifying its prompt. */
 const taken = new Map<string, Promise<void>>();
 /** Outstanding provider sends, before the provider tells us what it took. */
 const offersByConversation = new Map<string, QueuedInputOffers>();
@@ -191,7 +191,7 @@ export function holdQueuedPosition(id: string): Disposable | null {
   return { [Symbol.dispose]() { admitting.delete(id); } };
 }
 
-/** From the last editable instant until the prompt is stored or refused. */
+/** Reserve just these entries until the daemon knows whether their prompts are stored. */
 export function holdQueuedInputs(inputs: readonly { id: string }[]): Disposable {
   const settled = Promise.withResolvers<void>();
   // A repeated receipt for the same entry must not release the first one's gate.
@@ -452,9 +452,9 @@ export function removeQueuedMessagesById(ids: Iterable<string>): number {
 }
 
 /** These entries' prompts are stored in their conversations. */
-export function removeDeliveredMessages(ids: readonly string[]): void {
+export function removeDeliveredMessages(ids: readonly string[]): number {
   for (const id of ids) settledIds.add(id);
-  removeQueuedMessagesById(ids);
+  return removeQueuedMessagesById(ids);
 }
 
 /** Something made at this time, by a client's clock too, is no earlier daemon's. False for a missing or wrong time. */

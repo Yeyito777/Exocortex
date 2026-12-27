@@ -1055,11 +1055,14 @@ export async function queueEntryDelivered(convId: string, queueEntryId: string, 
 /** At the start: forget the loaded queue entries that are in their chats already. Until that is read, no turn takes any of those chats. */
 export async function dropDeliveredQueueEntries(): Promise<number> {
   const entries = messageQueue.listInternalQueuedMessages();
+  // A prompt that reached history before a crash is no longer editable or
+  // available to pull into a draft. Reserve only the IDs under review.
+  using checking = messageQueue.holdQueuedInputs(entries);
   const chats = new Set(entries.map(entry => entry.convId));
   for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
   try {
     const delivered = await Promise.all(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
-    return messageQueue.removeQueuedMessagesById(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
+    return messageQueue.removeDeliveredMessages(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
   } finally {
     for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
   }
