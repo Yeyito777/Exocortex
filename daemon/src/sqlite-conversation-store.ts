@@ -448,12 +448,13 @@ function compactOldImages(entry: any, index: number, total: number): any {
 
 // A posted queue rewrite can be refused before the writer runs its
 // acknowledgement. Keep each receipt until its exact rows are gone.
+const REMAINING_UNWOUND_QUEUE_IDS = `
+  SELECT q.id FROM json_each(unwind_receipts.superseded_queue_ids_json) old
+  JOIN queued_messages q ON q.id=old.value
+`;
 const CLEAR_UNWIND_QUEUE_IDS = `
   UPDATE unwind_receipts SET superseded_queue_ids_json='[]'
-  WHERE superseded_queue_ids_json <> '[]' AND NOT EXISTS (
-    SELECT 1 FROM json_each(unwind_receipts.superseded_queue_ids_json) old
-    JOIN queued_messages q ON q.id=old.value
-  )
+  WHERE superseded_queue_ids_json <> '[]' AND NOT EXISTS (${REMAINING_UNWOUND_QUEUE_IDS})
 `;
 
 function sqlPlaceholders(count: number): string {
@@ -3446,7 +3447,14 @@ export class SqliteConversationStore implements ConversationRepository {
         operation_id=excluded.operation_id,
         user_message_index=excluded.user_message_index,
         history_total_entries=excluded.history_total_entries,
-        superseded_queue_ids_json=excluded.superseded_queue_ids_json
+        -- A previous recovery may have hidden old rows without managing
+        -- to delete them. The newer cut must still protect those exact IDs.
+        superseded_queue_ids_json=(
+          SELECT json_group_array(id) FROM (
+            SELECT value AS id FROM json_each(excluded.superseded_queue_ids_json)
+            UNION ${REMAINING_UNWOUND_QUEUE_IDS}
+          )
+        )
     `).run(fields.id, receipt.operationId, receipt.userMessageIndex, receipt.historyTotalEntries, JSON.stringify(supersededQueueIds));
     if (supersededQueueIds.length > 0) {
       this.db.query(`DELETE FROM queued_messages WHERE id IN (${sqlPlaceholders(supersededQueueIds.length)})`).run(...supersededQueueIds);
@@ -3511,7 +3519,8 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   removeConversationUnwindReceipt(id: string): void {
-    this.db.query("DELETE FROM unwind_receipts WHERE conversation_id=?").run(id);
+    // Undo can restore the chat before the queued cleanup has succeeded.
+    this.db.query(`DELETE FROM unwind_receipts WHERE conversation_id=? AND NOT EXISTS (${REMAINING_UNWOUND_QUEUE_IDS})`).run(id);
   }
 
   hasConversationUnwindReceipt(id: string): boolean {
