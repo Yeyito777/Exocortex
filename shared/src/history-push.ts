@@ -19,20 +19,35 @@ export function pageBase(entries: DisplayEntry[]): PageBase {
   return { hashes: entries.map(entry => historyEntryHash(JSON.stringify(entry))), blocks: entries.map(entryBlockHashes) };
 }
 
-/** `event` against `base`: always in entryOrder form, so the client rebuilds from its copy alone. */
-export function encodePagePush<T extends HistoryResponse>(event: T, base: PageBase): T {
+/** Encode against the copy alone. A watcher can keep the next base without
+ * serializing and hashing these same entries a second time. */
+export function encodePagePush<T extends HistoryResponse>(event: T, base: PageBase, remember?: (next: PageBase) => void): T {
+  const next: PageBase | undefined = remember ? { hashes: [], blocks: [] } : undefined;
   const byHash = new Map<string, number>();
   base.hashes.forEach((hash, index) => { if (!byHash.has(hash)) byHash.set(hash, index); });
   // Where each block of the base's AI entries is: a changed entry is mostly blocks it already had.
-  const blockHome = new Map<string, number>();
-  base.blocks.forEach((blocks, entryIndex) => blocks?.forEach(hash => blockHome.set(hash, entryIndex)));
+  let blockHome: Map<string, number> | undefined;
   const entries: DisplayEntry[] = [];
   const entryBlocks: Array<[number, number, number[]]> = [];
   const entryOrder = event.entries.map(entry => {
-    const known = byHash.get(historyEntryHash(JSON.stringify(entry)));
-    if (known !== undefined) return -known - 1;
+    const hash = historyEntryHash(JSON.stringify(entry));
+    next?.hashes.push(hash);
+    const known = byHash.get(hash);
+    if (known !== undefined) {
+      // The whole entry matched, including every block. Keep the two
+      // bases independent even when the page repeats the same entry.
+      next?.blocks.push(base.blocks[known]?.slice() ?? null);
+      return -known - 1;
+    }
     const hashes = entryBlockHashes(entry);
+    next?.blocks.push(hashes);
     if (entry.type === "ai" && hashes) {
+      if (!blockHome) {
+        blockHome = new Map();
+        for (const [index, blocks] of base.blocks.entries()) {
+          if (blocks) for (const hash of blocks) blockHome.set(hash, index);
+        }
+      }
       // The base entry holding most of its blocks.
       const votes = new Map<number, number>();
       for (const hash of hashes) {
@@ -53,6 +68,7 @@ export function encodePagePush<T extends HistoryResponse>(event: T, base: PageBa
     }
     return entries.push(entry) - 1;
   });
+  if (next) remember!(next);
   return { ...event, entries, entryOrder, ...(entryBlocks.length ? { entryBlocks } : {}) };
 }
 

@@ -55,6 +55,22 @@ const page = (entries: DisplayEntry[]): ConversationLoadedEvent => ({
 });
 
 describe("page pushes", () => {
+  test("remember the new hashes while encoding a push, without rehashing unchanged blocks", () => {
+    let reads = 0;
+    const kept = ai([{ type: "text", get text() { reads++; return "unchanged"; } }]);
+    const before = [user("a"), kept, ai([call("b")])];
+    const after = [kept, user("c"), ai([call("b"), result("b")]), kept];
+    const original = pageBase(before);
+    const saved: ReturnType<typeof pageBase>[] = [];
+    reads = 0;
+    const pushed = encodePagePush(page(after), original, next => saved.push(next));
+    expect(reads).toBe(2); // Each whole entry still has its content checked.
+    expect(saved).toEqual([pageBase(after)]);
+    expect(decodePagePush(pushed, before)).toEqual(page(after));
+    expect(saved[0]!.blocks[0]).not.toBe(original.blocks[1]);
+    expect(saved[0]!.blocks[0]).not.toBe(saved[0]!.blocks[3]);
+  });
+
   test("reuse unchanged entries, and of a changed AI entry the blocks it already had", () => {
     const turn = [text("intro ".repeat(30)), call("a", { command: "ls ".repeat(40) }), result("a")];
     const before = [user("u1"), ai(turn), user("u2"), ai(turn.slice(0, 2))];

@@ -1405,7 +1405,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     copySeq?: number;
     build?: boolean;
     /** The daemon's record of the client's copy (baseCopy): the page goes against it instead of cachedEntryHashes. */
-    fromCopy?: { seq: number; page: PageBase };
+    fromCopy?: { seq: number; page: PageBase; remember?: (next: PageBase) => void };
     /** The entries come from this read (stored-reads.ts), after the pinned ones. */
     whole?: StoredRead<WholeDisplayHead>;
     /** The page as read in a worker (readPagesAhead). */
@@ -1497,7 +1497,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       ? { ...event, pendingAI: liveAgainst(event.pendingAI, emit.liveBase) }
       : event;
     return server.sendTo(target, emit.fromCopy
-      ? { ...encodePagePush(wire, emit.fromCopy.page), baseCopy: emit.fromCopy.seq }
+      ? { ...encodePagePush(wire, emit.fromCopy.page, emit.fromCopy.remember), baseCopy: emit.fromCopy.seq }
       : encodeHistoryDelta(wire, cachedEntryHashes), measure);
   };
 
@@ -1808,19 +1808,19 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const built = sendCompactConversationLoaded(client, convId, undefined, turns, undefined, undefined, viewport, backfillTurns ? "push" : undefined, { build: true, read });
       if (!built) return unwatch();
       const { pendingAI, initialBackfillReqId: _backfill, ...page } = built.full;
-      push.loaded = encodePagePush(page, record.page);
-      record.page = pageBase(page.entries);
+      push.loaded = encodePagePush(page, record.page, next => { record.page = next; });
       // The backfill from the same snapshot, as an open would follow it with.
       const backfill = backfillTurns && built.olderCursor
         ? sendCompactConversationHistory(client, convId, built.olderCursor.beforeEntryIndex, built.olderCursor.beforeBlockIndex,
           backfillTurns, undefined, "initial-backfill", undefined, undefined, viewport?.folded === true, { build: true, chatViewport: viewport, ...(older ? { older: { answer: older, rev } } : {}) })
         : null;
       if (backfill) {
-        const next = pageBase(backfill.entries);
+        let next = record.backfill ?? pageBase(backfill.entries);
+        const delta = record.backfill ? encodePagePush(backfill, record.backfill, base => { next = base; }) : backfill;
         const cursors = backfillCursorsOf(backfill);
         // Older history rarely changes with a round: an unchanged backfill is not sent again.
         if (!record.backfill || cursors !== record.backfillCursors || next.hashes.join() !== record.backfill.hashes.join()) {
-          push.backfill = record.backfill ? encodePagePush(backfill, record.backfill) : backfill;
+          push.backfill = delta;
           record.backfill = next;
           record.backfillCursors = cursors;
         }
@@ -4822,8 +4822,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, undefined, metrics, undefined, undefined, undefined, { whole: read });
           if (!loaded) read.close();
         }
-        loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId,
-          { read, liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill, ...(fromCopy ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.page } } : {}) });
+        let nextPage: PageBase | undefined, nextBackfill: PageBase | undefined;
+        loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId, {
+          read, liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill,
+          fromCopy: fromCopy && { seq: fromCopy.seq, page: fromCopy.page, remember: watch ? next => { nextPage = next; } : undefined },
+        });
         if (!loaded) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: `Conversation ${cmd.convId} not found` });
           if (PERFORMANCE_PROFILING_ENABLED) {
@@ -4900,7 +4903,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             undefined,
             backfill.cachedEntryHashes,
             cmd.viewport?.folded === true,
-            { ...(answer ? { older: { answer, rev: loaded.full.historyRev } } : {}), chatViewport: cmd.viewport, ...(fromCopy?.backfill ? { fromCopy: { seq: fromCopy.seq, page: fromCopy.backfill } } : {}) },
+            {
+              ...(answer ? { older: { answer, rev: loaded.full.historyRev } } : {}), chatViewport: cmd.viewport,
+              fromCopy: fromCopy?.backfill ? { seq: fromCopy.seq, page: fromCopy.backfill, remember: watch ? next => { nextBackfill = next; } : undefined } : undefined,
+            },
           );
           if (!sent) server.sendTo(client, { type: "error", reqId: backfill.reqId, convId: loadedConvId, message: `Conversation ${loadedConvId} not found` });
         }
@@ -4913,8 +4919,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             ...(fromCopy ? { previous: copyBase(fromCopy) } : {}),
             request: { turns: cmd.turns, viewport: cmd.viewport, ...(backfill ? { backfillTurns: backfill.turns } : {}) },
             rev: loaded.full.historyRev ?? convStore.getHistoryRev(loadedConvId),
-            page: pageBase(loaded.full.entries),
-            backfill: backfillPage ? pageBase(backfillPage.entries) : null,
+            page: nextPage ?? pageBase(loaded.full.entries),
+            backfill: backfillPage ? (nextBackfill ?? pageBase(backfillPage.entries)) : null,
             ...(backfillPage ? { backfillCursors: backfillCursorsOf(backfillPage) } : {}),
             live: described,
             liveKey: liveKeyOf(live, described),
