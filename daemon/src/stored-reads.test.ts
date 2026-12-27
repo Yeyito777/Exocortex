@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createConversation, type Conversation } from "./messages";
 import { loadConversationOffThread, stopConversationLoader } from "./conversation-loader";
+import { readAheadSlot } from "./chat-read-ahead";
 import { PageReader, pageRequest } from "./page-reads";
 import type { Event } from "./protocol";
 import { DaemonServer, type ConnectedClient } from "./server";
@@ -62,10 +63,18 @@ async function connected() {
 }
 const until = async (done: () => boolean) => { for (let i = 0; i < 1000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
 
-function descriptors(): number {
-  return readdirSync("/proc/self/fd").filter(fd => {
+const hintDescriptor = () => Atomics.load(readAheadSlot(path), 0) - 1;
+
+async function expectOnlyHintDescriptor() {
+  // Worker termination is asynchronous. Overlapping replacements can open
+  // extra SQLite descriptors that stay pooled while a snapshot holds locks.
+  // After the last connection closes, only the shared hint file may remain.
+  stopStoredReads();
+  store.close();
+  await until(() => readdirSync("/proc/self/fd").filter(fd => {
     try { return readlinkSync(`/proc/self/fd/${fd}`) === path; } catch { return false; }
-  }).length;
+  }).length === 1);
+  expect(readlinkSync(`/proc/self/fd/${hintDescriptor()}`)).toBe(path);
 }
 
 test.skipIf(process.platform !== "linux")("recycling the whole-chat worker does not accumulate database descriptors", async () => {
@@ -74,11 +83,12 @@ test.skipIf(process.platform !== "linux")("recycling the whole-chat worker does 
     const read = (await openWholeDisplay(conv.id, path))!;
     while (await read.next()) { /* exhaust the snapshot */ }
     stopStoredReads();
-    return descriptors();
+    return hintDescriptor();
   };
   const first = await readOnce();
   expect(await readOnce()).toBe(first);
-});
+  await expectOnlyHintDescriptor();
+}, 15_000);
 
 test.skipIf(process.platform !== "linux")("replacement page and load workers reuse descriptors while a whole chat is open", async () => {
   const conv = chat(1);
@@ -90,7 +100,7 @@ test.skipIf(process.platform !== "linux")("replacement page and load workers reu
       expect(page?.page?.entries.length).toBeGreaterThan(0);
       const loaded = await loadConversationOffThread(conv.id, true, path);
       expect(loaded?.conversation.messages.length).toBe(conv.messages.length);
-      return descriptors();
+      return hintDescriptor();
     } finally {
       reader.stop();
       stopConversationLoader();
@@ -101,6 +111,7 @@ test.skipIf(process.platform !== "linux")("replacement page and load workers reu
     expect(await readOnce()).toBe(first);
     expect(await paused.next()).not.toBeNull();
   } finally { paused.close(); }
+  await expectOnlyHintDescriptor();
 }, 15_000);
 
 test("a whole chat and its tool output read in pieces are what one read gives, as of the read's start", async () => {
