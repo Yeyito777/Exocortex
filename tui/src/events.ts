@@ -70,7 +70,7 @@ import type { DaemonActions } from "./events/types";
 import { accountsMayHaveChanged, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
 import { failBtwRequest, handleBtwEvent } from "./btw/events";
 import { noteImmediateQueuedDeliveries, settleRejectedQueueRequest } from "./queue";
-import { confirmDirectSendRequest, isClientOnlyHistoryRow, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
+import { confirmDirectSendRequest, isClientOnlyHistoryRow, removeRepeatedPrompts, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
 import { formatChronoResult } from "./chronoschedule";
 import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
@@ -546,7 +546,7 @@ export function handleEvent(
           if (eventHistoryStartBlockIndex > 0) joinSplitAssistantEntry(preservedPrefix, incomingMessages);
           state.messages = [
             ...state.messages.slice(0, incomingPinnedCount),
-            ...preservedPrefix,
+            ...removeRepeatedPrompts(state, preservedPrefix, incomingMessages),
             ...incomingMessages,
           ];
           state.historyStartIndex = previousHistoryStartIndex;
@@ -564,28 +564,6 @@ export function handleEvent(
         // A send the daemon has not seen yet is not in this snapshot.
         restoreUnconfirmedSends(state, event.convId, Date.now(), daemon);
         restoreFailedSends(state, event.convId);
-        // A call-status/history refresh can race a locally echoed direct send.
-        // If pagination preserves that optimistic row while the incoming window
-        // already contains its canonical replacement, keep the rightmost
-        // (canonical) copy. An older optimistic row only knows its timestamp.
-        // Two confirmed chat messages can have the same time on different clients.
-        const seenUserIds = new Set<string>();
-        const dedupedReversed: typeof state.messages = [];
-        for (let index = state.messages.length - 1; index >= 0; index--) {
-          const message = state.messages[index]!;
-          if (message.role !== "user" || !message.metadata || isClientOnlyHistoryRow(state, message)) {
-            dedupedReversed.push(message);
-            continue;
-          }
-          const { queueEntryId, startedAt, messageId, directSendId } = message.metadata;
-          const key = queueEntryId ? `queue:${queueEntryId}` : `started:${startedAt}`;
-          const stableId = directSendId ?? (!queueEntryId && messageId ? `${key}:${messageId}` : key);
-          if (seenUserIds.has(stableId)) continue;
-          seenUserIds.add(stableId);
-          if (!directSendId && stableId !== key) seenUserIds.add(key);
-          dedupedReversed.push(message);
-        }
-        state.messages = dedupedReversed.reverse();
         state.historyTotalEntries = event.historyTotalEntries
           ?? event.entries.filter((entry) => entry.type !== "system_instructions").length;
         state.pendingHistoryNavigation = null;

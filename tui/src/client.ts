@@ -5,6 +5,7 @@ import { outstandingToolCallIds, type AIMessage, type Block, type FastMode } fro
  * Both transports carry the same JSON-lines protocol.
  */
 
+import { admitsPrompt } from "./send-receipt";
 import { stallSpan } from "./stallprofile";
 import { connect } from "net";
 import { existsSync } from "fs";
@@ -192,7 +193,7 @@ export class DaemonClient {
    * so it is sent again on every reconnect until answered. Atomic first
    * prompts use the reserved conversation id and settle on conversation_created.
    */
-  private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number; writes: number }>();
+  private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number; writes: number; conflictingEcho?: true }>();
   private readonly btwMutationReplay = new BtwMutationReplay();
   /** Original issuance order shared by connected-unresolved and offline commands. */
   private commandSequences = new WeakMap<Command, number>();
@@ -1879,12 +1880,18 @@ export class DaemonClient {
       return event.type === "conversation_info";
     }
     // Daemons without acceptAck answer an admitted prompt with these alone.
-    if ((event.type === "user_message" && !event.queueId) || event.type === "streaming_started") {
-      for (const [reqId, { command }] of this.unresolvedSendCommands) {
-        if (command.type === "send_message" && command.convId === event.convId && command.startedAt === event.startedAt
-            && (!command.directSendId || (event.type === "user_message" && command.directSendId === event.directSendId))) {
-          this.unresolvedSendCommands.delete(reqId);
-        }
+    if (event.type === "user_message" || event.type === "streaming_started") {
+      for (const [reqId, pending] of this.unresolvedSendCommands) {
+        const { command } = pending;
+        if (command.type !== "send_message" || command.convId !== event.convId || command.startedAt !== event.startedAt) continue;
+        if (event.type === "user_message") {
+          if (!admitsPrompt(command, command.directSendId, event)) {
+            // Its streaming_started carries the same clock but no prompt.
+            pending.conflictingEcho = true;
+            continue;
+          }
+        } else if (command.directSendId || pending.conflictingEcho) continue;
+        this.unresolvedSendCommands.delete(reqId);
       }
     }
     return false;

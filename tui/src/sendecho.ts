@@ -23,7 +23,8 @@
 import { randomUUID } from "node:crypto";
 import type { ImageAttachment, Message, SystemMessage, UserMessage } from "./messages";
 import type { DaemonActions } from "./events/types";
-import type { Command } from "./protocol";
+import type { Command, UserMessageEvent } from "./protocol";
+import { admitsPrompt, sameHistoryPrompt } from "./send-receipt";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
 import { chatViewActive, clearPendingAI, isLocalOnlyMessage } from "./state";
@@ -131,10 +132,11 @@ export function confirmDirectSendRequest(state: RenderState, convId: string | un
 }
 
 /** A peer's echo at the same time is not an answer to our send. */
-export function confirmDirectSend(state: RenderState, convId: string, startedAt: number | undefined, directSendId?: string): void {
+export function confirmDirectSend(state: RenderState, convId: string, startedAt: number | undefined, directSendId?: string, echo?: UserMessageEvent): void {
   if (typeof startedAt !== "number" || state.unconfirmedSends.length === 0) return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send =>
-    send.offline || send.convId !== convId || send.startedAt !== startedAt || send.message.metadata?.directSendId !== directSendId);
+    send.offline || send.convId !== convId || send.startedAt !== startedAt || send.message.metadata?.directSendId !== directSendId
+    || (!!echo && !admitsPrompt(send.message, directSendId, echo)));
 }
 
 /**
@@ -189,6 +191,28 @@ function restoreToPrompt(state: RenderState, message: UserMessage): void {
 }
 
 /**
+ * A prompt sent as a refresh was in flight may also appear in its retained
+ * prefix. Remove only copies across that boundary. Rows inside a canonical
+ * window are authoritative even on older daemons without message ids.
+ */
+export function removeRepeatedPrompts(state: RenderState, prefix: Message[], incoming: Message[]): Message[] {
+  const users = new Map<string | number, UserMessage[]>();
+  for (const row of incoming) {
+    if (row.role !== "user" || !row.metadata) continue;
+    const key = row.metadata.queueEntryId ?? row.metadata.startedAt;
+    const sameClock = users.get(key);
+    if (sameClock) sameClock.push(row);
+    else users.set(key, [row]);
+  }
+  if (!users.size) return prefix;
+  return prefix.filter(row => {
+    if (row.role !== "user" || !row.metadata) return true;
+    const candidates = users.get(row.metadata.queueEntryId ?? row.metadata.startedAt);
+    return !candidates || isClientOnlyHistoryRow(state, row) || !candidates.some(other => sameHistoryPrompt(row, other));
+  });
+}
+
+/**
  * A canonical snapshot just replaced the open conversation's messages. Sends
  * it already contains are confirmed; the rest are put back at the tail, with
  * the pending response of the newest one when no turn is live.
@@ -200,9 +224,16 @@ export function restoreUnconfirmedSends(
   daemon?: Pick<DaemonActions, "hasUnresolvedSend">,
 ): boolean {
   if (state.unconfirmedSends.length === 0) return false;
-  const canonicalStarts = new Set<number | string>();
+  const waiting = state.unconfirmedSends.filter(send => !send.offline && send.convId === convId);
+  const starts = new Set(waiting.map(send => send.startedAt));
+  const optimistic = new Set(waiting.map(send => send.message));
+  const confirmed = new Set<UnconfirmedSend>();
   for (const message of state.messages) {
-    if (message.role === "user" && typeof message.metadata?.startedAt === "number") canonicalStarts.add(message.metadata.directSendId ?? message.metadata.startedAt);
+    if (message.role !== "user" || !message.metadata || !starts.has(message.metadata.startedAt)
+        || message.metadata.automation || message.metadata.queueEntryId || optimistic.has(message) || isClientOnlyHistoryRow(state, message)) continue;
+    for (const send of waiting) {
+      if (sameHistoryPrompt(send.message, message)) confirmed.add(send);
+    }
   }
   let restored: UnconfirmedSend | null = null;
   state.unconfirmedSends = state.unconfirmedSends.filter((send) => {
@@ -211,7 +242,7 @@ export function restoreUnconfirmedSends(
     if (!send.offline && now - send.sentAt >= UNCONFIRMED_SEND_TTL_MS
         && !daemon?.hasUnresolvedSend?.(send.convId, send.startedAt)) return false;
     if (send.convId !== convId) return true;
-    if (!send.offline && canonicalStarts.has(send.message.metadata?.directSendId ?? send.startedAt) && !state.messages.includes(send.message)) return false;
+    if (confirmed.has(send)) return false;
     if (!state.messages.includes(send.message)) state.messages.push(send.message);
     if (send.offline !== true) restored = send;
     return true;

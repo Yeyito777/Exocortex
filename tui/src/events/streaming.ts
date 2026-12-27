@@ -16,7 +16,8 @@ import { syncChosenProvider } from "../providerselection";
 import type { Event } from "../protocol";
 import { isLegacyAgentMessage, isModelNotice, type ImageAttachment, type MessageMetadata } from "../messages";
 import { removeLocalQueueEntry } from "../queue";
-import { confirmDirectSend, isOfflineSend, keepUnconfirmedSendsLast } from "../sendecho";
+import { samePrompt } from "../send-receipt";
+import { confirmDirectSend, isClientOnlyHistoryRow, keepUnconfirmedSendsLast } from "../sendecho";
 import { formatStreamRetryNotice, pushInlineSystemNotice, shouldReconcileInlineSystemNoticeOnStop } from "./notices";
 import { commitPendingAISegment, hydratePendingAIFromSnapshot, markPendingAILive, subtractPartialCommittedBlocks } from "./pending-ai";
 import { fallbackProvider } from "./provider";
@@ -394,7 +395,7 @@ function imagesWithLocalBytes(state: RenderState, event: Extract<Event, { type: 
 }
 
 export function handleUserMessage(event: Extract<Event, { type: "user_message" }>, state: RenderState): void {
-  if (!event.queueId) confirmDirectSend(state, event.convId, event.startedAt, event.directSendId);
+  if (!event.queueId) confirmDirectSend(state, event.convId, event.startedAt, event.directSendId, event);
   // Queue delivery and an unrelated history refresh (for example external call
   // startup persisting its status) can cross on the socket. If the canonical
   // snapshot wins that race, the later live event describes a user turn that is
@@ -404,10 +405,11 @@ export function handleUserMessage(event: Extract<Event, { type: "user_message" }
     event.queueId
       ? message.metadata?.queueEntryId === event.queueId
       : typeof event.startedAt === "number" && message.metadata?.startedAt === event.startedAt
-        && !message.metadata.queueEntryId && message.metadata.directSendId === event.directSendId && !isOfflineSend(state, message)
+        && !message.metadata.queueEntryId && message.metadata.directSendId === event.directSendId && !isClientOnlyHistoryRow(state, message)
         // Phone and terminal clocks can agree to the millisecond. An optimistic
         // row has no id yet, but two different confirmed ids mean two prompts.
-        && (!message.metadata.messageId || !event.messageId || message.metadata.messageId === event.messageId)
+        && (message.metadata.messageId && event.messageId ? message.metadata.messageId === event.messageId
+          : !!event.directSendId || (message.metadata.automation?.kind === event.automation?.kind && samePrompt(message, event)))
   ));
   if (canonical) {
     // His optimistic copy learns its chat id, so a reaction finds it before history reloads.

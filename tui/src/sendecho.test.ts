@@ -437,3 +437,72 @@ describe("optimistic direct sends", () => {
     expect(state.unconfirmedSends).toEqual([]);
   });
 });
+
+describe("prompt receipts with a shared client clock", () => {
+  test("the optimistic copy inside a retained prefix cannot keep a confirmed send pending", () => {
+    const state = openState(), daemon = fakeDaemon();
+    send(state, "mine", 1000).metadata!.directSendId = "mine-id";
+    const entry = { type: "user" as const, text: "mine", metadata: { ...createMessageMetadata(1000, MODEL), directSendId: "mine-id" } };
+    handleEvent({ ...historyUpdated([entry]), historyStartIndex: 2, historyStartUserIndex: 0, historyTotalEntries: 3 } as Event, state, daemon);
+    expect(userTexts(state)).toEqual(["mine"]);
+    expect(state.unconfirmedSends).toHaveLength(0);
+    expect(state.pendingAI).toBeNull();
+    handleEvent(historyUpdated([earlierAnswer]), state, daemon);
+    expect(userTexts(state)).toEqual([]);
+  });
+
+  for (const kind of ["live", "refresh", "load", "queued", "automated", "photo"]) {
+    test(`a legacy send survives a conflicting ${kind} receipt and can still be refused`, () => {
+      const state = openState(), daemon = fakeDaemon();
+      const photo = (base64: string): ImageAttachment => ({ mediaType: "image/png", base64, sizeBytes: 1 });
+      const local = send(state, "mine", 1000, kind === "photo" ? [photo("YQ==")] : undefined);
+      const metadata = createMessageMetadata(1000, MODEL);
+      if (kind === "queued") metadata.queueEntryId = "q";
+      if (kind === "automated") metadata.automation = { kind: "external_notification" };
+      const text = ["queued", "automated", "photo"].includes(kind) ? "mine" : "peer";
+      const images = kind === "photo" ? [photo("Yg==")] : undefined;
+      const snapshot = [earlierAnswer, { type: "user" as const, text, metadata, images }];
+      if (kind === "live" || kind === "photo") {
+        handleEvent({ type: "user_message", convId: CONV, text, startedAt: 1000, images, messageId: "peer" }, state, daemon);
+      } else {
+        handleEvent(kind === "load" ? conversationLoaded(snapshot) : historyUpdated(snapshot), state, daemon);
+      }
+      expect(state.unconfirmedSends.map(send => send.message)).toEqual([local]);
+      expect(userTexts(state)).toEqual([text, "mine"]);
+      handleEvent({ type: "error", convId: CONV, reqId: turnRequestId(1000, 1), message: "Already streaming" }, state, daemon);
+      expect(daemon.queued.map(q => q.text)).toEqual(["mine"]);
+      expect(daemon.queued[0]?.images).toEqual(local.images);
+      expect(userTexts(state)).toEqual([text]);
+    });
+  }
+
+  test("legacy replies to different messages are distinct even when their text matches", () => {
+    const state = openState(), daemon = fakeDaemon();
+    const local = send(state, "yes", 1000);
+    const quote = { id: "local", author: "agent" as const, excerpt: "continue?", at: 900 };
+    local.metadata!.replyTo = quote;
+    handleEvent({ type: "user_message", convId: CONV, startedAt: 1000, text: "yes", replyTo: { ...quote, id: "peer" } }, state, daemon);
+    expect(state.unconfirmedSends).toHaveLength(1);
+    expect(userTexts(state)).toEqual(["yes", "yes"]);
+  });
+
+  test("two canonical legacy turns can share an identical timestamp and content", () => {
+    const state = openState();
+    handleEvent(historyUpdated([userEntry("again", 1000), earlierAnswer, userEntry("again", 1000)]), state, fakeDaemon());
+    expect(userTexts(state)).toEqual(["again", "again"]);
+  });
+
+  test("an unrelated legacy echo and start cannot retire a send before reconnect", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire.socket = { write() {} };
+    wire._connected = true;
+    const receive = (frame: object) => wire.onData(JSON.stringify({ convId: CONV, startedAt: 1000, ...frame }) + "\n");
+    client.sendMessage(CONV, "mine", 1000);
+    receive({ type: "user_message", text: "peer" });
+    receive({ type: "streaming_started", provider: "openai", model: MODEL });
+    expect(client.hasUnresolvedSend(CONV, 1000)).toBe(true);
+    receive({ type: "user_message", text: "mine" });
+    expect(client.hasUnresolvedSend(CONV, 1000)).toBe(false);
+  });
+});
