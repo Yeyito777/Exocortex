@@ -106,6 +106,8 @@ describe("prompt drafts", () => {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "5.json"), "{not json");
     writeFileSync(join(dir, ".6.json.tmp"), "partial");
+    writeFileSync(join(dir, ".6.6.json.tmp.abc.discard"), "retired");
+    mkdirSync(join(dir, ".7.7.json.tmp.123.discard"));
     writeFileSync(join(dir, "7.json"), JSON.stringify({ format: 1, text: "ancient", cursor: 0 }));
     const longAgo = new Date(Date.now() - 40 * 24 * 60 * 60 * 1000);
     utimesSync(join(dir, "7.json"), longAgo, longAgo);

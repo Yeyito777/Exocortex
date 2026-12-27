@@ -16,7 +16,7 @@
  * Pasted images waiting in the prompt are not kept.
  */
 
-import { readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { BackgroundFile } from "./backgroundfile";
 
@@ -99,7 +99,12 @@ export class DraftFile {
       const match = /^(\d+)\.json$/.exec(name);
       if (!match) {
         // A temp file a crash left behind.
-        if (name.endsWith(".tmp") && !this.tempOwnerAlive(name)) rmSync(path, { force: true });
+        if ((name.endsWith(".tmp") || /^\.\d+\.\d+\.json\.tmp\.[a-f0-9-]+\.discard$/.test(name))
+          && !this.tempOwnerAlive(name)) {
+          // An interrupted removal can leave the retired file or an empty exit guard.
+          try { rmSync(path, { force: true }); }
+          catch { try { rmdirSync(path); } catch { /* another TUI or unavailable */ } }
+        }
         continue;
       }
       const pid = Number(match[1]);

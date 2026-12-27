@@ -8,7 +8,7 @@
  * contents win; saves asked for during a write are written once, after it.
  */
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 export class BackgroundFile {
@@ -18,6 +18,7 @@ export class BackgroundFile {
   /** Counts flushSync calls: a write under way when one comes must not land after it. */
   private flushes = 0;
   private readonly temp: string;
+  private retiring?: string;
 
   constructor(readonly path: string, private readonly mode = 0o600) {
     this.temp = join(dirname(path), `.${process.pid}.${basename(path)}.tmp`);
@@ -36,7 +37,7 @@ export class BackgroundFile {
       const flushes = this.flushes;
       const flushed = () => this.flushes !== flushes;
       try {
-        if (contents === null) await rm(this.path, { force: true });
+        if (contents === null) await this.remove();
         else {
           await mkdir(dirname(this.path), { recursive: true });
           await writeFile(this.temp, contents, { mode: this.mode });
@@ -53,6 +54,20 @@ export class BackgroundFile {
     this.writing = false;
   }
 
+  // A posted unlink(path) could land after flushSync replaced the file.
+  // Rename first, so a flush can block that rename at its unique destination.
+  private async remove(): Promise<void> {
+    const target = this.retiring = `${this.temp}.${crypto.randomUUID()}.discard`;
+    try {
+      await rename(this.path, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    } finally {
+      this.retiring = undefined;
+      await rm(target, { force: true }).catch(() => rmdir(target).catch(() => {}));
+    }
+  }
+
   /** On exit: put what is still due on disk now. */
   flushSync(): void {
     const contents = this.unsaved;
@@ -67,6 +82,12 @@ export class BackgroundFile {
         return;
       }
       mkdirSync(dirname(this.path), { recursive: true });
+      if (this.retiring) {
+        // A file cannot be renamed over a directory. EEXIST means the old
+        // rename already landed or a previous flush already blocked it.
+        try { mkdirSync(this.retiring); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+      }
       const temp = this.temp.replace(/tmp$/, "exit.tmp");
       writeFileSync(temp, contents, { mode: this.mode });
       renameSync(temp, this.path);

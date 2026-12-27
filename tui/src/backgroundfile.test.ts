@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BackgroundFile } from "./backgroundfile";
@@ -12,7 +12,11 @@ function tempDir(): string {
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 async function saved(file: BackgroundFile): Promise<void> {
-  for (let i = 0; i < 400 && file.unsaved !== undefined; i++) await Bun.sleep(5);
+  const until = performance.now() + 2000;
+  while ((file as unknown as { writing: boolean }).writing) {
+    if (performance.now() > until) throw new Error("file operation did not settle");
+    await new Promise(resolve => setImmediate(resolve));
+  }
   expect(file.unsaved).toBeUndefined();
 }
 
@@ -39,8 +43,27 @@ test("an exit during a write leaves the newest contents, whatever the write had 
     file.save("newest");
     file.flushSync();
     expect(readFileSync(path, "utf8")).toBe("newest");
-    await Bun.sleep(5);
+    await saved(file);
     expect(readFileSync(path, "utf8")).toBe("newest");
+  }
+});
+
+test("an old removal cannot erase a newer draft flushed at exit", async () => {
+  for (const existed of [true, false]) {
+    for (let ticks = 0; ticks < 8; ticks++) {
+      const dir = tempDir();
+      const path = join(dir, "file.json");
+      if (existed) writeFileSync(path, "sent");
+      const file = new BackgroundFile(path);
+      file.save(null);
+      for (let i = 0; i < ticks; i++) await new Promise(resolve => setImmediate(resolve));
+      file.save("new draft");
+      file.flushSync();
+      await saved(file);
+      expect(readdirSync(dir)).toEqual(["file.json"]);
+      expect(readFileSync(path, "utf8")).toBe("new draft");
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
   }
 });
 
@@ -50,7 +73,7 @@ test("an exit just after the file was emptied leaves none", async () => {
   file.save("text");
   file.save(null);
   file.flushSync();
-  await Bun.sleep(10);
+  await saved(file);
   expect(existsSync(join(dir, "file.json"))).toBe(false);
 });
 
