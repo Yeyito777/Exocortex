@@ -371,14 +371,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
   };
 
-  // Pinning and moving conversations affect only the selected rows. Moving a
-  // folder can also change descendants' inherited instructions and mute state.
-  const changeSidebar = (items: SidebarItemRef[] | "all", apply: () => boolean): boolean => {
+  // Moving a folder can change descendants' inherited instructions and mute
+  // state. For a new folder with only conversations, add its ID after creation.
+  const prepareSidebarPatch = (items: SidebarItemRef[] | "all"): ((createdFolderId?: string) => void) => {
     if (items === "all") {
       const before = convStore.listSidebarState();
-      if (!apply()) return false;
-      broadcastSidebarStatePatch(before);
-      return true;
+      return () => broadcastSidebarStatePatch(before);
     }
     const conversations = new Set<string>(), folders = new Set<string>();
     for (const item of items) (item.type === "conversation" ? conversations : folders).add(item.id);
@@ -387,8 +385,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       folders: folders.size ? convStore.listFolders(folders) : [],
     });
     const before = snapshot();
+    return createdFolderId => {
+      if (createdFolderId) folders.add(createdFolderId);
+      broadcastSidebarStatePatch(before, snapshot());
+    };
+  };
+
+  const changeSidebar = (items: SidebarItemRef[] | "all", apply: () => boolean): boolean => {
+    const publish = prepareSidebarPatch(items);
     if (!apply()) return false;
-    broadcastSidebarStatePatch(before, snapshot());
+    publish();
     return true;
   };
 
@@ -4169,11 +4175,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // ── Folder/sidebar organization commands ──────────────────────
 
       case "create_folder": {
-        const previousSidebarState = convStore.listSidebarState();
-        const folder = convStore.createFolder(cmd.name, cmd.parentId ?? null, cmd.items ?? []);
+        const items = cmd.items ?? [];
+        const publish = prepareSidebarPatch(items.every(item => item.type === "conversation") ? items : "all");
+        const folder = convStore.createFolder(cmd.name, cmd.parentId ?? null, items);
         if (folder) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-          broadcastSidebarStatePatch(previousSidebarState);
+          publish(folder.id);
           log("info", `handler: created folder ${folder.id} (${folder.name})`);
         } else {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, message: "Folder name cannot be empty" });
@@ -4182,11 +4189,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "rename_folder": {
-        const previousSidebarState = convStore.listSidebarState();
+        const publish = prepareSidebarPatch([{ type: "folder", id: cmd.folderId }]);
         const ok = convStore.renameFolder(cmd.folderId, cmd.name);
         if (ok) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-          broadcastSidebarStatePatch(previousSidebarState);
+          publish();
         } else {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, message: `Folder ${cmd.folderId} not found` });
         }

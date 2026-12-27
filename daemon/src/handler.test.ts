@@ -873,7 +873,7 @@ describe("handler sidebar patches", () => {
     expect(server.broadcast).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation_moved" }));
   });
 
-  test("pins and conversation moves patch selected rows and defer the full list until a legacy client needs it", async () => {
+  test("patches selected sidebar rows and defers the full list until a legacy client needs it", async () => {
     const store = await import("./conversations");
     const { sidebarStateChanges } = await import("./sidebar-changes");
     const folder = ensureTopLevelFolder("subagents", { mutedOnCreate: true })!;
@@ -895,6 +895,8 @@ describe("handler sidebar patches", () => {
       expect(store.pin(hidden, true)).toBe(false);
       store.markUnread(first, 3);
       expect(isUnread(first)).toBe(true);
+      store.setFolderInstructions(folder.id, "context inherited by new folders");
+      const child = store.createFolder("before", folder.id)!;
       const commands: import("./protocol").Command[] = [
         { type: "pin_conversation", convId: first, pinned: true },
         { type: "pin_folder", folderId: folder.id, pinned: true },
@@ -907,6 +909,11 @@ describe("handler sidebar patches", () => {
           items: [first, "missing", second, first].map(id => ({ type: "conversation" as const, id })) },
         { type: "move_sidebar_items", parentId: null, placement: "bottom",
           items: [{ type: "conversation", id: first }] },
+        { type: "create_folder", name: "empty", parentId: folder.id },
+        { type: "create_folder", name: "grouped", parentId: folder.id,
+          items: [second, "missing", second].map(id => ({ type: "conversation" as const, id })) },
+        { type: "rename_folder", folderId: child.id, name: "renamed" },
+        { type: "rename_folder", folderId: child.id, name: " renamed " },
       ];
       for (const cmd of commands) {
         const before = store.listSidebarState();
@@ -923,6 +930,13 @@ describe("handler sidebar patches", () => {
       }
       expect(store.getSummary(hidden)?.pinned).toBe(false);
       expect(isUnread(first)).toBe(false);
+      const grouped = store.listFolders().find(row => row.id === store.getSummary(second)?.folderId);
+      expect(grouped?.parentId).toBe(folder.id);
+      expect(grouped?.effectiveInstructions).toContain("context inherited by new folders");
+      await handle({} as never, { type: "undo_delete" });
+      expect(store.listFolders().find(row => row.id === child.id)?.name).toBe("before");
+      await handle({} as never, { type: "redo_delete" });
+      expect(store.listFolders().find(row => row.id === child.id)?.name).toBe("renamed");
 
       // Moving a folder changes the mute status of unselected descendants.
       const nested = store.createFolder("nested", null, [{ type: "conversation", id: first }])!;
