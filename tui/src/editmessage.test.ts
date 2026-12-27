@@ -652,3 +652,23 @@ test("a pending voice job does not replace a peer message posted at the same mil
   openEditMessageModal(state);
   expect(state.editMessagePrompt?.items.map(item => item.text)).toEqual([peer.text, live.text]);
 });
+
+for (const alias of [false, true]) {
+  test(`a ${alias ? "refreshed" : "live"} transcription before another prompt does not shift the rewind boundary`, () => {
+    const state = createInitialState();
+    state.convId = "voice";
+    state.historyStartUserIndex = 13;
+    const live: UserMessage = { role: "user", text: "draft ⠹ Transcribing…",
+      metadata: { startedAt: 42, endedAt: null, tokens: 0, model: state.model } };
+    const snapshot = alias ? { ...live, text: "draft ⠏ Transcribing…" } : live;
+    const peer: UserMessage = { role: "user", text: "another device",
+      metadata: { startedAt: 42, endedAt: 42, tokens: 0, model: state.model } };
+    state.messages = [snapshot, peer];
+    state.voiceMessage = { message: live, phase: "transcribing", frameIndex: 1 };
+    openEditMessageModal(state);
+    expect(confirmEditMessage(state)).toMatchObject({ action: "edit_sent", text: peer.text, userMessageIndex: 13 });
+    expect(applyOptimisticEditMessageUnwind(state, 13)).toBe(true);
+    expect(state.messages).toEqual([snapshot]);
+    expect(state.historyTotalEntries).toBe(0);
+  });
+}
