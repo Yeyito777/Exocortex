@@ -438,7 +438,18 @@ function promptCommandShorthand(state: RenderState, text: string, first: WordPos
   // Exact /queue arguments are always literal. Building the popup here
   // would search the entire sidebar again just to discard the result.
   if (first.word === "/queue" && line.length > first.word.length) return null;
-  const [best] = commandCompletions(state, line);
+  // A shorter prefix such as /q also leaves its target literal. Search
+  // the whole sidebar only when a target could beat another completion.
+  const roots = [...commandList(), ...macroList()];
+  const argsFor = slashArgRegistry(state, getCommandArgs);
+  let skippedQueue = false;
+  const [other] = searchSlashCompletions(line, roots, (root, typedArgs) => {
+    if (root !== "/queue") return argsFor(root, typedArgs);
+    skippedQueue = true;
+    return {};
+  });
+  if (!other) return null;
+  const best = skippedQueue ? searchSlashCompletions(line, roots, argsFor)[0] : other;
   // A destructive argument is never guessed: unless typed out, the text goes as typed.
   if (!best || !typedOut(best, line)) return null;
   const replacement = completionInsertText(best);

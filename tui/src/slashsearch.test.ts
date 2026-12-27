@@ -108,14 +108,24 @@ describe("slash shorthand resolution", () => {
 
   test("never rewrites /queue targets", () => {
     const state = fixture();
+    let reads = 0;
     state.sidebar.conversations = [{
       id: "conv-fix", provider: "openai", model: "gpt-5.4", effort: "high", fastMode: false,
-      createdAt: 1, updatedAt: 1, messageCount: 0, title: "Fix login bug",
+      createdAt: 1, updatedAt: 1, messageCount: 0, get title() { reads++; return "Fix login bug"; },
       marked: false, pinned: false, streaming: false, unread: false, sortOrder: 1,
     }];
     expect(resolveSlashShorthands(state, "/queue fix")).toBe("/queue fix");
     expect(resolveSlashShorthands(state, "/que fix")).toBe("/que fix");
     expect(resolveSlashShorthands(state, "do it /queue fix")).toBe("do it /queue fix");
+    expect(getPromptHighlightRanges(state, "/q fix")).toEqual([]);
+    expect(reads).toBe(0);
+
+    // A competing command still needs the popup's actual winner.
+    expect(resolveSlashShorthands(state, "/e edium")).toBe("/effort medium");
+    state.sidebar.conversations[0] = { ...state.sidebar.conversations[0]!, title: "Edium" };
+    expect(commandCompletions(state, "/e edium")[0]?.name).toBe("/queue Edium");
+    expect(resolveSlashShorthands(state, "/e edium")).toBe("/e edium");
+    expect(resolveSlashShorthands(state, "/e high")).toBe("/effort high");
   });
 
   test("both /queue popups rank only possible matches, including chat IDs", () => {
