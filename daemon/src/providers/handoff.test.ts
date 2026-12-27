@@ -93,6 +93,35 @@ describe("tool calls paired for strict APIs", () => {
     expect(pairToolCalls(history)).toBe(history);
   });
 
+  test("parallel calls may answer out of order without changing the messages", () => {
+    const history: ApiMessage[] = [
+      { role: "assistant", content: ["a", "b"].map(id => ({ type: "tool_use", id, name: "bash", input: {} })) },
+      { role: "user", content: [
+        { type: "tool_result", tool_use_id: "b", content: "ok" }, image,
+        { type: "tool_result", tool_use_id: "a", content: "ok" },
+      ] },
+    ];
+    expect(pairToolCalls(history)).toBe(history);
+    expect(pairToolCalls(history, true)).toBe(history);
+  });
+
+  test("repeated repairs preserve the source and isolate placeholders between requests", () => {
+    const history: ApiMessage[] = [
+      ...["a", "b", "c"].map((id): ApiMessage => ({ role: "assistant", content: [{ type: "tool_use", id, name: "bash", input: {} }] })),
+      { role: "user", content: "next" },
+      { role: "assistant", content: [{ type: "tool_use", id: "d", name: "bash", input: {} }] },
+    ];
+    const original = structuredClone(history);
+    const paired = pairToolCalls(history);
+    const missing = (id: string) => ({ type: "tool_result" as const, tool_use_id: id, content: MISSING_TOOL_RESULT, is_error: true });
+    expect(paired).toEqual([
+      history[0], { role: "user", content: [missing("a")] }, history[1], { role: "user", content: [missing("b")] },
+      history[2], { role: "user", content: [missing("c"), { type: "text", text: "next" }] }, history[4], { role: "user", content: [missing("d")] },
+    ]);
+    expect(pairToolCalls(history)[1].content).not.toBe(paired[1].content);
+    expect(history).toEqual(original);
+  });
+
   test("an unanswered call gets a placeholder and a stray result is dropped", () => {
     const history: ApiMessage[] = [
       { role: "user", content: "go" },

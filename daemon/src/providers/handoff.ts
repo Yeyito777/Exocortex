@@ -194,6 +194,36 @@ function placeholders(ids: string[]): ApiContentBlock[] {
   return ids.map(id => ({ type: "tool_result", tool_use_id: id, content: MISSING_TOOL_RESULT, is_error: true }));
 }
 
+/** The usual case takes no sets or temporary blocks. Parallel results
+ * that came back in another order still go through the full check. */
+function answeredInOrder(content: ApiMessage["content"], open: string[]): boolean {
+  let next = 0;
+  if (typeof content !== "string") {
+    for (const block of content) {
+      if (block.type !== "tool_result") continue;
+      if (next === open.length || block.tool_use_id !== open[next]) return false;
+      next++;
+    }
+  }
+  return next === open.length;
+}
+
+function repairResults(message: ApiMessage, open: string[], keepStrayResults: boolean): ApiMessage {
+  const blocks: ApiContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+  const calls = new Set(open);
+  const answered = new Set<string>();
+  let stray = false;
+  for (const block of blocks) {
+    if (block.type !== "tool_result") continue;
+    if (keepStrayResults || calls.has(block.tool_use_id)) answered.add(block.tool_use_id);
+    else stray = true;
+  }
+  const missing = open.filter(id => !answered.has(id));
+  if (!stray && !missing.length) return message;
+  const kept = blocks.filter(block => block.type === "tool_result" && answered.has(block.tool_use_id));
+  return { ...message, content: [...kept, ...placeholders(missing), ...blocks.filter(block => block.type !== "tool_result")] };
+}
+
 /**
  * History with every tool call answered by the message after it and every
  * tool result answering a call just before it, as the OpenAI and
@@ -204,35 +234,29 @@ function placeholders(ids: string[]): ApiContentBlock[] {
  * `messages` itself when nothing changes.
  */
 export function pairToolCalls(messages: ApiMessage[], keepStrayResults = false): ApiMessage[] {
-  let out: ApiMessage[] | null = null;
-  const copy = (): ApiMessage[] => (out ??= messages.slice());
-  let inserted = 0;
-  let open: string[] = [];
+  // Copy only up to the first repair. Inserting each placeholder in the
+  // middle of a full copy repeatedly moves all the messages after it.
+  let out: ApiMessage[] | undefined;
+  const open: string[] = [];
   for (let i = 0; i < messages.length; i++) {
-    const message = messages[i];
+    let message = messages[i];
     if (message.role === "assistant") {
       if (open.length > 0) {
-        copy().splice(i + inserted, 0, { role: "user", content: placeholders(open) });
-        inserted++;
+        (out ??= messages.slice(0, i)).push({ role: "user", content: placeholders(open) });
+        open.length = 0;
       }
-      open = typeof message.content === "string" ? [] : message.content.flatMap(block => block.type === "tool_use" ? [block.id] : []);
-      continue;
+      if (typeof message.content !== "string") {
+        for (const block of message.content) if (block.type === "tool_use") open.push(block.id);
+      }
+    } else {
+      if (!answeredInOrder(message.content, open)) {
+        message = repairResults(message, open, keepStrayResults);
+        if (message !== messages[i]) out ??= messages.slice(0, i);
+      }
+      open.length = 0;
     }
-    const blocks: ApiContentBlock[] = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
-    const calls = new Set(open);
-    if (keepStrayResults) for (const block of blocks) if (block.type === "tool_result") calls.add(block.tool_use_id);
-    const answered = new Set(blocks.flatMap(block => block.type === "tool_result" && calls.has(block.tool_use_id) ? [block.tool_use_id] : []));
-    const missing = open.filter(id => !answered.has(id));
-    const stray = blocks.some(block => block.type === "tool_result" && !calls.has(block.tool_use_id));
-    if (missing.length > 0 || stray) {
-      const kept = blocks.filter(block => block.type !== "tool_result" || calls.has(block.tool_use_id));
-      copy()[i + inserted] = {
-        ...message,
-        content: [...kept.filter(block => block.type === "tool_result"), ...placeholders(missing), ...kept.filter(block => block.type !== "tool_result")],
-      };
-    }
-    open = [];
+    out?.push(message);
   }
-  if (open.length > 0) copy().push({ role: "user", content: placeholders(open) });
+  if (open.length > 0) (out ??= messages.slice()).push({ role: "user", content: placeholders(open) });
   return out ?? messages;
 }
