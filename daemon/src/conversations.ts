@@ -2566,7 +2566,7 @@ export function loadFromDisk(): LoadFromDiskStats {
   unread.clear();
   unreadCounts.clear();
   let staleUnreadCount = 0;
-  for (const id of persistence.loadUnreadConversationIds()) {
+  for (const id of persistence.loadUnreadConversationIds(summaries)) {
     if (summaries.has(id) && !areConversationNotificationsMuted(id)) unread.add(id);
     else staleUnreadCount++;
   }

@@ -312,8 +312,8 @@ export function saveUnreadCounts(counts: Record<string, number>): void {
   else jsonPersistence.saveUnreadCounts(counts);
 }
 
-export function loadUnreadConversationIds(): string[] {
-  return backend === "sqlite" ? store().loadUnreadConversationIds() : jsonPersistence.loadUnreadConversationIds();
+export function loadUnreadConversationIds(live?: ReadonlyMap<string, PersistedConversationSummary>): string[] {
+  return backend === "sqlite" ? store().loadUnreadConversationIds(live) : jsonPersistence.loadUnreadConversationIds();
 }
 
 export function saveUnreadConversationIds(ids: Iterable<string>): void {

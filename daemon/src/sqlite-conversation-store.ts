@@ -1708,7 +1708,8 @@ export class SqliteConversationStore implements ConversationRepository {
   }
 
   loadConversationIndex(): LoadConversationIndexResult {
-    return { summaries: this.listSummaries(), reused: this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM conversations WHERE deleted_at IS NULL").get()!.count, rebuilt: 0, removed: 0, saved: false };
+    const summaries = this.listSummaries();
+    return { summaries, reused: summaries.length, rebuilt: 0, removed: 0, saved: false };
   }
 
   load(id: string, includeDeleted = false): Conversation | null {
@@ -3569,12 +3570,15 @@ export class SqliteConversationStore implements ConversationRepository {
     else this.setMetadata(UNREAD_COUNTS_KEY, JSON.stringify(counts));
   }
 
-  loadUnreadConversationIds(): string[] {
-    return this.db.query<{ conversation_id: string }, []>(`
+  /** Startup already has the live index in memory. Joining it again can
+   * scan every chat on disk even when there isn't a single unread row. */
+  loadUnreadConversationIds(live?: ReadonlyMap<string, PersistedConversationSummary>): string[] {
+    const ids = this.db.query<{ conversation_id: string }, []>(`
       SELECT u.conversation_id FROM unread_conversations u
-      JOIN conversations c ON c.id=u.conversation_id
-      WHERE c.deleted_at IS NULL ORDER BY u.marked_at, u.conversation_id
+      ${live ? "" : "JOIN conversations c ON c.id=u.conversation_id WHERE c.deleted_at IS NULL"}
+      ORDER BY u.marked_at, u.conversation_id
     `).all().map((row) => row.conversation_id);
+    return live ? ids.filter(id => live.has(id)) : ids;
   }
 
   saveUnreadConversationIds(ids: Iterable<string>): void {

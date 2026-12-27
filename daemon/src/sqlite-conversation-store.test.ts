@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,6 +40,24 @@ function savedFixture(store: SqliteConversationStore, id: string) {
   store.save(conv);
   return conv;
 }
+
+test("startup reads the live conversation list once for summaries, counts, and unread membership", () => {
+  const store = new SqliteConversationStore({ path: pathFor("unread-index").path });
+  for (const id of ["one", "two", "old"]) savedFixture(store, id);
+  store.saveUnreadConversationIds(["two", "old", "one"]);
+  // A stale unread marker must not bring a deleted chat back.
+  store.db.run("UPDATE conversations SET deleted_at=1 WHERE id='old'");
+  const queries = spyOn(store.db, "query");
+  try {
+    const index = store.loadConversationIndex();
+    const live = new Map(index.summaries.map(row => [row.id, row]));
+    expect(index.reused).toBe(2);
+    expect(store.loadUnreadConversationIds(live)).toEqual(["two", "one"]);
+    expect(queries.mock.calls.filter(([sql]) => /\b(?:FROM|JOIN)\s+conversations\b/i.test(sql))).toHaveLength(1);
+  } finally { queries.mockRestore(); }
+  expect(store.loadUnreadConversationIds()).toEqual(["two", "one"]);
+  store.close();
+});
 
 test("Ultrafast survives reopen, summaries, display pages, and direct clone", () => {
   const { path } = pathFor("ultrafast");
