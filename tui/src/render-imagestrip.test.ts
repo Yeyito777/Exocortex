@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { render } from "./render";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { captureRender as capture } from "./testhelpers/smoothframes";
 import { createInitialState, type RenderState } from "./state";
 import {
   configureInlineImages,
@@ -20,21 +20,6 @@ import type { ImageRef } from "./messages";
 import { termWidth } from "./textwidth";
 import { invalidateFrame } from "./frame";
 import { theme } from "./theme";
-
-function capture(state: RenderState): string {
-  let out = "";
-  const write = process.stdout.write.bind(process.stdout);
-  process.stdout.write = ((chunk: string | Uint8Array) => {
-    out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-    return true;
-  }) as typeof process.stdout.write;
-  try {
-    render(state);
-  } finally {
-    process.stdout.write = write as typeof process.stdout.write;
-  }
-  return out;
-}
 
 /** A whole frame, as after a resize: every row written, not just those that changed. */
 function invalidated(state: RenderState): string {
@@ -119,7 +104,10 @@ function focusHistoryAt(state: RenderState, row: number, col: number): void {
 }
 
 beforeEach(() => inlineImagesInternalsForTest.reset());
-afterEach(() => inlineImagesInternalsForTest.reset());
+afterEach(() => {
+  inlineImagesInternalsForTest.reset();
+  jest.useRealTimers();
+});
 
 describe("strip layout", () => {
   const limits = { cols: 56, rows: 12 };
@@ -265,32 +253,27 @@ describe("strip in history", () => {
   });
 
   test("an attached image missing from the store shows unavailable at once and stays so", async () => {
+    jest.useFakeTimers();
     let fetches = 0;
-    configureInlineImages({ fetch: async () => { fetches++; throw new Error("get_image: image not found"); }, onChange: () => {} });
     setInlineImageMode("kitty");
+    const settled = Promise.withResolvers<void>();
+    configureInlineImages({ fetch: async () => { fetches++; throw new Error("get_image: image not found"); }, onChange: settled.resolve });
     const state = stripState(refs(1));
     showStrip(state);
     const screen = () => stripAnsi(invalidated(state));
     expect(screen()).toContain("loading image…");
-    await Bun.sleep(0);
+    await settled.promise;
     // Unlike a just-sent paste, there is nothing to wait for: no retries.
     expect(screen()).toContain("⚠ image unavailable: get_image: image not found");
-    await Bun.sleep(600);
+    jest.advanceTimersByTime(600);
     expect(fetches).toBe(1);
     expect(screen()).not.toContain("loading image…");
     // Nor is it asked for again every few seconds while it stays on screen; a new connection may have it.
-    const now = Date.now;
-    Date.now = () => now() + 60_000;
-    try {
-      screen();
-      await Bun.sleep(0);
-      expect(fetches).toBe(1);
-    } finally {
-      Date.now = now;
-    }
+    jest.advanceTimersByTime(60_000);
+    screen();
+    expect(fetches).toBe(1);
     retryFailedImagePreviews();
     screen();
-    await Bun.sleep(0);
     expect(fetches).toBe(2);
   });
 

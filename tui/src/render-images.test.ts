@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { render } from "./render";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
+import { captureRender as capture } from "./testhelpers/smoothframes";
 import { createInitialState, type RenderState } from "./state";
 import { configureInlineImages, inlineImagesInternalsForTest, setInlineImageCellSize, setInlineImageMode, type InlineImageTarget } from "./inlineimages";
 import { handleImageModalKey, renderImageModal } from "./imagemodal";
@@ -16,21 +16,6 @@ import { renderSidebarActionMenu, sidebarActionMenuAnchorRow, SIDEBAR_WIDTH } fr
 import { openSelectedSidebarActionMenu } from "./sidebar/actionmenu";
 import { SmoothScroller, markScrollIntent, setSmoothScroller } from "./smoothscroll";
 import { invalidateFrame } from "./frame";
-
-function capture(state: RenderState): string {
-  let out = "";
-  const write = process.stdout.write.bind(process.stdout);
-  process.stdout.write = ((chunk: string | Uint8Array) => {
-    out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
-    return true;
-  }) as typeof process.stdout.write;
-  try {
-    render(state);
-  } finally {
-    process.stdout.write = write as typeof process.stdout.write;
-  }
-  return out;
-}
 
 const placements = (out: string) => [...out.matchAll(/\x1b\[(\d+);(\d+)H\x1b_G(a=p[^;]*);/g)].map(match => ({ row: Number(match[1]), col: Number(match[2]), controls: match[3] }));
 
@@ -64,7 +49,10 @@ async function readyFrame(state: RenderState): Promise<string> {
 }
 
 beforeEach(() => inlineImagesInternalsForTest.reset());
-afterEach(() => inlineImagesInternalsForTest.reset());
+afterEach(() => {
+  inlineImagesInternalsForTest.reset();
+  jest.useRealTimers();
+});
 
 /** Scroll so the image's top sits on viewport row 5. */
 function showImage(state: RenderState): void {
@@ -737,31 +725,34 @@ describe("a just-sent pasted image", () => {
   });
 
   test("a fetch that races the daemon storing the message shows loading, then the image", async () => {
+    jest.useFakeTimers();
     // The half-block fallback needs a daemon preview; the first one arrives
     // before the daemon has stored the message.
+    setInlineImageMode("halfblock");
     let fetches = 0;
-    let changes = 0;
+    let changed = Promise.withResolvers<void>();
     configureInlineImages({
       fetch: async request => {
         if (++fetches === 1) throw new Error("get_image: image not found");
         return { format: "rgba", width: request.width, height: request.height, base64: Buffer.alloc(request.width * request.height * 4, 128).toString("base64") };
       },
-      onChange: () => { changes++; },
+      onChange: () => changed.resolve(),
     });
-    setInlineImageMode("halfblock");
     const state = sentState();
     const history = () => stripAnsi(buildMessageLines(state, 96).lines.join("\n"));
     expect(history()).toContain("loading image…");
-    await Bun.sleep(0);
+    await changed.promise;
     expect(fetches).toBe(1);
     expect(history()).toContain("loading image…");
     expect(history()).not.toContain("image unavailable");
 
     // The retry needs no user action: it fires on its own and asks for a frame.
-    const changesBefore = changes;
-    await Bun.sleep(400);
+    changed = Promise.withResolvers<void>();
+    jest.advanceTimersByTime(249);
+    expect(fetches).toBe(1);
+    jest.advanceTimersByTime(1);
     expect(fetches).toBe(2);
-    expect(changes).toBeGreaterThan(changesBefore);
+    await changed.promise;
     expect(history()).toContain("▀▀▀▀");
     expect(history()).not.toContain("loading image…");
   });

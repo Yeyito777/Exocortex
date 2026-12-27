@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test";
 import {
   configureInlineImages,
   fitImageBox,
@@ -22,7 +22,10 @@ import { stripAnsi } from "./historycursor";
 const source: InlineImageSource = { imageId: "a".repeat(64), width: 800, height: 400, mediaType: "image/png", sizeBytes: 90_000, name: "chart.png" };
 
 beforeEach(() => inlineImagesInternalsForTest.reset());
-afterEach(() => inlineImagesInternalsForTest.reset());
+afterEach(() => {
+  inlineImagesInternalsForTest.reset();
+  jest.useRealTimers();
+});
 
 describe("layout", () => {
   test("fits within the box and keeps the aspect ratio in cells", () => {
@@ -182,11 +185,14 @@ describe("pasted images", () => {
   });
 
   test("permanent errors are not retried", async () => {
+    jest.useFakeTimers();
     let calls = 0;
-    configureInlineImages({ fetch: async () => { calls++; throw new Error("get_image: inline images are disabled on this daemon"); }, onChange: () => {} });
+    const settled = Promise.withResolvers<void>();
+    configureInlineImages({ fetch: async () => { calls++; throw new Error("get_image: inline images are disabled on this daemon"); }, onChange: settled.resolve });
     const { localBase64: _, ...remote } = pasted;
     kittyPreview(remote, { cols: 4, rows: 2 });
-    await Bun.sleep(300);
+    await settled.promise;
+    jest.advanceTimersByTime(60_000);
     expect(kittyPreview(remote, { cols: 4, rows: 2 })).toMatchObject({ phase: "error" });
     expect(calls).toBe(1);
   });
