@@ -517,6 +517,18 @@ describe("app commands during startup", () => {
   });
 });
 
+test("a failed startup queue check stays handled until main awaits it", async () => {
+  const failure = new Error("receipt read failed");
+  const check = spyOn(convStore, "dropDeliveredQueueEntries").mockRejectedValueOnce(failure);
+  try {
+    const { apps, queueChecked } = appApi.startAppAndQueueRecovery();
+    await apps;
+    // main waits for other services between starting and joining the queue check.
+    await new Promise<void>(done => setImmediate(done));
+    await expect(queueChecked).rejects.toBe(failure);
+  } finally { check.mockRestore(); }
+});
+
 test("an enqueue during startup app expiry preserves the old durable queue", async () => {
   const { client } = await asApp();
   const expiring = await createApp(client, { lifetime: "temporary", idleTtlMs: 60_000 });

@@ -998,6 +998,9 @@ export function startAppAndQueueRecovery() {
   // History wins if the previous daemon crashed after storing a prompt
   // but before removing its queued copy.
   const queueChecked = convStore.dropDeliveredQueueEntries();
+  // Main awaits the original promise before opening delivery. Until then a
+  // rejection must not start a concurrent unhandled-rejection shutdown.
+  void queueChecked.catch(() => {});
   return { apps, queuedMessageCount, queueChecked };
 }
 
