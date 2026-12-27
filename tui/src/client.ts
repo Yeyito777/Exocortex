@@ -195,7 +195,7 @@ export class DaemonClient {
    */
   private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number; writes: number; conflictingEcho?: true }>();
   private readonly btwMutationReplay = new BtwMutationReplay();
-  private refusedBtw?: (convId: string, query: string) => void;
+  private returnedBtw?: (convId: string, query: string, reason: "refused" | "switch") => void;
   /** Original issuance order shared by connected-unresolved and offline commands. */
   private commandSequences = new WeakMap<Command, number>();
   private nextCommandSequence = 0;
@@ -624,8 +624,8 @@ export class DaemonClient {
     });
   }
 
-  onBtwQuestionRefused(handler: (convId: string, query: string) => void): void {
-    this.refusedBtw = handler;
+  onBtwQuestionReturned(handler: (convId: string, query: string, reason: "refused" | "switch") => void): void {
+    this.returnedBtw = handler;
   }
 
   onConnectionLost(handler: (shutdownMode: DaemonShutdownMode | null) => void): void {
@@ -1093,6 +1093,9 @@ export class DaemonClient {
     this.unresolvedStops.clear();
     this.unresolvedUnwindCommands.clear();
     this.unresolvedSendCommands.clear();
+    for (const { command } of this.btwMutationReplay.values()) {
+      if (command.type !== "btw_close") this.returnedBtw?.(command.convId, command.query, "switch");
+    }
     this.btwMutationReplay.clear();
     if (dropped > 0) log("info", `ssh transport: dropped ${dropped} unsent/unresolved command(s) for the previous route`);
   }
@@ -2031,7 +2034,7 @@ export class DaemonClient {
         if ((event.type === "ack" || event.type === "error") && event.reqId) this.unresolvedStops.delete(event.reqId);
         const refused = this.btwMutationReplay.settle(event);
         if (refused === "retry") continue;
-        if (refused) this.refusedBtw?.(refused.convId, refused.query);
+        if (refused) this.returnedBtw?.(refused.convId, refused.query, "refused");
         let handledByCallback = this.settleSendCommand(event);
 
         // Intercept request-scoped responses so they do not also surface as

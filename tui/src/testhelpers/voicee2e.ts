@@ -265,7 +265,7 @@ export function useVoiceTui({ bundle = false } = {}) {
     cleanupFns.push(() => rmSync(tempRoot, { recursive: true, force: true }));
 
     const configDir = join(tempRoot, "config");
-    const { socketPath } = fixtureDaemonPaths(configDir);
+    const { runtime, socketPath } = fixtureDaemonPaths(configDir);
     cleanupFns.push(() => rmSync(socketPath, { force: true }));
 
     const fakeBin = join(tempRoot, "bin");
@@ -289,6 +289,13 @@ socket.on("close", () => process.exit(0));
       chmodSync(fakeSsh, 0o755);
     }
 
+    const relaunch = () => startWindow(route, configDir, fakeBin, remoteSocketPath, fakeDaemon, localDaemon);
+    return { ...await relaunch(), runtime, relaunch };
+  }
+
+  async function startWindow(route: "ssh" | "local", configDir: string, fakeBin: string, remoteSocketPath: string,
+                             fakeDaemon: FakeDaemon, localDaemon: FakeDaemon) {
+    const offset = fakeDaemon.commands.length;
     const proc = Bun.spawn([...command, ...(route === "ssh" ? ["--ssh", "fixture"] : [])], {
       cwd: repoRoot,
       env: {
@@ -306,6 +313,7 @@ socket.on("close", () => process.exit(0));
       stderr: "pipe",
     });
     cleanupFns.push(async () => {
+      if (proc.exitCode !== null || proc.signalCode) return;
       proc.stdin?.write("\x03");
       proc.kill("SIGTERM");
       await Promise.race([proc.exited.catch(() => {}), delay(500)]);
@@ -317,7 +325,7 @@ socket.on("close", () => process.exit(0));
     const stderrText = await readStream(proc.stderr);
 
     // Starting the TUI is the slow part of these tests under load.
-    await waitFor(() => fakeDaemon.commands.some(command => command.type === "client_capabilities"), 8_000);
+    await waitFor(() => fakeDaemon.commands.slice(offset).some(command => command.type === "client_capabilities"), 8_000);
     // Keys sent before the UI is up on its route (the SSH progress view, the
     // route-switch reset) don't reach the prompt.
     await waitFor(() => {

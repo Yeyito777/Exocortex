@@ -94,9 +94,9 @@ export function openEditMessageModal(state: RenderState): void {
     });
   }
 
-  // These prompts never went to the daemon. Offer them only at the
-  // original destination, without rewinding any real messages.
-  for (const [message, convId] of state.keptDrafts) {
+  // Refused or unconfirmed. Recall only at the original destination,
+  // without rewinding any real messages.
+  for (const drafts of [state.keptDrafts, state.routeDrafts]) for (const [message, convId] of drafts) {
     if (convId !== state.convId) continue;
     items.push({ userMessageIndex: EDIT_INDEX_QUEUED, keptDraft: true, text: message.text,
       images: message.images, message, isQueued: false });
@@ -304,7 +304,8 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
   let expectedLastUser: ReviewedTail | null = null;
   let expectedQueue: ReviewedQueue | null = null;
   if (item.keptDraft) {
-    if (!item.message || state.keptDrafts.get(item.message) !== state.convId || !state.keptDrafts.delete(item.message)) return { action: "stale_message" };
+    const drafts = item.message && state.routeDrafts.has(item.message) ? state.routeDrafts : state.keptDrafts;
+    if (!item.message || drafts.get(item.message) !== state.convId || !drafts.delete(item.message)) return { action: "stale_message" };
     target = item.message;
     state.messages = state.messages.filter(row => row !== target);
   } else if (item.waitingForSignIn) {

@@ -169,16 +169,16 @@ export function noteResentDirectSends(state: RenderState, commands: readonly Com
 
 /**
  * The TUI is switching to another daemon, and the client drops what it never
- * got an answer for: unconfirmed sends go back to the prompt.
+ * got an answer for. Keep these with their original chat for manual recall.
  */
-export function returnUnconfirmedSendsToPrompt(state: RenderState): number {
+export function keepUnconfirmedSends(state: RenderState): number {
   const sends = state.unconfirmedSends;
   state.unconfirmedSends = [];
   for (const send of sends) {
     const index = state.messages.indexOf(send.message);
     if (index !== -1) state.messages.splice(index, 1);
     if (state.pendingAI?.metadata?.startedAt === send.startedAt && state.pendingAI.blocks.length === 0) clearPendingAI(state);
-    restoreToPrompt(state, send.message);
+    state.routeDrafts.set(send.message, state.sidebar.optimisticConversations.has(send.convId) ? null : send.convId);
   }
   return sends.length;
 }

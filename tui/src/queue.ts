@@ -192,6 +192,16 @@ export function enqueueQueuedCommand(
   return true;
 }
 
+/** Recover only the owner's words and attachments, never a pending action. */
+export function queueDraft(state: RenderState, entry: QueuedMessage): UserMessage {
+  const { convId, text, images } = entry;
+  const at = entry.createdAt ?? Date.now();
+  const quote = entry.replyQuote ?? (state.convId === convId ? waitingQuote(state, entry)
+    : entry.replyTo ? { id: entry.replyTo, author: "agent" as const, excerpt: "", at: 0 } : null);
+  return { role: "user", text, images,
+    metadata: quote ? { startedAt: at, endedAt: at, model: "", tokens: 0, replyTo: quote } : null };
+}
+
 /**
  * Settle a queue mutation the daemon rejected. A failed enqueue drops its
  * optimistic row (it would otherwise wait forever for a canonical copy); a
@@ -209,9 +219,8 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   if (rejected.command || rejected.automation) return true;
   const { convId, text, images } = rejected;
   const at = rejected.createdAt ?? Date.now();
-  const quote = rejected.replyQuote ?? (state.convId === convId ? waitingQuote(state, rejected) : null);
-  const draft: UserMessage = { role: "user", text, images,
-    metadata: quote ? { startedAt: at, endedAt: at, model: "", tokens: 0, replyTo: quote } : null };
+  const draft = queueDraft(state, rejected);
+  const quote = draft.metadata?.replyTo;
   const first = isNewConversationQueuedMessage(rejected);
   if (!rejected.fromChat || first) {
     // A reserved conversation never came into existence. Like a refused

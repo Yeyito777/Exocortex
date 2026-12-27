@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("voice recall real TUI flow", () => {
@@ -91,6 +93,82 @@ describe("voice recall real TUI flow", () => {
       type: "send_message", convId, text: "waiting for network", directSendId: expect.any(String),
     })]);
   }, 15_000);
+
+  for (const kind of ["sent", "queued", "first", "aside"] as const) {
+    test(`switching daemons keeps an unconfirmed ${kind} prompt only on the original route`, async () => {
+      if (process.platform === "win32") return;
+      const { proc, screen, fakeDaemon, localDaemon } = await launchVoiceTui("ssh");
+      const rows = () => screen.plainRows().join("\n");
+      const paste = (text: string) => proc.stdin.write("\x1b[200~" + text + "\x1b[201~\r");
+      const convId = "original";
+      if (kind !== "first") {
+        fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5",
+          effort: "high", fastMode: false });
+        await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+      }
+      const text = "only on original";
+      paste(kind === "queued" ? text + " /queue 5m" : kind === "aside" ? "/btw " + text : text);
+      const dispatched = () => fakeDaemon.commands.filter(c => isUserMessageDispatchCommand(c) || c.type === "btw_query");
+      const request = await waitFor(() => dispatched()[0]);
+      expect(request.type).toBe(kind === "sent" ? "send_message" : kind === "first" ? "new_conversation"
+        : kind === "aside" ? "btw_query" : "queue_message");
+      const localBefore = localDaemon.commands.length;
+      paste("/ssh cancel");
+      await waitFor(() => localDaemon.commands.slice(localBefore).some(c => c.type === "ping"));
+      await waitFor(() => rows().includes("Connected daemon: local"));
+      const notice = "1 message to fixture wasn't confirmed. Kept.";
+      expect(rows()).toContain(notice);
+      expect(rows()).not.toContain(text);
+      const before = fakeDaemon.commands.length;
+      paste("/ssh fixture");
+      await waitFor(() => fakeDaemon.commands.slice(before).some(c => c.type === "ping"));
+      if (kind !== "first") await waitFor(() => fakeDaemon.commands.slice(before).some(c => c.type === "load_conversation" && c.convId === convId));
+      await waitFor(() => rows().includes("Delivery unconfirmed"));
+      expect(rows()).toContain(notice);
+      expect(rows()).toContain(text);
+      proc.stdin.write("\x17\x1b[200~probe\x1b[201~");
+      await waitFor(() => rows().includes("Edit message:") || rows().includes("probe"));
+      expect(rows()).toContain(text);
+      proc.stdin.write("\r");
+      await waitFor(() => !rows().includes("Edit message:"));
+      expect(rows()).toContain(kind === "aside" ? "/btw " + text : text);
+      expect(rows()).not.toContain("Delivery unconfirmed");
+      expect(dispatched()).toEqual([request]);
+      expect(localDaemon.commands.filter(c => isUserMessageDispatchCommand(c) || c.type === "btw_query")).toEqual([]);
+    }, 20_000);
+  }
+
+  for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+    test(`a switched first prompt survives ${signal} and a fresh TUI without resubmission`, async () => {
+      if (process.platform === "win32") return;
+      const { proc, screen, fakeDaemon, localDaemon, runtime, relaunch } = await launchVoiceTui("ssh");
+      const text = "my unconfirmed first prompt";
+      const commands = () => fakeDaemon.commands.filter(isUserMessageDispatchCommand);
+      proc.stdin.write(text + "\r");
+      await waitFor(() => commands()[0]);
+      proc.stdin.write("/ssh cancel\r");
+      await waitFor(() => screen.plainRows().some(row => row.includes("Connected daemon: local")));
+      expect(screen.plainRows().join("\n")).not.toContain(text);
+      const path = (pid: number) => join(runtime, "prompt-drafts", "unconfirmed", pid + ".json");
+      if (signal === "SIGKILL") await waitFor(() => existsSync(path(proc.pid)));
+      proc.kill(signal);
+      await proc.exited;
+
+      const next = await relaunch();
+      const rows = () => next.screen.plainRows().join("\n");
+      await waitFor(() => rows().includes("Delivery unconfirmed"));
+      expect(rows()).toContain(text);
+      expect(rows()).toContain("1 message to fixture wasn't confirmed. Kept.");
+      expect(existsSync(path(next.proc.pid))).toBe(true);
+      next.proc.stdin.write("\x17");
+      await waitFor(() => rows().includes("Edit message:"));
+      next.proc.stdin.write("\r");
+      await waitFor(() => !rows().includes("Delivery unconfirmed") && !existsSync(path(next.proc.pid)));
+      expect(rows()).toContain(text);
+      expect(commands()).toHaveLength(1);
+      expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+    }, 20_000);
+  }
 
   test("a daemon switch keeps submitted dictation on its original route for manual recall", async () => {
     if (process.platform === "win32") return;

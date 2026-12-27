@@ -5,7 +5,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type User
 import type { DisplayEntry, Event } from "./protocol";
 import { cancelQueuePrompt, confirmQueueMessage, openQueuePrompt } from "./queue";
 import { turnRequestId } from "./request-ids";
-import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, restoreUnconfirmedSends, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, restoreUnconfirmedSends, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
 import { createInitialState, isStreaming, type RenderState } from "./state";
 
 const CONV = "conv-send";
@@ -423,17 +423,18 @@ describe("optimistic direct sends", () => {
     expect((state.pendingAI as RenderState["pendingAI"])?.metadata?.startedAt).toBe(1_000);
   });
 
-  test("switching daemons returns unconfirmed sends to the prompt", () => {
+  test("switching daemons keeps unconfirmed sends with the original chat", () => {
     const state = openState();
     const image: ImageAttachment = { mediaType: "image/png", base64: "aGk=", sizeBytes: 2 };
     state.inputBuffer = "draft";
     send(state, "never answered", 1_000, [image]);
 
-    expect(returnUnconfirmedSendsToPrompt(state)).toBe(1);
+    expect(keepUnconfirmedSends(state)).toBe(1);
     expect(userTexts(state)).toEqual([]);
     expect(state.pendingAI).toBeNull();
-    expect(state.inputBuffer).toBe("draft\nnever answered");
-    expect(state.pendingImages).toEqual([image]);
+    expect(state.inputBuffer).toBe("draft");
+    expect(state.pendingImages).toEqual([]);
+    expect([...state.routeDrafts]).toEqual([[expect.objectContaining({ text: "never answered", images: [image] }), CONV]]);
     expect(state.unconfirmedSends).toEqual([]);
   });
 });

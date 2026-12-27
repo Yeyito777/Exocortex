@@ -2073,6 +2073,23 @@ export function buildMessageLines(
     onHisSide(queuedContentStart);
   }
 
+  // Local recovery rows never enter the daemon's queue or editable history.
+  for (const [draft, convId] of state.routeDrafts ?? []) {
+    if (convId !== state.convId) continue;
+    if (!followsBubble()) pushLine("", draft, "queued_margin_top");
+    const bubble = renderUserMessageCached(draft, draft.text, availableWidth, draft.images, theme.userBg,
+      bubbleSide, titlesFor(draft, draft.text));
+    const quote = draft.metadata?.replyTo;
+    if (quote) pushLine(quoteRow(quote, availableWidth, hisQuoteRight(bubble.lines)), draft, "reply_quote");
+    const start = lines.length;
+    pushBlock(draft, "queued_content", bubble);
+    pushLine(edgeProvenanceLabel("Delivery unconfirmed", availableWidth, bubbleSide), draft, "queued_label");
+    onHisSide(start);
+  }
+  for (const notice of state.routeNotices ?? []) {
+    pushChromeRow(edgeErrorLabel(notice, availableWidth, bubbleSide), state.routeNotices, "queued_label");
+  }
+
   // An entire page can be quiet work. Keep progress visible until there is
   // something to read, even while a background page would normally be silent.
   if (!options.partial && !lines.length && state.historyLoadingOlder) {

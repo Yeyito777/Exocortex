@@ -1,0 +1,77 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { confirmEditMessage, openEditMessageModal } from "./editmessage";
+import { layoutHistory } from "./historylayout";
+import { PromptDraftStore } from "./promptdrafts";
+import { queueDraft } from "./queue";
+import { RouteDraftStore, unconfirmedNotice } from "./routedrafts";
+import { createInitialState } from "./state";
+
+let dir: string;
+afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); });
+const dead = () => false;
+
+test("the same ID on two daemons, a blank chat and normal typing survive together", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const root = join(dir, "unconfirmed");
+  const first = new RouteDraftStore(root, { pid: 123, isAlive: dead });
+  const state = createInitialState();
+  const prompt = new PromptDraftStore(dir, { pid: 123, isAlive: dead });
+  const images = [{ mediaType: "image/png" as const, base64: "YQ==", sizeBytes: 1 }];
+  const replyQuote = { author: "agent" as const, id: "prior", excerpt: "Quoted answer", at: 123 };
+  const text = "multiple\nlines 🐳";
+  const remote = first.forRoute("ssh:away");
+  remote.set(queueDraft(state, { convId: "same", text, images, replyQuote, replyTo: replyQuote.id,
+    timing: "message-end", source: "daemon" }), "same");
+  remote.set({ role: "user", text: "first", metadata: null }, null);
+  remote.set({ role: "user", text: "elsewhere", metadata: null }, "other");
+  first.forRoute("local").set({ role: "user", text: "local text", metadata: null }, "same");
+  first.save();
+  first.flushSync();
+  prompt.observe("new typing", 3);
+  prompt.flushSync();
+  if (process.platform !== "win32") expect(statSync(join(root, "123.json")).mode & 0o077).toBe(0);
+  expect(new RouteDraftStore(root, { pid: 234, isAlive: pid => pid === 123 }).forRoute("ssh:away").size).toBe(0);
+
+  const claimed = new RouteDraftStore(root, { pid: 456, isAlive: dead });
+  expect(new PromptDraftStore(dir, { pid: 456, isAlive: dead }).claim()).toEqual({ text: "new typing", cursor: 3 });
+  expect(claimed.forRoute("ssh:other").size).toBe(0);
+  expect(claimed.forRoute("local").size).toBe(1);
+  state.convId = "same";
+  state.routeDrafts = claimed.forRoute("ssh:away");
+  expect(state.routeDrafts.size).toBe(3);
+  const visible = () => layoutHistory(state, 90, 25).lines.join("\n");
+  expect(visible()).toContain("Quoted answer");
+  expect(visible()).toContain("multiple");
+  expect(visible()).not.toContain("local text");
+  expect(visible()).not.toContain("elsewhere");
+  expect(visible()).not.toContain("first");
+  expect(state.messages).toEqual([]);
+  expect(state.queuedMessages).toEqual([]);
+  openEditMessageModal(state);
+  expect(state.editMessagePrompt?.items).toHaveLength(1);
+  expect(confirmEditMessage(state)).toEqual({ action: "edit_waiting" });
+  expect(state.inputBuffer).toBe(text);
+  expect(state.pendingImages).toEqual(images);
+  expect(state.replyTarget).toEqual({ convId: "same", quote: replyQuote });
+  expect(visible()).not.toContain("multiple");
+  expect(visible()).not.toContain("Delivery unconfirmed");
+  claimed.save();
+  claimed.flushSync();
+  const next = new RouteDraftStore(root, { pid: 789, isAlive: dead });
+  expect([...next.forRoute("ssh:away").values()]).toEqual([null, "other"]);
+  expect([...next.forRoute("local").keys()][0]?.text).toBe("local text");
+  expect(readFileSync(join(root, "789.json"), "utf8")).not.toContain("YQ==");
+});
+
+test("the switch notice survives a fresh layout and clears independently of the history", () => {
+  const state = createInitialState();
+  const visible = () => layoutHistory(state, 90, 25).lines.join("\n");
+  const before = visible();
+  state.routeNotices = [unconfirmedNotice("local", 2)];
+  expect(visible()).toContain("2 messages to the local daemon weren't confirmed. Kept.");
+  state.routeNotices = [];
+  expect(visible()).toBe(before);
+});

@@ -51,6 +51,7 @@ import { handleModifierEvent, handleMouseEvent, isInsideResourcesBlock, refreshM
 import { queueContentHash } from "@exocortex/shared/history-delta";
 import { clearPrompt, replacePrompt } from "./promptstate";
 import { PromptDraftStore } from "./promptdrafts";
+import { RouteDraftStore, unconfirmedNotice } from "./routedrafts";
 import { MACRO_COMMAND, MACRO_ERROR_DELAY_MS, tryCommand } from "./commands";
 import { isMacroCommandText } from "./usermacros/parse";
 import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } from "./usermacros/controller";
@@ -71,7 +72,7 @@ import { cancelPendingHistoryNavigation, chatViewActive, createInitialState, isS
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
-import { bindWaitingDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
+import { bindWaitingDraft, keepRefusedDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
 import { handleEvent } from "./events";
 import { queueIdFromRequestId } from "./request-ids";
 import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
@@ -82,6 +83,8 @@ import type { CachedView } from "./viewcache";
 import { CONV_SCOPED } from "./events/stream-sequence";
 import {
   clearAllQueuedMessagesForConversation,
+  isNewConversationQueuedMessage,
+  queueDraft,
   queueTimingOptions,
   confirmQueueMessage,
   cancelQueuePrompt,
@@ -91,7 +94,7 @@ import {
   openQueuePrompt,
   removeQueuedMessageByReference,
 } from "./queue";
-import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
+import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
 import {
   applyOptimisticEditMessageUnwind,
   cancelEditMessage,
@@ -190,6 +193,12 @@ let activeRouteKey = daemonRouteKey(null);
 if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeViews);
 // The prompt a restart or crash left unsent comes back (promptdrafts.ts).
 const promptDrafts = new PromptDraftStore(join(runtimeDir(), "prompt-drafts"));
+const switchedDrafts = new RouteDraftStore(join(runtimeDir(), "prompt-drafts", "unconfirmed"));
+const leavingQuestions: { convId: string; query: string }[] = [];
+state.routeDrafts = switchedDrafts.forRoute(activeRouteKey);
+if (!launchOptions.sshAlias && state.routeDrafts.size) {
+  state.routeNotices = [unconfirmedNotice(activeRouteKey, state.routeDrafts.size)];
+}
 const restoredPromptDraft = promptDrafts.claim();
 if (restoredPromptDraft) {
   replacePrompt(state, restoredPromptDraft.text);
@@ -743,11 +752,12 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.instructionsModal = null;
   instructionsRouteSwitched(state);
   voiceInput?.cleanup((submission, text) => { submission.message.text = text; });
+  const previousCount = state.routeDrafts.size;
   // Also cover completed transcripts still waiting for an edit receipt.
   // Only the old route can recall them. No command goes to the new daemon.
   for (const submission of pendingVoiceSubmissions) {
     removePendingVoiceEcho(submission);
-    state.keptDrafts.set(submission.message, submission.convId);
+    state.routeDrafts.set(submission.message, submission.convId);
   }
   clearStreamTick();
   resetPrewarmer();
@@ -756,7 +766,9 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.pendingLocalInterrupt = null;
   state.locallyStopped.clear();
   state.pendingReads.clear();
-  for (const pending of pendingEdits.values()) restoreDeferredEditResend(pending.resend, "Daemon changed");
+  for (const { resend } of pendingEdits.values()) {
+    if (resend) state.routeDrafts.set(resend.message, resend.convId);
+  }
   pendingEdits.clear();
   pullbacks.clear();
   reconnectNavigationTarget = null;
@@ -767,7 +779,33 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   const sidebarOpen = state.sidebar.open;
   const updateStatus = state.sidebar.updateStatus;
   // Folder ids belong to the old daemon; the folder view preference does not.
-  routeViews.remember(activeRouteKey, captureRouteViewState(state));
+  const leaving = captureRouteViewState(state);
+  // No replay after an explicit switch. Preserve each message separately
+  // without adding anything to the next route's prompt or real queue.
+  const reserved = state.sidebar.optimisticConversations;
+  for (const [id, first] of reserved) {
+    if (first) state.routeDrafts.set(first, null);
+    keepRefusedDraft(state, id);
+    if (leaving.focusedConversationId === id) leaving.focusedConversationId = null;
+  }
+  keepUnconfirmedSends(state);
+  for (const queued of state.queuedMessages) {
+    if (!queued.optimistic || !queued.id || queued.command || queued.automation) continue;
+    const blank = isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
+    state.routeDrafts.set(queueDraft(state, queued), blank ? null : queued.convId);
+  }
+  for (const { convId, query } of leavingQuestions.splice(0)) {
+    state.routeDrafts.set({ role: "user", text: `/btw ${query}`, metadata: null }, reserved.has(convId) ? null : convId);
+  }
+  const added = state.routeDrafts.size - previousCount;
+  state.routeNotices = [];
+  if (added) {
+    switchedDrafts.save();
+    state.routeNotices.push(unconfirmedNotice(activeRouteKey, added));
+  }
+  state.routeDrafts = switchedDrafts.forRoute(newRouteKey);
+  if (state.routeDrafts.size) state.routeNotices.push(unconfirmedNotice(newRouteKey, state.routeDrafts.size));
+  routeViews.remember(activeRouteKey, leaving);
   leaveConversationView(state);
   state.sidebar = createSidebarState(state.sidebar.folderView);
   state.sidebar.open = sidebarOpen;
@@ -785,8 +823,6 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.replyTarget = null;
   state.pendingSend = { active: false, text: "" };
   state.pendingImages = [];
-  // The client drops the old route's unanswered sends: their text returns.
-  returnUnconfirmedSendsToPrompt(state);
   state.toolRegistry = [];
   state.toolsAvailableReceived = false;
   state.externalToolStyles = [];
@@ -2350,7 +2386,9 @@ function confirmSelectedEditMessage(): void {
     return;
   }
   const before = selected?.queuedMessage?.id ? promptSnapshot() : null;
+  const recovering = selected?.message && state.routeDrafts.has(selected.message);
   const er = confirmEditMessage(state);
+  if (recovering && er.action === "edit_waiting") switchedDrafts.save();
   if (er.action === "stale_queue") {
     pushSystemMessage(state, "That message changed or left the queue. Your draft is unchanged.", theme.warning);
   } else if (er.action === "stale_message") {
@@ -3088,7 +3126,10 @@ async function main(): Promise<void> {
       scheduleRender();
     },
   });
-  daemon.onBtwQuestionRefused((convId, query) => keepRefusedBtw(state, convId, query));
+  daemon.onBtwQuestionReturned((convId, query, reason) => {
+    if (reason === "switch") leavingQuestions.push({ convId, query });
+    else keepRefusedBtw(state, convId, query);
+  });
   daemon.onConnectionLost(handleDaemonConnectionLost);
   prepareVoiceRecorder();
   voiceInput = createVoiceInputController(state, daemon, scheduleRender, {
@@ -3247,6 +3288,7 @@ async function main(): Promise<void> {
       } else if (ev.type === "modifiers") {
         handleModifiers(ev);
       } else {
+        if (state.routeNotices.length) state.routeNotices = [];
         handleKey(ev, events[i + 1]);
       }
       if (!running) break;
@@ -3333,6 +3375,7 @@ function cleanup(): void {
   state.scratchpads.flushSync();
   promptDrafts.observe(state.inputBuffer, state.cursorPos);
   promptDrafts.flushSync();
+  switchedDrafts.flushSync();
   resourcesShapes.flushSync();
   daemon?.disconnect();
   restoreTerminal();
@@ -3359,6 +3402,7 @@ process.on("exit", () => {
   persistStartingStateOnce();
   promptDrafts.observe(state.inputBuffer, state.cursorPos);
   promptDrafts.flushSync();
+  switchedDrafts.flushSync();
   restoreTerminal();
 });
 process.on("SIGINT", cleanup);

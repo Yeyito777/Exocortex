@@ -811,7 +811,7 @@ describe("aside requests racing a peer", () => {
     wire._connected = true;
     const sent: Record<string, string>[] = [];
     wire.socket = { write(line: string) { sent.push(JSON.parse(line)); } };
-    client.onBtwQuestionRefused((convId, query) => keepRefusedBtw(state, convId, query));
+    client.onBtwQuestionReturned((convId, query) => keepRefusedBtw(state, convId, query));
     const receive = (event: object) => wire.onData(JSON.stringify({ convId: "conv-1", sessionId: "btw-1", ...event }) + "\n");
     return { state, client, wire, sent, receive };
   }

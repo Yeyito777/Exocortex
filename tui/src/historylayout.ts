@@ -33,6 +33,9 @@ interface HistoryRenderCacheEntry {
     workTimerStartedAt?: number;
     hasOlder: boolean;
   } | null;
+  routeDraftsRef: RenderState["routeDrafts"];
+  routeDraftCount: number;
+  routeNoticesRef: RenderState["routeNotices"];
   queuedMessagesRef: RenderState["queuedMessages"];
   failedSendsRef: RenderState["failedSends"];
   queuedMessageCount: number;
@@ -114,6 +117,9 @@ function canReuseHistoryRender(
     && cached.messagesRef === state.messages
     && cached.messageCount === state.messages.length
     && samePendingChat(cached, state)
+    && cached.routeDraftsRef === state.routeDrafts
+    && cached.routeDraftCount === state.routeDrafts.size
+    && cached.routeNoticesRef === state.routeNotices
     && cached.queuedMessagesRef === state.queuedMessages
     && cached.queuedMessageCount === state.queuedMessages.length
     && cached.failedSendsRef === state.failedSends
@@ -357,6 +363,9 @@ export function rememberHistoryRender(
       startedAt: message.metadata?.startedAt, workTimerStartedAt: message.metadata?.workTimerStartedAt,
       hasOlder: state.historyHasOlder,
     },
+    routeDraftsRef: state.routeDrafts,
+    routeDraftCount: state.routeDrafts.size,
+    routeNoticesRef: state.routeNotices,
     queuedMessagesRef: state.queuedMessages,
     queuedMessageCount: state.queuedMessages.length,
     failedSendsRef: state.failedSends,

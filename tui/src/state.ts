@@ -365,6 +365,9 @@ export interface RenderState {
   pendingAuthQueue: AuthQueuedMessage[];
   /** Unsent prompts for manual recall on this route, by chat (null for a blank draft). */
   keptDrafts: Map<UserMessage, string | null>;
+  /** Unconfirmed messages kept locally on leaving this daemon. */
+  routeDrafts: Map<UserMessage, string | null>;
+  routeNotices: string[];
   /** Pending system instructions to apply after a conversation is created. */
   pendingSystemInstructions: string | null;
   /** Whether a just-created conversation should auto-generate its title. */
@@ -1019,6 +1022,8 @@ export function createInitialState(): RenderState {
     unconfirmedSends: [],
     pendingAuthQueue: [],
     keptDrafts: new Map(),
+    routeDrafts: new Map(),
+    routeNotices: [],
     pendingSystemInstructions: null,
     pendingGenerateTitleOnCreate: false,
     pendingQueuedDraftConvId: null,
