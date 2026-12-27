@@ -9,7 +9,7 @@ import { createHandler } from "./handler";
 import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
-import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
+import * as orchestrator from "./orchestrator";
 import { runDirectSendOnce } from "./direct-send";
 import { getSubagentNotificationRuntime, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import type { streamMessage } from "./api";
@@ -43,7 +43,7 @@ const deleted = (id: string) => {
 const reply = (value: string) => Promise.resolve({
   text: value, thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: value }], toolCalls: [], inputTokens: 1, outputTokens: 1,
 });
-const callbacks: OrchestrationCallbacks = {
+const callbacks: orchestrator.OrchestrationCallbacks = {
   onHeaders() {}, onComplete() {},
   streamMessageFn: ((_provider, messages, _model, { onText }) => {
     requests.push(messages.filter(message => message.role === "user").map(text));
@@ -58,7 +58,7 @@ beforeAll(async () => {
     if (cmd.type !== "send_message") return handle(client, cmd);
     // The handler's own path for a direct send, with the scripted model.
     void runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt: cmd.startedAt! }, false, onUserMessageCommitted =>
-      orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
+      orchestrator.orchestrateSendMessage(server, client, cmd.reqId, cmd.convId, cmd.text, cmd.startedAt!, callbacks, undefined, { subagentMaxDepth: null, onUserMessageCommitted }))
       .catch(error => server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: (error as Error).message }));
   });
   handle = createHandler(server);
@@ -358,6 +358,40 @@ async function busy() {
 }
 const queued = () => new Set(persistence.loadQueuedMessages().map(entry => entry.text));
 
+test("an unwind refused during queue admission leaves the acknowledged message for the next turn", async () => {
+  const { id, client, say } = await opened();
+  const send = orchestrator.orchestrateSendMessage;
+  const dispatch = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation((...args) => {
+    args[6] = callbacks;
+    return send(...args);
+  });
+  // While the queue pump loads the chat, another client unwinds to a stale prompt.
+  // The unwind gates admission before it can verify the target and decide to keep the queue.
+  let unwind: ReturnType<typeof convStore.unwindTo> | undefined;
+  const preparing = convStore.isHistoryPreparationPending;
+  const check = spyOn(convStore, "isHistoryPreparationPending").mockImplementationOnce(convId => {
+    unwind = convStore.unwindTo(convId, 0, "stale", -1);
+    return preparing(convId);
+  });
+  try {
+    client.send({ type: "queue_message", reqId: "queued", convId: id, text: "keep me", timing: "message-end" });
+    expect((await client.wait(event => event.reqId === "queued", "queue admission")).type).toBe("ack");
+    await until(() => !!unwind, "the colliding unwind");
+    expect(await unwind).toBeNull();
+    await idle(id);
+    await convStore.queuedChangesStored();
+    expect([...queued()]).toEqual(["keep me"]);
+    expect(requests).toEqual([]);
+    say("next");
+    await until(() => prompts(id).includes("keep me") && convStore.getQueuedMessages(id).length === 0, "delivery after unwind");
+    await idle(id);
+    expect(stored(id).filter(text => text === "keep me")).toHaveLength(1);
+  } finally {
+    check.mockRestore();
+    dispatch.mockRestore();
+  }
+});
+
 test("a queued message is confirmed, and shown to clients, once it is stored", async () => {
   const { id, client, queue, finish } = await busy();
   const disk = await stopDisk(path);
@@ -616,7 +650,7 @@ test.each(["reparent", "withdraw"])("%s while a parent is storing its queued not
   expect(entry.subagentNotificationId).toBe(notice.id);
   const disk = await stopDisk(path);
   convStore.clearActiveJob(id);
-  const turn = orchestrateSendMessage(server, null, undefined, id, entry.text, ++clock, callbacks, undefined,
+  const turn = orchestrator.orchestrateSendMessage(server, null, undefined, id, entry.text, ++clock, callbacks, undefined,
     { queueEntryId: entry.id, subagentNotificationId: notice.id, automation: entry.automation });
   try {
     await until(() => prompts(id).includes(entry.text) && convStore.saving(id), "the notice to enter the old parent's transcript");

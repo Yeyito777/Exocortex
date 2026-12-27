@@ -247,6 +247,9 @@ export function cliDelegationAutomation(
 function isRetryableRefusal(error: string): boolean {
   return error.includes("Not authenticated")
     || error.includes("Already streaming")
+    // Preparing an unwind gates admission before the cut is verified. A
+    // committed cut removes its own queue entries, a refused one keeps them.
+    || error === "Conversation unwind in progress"
     || error.includes("shutting down")
     || error.includes("account authentication");
 }
