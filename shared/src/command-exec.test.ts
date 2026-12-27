@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, jest, test } from "bun:test";
+import { once } from "node:events";
 import { setTimeout as poll } from "node:timers/promises";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -129,9 +130,14 @@ describe.skipIf(process.platform === "win32")("ClientExecutor", () => {
     // It says its number once it has left the group: until then the timeout stops it too.
     const home = tempHome();
     jest.useFakeTimers();
-    const pending = run(new ClientExecutor(home), "setsid sh -c 'echo $$; echo $$ > pids; exec sleep 30' &", { timeoutMs: 1_000 });
+    const executor = new ClientExecutor(home);
+    const pending = run(executor, "setsid sh -c 'echo $$; echo $$ > pids; exec sleep 30' &", { timeoutMs: 1_000, execId: "held" });
+    // The PID file can be visible before Bun delivers the earlier stdout
+    // write. Advancing all three timers first would destroy the unread pipe.
+    const output = once(executor["running"].get("held")!.child.stdout!, "data");
     const pid = await started(home);
     try {
+      await output;
       jest.advanceTimersByTime(1_000 + 200 + 300); // deadline, kill grace, pipe release
       const outcome = await pending;
       expect(Number(outcome.output.trim())).toBe(pid);
