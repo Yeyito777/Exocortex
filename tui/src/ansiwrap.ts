@@ -71,7 +71,8 @@ function takeAnsiRow(input: string, start: number, width: number, carriedSgr: st
   let lastBreak: AnsiRowTake | null = null;
 
   while (cursor < input.length) {
-    if (input.charCodeAt(cursor) === 0x1b) {
+    const code = input.charCodeAt(cursor);
+    if (code === 0x1b) {
       SGR_RE.lastIndex = cursor;
       const match = SGR_RE.exec(input);
       if (match) {
@@ -81,19 +82,26 @@ function takeAnsiRow(input: string, start: number, width: number, carriedSgr: st
       }
     }
 
-    const [glyphWidth, end] = nextGrapheme(input, cursor);
+    // Most formatted prose is printable ASCII. An ASCII base followed by
+    // a non-ASCII code unit can still have a combining mark attached.
+    let glyphWidth = 1;
+    let end = cursor + 1;
+    let space: string | null = null;
+    if (code >= 0x20 && code <= 0x7e && (end === input.length || input.charCodeAt(end) < 0x80)) {
+      if (code === 0x20) space = " ";
+    } else {
+      [glyphWidth, end] = nextGrapheme(input, cursor);
+      const glyph = input.slice(cursor, end);
+      if (WHITESPACE_RE.test(glyph)) space = glyph;
+    }
     if (visibleWidth + glyphWidth > width && visibleWidth > 0) {
       // Whitespace just past the width is the best break: the row is full.
-      const glyph = input.slice(cursor, end);
-      if (WHITESPACE_RE.test(glyph)) return { lineEnd: cursor, restStart: end, activeSgr, join: glyph };
+      if (space) return { lineEnd: cursor, restStart: end, activeSgr, join: space };
       return lastBreak ?? { lineEnd: cursor, restStart: cursor, activeSgr, join: "" };
     }
 
     visibleWidth += glyphWidth;
-    if (visibleWidth > glyphWidth) {
-      const glyph = input.slice(cursor, end);
-      if (WHITESPACE_RE.test(glyph)) lastBreak = { lineEnd: cursor, restStart: end, activeSgr, join: glyph };
-    }
+    if (space && visibleWidth > glyphWidth) lastBreak = { lineEnd: cursor, restStart: end, activeSgr, join: space };
     cursor = end;
   }
 

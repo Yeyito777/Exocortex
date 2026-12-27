@@ -3,6 +3,18 @@ import { stripAnsi } from "./historycursor";
 import { wrapAnsiLine } from "./ansiwrap";
 
 describe("ANSI viewport wrapping", () => {
+  test("an ASCII row edge keeps trailing accents and the exact whitespace that follows", () => {
+    expect(wrapAnsiLine("abcd\u0301 next\tline\u2009here", 4)).toEqual({
+      lines: ["abcd\u0301", "next", "line", "here"],
+      joins: ["", " ", "\t", "\u2009"],
+    });
+    // A decorated space belongs to the text, not to the wrap boundary.
+    expect(wrapAnsiLine("abcd \u0301next", 4)).toEqual({
+      lines: ["abcd", " \u0301nex", "t"],
+      joins: ["", "", ""],
+    });
+  });
+
   test("moves a whole trailing word instead of orphaning its last character", () => {
     const wrapped = wrapAnsiLine("\x1b[48;2;9;13;53malpha beta gamma\x1b[0m", 15);
 
