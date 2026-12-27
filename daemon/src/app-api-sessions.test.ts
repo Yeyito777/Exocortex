@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -517,6 +517,48 @@ describe("app commands during startup", () => {
   });
 });
 
+test("an enqueue during startup app expiry preserves the old durable queue", async () => {
+  const { client } = await asApp();
+  const expiring = await createApp(client, { lifetime: "temporary", idleTtlMs: 60_000 });
+  const ordinary = convStore.generateId();
+  convStore.create(ordinary, "openai", "gpt-6.1-sol", "ordinary");
+  created.push(ordinary);
+  await convStore.allStored();
+  await handle.stop();
+  // The new daemon has the old queue only on disk.
+  await persistence.saveQueuedMessages([{
+    id: "earlier", convId: ordinary, text: "earlier", source: "daemon", timing: "message-end", createdAt: Date.now() - 5000,
+  }]);
+  registry.getAppRecord(expiring)!.lastActivityAt = Date.now() - 120_000;
+  const paused = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  const read = convStore.getAsync;
+  const block = spyOn(convStore, "getAsync").mockImplementation(async id => {
+    if (id === expiring) {
+      entered.resolve();
+      await paused.promise;
+    }
+    return read(id);
+  });
+  handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
+  const { apps, queueChecked } = appApi.startAppAndQueueRecovery();
+  try {
+    await entered.promise;
+    const reply = await run(fakeClient(), {
+      type: "queue_message", reqId: "join", queueId: "later", convId: ordinary, text: "later", timing: "message-end",
+    });
+    expect(reply.some(event => event.type === "ack")).toBe(true);
+    paused.resolve();
+    await Promise.all([apps, queueChecked]);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(["earlier", "later"]);
+    expect(convStore.getQueuedMessages(ordinary).map(entry => entry.text)).toEqual(["earlier", "later"]);
+  } finally {
+    paused.resolve();
+    block.mockRestore();
+    convStore.clearQueuedMessages(ordinary);
+    handle.startQueueDelivery();
+  }
+});
+
 describe("graceful restarts", () => {
   test("the next daemon takes over sessions and ephemeral conversations; app commands wait for recovery", async () => {
     const { client, welcome } = await asApp({ reconnectGraceMs: 60_000 });
@@ -589,11 +631,11 @@ describe("graceful restarts", () => {
     handle = createHandler(server as never, { holdQueueDeliveryUntilReady: true });
     await asApp({ session: welcome.session, reconnectGraceMs: 60_000 });
     try {
-      await appApi.recoverAppConversations();
+      const { apps, queueChecked } = appApi.startAppAndQueueRecovery();
+      await Promise.all([apps, queueChecked]);
     } finally {
       convStore.setMessageQueuePersistenceFailureForTest(null);
     }
-    convStore.loadQueuedMessagesFromDisk();
     expect(convStore.listQueuedMessages().map(entry => [entry.id, entry.convId, entry.text]))
       .toEqual([[kept.id, ordinary, "an ordinary entry"], [handed.id, ephemeral, "after this turn"]]);
     expect(persistence.loadQueuedMessages().map(entry => entry.id)).toEqual([kept.id]);

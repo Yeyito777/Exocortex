@@ -53,7 +53,7 @@ import { connectivity } from "./connectivity";
 import { initExternalTools, stopExternalToolsAsync, getExternalToolCount, getSupervisedDaemonCount, getExternalToolStyles } from "./external-tools";
 import { recoverPendingTitles } from "./titlegen";
 import { isEphemeralConversation, loadAppRegistry } from "./app-registry";
-import { handOffAppConversations, recoverAppConversations } from "./app-api";
+import { handOffAppConversations, startAppAndQueueRecovery } from "./app-api";
 import { beginDaemonShutdown, DAEMON_RESTART_EXIT_CODE, getDaemonShutdownMode, resolveDaemonShutdownMode } from "./daemon-lifecycle";
 import { clearLiveTurns, clearStopRequest, hasFreshStopRequest, takeLiveTurnsLeftByUncleanExit } from "./restart-markers";
 import { setRestartRecoverableJobsListener } from "./streaming";
@@ -364,7 +364,9 @@ async function startDaemon(): Promise<void> {
   }, 10_000).unref?.();
   void commandHandler.startScratchpads();
   profileMark("conversations_loaded", conversationLoadStats);
-  await recoverAppConversations().catch((err) => {
+  const { apps, queuedMessageCount, queueChecked } = startAppAndQueueRecovery();
+  profileMark("message_queue_loaded", { queuedMessageCount });
+  await apps.catch((err) => {
     log("error", `exocortexd: recovering app conversations failed: ${formatFatal(err)}`);
   });
   backgroundTaskRecovery = new BackgroundTaskRecovery({
@@ -383,12 +385,6 @@ async function startDaemon(): Promise<void> {
   if (prunedExternalNotificationSubscriptions > 0) {
     log("info", `external notifications: pruned ${prunedExternalNotificationSubscriptions} stale subscription(s)`);
   }
-  const queuedMessageCount = convStore.loadQueuedMessagesFromDisk();
-  // If the daemon crashed after persisting a queued user message but before
-  // removing its queue copy, the transcript's durable queueEntryId wins. Read
-  // in the workers meanwhile; no turn takes these entries before.
-  const queueChecked = convStore.dropDeliveredQueueEntries();
-  profileMark("message_queue_loaded", { queuedMessageCount });
   const pendingExternalSoftWakeCount = startExternalNotificationSoftWakeService();
   profileMark("external_notification_soft_wakes_started", { pendingCount: pendingExternalSoftWakeCount });
   const chronoScheduleCount = await startChronoService({ deferWaitSubscriptions: true });

@@ -988,6 +988,20 @@ function restoreHandedOff(): Set<string> {
 }
 
 /**
+ * App handover restores ephemeral queues synchronously. Load the durable
+ * entries alongside them before yielding to IPC. Expiring an app may wait
+ * on disk, and an enqueue during that wait saves the entire queue.
+ */
+export function startAppAndQueueRecovery() {
+  const apps = recoverAppConversations();
+  const queuedMessageCount = convStore.loadQueuedMessagesFromDisk();
+  // History wins if the previous daemon crashed after storing a prompt
+  // but before removing its queued copy.
+  const queueChecked = convStore.dropDeliveredQueueEntries();
+  return { apps, queuedMessageCount, queueChecked };
+}
+
+/**
  * Startup, after the records (loadAppRegistry) and conversations load: take
  * over what a graceful restart handed over, forget records whose
  * conversation is gone, clear what crashed ephemeral conversations left, and
