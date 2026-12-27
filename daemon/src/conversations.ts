@@ -3621,7 +3621,7 @@ export function getConversationInfo(id: string) {
   return {
     convId: id, title, model, provider, effort, fastMode, pinned, marked, createdAt, updatedAt,
     contextTokens, messageCount, streaming: streaming.isStreaming(id),
-    queuedMessages: messageQueue.getQueuedMessages(id),
+    queuedMessages: messageQueue.listQueuedMessages(id),
   };
 }
 

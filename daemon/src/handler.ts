@@ -1526,7 +1526,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const snapshotDiagnostics: Partial<convStore.RenderSnapshotDiagnostics> | undefined = metrics ? {} : undefined;
       const page = convStore.getStoredDisplayPage(convId, pageTurns, undefined, snapshotDiagnostics, windowOptions, emit.read ?? undefined);
       if (page) {
-        const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(page.convId);
+        const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.listQueuedMessages(page.convId);
         const summary = convStore.getSummary(page.convId);
         const responseEntries = [...page.pinnedEntries, ...page.entries];
         const sendStartedAt = metrics ? performance.now() : 0;
@@ -1595,7 +1595,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const paginateStartedAt = metrics ? performance.now() : 0;
     const page = paginated ? pageDisplayHistory(compactData.entries, pageTurns, undefined, windowOptions) : null;
     const paginateMs = metrics ? performance.now() - paginateStartedAt : 0;
-    const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.getQueuedMessages(data.convId);
+    const queued = target.capabilities?.has("queue-image-reuse") ? [] : convStore.listQueuedMessages(data.convId);
     const summary = convStore.getSummary(data.convId);
     const responseEntries = page ? [...page.pinnedEntries, ...page.entries] : compactData.entries;
     const sendStartedAt = metrics ? performance.now() : 0;

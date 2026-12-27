@@ -360,6 +360,36 @@ test("two clients sending at once: one prompt runs, the other is refused or queu
   expect(stored(id)).toEqual(convStore.get(id)!.messages.map(text));
 });
 
+test("conversation opens and info show only the public queue after a write commits", async () => {
+  const { id, client } = await opened();
+  convStore.beginStreamHandoff(id);
+  await convStore.pushQueuedMessage(id, "stored", "next-turn", undefined, 1, "internal", "stable");
+  await convStore.pushGlobalIdleQueuedMessage(id, "when idle", undefined, { id: "idle", waitTarget: delayed });
+  const entries = convStore.listQueuedMessages().filter(entry => entry.convId === id);
+  expect(entries.map(e => e.id)).toEqual(["stable", "idle"]);
+  const durable = entries.slice(0, 1); // Legacy chat opens carry only the stream-relative queue.
+  const allow = refuseWrites(path, "INSERT ON queued_messages", "NEW.id='refused'");
+  const disk = await stopDisk(path);
+  const arrival = convStore.pushQueuedMessage(id, "unlucky", "next-turn", undefined, null, undefined, "refused")
+    .then(() => null, error => String(error));
+  try {
+    client.send({ type: "get_conversation_info", reqId: "info", convId: id });
+    client.send({ type: "load_conversation", reqId: "whole", convId: id });
+    client.send({ type: "load_conversation", reqId: "page", convId: id, turns: 2 });
+    const results = await Promise.all(["info", "whole", "page"].map(key => client.wait(e => e.reqId === key, key)));
+    expect(convStore.queuedMessageSettled("refused")).toBeDefined();
+    disk.release();
+    expect(await arrival).toContain("the disk is full");
+    expect(results.map(event => event.queuedMessages)).toEqual([durable, durable, durable]);
+  } finally {
+    disk.release();
+    await arrival;
+    allow();
+    convStore.clearQueuedMessages(id);
+    convStore.clearStreamHandoff(id);
+  }
+});
+
 test.each(["clock", "id"])("reconnecting during a refused prompt write also gets the refusal (%s)", async mode => {
   const { id, client } = await opened();
   const peer = await connect();

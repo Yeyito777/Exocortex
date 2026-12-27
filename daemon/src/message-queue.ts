@@ -303,9 +303,11 @@ export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string
   return messages.length;
 }
 
-/** Full canonical snapshot in FIFO insertion order, of what is stored: clients see an entry from then on. */
-export function listQueuedMessages(): QueuedMessageInfo[] {
-  return messages.filter(entry => !arriving.has(entry.id)).map(publicEntry);
+/** Committed public queue, in FIFO order. Older chat opens include only that stream's entries. */
+export function listQueuedMessages(streamConvId?: string): QueuedMessageInfo[] {
+  if (streamConvId !== undefined && deliverySuspended.has(streamConvId)) return [];
+  return messages.filter(entry => (streamConvId === undefined || (entry.convId === streamConvId && entry.source === "daemon"))
+    && !arriving.has(entry.id)).map(publicEntry);
 }
 
 /** Internal snapshot including delegation/notification metadata. */
