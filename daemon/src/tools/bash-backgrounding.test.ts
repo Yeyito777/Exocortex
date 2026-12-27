@@ -3,6 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "child_process";
 import { EventEmitter } from "events";
 import { PassThrough } from "stream";
 import * as fs from "fs";
+import * as files from "fs/promises";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { tmpdir } from "os";
@@ -29,18 +30,91 @@ function mockRunner() {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
   const runner = Object.assign(new EventEmitter(), { stdin, stdout, stderr, kill: () => true });
   const requests: string[] = [];
-  stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString()).type));
+  let capturePath: string | undefined;
+  stdin.on("data", chunk => {
+    const request = JSON.parse(chunk.toString());
+    requests.push(request.type);
+    if (request.type === "start") {
+      // The runner creates the capture before acknowledging startup.
+      writeFileSync(request.outputPath, "", { flag: "wx" });
+      capturePath = request.outputPath;
+    }
+  });
   const spawn = spyOn(shellRunner, "spawnShellRunner").mockReturnValueOnce(runner as unknown as ChildProcessWithoutNullStreams);
   const kill = spyOn(process, "kill").mockImplementation(() => { throw new Error("group gone"); });
   return {
     stdin, stdout, requests, kill, runner,
+    capture: () => capturePath!,
     dispose() {
       runner.emit("close", 0, null);
+      if (capturePath) rmSync(capturePath, { force: true });
       kill.mockRestore();
       spawn.mockRestore();
     },
   };
 }
+
+describe("bash capture read failures", () => {
+  test("a missing foreground capture cannot report successful empty output", async () => {
+    const task = mockRunner();
+    try {
+      const pending = executeBashBackgroundable({ command: "fixture" });
+      task.stdout.write('{"type":"started","pid":2147483647}\n');
+      rmSync(task.capture());
+      task.stdout.write('{"type":"close","code":0,"signal":null}\n');
+      const result = await pending;
+      expect(result).toMatchObject({ isError: true, exitCode: 0 });
+      expect(result.output).toContain("ENOENT");
+    } finally { task.dispose(); }
+  });
+
+  test.each([true, false])("a transient foreground read failure respects discard_output_file=%s", async discard => {
+    const task = mockRunner();
+    const open = spyOn(files, "open").mockRejectedValueOnce(new Error("EIO"));
+    const remove = spyOn(files, "rm");
+    try {
+      const pending = executeBashBackgroundable({ command: "fixture", discard_output_file: discard });
+      task.stdout.write('{"type":"started","pid":2147483647}\n');
+      writeFileSync(task.capture(), "valuable output");
+      task.stdout.write('{"type":"close","code":0,"signal":null}\n');
+      const result = await pending;
+      expect(result).toMatchObject({ isError: true, exitCode: 0 });
+      expect(result.output).toContain("EIO");
+      expect(remove.mock.calls.some(([path]) => path === task.capture())).toBe(discard);
+      if (!discard) {
+        expect(result.output).toContain(task.capture());
+        expect(readFileSync(task.capture(), "utf8")).toBe("valuable output");
+      }
+    } finally {
+      open.mockRestore();
+      remove.mockRestore();
+      task.dispose();
+    }
+  });
+
+  test("a failed background preview does not mark a successful command as failed", async () => {
+    const task = mockRunner();
+    const open = spyOn(files, "open").mockRejectedValueOnce(new Error("EIO"));
+    const completions: BackgroundTaskCompletion[] = [];
+    try {
+      const pending = executeBashBackgroundable({ command: "fixture", background: true }, undefined, undefined, {
+        conversationId: "preview-owner",
+        onBackgroundTaskComplete: value => { completions.push(value); },
+      });
+      task.stdout.write('{"type":"started","pid":2147483647}\n');
+      await waitUntil(() => task.requests.includes("background"));
+      task.stdout.write('{"type":"backgrounded"}\n');
+      const result = await pending;
+      task.stdout.write('{"type":"close","code":0,"signal":null}\n');
+      expect(completions).toMatchObject([{ exitCode: 0, outputPath: task.capture() }]);
+      expect(completions[0]?.failure).toBeUndefined();
+      expect(result.output).toContain("EIO");
+    } finally {
+      open.mockRestore();
+      task.dispose();
+    }
+  });
+});
 
 describe("bash cancellation during startup", () => {
   test("a queued command already interrupted never starts a runner", async () => {

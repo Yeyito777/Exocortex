@@ -484,7 +484,7 @@ async function executeBashImpl(
       ? `bash:${commandPid}:${startTime.toString(36)}`
       : "bash:unknown";
 
-    async function readCapturedOutput(): Promise<string> {
+    async function readCapturedOutput(): Promise<string | Error> {
       let handle: Awaited<ReturnType<typeof open>> | undefined;
       try {
         handle = await open(capturePath, "r");
@@ -494,14 +494,14 @@ async function executeBashImpl(
         let offset = 0;
         while (offset < length) {
           const { bytesRead } = await handle.read(buffer, offset, length - offset, offset);
-          if (bytesRead === 0) break;
+          if (bytesRead === 0) throw new Error("Output capture ended during read.");
           offset += bytesRead;
         }
         return buffer.subarray(0, offset).toString("utf8");
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT") processFailure ??= `could not read command output: ${err instanceof Error ? err.message : String(err)}`;
-        return "";
+        const detail = err instanceof Error ? err.message : String(err);
+        const path = discardOutputFile || (err as NodeJS.ErrnoException).code === "ENOENT" ? "" : `\nOutput file: ${capturePath}`;
+        return new Error(`could not read command output: ${detail}${path}`);
       } finally {
         await handle?.close().catch(() => {});
       }
@@ -709,8 +709,13 @@ async function executeBashImpl(
         settled = true;
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         void readCapturedOutput().then((captured) => {
-          const partial = formatCapturedOutput(captured.trimEnd(), captured.length >= MAX_OUTPUT_BYTES);
           const reason = formatToolAbortMessage(signal, elapsed);
+          if (captured instanceof Error) {
+            if (discardOutputFile) removeCapture();
+            resolve({ output: commandPid ? `${reason} ${captured.message}` : reason, isError: false });
+            return;
+          }
+          const partial = formatCapturedOutput(captured.trimEnd(), captured.length >= MAX_OUTPUT_BYTES);
           resolve({ output: partial ? `${reason} Partial output captured:\n${partial}` : reason, isError: false });
         });
       };
@@ -751,7 +756,16 @@ async function executeBashImpl(
       if (settled) return;
       settled = true;
 
-      let output = formatCapturedOutput(await readCapturedOutput(), byteTruncated, outputError);
+      // A failed read is not an empty capture. Leave the file available for
+      // inspection unless this invocation explicitly discards its output.
+      const captured = await readCapturedOutput();
+      let output = "";
+      if (captured instanceof Error) {
+        processFailure ??= captured.message;
+        if (discardOutputFile) removeCapture();
+      } else {
+        output = formatCapturedOutput(captured, byteTruncated, outputError);
+      }
       if (timedOut) {
         output = `${timeoutMessage()}${output ? `\n${output}` : ""}`;
       } else if (processFailure && !output) {
@@ -785,7 +799,10 @@ async function executeBashImpl(
       const backgroundedAt = backgroundRequestedAt ?? Date.now();
       setBackgroundTaskTracked(true, backgroundedAt);
 
-      let preview = (await readCapturedOutput()).trimEnd();
+      // Failure to read a preview is local to this response. The runner can
+      // still finish successfully and provide the complete output file.
+      const captured = await readCapturedOutput();
+      let preview = captured instanceof Error ? captured.message : captured.trimEnd();
       if (preview.length > maxOutputChars) {
         preview = buildSpillPreview(preview, byteTruncated, maxOutputChars, outputError ? undefined : capturePath, outputError);
       }
