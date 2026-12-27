@@ -550,6 +550,16 @@ export function renderBlockCached(
   return layoutAhead ? NOTHING : result;
 }
 
+/** Scan from the end so an internal run of blank lines is never retried
+ * from every newline in the run. Expanded tool output keeps leading rows. */
+function trimNewlines(text: string, leading: boolean): string {
+  let start = 0;
+  let end = text.length;
+  if (leading) while (start < end && text[start] === "\n") start++;
+  while (end > start && text[end - 1] === "\n") end--;
+  return text.slice(start, end);
+}
+
 function renderBlock(
   block: Block,
   contentWidth: number,
@@ -574,7 +584,7 @@ function renderBlock(
     case "thinking": {
       // Claude ends each thinking block with "\n\n"; edge newlines would render
       // as blank rows before the next block.
-      const text = sanitizeUntrustedText(block.text).replace(/^\n+|\n+$/g, "");
+      const text = trimNewlines(sanitizeUntrustedText(block.text), true);
       if (!text.trim()) break;
       const w = wordWrap(text, contentWidth);
       for (let i = 0; i < w.lines.length; i++) {
@@ -736,7 +746,7 @@ function renderBlock(
       const symbol = block.isError ? "✗" : "↳";
       const firstPrefix = `  ${symbol} `;
       const contPrefix = "    ";
-      const trimmed = sanitizeUntrustedText(block.output).replace(/\n+$/, "");
+      const trimmed = trimNewlines(sanitizeUntrustedText(block.output), false);
       const outputLines = trimmed.split("\n");
 
       let first = true;

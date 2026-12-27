@@ -443,6 +443,15 @@ describe("markdown block shapes in replies", () => {
     expect(plain("#hashtag stays")).toEqual(["#hashtag stays"]);
   });
 
+  test("padded headings preserve interior words and attached hashes", () => {
+    const gap = " ".repeat(16_384);
+    expect(plain("# Heading" + gap + "next ###\t")).toEqual(["Heading next"]);
+    expect(plain("  ## Heading###  ")).toEqual(["Heading###"]);
+    expect(plain("##   ###")).toEqual(["###"]);
+    expect(plain("# text # ## ")).toEqual(["text #"]);
+    expect(plain("#\tTitle ##\t")).toEqual(["Title"]);
+  });
+
   test("list items keep their nesting, and wrapped items hang under their text", () => {
     expect(plain([
       "1. First",

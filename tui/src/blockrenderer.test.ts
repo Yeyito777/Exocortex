@@ -47,6 +47,19 @@ describe("rehydrated block render caching", () => {
     expect(result.join).toHaveLength(result.lines.length);
   });
 
+  test("long internal blank runs survive trimming in thinking and expanded results", () => {
+    const gap = "\n".repeat(8192);
+    const text = "\nfirst" + gap + "last\n\n";
+    const thought = paint({ type: "thinking", text }).lines;
+    expect(thought).toHaveLength(gap.length + 1);
+    expect(stripAnsi(thought[0]!)).toBe("  first");
+    expect(stripAnsi(thought.at(-1)!)).toBe("  last");
+    const result = paint({ type: "tool_result", toolCallId: "run", toolName: "bash", output: text, isError: false }, 80, true).lines;
+    expect(result).toHaveLength(gap.length + 2);
+    expect(stripAnsi(result[0]!)).toBe("  ↳ ");
+    expect(stripAnsi(result.at(-1)!)).toBe("    last");
+  });
+
   test("long plain and styled notices wrap with bounded stack use", () => {
     for (const prefix of ["", "\x1b[31m"]) {
       const result = renderSystemMessage(prefix + "x".repeat(4096) + "\ny", 3);

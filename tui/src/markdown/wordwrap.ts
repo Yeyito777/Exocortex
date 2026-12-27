@@ -374,8 +374,13 @@ interface LineShape {
 const QUOTE_BAR = "┃ ";
 
 function lineShape(line: string): LineShape | null {
-  const heading = line.match(/^ {0,3}#{1,6}[ \t]+(.*?)(?:[ \t]+#+)?[ \t]*$/);
-  if (heading) return { content: heading[1]!, first: "", rest: "", width: 0, marker: "", heading: true };
+  const heading = line.match(/^ {0,3}#{1,6}[ \t]+/);
+  if (heading && !/[\r\n\u2028\u2029]/.test(line)) {
+    // Only try the optional closing hashes at the start of a whitespace
+    // run. Trying every suffix of long interior padding is quadratic.
+    const content = line.slice(heading[0].length).replace(/(?<![ \t])[ \t]+(?:#+[ \t]*)?$/, "");
+    return { content, first: "", rest: "", width: 0, marker: "", heading: true };
+  }
   const quote = line.match(/^ {0,3}((?:>[ \t]?)+)(.*)$/);
   if (quote) {
     const depth = (quote[1]!.match(/>/g) ?? []).length;
