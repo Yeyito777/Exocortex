@@ -80,22 +80,26 @@ test("the pages asked for are all that a range is read from, and few others", ()
   expect(pages.size).toBeLessThan(6);
 }));
 
-test("adjacent message overflow shares read-ahead requests", () => withDatabase((db, path) => {
-  const insert = db.prepare("INSERT INTO messages VALUES ('chat', ?, ?)");
-  for (let i = 0; i < 128; i++) insert.run(i, "x".repeat(1_800));
-  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-  const { file, pages } = recorded(readFileSync(path));
-  let calls = 0;
-  const ask = file.ask;
-  file.ask = (page, count) => { calls++; ask(page, count); };
-  const root = rootOf(db);
-  new RowPages(file, SIZE).ask(root, ["chat", 0], ["chat", 127]);
-  const rows = db.query<{ pageno: number }, [number]>(
-    "SELECT pageno FROM dbstat WHERE name='messages' AND pageno!=?",
-  ).all(root);
-  expect(pages).toEqual(new Set(rows.map(row => row.pageno)));
-  expect(calls).toBeLessThan(100);
-}));
+for (const [kind, count, length] of [["leaf", 1_000, 120], ["overflow", 128, 1_800]] as const) {
+  test(`adjacent message ${kind} pages share read-ahead requests`, () => withDatabase((db, path) => {
+    const insert = db.prepare("INSERT INTO messages VALUES ('chat', ?, ?)");
+    db.transaction(() => {
+      for (let i = 0; i < count; i++) insert.run(i, "x".repeat(length));
+    })();
+    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    const { file, pages } = recorded(readFileSync(path));
+    let calls = 0;
+    const ask = file.ask;
+    file.ask = (page, count) => { calls++; ask(page, count); };
+    const root = rootOf(db);
+    new RowPages(file, SIZE).ask(root, ["chat", 0], ["chat", count - 1]);
+    const rows = db.query<{ pageno: number }, [number]>(
+      "SELECT pageno FROM dbstat WHERE name='messages' AND pageno!=?",
+    ).all(root);
+    expect(pages).toEqual(new Set(rows.map(row => row.pageno)));
+    expect(calls).toBeLessThan(100);
+  }));
+}
 
 test("a short load asks only for the index ranges counted before its prompt", () => withDatabase((db, path, dir) => {
   db.run("CREATE TABLE flags (id TEXT, sequence INTEGER, user INTEGER, replay INTEGER)");

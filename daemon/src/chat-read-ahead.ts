@@ -59,7 +59,14 @@ export class RowPages {
     for (let depth = 0; level.length > 0 && depth < MAX_DEPTH; depth++) {
       const below: number[] = [];
       for (const number of level) if (this.file.read(number, this.page)) this.visit(id, from, to, below, runs, only);
-      for (const number of below) this.file.ask(number, 1);
+      // A newly written chat can span thousands of consecutive leaves.
+      // Issue each run together, without reading gaps owned by other chats.
+      for (let i = 0; i < below.length;) {
+        const first = below[i++]!;
+        let count = 1;
+        while (below[i] === first + count) { count++; i++; }
+        this.file.ask(first, count);
+      }
       asked += below.length;
       level = below;
     }
