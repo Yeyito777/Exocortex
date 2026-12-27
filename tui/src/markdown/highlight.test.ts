@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { highlightLine, highlightLineByRules, supportedLanguages } from "./highlight";
+import { renderCodeBlock } from "./codeblocks";
+import { FG_WHITE, highlightLine, highlightLineByRules, isLanguageSupported, supportedLanguages } from "./highlight";
 
 /** Source lines of this repository: every language sees real code, prose and noise. */
 function corpus(): string[] {
@@ -33,6 +34,17 @@ function fuzz(count: number): string[] {
 }
 
 describe("highlightLine", () => {
+  test("fence labels outside the language list use plain text even for inherited names", () => {
+    for (const label of ["Constructor", "__proto__"]) {
+      const source = "const count = 3;";
+      expect(renderCodeBlock([source], label, 80)[1]).toEndWith(FG_WHITE + source);
+      expect(isLanguageSupported(label)).toBe(false);
+      expect(highlightLine(source, label)).toBe(FG_WHITE + source);
+      expect(highlightLineByRules(source, label)).toBe(FG_WHITE + source);
+    }
+    expect(isLanguageSupported("TypeScript")).toBe(true);
+  });
+
   test("the one-pass scanner colours every line exactly as trying each rule at each character", () => {
     const lines = [...corpus(), ...fuzz(600)];
     // Aliases share rule sets; one name per set is enough.

@@ -360,7 +360,7 @@ const MARKDOWN_RULES: TokenRule[] = [
 
 // --- Language alias map ---
 
-const LANGUAGE_MAP: Record<string, TokenRule[]> = {
+const LANGUAGE_MAP = new Map<string, TokenRule[]>(Object.entries({
   // TypeScript / JavaScript
   typescript: TYPESCRIPT_RULES,
   ts: TYPESCRIPT_RULES,
@@ -452,7 +452,7 @@ const LANGUAGE_MAP: Record<string, TokenRule[]> = {
   // Markdown
   markdown: MARKDOWN_RULES,
   md: MARKDOWN_RULES,
-};
+}));
 
 /**
  * Highlight a single line of source code.
@@ -460,7 +460,7 @@ const LANGUAGE_MAP: Record<string, TokenRule[]> = {
  * If the language is not recognized, returns the line with FG_WHITE.
  */
 export function highlightLine(line: string, language: string): string {
-  const rules = LANGUAGE_MAP[language.toLowerCase()];
+  const rules = LANGUAGE_MAP.get(language.toLowerCase());
   if (!rules) return FG_WHITE + line;
 
   const scanner = scannerFor(rules);
@@ -538,20 +538,20 @@ function tokenizeWithScanner(line: string, rules: TokenRule[], { regex, groups }
 
 /** highlightLine by trying every rule at every character: the reference the one-pass scanner must equal. */
 export function highlightLineByRules(line: string, language: string): string {
-  const rules = LANGUAGE_MAP[language.toLowerCase()];
+  const rules = LANGUAGE_MAP.get(language.toLowerCase());
   return rules ? tokenize(line, rules) : FG_WHITE + line;
 }
 
 /** Languages highlightLine knows (aliases included). */
 export function supportedLanguages(): string[] {
-  return Object.keys(LANGUAGE_MAP);
+  return [...LANGUAGE_MAP.keys()];
 }
 
 /**
  * Check if a language is supported for highlighting.
  */
 export function isLanguageSupported(language: string): boolean {
-  return language.toLowerCase() in LANGUAGE_MAP;
+  return LANGUAGE_MAP.has(language.toLowerCase());
 }
 
 /**
