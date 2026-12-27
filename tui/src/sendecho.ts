@@ -26,7 +26,9 @@ import type { DaemonActions } from "./events/types";
 import type { Command } from "./protocol";
 import { createPendingAI } from "./messages";
 import type { RenderState } from "./state";
-import { chatViewActive, clearPendingAI } from "./state";
+import { chatViewActive, clearPendingAI, isLocalOnlyMessage } from "./state";
+import { isPendingAuthEcho } from "./pendingauth";
+import { samePendingVoiceEcho } from "./pendingvoice";
 import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { markScrollIntent } from "./smoothscroll";
 
@@ -82,6 +84,13 @@ export function holdOfflineSend(state: RenderState, convId: string, message: Use
 export function isOfflineSend(state: Pick<RenderState, "unconfirmedSends">, message: object): boolean {
   // Partial test states may have no send record at all.
   return (state.unconfirmedSends ?? []).some(send => send.offline === true && send.message === message);
+}
+
+/** A notice or unsent bubble without an entry or user ordinal in stored history. */
+export function isClientOnlyHistoryRow(state: RenderState, message: Message): boolean {
+  if (message.role !== "user") return isLocalOnlyMessage(message);
+  return state.keptDrafts.has(message) || isPendingAuthEcho(state, message) || isOfflineSend(state, message)
+    || !!state.voiceMessage && samePendingVoiceEcho(message, state.voiceMessage.message);
 }
 
 /**

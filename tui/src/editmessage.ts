@@ -10,6 +10,7 @@
  */
 
 import { isPendingAuthEcho, recallWaitingMessage } from "./pendingauth";
+import { isClientOnlyHistoryRow, isOfflineSend } from "./sendecho";
 import { samePendingVoiceEcho } from "./pendingvoice";
 import { waitingQuote } from "./chatreply";
 import type { KeyEvent } from "./input";
@@ -42,7 +43,7 @@ export function openEditMessageModal(state: RenderState): void {
       const absoluteUserIdx = userIdx;
       const waiting = isPendingAuthEcho(state, msg);
       const voice = !waiting && submittedVoiceMessage && samePendingVoiceEcho(msg, submittedVoiceMessage);
-      if (!waiting && !voice) userIdx += 1;
+      if (!waiting && !voice && !isOfflineSend(state, msg)) userIdx += 1;
       // Native/plaintext compaction is irreversible. The daemon exposes only
       // post-checkpoint user messages as rewindable and enforces the same rule.
       if (msg.contextCheckpoint?.editable === false) {
@@ -193,14 +194,9 @@ export function editMessageItemIndexAtMouse(
 
 // ── Confirm / cancel ──────────────────────────────────────────────
 
-/** These rows have no daemon ordinal, even if a peer has posted after them. */
-function localPrompt(state: RenderState, message: UserMessage): boolean {
-  return state.keptDrafts.has(message) || isPendingAuthEcho(state, message) || !!state.voiceMessage && samePendingVoiceEcho(message, state.voiceMessage.message);
-}
-
 function userRowIndex(state: RenderState, userMessageIndex: number): number {
   let userIndex = state.historyStartUserIndex;
-  return state.messages.findIndex(message => message.role === "user" && !localPrompt(state, message) && userIndex++ === userMessageIndex);
+  return state.messages.findIndex(message => message.role === "user" && !isClientOnlyHistoryRow(state, message) && userIndex++ === userMessageIndex);
 }
 
 /** A refresh can replace a row without changing the selected prompt. */
@@ -262,7 +258,8 @@ export function confirmEditMessage(state: RenderState): EditConfirmResult {
     target = item.sourceMessage;
   } else if (!item.isQueued) {
     const row = state.messages[userRowIndex(state, item.userMessageIndex)];
-    if (row?.role !== "user" || !item.sourceMessage || !samePrompt(item.sourceMessage, row)
+    if (row?.role !== "user" || !item.sourceMessage || isClientOnlyHistoryRow(state, item.sourceMessage)
+        || !samePrompt(item.sourceMessage, row)
         || row.contextCheckpoint?.editable === false || state.unconfirmedSends.some(send => send.message === row)) {
       return { action: "stale_message" };
     }
@@ -325,7 +322,7 @@ export function applyOptimisticEditMessageUnwind(
 
   const retainedHistoryEntries = state.messages
     .slice(0, spliceAt)
-    .filter(message => message.role !== "system_instructions" && !(message.role === "user" && localPrompt(state, message)))
+    .filter(message => message.role !== "system_instructions" && !isClientOnlyHistoryRow(state, message))
     .length;
 
   state.messages.splice(spliceAt);

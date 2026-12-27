@@ -16,6 +16,7 @@ import { getViewStart } from "../chatscroll";
 import { joinSplitAssistantEntry } from "../historypagination";
 import type { Block, ElidedBlockRef, Message } from "../messages";
 import type { RenderState } from "../state";
+import { isClientOnlyHistoryRow } from "../sendecho";
 
 /** Blocks (a message counts as a few) kept above the first one in view: a couple of screens of tool calls. */
 const UNFOLD_KEEP_BLOCKS = 90;
@@ -104,30 +105,52 @@ export function planHistoryTrimAboveView(state: RenderState): HistoryCut | null 
     if (keepFrom >= message.blocks.length) { at++; keepFrom = 0; }
   }
   if (!state.messages[at]) return null;
+  // Paging can reload stored prompts, but it can never fetch a local draft.
+  if (state.pendingAuthQueue.length || state.voiceMessage || state.unconfirmedSends.length || state.keptDrafts.size) {
+    for (let index = first; index < at; index++) {
+      const row = state.messages[index]!;
+      if (row.role === "user" && isClientOnlyHistoryRow(state, row)) {
+        at = index;
+        keepFrom = 0;
+        break;
+      }
+    }
+  }
   // The cut's entry: messages follow the window's entries one to one from
   // historyStartIndex, save entries with no message (legacy agent messages)
   // and notices with no entry. An elided reference names its own entry.
   const refIn = (index: number): ElidedBlockRef | undefined => {
     const candidate = state.messages[index]!;
-    return candidate.role === "assistant" ? candidate.blocks.map(elidedRef).find(Boolean) : undefined;
+    if (candidate.role !== "assistant") return;
+    for (const block of candidate.blocks) {
+      const ref = elidedRef(block);
+      if (ref) return ref;
+    }
   };
   let known = first, entry = state.historyStartIndex;
   for (let index = at; index > first; index--) {
     const ref = refIn(index);
     if (ref) { known = index; entry = ref.entry; break; }
   }
+  let cutEntry = entry;
+  for (let index = known; index < at; index++) {
+    if (!isClientOnlyHistoryRow(state, state.messages[index]!)) cutEntry++;
+  }
+  let expected = cutEntry;
   for (let index = at; index < state.messages.length && known < at; index++) {
     const ref = refIn(index);
-    if (!ref) continue;
-    // One of those is in between: the cut falls where the entry is known.
-    if (ref.entry - index !== entry - known) { at = known; keepFrom = 0; }
-    break;
+    if (ref) {
+      // A gap of unknown size requires falling back to the known cursor.
+      if (ref.entry !== expected) { at = known; keepFrom = 0; cutEntry = entry; }
+      break;
+    }
+    if (!isClientOnlyHistoryRow(state, state.messages[index]!)) expected++;
   }
   if (at === first && keepFrom === 0) return null;
   for (let index = first; index <= at; index++) {
     const candidate = state.messages[index]!;
     if (candidate.role === "assistant" && candidate.blocks.some((block, blockIndex) => (index < at || blockIndex < keepFrom) && elidedRef(block))) {
-      return { first, at, keepFrom, entry: entry + at - known };
+      return { first, at, keepFrom, entry: cutEntry };
     }
   }
   return null;
@@ -195,7 +218,7 @@ export function trimHistoryAboveView(state: RenderState): void {
   const cut = planHistoryTrimAboveView(state);
   if (!cut) return;
   const { first, at, keepFrom, entry } = cut;
-  const offset = at - first;
+
   const kept = state.messages[at]!;
   const dropped = state.messages.slice(first, at);
   const split = keepFrom > 0 && kept.role === "assistant";
@@ -210,7 +233,7 @@ export function trimHistoryAboveView(state: RenderState): void {
   const trimmed: TrimmedHistory = {
     convId: state.convId,
     cutIndex: entry,
-    cutBlockIndex: (offset === 0 ? state.historyStartBlockIndex : 0) + (kept.role === "assistant" ? storedCount(kept.blocks.slice(0, keepFrom)) : 0),
+    cutBlockIndex: (entry === state.historyStartIndex ? state.historyStartBlockIndex : 0) + (kept.role === "assistant" ? storedCount(kept.blocks.slice(0, keepFrom)) : 0),
     startIndex: previous?.startIndex ?? state.historyStartIndex,
     startBlockIndex: previous?.startBlockIndex ?? state.historyStartBlockIndex,
     startUserIndex: previous?.startUserIndex ?? state.historyStartUserIndex,

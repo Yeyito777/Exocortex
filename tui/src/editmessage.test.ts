@@ -672,3 +672,32 @@ for (const alias of [false, true]) {
     expect(state.historyTotalEntries).toBe(0);
   });
 }
+
+test("a local notice takes no history entry when immediately projecting a rewind", () => {
+  const state = createInitialState();
+  state.convId = "rewind";
+  state.historyStartIndex = 20;
+  state.historyStartUserIndex = 10;
+  state.messages = [
+    { role: "user", text: "first", metadata: null },
+    { role: "system", text: "local", metadata: null, localOnly: true },
+    { role: "system", text: "stored", metadata: null },
+    { role: "user", text: "later", metadata: null },
+  ];
+  expect(applyOptimisticEditMessageUnwind(state, 11)).toBe(true);
+  expect(state.historyTotalEntries).toBe(22);
+  expect(state.messages).toHaveLength(3);
+});
+
+test("an offline bubble does not move the following peer's rewind target", () => {
+  const state = createInitialState();
+  state.convId = "same";
+  const local = { role: "user", text: "still offline", metadata: createMessageMetadata(15, state.model) } as const;
+  state.unconfirmedSends.push({ convId: "same", startedAt: 15, sentAt: 15, message: local, offline: true });
+  state.messages = [local, { role: "user", text: "another client", metadata: createMessageMetadata(16, state.model) }];
+  openEditMessageModal(state);
+  expect(confirmEditMessage(state)).toMatchObject({ action: "edit_sent", userMessageIndex: 0, text: "another client" });
+  expect(applyOptimisticEditMessageUnwind(state, 0)).toBe(true);
+  expect(state.messages).toEqual([local]);
+  expect(state.historyTotalEntries).toBe(0);
+});

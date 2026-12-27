@@ -137,3 +137,51 @@ describe("trimming the history above the view and putting it back", () => {
     expect(state.historyTrimmedAboveView).toBeNull();
   });
 });
+
+test("expanding a mixed history pages from the stored entry despite local notices", () => {
+  const state = foldedHistory();
+  state.messages[5] = { role: "assistant", blocks: turn(200), metadata: null };
+  state.messages.splice(4, 0, { role: "system", text: "local feedback", metadata: null, localOnly: true });
+  layOut(state);
+  const before = windowOf(state);
+  trimHistoryAboveView(state);
+  const next = beginOlderHistoryLoad(state, 15);
+  expect(next?.beforeEntryIndex).toBe(5);
+  expect(next?.beforeBlockIndex).toBeGreaterThan(0);
+  expect(state.historyStartUserIndex).toBe(3);
+  restoreHistoryAboveView(state);
+  expect(windowOf(state)).toEqual(before);
+});
+
+for (const kind of ["login", "recording", "offline"] as const) {
+  test(`expanding an answer keeps a local ${kind} prompt available and out of stored ordinals`, () => {
+    const state = foldedHistory();
+    const echo = { role: "user", text: "local only", metadata: null } as const;
+    state.messages.splice(4, 0, echo);
+    if (kind === "login") state.pendingAuthQueue.push({ convId: state.convId, echo });
+    if (kind === "recording") state.voiceMessage = { message: echo, phase: "transcribing", frameIndex: 0 };
+    if (kind === "offline") state.unconfirmedSends.push({ convId: state.convId!, message: echo, startedAt: 1, sentAt: 1, offline: true });
+    layOut(state);
+    const before = windowOf(state);
+    trimHistoryAboveView(state);
+    expect(state.messages).toContain(echo);
+    expect(state.historyStartUserIndex).toBe(2);
+    expect(beginOlderHistoryLoad(state, 15)?.beforeEntryIndex).toBe(4);
+    restoreHistoryAboveView(state);
+    expect(windowOf(state)).toEqual(before);
+  });
+}
+
+test("a notice ahead of a split reply does not reset its block offset", () => {
+  const state = foldedHistory();
+  state.messages = state.messages.slice(-1);
+  state.historyStartIndex = 5;
+  state.historyStartBlockIndex = 36;
+  state.historyStartUserIndex = 3;
+  const control = planHistoryTrimAboveView(state)!;
+  expect(control.keepFrom).toBeGreaterThan(0);
+  state.messages.unshift({ role: "system", text: "local", metadata: null, localOnly: true });
+  trimHistoryAboveView(state);
+  expect(state.historyStartBlockIndex).toBe(36 + control.keepFrom);
+  expect(state.historyStartIndex).toBe(5);
+});

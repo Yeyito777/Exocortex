@@ -8,7 +8,7 @@
 
 import { editConversation } from "./sidebar/version";
 import type { RenderState } from "./state";
-import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, isLocalOnlyMessage, pushSystemMessage, releaseLocalStop } from "./state";
+import { clearElidedBlockRequests, clearToolOutputRequests, clearPendingAI, clearStreamingTailMessages, pushSystemMessage, releaseLocalStop } from "./state";
 import { handleInstructionsEvent } from "./instructions/controller";
 import { buildTokenStatsViewMessage } from "./commands/tokens";
 import { theme } from "./theme";
@@ -70,7 +70,7 @@ import type { DaemonActions } from "./events/types";
 import { accountsMayHaveChanged, handleAccountsEvent, isAccountsPrefetchError, prefetchAccounts, type AccountsRequester } from "./accountsscreen";
 import { failBtwRequest, handleBtwEvent } from "./btw/events";
 import { noteImmediateQueuedDeliveries, settleRejectedQueueRequest } from "./queue";
-import { confirmDirectSendRequest, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
+import { confirmDirectSendRequest, isClientOnlyHistoryRow, restoreFailedSends, restoreUnconfirmedSends, settleRejectedDirectSend } from "./sendecho";
 import { formatChronoResult } from "./chronoschedule";
 import { turnRequestDirectSendId, turnRequestStartedAt } from "./request-ids";
 import { applyMachineResources, machineResourcesBootstrapped } from "./machine-resources";
@@ -483,7 +483,7 @@ export function handleEvent(
       let currentPinnedCount = 0;
       while (currentMessages[currentPinnedCount]?.role === "system_instructions") currentPinnedCount += 1;
       let preservedPrefix: typeof currentMessages | null = null;
-      // Count daemon entries, not rows: local notices (/model, /effort, …) sit
+      // Count daemon entries, not rows: local notices and unsent prompts sit
       // between canonical rows and would otherwise shift the kept prefix by one,
       // dropping a real entry that the refresh window no longer carries.
       const prefix: typeof currentMessages = [];
@@ -492,14 +492,16 @@ export function handleEvent(
       while (prefixCanonicalCount < prefixEntryCount && prefixEnd < currentMessages.length) {
         const message = currentMessages[prefixEnd++]!;
         prefix.push(message);
-        if (!isLocalOnlyMessage(message)) prefixCanonicalCount += 1;
+        if (!isClientOnlyHistoryRow(state, message)) prefixCanonicalCount += 1;
       }
       if (canPreserveLoadedPrefix && prefixCanonicalCount === prefixEntryCount) {
         if (eventHistoryStartBlockIndex === 0) {
           preservedPrefix = prefix;
         } else {
           // The refresh starts inside an AI entry; keep its leading blocks loaded here.
-          while (prefixEnd < currentMessages.length && isLocalOnlyMessage(currentMessages[prefixEnd]!)) prefixEnd += 1;
+          while (prefixEnd < currentMessages.length && isClientOnlyHistoryRow(state, currentMessages[prefixEnd]!)) {
+            prefix.push(currentMessages[prefixEnd++]!);
+          }
           const loaded = currentMessages[prefixEnd];
           const headBlocks = eventHistoryStartBlockIndex - (prefixEntryCount === 0 ? previousHistoryStartBlockIndex : 0);
           const firstIncoming = event.entries.find((entry) => entry.type !== "system_instructions");
@@ -566,7 +568,7 @@ export function handleEvent(
         const dedupedReversed: typeof state.messages = [];
         for (let index = state.messages.length - 1; index >= 0; index--) {
           const message = state.messages[index]!;
-          if (message.role !== "user" || !message.metadata) {
+          if (message.role !== "user" || !message.metadata || isClientOnlyHistoryRow(state, message)) {
             dedupedReversed.push(message);
             continue;
           }

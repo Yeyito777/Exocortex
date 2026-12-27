@@ -1081,6 +1081,42 @@ describe("paged conversation history events", () => {
     expect([partial.historyStartIndex, partial.historyStartBlockIndex, partial.historyHasOlder]).toEqual([1, 2, true]);
   });
 
+  for (const kind of ["login", "voice", "offline"] as const) {
+    test(`the ${kind} echo does not consume a real entry in a retained history prefix`, () => {
+      const state = createInitialState();
+      state.convId = "conv-1";
+      const echo = { role: "user", text: "still here", metadata: null } as const;
+      if (kind === "login") state.pendingAuthQueue.push({ convId: state.convId, echo });
+      if (kind === "voice") state.voiceMessage = { message: echo, phase: "transcribing", frameIndex: 0 };
+      if (kind === "offline") state.unconfirmedSends.push({ convId: "conv-1", startedAt: 2, sentAt: 2, offline: true, message: echo });
+      const peer = { role: "user", text: "peer", metadata: null } as const;
+      state.messages = [{ role: "user", text: "first", metadata: null }, echo, peer];
+      state.historyTotalEntries = 2;
+      handleEvent({
+        type: "history_updated", convId: "conv-1", entries: [{ type: "user", text: "latest" }],
+        historyStartIndex: 2, historyStartUserIndex: 2, historyTotalEntries: 3, hasOlderHistory: true,
+        contextTokens: 10, toolOutputsIncluded: false,
+      }, state, daemon);
+      expect(state.messages).toContain(peer);
+      expect(state.messages.filter(row => row === echo)).toHaveLength(1);
+    });
+  }
+
+  test("a peer entry with an offline prompt's clock survives the history refresh", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const metadata = { startedAt: 12, endedAt: 12, model: "gpt-5.5", tokens: 0 };
+    const echo = { role: "user", text: "still offline", metadata } as const;
+    state.unconfirmedSends.push({ convId: state.convId, startedAt: 12, sentAt: 12, offline: true, message: echo });
+    handleEvent({
+      type: "history_updated", convId: state.convId,
+      entries: [{ type: "user", text: "sent elsewhere", metadata }],
+      historyStartIndex: 0, historyStartUserIndex: 0, historyTotalEntries: 1, hasOlderHistory: false,
+      contextTokens: 10, toolOutputsIncluded: false,
+    }, state, daemon);
+    expect(state.messages.map(row => row.role === "user" && row.text)).toEqual(["sent elsewhere", "still offline"]);
+  });
+
   test("history refresh keeps the canonical copy of a locally echoed direct turn", () => {
     const state = createInitialState();
     state.convId = "conv-1";
