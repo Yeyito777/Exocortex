@@ -1002,6 +1002,12 @@ const inMemory = {
       : content.filter(block => block.type === "text").map(block => (block as { text: string }).text);
   },
 };
+
+/** A turn can have accepted a queued notice into its live transcript while the writer still holds the queue entry. */
+export function hasAcceptedSubagentNotification(id: string, notificationId: string): boolean {
+  return conversations.get(id)?.messages.findLast(message => message.metadata?.subagentNotificationId === notificationId) !== undefined;
+}
+
 export function hasUserTask(id: string, startedAt: number, task: string): boolean {
   return inMemory.hasUserTask(id, startedAt, task) ?? persistence.hasUserTask(id, startedAt, task);
 }

@@ -11,6 +11,7 @@ import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
 import { orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
 import { runDirectSendOnce } from "./direct-send";
+import { getSubagentNotificationRuntime, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
@@ -599,4 +600,33 @@ test("a move immediately following queue admission waits for the new entry", asy
   } finally {
     await finish();
   }
+});
+
+test("reparenting a child while the old parent stores its queued notice cannot deliver that notice twice", async () => {
+  const { id } = await opened();
+  const child = convStore.generateId(), manager = convStore.generateId();
+  ids.push(child, manager);
+  for (const chat of [child, manager]) convStore.create(chat, "openai", "gpt-6.1-sol", "saves");
+  for (const chat of [id, manager]) convStore.setActiveJob(chat, new AbortController(), ++clock);
+  const runtime = getSubagentNotificationRuntime(server)!;
+  const notice = runtime.begin({ convId: id }, child, "report", ++clock, 1);
+  runtime.complete(child, { ok: true, blocks: [{ type: "text", text: "finished" }] });
+  await convStore.queuedChangesStored();
+  const [entry] = convStore.getQueuedMessages(id);
+  expect(entry.subagentNotificationId).toBe(notice.id);
+  const disk = await stopDisk(path);
+  convStore.clearActiveJob(id);
+  const turn = orchestrateSendMessage(server, null, undefined, id, entry.text, ++clock, callbacks, undefined,
+    { queueEntryId: entry.id, subagentNotificationId: notice.id, automation: entry.automation });
+  try {
+    await until(() => prompts(id).includes(entry.text) && convStore.saving(id), "the notice to enter the old parent's transcript");
+    expect(runtime.retarget!(child, id, manager, 1)).toBe(0);
+  } finally {
+    disk.release();
+    await turn;
+    convStore.clearActiveJob(manager);
+    removePendingSubagentNotificationsForConversation(child);
+  }
+  expect(stored(id).filter(value => value === entry.text)).toHaveLength(1);
+  expect(convStore.getQueuedMessages(manager)).toEqual([]);
 });
