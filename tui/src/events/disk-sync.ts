@@ -1,5 +1,6 @@
 import { log } from "../log";
 import { matchToolOutputs, type Block, type ToolResultBlock } from "../messages";
+import type { AIMessagePayload } from "../protocol";
 import type { RenderState } from "../state";
 import { blockCanCover, blockStats } from "./streaming-snapshot";
 
@@ -72,20 +73,31 @@ export function capturePendingBlocks(state: RenderState): PendingSnapshot | null
   };
 }
 
-export function forEachToolResult(state: RenderState, visit: (block: ToolResultBlock, live: boolean) => void): void {
+export function forEachToolResult(state: RenderState, visit: (block: ToolResultBlock, liveIndex?: number) => void): void {
   for (const message of state.messages) {
     if (message.role !== "assistant") continue;
-    for (const block of message.blocks) if (block.type === "tool_result") visit(block, false);
+    for (const block of message.blocks) if (block.type === "tool_result") visit(block);
   }
-  for (const block of state.pendingAI?.blocks ?? []) if (block.type === "tool_result") visit(block, true);
+  const pending = state.pendingAI?.blocks;
+  if (pending) for (let i = 0; i < pending.length; i++) {
+    const block = pending[i];
+    if (block.type === "tool_result") visit(block, i);
+  }
 }
 
-export function collectDisplayedToolResultOutputs(state: RenderState): ToolResultBlock[] {
+export function collectDisplayedToolResultOutputs(
+  state: RenderState, next?: AIMessagePayload | null, legacyPrefix = 0,
+): ToolResultBlock[] {
   const results: ToolResultBlock[] = [];
-  forEachToolResult(state, (block, live) => {
-    // Untagged live results are inline. Their provider ID alone is not
-    // enough to transfer a body to the next round or a committed page.
-    if (!live || block.outputRef !== undefined) results.push(block);
+  // Inline results may move into the committed page as the same turn
+  // advances. A later live round with the same ID must keep its own body.
+  const local = state.pendingAI?.metadata;
+  const sameTurn = local && next?.metadata && local.startedAt === next.metadata.startedAt
+    && (!local.streamTurnId || !next.metadata.streamTurnId || local.streamTurnId === next.metadata.streamTurnId);
+  const committed = next?.blockOffset === undefined ? legacyPrefix : sameTurn
+    ? next.blockOffset - state.pendingAIBlockOffset - state.pendingAIPartialCommittedBlocks.length : 0;
+  forEachToolResult(state, (block, liveIndex) => {
+    if (liveIndex === undefined || block.outputRef !== undefined || liveIndex < committed) results.push(block);
   });
   return results;
 }

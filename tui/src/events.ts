@@ -468,7 +468,7 @@ export function handleEvent(
       // nothing is carried over and the viewport loader fetches them afresh.
       const preservedToolOutputs = event.toolOutputsIncluded || event.resetHistoryWindow
         ? []
-        : collectDisplayedToolResultOutputs(state);
+        : collectDisplayedToolResultOutputs(state, event.pendingAI);
       if (event.resetHistoryWindow) {
         clearToolOutputRequests(state);
         state.historyTrimmedAboveView = null;

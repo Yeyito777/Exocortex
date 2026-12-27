@@ -350,13 +350,6 @@ export function handleConversationLoaded(
     event.hasOlderHistory ?? false,
   );
   const pendingBefore = sameConversation ? capturePendingBlocks(state) : null;
-  // A trim while disconnected can leave the same call IDs and compact rows
-  // but replace the bodies. Reuse them only across matching revisions (or
-  // two legacy snapshots). The viewport fetches missing results on demand.
-  const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev
-    ? collectDisplayedToolResultOutputs(state)
-    : [];
-
   // A reconnect can cross a turn boundary. Do not merge an old partial
   // response into the next turn or show it again below its final answer.
   const localStart = state.pendingAI?.metadata?.startedAt;
@@ -391,13 +384,13 @@ export function handleConversationLoaded(
   const loadedPendingPrefixBlocks = preserveLivePendingAI
     ? state.pendingAI!.blocks.length - preservedPendingAIBlocks.length
     : 0;
-  if (loadedPendingPrefixBlocks && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev) {
-    // We matched these streamed results to a committed legacy prefix.
-    for (let i = 0; i < loadedPendingPrefixBlocks; i++) {
-      const block = state.pendingAI!.blocks[i];
-      if (block.type === "tool_result" && block.outputRef === undefined) preservedToolOutputs.push(block);
-    }
-  }
+  // A trim while disconnected can leave the same call IDs and compact rows
+  // but replace the bodies. Reuse them only across matching revisions (or
+  // two legacy snapshots). The viewport fetches missing results on demand.
+  const preservedToolOutputs = sameConversation && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev
+    ? collectDisplayedToolResultOutputs(state, event.pendingAI, loadedPendingPrefixBlocks)
+    : [];
+
   const preservedPendingAIBlockOffset = state.pendingAIBlockOffset + loadedPendingPrefixBlocks;
   const preservedPendingAI = preserveLivePendingAI && preservedPendingAIBlocks.length > 0
     ? clonePendingAI({ blocks: preservedPendingAIBlocks, metadata: state.pendingAI!.metadata })

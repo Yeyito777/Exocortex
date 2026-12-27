@@ -70,11 +70,11 @@ export function applyToolOutputs(state: RenderState, outputs: ToolOutputInfo[]):
   const requested = new Set(outputs.map(body => body.toolCallId));
   const results: ToolResultBlock[] = [];
   const legacy = outputs.some(body => body.outputRef === undefined);
-  forEachToolResult(state, (block, live) => {
+  forEachToolResult(state, (block, liveIndex) => {
     if (!requested.has(block.toolCallId)) return;
     // A position-aware server marks compact live blocks too. An unmarked
     // streaming result has its actual body, which can legitimately be empty.
-    if (live && block.outputRef === undefined && (!legacy || block.output)) return;
+    if (liveIndex !== undefined && block.outputRef === undefined && (!legacy || block.output)) return;
     results.push(block);
   });
   matchToolOutputs(results, outputs, (block, body) => {
