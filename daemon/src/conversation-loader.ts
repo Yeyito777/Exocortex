@@ -60,7 +60,13 @@ function getWorker(lane: number): Worker {
     const request = pending.get(data.requestId);
     if (!request || request.lane !== lane || workers[lane] !== current) return;
     if ("piece" in data) {
-      current.postMessage({ type: "more", requestId: data.requestId } satisfies ConversationLoadRequest);
+      // A worker can refill its window faster than the event loop drains
+      // it. Let other clients run before asking for more, even on a load
+      // that has not yet reached the final-result delivery budget.
+      const { requestId } = data;
+      setImmediate(() => {
+        if (pending.has(requestId)) current.postMessage({ type: "more", requestId } satisfies ConversationLoadRequest);
+      });
       request.timer.refresh();
       request.arrived.add(data.piece.messages);
       for (const hash of data.piece.hashes) request.hashes.push(hash);

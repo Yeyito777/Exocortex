@@ -299,6 +299,41 @@ test("instruction reads distinguish missing and empty chats and select the first
   expect((await loadInstructionsOffThread(tail.id, store.path))!.text).toBe("instructions");
 });
 
+test("asking for another piece yields to other clients and stops with its request", async () => {
+  // A busy worker can have its next piece ready before this turn ends.
+  const rows = Array.from({ length: 40 }, (_, i) => String(i));
+  let credits = 0;
+  const post = spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, request: ConversationLoadRequest) {
+    const reply = (data: ConversationLoadPiece | ConversationLoadResponse) => this.onmessage?.(new MessageEvent("message", { data }));
+    if (request.type === "instructions") return reply({ requestId: request.requestId, instructions: null });
+    if (request.type !== "load" && request.type !== "more") return;
+    const { requestId } = request;
+    const index = request.type === "load" ? 0 : ++credits;
+    queueMicrotask(() => {
+      if (index === rows.length) {
+        reply({ requestId, result: { conversation: createConversation("busy", "openai", "gpt-6.1-sol", 0), generation: 1, hashes: [], receipt: null } });
+      } else {
+        reply({ requestId, piece: { messages: [{ role: "user", content: rows[index], metadata: null }], hashes: [[index, rows[index]]] } });
+      }
+    });
+  });
+  try {
+    const busy = loadConversationOffThread("busy", false, "test");
+    await loadInstructionsOffThread("urgent", "test");
+    const beforeYield = credits;
+    const loaded = await busy;
+    expect(beforeYield).toBe(0);
+    expect(loaded!.conversation.messages.map(m => m.content)).toEqual(rows);
+    expect(loaded!.hashes).toEqual(rows.map((text, i) => [i, text]));
+    const stopping = loadConversationOffThread("stop", false, "test");
+    await Promise.resolve(); // first piece delivered, credit still pending
+    stopConversationLoader("cancel between pieces");
+    await rejects(stopping, /cancel between pieces/);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(credits).toBe(rows.length);
+  } finally { post.mockRestore(); }
+});
+
 test("a burst of completed loads yields in order, lets urgent replies through, and stops promptly", async () => {
   // Deliver both lanes' replies on this very turn, independent of worker speed.
   const post = spyOn(Worker.prototype, "postMessage").mockImplementation(function (this: Worker, request: ConversationLoadRequest) {
