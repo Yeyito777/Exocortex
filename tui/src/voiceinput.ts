@@ -63,6 +63,7 @@ export interface SubmittedVoiceTranscription {
   fastMode: FastMode;
   folderId: string | null;
   wasStreaming: boolean;
+  fromChat?: boolean;
 }
 
 export interface SubmitVoiceTranscriptionOptions {
@@ -543,6 +544,8 @@ export function createVoiceInputController(
       message: targetMessage, queuedMessage: targetQueuedMessage, text: fallbackText ?? target?.text ?? "",
     }, submitted.submission)) return null;
 
+    const quote = submitted.submission.message.metadata?.replyTo;
+    if (quote && state.convId) state.replyTarget = { convId: state.convId, quote };
     state.inputBuffer = submitted.buffer;
     state.cursorPos = submitted.buffer.length;
     state.pendingImages = submitted.submission.images ? [...submitted.submission.images] : [];

@@ -62,12 +62,12 @@ export function noteOwnerSend(state: RenderState, convId: string | null): void {
   if (convId) clearFailedSends(state, convId);
 }
 
-export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, directSendId?: string): void {
+export function trackDirectSend(state: RenderState, convId: string, message: UserMessage, directSendId?: string, fromChat = chatViewActive(state)): void {
   const startedAt = message.metadata?.startedAt;
   if (typeof startedAt !== "number") return;
   state.unconfirmedSends = state.unconfirmedSends.filter(send => send.message !== message);
   if (directSendId && message.metadata) message.metadata.directSendId = directSendId;
-  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true } : {}) });
+  state.unconfirmedSends.push({ convId, startedAt, message, sentAt: Date.now(), ...(fromChat ? { fromChat: true } : {}) });
 }
 
 /** A send made while the link is down: shown at once, pending, and sent once it is back. */

@@ -55,7 +55,7 @@ import { MACRO_COMMAND, MACRO_ERROR_DELAY_MS, tryCommand } from "./commands";
 import { isMacroCommandText } from "./usermacros/parse";
 import { runUserMacroCommand, saveMacroFromEditor, userMacrosConnectionLost } from "./usermacros/controller";
 import { expandMacros, macroEnvironmentForState } from "./macros";
-import { applyInlineCommands, type InlineCommandApplication } from "./inlineeffort";
+import { applyInlineCommands, previewInlineCommands, type InlineCommandApplication } from "./inlineeffort";
 import { resolveSlashShorthands } from "./slashsearch";
 import { advanceDeferredHistoryRender, hasDeferredHistoryRenderWork, invalidateHistoryRenderCache } from "./historylayout";
 import { render } from "./render";
@@ -1162,7 +1162,9 @@ function removeMessageByReference(message: UserMessage): void {
 }
 
 function isPendingVoiceVisible(submission: SubmittedVoiceTranscription): boolean {
-  return submission.convId ? submission.convId === state.convId : state.convId === null;
+  // A second Ctrl-P is also a blank draft. Only the original holds this echo.
+  return submission.convId ? submission.convId === state.convId
+    : state.convId === null && state.messages.includes(submission.message);
 }
 
 function reattachVisiblePendingVoiceSubmissions(): void {
@@ -1650,34 +1652,7 @@ function handleSubmit(): void {
       }
 
       const messageText = expandMacros(text, macroEnvironmentForState(state));
-      const queueingDraftConversation = !state.convId;
-      const convId = state.convId ?? generateClientConversationId();
-      const folderId = state.draftFolderId;
-      const waitTarget = inlineCommands.queue;
-      noteOwnerSend(state, state.convId);
-      const queued = enqueueGlobalIdleMessage(state, convId, messageText, images, queueingDraftConversation ? {
-        target: "new-conversation",
-        ...newConversationSelection(state),
-        folderId,
-        waitTarget,
-      } : {
-        waitTarget,
-      });
-      if (queueingDraftConversation) {
-        pendingNewConversationConvId = convId;
-        state.pendingQueuedDraftConvId = convId;
-      }
-      daemon.queueMessage(convId, messageText, "message-end", images, {
-        queueId: queued.id,
-        source: "global-idle",
-        target: queued.target ?? "conversation",
-        provider: queued.provider,
-        model: queued.model,
-        effort: queued.effort,
-        fastMode: queued.fastMode,
-        folderId: queued.folderId,
-        waitTarget: queued.waitTarget,
-      });
+      sendWhenIdle(messageText, images, inlineCommands.queue);
       clearPrompt(state);
       state.pendingImages = [];
       scheduleRender();
@@ -1734,6 +1709,47 @@ function handleSubmit(): void {
   sendDirectly(messageText, images);
 }
 
+/** Typed and dictated /queue submissions use the same wait target and quote.
+ * A transcript may finish while another chat or a new draft has focus. */
+function sendWhenIdle(
+  text: string, images: ImageAttachment[] | undefined, waitTarget: NonNullable<InlineCommandApplication["queue"]>,
+  submission?: SubmittedVoiceTranscription,
+): void {
+  const origin = submission ? submission.convId : state.convId;
+  const convId = origin ?? generateClientConversationId();
+  const quote = submission ? submission.message.metadata?.replyTo : takeReplyTarget(state);
+  if (!submission) noteOwnerSend(state, origin);
+  const queued = enqueueGlobalIdleMessage(state, convId, text, images, origin ? { waitTarget } : {
+    target: "new-conversation",
+    ...(submission ? {
+      provider: submission.provider, model: submission.model, effort: submission.effort,
+      fastMode: submission.fastMode, folderId: submission.folderId,
+    } : { ...newConversationSelection(state), folderId: state.draftFolderId }),
+    waitTarget,
+  });
+  if (quote) {
+    queued.replyTo = quote.id;
+    queued.replyQuote = quote;
+  }
+  if (submission ? submission.fromChat : chatViewActive(state)) queued.fromChat = true;
+  if (!origin) {
+    if (submission && !isPendingVoiceVisible(submission)) {
+      addOptimisticConversation(state.sidebar, {
+        convId, provider: submission.provider, model: submission.model, effort: submission.effort,
+        fastMode: submission.fastMode, folderId: submission.folderId, title: PENDING_TITLE,
+      });
+    } else {
+      pendingNewConversationConvId = convId;
+      state.pendingQueuedDraftConvId = convId;
+    }
+  }
+  daemon.queueMessage(convId, text, "message-end", images, {
+    queueId: queued.id, source: "global-idle", target: queued.target ?? "conversation",
+    provider: queued.provider, model: queued.model, effort: queued.effort, fastMode: queued.fastMode,
+    folderId: queued.folderId, waitTarget: queued.waitTarget, replyTo: queued.replyTo,
+  });
+}
+
 /** A message sent without a queue prompt while a turn runs: the chat view's timing, else message end. */
 function streamingSendTiming(): QueueTiming {
   return chatViewActive(state) ? queueTimingOptions(state.provider)[0] : "message-end";
@@ -1787,14 +1803,23 @@ function confirmPendingVoiceQueuePrompt(): boolean {
     return true;
   }
 
-  if (state.convId && isStreaming(state)) {
+  if (inlineCommands.queue) {
+    sendWhenIdle(messageText, images, inlineCommands.queue);
+    clearPrompt(state);
+    state.pendingImages = [];
+  } else if (state.convId && isStreaming(state)) {
     const queueId = randomUUID();
+    const replyQuote = takeReplyTarget(state);
     noteOwnerSend(state, state.convId);
-    state.queuedMessages.push({ id: queueId, optimistic: true, convId: state.convId, text: messageText, timing, images, source: "daemon", createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}) });
+    state.queuedMessages.push({
+      id: queueId, optimistic: true, convId: state.convId, text: messageText, timing, images, source: "daemon",
+      createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}),
+      ...(replyQuote ? { replyQuote, replyTo: replyQuote.id } : {}),
+    });
     noteImmediateQueuedDeliveries(state);
     clearPrompt(state);
     state.pendingImages = [];
-    daemon.queueMessage(state.convId, messageText, timing, images, { queueId });
+    daemon.queueMessage(state.convId, messageText, timing, images, { queueId, replyTo: replyQuote?.id });
   } else {
     clearPrompt(state);
     state.pendingImages = [];
@@ -1956,9 +1981,13 @@ function submitPendingVoiceTranscription(
     images,
     metadata: createMessageMetadata(startedAt, state.model),
   };
+  const replyQuote = takeReplyTarget(state);
+  if (message.metadata && replyQuote) message.metadata.replyTo = replyQuote;
+  const fromChat = chatViewActive(state);
   const queueTiming = options.queueTiming ?? (state.convId && isStreaming(state) ? streamingSendTiming() : undefined);
   const queuedMessage = queueTiming && state.convId
-    ? { convId: state.convId, text: placeholderText, timing: queueTiming, images, ...(chatViewActive(state) ? { fromChat: true as const } : {}) }
+    ? { convId: state.convId, text: placeholderText, timing: queueTiming, images,
+        ...(replyQuote ? { replyQuote, replyTo: replyQuote.id } : {}), ...(fromChat ? { fromChat: true as const } : {}) }
     : undefined;
   noteOwnerSend(state, state.convId);
   if (queuedMessage) {
@@ -1981,6 +2010,7 @@ function submitPendingVoiceTranscription(
     fastMode: state.fastMode,
     folderId: state.convId ? state.sidebar.currentFolderId : state.draftFolderId,
     wasStreaming: isStreaming(state),
+    fromChat,
   };
   pendingVoiceSubmissions.add(submission);
   invalidateHistoryRenderCache(state);
@@ -1989,23 +2019,36 @@ function submitPendingVoiceTranscription(
 }
 
 function completePendingVoiceTranscription(submission: SubmittedVoiceTranscription, finalText: string): void {
-  const inlineCommands = applyInlineCommands(finalText.trim(), state);
+  const visible = isPendingVoiceVisible(submission);
+  const replyQuote = submission.message.metadata?.replyTo;
+  const replyTo = replyQuote?.id;
+  const inlineCommands = visible ? applyInlineCommands(finalText.trim(), state) : previewInlineCommands(finalText.trim(), {
+    ...state, convId: submission.convId, provider: submission.provider, model: submission.model,
+    effort: submission.effort, fastMode: submission.fastMode, pendingAI: null,
+  });
   if (inlineCommands.error) {
     pendingVoiceSubmissions.delete(submission);
     removePendingVoiceEcho(submission);
     // Keep the rejected transcript as an editable draft rather than sending it
     // under a different speed tier or losing it.
-    state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
-    state.cursorPos = state.inputBuffer.length;
-    state.pendingImages.push(...(submission.images ?? []));
+    if (submission.convId) {
+      restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
+        message: { ...submission.message, text: finalText } }, inlineCommands.error);
+    } else {
+      state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
+      state.cursorPos = state.inputBuffer.length;
+      state.pendingImages.push(...(submission.images ?? []));
+    }
     invalidateHistoryRenderCache(state);
     scheduleRender();
     return;
   }
-  syncInlineCommandChanges(inlineCommands, submission.convId ?? state.convId);
+  syncInlineCommandChanges(inlineCommands, submission.convId);
   if (inlineCommands.modelSelection) Object.assign(submission, inlineCommands.modelSelection);
-  if (inlineCommands.efforts.length > 0) submission.effort = state.effort;
-  if (inlineCommands.fastModes.length > 0) submission.fastMode = state.fastMode;
+  else {
+    submission.effort = inlineCommands.efforts.at(-1) ?? submission.effort;
+    submission.fastMode = inlineCommands.fastModes.at(-1) ?? submission.fastMode;
+  }
   const messageText = expandMacros(inlineCommands.text.trim(), macroEnvironmentForState(state));
   const hasImages = !!submission.images?.length;
   pendingVoiceSubmissions.delete(submission);
@@ -2020,20 +2063,27 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
   submission.message.text = messageText;
   submission.message.images = submission.images;
   submission.message.metadata = createMessageMetadata(submission.startedAt, submission.model, { endedAt: submission.startedAt });
+  if (replyQuote && submission.message.metadata) submission.message.metadata.replyTo = replyQuote;
   if (state.voiceMessage?.message === submission.message) state.voiceMessage = null;
   invalidateHistoryRenderCache(state);
+
+  if (inlineCommands.queue) {
+    sendWhenIdle(messageText, submission.images, inlineCommands.queue, submission);
+    removePendingVoiceEcho(submission);
+    scheduleRender();
+    return;
+  }
 
   if (submission.queuedMessage) {
     submission.queuedMessage.text = messageText;
     submission.queuedMessage.images = submission.images;
     if (submission.convId) {
-      const visible = isPendingVoiceVisible(submission);
       if (visible && !isStreaming(state)) {
         removePendingVoiceEcho(submission);
         state.messages.push(submission.message);
         state.pendingAI = createPendingAI(submission.startedAt, submission.model);
-        const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
-        trackDirectSend(state, submission.convId, submission.message, directSendId);
+        const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images, replyTo);
+        trackDirectSend(state, submission.convId, submission.message, directSendId, submission.fromChat);
       } else {
         const queueId = submission.queuedMessage.id ?? randomUUID();
         submission.queuedMessage.id = queueId;
@@ -2041,22 +2091,24 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
         submission.queuedMessage.source = "daemon";
         submission.queuedMessage.createdAt ??= Date.now();
         noteImmediateQueuedDeliveries(state);
-        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId, createdAt: submission.queuedMessage.createdAt });
+        daemon.queueMessage(submission.convId, messageText, submission.queuedMessage.timing, submission.images, { queueId, createdAt: submission.queuedMessage.createdAt, replyTo });
       }
     }
     scheduleRender();
     return;
   }
 
-  const visible = isPendingVoiceVisible(submission);
   const targetStreaming = submission.wasStreaming || (visible && isStreaming(state));
   if (submission.convId && targetStreaming) {
     removePendingVoiceEcho(submission);
     const queueId = randomUUID();
-    if (visible) {
-      state.queuedMessages.push({ id: queueId, optimistic: true, convId: submission.convId, text: messageText, timing: streamingSendTiming(), images: submission.images, source: "daemon", createdAt: Date.now(), ...(chatViewActive(state) ? { fromChat: true as const } : {}) });
-    }
-    daemon.queueMessage(submission.convId, messageText, streamingSendTiming(), submission.images, { queueId });
+    const timing = streamingSendTiming();
+    state.queuedMessages.push({
+      id: queueId, optimistic: true, convId: submission.convId, text: messageText, timing, images: submission.images,
+      source: "daemon", createdAt: Date.now(), ...(submission.fromChat ? { fromChat: true } : {}),
+      ...(replyQuote ? { replyQuote, replyTo } : {}),
+    });
+    daemon.queueMessage(submission.convId, messageText, timing, submission.images, { queueId, replyTo });
     scheduleRender();
     return;
   }
@@ -2065,13 +2117,13 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
     if (visible) {
       state.pendingAI = createPendingAI(submission.startedAt, submission.model);
     }
-    const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images);
-    if (visible) trackDirectSend(state, submission.convId, submission.message, directSendId);
+    const directSendId = daemon.sendMessage(submission.convId, messageText, submission.startedAt, submission.images, replyTo);
+    trackDirectSend(state, submission.convId, submission.message, directSendId, submission.fromChat);
     scheduleRender();
     return;
   }
 
-  if (state.convId === null) {
+  if (visible) {
     if (targetStreaming) {
       removePendingVoiceEcho(submission);
       sendDirectly(messageText, submission.images);
