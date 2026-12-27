@@ -552,7 +552,7 @@ function settleElidedBlocks(state: RenderState, daemon: Pick<DaemonActions, "loa
   } else if (unfold === "tool_output") {
     expandToolOutput(state, daemon);
   }
-  if (search) jumpToSearchMatch(state, search);
+  if (search) jumpToSearchMatch(state, search.direction, search.fromPrompt);
   return true;
 }
 

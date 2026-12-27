@@ -437,7 +437,7 @@ export interface RenderState {
   /** Blocks that arrived and go into the history once their layout is prepared; their request still counts as in flight. */
   preparingBlocks: Extract<import("./protocol").Event, { type: "display_blocks_loaded" }> | null;
   /** A search that may land in folded work, run once its elided blocks arrive. */
-  searchAfterElidedLoad: SearchDirection | null;
+  searchAfterElidedLoad: { direction: SearchDirection; fromPrompt: boolean } | null;
   /** Cursor position in chat history (active when chatFocus === "history"). */
   historyCursor: HistoryCursor;
   /** Preferred history column for repeated j/k movement (Vim curswant). */
@@ -864,6 +864,7 @@ function commitFocusedPromptInsert(state: RenderState): void {
 
 /** Focus the prompt in insert mode. */
 export function focusPrompt(state: RenderState): void {
+  state.searchAfterElidedLoad = null;
   const alreadyEditingPrompt = state.panelFocus === "chat"
     && state.chatFocus === "prompt"
     && state.vim.mode === "insert";
@@ -885,6 +886,7 @@ export function focusHistory(state: RenderState): void {
 
 /** Focus the conversation-owned BTW card using the ordinary history Vim context. */
 export function focusBtw(state: RenderState): void {
+  state.searchAfterElidedLoad = null;
   if (!state.btw) {
     focusHistory(state);
     return;
@@ -897,6 +899,7 @@ export function focusBtw(state: RenderState): void {
 
 /** Focus the sidebar in normal mode. */
 export function focusSidebar(state: RenderState): void {
+  state.searchAfterElidedLoad = null;
   commitFocusedPromptInsert(state);
   state.panelFocus = "sidebar";
   state.vim.mode = "normal";

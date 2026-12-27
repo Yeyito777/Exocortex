@@ -1003,6 +1003,26 @@ describe("search reaches folded work by switching to Ctrl+I", () => {
     expect(cursorLine(state)).toContain("needle inside");
   });
 
+  test.each(["forward", "backward"] as const)("a %s search starts from the same message after unfolding", direction => {
+    const state = searchable([
+      user("start"),
+      assistant([
+        ...Array.from({ length: 8 }, (_, i) => call(`setup-${i}`, `setup ${i}`)).flat(),
+        ...call("before", "echo needle-before"),
+        { type: "text", text: "First reply." },
+      ]),
+      user("search origin"),
+      assistant([...call("after", "echo needle-after"), { type: "text", text: "Last reply." }]),
+    ]);
+    const row = state.historyLines.findIndex(line => line.includes("search origin"));
+    expect(row).toBeGreaterThan(0);
+    state.historyCursor = { row, col: 0 };
+    openSearchBar(state, direction);
+    handleSearchBarKey(state, { type: "paste", text: "needle-" });
+    handleSearchBarKey(state, { type: "enter" });
+    expect(cursorLine(state)).toContain(direction === "forward" ? "needle-after" : "needle-before");
+  });
+
   test("a folded notification or notice is found the same way", () => {
     const state = searchable([user("go"), assistant([...call("a", "ls")]), notice("✗ Daemon restarted"), assistant([{ type: "text", text: "Back." }])]);
     search(state, "Daemon restarted");

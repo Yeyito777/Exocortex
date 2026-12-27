@@ -199,11 +199,13 @@ function liveSearchToNearestMatch(state: RenderState): void {
 }
 
 export function openSearchBar(state: RenderState, direction: SearchDirection): void {
+  state.searchAfterElidedLoad = null;
   resetPending(state.vim);
   state.search = buildBarState(state, "search", direction);
 }
 
 export function openCommandBar(state: RenderState): void {
+  state.searchAfterElidedLoad = null;
   resetPending(state.vim);
   state.search = buildBarState(state, "command", state.search?.direction ?? "forward");
 }
@@ -232,21 +234,24 @@ function focusSearchSurface(state: RenderState): void {
   else focusHistory(state);
 }
 
-export function jumpToSearchMatch(state: RenderState, direction: SearchDirection): boolean {
+export function jumpToSearchMatch(state: RenderState, direction: SearchDirection, fromPrompt = state.chatFocus === "prompt"): boolean {
   const search = state.search;
   if (!search?.query) return false;
 
   let index = buildSearchIndex(state);
   if (!index.buffer.length) return false;
 
-  const surface = activeHistorySurface(state);
-  const startPos = () => state.chatFocus === "history" || state.chatFocus === "btw"
-    ? rowColToPos(index, surface.cursor.row, surface.cursor.col)
-    : Math.max(0, index.buffer.length - 1);
+  const startPos = () => {
+    if (fromPrompt) return Math.max(0, index.buffer.length - 1);
+    // Unfolding remaps the history cursor to a different row.
+    const { cursor } = activeHistorySurface(state);
+    return rowColToPos(index, cursor.row, cursor.col);
+  };
   const cursor = posToRowCol(index, startPos());
   // Folded pages leave out the work's content: search it once that is in.
   if (state.chatFocus !== "btw" && !state.showTurnWork && !state.showToolOutput && hasElidedBlocks(state)) {
-    state.searchAfterElidedLoad = direction;
+    // Enter moves focus to history before the fetch answers. Prompt searches still start at the bottom.
+    state.searchAfterElidedLoad = { direction, fromPrompt };
     return true;
   }
   if (showFoldedMatch(state, search.query, cursor, direction)) index = buildSearchIndex(state);

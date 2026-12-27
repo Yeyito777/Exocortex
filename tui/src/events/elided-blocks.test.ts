@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { handleFocusedKey } from "../focus";
 import { handleEvent } from "../events";
-import { jumpToSearchMatch } from "../search";
+import { handleSearchBarKey, jumpToSearchMatch, openCommandBar, openSearchBar } from "../search";
 import { render } from "../render";
 import { olderHistoryDue, olderHistoryDueAfterLayout } from "../historypagination";
 import { getViewStart } from "../chatscroll";
 import { buildMessageLines } from "../conversation";
 import { layOutFoldedWork } from "../testhelpers/foldedwork";
-import { createInitialState, resetToolOutputState, type RenderState } from "../state";
+import { createInitialState, focusPrompt, focusSidebar, resetToolOutputState, type RenderState } from "../state";
 import type { Block } from "../messages";
 import type { DaemonActions } from "./types";
 import { planHistoryTrimAboveView, topInView } from "./history-trim";
@@ -331,12 +331,62 @@ describe("elided history blocks", () => {
       highlightsVisible: false, savedScrollOffset: 0, savedHistoryCursor: { row: 0, col: 0 }, originChatFocus: "prompt",
     };
     expect(jumpToSearchMatch(state, "backward")).toBe(true);
-    expect(state.searchAfterElidedLoad).toBe("backward");
+    expect(state.searchAfterElidedLoad?.direction).toBe("backward");
     expect(state.showTurnWork).toBe(false);
     requestElidedBlocksIfNeeded(state, daemon);
     answer(state, daemon, "blocks-1", requests[0]!);
     // The match is in folded work: the search switches to the Ctrl+I view to land on it.
     expect(state.showTurnWork).toBe(true);
+    expect(state.searchAfterElidedLoad).toBeNull();
+  });
+
+  test("a backward search from the prompt still starts at the bottom after the fetch", () => {
+    const state = foldedState();
+    const { daemon, requests } = fakeDaemon();
+    state.chatFocus = "prompt";
+    state.vim.mode = "normal";
+    state.messages[0] = { role: "user", text: "needle-older", metadata: null };
+    state.messages.push({ role: "user", text: "needle-latest", metadata: null });
+    layOut(state);
+    state.historyCursor = { row: state.historyLines.findIndex(line => line.includes("Done.")), col: 0 };
+    expect(state.historyCursor.row).toBeGreaterThan(0);
+    openSearchBar(state, "backward");
+    handleSearchBarKey(state, { type: "paste", text: "needle-" });
+    handleSearchBarKey(state, { type: "enter" });
+    requestElidedBlocksIfNeeded(state, daemon);
+    answer(state, daemon, "blocks-1", requests[0]!);
+    expect(state.historyLines[state.historyCursor.row]).toContain("needle-latest");
+  });
+
+  test.each(["new query", ":noh", "prompt edit", "insert key", "sidebar selection"])("a late folded result leaves a subsequent %s alone", action => {
+    const state = foldedState();
+    const { daemon, requests } = fakeDaemon();
+    openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "paste", text: "needle-1" });
+    handleSearchBarKey(state, { type: "enter" });
+    expect(state.searchAfterElidedLoad?.direction).toBe("forward");
+    requestElidedBlocksIfNeeded(state, daemon);
+    if (action === "prompt edit") focusPrompt(state);
+    else if (action === "insert key") {
+      handleFocusedKey({ type: "char", char: "i" }, state);
+      expect(state.chatFocus).toBe("prompt");
+      expect(state.vim.mode).toBe("insert");
+    } else if (action === "sidebar selection") focusSidebar(state);
+    else if (action === ":noh") {
+      openCommandBar(state);
+      handleSearchBarKey(state, { type: "paste", text: "noh" });
+      handleSearchBarKey(state, { type: "enter" });
+    } else {
+      openSearchBar(state, "backward");
+      handleSearchBarKey(state, { type: "paste", text: "Done" });
+    }
+    const cursor = { ...state.historyCursor };
+    const focus = [state.panelFocus, state.chatFocus, state.vim.mode];
+    answer(state, daemon, "blocks-1", requests[0]!);
+    expect([state.panelFocus, state.chatFocus, state.vim.mode]).toEqual(focus);
+    expect(state.showTurnWork).toBe(false);
+    expect(state.historyCursor).toEqual(cursor);
+    expect(state.search?.highlightsVisible).toBe(false);
     expect(state.searchAfterElidedLoad).toBeNull();
   });
 
