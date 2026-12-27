@@ -156,6 +156,42 @@ describe("on-disk view store", () => {
     await store.flush();
   });
 
+  test("multibyte views respect the entry and total byte limits before writing", async () => {
+    const limits = { maxEntries: 10, maxBytes: 9_000, maxEntryBytes: 8_000 };
+    const store = new ViewCacheStore(tempDir(), limits);
+    expect(store.put(view("too big", "e.1", [entry("中", 3_000)]))).toBe(false);
+    store.put(view("older", "e.1", [entry("中", 2_000)]), 1);
+    store.put(view("newer", "e.1", [entry("📄", 1_500)]), 2);
+    expect(store.ids()).toEqual(["newer"]);
+    await store.flush();
+  });
+
+  test.each(["periodic", "exit"])("%s writes account for escaped output without a restart", async mode => {
+    const dir = tempDir();
+    const limits = { maxEntries: 10, maxBytes: 12_000, maxEntryBytes: 8_000 };
+    const store = new ViewCacheStore(dir, limits);
+    store.put(view("older", "e.1", [entry("\n", 3_000)]), 1);
+    store.put(view("newer", "e.1", [entry("\n", 3_000)]), 2);
+    store.put(view("too big", "e.1", [entry("\x1b", 1_500)]), 3);
+    if (mode === "exit") store.flushSync();
+    else await store.flush();
+    expect(store.ids()).toEqual(["newer"]);
+    expect(readdirSync(dir)).toEqual(["newer@e.1@f.json"]);
+    expect(new ViewCacheStore(dir, limits).ids()).toEqual(["newer"]);
+    await store.flush();
+  });
+
+  test("leaves an oversized file from an older TUI out of the index", async () => {
+    const dir = tempDir();
+    const prior = new ViewCacheStore(dir);
+    prior.put(view("large", "e.1", [entry("中", 2_000)]));
+    await prior.flush();
+    const current = new ViewCacheStore(dir, { maxEntries: 10, maxBytes: 10_000, maxEntryBytes: 5_000 });
+    expect(current.ids()).toEqual([]);
+    await current.flush();
+    expect(readdirSync(dir)).toEqual([]);
+  });
+
   test("drops damaged files, leftovers and duplicates instead of trusting them", async () => {
     const dir = tempDir();
     writeFileSync(join(dir, "bad@e.1@f.json"), "{not json");

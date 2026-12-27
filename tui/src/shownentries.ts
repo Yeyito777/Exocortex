@@ -5,8 +5,9 @@
  * so a reopened conversation finds its rendered blocks again in the
  * renderer's caches keyed by block object.
  */
+import { decodeLiveBlocks } from "@exocortex/shared/live-delta";
 import type { Block } from "./messages";
-import type { DisplayEntry } from "./protocol";
+import type { DisplayEntry, LiveBlocksDelta } from "./protocol";
 
 const shownBlocks = new WeakMap<Block, Block>();
 const keptEntries = new WeakMap<DisplayEntry, DisplayEntry>();
@@ -49,9 +50,9 @@ export function sameEntries(a: DisplayEntry[], b: DisplayEntry[]): boolean {
 
 const sizes = new WeakMap<object, number>();
 
-/** About how long `value` is as JSON, without serializing it. */
+/** Approximate UTF-8 JSON bytes without serializing or escaping the strings. */
 export function jsonSize(value: unknown): number {
-  if (typeof value === "string") return value.length + 2;
+  if (typeof value === "string") return Buffer.byteLength(value) + 2;
   if (typeof value !== "object" || value === null) return 6;
   let size = 2;
   if (Array.isArray(value)) for (const item of value) size += jsonSize(item) + 1;
@@ -64,6 +65,20 @@ export function keptSize(kept: object): number {
   let size = sizes.get(kept);
   if (size === undefined) sizes.set(kept, size = jsonSize(kept));
   return size;
+}
+
+/** Measuring the entire growing text would flatten it afresh for every
+ * watched push. An extension changes only the bytes at the end. */
+export function decodeKeptBlocks(base: Block[], delta: LiveBlocksDelta, blocks: Block[]): Block[] {
+  const out = decodeLiveBlocks(base, delta, blocks);
+  if (delta.extend !== undefined) {
+    const prior = base[delta.keep]!;
+    // Two lone surrogate replacements (3 bytes each) become one 4-byte scalar.
+    const paired = /^[\uDC00-\uDFFF]/.test(delta.extend) && (prior.type === "text" || prior.type === "thinking")
+      && /[\uD800-\uDBFF]$/.test(prior.text);
+    sizes.set(out[delta.keep]!, keptSize(prior) + Buffer.byteLength(delta.extend) - (paired ? 2 : 0));
+  }
+  return out;
 }
 
 /** The size of a page's entries, each remembered: pages share most of theirs. */

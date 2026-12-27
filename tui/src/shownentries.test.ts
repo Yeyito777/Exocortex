@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DisplayEntry } from "./protocol";
-import { jsonSize, sameEntries, shownEntries } from "./shownentries";
+import { decodeKeptBlocks, jsonSize, keptSize, sameEntries, shownEntries } from "./shownentries";
 
 type AI = Extract<DisplayEntry, { type: "ai" }>;
 const kept = (): DisplayEntry[] => [
@@ -57,5 +57,18 @@ describe("entries the UI shows", () => {
   test("are sized close to their JSON", () => {
     const actual = JSON.stringify(kept()).length;
     expect(Math.abs(jsonSize(kept()) - actual)).toBeLessThan(actual * 0.2);
+  });
+
+  test("count UTF-8 bytes for a long turn in the cache", () => {
+    const body = "進捗を確認 👩🏽‍🔬 ".repeat(240);
+    expect(jsonSize(body)).toBe(Buffer.byteLength(JSON.stringify(body)));
+  });
+
+  test("count live extensions like the complete text, including a split emoji", () => {
+    let blocks: AI["blocks"] = [{ type: "text", text: "start" }, { type: "thinking", text: "調べた" }];
+    for (const extend of [" \uD83D", "\uDC69🏾‍", "🔬", "中", "\uDC00", "done"]) {
+      blocks = decodeKeptBlocks(blocks, { keep: 1, extend }, []);
+      expect(keptSize(blocks[1]!)).toBe(jsonSize(blocks[1]));
+    }
   });
 });

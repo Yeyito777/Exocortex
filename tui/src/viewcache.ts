@@ -21,10 +21,10 @@ import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/pr
 import { join } from "node:path";
 import { runtimeDir } from "@exocortex/shared/paths";
 import { decodePagePush } from "@exocortex/shared/history-push";
-import { compactLiveBlock, decodeLiveBlocks, describeLiveBlocks } from "@exocortex/shared/live-delta";
+import { compactLiveBlock, describeLiveBlocks } from "@exocortex/shared/live-delta";
 import type { AIMessagePayload, Command, Event } from "./protocol";
 import { log } from "./log";
-import { entriesSize, jsonSize, keptSize } from "./shownentries";
+import { decodeKeptBlocks, entriesSize, jsonSize, keptSize } from "./shownentries";
 
 export type LoadedEvent = Extract<Event, { type: "conversation_loaded" }>;
 export type HistoryPageEvent = Extract<Event, { type: "conversation_history_loaded" }>;
@@ -147,6 +147,10 @@ export class ViewCacheStore {
       }
       let info;
       try { info = statSync(join(dir!, name)); } catch { continue; }
+      if (info.size > this.limits.maxEntryBytes) {
+        this.removeObsolete(parsed.convId, name);
+        continue;
+      }
       const entry = { file: name, rev: parsed.rev, folded: parsed.folded, prefetchedOnly: parsed.prefetchedOnly, bytes: info.size, usedAt: info.mtimeMs };
       const existing = entries.get(parsed.convId);
       if (existing && (existing.usedAt > entry.usedAt
@@ -329,6 +333,21 @@ export class ViewCacheStore {
     await Promise.all([...this.writes.values()]);
   }
 
+  /** Live frames use the cheap estimate. Once we have the JSON, account
+   * for escapes (particularly terminal output) before publishing the file. */
+  private serializeForWrite(view: CachedView, entry: StoredEntry): string | null {
+    const text = serialize(view);
+    const bytes = Buffer.byteLength(text);
+    if (bytes > this.limits.maxEntryBytes) {
+      this.remove(view.convId);
+      return null;
+    }
+    this.bytes += bytes - entry.bytes;
+    entry.bytes = bytes;
+    this.evict();
+    return this.unwritten.has(view.convId) ? text : null;
+  }
+
   /** On exit: write what is not on disk yet, now. */
   flushSync(): void {
     if (this.writeTimer) clearTimeout(this.writeTimer);
@@ -336,6 +355,8 @@ export class ViewCacheStore {
     for (const [convId, entry] of this.unwritten) {
       const replaced = this.onDisk.get(convId);
       try {
+        const text = this.serializeForWrite(this.views.get(convId)!, entry);
+        if (text === null) continue;
         mkdirSync(this.dir!, { recursive: true });
         // As in BackgroundFile, take away any outstanding rename's source
         // and write through a different temporary file.
@@ -350,7 +371,7 @@ export class ViewCacheStore {
           entry.file = entry.file.replace(/\.json$/, ".exit.json");
         }
         const tmp = this.path(`${entry.file}.tmp-${process.pid}-exit`);
-        writeFileSync(tmp, serialize(this.views.get(convId)!));
+        writeFileSync(tmp, text);
         renameSync(tmp, this.path(entry.file));
         const time = new Date(entry.usedAt);
         utimesSync(this.path(entry.file), time, time);
@@ -358,6 +379,15 @@ export class ViewCacheStore {
         if (replaced && replaced !== entry.file) rmSync(this.path(replaced), { force: true });
       } catch { /* the next start reads the older copy */ }
       this.unwritten.delete(convId);
+    }
+    // Measuring a serialized file can evict one written earlier in this
+    // loop. Its queued removal may never run as the process exits.
+    for (const [id, file] of this.onDisk) {
+      if (this.entries?.has(id)) continue;
+      try {
+        rmSync(this.path(file), { force: true });
+        this.onDisk.delete(id);
+      } catch { /* the queued removal can still finish */ }
     }
   }
 
@@ -369,7 +399,8 @@ export class ViewCacheStore {
       const entry = this.unwritten.get(convId);
       const view = this.views.get(convId);
       if (!entry || !view) continue;
-      this.queueFileWrite(convId, serialize(view), entry);
+      const text = this.serializeForWrite(view, entry);
+      if (text !== null) this.queueFileWrite(convId, text, entry);
       await new Promise(resolve => setImmediate(resolve));
     }
   }
@@ -891,7 +922,7 @@ export class ViewCache {
           try {
             if (!load.copy?.live) throw new Error("No live base");
             const { blocksBase, ...pending } = event.pendingAI;
-            event.pendingAI = { ...pending, blocks: decodeLiveBlocks(load.copy.live.blocks, blocksBase, pending.blocks) };
+            event.pendingAI = { ...pending, blocks: decodeKeptBlocks(load.copy.live.blocks, blocksBase, pending.blocks) };
           } catch {
             // Never shown half-built: asked for again, whole, without the copy's live part that failed it.
             this.loads.delete(event.reqId!);
@@ -995,7 +1026,7 @@ export class ViewCache {
       else if (push.live) {
         const { blocksBase, ...payload } = push.live;
         live = blocksBase
-          ? { ...payload, blocks: decodeLiveBlocks(view.live?.blocks ?? [], blocksBase, payload.blocks) }
+          ? { ...payload, blocks: decodeKeptBlocks(view.live?.blocks ?? [], blocksBase, payload.blocks) }
           : payload;
       }
       const next: CachedView = {
