@@ -5,7 +5,7 @@ import { closeSearchBar, openSearchBar } from "./search";
 import { layoutHistory } from "./historylayout";
 import { handleFocusedKey } from "./focus";
 import { applyHistoryAction, stripAnsi } from "./historycursor";
-import { beginOlderHistoryLoad, shouldLoadOlderHistory } from "./historypagination";
+import { beginOlderHistoryLoad, MAX_HISTORY_REQUEST_TURNS, olderHistoryPageTurns, shouldLoadOlderHistory } from "./historypagination";
 import { createInitialState, type RenderState } from "./state";
 import type { Event } from "./protocol";
 import { createMessageMetadata } from "./messages";
@@ -162,6 +162,37 @@ describe("navigation beyond loaded history", () => {
     page(state, [{ type: "user", text: "first" }], 0, false);
     expect(state.historyCursor.row).toBe(0);
     expect(state.pendingHistoryNavigation).toBeNull();
+  });
+
+  test("gg asks for a bounded run of prompts across screens, including a split entry", () => {
+    const state = setup();
+    state.showAllMessages = state.showTurnWork = state.showToolOutput = false;
+    state.sidebar.conversations = [{
+      id: state.convId!, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
+      createdAt: 1, updatedAt: 2, messageCount: 1, title: "Chat", marked: false, pinned: false, streaming: false,
+      unread: false, sortOrder: 0, ownerChat: true,
+    }];
+    state.historyStartIndex = 600;
+    state.historyStartUserIndex = 220;
+    state.historyStartBlockIndex = 3;
+    const nextPage = () => beginOlderHistoryLoad(state, olderHistoryPageTurns(state));
+    applyHistoryAction("history_gg", state);
+    expect(nextPage()).toMatchObject({
+      beforeEntryIndex: 600, beforeBlockIndex: 3, turns: MAX_HISTORY_REQUEST_TURNS, throughUserIndex: 220 - MAX_HISTORY_REQUEST_TURNS,
+    });
+    expect(nextPage()).toBeNull();
+    state.historyLoadingOlder = false;
+    state.historyStartIndex = 52;
+    state.historyStartUserIndex = 20;
+    state.historyStartBlockIndex = 0;
+    expect(nextPage()).toMatchObject({ throughUserIndex: 0 });
+    state.historyLoadingOlder = false;
+    state.showTurnWork = true;
+    expect(nextPage()).not.toHaveProperty("throughUserIndex");
+    state.showTurnWork = false;
+    state.historyLoadingOlder = false;
+    handleFocusedKey({ type: "char", char: "l" }, state);
+    expect(nextPage()).not.toHaveProperty("throughUserIndex");
   });
 
   test("exhausted history and non-progressing pages stop the jump", () => {

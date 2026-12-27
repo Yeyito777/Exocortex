@@ -668,7 +668,7 @@ function requestOlderHistory(turns: number, requestSource: "initial-backfill" | 
     request.beforeBlockIndex,
     viewport.folded === true,
     chatViewActive(state) ? viewport : undefined,
-    throughUserIndex,
+    throughUserIndex ?? request.throughUserIndex,
   );
   return true;
 }

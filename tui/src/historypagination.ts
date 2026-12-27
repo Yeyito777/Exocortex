@@ -116,6 +116,7 @@ export interface OlderHistoryRequest {
   beforeEntryIndex: number;
   beforeBlockIndex: number;
   turns: number;
+  throughUserIndex?: number;
 }
 
 /** Whether the loaded window's start cursor has anything before it. */
@@ -127,11 +128,16 @@ export function beginOlderHistoryLoad(state: RenderState, turns: number): OlderH
   if (!state.convId || state.historyLoadingOlder || !hasOlderHistoryCursor(state)) return null;
   state.historyLoadingOlder = true;
   state.historyLoadingStartedAt = Date.now();
+  // gg needs the whole chat. Target a prompt to get past Chat's two-screen
+  // limit on each round trip. Expanded pages have no row limit and keep
+  // their smaller byte budget for tool-heavy turns.
+  const jumping = state.pendingHistoryNavigation === "history_gg" && state.historyStartUserIndex > 0 && chatViewActive(state);
   return {
     convId: state.convId,
     beforeEntryIndex: state.historyStartIndex,
     beforeBlockIndex: state.historyStartBlockIndex,
     turns,
+    ...(jumping && { throughUserIndex: Math.max(0, state.historyStartUserIndex - turns) }),
   };
 }
 
@@ -168,6 +174,7 @@ export function olderHistoryDueAfterLayout(state: RenderState): boolean {
 
 /** Turns for the next older page: enough to reach a saved position in one go where possible. */
 export function olderHistoryPageTurns(state: RenderState): number {
+  if (state.pendingHistoryNavigation === "history_gg") return MAX_HISTORY_REQUEST_TURNS;
   // The older-page protocol counts raw turns. If the byte-limited opening
   // page was mostly hidden work, avoid many tiny sequential requests.
   const rows = Math.max(state.layout.messageAreaHeight, state.layout.totalLines);
