@@ -7,6 +7,8 @@ import { titlesCurrent } from "./chatrefs";
 import { chatViewActive, isActiveConversationLoading, type RenderState } from "./state";
 import { hasReadyConversationScrollRestore, latestAssistantFinalTextRows } from "./conversationscroll";
 import { SIDEBAR_WIDTH } from "./sidebar";
+import { conversationById } from "./sidebar/state";
+import type { Event } from "./protocol";
 import { buildMessageLines, keptIn, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
 import { layoutUntil } from "./blockrenderer";
 import type { Message } from "./messages";
@@ -377,7 +379,16 @@ export function completeHistoryForNavigation(state: RenderState): void {
   state.layout.totalLines = lines.length;
 }
 
-export function invalidateHistoryRenderCache(state: RenderState): void {
+/** For a daemon event, call before applying it so the previous sidebar summary is still available. */
+export function invalidateHistoryRenderCache(state: RenderState, event?: Event): void {
+  if (event?.type === "machine_resources") return;
+  if (event?.type === "conversation_updated" && event.summary && event.summary.id !== state.convId) {
+    // Rows can name another conversation and fold messages from a child.
+    // Its activity, unread count and other sidebar details do not change them.
+    const previous = conversationById(state.sidebar, event.summary.id);
+    if (previous && previous.title === event.summary.title
+      && previous.parentConversationId === event.summary.parentConversationId) return;
+  }
   historyRenderCache.delete(state);
 }
 

@@ -911,7 +911,7 @@ function onDaemonEvent(event: Event): void {
     deferredLocalResources = event.resources;
     return;
   }
-  invalidateHistoryRenderCache(state);
+  invalidateHistoryRenderCache(state, event);
   handleEvent(event, state, daemon);
   if ((event.type === "machine_resources" || event.type === "tools_available") && !localBootstrapDeferred) {
     resourcesShapes.remember(activeRouteKey, state.machineResourcesShape);

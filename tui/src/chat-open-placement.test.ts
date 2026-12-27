@@ -1,14 +1,14 @@
 import { formatDividerDate } from "./metadata";
 import { describe, expect, spyOn, test } from "bun:test";
 import * as conversation from "./conversation";
-import { advanceDeferredHistoryRender } from "./historylayout";
+import { advanceDeferredHistoryRender, invalidateHistoryRenderCache, layoutHistory } from "./historylayout";
 import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue, olderHistoryDueAfterLayout } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";
 import type { Message, MessageMetadata } from "./messages";
 import { handleEvent, type DaemonActions } from "./events";
-import type { DisplayEntry } from "./protocol";
+import type { DisplayEntry, Event } from "./protocol";
 
 const daemon: DaemonActions = { subscribe() {}, unsubscribe() {}, sendMessage() {}, setSystemInstructions() {}, loadToolOutputs() {} };
 
@@ -51,6 +51,28 @@ function chat(ownerChat = true): RenderState {
 const older = (): Message[] => Array.from({ length: 12 }, (_, i) => [user(`older question ${i}`), reply(`older answer ${i}`, true)]).flat();
 
 describe("scrolling through chat pages", () => {
+  test("background activity and resource samples keep the layout while referenced titles and parent changes refresh it", () => {
+    const state = chat();
+    const other = { ...state.sidebar.conversations[0]!, id: "1797300000000-000000", title: "Other" };
+    state.sidebar.conversations.push(other);
+    state.messages = [user("See " + other.id), reply("OK", true)];
+    const before = layoutHistory(state, 100, 30);
+    const after = (event: Event) => {
+      invalidateHistoryRenderCache(state, event);
+      handleEvent(event, state, daemon);
+      return layoutHistory(state, 100, 30);
+    };
+    expect(after({ type: "conversation_updated", summary: { ...other, streaming: true } }).revision).toBe(before.revision);
+    expect(after({ type: "machine_resources", resources: {
+      sampledAt: Date.now(), cpuPercent: 15, memory: null, gpuPercent: null, vram: null,
+    } }).revision).toBe(before.revision);
+    const renamed = { ...other, title: "Changed" };
+    const updated = after({ type: "conversation_updated", summary: renamed });
+    expect(updated.lines.join("")).toContain("Changed");
+    expect(after({ type: "conversation_updated", summary: { ...renamed, parentConversationId: state.convId! } })
+      .revision).not.toBe(updated.revision);
+  });
+
   test("the opening page paints a saved prompt without waiting for older history", () => {
     for (const userIndex of [38, 42]) {
       const state = chat();
