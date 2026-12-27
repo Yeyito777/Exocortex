@@ -978,6 +978,18 @@ describe("SQLite maintenance", () => {
     storedContentStatement.finalize();
     expect(storedContent).not.toContain("tool-output");
     expect(storedContent).not.toContain("image-base64");
+    // Verifying the mapping and reconstructing the message share one
+    // decoding of each row, even when the tool and image are interleaved.
+    const payloads = store.db.query<{ payload_json: string }, []>("SELECT payload_json FROM message_blobs").all();
+    const parse = spyOn(JSON, "parse");
+    try {
+      const verified = store.loadRuntimeWindow("blobs", "test", true)!.result.conversation.messages[0]!.content;
+      expect(verified).toEqual(content);
+      expect(verified).not.toBe(content);
+      for (const value of [storedContent, ...payloads.map(row => row.payload_json)]) {
+        expect(parse.mock.calls.filter(([text]) => text === value).length).toBe(1);
+      }
+    } finally { parse.mockRestore(); }
     expect(store.load("blobs")?.messages[0]?.content).toEqual(content);
     expect(store.loadToolOutputs("blobs")).toEqual([{
       toolCallId: "tool-1",

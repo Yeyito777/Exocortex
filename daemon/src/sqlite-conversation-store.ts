@@ -259,6 +259,8 @@ interface MessageBlobRow {
   content_hash?: string;
 }
 
+interface BlobPayload { blockIndex: number; value: unknown }
+
 interface ProjectionRow {
   pinned: number;
   entry_index: number;
@@ -345,11 +347,15 @@ function assertSafeId(id: string): void {
   }
 }
 
-function storedMessageFromRow(row: MessageRow, blobs: MessageBlobRow[] = []): StoredMessage {
-  const content = JSON.parse(row.content_json);
+/** Verified reads supply their freshly decoded stub and payloads in row order.
+ * Fill the stub only after all the block mappings have passed validation. */
+function storedMessageFromRow(
+  row: MessageRow, blobs: MessageBlobRow[] = [], content = JSON.parse(row.content_json), decoded?: BlobPayload[],
+): StoredMessage {
   if (Array.isArray(content)) {
-    for (const blob of blobs) {
-      const payload = JSON.parse(blob.payload_json) as { blockIndex: number; value: unknown };
+    for (let index = 0; index < blobs.length; index++) {
+      const blob = blobs[index];
+      const payload: BlobPayload = decoded?.[index] ?? JSON.parse(blob.payload_json);
       const block = content[payload.blockIndex];
       if (!block || typeof block !== "object") continue;
       if (blob.kind === "tool_result" && block.type === "tool_result") block.content = payload.value;
@@ -1410,28 +1416,32 @@ export class SqliteConversationStore implements ConversationRepository {
         if (!blob.content_hash || integritySha(blob.payload_json) !== blob.content_hash) throw new Error("blob checksum");
       }
       const stub = JSON.parse(row.content_json);
+      let decoded: BlobPayload[] | undefined;
       if (Array.isArray(stub)) {
         const required = stub.filter(block => block.type === "image" || block.type === "tool_result").length;
         if (blobs.length !== required) throw new Error("missing or duplicate message blobs");
-        const ordinals = new Map<number, number>();
-        const byKind = { image: 0, tool_result: 0 };
-        stub.forEach((block, index) => {
-          if (block.type === "image" || block.type === "tool_result") {
-            const kind = block.type as keyof typeof byKind;
-            ordinals.set(index, byKind[kind]++);
-          }
-        });
-        const occupied = new Set<number>();
-        for (const blob of blobs) {
-          const payload = JSON.parse(blob.payload_json);
-          const block = stub[payload.blockIndex];
-          if (!Number.isSafeInteger(payload.blockIndex) || !block || block.type !== blob.kind
-              || blob.ordinal !== ordinals.get(payload.blockIndex)
-              || occupied.has(payload.blockIndex)) throw new Error("blob block mapping");
-          occupied.add(payload.blockIndex);
+        if (blobs.length) {
+          const ordinals = new Map<number, number>();
+          const byKind = { image: 0, tool_result: 0 };
+          stub.forEach((block, index) => {
+            if (block.type === "image" || block.type === "tool_result") {
+              const kind = block.type as keyof typeof byKind;
+              ordinals.set(index, byKind[kind]++);
+            }
+          });
+          const occupied = new Set<number>();
+          decoded = blobs.map(blob => {
+            const payload: BlobPayload = JSON.parse(blob.payload_json);
+            const block = stub[payload.blockIndex];
+            if (!Number.isSafeInteger(payload.blockIndex) || !block || block.type !== blob.kind
+                || blob.ordinal !== ordinals.get(payload.blockIndex)
+                || occupied.has(payload.blockIndex)) throw new Error("blob block mapping");
+            occupied.add(payload.blockIndex);
+            return payload;
+          });
         }
       } else if (blobs.length) throw new Error("unexpected message blobs");
-      const message = storedMessageFromRow(row, blobs);
+      const message = storedMessageFromRow(row, blobs, stub, decoded);
       if (!row.content_hash || integritySha(JSON.stringify(message.content)) !== row.content_hash) throw new Error("content checksum");
       if (Number(isRealUserMessage(message)) !== row.is_real_user
           || Number(isReplayHistoryMessage(message)) !== row.is_replay_history) throw new Error("message index flags");
