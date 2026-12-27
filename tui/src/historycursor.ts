@@ -664,6 +664,7 @@ function copyLineSlice(
  * this respects scrollOffset so the user doesn't lose their scroll position.
  */
 export function placeAtVisibleBottom(state: RenderState): HistoryCursor {
+  if (state.chatFocus !== "btw") completeHistoryForNavigation(state);
   const surface = activeHistorySurface(state);
   const lines = surface.lines;
   if (lines.length === 0) return { row: 0, col: 0 };

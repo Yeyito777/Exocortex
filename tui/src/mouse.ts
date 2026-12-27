@@ -35,6 +35,7 @@ import {
 } from "./sidebar";
 import { mouse_cursor_pointer, mouse_cursor_text, mouse_cursor_hand } from "./terminal";
 import { clampCol, ensureCursorVisible } from "./historycursor";
+import { completeHistoryForNavigation } from "./historylayout";
 import { editMessageItemIndexAtMouse } from "./editmessage";
 import { sameSidebarItem } from "./sidebar/items";
 import { focusSidebarItem } from "./sidebar/selection";
@@ -515,6 +516,7 @@ export function handleMouseEvent(ev: MouseEvent, state: RenderState): KeyResult 
       state.vim.mode = "visual";
       state.historyCursor = pos;
       state.historyVisualAnchor = { ...pos };
+      completeHistoryForNavigation(state);
       ensureCursorVisible(state);
       return { type: "handled" };
     }

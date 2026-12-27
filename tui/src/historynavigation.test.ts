@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { buildMessageLines } from "./conversation";
 import { handleEvent, type DaemonActions } from "./events";
 import { closeSearchBar, openSearchBar } from "./search";
-import { layoutHistory } from "./historylayout";
+import { handleMouseEvent } from "./mouse";
+import { advanceDeferredHistoryRender, layoutHistory } from "./historylayout";
 import { handleFocusedKey } from "./focus";
 import { applyHistoryAction, stripAnsi } from "./historycursor";
 import { beginOlderHistoryLoad, MAX_HISTORY_REQUEST_TURNS, olderHistoryPageTurns, shouldLoadOlderHistory } from "./historypagination";
@@ -65,6 +66,30 @@ function cursorText(state: RenderState) {
 }
 
 describe("navigation beyond loaded history", () => {
+  test.each(["ctrl-n", "k", "click"])("%s keeps its row when older loaded turns finish drawing", key => {
+    const state = setup();
+    state.chatFocus = "prompt";
+    state.messages = [];
+    for (let i = 0; i < 30; i++) {
+      state.messages.push({ role: "user", text: "prompt " + i, metadata: null },
+        { role: "assistant", blocks: [{ type: "text", text: "reply " + i }], metadata: null });
+    }
+    const layout = () => layoutHistory(state, state.cols, state.layout.messageAreaHeight);
+    state.layout.totalLines = layout().lines.length;
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    if (key === "click") {
+      state.layout.sepAbove = 13;
+      state.layout.historyViewportRows[5] = { lineIndex: state.historyLines.length - 5, startCol: 0, displayPrefixWidth: 0 };
+      handleMouseEvent({ type: "mouse", action: "press", button: 0, row: 8, col: 4, shift: false, meta: false, ctrl: false }, state);
+    } else {
+      handleFocusedKey(key === "k" ? { type: "char", char: key } : { type: "ctrl-n" }, state);
+    }
+    expect<RenderState["chatFocus"]>(state.chatFocus).toBe("history");
+    while (advanceDeferredHistoryRender(state)) layout();
+    expect(state.historyCursor.row).toBe(state.historyLines.length - (key === "click" ? 5 : 1));
+    if (key === "click") expect(state.historyVisualAnchor).toEqual(state.historyCursor);
+  });
+
   test.each(["/", "?", "{", "n"])("%s from the prompt before the second frame searches the loaded window and keeps its rows", key => {
     const state = setup();
     state.chatFocus = "prompt";
