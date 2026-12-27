@@ -471,6 +471,9 @@ function restoreFolderInstructions(instructions: persistence.TrashFolderInstruct
 }
 
 function getItemParent(item: SidebarItemRef): string | null | undefined {
+  // Memory-only app rows have no sidebar placement to journal, even when
+  // assembling a folder from a stale selection.
+  if (item.type === "conversation" && isEphemeralConversation(item.id)) return undefined;
   if (item.type === "conversation") return summaries.get(item.id)?.folderId ?? null;
   return folders.get(item.id)?.parentId ?? null;
 }
@@ -490,7 +493,7 @@ function setConversationSidebarState(
   state: Pick<persistence.ConversationSidebarState, "folderId" | "pinned" | "sortOrder">,
 ): boolean {
   const summary = summaries.get(id);
-  if (!summary) return false;
+  if (!summary || isEphemeralConversation(id)) return false; // Also guard older undo entries.
   const folderChanged = (summary.folderId ?? null) !== state.folderId;
   summary.folderId = state.folderId;
   summary.pinned = state.pinned;
@@ -3383,6 +3386,7 @@ export function moveSidebarItems(
     if (seen.has(key)) continue;
     seen.add(key);
     if (item.type === "folder" && (item.id === safeParent || isDescendantFolder(item.id, safeParent))) continue;
+    if (item.type === "conversation" && isEphemeralConversation(item.id)) continue;
     if (item.type === "conversation" && !summaries.has(item.id) && !conversations.has(item.id)) continue;
     if (item.type === "folder" && !folders.has(item.id)) continue;
     movableItems.push(item);

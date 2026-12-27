@@ -946,6 +946,66 @@ describe("handler sidebar patches", () => {
     }
   });
 
+  test("sidebar moves reject ephemeral app rows before writing undo or changing other rows", async () => {
+    const store = await import("./conversations");
+    const { popUndoEntry, pushUndoEntry } = await import("./persistence");
+    const id = mkId("ephemeral-move"), visible = mkId("visible-move");
+    const sent = mock((_client: unknown, _event: unknown) => {});
+    const handle = createHandler({ sendTo: sent, broadcast() {}, broadcastSidebarStatePatched() {} } as never);
+    await registerAppConversation({
+      convId: id, app: "move-test", lifetime: "ephemeral", createdAt: Date.now(), lastActivityAt: Date.now(),
+      system: { text: "", base: "none" }, builtin: [], appTools: [],
+    });
+    try {
+      for (const row of [id, visible]) create(row, "openai", "gpt-5.4", row);
+      const folder = store.createFolder("target", null, [], false)!;
+      const hidden = { type: "conversation" as const, id };
+      const item = { type: "conversation" as const, id: visible };
+      await handle({} as never, {
+        type: "move_sidebar_items", reqId: "hidden", parentId: folder.id, items: [hidden],
+      });
+      expect(sent).toHaveBeenCalledWith({}, expect.objectContaining({ type: "conversations_list", reqId: "hidden" }));
+      expect(store.moveSidebarItems([item, hidden], folder.id)).toBe(true);
+      expect(store.getSummary(visible)?.folderId).toBe(folder.id);
+      expect(popUndoEntry()).toMatchObject({ type: "sidebar_items", items: [{ item }] });
+      store.createFolder("other", null, [hidden]);
+      expect(popUndoEntry()).toMatchObject({ type: "folder_created", movedItems: [] });
+      // Previously a failed move left the memory-only ID in the undo stack.
+      pushUndoEntry({ type: "sidebar_items", items: [hidden, item].map(item => ({
+        item, parentId: null, pinned: true, sortOrder: 1,
+      })) });
+      expect(await store.undoDeleteAsync()).toMatchObject({ type: "sidebar_state" });
+      expect(store.getSummary(visible)?.pinned).toBe(true);
+      expect(store.getSummary(id)?.pinned).toBe(false);
+      expect(store.getSummary(id)?.folderId ?? null).toBeNull();
+    } finally {
+      await handle.stop();
+      purge(id);
+      removeAppConversationRecord(id);
+    }
+  });
+
+  test("temporary app conversations keep their persisted moves and undo", async () => {
+    const store = await import("./conversations");
+    const { load } = await import("./persistence");
+    const id = mkId("temporary-move");
+    await registerAppConversation({
+      convId: id, app: "move-test", lifetime: "temporary", createdAt: Date.now(), lastActivityAt: Date.now(),
+      system: { text: "", base: "none" }, builtin: [], appTools: [],
+    });
+    try {
+      create(id, "openai", "gpt-5.4", id);
+      const folder = store.createFolder("target", null, [], false)!;
+      expect(store.moveSidebarItems([{ type: "conversation", id }], folder.id)).toBe(true);
+      expect(load(id)?.folderId).toBe(folder.id);
+      expect(await store.undoDeleteAsync()).toMatchObject({ type: "sidebar_state" });
+      expect(load(id)?.folderId ?? null).toBeNull();
+    } finally {
+      purge(id);
+      removeAppConversationRecord(id);
+    }
+  });
+
   test("rehydrates the requesting client when a sidebar move cannot be applied", async () => {
     const sent: Array<Record<string, any>> = [];
     const server = {
