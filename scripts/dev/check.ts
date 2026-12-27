@@ -31,6 +31,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os, { availableParallelism, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { suiteCounts } from "./check-output";
 import { checkInputs, coordinateChecks } from "./check-coordination";
 import { select, SUITES, workingChanges, workingTree, type Selection } from "./test-select";
 
@@ -306,9 +307,8 @@ async function suite(name: Suite, options: Options, env: NodeJS.ProcessEnv, runT
   writeFileSync(local, JSON.stringify({ version: 1, files: { ...(files ? readTimings(local) : {}), ...measured } }, null, 2));
   if (options.updateTimings && result.ok && !files) writeTrackedTimings(local, tracked, cwd);
 
-  const counts = Object.fromEntries(["pass", "fail", "skip"].map(kind =>
-    [kind, Number(new RegExp(`^ (\\d+) ${kind}$`, "m").exec(result.output)?.[1] ?? 0)]));
-  const errors = Number(/^ (\d+) errors?$/m.exec(result.output)?.[1] ?? 0);
+  const counts = suiteCounts(result.output);
+  const errors = counts.errors;
   const failures = existsSync(junit) ? junitFailures(readFileSync(junit, "utf8")) : [];
   const ok = result.ok && counts.fail === 0 && errors === 0;
   const summary = [`${counts.pass} pass`, counts.skip ? `${counts.skip} skip` : "", counts.fail ? `${counts.fail} fail` : "",
