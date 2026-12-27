@@ -65,24 +65,17 @@ function parseDraft(raw: string): PromptDraft | null {
   }
 }
 
-export class PromptDraftStore {
+/** One privately owned file per running TUI. A separate directory per kind
+ * of draft lets a prompt and a previous daemon’s messages survive together. */
+export class DraftFile {
   private readonly pid: number;
   private readonly isAlive: (pid: number) => boolean;
-  private readonly writeDelayMs: number;
-  private readonly now: () => number;
+  readonly now: () => number;
   private readonly ownPath: string;
-  private readonly file: BackgroundFile;
-  /** The prompt as last handed to the file ("" = no file). */
-  private saved = "";
-  private savedCursor = 0;
-  private text = "";
-  private cursor = 0;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-
+  readonly file: BackgroundFile;
   constructor(private readonly dir: string, options: PromptDraftStoreOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.isAlive = options.isAlive ?? processAlive;
-    this.writeDelayMs = options.writeDelayMs ?? PROMPT_DRAFT_WRITE_DELAY_MS;
     this.now = options.now ?? Date.now;
     this.ownPath = join(dir, `${this.pid}.json`);
     this.file = new BackgroundFile(this.ownPath);
@@ -93,7 +86,7 @@ export class PromptDraftStore {
    * It becomes this TUI's draft file, so a crash before the next edit
    * still keeps it.
    */
-  claim(): PromptDraft | null {
+  claim<T>(parse: (raw: string) => T | null): T | null {
     let names: string[];
     try {
       names = readdirSync(this.dir);
@@ -127,9 +120,9 @@ export class PromptDraftStore {
       return false;
     });
     for (const orphan of kept) {
-      let draft: PromptDraft | null = null;
+      let draft: T | null = null;
       try {
-        draft = parseDraft(readFileSync(orphan.path, "utf8"));
+        draft = parse(readFileSync(orphan.path, "utf8"));
       } catch { /* gone meanwhile */ }
       if (!draft) {
         rmSync(orphan.path, { force: true });
@@ -141,11 +134,39 @@ export class PromptDraftStore {
         // Another TUI starting at the same moment took it.
         continue;
       }
-      this.saved = this.text = draft.text;
-      this.savedCursor = this.cursor = draft.cursor;
       return draft;
     }
     return null;
+  }
+
+  private tempOwnerAlive(name: string): boolean {
+    const pid = Number(/^\.(\d+)\./.exec(name)?.[1]);
+    return Number.isInteger(pid) && pid > 0 && (pid === this.pid || this.isAlive(pid));
+  }
+}
+
+export class PromptDraftStore {
+  private readonly disk: DraftFile;
+  private readonly writeDelayMs: number;
+  /** The prompt as last handed to the file ("" = no file). */
+  private saved = "";
+  private savedCursor = 0;
+  private text = "";
+  private cursor = 0;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(dir: string, options: PromptDraftStoreOptions = {}) {
+    this.disk = new DraftFile(dir, options);
+    this.writeDelayMs = options.writeDelayMs ?? PROMPT_DRAFT_WRITE_DELAY_MS;
+  }
+
+  claim(): PromptDraft | null {
+    const draft = this.disk.claim(parseDraft);
+    if (draft) {
+      this.saved = this.text = draft.text;
+      this.savedCursor = this.cursor = draft.cursor;
+    }
+    return draft;
   }
 
   /** Note the prompt as it is now; cheap when nothing changed (called every frame). */
@@ -170,15 +191,15 @@ export class PromptDraftStore {
     if (text === this.saved && (text === "" || cursor === this.savedCursor)) return;
     this.saved = text;
     this.savedCursor = cursor;
-    this.file.save(text === "" || Buffer.byteLength(text) > MAX_DRAFT_BYTES
+    this.disk.file.save(text === "" || Buffer.byteLength(text) > MAX_DRAFT_BYTES
       ? null
-      : JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.now() }));
+      : JSON.stringify({ format: FORMAT, text, cursor, savedAt: this.disk.now() }));
   }
 
   /** Have the draft on disk (or gone) now. Used on exit. */
   flushSync(): void {
     this.save();
-    this.file.flushSync();
+    this.disk.file.flushSync();
   }
 
   dispose(): void {
@@ -189,10 +210,5 @@ export class PromptDraftStore {
     if (!this.timer) return;
     clearTimeout(this.timer);
     this.timer = null;
-  }
-
-  private tempOwnerAlive(name: string): boolean {
-    const pid = Number(/^\.(\d+)\./.exec(name)?.[1]);
-    return Number.isInteger(pid) && pid > 0 && (pid === this.pid || this.isAlive(pid));
   }
 }
