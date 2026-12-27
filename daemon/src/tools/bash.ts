@@ -14,7 +14,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { writeFileSync } from "fs";
 import { open, rm } from "fs/promises";
-import { tmpdir } from "os";
+import { constants, tmpdir } from "os";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import type { Tool, ToolResult, ToolSummary, ToolExecutionContext } from "./types";
@@ -95,6 +95,16 @@ export function trackRecoveredBackgroundProcess(
   };
 }
 
+// A status probe, pause, resume or terminal resize says nothing about
+// whether the owner wants the eventual completion. Signal numbers vary by OS.
+const nonTerminatingSignals = new Set(["0"]);
+for (const signal of ["SIGSTOP", "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU", "SIGWINCH", "SIGURG", "SIGCHLD"] as const) {
+  nonTerminatingSignals.add(signal);
+  nonTerminatingSignals.add(signal.slice(3));
+  const number = constants.signals[signal];
+  if (number !== undefined) nonTerminatingSignals.add(String(number));
+}
+
 /**
  * Extract literal PIDs from direct process-termination commands.
  *
@@ -124,12 +134,15 @@ export function intentionalBackgroundTaskStopPidsForTest(command: string): numbe
     if (!match) continue;
 
     const args = match[1].trim().split(/\s+/).filter(Boolean);
-    const isProbe = args.some((arg, index) => (
-      arg === "-0"
-      || arg === "--signal=0"
-      || ((arg === "-s" || arg === "-n" || arg === "--signal") && args[index + 1] === "0")
-    ));
-    if (isProbe || args.includes("-l") || args.includes("--list")) continue;
+    const optionsEnd = args.indexOf("--");
+    const options = optionsEnd < 0 ? args : args.slice(0, optionsEnd);
+    if (options.some((arg, index) => {
+      if (arg === "-l" || arg === "--list" || arg === "-L" || arg === "--table") return true;
+      if (!arg.startsWith("-")) return false;
+      const signal = arg === "-s" || arg === "-n" || arg === "--signal"
+        ? options[index + 1] : arg.replace(/^(?:--signal=|-)/, "");
+      return !!signal && nonTerminatingSignals.has(signal.toUpperCase());
+    })) continue;
 
     let afterOptions = false;
     for (let index = 0; index < args.length; index++) {

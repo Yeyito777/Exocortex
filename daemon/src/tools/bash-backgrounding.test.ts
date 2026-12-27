@@ -500,6 +500,21 @@ describe("bash explicit backgrounding", () => {
     }
   });
 
+  test("resuming a task does not suppress its eventual completion", async () => {
+    const task = await mockTask("owner");
+    const resume = mockRunner();
+    try {
+      const pending = executeBashBackgroundable({ command: "kill -CONT 2147483647" }, undefined, undefined, { conversationId: "owner" });
+      resume.stdout.write('{"type":"close","code":0,"signal":null}\n');
+      expect((await pending).isError).toBe(false);
+      task.finish();
+      expect(task.completions).toMatchObject([{ taskId: task.taskId, exitCode: 0 }]);
+    } finally {
+      resume.dispose();
+      task.dispose();
+    }
+  });
+
   test("a failed kill cannot undo a successful managed stop", async () => {
     const task = await mockTask("owner");
     const attempt = mockRunner();
@@ -797,6 +812,15 @@ describe("bash intentional background-task stop detection", () => {
     expect(intentionalBackgroundTaskStopPidsForTest("/bin/kill -9 1234 5678")).toEqual([1234, 5678]);
     expect(intentionalBackgroundTaskStopPidsForTest("kill -- -1234")).toEqual([1234]);
     expect(intentionalBackgroundTaskStopPidsForTest("taskkill /T /F /PID 1234")).toEqual([1234]);
+  });
+
+  test("job control signals and window updates leave tasks running", () => {
+    expect(intentionalBackgroundTaskStopPidsForTest("kill -STOP -- -1234; kill -s SIGCONT 1234")).toEqual([]);
+    expect(intentionalBackgroundTaskStopPidsForTest("kill --signal=WINCH 1234")).toEqual([]);
+    if (process.platform === "linux") {
+      expect(intentionalBackgroundTaskStopPidsForTest("kill -n 19 1234; kill -18 1234")).toEqual([]);
+      expect(intentionalBackgroundTaskStopPidsForTest("kill -- -19")).toEqual([19]);
+    }
   });
 
   test("does not treat status probes or incidental text as stop commands", () => {
