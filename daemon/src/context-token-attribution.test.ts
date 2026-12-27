@@ -1,14 +1,23 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ApiMessage, StoredMessage } from "./messages";
 import {
   annotateApiMessagesContextTokens,
   contextMessageCharBreakdown,
   contextMessageSignature,
   copyContextTokenAttributionsToStoredHistory,
+  emptyContextTokenBreakdown,
+  sumContextTokenBreakdown,
   validContextTokenAttribution,
 } from "./context-token-attribution";
 
 describe("context token attribution", () => {
+  test("replay totals include every attribution category exactly once", () => {
+    const empty = emptyContextTokenBreakdown();
+    for (const key of Object.keys(empty)) {
+      expect(sumContextTokenBreakdown({ ...empty, [key]: 1 })).toBe(1);
+    }
+  });
+
   test("calibrates provider-reported input tokens onto replay messages and copies to stored history", () => {
     const apiMessages: ApiMessage[] = [
       { role: "user", content: "hello" },
@@ -76,12 +85,31 @@ describe("context token attribution", () => {
       }],
     };
 
-    const openai = contextMessageCharBreakdown(msg, "openai");
     const deepseek = contextMessageCharBreakdown(msg, "deepseek");
-
-    expect(openai.toolResultImage).toBe((85 + 170 * 4) * 4);
     expect(deepseek.toolResultImage).toBe(base64.length);
-    expect(openai.toolResultImage).toBeLessThan(base64.length / 10);
+    const decode = spyOn(Buffer, "from");
+    try {
+      const openai = contextMessageCharBreakdown(msg, "openai");
+      expect(openai.toolResultImage).toBe((85 + 170 * 4) * 4);
+      expect(openai.toolResultImage).toBeLessThan(base64.length / 10);
+      expect(decode.mock.calls.some(([input]) => input === base64)).toBe(false);
+    } finally { decode.mockRestore(); }
+  });
+
+  test("a JPEG may have a long application segment before its frame header", () => {
+    const bytes = Buffer.alloc(20_000);
+    bytes.set([0xff, 0xd8, 0xff, 0xe1]);
+    bytes.writeUInt16BE(16_000, 4);
+    bytes.set([0xff, 0xc2, 0, 17, 8, 3, 0, 4, 0], 16_004);
+    const image = (data: string): StoredMessage => ({
+      role: "user", metadata: null,
+      content: [{ type: "image", source: { type: "base64", media_type: "image/jpeg", data } }],
+    });
+    const message = image(bytes.toString("base64"));
+    expect(contextMessageCharBreakdown(message, "anthropic").userImage).toBe(Math.ceil(1024 * 768 / 750) * 4);
+    expect(contextMessageCharBreakdown(message, "openai").userImage).toBe((85 + 4 * 170) * 4);
+    const truncated = image(bytes.subarray(0, 16_012).toString("base64"));
+    expect(contextMessageCharBreakdown(truncated, "openai").userImage).toBe(1105 * 4);
   });
 
   test("Anthropic image replay attribution uses Claude's pixel-based image tokens, not raw base64 size", () => {

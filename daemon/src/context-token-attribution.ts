@@ -43,7 +43,11 @@ export function addContextTokenBreakdown(target: ContextTokenBreakdown, source: 
 }
 
 export function sumContextTokenBreakdown(breakdown: ContextTokenBreakdown): number {
-  return BREAKDOWN_KEYS.reduce((sum, key) => sum + breakdown[key], 0);
+  // This runs for every message in a replay. Direct field reads avoid
+  // nine dynamic lookups per message. Keep BREAKDOWN_KEYS order.
+  return 0 + breakdown.userText + breakdown.userImage + breakdown.assistantText
+    + breakdown.toolUse + breakdown.toolResultText + breakdown.toolResultImage
+    + breakdown.thinking + breakdown.providerReasoning + breakdown.systemHint;
 }
 
 function addChars(target: ContextTokenBreakdown, key: ContextTokenCategory, value: number): void {
@@ -75,14 +79,15 @@ function hashUnknown(hash: ReturnType<typeof createHash>, value: unknown): void 
 }
 
 function providerReasoningChars(providerData: ApiMessage["providerData"] | StoredMessage["providerData"]): number {
-  const items = providerData?.openai?.reasoningItems ?? [];
+  if (!providerData?.openai) return 0;
+  const items = providerData.openai.reasoningItems ?? [];
   let chars = 0;
   for (const item of items) {
     chars += item.id.length;
     chars += item.encryptedContent?.length ?? 0;
     for (const summary of item.summaries ?? []) chars += summary.length;
   }
-  for (const item of providerData?.openai?.compactionItems ?? []) {
+  for (const item of providerData.openai.compactionItems ?? []) {
     chars += item.id?.length ?? 0;
     chars += item.encryptedContent.length;
     chars += item.internalChatMessageMetadataPassthrough === undefined
@@ -110,7 +115,18 @@ function hashProviderReplayData(hash: ReturnType<typeof createHash>, providerDat
   }
 }
 
+/** Enough base64 for the fixed headers and most JPEG frame headers.
+ * Longer JPEG metadata or whitespace may put the dimensions further in. */
+const HEADER_CHARS = 4096;
 function imageDimensions(mediaType: string, base64: string): { width: number; height: number } | null {
+  if (typeof base64 === "string" && base64.length > HEADER_CHARS) {
+    const dimensions = readDimensions(mediaType, base64.slice(0, HEADER_CHARS));
+    if (dimensions) return dimensions;
+  }
+  return readDimensions(mediaType, base64);
+}
+
+function readDimensions(mediaType: string, base64: string): { width: number; height: number } | null {
   try {
     const bytes = Buffer.from(base64, "base64");
     if (mediaType === "image/png" && bytes.length >= 24
