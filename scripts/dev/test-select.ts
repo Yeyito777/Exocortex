@@ -64,7 +64,9 @@ export function workingTree(scanCache?: string): Tree {
 /** The tree of a commit; source files read in one `git cat-file --batch`. */
 export function commitTree(sha: string): Tree {
   const files = git(["ls-tree", "-r", "-z", "--name-only", sha]).split("\0").filter(Boolean);
-  const contents = sourcesAt(sha, files.filter(isScanned));
+  // Import resolution needs the workspace exports from this revision too.
+  const manifests = new Set(SUITES.map(suite => `${suite}/package.json`));
+  const contents = sourcesAt(sha, files.filter(file => isScanned(file) || manifests.has(file)));
   return { files, read: path => contents.get(path) ?? "" };
 }
 

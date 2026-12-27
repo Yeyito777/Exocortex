@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { select, type Change, type Tree } from "../../scripts/dev/test-select";
@@ -45,6 +45,38 @@ test("real runtime changes, doubtful transforms, new files and test edits still 
   }
   const path = "shared/src/wire.test.ts";
   expect(check({ path, status: "M", previous: sources[path] + "\n// comment" }).suites.shared).toEqual(["src/wire.test.ts"]);
+});
+
+test("commit selection resolves workspace imports from the recorded package exports", () => {
+  const root = mkdtempSync(join(tmpdir(), "selector-git-"));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("GIT_")));
+  const run = (...args: string[]) => {
+    const result = Bun.spawnSync(args, { cwd: root, env, stderr: "pipe" });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    return result.stdout.toString();
+  };
+  try {
+    for (const dir of ["shared/src", "daemon/src", "scripts/dev"]) mkdirSync(join(root, dir), { recursive: true });
+    const script = "scripts/dev/test-select.ts";
+    cpSync(join(import.meta.dir, "../..", script), join(root, script));
+    const write = (path: string, text: string) => writeFileSync(join(root, path), text);
+    write("shared/package.json", JSON.stringify({ name: "@project/shared", exports: { "./wire": "./src/wire.ts" } }));
+    write(modulePath, "export const value = 1;");
+    write("daemon/src/use.test.ts", 'import "@project/shared/wire";');
+    run("git", "init", "-q");
+    const commit = () => {
+      run("git", "add", ".");
+      run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--no-gpg-sign", "-qm", "fixture");
+    };
+    commit();
+    write(modulePath, "export const value = 2;");
+    commit();
+    write("shared/package.json", "{}"); // The current checkout is different.
+    const result = JSON.parse(run(process.execPath, script, "--commit", "HEAD", "--json"));
+    expect(result.suites.daemon).toEqual(["src/use.test.ts"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("reused scans follow edits, path resolution, workspace exports and raw readers", () => {
