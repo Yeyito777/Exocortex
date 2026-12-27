@@ -74,6 +74,24 @@ describe("SidebarCache", () => {
     expect(rebuilt?.type === "conversations_list" && rebuilt.folders).toEqual([...folders, added]);
   });
 
+  test("bulk folder updates keep the old positions and append only new folders in patch order", () => {
+    const cache = new SidebarCache();
+    const original = Array.from({ length: 300 }, (_, i) =>
+      ({ ...folders[0]!, id: "folder" + i, name: "Old " + i, sortOrder: i }));
+    cache.receive(list(base, original), "whale");
+    const edited = original.slice(1).map(folder => ({ ...folder, name: "New " + folder.id }));
+    const added = ["extra-z", "extra-a"].map(id => ({ ...folders[0]!, id }));
+    cache.receive({
+      type: "sidebar_state_patched", removedFolderIds: [original[0]!.id],
+      folders: [added[0]!, ...edited.slice(1).reverse(), added[1]!],
+    }, "whale");
+    const expected = [original[1]!, ...edited.slice(1), ...added];
+    const answer = daemonAnswer(base, expected, cache);
+    expect(answer.type === "conversations_list" && answer.folders).toBeUndefined();
+    const rebuilt = cache.receive(answer, "whale");
+    expect(rebuilt?.type === "conversations_list" && rebuilt.folders).toEqual(expected);
+  });
+
   describe("saved for the next start", () => {
     const dirs: string[] = [];
     afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });

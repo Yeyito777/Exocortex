@@ -250,8 +250,14 @@ export class SidebarCache {
           const removed = new Set(event.removedFolderIds ?? []);
           const upserts = new Map((event.folders ?? []).map(folder => [folder.id, folder]));
           this.patchFolders(folders => {
-            const next = folders.filter(folder => !removed.has(folder.id)).map(folder => upserts.get(folder.id) ?? folder);
-            for (const [id, folder] of upserts) if (!folders.some(existing => existing.id === id)) next.push(folder);
+            // Folder order contributes to the digest. Replace in place,
+            // then append new IDs without searching the list per update.
+            const next = [];
+            for (const folder of folders) {
+              if (!removed.has(folder.id)) next.push(upserts.get(folder.id) ?? folder);
+              upserts.delete(folder.id);
+            }
+            for (const folder of upserts.values()) next.push(folder);
             return next;
           });
         }
