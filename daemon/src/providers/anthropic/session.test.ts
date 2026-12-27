@@ -936,6 +936,81 @@ describe("Claude Code processes outliving a turn", () => {
     expect(messages.slice(0, -1).every(message => !message.providerData)).toBe(true);
   });
 
+  test.each(["confirmed", "result only", "late reply", "after thinking", "after answer"])("a missing parallel tool reply cannot swallow the next answer (%s)", async delivery => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const replies: string[] = [];
+    const state = createClaudeStreamState({
+      ...callbacks(rounds), onToolResult: reply => { replies.push(reply.toolCallId); },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", async () => [{ toolCallId: "local", toolName: "exo", output: "Saved.", isError: false }], undefined);
+    const start = (id: string, input_tokens: number) => ({ ...callStart, event: { type: "message_start", message: { id, usage: { input_tokens } } } });
+    const usage = (output_tokens: number) => ({ type: "stream_event", event: { type: "message_delta", usage: { output_tokens } } });
+    runtime().emit(init, start("tools", 100), {
+      type: "assistant", uuid: "a1", message: { id: "tools", content: [
+        { type: "tool_use", id: "one", name: "Read", input: { file_path: "/one" } },
+        { type: "tool_use", id: "two", name: "Read", input: { file_path: "/two" } },
+        { type: "tool_use", id: "local", name: "mcp__exocortex__exo", input: {} },
+      ] },
+    }, usage(25), output("reply", "two", "Read two."));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "local", name: "exo", input: {} }], host.signal);
+    runtime().emit({ ...result("other"), result: "Unrelated." }, start("answer", 120));
+    if (delivery === "late reply") runtime().emit(output("late", "one", "Read one."));
+    const thinking = { type: "thinking", thinking: "Checked.", signature: "sig" };
+    runtime().emit(
+      { type: "assistant", uuid: "r", message: { id: "answer", content: [thinking] } },
+      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Fin" } } },
+    );
+    if (delivery === "after thinking") runtime().emit(output("late", "one", "Read one."));
+    if (delivery !== "result only") runtime().emit({ type: "assistant", uuid: "a2", message: { id: "answer", content: [{ type: "text", text: "Finished." }] } });
+    if (delivery === "after answer") runtime().emit(output("late", "one", "Read one."));
+    runtime().emit(usage(8), { ...result("p1"), result: "Finished." });
+    const done = await turn;
+    expect(done.text).toBe("Finished.");
+    expect(replies.sort()).toEqual(["local", "one", "two"]);
+    expect(state.openToolUses.size).toBe(0);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0]).toMatchObject({ inputTokens: 100, outputTokens: 25 });
+    expect(rounds[0].messages).toHaveLength(2);
+    const echoed = delivery !== "confirmed" && delivery !== "result only";
+    expect(rounds[0].messages[1].content).toEqual(expect.arrayContaining([
+      expect.objectContaining({ tool_use_id: "one", is_error: !echoed, content: echoed ? "Read one." : expect.stringContaining("outcome unknown") }),
+      expect.objectContaining({ tool_use_id: "two", is_error: false, content: "Read two." }),
+      expect.objectContaining({ tool_use_id: "local", is_error: false, content: "Saved." }),
+    ]));
+    expect(rounds[0].messages[1].providerData).toBeUndefined();
+    expect(done.transcriptMessages).toMatchObject([{ role: "assistant", content: [thinking, { type: "text", text: "Finished." }] }]);
+    expect(done.accountedUsage).toMatchObject({ inputTokens: 220, outputTokens: 33, requests: 2 });
+    const next: ApiMessage = { role: "user", content: "Next." };
+    const plan = planClaudePrompt(JSON.parse(JSON.stringify([...rounds[0].messages, ...done.transcriptMessages!, next])), "/work");
+    expect(plan.resume?.resumeAt).toBe(delivery === "result only" ? undefined : "a2");
+    expect(session.planInput(plan.pending)).toMatchObject({ kind: "prompt", messages: [next] });
+  });
+
+  test("a missing SDK result leaves earlier prose with its tool even without message ids", async () => {
+    const { session, runtime } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const turn = session.run(state, "go", undefined, undefined);
+    runtime().emit(init, callStart, toolCall("a1", "t", "Read", { file_path: "/one" }), text("note", "Checking."),
+      { ...result("p1"), parent_tool_use_id: "child", result: "Child." },
+      { ...result("other"), result: "Unrelated." });
+    await runtime().flush();
+    expect(rounds).toHaveLength(0);
+    expect(state.openToolUses.has("t")).toBe(true);
+    runtime().emit(callStart, text("a2", "Finished."), { ...result("p1"), result: "Finished." });
+    const done = await turn;
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages).toMatchObject([
+      { role: "assistant", content: [{ id: "t" }, { type: "text", text: "Checking." }] },
+      { role: "user", content: [{ tool_use_id: "t", is_error: true }] },
+    ]);
+    expect(done.text).toBe("Finished.");
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe("a2");
+  });
+
   test.each(["cancelled", "different tool", "different call"])("a host reply cannot resolve an unmatched open call (%s)", async kind => {
     const { session, runtime, bind } = open();
     const rounds: ProviderRound[] = [];
