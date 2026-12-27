@@ -23,7 +23,7 @@ import { recoverInterruptedStreams } from "./restart-recovery";
 import { DaemonServer, type ConnectedClient } from "./server";
 import {
   beginPendingSubagentNotification, listPendingSubagentNotifications, mayHaveBeenDelivered, notificationDeliveryFailed,
-  readSubagentProgress, resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
+  readSubagentProgress, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
 // What only a chat's old prompts say is read in a worker: they come from disk, a second or more.
@@ -271,6 +271,54 @@ test("commands that ended while the daemon was away are reported once, and their
   expect(completions).toHaveLength(3);
   expect(existsSync(left)).toBe(true);
   rmSync(directory, { recursive: true, force: true });
+});
+
+test("a refused receipt read waits for retry without losing other subagent progress", async () => {
+  const parent = cold(prompt("parent", LONG_AGO)), child = cold(prompt("task", LONG_AGO)), other = cold(prompt("another", LONG_AGO));
+  const { id } = beginPendingSubagentNotification({ convId: parent }, child, "task", LONG_AGO, 0);
+  settlePendingSubagentNotifications(child, { ok: true, blocks: [] });
+  notificationDeliveryFailed(id);
+  const running = beginPendingSubagentNotification({ convId: parent }, other, "another", LONG_AGO, 0);
+  const pause = Promise.withResolvers<void>(), failed = Promise.withResolvers<void>();
+  whileRead.set(other, () => pause.promise);
+  whileRead.set(parent, () => { throw new Error("worker stopped"); });
+  onMainThread[0].mockImplementationOnce(() => { failed.resolve(); throw new Error("fallback failed"); });
+  try {
+    const startup = readSubagentProgress();
+    await failed.promise;
+    // The failure must already be handled while the other lookup waits.
+    await new Promise<void>(done => setImmediate(done));
+    pause.resolve();
+    expect((await startup).get(running.id)).toEqual({ started: true, outcome: null });
+    expect(mayHaveBeenDelivered(id)).toBe(true);
+    await readSubagentProgress();
+    expect(mayHaveBeenDelivered(id)).toBe(false);
+  } finally { pause.resolve(); }
+});
+
+test("an old receipt lookup cannot clear a new notice failure", async () => {
+  const parent = cold(prompt("parent", LONG_AGO)), child = cold(prompt("task", LONG_AGO));
+  const { id } = beginPendingSubagentNotification({ convId: parent }, child, "task", LONG_AGO, 0);
+  settlePendingSubagentNotifications(child, { ok: true, blocks: [] });
+  notificationDeliveryFailed(id);
+  const pause = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  whileRead.set(parent, () => { entered.resolve(); return pause.promise; });
+  const earlier = resolveUncertainNotifications();
+  try {
+    await entered.promise;
+    await resolveUncertainNotifications();
+    expect(mayHaveBeenDelivered(id)).toBe(false);
+    // A retry stored its prompt before losing the acknowledgement.
+    await convStore.getAsync(parent);
+    convStore.appendMessages(parent, [createStoredUserMessage("report", "gpt-6.1-sol", LONG_AGO + 1, undefined, { subagentNotificationId: id })]);
+    await convStore.saved(parent);
+    notificationDeliveryFailed(id);
+    pause.resolve();
+    await earlier;
+    expect(mayHaveBeenDelivered(id)).toBe(true);
+    await resolveUncertainNotifications();
+    expect(listPendingSubagentNotifications({ childConvId: child })).toHaveLength(0);
+  } finally { pause.resolve(); }
 });
 
 test("a report whose delivery failed after it was stored is not delivered again", async () => {

@@ -130,9 +130,10 @@ let loaded = false;
  * Ready records that may have been delivered already: those on disk when the
  * daemon started (the last one can have stopped between the delivery and
  * forgetting the record), and those whose delivery failed, maybe after the
- * prompt was stored.
+ * prompt was stored. Only a lookup of this failure may resolve it. A retry
+ * may itself fail while a slower lookup of the previous attempt is pending.
  */
-const uncertain = new Set<string>();
+const uncertain = new Map<string, symbol>();
 /** A cancellation repeated after queue removal must still finish writing the notice file. */
 const withdrawing = new Set<string>();
 
@@ -200,7 +201,7 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
       const record = normalizeRecord(raw);
       if (!record) continue;
       notifications.set(record.id, record);
-      if (record.state === "ready") uncertain.add(record.id);
+      if (record.state === "ready") uncertain.set(record.id, Symbol());
     }
   } catch (err) {
     log("error", `subagent notifications: cannot read ${path}: ${err instanceof Error ? err.message : String(err)}`);
@@ -722,7 +723,11 @@ export type SubagentProgress = ReadonlyMap<string, { started: boolean; outcome: 
 export async function readSubagentProgress(): Promise<SubagentProgress> {
   const progress = new Map<string, { started: boolean; outcome: SubagentNotificationOutcome | null }>();
   const records = listPendingSubagentNotifications({ state: "running" }).values();
-  const ready = resolveUncertainNotifications();
+  // A failed receipt read leaves that notice uncertain. Delivery will retry
+  // it. Handle the failure now, while the other workers check running tasks.
+  const ready = resolveUncertainNotifications().catch(error => {
+    log("error", `subagent notifications: could not check delivery: ${error instanceof Error ? error.message : error}`);
+  });
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (const { id, childConvId, childStartedAt, task } of records) {
       const started = await convStore.askOffThread("hasUserTask", childConvId, childStartedAt, task);
@@ -739,17 +744,18 @@ export function mayHaveBeenDelivered(notificationId: string): boolean {
 }
 
 export function notificationDeliveryFailed(notificationId: string): void {
-  if (notifications.has(notificationId)) uncertain.add(notificationId);
+  if (notifications.has(notificationId)) uncertain.set(notificationId, Symbol());
 }
 
 /** Read whether the uncertain ones are in their parents' transcripts: those are forgotten, the others can be delivered. */
-export async function resolveUncertainNotifications(ids: Iterable<string> = uncertain): Promise<void> {
+export async function resolveUncertainNotifications(ids: Iterable<string> = uncertain.keys()): Promise<void> {
   ensureLoaded();
   await Promise.all([...ids].map(async id => {
+    const attempt = uncertain.get(id);
     const record = notifications.get(id);
-    if (record && await convStore.askOffThread("hasMessageMetadata", record.parentConvId, { subagentNotificationId: id }, { since: record.childStartedAt })) {
-      acknowledgeSubagentNotification(id);
-    }
+    const delivered = record && await convStore.askOffThread("hasMessageMetadata", record.parentConvId, { subagentNotificationId: id }, { since: record.childStartedAt });
+    if (uncertain.get(id) !== attempt) return;
+    if (delivered) acknowledgeSubagentNotification(id);
     uncertain.delete(id);
   }));
 }
