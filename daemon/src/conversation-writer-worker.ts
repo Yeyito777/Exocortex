@@ -115,7 +115,7 @@ globalThis.onmessage = ({ data }: MessageEvent<WriterRequest>) => {
   ({ port } = data);
   progress = new Int32Array(data.progress);
   try {
-    store = new SqliteConversationStore({ path: data.path });
+    store = new SqliteConversationStore({ path: data.path, checkpointReadAhead: data.readAhead });
     withoutAccessTimes(data.path);
     // On an older SQLite nobody else may checkpoint: between writes, then, or they wait for it.
     checkpointsItself = !checkpointsBesideWriters(store.sqliteVersion());

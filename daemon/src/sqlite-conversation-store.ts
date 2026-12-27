@@ -149,6 +149,8 @@ export interface SqliteConversationStoreOptions {
   inMemory?: boolean;
   /** Have the system read a chat's rows ahead of a load, or a page's (chat-read-ahead.ts). */
   readAhead?: boolean | Int32Array;
+  /** The writer only asks ahead for the archive scanned to seal a checkpoint. */
+  checkpointReadAhead?: Int32Array;
   /** All slots on this reader's worker are in use. */
   laneFull?: () => boolean;
   /** The loader sends runtime reads to another thread for adoption. */
@@ -509,6 +511,7 @@ export class SqliteConversationStore implements ConversationRepository {
   private readonly openFileIdentity: string;
 
   private readonly ahead?: ChatReadAhead;
+  private readonly checkpointAhead?: ChatReadAhead;
 
   constructor(options: SqliteConversationStoreOptions = {}) {
     this.path = options.inMemory ? ":memory:" : resolve(options.path ?? sqliteConversationStorePath());
@@ -527,6 +530,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (options.readAhead) this.ahead = new ChatReadAhead(
         this.db, this.path, options.readAhead === true ? undefined : options.readAhead, options.laneFull,
       );
+      if (options.checkpointReadAhead) this.checkpointAhead = new ChatReadAhead(this.db, this.path, options.checkpointReadAhead);
       if (!this.readOnly) this.migrate(options.targetSchemaVersion ?? SCHEMA_VERSION);
       else if (this.db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations").get()?.version !== SCHEMA_VERSION) {
         throw new Error("Archive loader requires the current SQLite schema");
@@ -1388,6 +1392,11 @@ export class SqliteConversationStore implements ConversationRepository {
     if (!row) return;
     let active: NonNullable<Conversation["activeContext"]>;
     try { active = JSON.parse(row.payload_json); } catch { return; } // retain bad checkpoint, but no usable receipt
+    try {
+      if (Number.isSafeInteger(active?.transcriptHistoryCount)) {
+        this.checkpointAhead?.countBefore(id, active.transcriptHistoryCount, "replay", 8 * 1024 * 1024);
+      }
+    } catch { /* A failed hint must not prevent a write. */ }
     const total = this.db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM messages WHERE conversation_id=? AND is_replay_history=1").get(id)!.n;
     if (!isValidActiveContextEnvelope(active, total)) return;
     const legacyDivider = active.compactionHistoryCount === undefined
@@ -1407,6 +1416,7 @@ export class SqliteConversationStore implements ConversationRepository {
       SELECT sequence FROM messages WHERE conversation_id=? AND is_replay_history=1 ORDER BY sequence LIMIT 1 OFFSET ?
     `).get(id, historyFloor - 1)?.sequence ?? -2) + 1;
     if (floor < 0) return;
+    try { this.checkpointAhead?.checkpoint(id, floor); } catch { /* SQLite reads it directly. */ }
     const title: string[] = [];
     let remaining = MAX_TITLE_CONTEXT_CHARS;
     for (const user of this.iterateRows<{ content_json: string }, [string, number]>(`

@@ -8,12 +8,13 @@
  */
 import { existsSync } from "node:fs";
 import { MessageChannel, receiveMessageOnPort, type MessagePort } from "node:worker_threads";
+import { readAheadSlot } from "./chat-read-ahead";
 import { log } from "./log";
 
 /** One method of the store to run there. `alone`: outside the transaction writes under way share. */
 export interface WriterOp { n: number; method: string; args: unknown[]; alone: boolean }
 export interface WriterResult { n: number; value?: unknown; error?: { message: string; name: string; code?: string } }
-export interface WriterStart { type: "start"; path: string; port: MessagePort; progress: SharedArrayBuffer }
+export interface WriterStart { type: "start"; path: string; port: MessagePort; progress: SharedArrayBuffer; readAhead: Int32Array }
 export type WriterRequest = WriterStart | { type: "op"; op: WriterOp };
 /** What `progress` holds. */
 export const DONE = 0, BROKEN = 1;
@@ -86,7 +87,7 @@ export class ConversationWriter {
     worker.onerror = event => { if (this.worker === worker) this.lost(event.message); };
     worker.addEventListener("close", () => { if (this.worker === worker) this.lost("worker exited"); });
     // The DOM's Worker type does not know Node's ports.
-    worker.postMessage({ type: "start", path: this.path, port: port2, progress } satisfies WriterStart, [port2 as unknown as Transferable]);
+    worker.postMessage({ type: "start", path: this.path, port: port2, progress, readAhead: readAheadSlot(this.path) } satisfies WriterStart, [port2 as unknown as Transferable]);
   }
 
   private lost(reason: string): void {

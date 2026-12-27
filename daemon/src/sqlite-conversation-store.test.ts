@@ -287,6 +287,30 @@ function logicalState(store: SqliteConversationStore, id: string) {
 }
 
 describe("SQLite transaction fault boundaries", () => {
+  test.skipIf(process.platform !== "linux")("only long checkpoints ask ahead and hint failures leave the receipt intact", () => {
+    const path = pathFor("seal-ahead").path;
+    const store = new SqliteConversationStore({ path, checkpointReadAhead: new Int32Array(new SharedArrayBuffer(4)) });
+    const ask = spyOn(RowPages.prototype, "askIndex").mockImplementation(() => { throw new Error("unavailable"); });
+    try {
+      for (const length of [4, 600]) {
+        const conv = createConversation(`checkpoint-${length}`, "openai", "gpt-5.6-sol", 0);
+        for (let i = 0; i < length; i++) conv.messages.push({ role: i % 2 ? "assistant" : "user", content: String(i), metadata: null });
+        conv.activeContext = {
+          version: 1, kind: "openai_native", provider: "openai", model: conv.model,
+          messages: [{ role: "assistant", content: [], providerData: { openai: { compactionItems: [{ encryptedContent: "opaque" }] } } }],
+          transcriptHistoryCount: length, transcriptPrefixHash: historyPrefixHash(conv.messages, length),
+          windowId: conv.id, windowNumber: 1, compactedAt: 1, compactionCount: 1,
+        };
+        store.save(conv);
+        expect(ask.mock.calls).toHaveLength(length === 4 ? 0 : 2);
+        expect(store.db.query<{ sequence_floor: number }, [string]>(
+          "SELECT sequence_floor FROM checkpoint_integrity WHERE conversation_id=?",
+        ).get(conv.id)?.sequence_floor).toBe(length);
+        expect(store.load(conv.id)?.activeContext).toEqual(conv.activeContext);
+      }
+    } finally { ask.mockRestore(); store.close(); }
+  });
+
   test("a checkpoint counts archived bytes during the summary scan, retaining SQLite overflow checks", () => {
     const store = openEmptyTestStore({ path: pathFor("checkpoint-bytes").path });
     try {

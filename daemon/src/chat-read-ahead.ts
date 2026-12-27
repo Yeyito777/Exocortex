@@ -106,39 +106,51 @@ export class RowPages {
           if (bucket) bucket.push(key); else below.set(child, [key]);
         }
       }
-      const pages = [...below.keys()];
-      for (let i = 0; i < pages.length;) {
-        const first = pages[i++]!;
-        while (i < pages.length && pages[i]! > pages[i - 1]! && pages[i]! - pages[i - 1]! <= gap) i++;
-        const count = Math.min(Math.floor(budget / this.size), pages[i - 1]! - first + 1);
-        if (!count) return 0;
-        this.file.ask(first, count);
-        budget -= count * this.size;
-        if (!budget) return 0;
-      }
+      budget = this.askNearby([...below.keys()], gap, budget);
       level = below;
     }
     return budget;
   }
 
-  /** A covering index of chat ids and numbers. The count needs no
-   * overflow, so stop at the first leaf instead of decoding every key. */
-  askIndex(root: number, from: Key, to: Key): void {
+  private askNearby(pages: number[], gap: number, budget: number): number {
+    for (let i = 0; i < pages.length;) {
+      const first = pages[i++]!;
+      while (i < pages.length && pages[i]! > pages[i - 1]! && pages[i]! - pages[i - 1]! <= gap) i++;
+      const count = Math.min(Math.floor(budget / this.size), pages[i - 1]! - first + 1);
+      if (!count) return 0;
+      this.file.ask(first, count);
+      budget -= count * this.size;
+      if (!budget) return 0;
+    }
+    return budget;
+  }
+
+  /** Stop at the first leaf instead of decoding every key. A count
+   * needs just the index pages. A checkpoint also reads row bodies. */
+  askIndex(root: number, from: Key, to: Key, budget?: number): void {
     const id = Buffer.from(from[0]);
     let level = [root];
     const seen = new Set(level);
     for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
       const below: number[] = [];
+      const runs: Array<[number, number]> | undefined = budget === undefined ? undefined : [];
       for (const number of level) {
         if (!this.file.read(number, this.page)) continue;
         if (this.page[0] === LEAF_INDEX_PAGE) return;
-        this.visit(id, from, to, below);
+        this.visit(id, from, to, below, runs);
       }
       level = [];
       for (const number of below) if (!seen.has(number)) {
         seen.add(number);
-        this.file.ask(number, 1);
+        if (!runs) this.file.ask(number, 1);
         level.push(number);
+      }
+      if (budget !== undefined) {
+        // Overflow on these interior rows suggests more between the
+        // leaves. Otherwise leave gaps (often separate tool blobs) alone.
+        const gap = (runs?.length ? 320 : 8) * 1024 / this.size;
+        budget = this.askNearby(level.sort((a, b) => a - b), gap, budget);
+        if (!budget) return;
       }
     }
   }
@@ -433,16 +445,26 @@ export class ChatReadAhead {
     };
   }
 
+  /** The writer will scan this prefix once for the checkpoint receipt. */
+  checkpoint(id: string, floor: number): void {
+    if (process.platform !== "linux" || floor < STEP_ROWS) return;
+    this.open();
+    // Allow at most 128 MiB per checkpoint, including the separate 8 MiB
+    // replay index walk. A short prefix also limits the gaps we bridge.
+    const budget = Math.min(120 * 1024 * 1024, floor * 16 * 1024);
+    this.pages!.askIndex(this.roots[0]!, [id, 0], [id, floor - 1], budget);
+  }
+
   /** Short loads still count the replay rows and the users before the prompt. */
-  countBefore(id: string, sequence: number, kind: "replay" | "user"): void {
+  countBefore(id: string, sequence: number, kind: "replay" | "user", budget?: number): void {
     if (process.platform !== "linux" || sequence < STEP_ROWS) return;
     const user = kind === "user";
     const root = this.db.query<{ rootpage: number }, [string]>("SELECT rootpage FROM sqlite_master WHERE name=?")
       .get(user ? "messages_page_idx" : "messages_replay_idx")?.rootpage;
     if (!root) return;
     this.open();
-    if (user) this.pages!.askIndex(root, [id, 1, 0], [id, 1, sequence - 1]);
-    else this.pages!.askIndex(root, [id, 0], [id, sequence - 1]);
+    if (user) this.pages!.askIndex(root, [id, 1, 0], [id, 1, sequence - 1], budget);
+    else this.pages!.askIndex(root, [id, 0], [id, sequence - 1], budget);
   }
 
   /** The reader is about to read these rows. */

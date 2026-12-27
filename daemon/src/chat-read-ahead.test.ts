@@ -123,6 +123,22 @@ test("prompt hints skip distant leaves and charge only the remaining budget", ()
   expect(limited.pages.size).toBe(3);
 }));
 
+test("checkpoint hints cover the message leaves and stop at the byte limit", () => withDatabase((db, path) => {
+  db.run(`WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<999)
+    INSERT INTO messages SELECT 'chat', i, zeroblob(1100) FROM seq`);
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const bytes = readFileSync(path), root = rootOf(db);
+  const { file, pages } = recorded(bytes);
+  new RowPages(file, SIZE).askIndex(root, ["chat", 0], ["chat", 999], bytes.length * 4);
+  const leaves = db.query<{ pageno: number }, []>("SELECT pageno FROM dbstat WHERE name='messages' AND pagetype='leaf'").all();
+  expect(leaves.length).toBeGreaterThan(10);
+  expect(leaves.every(row => pages.has(row.pageno))).toBe(true);
+  let asked = 0;
+  file.ask = (_, count) => { asked += count; };
+  new RowPages(file, SIZE).askIndex(root, ["chat", 0], ["chat", 999], SIZE * 11);
+  expect(asked).toBe(11);
+}));
+
 test("a short load asks only for the index ranges counted before its prompt", () => withDatabase((db, path, dir) => {
   db.run("CREATE TABLE flags (id TEXT, sequence INTEGER, user INTEGER, replay INTEGER)");
   db.run("CREATE INDEX messages_page_idx ON flags(id,user,sequence)");
