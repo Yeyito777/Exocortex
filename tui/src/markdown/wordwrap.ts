@@ -43,10 +43,12 @@ export interface MarkdownWrapOptions {
 }
 
 function pushStandaloneLines(result: string[], cont: boolean[], join: string[], copy: Array<WrapCopyLine | null>, lines: string[]): void {
-  result.push(...lines);
-  cont.push(...lines.map(() => false));
-  join.push(...lines.map(() => ""));
-  copy.push(...lines.map(() => null));
+  for (const line of lines) {
+    result.push(line);
+    cont.push(false);
+    join.push("");
+    copy.push(null);
+  }
 }
 
 /**
@@ -104,10 +106,14 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       });
     }
     const rendered = image ?? renderDisplayMath(block.tex, blockWidth, { source: block.source, trailing: block.trailing });
-    result.push(...rendered.lines.map(row => (image || row || block.prefix.includes(">") ? block.prefix + row : row)));
-    cont.push(...rendered.cont);
-    join.push(...rendered.join);
-    copy.push(...rendered.copy.map(row => row && prefixWidth > 0 ? { ...row, displayStart: row.displayStart + prefixWidth } : row));
+    for (let i = 0; i < rendered.lines.length; i++) {
+      const line = rendered.lines[i];
+      const row = rendered.copy[i];
+      result.push(image || line || block.prefix.includes(">") ? block.prefix + line : line);
+      cont.push(rendered.cont[i]);
+      join.push(rendered.join[i]);
+      copy.push(row && prefixWidth > 0 ? { ...row, displayStart: row.displayStart + prefixWidth } : row);
+    }
   };
 
   let stableEnd = 0;
@@ -139,10 +145,12 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
         continue;
       }
       const rendered = renderCodeBlockWrapped(codeLines, language, width, options.previousFence);
-      result.push(...rendered.lines);
-      cont.push(...rendered.cont);
-      join.push(...rendered.join);
-      copy.push(...rendered.copy);
+      for (let row = 0; row < rendered.lines.length; row++) {
+        result.push(rendered.lines[row]);
+        cont.push(rendered.cont[row]);
+        join.push(rendered.join[row]);
+        copy.push(rendered.copy[row]);
+      }
       // Until a newline follows the closing ticks they could become code again.
       if (!closed || i === inputLines.length) {
         options.onStreamingFence?.({ language, lines: rendered.lines, copy: rendered.copy });
@@ -377,29 +385,28 @@ function wrapParagraphBlock(
 
   if (bgRestore != null && (titles || sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph)))) {
     const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), widths, bgRestore, titles);
-    for (let row = 0; row < wrapped.lines.length; row++) links[result.length + row] = wrapped.links[row];
     let paragraph = -1;
-    for (const continued of wrapped.cont) {
+    // Keep row counts out of the argument list. A single long reply can
+    // exceed the stack limit when spread into push().
+    for (let row = 0; row < wrapped.lines.length; row++) {
+      const continued = wrapped.cont[row];
       if (!continued) paragraph++;
       rowParagraph.push(paragraph);
       rowOpens.push(!continued);
-    }
-    result.push(...wrapped.lines);
-    cont.push(...wrapped.cont);
-    join.push(...wrapped.join);
-    for (let row = 0; row < wrapped.lines.length; row++) {
-      const source = math?.sources[rowParagraph[row]!];
+      links[result.length] = wrapped.links[row];
+      result.push(wrapped.lines[row]);
+      cont.push(continued);
+      join.push(wrapped.join[row]);
+      const source = math?.sources[paragraph];
       const projection = wrapped.copy[row];
       copy.push(source == null ? projection : {
         text: stripAnsi(wrapped.lines[row]!), displayStart: 0, ...projection,
-        source: rowOpens[row] ? source : null,
+        source: continued ? null : source,
       });
     }
   } else {
     const rawLines: string[] = [];
     const parseJoin: string[] = [];
-    const outCont: boolean[] = [];
-    const outJoin: string[] = [];
 
     // Whole-line copies of a line with math yield its TeX source.
     const copySources: Array<string | null | undefined> = [];
@@ -410,8 +417,8 @@ function wrapParagraphBlock(
         copySources.push(mathSource === null ? undefined : i === 0 ? mathSource : null);
         rawLines.push(wrapped.lines[i]);
         parseJoin.push(i === 0 ? (rawLines.length === 1 ? "" : "\n") : wrapped.join[i]);
-        outCont.push(i > 0);
-        outJoin.push(i > 0 ? wrapped.join[i] : "");
+        cont.push(i > 0);
+        join.push(i > 0 ? wrapped.join[i] : "");
         rowParagraph.push(p);
         rowOpens.push(i === 0);
       }
@@ -422,13 +429,12 @@ function wrapParagraphBlock(
       ? formatMarkdownChunks(rawLines, parseJoin, bgRestore)
       : rawLines;
 
-    result.push(...rendered);
-    cont.push(...outCont);
-    join.push(...outJoin);
-    copy.push(...rendered.map((row, index) => {
+    for (let index = 0; index < rendered.length; index++) {
+      const row = rendered[index];
       const source = copySources[index];
-      return source === undefined ? null : { text: stripAnsi(row).replace(/ /g, " "), displayStart: 0, source };
-    }));
+      result.push(row);
+      copy.push(source === undefined ? null : { text: stripAnsi(row).replace(/ /g, " "), displayStart: 0, source });
+    }
   }
 
   if (!shapes.some(Boolean)) return;

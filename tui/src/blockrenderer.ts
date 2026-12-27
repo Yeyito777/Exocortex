@@ -1193,6 +1193,7 @@ export function userMessageFlowMetadataCached(
 export function renderSystemMessage(text: string, availableWidth: number, color?: string): WrapResult {
   const sysWidth = availableWidth - 2; // 2-char indent
   const width = sysWidth > 0 ? sysWidth : 1;
+  const style = color || theme.dim;
   const lines: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
@@ -1201,25 +1202,14 @@ export function renderSystemMessage(text: string, availableWidth: number, color?
   // kept for locally built notices; any other escape reaching the terminal
   // could write the clipboard (OSC 52), retitle the window or redraw the UI.
   for (const rawLine of sanitizeUntrustedTextKeepingSgr(text).split("\n")) {
-    if (rawLine.includes("\x1b[")) {
-      // Inline ANSI is used sparingly (for example /tokens heatmaps). Wrap by
-      // visible width without splitting escape sequences.
-      const ansiWrap = wrapAnsiLine(rawLine, width);
-      lines.push(...ansiWrap.lines);
-      cont.push(...ansiWrap.lines.map((_, index) => index > 0));
-      join.push(...ansiWrap.joins);
-      continue;
+    // Inline ANSI (for example /tokens heatmaps) wraps by visible width.
+    const wrapped = rawLine.includes("\x1b[") ? wrapAnsiLine(rawLine, width) : wordWrap(rawLine, width);
+    const joins = "joins" in wrapped ? wrapped.joins : wrapped.join;
+    for (let i = 0; i < wrapped.lines.length; i++) {
+      lines.push(`  ${style}${wrapped.lines[i]}${theme.reset}`);
+      cont.push(i > 0);
+      join.push(joins[i]);
     }
-    const lineWrap = wordWrap(rawLine, width);
-    lines.push(...lineWrap.lines);
-    cont.push(...lineWrap.cont);
-    join.push(...lineWrap.join);
   }
-
-  const style = color || theme.dim;
-  return {
-    lines: lines.map(sl => `  ${style}${sl}${theme.reset}`),
-    cont,
-    join,
-  };
+  return { lines, cont, join };
 }

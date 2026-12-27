@@ -5,6 +5,7 @@ import * as formatting from "./markdown/formatting";
 import {
   renderAdaptiveUserMessageRows,
   renderBlockCached,
+  renderSystemMessage,
   renderUserMessage,
   userMessageFlowMetadataCached,
   userMessageTextRowOffsets,
@@ -31,6 +32,28 @@ describe("rehydrated block render caching", () => {
   const styles: ExternalToolStyle[] = [];
   const paint = (block: Block, width = 80, expanded = false, errored = false) =>
     renderBlockCached(block, width, registry, styles, expanded, errored);
+
+  // Reproduce the large-message spread limit cheaply with
+  // BUN_JSC_maxPerThreadStackUsage=163840 bun test tui/src/blockrenderer.test.ts -t "bounded stack"
+  test("a large reply keeps rows and copy offsets aligned with bounded stack use", () => {
+    const n = 4096;
+    const body = "x\n".repeat(n);
+    const result = paint({ type: "text", text: body + "\n" + body + "[last](https://example.org)\n```\n" + body + "```" });
+    expect(result.lines).toHaveLength(3 * n + 2);
+    expect(result.links?.[2 * n + 1]).toEqual([{ start: 2, end: 6, target: "https://example.org" }]);
+    expect(result.copy?.at(-1)?.text).toBe("x");
+    expect(result.cont).toHaveLength(result.lines.length);
+    expect(result.join).toHaveLength(result.lines.length);
+  });
+
+  test("long plain and styled notices wrap with bounded stack use", () => {
+    for (const prefix of ["", "\x1b[31m"]) {
+      const result = renderSystemMessage(prefix + "x".repeat(4096) + "\ny", 3);
+      expect(result.lines).toHaveLength(4097);
+      expect(result.cont.slice(-2)).toEqual([true, false]);
+      expect(stripAnsi(result.lines.at(-1)!)).toBe("  y");
+    }
+  });
 
   test("keeps a row as one string, not the pieces it was put together from", () => {
     const strings = () => { Bun.gc(true); return heapStats().objectTypeCounts.string ?? 0; };
