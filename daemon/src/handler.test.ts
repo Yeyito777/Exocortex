@@ -113,6 +113,7 @@ test("status-only ping returns the host's runtime status without sidebar/usage b
   expect(server.broadcast).not.toHaveBeenCalled();
   sent.length = 0;
   await handle({} as never, { type: "ping", reqId: "bootstrap" });
+  expect(sent.find(event => event.type === "pong")).toMatchObject({ reqId: "bootstrap", sidebarUndoAck: true });
   expect(sent.find(event => event.type === "tools_available")?.macroEnvironment)
     .toEqual(localMacroEnvironment());
   expect(sent.find(event => event.type === "tools_available")?.conversationDefaults)
@@ -812,6 +813,37 @@ describe("handler set_conversation_unread", () => {
 
 describe("handler sidebar patches", () => {
   afterEach(cleanupIds);
+
+  test("undo and redo confirm their own sidebar changes only to the caller, after the patch", async () => {
+    const id = mkId("undo-reply");
+    create(id, DEFAULT_PROVIDER_ID, DEFAULT_MODEL_BY_PROVIDER[DEFAULT_PROVIDER_ID]);
+    const target = {} as ConnectedClient;
+    const events: unknown[] = [];
+    const handle = createHandler({
+      sendTo(to: ConnectedClient, event: unknown) { expect(to).toBe(target); events.push(event); },
+      broadcast(event: unknown) { events.push(event); },
+      broadcastSidebarStatePatched() { events.push("patch"); },
+    } as never);
+    try {
+      await handle(target, { type: "pin_conversation", convId: id, pinned: true });
+      // The client's first observed patch could equally be another person's pin.
+      expect(getSummary(id)?.pinned).toBe(true);
+      for (const type of ["undo_delete", "redo_delete"] as const) {
+        events.length = 0;
+        await handle(target, { type, reqId: type });
+        expect(getSummary(id)?.pinned).toBe(type === "redo_delete");
+        expect(events).toEqual(["patch", { type: "ack", reqId: type }]);
+      }
+      events.length = 0;
+      await handle(target, { type: "redo_delete", reqId: "empty" });
+      expect(events).toEqual([{ type: "error", reqId: "empty", message: "Nothing to redo" }]);
+      expect(remove(id)).toBe(true);
+      events.length = 0;
+      await handle(target, { type: "undo_delete", reqId: "restore" });
+      expect(events).toEqual([expect.objectContaining({ type: "conversation_restored", reqId: "restore" }),
+        "patch", { type: "ack", reqId: "restore" }]);
+    } finally { await handle.stop(); }
+  });
 
   test("sends a one-row authoritative patch to capable clients when pinning", async () => {
     const id = mkId("sidebar-patch");

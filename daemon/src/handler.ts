@@ -1864,6 +1864,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   ): Promise<void> => {
     const broadcastUndoPatch = async (restoredIds?: string[]) => {
       broadcastSidebarStatePatch(previousSidebarState);
+      // A broadcast could belong to another client's change. Confirm this
+      // request after its patch, without waiting for restored child reports.
+      if (reqId !== undefined) server.sendTo(target, { type: "ack", reqId });
       // Deleting a parent clears its queue. Retry its outstanding notices
       // using the actual restore result: concurrent undo and redo commands
       // may have captured the same sidebar snapshot.
@@ -2512,7 +2515,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "pong", reqId: cmd.reqId, updateStatus: await getDaemonUpdateStatus() });
           break;
         }
-        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true });
+        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true, sidebarUndoAck: true });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
         // Read before taking the sidebar snapshot so no changes can interleave

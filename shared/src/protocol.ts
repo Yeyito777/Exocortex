@@ -1919,6 +1919,8 @@ export interface PongEvent {
   type: "pong";
   /** Supports distinguishing direct sends from clients with equal clocks. */
   directSendIds?: true;
+  /** Successful undo_delete and redo_delete requests receive an ack after their sidebar patch. */
+  sidebarUndoAck?: true;
   reqId?: string;
   /** Omitted by older daemons; clients must treat that as unknown, not current. */
   updateStatus?: UpdateStatus;
