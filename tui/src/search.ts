@@ -33,11 +33,23 @@ export type SearchKeyResult =
 interface SearchIndex {
   lines: string[];
   buffer: string;
+  lowerBuffer?: string;
   lineStarts: number[];
 }
 
+// History renders may reuse and mutate a row array. Retain a shallow
+// snapshot only while typing, so streaming and reflow still invalidate it.
+const liveIndexes = new WeakMap<SearchState, { rows: string[]; index: SearchIndex }>();
+
 function buildSearchIndex(state: RenderState): SearchIndex {
-  return indexOf(activeHistorySurface(state).lines);
+  const { lines } = activeHistorySurface(state);
+  const search = state.search;
+  if (!search?.barOpen) return indexOf(lines);
+  const cached = liveIndexes.get(search);
+  if (cached && lines.length === cached.rows.length && lines.every((line, i) => line === cached.rows[i])) return cached.index;
+  const index = indexOf(lines);
+  liveIndexes.set(search, { rows: lines.slice(), index });
+  return index;
 }
 
 function indexOf(rendered: readonly string[]): SearchIndex {
@@ -75,12 +87,23 @@ function posToRowCol(index: SearchIndex, pos: number): { row: number; col: numbe
 }
 
 function findNextMatch(
-  buffer: string,
+  index: SearchIndex,
   query: string,
   fromPos: number,
   direction: SearchDirection,
 ): number | null {
-  return findNextSortedMatch(findAllCaseInsensitiveMatchStarts(buffer, query), fromPos, direction);
+  const text = index.lowerBuffer ??= index.buffer.toLowerCase();
+  // When lowercasing changes the offsets, use the shared source mapping.
+  if (text.length !== index.buffer.length) {
+    return findNextSortedMatch(findAllCaseInsensitiveMatchStarts(index.buffer, query), fromPos, direction);
+  }
+  // A live preview needs only one hit, even if the first letter occurs
+  // hundreds of thousands of times.
+  const needle = query.toLowerCase();
+  const forward = direction === "forward";
+  let match = forward ? text.indexOf(needle, fromPos + 1) : fromPos > 0 ? text.lastIndexOf(needle, fromPos - 1) : -1;
+  if (match === -1) match = forward ? text.indexOf(needle) : text.lastIndexOf(needle);
+  return match === -1 ? null : match;
 }
 
 /**
@@ -197,7 +220,7 @@ function liveSearchToNearestMatch(state: RenderState): void {
   const index = buildSearchIndex(state);
   if (!index.buffer.length) return;
 
-  const matchPos = findNextMatch(index.buffer, search.barInput, getSearchStartPos(search, index), search.direction);
+  const matchPos = findNextMatch(index, search.barInput, getSearchStartPos(search, index), search.direction);
   if (matchPos == null) return;
 
   moveHistoryCursorToMatch(state, matchPos, index);
@@ -227,6 +250,7 @@ export function closeSearchBar(state: RenderState, cancel: boolean): void {
     state.vim.mode = "normal";
   }
 
+  liveIndexes.delete(search);
   search.barOpen = false;
   search.barInput = "";
   search.barCursorPos = 0;

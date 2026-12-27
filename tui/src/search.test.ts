@@ -64,6 +64,34 @@ describe("chat history search", () => {
     expect(state.search?.direction).toBe("forward");
   });
 
+  test("typing follows streaming rows even when the render reuses the same array", () => {
+    const state = setupSearchState();
+    state.historyLines = ["start", "builder", "waiting"];
+    openSearchBar(state, "forward");
+    handleSearchBarKey(state, { type: "char", char: "b" });
+    expect(state.historyCursor).toEqual({ row: 1, col: 0 });
+    state.historyLines[1] = "blocked";
+    state.historyLines[2] = "new build";
+    handleSearchBarKey(state, { type: "char", char: "u" });
+    expect(state.historyCursor).toEqual({ row: 2, col: 4 });
+    state.historyLines.push("bus");
+    handleSearchBarKey(state, { type: "char", char: "s" });
+    expect(state.historyCursor).toEqual({ row: 3, col: 0 });
+  });
+
+  test.each(["forward", "backward"] as const)("live %s preview wraps overlapping hits and keeps source offsets", direction => {
+    const state = setupSearchState();
+    state.historyLines = ["aaa"];
+    openSearchBar(state, direction);
+    handleSearchBarKey(state, { type: "paste", text: "AA" });
+    expect(state.historyCursor).toEqual({ row: 0, col: 1 });
+    handleSearchBarKey(state, { type: "escape" });
+    state.historyLines = ["İneedle"];
+    openSearchBar(state, direction);
+    handleSearchBarKey(state, { type: "paste", text: "Needle" });
+    expect(state.historyCursor).toEqual({ row: 0, col: 1 });
+  });
+
   test("live search moves the history cursor and Escape restores it", () => {
     const state = setupSearchState();
     const start = { ...state.historyCursor };
