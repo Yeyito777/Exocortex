@@ -182,6 +182,9 @@ state.scratchpads = new ScratchpadStore(join(runtimeDir(), "scratchpad-cache.jso
 // The view is kept per daemon route so `--ssh`/`/ssh` reopens its own
 // conversation, sidebar cursor and tree.
 const routeViews = new RouteViewStates(savedStartingState);
+// Unsent messages are scoped like conversation ids. Keep the actual bubbles
+// in this TUI only, out of the saved route views.
+const routeSends = new Map<string, Pick<typeof state, "pendingAuthQueue" | "failedSends">>();
 let activeRouteKey = daemonRouteKey(null);
 if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeViews);
 // The prompt a restart or crash left unsent comes back (promptdrafts.ts).
@@ -731,7 +734,14 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.sidebar.updateStatus = updateStatus;
   state.queuedMessages = [];
   state.pendingQueueRemovalIds.clear();
-  state.pendingAuthQueue = [];
+  if (state.pendingAuthQueue.length || state.failedSends.length) {
+    routeSends.set(activeRouteKey, { pendingAuthQueue: state.pendingAuthQueue, failedSends: state.failedSends });
+  }
+  const returning = routeSends.get(newRouteKey);
+  routeSends.delete(newRouteKey);
+  state.pendingAuthQueue = returning?.pendingAuthQueue ?? [];
+  state.failedSends = returning?.failedSends ?? [];
+  state.replyTarget = null;
   state.pendingSend = { active: false, text: "" };
   state.pendingImages = [];
   // The client drops the old route's unanswered sends: their text returns.
@@ -1148,6 +1158,10 @@ function selectedEditItemLooksLikePendingVoice(): boolean {
 }
 
 function maybeFlushPendingAuthQueue(): boolean {
+  // While switching daemons the previous route's provider status may
+  // still be on screen. Wait for this route's model, auth and open.
+  if (!state.pendingAuthQueue.length || daemonRouteSwitchPending || pendingStartingState
+      || !state.toolsAvailableReceived || (state.convId && state.pendingReads.has(state.convId))) return false;
   const next = takePendingAuthSend(state, isStreaming(state));
   if (next) {
     const { echo } = next;
