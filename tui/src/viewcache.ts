@@ -70,6 +70,8 @@ interface StoredEntry {
   folded: boolean;
   bytes: number;
   usedAt: number;
+  /** Fetched for the sidebar in this TUI, never opened. */
+  prefetchedOnly?: boolean;
 }
 
 /** The cache directory for one SSH alias. */
@@ -153,8 +155,10 @@ export class ViewCacheStore {
   }
 
   /** Conversation ids, most recently used first. */
-  ids(): string[] {
-    return [...this.scan()].sort((a, b) => b[1].usedAt - a[1].usedAt).map(([id]) => id);
+  ids(options?: { openedOnly: boolean }): string[] {
+    const entries = [...this.scan()];
+    const selected = options?.openedOnly ? entries.filter(([, entry]) => !entry.prefetchedOnly) : entries;
+    return selected.sort((a, b) => b[1].usedAt - a[1].usedAt).map(([id]) => id);
   }
 
   has(convId: string): boolean {
@@ -219,6 +223,7 @@ export class ViewCacheStore {
   touch(convId: string): void {
     const entry = this.scan().get(convId);
     if (!entry) return;
+    entry.prefetchedOnly = false;
     entry.usedAt = Date.now();
     if (this.dir === null || this.unwritten.has(convId)) return;
     const time = new Date(entry.usedAt);
@@ -230,7 +235,7 @@ export class ViewCacheStore {
    * big to keep. Written to disk a little later. `usedAt` keeps a refresh from
    * making the view look recently opened.
    */
-  put(view: CachedView, usedAt = Date.now()): boolean {
+  put(view: CachedView, usedAt = Date.now(), sidebarPrefetch = false): boolean {
     const entries = this.scan();
     const bytes = viewSize(view);
     const previous = entries.get(view.convId);
@@ -239,7 +244,11 @@ export class ViewCacheStore {
       return false;
     }
     if (previous) this.bytes -= previous.bytes;
-    const entry = { file: fileName(view.convId, view.rev, view.folded), rev: view.rev, folded: view.folded, bytes, usedAt: Math.max(usedAt, previous?.usedAt ?? 0) };
+    const entry = {
+      file: fileName(view.convId, view.rev, view.folded), rev: view.rev, folded: view.folded, bytes,
+      usedAt: Math.max(usedAt, previous?.usedAt ?? 0),
+      prefetchedOnly: sidebarPrefetch && (!previous || previous.prefetchedOnly === true),
+    };
     entries.set(view.convId, entry);
     this.bytes += bytes;
     if (this.dir !== null) this.unwritten.set(view.convId, entry);
@@ -932,7 +941,7 @@ export class ViewCache {
     // A refresh is not a use: it must not keep a conversation nobody opens.
     // A prefetch is about to be one: kept as used, or a full cache would drop it at once.
     const usedAt = !load?.peek || this.prefetching === view.convId ? Date.now() : onScreen ? Date.now() - ON_SCREEN_AGE_MS : 0;
-    const kept = this.store.put(view, usedAt);
+    const kept = this.store.put(view, usedAt, load?.peek === true && !load.command.watch);
     if (kept && copySeq !== undefined) this.copySeqs.set(view.convId, copySeq);
     else this.copySeqs.delete(view.convId);
     if (kept) this.forced.delete(view.convId);
@@ -978,7 +987,9 @@ export class ViewCache {
     const send = this.send;
     const context = this.context?.();
     if (!send || !context || this.supported !== true) return;
-    for (const convId of this.store.ids().slice(0, WARM_SET)) {
+    // A sidebar prefetch is kept for a quick first paint. Including it in
+    // the working set would immediately reload running chats with watch.
+    for (const convId of this.store.ids({ openedOnly: true }).slice(0, WARM_SET)) {
       if (this.peeks.size >= PEEK_CONCURRENCY) break;
       if (this.peeks.has(convId) || convId === context.openConvId) continue;
       const summary = context.summary(convId);

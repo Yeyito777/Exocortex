@@ -403,6 +403,36 @@ describe("view cache session", () => {
     expect(loads()[3]!.convId).toBe("running");
   });
 
+  for (const source of ["selection", "on screen"]) {
+    test(`a running ${source} prefetch leaves watch slots for opened chats`, () => {
+      jest.useFakeTimers();
+      const { cache, context, sent, send } = session({ summaries: { busy: { streaming: true } }, prefetchDwellMs: 1 });
+      const loads = () => sent.filter(command => command.type === "load_conversation");
+      try {
+        if (source === "selection") cache.selected("busy");
+        else context.onScreen = () => ["busy"];
+        cache.connected(send);
+        cache.receive({ type: "history_revisions", revs: {} });
+        jest.advanceTimersByTime(5);
+        expect(loads()[0]).toMatchObject({ convId: "busy", peek: true });
+        expect(loads()[0]?.watch).toBeUndefined();
+        context.onScreen = () => ["busy", "next"];
+        cache.receive(loaded("busy", loads()[0]!.reqId!, "e.1"));
+        jest.advanceTimersByTime(5);
+        // Even in an empty cache, a second load of "busy" must not delay "next".
+        expect(loads().map(load => load.convId)).toEqual(["busy", "next"]);
+        cache.receive(loaded("next", loads()[1]!.reqId!, "e.1"));
+        cache.opened("busy");
+        cache.left("busy");
+        jest.advanceTimersByTime(5);
+        expect(loads()[2]).toMatchObject({ convId: "busy", peek: true, watch: true });
+      } finally {
+        cache.disconnected();
+        jest.useRealTimers();
+      }
+    });
+  }
+
   test("a first start, with no copies at all, fetches ahead too", async () => {
     const cache = new ViewCache(new ViewCacheStore(tempDir()), 1, 5);
     const sent: Command[] = [];
