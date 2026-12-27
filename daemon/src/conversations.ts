@@ -1084,10 +1084,9 @@ export function completedTaskText(id: string, startedAt: number, notificationId?
   return completedTaskReply(id, startedAt, notificationId)?.text ?? null;
 }
 /**
- * hasMessageMetadata (whether a prompt with this metadata is stored; give
- * `since` where it is known, without it every prompt is read) or one of the
- * questions above, with what only the store knows read in a worker: the prompts of a
- * chat not used lately come from disk. It does not see saves under way.
+ * Look up a delivery receipt or another question about stored messages.
+ * The worker can read old prompts without loading the chat on the main
+ * thread. It does not see saves under way.
  */
 export async function askOffThread<Q extends keyof typeof inMemory>(question: Q, ...args: Parameters<SqliteConversationStore[Q]>): Promise<ReturnType<SqliteConversationStore[Q]>> {
   type Answer = ReturnType<SqliteConversationStore[Q]>;

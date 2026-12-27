@@ -1015,7 +1015,7 @@ export function taskReply(content: StoredMessage["content"], metadata: StoredMes
 }
 
 export interface MetadataSearch {
-  /** A time before which the prompt looked for cannot have been made. */
+  /** Optional time hint. Prompts can arrive out of clock order. */
   since?: number;
   /** Look among this role's messages instead of the prompts. */
   role?: "assistant";

@@ -290,6 +290,49 @@ test("an idle entry cannot move ahead of a replay already reading its child's ta
   }
 });
 
+test.each(["direct", "queue", "report", "started", "finished", "same clock"])(
+  "a cold %s receipt survives an earlier client clock on later prompts", async kind => {
+    const taskId = crypto.randomUUID();
+    const first = createStoredUserMessage("task", "gpt-6.1-sol", LONG_AGO, undefined, {
+      directSendId: kind === "direct" ? taskId : undefined,
+      queueEntryId: kind === "queue" ? taskId : undefined,
+      subagentNotificationId: kind === "report" ? taskId : undefined,
+    });
+    const answer: StoredMessage = {
+      role: "assistant", content: [{ type: "text", text: "the result" }],
+      metadata: { startedAt: LONG_AGO, endedAt: LONG_AGO + 1, model: "gpt-6.1-sol", tokens: 1, subagentTaskResult: taskId },
+    };
+    // Prompts are in delivery order. Client timestamps need not be in order.
+    const delayed = Array.from({ length: 20 }, (_, i) => prompt("later", LONG_AGO - 3_600_000 + i));
+    const id = cold(first, answer, ...delayed, ...(kind === "same clock" ? [prompt("new owner", LONG_AGO)] : []));
+    if (kind === "direct") {
+      convStore.beginStreamHandoff(id); // A missed receipt must not launch a provider.
+      try {
+        await handle(client, { type: "send_message", reqId: "retry", convId: id, text: "task", startedAt: LONG_AGO,
+          acceptAck: true, directSendId: taskId });
+        expect(events.find(e => e.reqId === "retry")?.type).toBe("ack");
+      } finally { convStore.clearStreamHandoff(id); }
+    } else if (kind === "queue") {
+      convStore.suspendQueuedMessageDelivery(id);
+      try {
+        await queue(id, taskId);
+        expect(convStore.getQueuedMessageById(taskId)).toBeUndefined();
+        expect(events.find(e => e.type === "queue_updated")).toMatchObject({ messages: [], settledQueueIds: [taskId] });
+      } finally {
+        convStore.clearQueuedMessages(id);
+        convStore.resumeQueuedMessageDelivery(id);
+      }
+    } else if (kind === "report") {
+      expect(await convStore.askOffThread("hasMessageMetadata", id, { subagentNotificationId: taskId }, { since: LONG_AGO })).toBe(true);
+    } else if (kind === "started") {
+      expect(await convStore.askOffThread("hasUserTask", id, LONG_AGO, "task")).toBe(true);
+    } else {
+      expect(await convStore.askOffThread("completedTaskReply", id, LONG_AGO, taskId)).toMatchObject({ text: ["the result"] });
+    }
+    for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
+  },
+);
+
 test("a replay after restart matches its direct send, never another client at the same time", async () => {
   const message = createStoredUserMessage("one", "gpt-6.1-sol", LONG_AGO, undefined, { directSendId: "first" });
   const convId = cold(message);

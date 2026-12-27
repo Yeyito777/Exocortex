@@ -93,9 +93,6 @@ export { sqliteConversationStorePath } from "./live-database";
 const summarizeTool: ToolSummarizerFn = (...args) => (require("./tools/registry") as typeof import("./tools/registry")).summarizeTool(...args);
 
 const SCHEMA_VERSION = 16;
-/** findPrompt: how far the clock may have been set back since, and how many older prompts end the search. */
-const PROMPT_CLOCK_MARGIN_MS = 10 * 60_000;
-const OLDER_PROMPTS_READ = 16;
 const PENDING_CONVERSATION_INSTRUCTIONS_KEY = "pending_conversation_instructions";
 const PENDING_MODEL_SELECTIONS_KEY = "pending_model_selections";
 const UNREAD_COUNTS_KEY = "unread_counts";
@@ -2443,33 +2440,37 @@ export class SqliteConversationStore implements ConversationRepository {
     })();
   }
 
-  /**
-   * The first prompt (isRealUserMessage) for which `match` holds, or null. A delivery is
-   * recognized by what is on its prompt, and prompts have an index, so a "no" reads none of a
-   * chat's replies and tool output. With `since`, a time before which the prompt cannot have been
-   * made, it reads only the prompts from then on: they are stored in the order of their startedAt.
-   */
-  private findPrompt(id: string, match: string, params: SQLQueryBindings[], since?: number, oldestInWindow = false): number | null {
-    let older = 0;
-    let found: number | null = null;
-    for (const row of this.iterateRows<{ sequence: number; startedAt: unknown; found: number | null }, SQLQueryBindings[]>(`
-      SELECT sequence, json_extract(metadata_json, '$.startedAt') AS startedAt, ${match} AS found
-      FROM messages m INDEXED BY messages_page_idx
-      WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence ${since === undefined ? "ASC" : "DESC"}
-    `, ...params, id)) {
-      if (row.found) {
-        if (!oldestInWindow) return row.sequence;
-        found = row.sequence;
+  /** Sequence is delivery order. A client's clock or the time a prompt
+   * waited offline says nothing about the order of the preceding prompts.
+   * Check likely receipts at the tail, then read older prompts forwards. */
+  private findPrompt(id: string, match: string, params: SQLQueryBindings[], order: "first" | "last" | "any" = "any"): number | null {
+    let before = Number.MAX_SAFE_INTEGER;
+    if (order !== "first") {
+      const recent = 16;
+      let count = 0;
+      for (const row of this.iterateRows<{ sequence: number; found: number | null }, SQLQueryBindings[]>(`
+        SELECT sequence, ${match} AS found FROM messages m INDEXED BY messages_page_idx
+        WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence DESC LIMIT ?
+      `, ...params, id, recent)) {
+        if (row.found) return row.sequence;
+        before = row.sequence;
+        count++;
       }
-      // Not at the first: a client may send a prompt late, with the time it was written.
-      if (since !== undefined && typeof row.startedAt === "number" && row.startedAt < since - PROMPT_CLOCK_MARGIN_MS
-          && ++older === OLDER_PROMPTS_READ) break;
+      if (count < recent || !before) return null;
     }
-    return found;
+    const source = "FROM messages m INDEXED BY messages_page_idx WHERE conversation_id=? AND is_real_user=1 AND sequence<?";
+    if (order === "last") {
+      return this.db.query<{ sequence: number | null }, SQLQueryBindings[]>(`
+        SELECT max(CASE WHEN ${match} THEN sequence END) AS sequence ${source}
+      `).get(...params, id, before)?.sequence ?? null;
+    }
+    return this.db.query<{ sequence: number }, SQLQueryBindings[]>(`
+      SELECT sequence ${source} AND (${match}) ORDER BY sequence LIMIT 1
+    `).get(id, before, ...params)?.sequence ?? null;
   }
 
-  /** Whether a prompt has this metadata; `since` as for findPrompt. With `role`, whether any message of that role has. */
-  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, { since, role }: MetadataSearch = {}): boolean {
+  /** Whether a prompt has this metadata. With `role`, check messages of that role instead. */
+  hasMessageMetadata(id: string, fields: Record<string, string | number | boolean>, { role }: MetadataSearch = {}): boolean {
     const entries = Object.entries(fields);
     if (!entries.length || entries.some(([field]) => !/^[a-zA-Z_][\w]*(\.[a-zA-Z_][\w]*)*$/.test(field))) {
       throw new Error("Invalid message metadata predicate");
@@ -2478,7 +2479,7 @@ export class SqliteConversationStore implements ConversationRepository {
     const params = entries.flatMap(([field, value]) => [`$.${field}`, typeof value === "boolean" ? Number(value) : value]);
     return role
       ? this.db.query(`SELECT 1 FROM messages WHERE conversation_id=? AND role=? AND ${match} LIMIT 1`).get(id, role, ...params) != null
-      : this.findPrompt(id, match, params, since) !== null;
+      : this.findPrompt(id, match, params) !== null;
   }
 
   updateIndexedGoalStatus(id: string, status: import("./messages").ConversationGoalStatus, reason?: string) {
@@ -2554,7 +2555,7 @@ export class SqliteConversationStore implements ConversationRepository {
       AND (json_extract(content_json, '$')=? OR EXISTS (
         SELECT 1 FROM json_each(CASE WHEN json_type(m.content_json)='array' THEN m.content_json ELSE '[]' END) b
         WHERE json_extract(b.value, '$.type')='text' AND json_extract(b.value, '$.text')=?
-      ))`, [startedAt, task, task], startedAt) !== null;
+      ))`, [startedAt, task, task]) !== null;
   }
 
   completedTaskText(id: string, startedAt: number, notificationId?: string): string[] | null {
@@ -2563,7 +2564,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
   completedTaskReply(id: string, startedAt: number, notificationId?: string): TaskReply | null {
     const match = "json_extract(metadata_json, '$.startedAt')=?";
-    const prompt = this.findPrompt(id, match, [startedAt], startedAt);
+    const prompt = this.findPrompt(id, match, [startedAt], "last");
     if (prompt === null) return null;
     type Answer = { sequence: number; content_json: string; metadata_json: string };
     let row = this.db.query<Answer, [string, number, number, string | null]>(`
@@ -2575,7 +2576,7 @@ export class SqliteConversationStore implements ConversationRepository {
     if (notificationId !== undefined && (!row || JSON.parse(row.metadata_json)?.subagentTaskResult !== notificationId)) {
       // The newest same-time prompt could belong to the owner. Only allow
       // an exact task marker to reach back across that prompt.
-      const earliest = this.findPrompt(id, match, [startedAt], startedAt, true);
+      const earliest = this.findPrompt(id, match, [startedAt], "first");
       if (earliest !== null && (row || earliest !== prompt)) {
         row = this.db.query<Answer, [string, number, string]>(`
           SELECT sequence, content_json, metadata_json FROM messages WHERE conversation_id=? AND sequence>? AND role='assistant'
