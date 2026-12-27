@@ -1,5 +1,5 @@
 import { inlineImagesActive, inlineImageCellSize } from "./inlineimages";
-import { getViewStart } from "./chatscroll";
+import { getViewStart } from "./viewportscroll";
 import { conversationScrollRestoreMissingTurns } from "./conversationscroll/position";
 import type { DisplayEntry, HistoryViewport } from "./protocol";
 import type { AIMessage, Block, Message } from "./messages";

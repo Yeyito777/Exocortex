@@ -7,6 +7,8 @@
  * offsets differently.
  */
 
+import type { RenderState } from "./state";
+
 export interface CursorViewport {
   totalLines: number;
   viewportHeight: number;
@@ -20,6 +22,29 @@ export function maxViewStartFor(totalLines: number, viewportHeight: number): num
 
 export function clampViewStart(totalLines: number, viewportHeight: number, viewStart: number): number {
   return Math.max(0, Math.min(viewStart, maxViewStartFor(totalLines, viewportHeight)));
+}
+
+/**
+ * First historyLines index visible in the message area.
+ *
+ * scrollOffset === 0 means "pinned to bottom" (auto-scroll), so we
+ * snap to the tail of the buffer. Any positive offset scrolls up.
+ * Always clamped to ≥ 0 so callers never get a negative index.
+ */
+export function getViewStartFor(totalLines: number, messageAreaHeight: number, scrollOffset: number): number {
+  if (scrollOffset === 0) return Math.max(0, totalLines - messageAreaHeight);
+  return Math.max(0, totalLines - messageAreaHeight - scrollOffset);
+}
+
+/** Convert a desired viewport start row back into a scrollOffset. */
+export function getScrollOffsetForViewStart(totalLines: number, messageAreaHeight: number, viewStart: number): number {
+  const maxViewStart = Math.max(0, totalLines - messageAreaHeight);
+  const clampedViewStart = Math.max(0, Math.min(viewStart, maxViewStart));
+  return Math.max(0, totalLines - messageAreaHeight - clampedViewStart);
+}
+
+export function getViewStart(state: RenderState): number {
+  return getViewStartFor(state.layout.totalLines, state.layout.messageAreaHeight, state.scrollOffset);
 }
 
 /**

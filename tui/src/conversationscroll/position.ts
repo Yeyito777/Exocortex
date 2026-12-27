@@ -1,4 +1,4 @@
-import { getViewStartFor } from "../chatscroll";
+import { getViewStartFor } from "../viewportscroll";
 import type { RenderLineAnchor } from "../conversation";
 import { isActiveConversationLoading, type RenderState } from "../state";
 import type { ConversationScrollAnchor } from "./types";

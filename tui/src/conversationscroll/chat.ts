@@ -1,5 +1,5 @@
 import type { MessageBound, RenderLineAnchor } from "../conversation";
-import { getScrollOffsetForViewStart } from "../chatscroll";
+import { getScrollOffsetForViewStart } from "../viewportscroll";
 import { chatViewActive, type RenderState } from "../state";
 import { scrollOffsetForPercentage, viewStartForScrollAnchor } from "./position";
 import { updateStreamingResponseAutoscroll } from "./response";

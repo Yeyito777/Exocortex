@@ -7,9 +7,17 @@
  * that every motion depends on.
  */
 
-import type { HistoryCursor } from "./historycursor";
 import { isWordChar, isSpace } from "./chars";
 import { graphemeStartAtOrAfter, nextGraphemeEnd, previousGraphemeStart } from "./graphemes";
+
+export interface HistoryCursor {
+  row: number;
+  col: number;
+}
+
+export function createHistoryCursor(): HistoryCursor {
+  return { row: 0, col: 0 };
+}
 
 // ── ANSI stripping ─────────────────────────────────────────────────
 

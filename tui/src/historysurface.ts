@@ -5,7 +5,7 @@ import type { MessageBound, RenderLineAnchor } from "./conversation";
 import type { HistoryCursor } from "./historycursor";
 import type { RenderState } from "./state";
 import type { WrapCopyLine } from "./textwrap";
-import { getViewStartFor } from "./chatscroll";
+import { getViewStartFor } from "./viewportscroll";
 
 export interface HistorySurface {
   kind: "chat" | "btw";

@@ -149,3 +149,22 @@ test("displaying a daemon source path does not make the TUI a reader of the daem
     expect(result.typecheck).toContain("daemon");
   }
 });
+
+test("initial state and viewport coordinates need no chat reflow code", () => {
+  const modules = ["tui/src/state.ts", "tui/src/historycursor.ts", "tui/src/historymotions.ts", "tui/src/historypagination.ts",
+    "tui/src/historysurface.ts", "tui/src/conversationscroll/chat.ts", "tui/src/conversationscroll/position.ts",
+    "tui/src/chatscroll.ts", "tui/src/viewportscroll.ts", "tui/src/sidebar.ts", "tui/src/vim/index.ts"];
+  const files: Record<string, string> = {};
+  for (const file of modules) files[file] = readFileSync(join(import.meta.dir, "../..", file), "utf8");
+  const light = ["state", "historypagination", "historysurface", "conversationscroll/chat", "conversationscroll/position"];
+  files["tui/src/coordinates.test.ts"] = light.map(name => `import "./${name}";`).join("\n");
+  files["tui/src/layout.test.ts"] = 'import "./chatscroll"; import "./historycursor";';
+  const tree: Tree = { files: Object.keys(files), read: file => files[file] ?? "" };
+  for (const path of ["chatscroll", "historycursor", "sidebar", "vim/index"]) {
+    const result = select([{ status: "M", path: `tui/src/${path}.ts` }], tree);
+    expect(result.suites.tui).not.toContain("src/coordinates.test.ts");
+    if (path === "chatscroll" || path === "historycursor") expect(result.suites.tui).toContain("src/layout.test.ts");
+  }
+  const moved = select([{ status: "M", path: "tui/src/viewportscroll.ts" }], tree);
+  expect(moved.suites.tui).toEqual(["src/coordinates.test.ts", "src/layout.test.ts"]);
+});

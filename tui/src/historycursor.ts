@@ -14,9 +14,9 @@ import type { RenderState } from "./state";
 import { completeHistoryForNavigation } from "./historylayout";
 import { notificationLabel } from "./turncollapse";
 import type { Message } from "./messages";
-import { getScrollOffsetForViewStart } from "./chatscroll";
 import { hasOlderHistoryCursor } from "./historypagination";
 import {
+  getScrollOffsetForViewStart,
   ensureCursorRowVisibleInViewport,
   scrollLineWithStickyCursorInViewport,
   scrollPageWithCursorInViewport,
@@ -32,7 +32,7 @@ import { findFinalAssistantTextRows } from "./historymessage";
 import { activeHistorySurface, historySurfaceViewStart, type HistorySurface } from "./historysurface";
 import { imageHitAt } from "./inlineimages";
 import {
-  stripAnsi, contentBounds, clampCol, clampCursor,
+  type HistoryCursor, stripAnsi, contentBounds, clampCol, clampCursor,
   logicalLineRange,
   charLeft, charRight, lineUp, lineDown, lineStart, lineEnd,
   bufferStart, bufferEnd,
@@ -43,7 +43,7 @@ import {
 
 // Re-export everything from historymotions so existing consumers don't break
 export {
-  stripAnsi, contentBounds, clampCol, clampCursor,
+  type HistoryCursor, createHistoryCursor, stripAnsi, contentBounds, clampCol, clampCursor,
   logicalLineRange,
   charLeft, charRight, lineUp, lineDown, lineStart, lineEnd,
   bufferStart, bufferEnd,
@@ -53,15 +53,6 @@ export {
 } from "./historymotions";
 
 // ── State ──────────────────────────────────────────────────────────
-
-export interface HistoryCursor {
-  row: number;
-  col: number;
-}
-
-export function createHistoryCursor(): HistoryCursor {
-  return { row: 0, col: 0 };
-}
 
 type RenderedMessageBound = RenderState["historyMessageBounds"][number];
 
