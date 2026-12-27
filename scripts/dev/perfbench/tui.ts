@@ -5,6 +5,7 @@ import { loadavg } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { TerminalScreen } from "../../../tui/src/testhelpers/terminalscreen";
+import { showsBenchmarkChat as shows } from "../../../tui/src/testhelpers/benchmarkchat";
 
 const repo = process.env.BENCH_REPO!;
 const only = (process.env.BENCH_ONLY ?? "").split(",").filter(Boolean);
@@ -176,11 +177,6 @@ const click = (tui: Tui, name: string) => {
   const row = tui.rows().findIndex(line => line.slice(0, 40).includes(name));
   if (row < 0) throw new Error(`${name} is not in the sidebar`);
   return tui.write(`\x1b[<0;12;${row + 1}M\x1b[<0;12;${row + 1}m`);
-};
-/** The chat with this title is open with its messages drawn. */
-const shows = (name: string) => (screen: TerminalScreen) => {
-  const rows = screen.plainRows();
-  return rows[0]!.slice(33).includes(name) && !rows.some(row => row.includes("Loading conversation"));
 };
 const saveState = (convId: string | null) => {
   mkdirSync(storageDir(), { recursive: true });

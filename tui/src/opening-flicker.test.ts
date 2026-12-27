@@ -18,6 +18,8 @@ import {
 import type { ConversationSummary, DisplayEntry, Event } from "./protocol";
 import { render } from "./render";
 import { createInitialState, type RenderState } from "./state";
+import { showsBenchmarkChat } from "./testhelpers/benchmarkchat";
+import { TerminalScreen } from "./testhelpers/terminalscreen";
 
 const daemon: DaemonActions = {
   subscribe() {},
@@ -80,12 +82,12 @@ class RemoteOpen {
   private now = START;
   private backfillReqId: string | null = null;
 
-  constructor(withTasks: boolean) {
+  constructor(withTasks: boolean, private readonly screen?: TerminalScreen) {
     setSystemTime(new Date(this.now));
     const state = this.state;
     state.rows = 50;
     state.cols = 140;
-    state.sidebar.open = false;
+    state.sidebar.open = !!screen;
     state.sidebar.conversations = [summary(CONV, withTasks, state), summary(OTHER, false, state)];
     // The previous conversation is on screen and has laid out the history area.
     handleEvent(this.loaded(OTHER, shortTurns(30, "other"), false), state, daemon);
@@ -118,7 +120,10 @@ class RemoteOpen {
 
   paint(): boolean {
     const write = process.stdout.write;
-    process.stdout.write = (() => true) as typeof process.stdout.write;
+    process.stdout.write = ((chunk: string) => {
+      this.screen?.feed(chunk);
+      return true;
+    }) as typeof process.stdout.write;
     let presented: boolean;
     try {
       presented = render(this.state);
@@ -174,6 +179,21 @@ function shortOpeningWindow(): DisplayEntry[] {
 }
 
 describe("remote conversation open frames", () => {
+  test("perfbench waits through the title and spinner frames for the remote chat", () => {
+    const screen = new TerminalScreen(50, 140);
+    const open = new RemoteOpen(true, screen);
+    const shown = showsBenchmarkChat(CONV);
+    expect(shown(screen)).toBe(false);
+    open.click();
+    expect(screen.plainRows()[0]).toContain(CONV);
+    expect(shown(screen)).toBe(false);
+    open.advance(80);
+    open.paint();
+    expect(shown(screen)).toBe(false);
+    open.receiveOpeningWindow(shortTurns(1, "Loading conversation"), false);
+    expect(shown(screen)).toBe(true);
+  });
+
   test("a cold Chat switch immediately replaces the old transcript with a single animated loading row", () => {
     const open = new RemoteOpen(false);
     const { state } = open;
