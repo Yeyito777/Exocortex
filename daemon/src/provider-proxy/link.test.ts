@@ -345,6 +345,31 @@ describe("provider proxy link + remote endpoint", () => {
     expect(rest.join("")).toBe("twothree");
   });
 
+  test.each([false, true])("cancelling a quiet response releases its account even while waiting for drain = %s", async blocked => {
+    const held = sseBody(["partial"], true);
+    const drain = { needs: blocked, waiters: [] as Array<() => void> };
+    let released = 0;
+    const ssh = fakeSsh({ drain, deps: {
+      auth: stubAuth(),
+      fetch: (async () => new Response(held.body)) as unknown as typeof fetch,
+      claudeRouter: { lease: async () => ({
+        account: "fixture", apiCredit: null, moved: null, meter: null,
+        observe: () => false, authFailed() {}, release: () => { released++; },
+      }) },
+    } });
+    const link = makeLink(ssh.spawn, ["anthropic"]);
+    await link.waitReady(2_000);
+    const response = await link.openHttp({ provider: "anthropic", method: "POST", target: "/v1/messages", headers: {} });
+    const reader = response.body.getReader();
+    await reader.read();
+    expect(drain.waiters).toHaveLength(blocked ? 1 : 0);
+    await reader.cancel();
+    await link.status("anthropic"); // processed after the cancellation
+    expect(released).toBe(1);
+    expect(held.cancelled()).toBe(true);
+    expect(link.activeStreams).toBe(0);
+  });
+
   test("a lost link fails streams in flight at once, then reconnects", async () => {
     const held = sseBody(["partial"], true);
     const ssh = fakeSsh({ deps: { auth: stubAuth(), fetch: (async () => new Response(held.body)) as unknown as typeof fetch } });

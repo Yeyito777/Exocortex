@@ -49,8 +49,8 @@ export interface ProviderProxyEndpointTransport {
   send(event: ProviderProxyLinkEvent | ErrorEvent): void;
   /** True while the connection's write buffer is over its high-water mark. */
   needsDrain(): boolean;
-  /** Resolves once the buffer drains or the connection closes. */
-  waitDrain(): Promise<void>;
+  /** Resolves on drain, connection close, or cancellation of this stream. */
+  waitDrain(signal: AbortSignal): Promise<void>;
 }
 
 export interface ProviderProxyEndpointDeps {
@@ -401,17 +401,23 @@ export class ProviderProxyEndpoint {
         const reader = response.body.getReader();
         // What an API-credit key spends, from the response's usage.
         const tap = lease?.meter && response.status < 400 ? new ApiCreditStreamTap(lease.meter, response.headers.get("content-type")) : null;
+        // A response stream can be waiting for its next chunk even after
+        // fetch has settled. Release that read and the account on cancel.
+        const cancelReader = () => { void reader.cancel().catch(() => {}); };
+        if (abort.signal.aborted) cancelReader();
+        else abort.signal.addEventListener("abort", cancelReader, { once: true });
         try {
-          while (true) {
+          while (!abort.signal.aborted) {
             const { done, value } = await reader.read();
-            if (done || this.closed) break;
+            if (done || this.closed || abort.signal.aborted) break;
             if (value && value.byteLength > 0) {
               tap?.push(value);
               this.transport.send({ type: "provider_proxy_data", streamId, data: Buffer.from(value).toString("base64") });
-              if (this.transport.needsDrain()) await this.transport.waitDrain();
+              if (this.transport.needsDrain()) await this.transport.waitDrain(abort.signal);
             }
           }
         } finally {
+          abort.signal.removeEventListener("abort", cancelReader);
           tap?.end();
           reader.releaseLock();
         }
@@ -477,7 +483,7 @@ export class ProviderProxyEndpoint {
         const message = await socket.nextMessage(WEBSOCKET_IDLE_MS, abort.signal);
         if (message.type === "text") {
           this.transport.send({ type: "provider_proxy_data", streamId, text: message.text });
-          if (this.transport.needsDrain()) await this.transport.waitDrain();
+          if (this.transport.needsDrain()) await this.transport.waitDrain(abort.signal);
         } else if (message.type === "close") {
           if (!this.closed) {
             this.transport.send({

@@ -62,7 +62,15 @@ export function fakeSsh(options: {
         stdout.write(`${JSON.stringify(sent)}\n`);
       },
       needsDrain: () => options.drain?.needs ?? false,
-      waitDrain: () => new Promise(resolve => { options.drain?.waiters.push(resolve); }),
+      waitDrain: signal => new Promise(resolve => {
+        if (signal.aborted) return resolve();
+        const done = () => {
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        options.drain?.waiters.push(done);
+        signal.addEventListener("abort", done, { once: true });
+      }),
     }, options.deps);
     let buffer = "";
     const decoder = new StringDecoder("utf8");

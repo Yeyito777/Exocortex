@@ -644,14 +644,17 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const endpoint = new ProviderProxyEndpoint({
       send: (event) => { server.sendTo(client, event); },
       needsDrain: () => client.socket.writableNeedDrain,
-      waitDrain: () => new Promise<void>(resolve => {
+      waitDrain: signal => new Promise<void>(resolve => {
+        if (signal.aborted || client.socket.destroyed) return resolve();
         const done = () => {
           client.socket.off("drain", done);
           client.socket.off("close", done);
+          signal.removeEventListener("abort", done);
           resolve();
         };
         client.socket.once("drain", done);
         client.socket.once("close", done);
+        signal.addEventListener("abort", done, { once: true });
       }),
     }, { accounts: remoteAccountsSource(), claudeRouter: proxiedClaudeRouter });
     providerProxyEndpoints.set(client, endpoint);
