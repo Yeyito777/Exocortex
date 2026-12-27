@@ -242,6 +242,106 @@ describe("Chrono scheduler", () => {
     expect(cancelChronoSchedule(once.schedule!.id, owner).error).toContain("not found");
   });
 
+  test.each(["strict", "legacy", "restart", "hard wake", "new recipient", "new schedule"])(
+    "a queued wake outlives a refused outbox update until withdrawal is safe (%s)", async mode => {
+      const { createHandler } = await import("./handler");
+      const owner = makeConversation("withdrawn"), other = makeConversation("peer");
+      for (const id of [owner, other]) setActiveJob(id, new AbortController(), Date.now());
+      const handle = createHandler({
+        sendTo() {}, broadcast() {}, sendToSubscribers() {}, sendToSubscribersExcept() {},
+        subscribe() {}, unsubscribe() {}, hasSubscribers: () => false,
+      } as never);
+      await startChronoService();
+      const path = chronoInternalsForTest.statePath();
+      const hard = mode === "hard wake";
+      const restarting = hard || mode === "restart";
+      const replacing = mode.startsWith("new ");
+      const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "Ran once.", isError: false });
+      const schedule = createChronoSchedule({
+        ownerConversationId: owner, afterSeconds: 60, repeat: { unit: "minute" },
+        ...(hard ? { command: "fake-probe", hardWake: { when: "always" as const } } : { message: "Reminder." }),
+      }).schedule!;
+      await chronoSaved();
+      const rename = fs.rename;
+      const gate = Promise.withResolvers<void>();
+      let refuse = true, blocked = false, attempted = false;
+      const write = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+        if (to === path && !JSON.parse(readFileSync(String(from), "utf8")).pending.length) {
+          attempted = true;
+          if (refuse) throw new Error("wake receipt refused");
+          blocked = true;
+          await gate.promise;
+        }
+        return rename(from, to);
+      });
+      const checking = Promise.withResolvers<boolean>();
+      const delivered = conversations.queueEntryDelivered;
+      const read = spyOn(conversations, "queueEntryDelivered").mockImplementation(delivered);
+      try {
+        await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
+        await waitUntil(() => getQueuedMessages(owner).length === 1 && attempted);
+        await expect(chronoSaved()).rejects.toThrow("wake receipt refused");
+        const [entry] = getQueuedMessages(owner);
+        const command = { type: "unqueue_message" as const, convId: owner, queueId: entry.id, reqId: "withdraw",
+          ...(mode === "legacy" ? {} : { requirePresent: true as const }) };
+        const cancel = () => handle({} as never, command);
+        await expect(cancel()).rejects.toThrow("Cannot confirm");
+        expect(getQueuedMessages(owner)).toEqual([entry]);
+        if (restarting) {
+          stopChronoService();
+          await expect(chronoSaved()).rejects.toThrow();
+          await expect(cancel()).rejects.toThrow("after startup");
+          conversations.loadQueuedMessagesFromDisk();
+          read.mockClear();
+          read.mockImplementationOnce(() => checking.promise);
+          await startChronoService();
+          await waitUntil(() => read.mock.calls.length > 0);
+        }
+        refuse = false;
+        const retry = cancel();
+        await waitUntil(() => blocked);
+        const note = await conversations.pushQueuedMessage(other, "Other note.", "next-turn");
+        await handle({} as never, { type: "unqueue_message", queueId: note.id, requirePresent: true });
+        expect(getQueuedMessages(owner)).toEqual([entry]);
+        if (replacing) {
+          expect(conversations.removeQueuedMessageById(entry.id)).toBe(true);
+          const target = mode === "new recipient" ? other : owner;
+          const newer = await conversations.pushQueuedMessage(target, "Replacement.", "next-turn", undefined, undefined,
+            undefined, entry.id, undefined, { kind: "chrono_wake", sourceId: target === owner ? "new" : schedule.id });
+          gate.resolve();
+          await expect(retry).rejects.toThrow("wake changed");
+          expect(getQueuedMessages(target)).toEqual([newer]);
+          return;
+        }
+        gate.resolve();
+        await retry;
+        checking.resolve(false);
+        await chronoSaved();
+        expect(getQueuedMessages(owner)).toEqual([]);
+        const state = JSON.parse(readFileSync(path, "utf8"));
+        expect(state.pending).toEqual([]);
+        expect(state.schedules).toMatchObject([{ id: schedule.id, nextAt: schedule.nextAt + 60_000 }]);
+        stopChronoService();
+        await chronoSaved();
+        conversations.loadQueuedMessagesFromDisk();
+        await startChronoService();
+        await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
+        expect(getQueuedMessages(owner)).toEqual([]);
+        expect(run).toHaveBeenCalledTimes(hard ? 1 : 0);
+      } finally {
+        refuse = false;
+        gate.resolve();
+        checking.resolve(false);
+        write.mockRestore();
+        read.mockRestore();
+        run.mockRestore();
+        clearActiveJob(owner);
+        clearActiveJob(other);
+        await handle.stop();
+      }
+    },
+  );
+
   test("reloads durable schedules across a service restart", async () => {
     const owner = makeConversation("restart");
     await startChronoService();

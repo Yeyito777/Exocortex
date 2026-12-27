@@ -21,6 +21,7 @@ import {
   type IntervalRecurrence,
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
+import type { QueuedMessage } from "./message-queue";
 import { archiveWindow, isArchivedMessage } from "./conversation-window";
 import { latestArchivedToolBlock } from "./persistence";
 import {
@@ -306,6 +307,7 @@ function load(): void {
   const path = statePath();
   flushDiskSync(path);
   unconfirmedCancellations.clear();
+  unconfirmedWakes.clear();
   schedules.clear();
   pending.clear();
   deferredSleeps.clear();
@@ -1353,6 +1355,7 @@ function cancelSchedule(
     activeCommandControllers.get(occurrence.id)?.abort("Chrono schedule cancelled");
   }
   persist();
+  for (const occurrence of occurrences) protectQueuedWake(occurrence);
   publishSchedule(schedule?.ownerConversationId ?? occurrences[0].ownerConversationId, id);
   armTimer();
   return { cancelled: { id, title: schedule?.title ?? occurrences[0].title } };
@@ -1391,6 +1394,62 @@ export function quiesceChronoCommandsForConversation(conversationId: string): nu
     stopped++;
   }
   return stopped;
+}
+
+type WakeReceipt = { queueId: string; convId: string; scheduleId: string; kind: "chrono_wake" | "chrono_hard_wake" };
+const unconfirmedWakes = new Map<string, WakeReceipt>();
+
+function wakeReceipt(occurrence: PendingOccurrence): WakeReceipt | undefined {
+  const target = occurrence.target;
+  if (target.kind === "conversation") {
+    return { queueId: occurrence.id, convId: target.conversationId, scheduleId: occurrence.scheduleId, kind: "chrono_wake" };
+  }
+  if (target.hardWake) {
+    return { queueId: `${occurrence.id}:hard-wake`, convId: target.hardWake.conversationId,
+      scheduleId: occurrence.scheduleId, kind: "chrono_hard_wake" };
+  }
+}
+
+function matchesWake(receipt: WakeReceipt, entry: QueuedMessage | undefined): boolean {
+  return entry?.id === receipt.queueId && entry.convId === receipt.convId
+    && entry.automation?.kind === receipt.kind && entry.automation.sourceId === receipt.scheduleId;
+}
+
+/** Until the outbox removal reaches disk, withdrawing the queue entry can
+ * erase the only evidence of delivery and let boot enqueue another copy. */
+function protectQueuedWake(occurrence: PendingOccurrence): void {
+  const receipt = wakeReceipt(occurrence);
+  if (!receipt || !matchesWake(receipt, convStore.getQueuedMessageById(receipt.queueId))) return;
+  unconfirmedWakes.set(receipt.queueId, receipt);
+  void chronoSaved().then(() => {
+    if (unconfirmedWakes.get(receipt.queueId) === receipt) unconfirmedWakes.delete(receipt.queueId);
+  }, () => { /* A withdrawal will retry the save. */ });
+}
+
+/** The queue entry is already durable. On startup its occurrence may
+ * still be waiting for a transcript lookup, or for the next retry tick. */
+export function queuedWakeBeforeWithdrawal(entry: QueuedMessage): Promise<void> | undefined {
+  const kind = entry.automation?.kind;
+  if (kind !== "chrono_wake" && kind !== "chrono_hard_wake") return;
+  if (!started) throw new Error("Chrono is not running yet. Retry removing this wake after startup.");
+  const occurrence = pending.get(kind === "chrono_wake" ? entry.id : entry.id.replace(/:hard-wake$/, ""));
+  if (occurrence) {
+    const receipt = wakeReceipt(occurrence);
+    if (receipt && matchesWake(receipt, entry)) {
+      pending.delete(occurrence.id);
+      persist();
+      protectQueuedWake(occurrence);
+      publishSchedule(occurrence.ownerConversationId, occurrence.scheduleId);
+      armTimer();
+    }
+  }
+  const receipt = unconfirmedWakes.get(entry.id);
+  if (!receipt || !matchesWake(receipt, entry)) return;
+  return chronoSaved({ retryFailed: true }).then(() => {
+    if (unconfirmedWakes.get(entry.id) === receipt) unconfirmedWakes.delete(entry.id);
+  }, error => {
+    throw new Error(`Cannot confirm this wake on disk. Check the queue and retry after storage recovers. ${String(error)}`);
+  });
 }
 
 /** Older versions could store an escalation before the command result that caused it. */
@@ -1479,6 +1538,7 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
           if (completed) {
             pending.delete(occurrence.id);
             persist();
+            protectQueuedWake(occurrence);
             return;
           }
         }
@@ -1528,8 +1588,10 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
       else log("info", `chrono: soft wake ${occurrence.scheduleId} completed`);
       if (occurrence.target.hardWake) await enqueueHardWake(occurrence, occurrence.target.hardWake, failed, output);
     }
+    if (pending.get(occurrence.id) !== occurrence) return;
     pending.delete(occurrence.id);
     persist();
+    protectQueuedWake(occurrence);
   } catch (err) {
     // Cancellation removes the outbox entry, even during an async delivery check.
     if (pending.get(occurrence.id) !== occurrence) return;
@@ -1782,6 +1844,7 @@ export const chronoInternalsForTest = {
   reset() {
     stopChronoService();
     unconfirmedCancellations.clear();
+    unconfirmedWakes.clear();
     schedules.clear();
     pending.clear();
     deferredSleeps.clear();

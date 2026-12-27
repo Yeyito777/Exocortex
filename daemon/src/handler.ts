@@ -110,7 +110,7 @@ import { deliveryEpoch, directSendStored, noteDirectSendStored, runDirectSendOnc
 import { acceptStreamStop, cancelDeferredTaskReplays, prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
-import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep } from "./chrono-service";
+import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep, queuedWakeBeforeWithdrawal } from "./chrono-service";
 import { sleptLong } from "./work-timer";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import { runChronoCommand } from "./chrono-commands";
@@ -4464,7 +4464,20 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // entry with identical text must not be removed if the first was taken.
         const id = cmd.queueId || (cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text)?.id : undefined);
         await queueEntryTaken(id);
-        const entry = id ? convStore.getQueuedMessageById(id) : undefined;
+        let entry = id ? convStore.getQueuedMessageById(id) : undefined;
+        if (entry) {
+          const receipt = queuedWakeBeforeWithdrawal(entry);
+          if (receipt) {
+            await receipt;
+            await queueEntryTaken(entry.id);
+            const current = convStore.getQueuedMessageById(entry.id);
+            if (current && (current.convId !== entry.convId || current.automation?.kind !== entry.automation?.kind
+                || current.automation?.sourceId !== entry.automation?.sourceId)) {
+              throw new Error("This queued wake changed. Review the queue before removing it.");
+            }
+            entry = current;
+          }
+        }
         let saving: Promise<unknown> | undefined;
         let changed = !!entry && !!cmd.requirePresent && queueChanged(entry, cmd);
         const remove = () => {
