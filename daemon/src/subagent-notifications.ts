@@ -142,6 +142,8 @@ let loaded = false;
 const uncertain = new Map<string, symbol>();
 /** A cancellation repeated after queue removal must still finish writing the notice file. */
 const withdrawing = new Set<string>();
+/** Pending strict removals are omitted only from the proposed file contents. */
+const pullingBack = new Set<string>();
 
 export function pendingSubagentNotificationsPath(): string {
   return join(dataDir(), "subagent-notifications.json");
@@ -199,6 +201,7 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
   notifications.clear();
   uncertain.clear();
   withdrawing.clear();
+  pullingBack.clear();
   loaded = true;
   if (!existsSync(path)) return [];
   try {
@@ -228,14 +231,14 @@ function ensureLoaded(): void {
 
 function save(): void {
   const path = pendingSubagentNotificationsPath();
-  if (notifications.size === 0) {
+  if (notifications.size === 0 || (pullingBack.size >= notifications.size && [...notifications.keys()].every(id => pullingBack.has(id)))) {
     removeFileSoon(path);
     return;
   }
   writeFileSoon(path, () => JSON.stringify({
     version: FILE_VERSION,
     updatedAt: Date.now(),
-    notifications: [...notifications.values()],
+    notifications: pullingBack.size ? [...notifications.values()].filter(record => !pullingBack.has(record.id)) : [...notifications.values()],
   } satisfies PendingSubagentNotificationsFile, null, 2) + "\n", {
     mode: 0o600,
     onError: err => log("error", `subagent notifications: could not save: ${err instanceof Error ? err.message : String(err)}`),
@@ -644,7 +647,7 @@ export function retargetSubagentNotifications(
   ensureLoaded();
   const moved: PendingSubagentNotification[] = [];
   for (const record of [...notifications.values()]) {
-    if (record.childConvId !== childConvId || record.parentConvId !== fromParentId || skipIds.has(record.id)) continue;
+    if (record.childConvId !== childConvId || record.parentConvId !== fromParentId || skipIds.has(record.id) || pullingBack.has(record.id)) continue;
     // A provider can receive a queued prompt before its receipt reaches the
     // transcript. Like a direct send in skipIds, leave delivery on that parent.
     if (record.state === "ready" && convStore.isSubagentNotificationInFlight(fromParentId, record.id)) continue;
@@ -677,8 +680,31 @@ export function acknowledgeSubagentNotification(notificationId: string): boolean
   return true;
 }
 
+/** A strict pullback keeps the queue row until both writes succeed. Keep the
+ * retry record available for rollback too. A concurrent parent abort can
+ * still cancel it, and an undo cannot deliver it before the write settles. */
+async function pullBackNotice(id: string): Promise<void> {
+  pullingBack.add(id);
+  try {
+    save();
+    await diskSettled(pendingSubagentNotificationsPath());
+    notifications.delete(id);
+  } finally {
+    pullingBack.delete(id);
+    if (notifications.has(id)) save();
+  }
+}
+
+export function pullingBackSubagentNotification(id: string): boolean {
+  return pullingBack.has(id);
+}
+
 /** Only an explicit withdrawal cancels the notice. Delete/undo can still restore a lost queue entry. */
 export function withdrawQueuedSubagentNotification(queueId: string, notificationId?: string): Promise<void> | undefined {
+  if (notificationId && convStore.getQueuedMessageById(queueId)?.subagentNotificationId === notificationId) {
+    ensureLoaded();
+    if (notifications.has(notificationId)) return pullBackNotice(notificationId);
+  }
   if (notificationId && acknowledgeSubagentNotification(notificationId)) withdrawing.add(queueId);
   else if (withdrawing.has(queueId)) save(); // Also retries a refused write.
   else return;
@@ -852,6 +878,7 @@ export function resetPendingSubagentNotificationsForTest(): void {
   notifications.clear();
   uncertain.clear();
   withdrawing.clear();
+  pullingBack.clear();
   loaded = true;
   removeFileSoon(pendingSubagentNotificationsPath());
   flushDiskSync();

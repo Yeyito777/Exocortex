@@ -987,6 +987,96 @@ describe("quiet subagent notices", () => {
     await handle.stop();
   });
 
+  test.each(["reparent", "undo", "edited"])("failed strict withdrawal keeps both copies available for %s", async mode => {
+    const { top, child, grandchild, runtime, server: s, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Restore me."));
+    const kept = runtime.begin({ convId: child }, grandchild, "other", 2, 0);
+    const [entry] = getQueuedMessages(top);
+    const cancel = () => handle({} as never, { type: "unqueue_message", queueId: entry.id, requirePresent: true });
+    const path = pendingSubagentNotificationsPath();
+    await diskSettled(path);
+    const tmp = `${path}.${process.pid}.tmp`;
+    mkdirSync(tmp);
+    try { await expect(cancel()).rejects.toThrow(); }
+    finally { rmSync(tmp, { recursive: true }); }
+    expect(getQueuedMessageById(entry.id)).toEqual(entry);
+    if (mode === "undo") {
+      await handle({} as never, { type: "delete_conversation", convId: top });
+      await handle({} as never, { type: "undo_delete" });
+      expect(noticesTo(top)).toHaveLength(1);
+    } else {
+      const manager = mkId("manager");
+      create(manager, "openai", "gpt-5.4", manager);
+      setActiveJob(manager, new AbortController(), Date.now());
+      if (mode === "edited") await handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Edited.", timing: "next-turn" });
+      const move = await getExocortexToolRuntime(s as never)!.execute({ reparent: { conversations: [child], parent: manager } }, top);
+      expect(move.isError).toBe(mode === "edited");
+      const notices = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId);
+      expect(notices).toMatchObject([{
+        convId: mode === "edited" ? top : manager, text: mode === "edited" ? "Edited." : entry.text,
+        subagentNotificationId: entry.subagentNotificationId,
+      }]);
+    }
+    expect(listPendingSubagentNotifications({ childConvId: grandchild })).toMatchObject([{ id: kept.id }]);
+  });
+
+  test.each(["abort", "reparent", "edit", "delete", "undo", "undo saved"])("a staged notice write respects a concurrent %s", async mode => {
+    const { top, child, grandchild, runtime, server: s, handle } = family();
+    const manager = mkId("manager");
+    create(manager, "openai", "gpt-5.4", manager);
+    for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+    runtime.complete(child, text("Pending."));
+    runtime.begin({ convId: child }, grandchild, "other", 2, 0);
+    const [entry] = getQueuedMessages(top);
+    const path = pendingSubagentNotificationsPath();
+    await diskSettled(path);
+    const disk = await import("./disk-queue");
+    const settle = disk.diskSettled;
+    const gate = Promise.withResolvers<void>();
+    const saved = mode === "undo saved";
+    let written = false;
+    const wait = spyOn(disk, "diskSettled").mockImplementationOnce(async key => {
+      try { await settle(key); }
+      finally { written = true; await gate.promise; }
+    });
+    const tmp = `${path}.${process.pid}.tmp`;
+    if (!saved) mkdirSync(tmp);
+    try {
+      const cancel = handle({} as never, { type: "unqueue_message", queueId: entry.id, requirePresent: true });
+      await until(() => written);
+      if (!saved) rmSync(tmp, { recursive: true });
+      const exo = getExocortexToolRuntime(s as never)!;
+      const editing = mode === "edit" ? handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Edited.", timing: "next-turn" }) : null;
+      if (mode === "delete" || mode.startsWith("undo")) await handle({} as never, { type: "delete_conversation", convId: top });
+      if (mode.startsWith("undo")) await handle({} as never, { type: "undo_delete" });
+      expect(noticesTo(top)).toEqual([]);
+      if (mode === "abort") expect((await exo.execute({ abort: top }, manager)).isError).not.toBe(true);
+      if (mode === "reparent") expect((await exo.execute({ reparent: { conversations: [child], parent: manager } }, top)).isError).not.toBe(true);
+      gate.resolve();
+      if (saved) await cancel;
+      else await expect(cancel).rejects.toThrow();
+      await editing;
+      if (mode === "delete" || mode.startsWith("undo")) {
+        if (mode === "delete") await handle({} as never, { type: "undo_delete" });
+        runtime.deliverReady();
+        expect(noticesTo(top)).toHaveLength(saved ? 0 : 1);
+        return;
+      }
+      await diskSettled(path);
+      reloadPendingSubagentNotifications();
+      await resolveUncertainNotifications();
+      runtime.deliverReady();
+      const entries = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId === entry.subagentNotificationId);
+      expect(entries).toMatchObject(mode === "abort" ? [] : [{ convId: top, text: mode === "edit" ? "Edited." : entry.text }]);
+      expect(listPendingSubagentNotifications({ childConvId: child })).toMatchObject(mode === "abort" ? [] : [{ parentConvId: top, id: entry.subagentNotificationId }]);
+    } finally {
+      gate.resolve();
+      wait.mockRestore();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("withdrawing a stale queue id leaves a notice requeued for the new parent alone", async () => {
     const { top, child, runtime, handle } = family();
     const manager = mkId("new-parent");

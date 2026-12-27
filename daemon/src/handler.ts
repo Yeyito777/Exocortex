@@ -90,6 +90,7 @@ import {
   runningSubagentNotificationId,
   followUpTrigger,
   mayHaveBeenDelivered,
+  pullingBackSubagentNotification,
   notificationDeliveryFailed,
   resolveUncertainNotifications,
   listPendingSubagentNotifications,
@@ -1130,7 +1131,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     for (const record of listPendingSubagentNotifications({ childConvId, state: "ready" })) {
       if (parents && !parents.has(record.parentConvId)) continue;
       if (deliveringNotificationIds.has(record.id)) continue;
-      if (mayHaveBeenDelivered(record.id)) {
+      if (mayHaveBeenDelivered(record.id) || pullingBackSubagentNotification(record.id)) {
         scheduleNotificationRetry();
         continue;
       }
