@@ -2,7 +2,8 @@ import { parseDurationMs } from "@exocortex/shared/duration";
 import type { CompletionItem } from "./commands/types";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import type { QueueWaitTarget, RenderState } from "./state";
-import { folderDescendantConversations, folderPath } from "./sidebar/folders";
+import { folderPath } from "./sidebar/folders";
+import { folderById } from "./sidebar/state";
 
 const FOLDER_ICON = "📁";
 
@@ -69,14 +70,33 @@ function conversationCandidates(state: RenderState, keep?: TargetFilter): QueueT
     });
 }
 
+/** Count the loaded chats once, then carry each folder's subtotal up its parent chain. */
+function folderConversationCounts({ sidebar }: RenderState): Map<string, number> {
+  const direct = new Map<string, number>();
+  for (const { folderId } of sidebar.conversations) {
+    if (folderId) direct.set(folderId, (direct.get(folderId) ?? 0) + 1);
+  }
+  const totals = new Map<string, number>();
+  for (const [start, count] of direct) {
+    const seen = new Set<string>();
+    for (let id: string | null | undefined = start; id && !seen.has(id); id = folderById(sidebar, id)?.parentId) {
+      seen.add(id);
+      totals.set(id, (totals.get(id) ?? 0) + count);
+    }
+  }
+  return totals;
+}
+
 function folderCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
+  let counts: Map<string, number> | undefined;
   return [...state.sidebar.folders]
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
     .flatMap((folder) => {
       const label = folderLabel(state, folder);
       const completionName = `${FOLDER_ICON} ${label}`;
       if (keep && !keep(label) && !keep(completionName) && !keep(folder.name.trim()) && !keep(folder.id.trim())) return [];
-      const childCount = folderDescendantConversations(state.sidebar, folder.id).length;
+      counts ??= folderConversationCounts(state);
+      const childCount = counts.get(folder.id) ?? 0;
       return {
         type: "folder" as const,
         id: folder.id,

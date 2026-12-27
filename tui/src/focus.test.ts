@@ -547,6 +547,24 @@ describe("autocomplete with vim Escape", () => {
     expect(state.inputBuffer).toBe("/queue Build the Thing");
   });
 
+  test("/queue counts nested folder matches without walking every chat per folder", () => {
+    const state = createInitialState();
+    state.sidebar.folders = Array.from({ length: 48 }, (_, i) => folder("f" + i, i, {
+      name: "Group " + i, parentId: i % 2 ? "f" + (i - 1) : null,
+    }));
+    let reads = 0;
+    state.sidebar.conversations = state.sidebar.folders.map((group, i) => ({
+      ...conversation("chat" + i, i),
+      get folderId() { reads++; return group.id; },
+    }));
+
+    typePromptText(state, "/queue ");
+    const matches = state.autocomplete!.matches;
+    expect(matches.find(item => item.name === "📁 Group 0")?.desc).toBe("2 conversations");
+    expect(matches.find(item => item.name === "📁 Group 0/Group 1")?.desc).toBe("1 conversation");
+    expect(reads).toBeLessThan(5 * state.sidebar.conversations.length);
+  });
+
   test("/queue target autocomplete can be picked with arrow keys", () => {
     const state = createInitialState();
     state.sidebar.conversations = [
