@@ -1,6 +1,6 @@
 import type { ImageAttachment, MessageQuote, UserMessage } from "./messages";
 import type { RenderState } from "./state";
-import { DraftFile, MAX_DRAFT_BYTES, type PromptDraftStore, type PromptDraftStoreOptions } from "./promptdrafts";
+import { DraftFile, MAX_DRAFT_BYTES, PROMPT_DRAFT_WRITE_DELAY_MS, type PromptDraftStore, type PromptDraftStoreOptions } from "./promptdrafts";
 
 /** A local copy to review. Never part of the daemon queue or its replay log.
  * A null destination belongs to a blank chat on the specified daemon. */
@@ -38,14 +38,17 @@ export function unconfirmedNotice(route: string, count: number): string {
     : `${count} messages to ${target} weren't confirmed. Kept.`;
 }
 
-/** Mutated only at an explicit route change or an explicit recall. */
+/** Unconfirmed messages left on a route and any recalled prompt still bound to one. */
 export class RouteDraftStore {
   private readonly disk: DraftFile;
+  private readonly writeDelayMs: number;
+  private pendingSave?: ReturnType<typeof setTimeout>;
   private readonly routes = new Map<string, Drafts>();
   private recall?: { saved: SavedDraft; writing: boolean; needsOriginal: boolean };
 
   constructor(dir: string, options: PromptDraftStoreOptions = {}) {
     this.disk = new DraftFile(dir, options);
+    this.writeDelayMs = options.writeDelayMs ?? PROMPT_DRAFT_WRITE_DELAY_MS;
     for (const { route, convId, text, images, replyTo } of this.disk.claim(readDrafts) ?? []) {
       this.forRoute(route).set({ role: "user", text, images,
         metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null }, convId);
@@ -73,12 +76,7 @@ export class RouteDraftStore {
       prompt.observe(state.inputBuffer, state.cursorPos);
       return;
     }
-    const { text, images, replyTo } = recall.saved;
-    // An ordinary prompt file cannot hold photos, replies or a huge paste.
-    // Leave an untouched one in its original chat on a crash or restart.
-    if (recall.needsOriginal && state.inputBuffer === text
-      && state.pendingImages.length === (images?.length ?? 0) && state.pendingImages.every((image, i) => image === images?.[i])
-      && (!recall.saved.convId || state.replyTarget?.quote === replyTo)) {
+    if (recall.needsOriginal && this.keepWithChat(recall.saved, state)) {
       prompt.observe("", 0);
       return;
     }
@@ -90,7 +88,28 @@ export class RouteDraftStore {
     });
   }
 
+  /** A plain prompt cannot hold attachments, a quote or a huge paste.
+   * While any of that remains, keep its current caption in the same chat.
+   * Clearing it or replacing the entire prompt ends the recall. */
+  private keepWithChat(saved: SavedDraft, state: Prompt): boolean {
+    const { text, images, replyTo } = saved;
+    const sameImages = state.pendingImages.length === (images?.length ?? 0)
+      && state.pendingImages.every((image, i) => image === images?.[i]);
+    const quote = saved.convId ? state.replyTarget?.quote : undefined;
+    if (state.inputBuffer === text && sameImages && (!saved.convId || quote === replyTo)) return true;
+    const keptPhoto = images?.some(image => state.pendingImages.includes(image));
+    const keptReply = replyTo && quote === replyTo;
+    if (!keptPhoto && !keptReply && Buffer.byteLength(state.inputBuffer) <= MAX_DRAFT_BYTES) return false;
+    saved.text = state.inputBuffer;
+    saved.images = state.pendingImages.length ? [...state.pendingImages] : undefined;
+    saved.replyTo = quote;
+    this.pendingSave ??= setTimeout(() => this.save(), this.writeDelayMs);
+    return true;
+  }
+
   save(): void {
+    if (this.pendingSave) clearTimeout(this.pendingSave);
+    this.pendingSave = undefined;
     const drafts: SavedDraft[] = this.recall ? [this.recall.saved] : [];
     for (const [route, entries] of this.routes) {
       for (const [{ text, images, metadata }, convId] of entries) {
@@ -101,6 +120,7 @@ export class RouteDraftStore {
   }
 
   flushSync(): void {
+    if (this.pendingSave) this.save();
     this.disk.file.flushSync();
   }
 }
