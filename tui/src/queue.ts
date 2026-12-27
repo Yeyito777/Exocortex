@@ -19,7 +19,7 @@ import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 
 import type { KeyEvent } from "./input";
 import { randomUUID } from "node:crypto";
-import type { ImageAttachment, MessageQuote, ProviderId } from "./messages";
+import type { ImageAttachment, MessageQuote, ProviderId, UserMessage } from "./messages";
 import { takeReplyTarget, waitingQuote } from "./chatreply";
 import type { RenderState, QueueTiming, QueueWaitTarget, QueuedMessage } from "./state";
 import type { QueuedCommandInvocation } from "./protocol";
@@ -196,9 +196,9 @@ export function enqueueQueuedCommand(
  * Settle a queue mutation the daemon rejected. A failed enqueue drops its
  * optimistic row (it would otherwise wait forever for a canonical copy); a
  * failed unqueue lifts the removal tombstone so the next snapshot shows the
- * entry again. Returns whether an optimistic row was removed.
+ * entry again. Keep rejected prompts for explicit recall in the same window.
  */
-export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined, reason = ""): boolean | "chat" {
+export function settleRejectedQueueRequest(state: RenderState, reqId: string | undefined, reason = ""): boolean | "chat" | "kept" {
   const unqueueId = unqueueIdFromRequestId(reqId);
   if (unqueueId) state.pendingQueueRemovalIds.delete(unqueueId);
   const queueId = queueIdFromRequestId(reqId);
@@ -206,33 +206,36 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   const rejected = state.queuedMessages.find(message => message.optimistic && message.id === queueId);
   if (!rejected) return false;
   state.queuedMessages = state.queuedMessages.filter(message => message !== rejected);
-  if (!rejected.fromChat) return true;
-  // Shown as delivered in the chat: its bubble stays where he sent it, marked, and the text returns to an empty prompt.
+  if (rejected.command || rejected.automation) return true;
   const { convId, text, images } = rejected;
   const at = rejected.createdAt ?? Date.now();
-  const failed = recordFailedSend(state, { convId, text, images, reason, at });
   const quote = rejected.replyQuote ?? (state.convId === convId ? waitingQuote(state, rejected) : null);
+  const draft: UserMessage = { role: "user", text, images,
+    metadata: quote ? { startedAt: at, endedAt: at, model: "", tokens: 0, replyTo: quote } : null };
+  const first = isNewConversationQueuedMessage(rejected);
+  if (!rejected.fromChat || first) {
+    // A reserved conversation never came into existence. Like a refused
+    // first send, its prompt belongs to the blank draft on this daemon.
+    state.keptDrafts.set(draft, first ? null : convId);
+    return "kept";
+  }
+  // The chat keeps the failed bubble where it was sent. Never overwrite
+  // fresh text, photos or a new reply target to return a refused prompt.
+  const failed = recordFailedSend(state, { convId, text, images, reason, at });
   if (state.convId !== convId) {
-    // As for a direct refusal, restore it only when its own chat reopens.
-    failed.restore = { role: "user", text, images,
-      metadata: quote ? { startedAt: at, endedAt: at, model: "", tokens: 0, replyTo: quote } : null };
-  } else if (!state.inputBuffer.trim() && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+    failed.restore = draft;
+  } else if (!state.inputBuffer && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
     replacePrompt(state, text);
     state.pendingImages = [...(images ?? [])];
     if (quote) state.replyTarget = { convId, quote };
+  } else {
+    state.keptDrafts.set(draft, convId);
   }
   return "chat";
 }
 
 export function removeQueuedMessageByReference(state: RenderState, message: QueuedMessage): boolean {
   const idx = state.queuedMessages.indexOf(message);
-  if (idx === -1) return false;
-  state.queuedMessages.splice(idx, 1);
-  return true;
-}
-
-export function removeNewConversationQueuedMessage(state: RenderState, convId: string): boolean {
-  const idx = state.queuedMessages.findIndex(qm => isNewConversationQueuedMessage(qm) && qm.convId === convId);
   if (idx === -1) return false;
   state.queuedMessages.splice(idx, 1);
   return true;

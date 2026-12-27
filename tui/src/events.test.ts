@@ -1,3 +1,4 @@
+import { openEditMessageModal, confirmEditMessage } from "./editmessage";
 import { describe, expect, setSystemTime, test } from "bun:test";
 import { imageIdForBytes } from "@exocortex/shared/image-sniff";
 import { browserOpenCommand, handleEvent, type DaemonActions } from "./events";
@@ -690,6 +691,50 @@ describe("daemon queue synchronization", () => {
 });
 
 describe("rejected queue and BTW requests", () => {
+  for (const mode of ["here", "away", "draft", "occupied chat"] as const) {
+    test(`refused queued prompts remain editable with their pictures and reply (${mode})`, () => {
+      const state = createInitialState();
+      const draft = mode === "draft";
+      const convId = draft ? "reserved" : "original";
+      const quote = { id: "asked", author: "agent" as const, excerpt: "which photo?", at: 5 };
+      const photo = { mediaType: "image/png" as const, base64: "Zg==", sizeBytes: 1 };
+      state.convId = mode === "here" || mode === "occupied chat" ? convId : "other";
+      const typing = { convId: state.convId, quote: { ...quote, id: "new" } };
+      state.replyTarget = typing;
+      state.inputBuffer = "later typing";
+      state.queuedMessages = [{
+        id: "lost", convId, optimistic: true, createdAt: 21, text: "the caption", timing: "message-end", images: [photo],
+        source: mode === "here" ? "daemon" : "global-idle", target: draft ? "new-conversation" : "conversation",
+        ...(mode === "occupied chat" ? { fromChat: true } : {}), ...(!draft ? { replyTo: quote.id, replyQuote: quote } : {}),
+      }];
+      const refused = { type: "error" as const, reqId: "queue_message:lost", convId, message: "queue full" };
+      handleEvent(refused, state, daemon);
+      handleEvent({ type: "queue_updated", messages: [], settledQueueIds: ["lost"] }, state, daemon);
+      handleEvent(refused, state, daemon);
+      expect(state.inputBuffer).toBe("later typing");
+      expect(state.replyTarget).toBe(typing);
+      expect(state.pendingImages).toHaveLength(0);
+      expect(state.queuedMessages).toHaveLength(0);
+      expect(state.keptDrafts.size).toBe(1);
+      if (mode !== "occupied chat") {
+        expect(state.messages.some(m => m.role === "system" && m.text.includes("Message not sent. Kept in this window."))).toBe(true);
+        expect(state.messages.some(m => m.role === "system" && m.text.includes("the caption"))).toBe(false);
+      }
+      state.inputBuffer = "";
+      state.replyTarget = null;
+      state.convId = "unrelated";
+      openEditMessageModal(state);
+      expect(state.editMessagePrompt).toBeNull();
+      state.convId = draft ? null : convId;
+      openEditMessageModal(state);
+      expect(confirmEditMessage(state)).toEqual({ action: "edit_waiting" });
+      expect(state.inputBuffer).toBe("the caption");
+      expect(state.pendingImages).toEqual([photo]);
+      expect(state).toMatchObject({ replyTarget: draft ? null : { convId, quote } });
+      expect(state.keptDrafts.size).toBe(0);
+    });
+  }
+
   test("a rejected enqueue drops its optimistic row instead of waiting forever", () => {
     const state = createInitialState();
     state.convId = "conv-1";
@@ -701,7 +746,7 @@ describe("rejected queue and BTW requests", () => {
     handleEvent({ type: "error", reqId: "queue_message:bad", convId: "conv-1", message: "Invalid queue timing" }, state, daemon);
 
     expect(state.queuedMessages.map(message => message.id)).toEqual(["good"]);
-    expect(state.messages.at(-1)).toMatchObject({ role: "system", text: "✗ Invalid queue timing" });
+    expect(state.messages.at(-1)).toMatchObject({ role: "system", text: "✗ Message not sent. Kept in this window. Invalid queue timing" });
   });
 
   test("a quiet error settles its history page without a row", () => {
@@ -727,7 +772,7 @@ describe("rejected queue and BTW requests", () => {
     handleEvent({ type: "error", reqId: "queue_message:bad", convId: "other", message: "boom" }, state, daemon);
 
     expect(state.queuedMessages).toEqual([]);
-    expect(state.messages.at(-1)).toMatchObject({ role: "system", text: "✗ Could not queue message: boom" });
+    expect(state.messages.at(-1)).toMatchObject({ role: "system", text: "✗ Message not sent. Kept in this window. boom" });
   });
 
   test("a rejected unqueue lifts its tombstone so the canonical entry shows again", () => {

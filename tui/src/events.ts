@@ -198,11 +198,12 @@ export function handleEvent(
       const first = event.convId ? state.sidebar.optimisticConversations.get(event.convId) : undefined;
       const rejectedCreation = !creating && event.convId !== undefined && removeOptimisticConversation(state.sidebar, event.convId);
       const kept = rejectedCreation && keepRefusedDraft(state, event.convId!, first);
-      const refusal = kept ? `Message not sent. Kept in this window. ${event.message}` : event.message;
       // Rejected queue/BTW mutations settle the optimistic UI they created.
       const rejectedQueueEntry = settleRejectedQueueRequest(state, event.reqId, event.message);
       // Sent from the chat view: its bubble says it was not delivered.
       if (rejectedQueueEntry === "chat") break;
+      const savedDraft = kept || rejectedQueueEntry === "kept";
+      const refusal = savedDraft ? `Message not sent. Kept in this window. ${event.message}` : event.message;
       failBtwRequest(state, event.reqId, event.message);
       // A rejected send never stays on screen looking sent.
       const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message, event.convId);
@@ -215,7 +216,7 @@ export function handleEvent(
       // Only show errors for the current conversation (or unscoped errors).
       if (event.convId && event.convId !== state.convId) {
         // Give the reason here without displaying a private message in a different chat.
-        if (rejectedCreation) pushSystemMessage(state, kept ? `✗ ${refusal}` : `✗ Could not create conversation: ${event.message}`, theme.error);
+        if (savedDraft || rejectedCreation) pushSystemMessage(state, savedDraft ? `✗ ${refusal}` : `✗ Could not create conversation: ${event.message}`, theme.error);
         else if (rejectedQueueEntry) pushSystemMessage(state, `✗ Could not queue message: ${event.message}`, theme.error);
         break;
       }

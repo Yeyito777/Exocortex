@@ -73,6 +73,7 @@ import { createMessageMetadata, createPendingAI, type ImageAttachment, type Mess
 import { takeReplyTarget } from "./chatreply";
 import { bindWaitingDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
 import { handleEvent } from "./events";
+import { queueIdFromRequestId } from "./request-ids";
 import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { beginConversationLoad, beginOptimisticConversation, discardSupersededConversationLoad } from "./events/conversations";
@@ -88,7 +89,6 @@ import {
   enqueueGlobalIdleMessage,
   noteImmediateQueuedDeliveries,
   openQueuePrompt,
-  removeNewConversationQueuedMessage,
   removeQueuedMessageByReference,
 } from "./queue";
 import { flushOfflineSends, holdOfflineSend, noteOwnerSend, noteResentDirectSends, restoreRefusedPrompt, returnUnconfirmedSendsToPrompt, trackDirectSend } from "./sendecho";
@@ -912,10 +912,14 @@ function onDaemonEvent(event: Event): void {
   if (event.type === "conversation_created" && event.convId === pendingNewConversationConvId) {
     if (state.pendingQueuedDraftConvId === event.convId) state.pendingQueuedDraftConvId = null;
     pendingNewConversationConvId = null;
-  } else if (event.type === "error" && event.convId === pendingNewConversationConvId) {
-    removeNewConversationQueuedMessage(state, event.convId);
-    if (state.pendingQueuedDraftConvId === event.convId) state.pendingQueuedDraftConvId = null;
-    pendingNewConversationConvId = null;
+  } else if (event.type === "error" && pendingNewConversationConvId) {
+    // Leave the entry itself for handleEvent to recover. A different
+    // request for this reserved chat cannot settle its first prompt.
+    const id = queueIdFromRequestId(event.reqId);
+    if (id && state.queuedMessages.some(row => row.id === id && row.convId === pendingNewConversationConvId)) {
+      if (state.pendingQueuedDraftConvId === pendingNewConversationConvId) state.pendingQueuedDraftConvId = null;
+      pendingNewConversationConvId = null;
+    }
   }
 
   if (ignoreStoppedStream(state, event)) return;

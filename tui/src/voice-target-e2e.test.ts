@@ -96,6 +96,26 @@ test("a voice draft completed after Ctrl-P does not take over the new blank draf
   expect(commands.filter(c => c.type === "subscribe" && c.convId === convId)).toEqual([]);
 }, 15_000);
 
+test("a refused first queued prompt can be recalled without sending or creating a chat", async () => {
+  if (process.platform === "win32") return;
+  const { type, rows, commands, broadcast, prompt } = await recording();
+  type("first draft /queue 5m\r");
+  const queued = await waitFor(() => commands.find(c => c.type === "queue_message"));
+  expect(queued.target).toBe("new-conversation");
+  broadcast({ type: "error", reqId: queued.reqId, convId: queued.convId, message: "unknown folder" });
+  broadcast({ type: "queue_updated", messages: [], settledQueueIds: [queued.queueId!] });
+  await waitFor(() => rows().includes("unknown folder"));
+  expect(rows()).toContain("Message not sent. Kept in this window.");
+  expect(prompt()).not.toContain("first draft");
+  type("\x17");
+  await waitFor(() => rows().includes("Edit message:"));
+  type("\r");
+  await waitFor(() => !rows().includes("Edit message:"));
+  expect(prompt()).toContain("first draft");
+  expect(commands.filter(isUserMessageDispatchCommand)).toEqual([queued]);
+  expect(commands.some(c => c.type === "unqueue_message" || c.type === "unwind_conversation")).toBe(false);
+}, 15_000);
+
 test("a typed queued reply carries its quote too", async () => {
   if (process.platform === "win32") return;
   const { type, rows, commands, open, broadcast } = await recording();

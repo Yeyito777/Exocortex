@@ -1601,13 +1601,13 @@ describe("sending while a turn runs", () => {
     expect(state.scrollOffset).toBe(0);
   });
 
-  test("outside the chat a refusal settles as before: the row goes and the caller says so", () => {
+  test("outside the chat a refusal keeps the prompt for recall without a failed bubble", () => {
     const state = running();
     handleFocusedKey({ type: "ctrl-o" }, state);
     openQueuePrompt(state, "later");
     const result = confirmQueueMessage(state);
     if (result.action !== "queue") throw new Error("not queued");
-    expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "nope")).toBe(true);
+    expect(settleRejectedQueueRequest(state, queueRequestId(result.queueId), "nope")).toBe("kept");
     expect(state.failedSends).toEqual([]);
   });
 });
