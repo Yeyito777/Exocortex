@@ -7,7 +7,7 @@ import { getModelInfo, isStreaming, pushSystemMessage } from "./state";
 import { availableProviders, effortItems, providerAllowsCustomModels, providerModels, providerSupportsFastMode, supportedEfforts } from "./commands/shared";
 import type { CompletionItem } from "./commands";
 import type { QueueWaitTarget } from "./state";
-import { matchQueueTargetAfterCommand, queueTargetCompletionItems } from "./queuetargets";
+import { queueTargetMatcher, queueTargetCompletionItems } from "./queuetargets";
 import { SPEED_COMMAND_ARGS, speedModeForArgument } from "./commands/speed";
 import { applyModelSelectionWithNotice, modelCommandArgs } from "./commands/model";
 
@@ -130,6 +130,7 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
   // preferences or mutate RenderState until every modifier has been validated.
   const simulated = { ...state };
   const words = wordsIn(text);
+  let matchTarget: ReturnType<typeof queueTargetMatcher> | undefined;
   const spans: Array<{ start: number; end: number }> = [];
   const actions: InlineAction[] = [];
   const efforts: EffortLevel[] = [];
@@ -202,7 +203,7 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
 
     if (command.word === "/queue") {
       const bound = typeof prompt === "string" ? undefined : prompt.queueTargets?.get(command.end);
-      const target = bound === undefined ? matchQueueTargetAfterCommand(state, text, command.end) : bound;
+      const target = bound === undefined ? (matchTarget ??= queueTargetMatcher(state, text))(command.end) : bound;
       queue = target?.target ?? { type: "global" };
       const spanEnd = target?.end ?? command.end;
       spans.push({ start: command.start, end: spanEnd });

@@ -117,51 +117,65 @@ function isBoundary(text: string, index: number): boolean {
   return index >= text.length || /\s/.test(text[index]);
 }
 
-/** Resolve a typed target on every prompt paint. Keep the popup's tie order
- * without sorting matches, looking up their locations or counting children. */
-function bestQueueTargetPrefixMatch(state: RenderState, text: string): { target: QueueWaitTarget; length: number } | null {
-  const lower = text.toLowerCase();
-  // Compare boundaries and rank lengths in the same string. Lowercasing
-  // İ, for example, produces two code points and shifts every later index.
-  const ascii = !/[^\x00-\x7F]/.test(lower);
-  const matchLength = (form: string) => {
-    if (!form || form.length > lower.length || (ascii && !isBoundary(lower, form.length))) return 0;
-    const folded = form.toLowerCase();
-    return lower.startsWith(folded) && isBoundary(lower, folded.length) ? folded.length : 0;
-  };
-  let length = 0;
-  let conversation: ConversationSummary | undefined;
+type Summary = ConversationSummary | FolderSummary;
+type PrefixMatch = { item: Summary; length: number };
+
+function forEachForm(state: RenderState, visit: (form: string, item: Summary) => void): void {
   for (const conv of state.sidebar.conversations) {
-    const size = Math.max(matchLength(conversationTitle(conv)), matchLength(conv.id.trim()));
-    if (size && (size > length || (size === length && conversation && newestConversationFirst(conv, conversation) < 0))) {
-      conversation = conv;
-      length = size;
-    }
+    visit(conversationTitle(conv), conv);
+    visit(conv.id.trim(), conv);
   }
-  let folder: FolderSummary | undefined;
   for (const item of state.sidebar.folders) {
     const label = folderLabel(state, item);
-    for (const form of uniqueStrings([`${FOLDER_ICON} ${label}`, label, item.name, item.id])) {
-      const size = matchLength(form);
-      if (size > length || (size === length && folder && compareFolders(item, folder) < 0)) {
-        folder = item;
-        length = size;
+    for (const form of uniqueStrings([`${FOLDER_ICON} ${label}`, label, item.name, item.id])) visit(form, item);
+  }
+}
+
+/** Equal names follow popup order: conversations first, newest first. */
+function preferred(item: Summary, previous: Summary): boolean {
+  if ("name" in item) return "name" in previous && compareFolders(item, previous) < 0;
+  return "name" in previous || newestConversationFirst(item, previous) < 0;
+}
+
+/** A single target costs less to find by scanning than by indexing every name. */
+function bestQueueTargetPrefixMatch(state: RenderState, lower: string): PrefixMatch | null {
+  const ascii = !/[^\x00-\x7F]/.test(lower);
+  let best: PrefixMatch | null = null;
+  forEachForm(state, (form, item) => {
+    if (!form || form.length > lower.length || (ascii && !isBoundary(lower, form.length))) return;
+    const folded = form.toLowerCase();
+    const length = folded.length;
+    if (best && length < best.length) return;
+    if (lower.startsWith(folded) && isBoundary(lower, length)
+      && (!best || length > best.length || preferred(item, best.item))) best = { item, length };
+  });
+  return best;
+}
+
+/** A paste can include many /queue commands. Index names once per scan,
+ * never across edits or sidebar updates that can change the winning chat. */
+function indexQueueTargets(state: RenderState) {
+  const names = new Map<string, Summary>();
+  const lengths = new Set<number>();
+  forEachForm(state, (form, item) => {
+    if (!form) return;
+    const key = form.toLowerCase();
+    const previous = names.get(key);
+    if (!previous || preferred(item, previous)) names.set(key, item);
+    lengths.add(key.length);
+  });
+  const longestFirst = [...lengths].sort((a, b) => b - a);
+  return {
+    maxLength: longestFirst[0] ?? 0,
+    match(lower: string): PrefixMatch | null {
+      for (const length of longestFirst) {
+        if (length > lower.length || !isBoundary(lower, length)) continue;
+        const item = names.get(lower.slice(0, length));
+        if (item) return { item, length };
       }
-    }
-  }
-  // Convert only the winning boundary back to the typed UTF-16 offset.
-  if (length && lower.length !== text.length) {
-    let remaining = length;
-    length = 0;
-    for (const char of text) {
-      length += char.length;
-      remaining -= char.toLowerCase().length;
-      if (remaining === 0) break;
-    }
-  }
-  if (folder) return { target: { type: "folder", folderId: folder.id, label: folderLabel(state, folder) }, length };
-  if (conversation) return { target: { type: "conversation", convId: conversation.id, label: conversationTitle(conversation) }, length };
-  return null;
+      return null;
+    },
+  };
 }
 
 export interface QueueTargetAtMatch {
@@ -191,17 +205,51 @@ function matchQueueDelay(text: string, argStart: number): QueueTargetAtMatch | n
   return { target: { type: "delay", delayMs, label: words.join(" ") }, end };
 }
 
+/** Resolve all the /queue commands within one prompt. */
+export function queueTargetMatcher(state: RenderState, text: string) {
+  let index: ReturnType<typeof indexQueueTargets> | null | undefined;
+  return (commandEnd: number): QueueTargetAtMatch | null => {
+    let argStart = commandEnd;
+    if (argStart >= text.length || !/\s/.test(text[argStart])) return null;
+    while (argStart < text.length && /\s/.test(text[argStart])) argStart++;
+    if (argStart >= text.length) return null;
+
+    // A duration wins over a conversation whose title happens to look like one.
+    const delay = matchQueueDelay(text, argStart);
+    if (delay) return delay;
+    if (!state.sidebar.conversations.length && !state.sidebar.folders.length) return null;
+    if (index === undefined) {
+      // One or two scans are cheaper than building a full name index.
+      const next = text.indexOf("/queue", commandEnd);
+      index = next >= 0 && text.includes("/queue", next + 6) ? indexQueueTargets(state) : null;
+    }
+
+    // In the indexed case keep just enough input for the longest name and
+    // its word boundary, even if another whole transcript follows it.
+    const prefix = text.slice(argStart, index ? argStart + index.maxLength + 1 : undefined);
+    const lower = prefix.toLowerCase();
+    const match = index ? index.match(lower) : bestQueueTargetPrefixMatch(state, lower);
+    if (!match) return null;
+    const { item } = match;
+    // Convert only the winning boundary back to the typed UTF-16 offset.
+    // Lowercasing İ, for example, shifts every later index.
+    let end = argStart + match.length;
+    if (lower.length !== prefix.length) {
+      let remaining = match.length;
+      end = argStart;
+      for (const char of prefix) {
+        end += char.length;
+        remaining -= char.toLowerCase().length;
+        if (remaining === 0) break;
+      }
+    }
+    const target: QueueWaitTarget = "name" in item
+      ? { type: "folder", folderId: item.id, label: folderLabel(state, item) }
+      : { type: "conversation", convId: item.id, label: conversationTitle(item) };
+    return { target, end };
+  };
+}
+
 export function matchQueueTargetAfterCommand(state: RenderState, text: string, commandEnd: number): QueueTargetAtMatch | null {
-  let argStart = commandEnd;
-  if (argStart >= text.length || !/\s/.test(text[argStart])) return null;
-  while (argStart < text.length && /\s/.test(text[argStart])) argStart++;
-  if (argStart >= text.length) return null;
-
-  // A duration wins over a conversation whose title happens to look like one.
-  const delay = matchQueueDelay(text, argStart);
-  if (delay) return delay;
-
-  const match = bestQueueTargetPrefixMatch(state, text.slice(argStart));
-  if (!match) return null;
-  return { target: match.target, end: argStart + match.length };
+  return queueTargetMatcher(state, text)(commandEnd);
 }

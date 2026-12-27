@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { ConversationSummary, FolderSummary, ProviderInfo } from "./messages";
 import { clearPreferredProvider } from "./preferences";
 import { highlightPromptInput } from "./prompthighlight";
+import { previewInlineCommands } from "./inlineeffort";
 import { matchQueueTargetAfterCommand } from "./queuetargets";
 import { createInitialState } from "./state";
 import { theme } from "./theme";
@@ -222,6 +223,29 @@ describe("prompt highlighting", () => {
     });
     expect(resolve("📁 Build reply")?.target).toEqual({ type: "folder", folderId: "folder", label: "Build" });
     expect(folderReads).toBe(0);
+  });
+
+  test("a prompt with many /queue targets reads unrelated titles once per scan", () => {
+    const state = createInitialState();
+    let reads = 0;
+    state.sidebar.conversations = [
+      { ...conversation("idle", ""), get title() { reads++; return "Unrelated"; } },
+      conversation("a", "Build"), conversation("b", "Build", { updatedAt: 2 }),
+      conversation("unicode", "İstanbul /go"),
+    ];
+    state.sidebar.folders = [folder("f", "Build"), folder("more", "Build logs")];
+    const targets = ["Build", "i\u0307stanbul /go", "Build logs", "📁 Build", "3h", "f", "Build"];
+    const text = targets.map(label => `/queue ${label} after`).join("\n");
+    const expected = targets.map(label => `${theme.command}/queue ${label}${theme.reset} after`).join("\n");
+    expect(highlightPromptInput(state, [text], text, [0])).toEqual([expected]);
+    expect(reads).toBe(1);
+    reads = 0;
+    expect(previewInlineCommands(text, state)).toMatchObject({
+      queue: { type: "conversation", convId: "b", label: "Build" }, text: targets.map(() => "after").join("\n"),
+    });
+    expect(reads).toBe(1);
+    state.sidebar.conversations[1]!.updatedAt = 3;
+    expect(previewInlineCommands(text, state).queue).toMatchObject({ type: "conversation", convId: "a" });
   });
 
   test("highlights /queue folder targets selected with the folder icon", () => {

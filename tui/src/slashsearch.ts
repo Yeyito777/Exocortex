@@ -12,7 +12,7 @@ import type { RenderState } from "./state";
 import { commandList, getCommandArgs, type CompletionItem } from "./commands";
 import { macroList, getMacroArgs, isBuiltInMacroName, macroEnvironmentForState } from "./macros";
 import { INLINE_COMMANDS, getInlineCommandArgs } from "./inlineeffort";
-import { matchQueueTargetAfterCommand, queueTargetCompletionItems, type QueueTargetAtMatch } from "./queuetargets";
+import { queueTargetMatcher, queueTargetCompletionItems, type QueueTargetAtMatch } from "./queuetargets";
 
 // ── Types ───────────────────────────────────────────────────────────
 
@@ -476,10 +476,11 @@ export interface SlashRoot extends WordPosition {
  * shorthand expansion can turn one conversation's title into another. */
 export function slashRoots(state: RenderState, text: string, highlight = false): SlashRoot[] {
   const roots: SlashRoot[] = [];
+  let matchTarget: ReturnType<typeof queueTargetMatcher> | undefined;
   for (let root = slashWordFrom(text, 0); root;) {
     // Only highlighting needs the target when no other slash follows.
     const queueTarget = root.word === "/queue" && (highlight || text.includes("/", root.end))
-      ? matchQueueTargetAfterCommand(state, text, root.end) : undefined;
+      ? (matchTarget ??= queueTargetMatcher(state, text))(root.end) : undefined;
     roots.push(queueTarget === undefined ? root : { ...root, queueTarget });
     root = slashWordFrom(text, queueTarget?.end ?? root.end);
   }
