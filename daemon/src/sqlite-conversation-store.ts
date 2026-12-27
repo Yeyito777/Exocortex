@@ -4173,6 +4173,34 @@ export class SqliteConversationStore implements ConversationRepository {
       ? compactOldImages(entry, row.entry_index, total) : this.withStoredImages(id, entry, row.user_index);
   }
 
+  /** Old projections have no result positions. A page has fewer occurrences
+   * of a reused call ID than the output request returns. Align only the
+   * complete turns we can identify by prompt number, without reading bodies. */
+  private locateLegacyResults(id: string, entries: DisplayEntry[], firstUser: number, users: number): void {
+    const start = entries.findIndex(entry => entry.type === "user");
+    if (start < 0 || !entries.some(entry => entry.type === "ai"
+        && entry.blocks.some(block => block.type === "tool_result" && block.outputRef === undefined))) return;
+    const blocks: Extract<Block, { type: "tool_result" }>[] = [];
+    for (let i = start; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.type === "ai") for (const block of entry.blocks) if (block.type === "tool_result") blocks.push(block);
+    }
+    if (!blocks.length) return;
+    const bounds = this.db.query<{ sequence: number }, [string, number, number]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND is_real_user=1 ORDER BY sequence LIMIT ? OFFSET ?
+    `).all(id, users + 1, firstUser);
+    if (bounds.length < users) return;
+    const rows = this.db.query<ToolOutputRow, [string, number, number, number]>(`
+      SELECT tool_call_id,message_sequence,ordinal FROM tool_outputs
+      WHERE conversation_id=? AND message_sequence>? AND message_sequence<?
+      ORDER BY message_sequence,ordinal LIMIT ?
+    `).all(id, bounds[0]!.sequence, bounds[users]?.sequence ?? Number.MAX_SAFE_INTEGER, blocks.length + 1);
+    // The cursor can end mid-turn. Never shift an output over an omitted result.
+    if (rows.length !== blocks.length || rows.some((row, i) => row.tool_call_id !== blocks[i]!.toolCallId
+        || (blocks[i]!.outputRef !== undefined && blocks[i]!.outputRef !== toolOutputRef(row.message_sequence, row.ordinal)))) return;
+    rows.forEach((row, i) => { blocks[i]!.outputRef = toolOutputRef(row.message_sequence, row.ordinal); });
+  }
+
   private loadVerifiedDisplayPage(
     id: string,
     turns: number,
@@ -4255,6 +4283,7 @@ export class SqliteConversationStore implements ConversationRepository {
       window = selectHistoryWindow(candidates(), turns, endIndex, endBlockIndex, limits);
     }
     const { entries } = window;
+    if (!limits.chatRanges && window.userEntries) this.locateLegacyResults(id, entries, usersBeforeEnd - window.userEntries, window.userEntries);
     return {
       convId: id,
       provider: row.provider,

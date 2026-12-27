@@ -319,6 +319,30 @@ function saveSplitReply(conv: Conversation, rounds: number, size: number, charac
   store.save(conv);
 }
 
+test("a legacy page disambiguates repeated result IDs without loading tool bodies", () => {
+  const conv = createConversation("legacy-page", "openai", "gpt-5.6-sol");
+  for (let i = 0; i < 5; i++) conv.messages.push(
+    { role: "user", content: String(i), metadata: null },
+    { role: "assistant", content: [{ type: "tool_use", name: "read", id: "call_0", input: {} }], metadata: null },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "call_0", content: String(i) }], metadata: null },
+  );
+  store.save(conv);
+  const entries = expected(conv);
+  // Before result positions, a stored block only named its call.
+  for (const [index, entry] of entries.entries()) if (entry.type === "ai" && index < 9) {
+    const json = JSON.stringify(entry, (key, value) => key === "outputRef" ? undefined : value);
+    (store as unknown as { writeDisplayRow(...args: unknown[]): void }).writeDisplayRow(conv.id, 0, index, null, entry.type, json);
+  }
+  store.db.run("UPDATE message_blobs SET payload_json='bad'");
+  const page = (before?: number) => store.loadDisplayPage(conv.id, 2, before, { byteBudget: 4096 })!;
+  const recent = page();
+  expect(recent.entries).toEqual(entries.slice(6));
+  expect(page(recent.startIndex).entries).toEqual(entries.slice(2, 6));
+  // A missing result in the index must not shift the other bodies.
+  store.db.run("DELETE FROM tool_outputs WHERE message_sequence=5");
+  expect(JSON.stringify(page(recent.startIndex).entries)).not.toContain("outputRef");
+});
+
 test("an appended reply or tool result needs no prompt or replay prefix counts", () => {
   const conv = createConversation("counts", "anthropic", "claude-opus-5-5");
   conv.messages.push({ role: "user", content: "first", metadata: null });
