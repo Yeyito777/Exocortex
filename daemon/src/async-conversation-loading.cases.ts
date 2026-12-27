@@ -7,7 +7,7 @@ import { prepareArchiveHashes } from "./conversation-loader";
 import { archiveWindow, isArchivedMessage } from "./conversation-window";
 import { createConversation, createStoredUserContextCheckpoint, currentReplayHistoryPrefix, historyPrefixHash, isRealUserMessage, type StoredMessage } from "./messages";
 import { buildConversationApiContext } from "./context-compaction";
-import { orchestrateCompactConversation } from "./orchestrator";
+import { orchestrateCompactConversation, orchestrateReplayConversation } from "./orchestrator";
 import type { streamMessage } from "./api";
 import { cleanupAsyncLoadingCase, ids, seed, server, response, callbacks, send } from "./async-conversation-loading-test-helpers";
 import { withoutChatId } from "./chat-id-test-helpers";
@@ -241,6 +241,37 @@ test("a fresh compaction installs a valid fixed boundary without serializing arc
   );
   expect(buildConversationApiContext(loaded)).toEqual(buildConversationApiContext(canonical));
   expect(archiveWindow(loaded.messages)?.sparse).toBeDefined();
+});
+
+test("replay checks the last reviewed prompt even when compaction archived every prompt", async () => {
+  const id = seed();
+  const chat = persistence.load(id)!;
+  chat.messages.splice(-2); // Only the compaction divider remains after the checkpoint.
+  persistence.save(chat);
+  persistence.settleSaves();
+  const page = convStore.getStoredDisplayPage(id, 1)!;
+  const prompt = page.entries.find(entry => entry.type === "user")!;
+  const expected = { index: page.startUserIndex, startedAt: prompt.metadata!.startedAt, fingerprint: prompt.unwindFingerprint };
+  expect(expected.fingerprint).toMatch(/^page-v2:/);
+  const loaded = (await convStore.getAsync(id))!;
+  expect(archiveWindow(loaded.messages)?.sparse?.userCount).toBe(1);
+  expect(loaded.messages.some(isRealUserMessage)).toBe(false);
+  let calls = 0;
+  const replay = (expectedLastUser: typeof expected) => orchestrateReplayConversation(
+    server() as never, null, undefined, id, Date.now(),
+    callbacks(async () => { calls++; return response("replayed"); }), { expectedLastUser },
+  );
+  for (const stale of [{ index: 1 }, { startedAt: 2 }, { messageId: "changed" }, { fingerprint: "page-v2:" + "0".repeat(24) }]) {
+    expect((await replay({ ...expected, ...stale })).error).toBe(convStore.STALE_REVIEWED_PROMPT);
+  }
+  expect(calls).toBe(0);
+  const result = await replay(expected);
+  expect(result.ok, result.error).toBe(true);
+  expect(calls).toBe(1);
+  expect(convStore.get(id)!.messages.some(isRealUserMessage)).toBe(false);
+  convStore.appendMessages(id, [{ role: "user", metadata: null, content: "new prompt" }]);
+  expect((await replay(expected)).error).toBe(convStore.STALE_REVIEWED_PROMPT);
+  expect(calls).toBe(1);
 });
 
 test("indexed tail unwind and explicit archive rewrite preserve canonical history", async () => {

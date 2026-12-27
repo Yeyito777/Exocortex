@@ -45,6 +45,10 @@ export function pagedUserFingerprint(
   message: StoredMessage,
 ): string {
   const contentHash = createHash("sha256").update(JSON.stringify(message.content)).digest("hex");
+  return pagedUserFingerprintFromHash(contentHash);
+}
+
+export function pagedUserFingerprintFromHash(contentHash: string): string {
   return `page-v2:${contentHash.slice(0, 24)}`;
 }
 

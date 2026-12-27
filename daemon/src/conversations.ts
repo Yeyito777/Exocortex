@@ -2105,6 +2105,11 @@ export function reviewedPromptMatches(conv: Conversation, expected: NonNullable<
       index++;
     }
   }
+  // Right after compaction the resident tail can contain just a divider
+  // and assistant work. Its last prompt is still the one on the TUI page.
+  if (!last && window?.sparse && index >= 0 && index === expected.index) {
+    return persistence.archivedPromptMatches(conv.id, window.prefixSequence, expected);
+  }
   const { startedAt, messageId, fingerprint } = expected;
   return !!last && index === expected.index
     && (startedAt === undefined || last.metadata?.startedAt === startedAt)

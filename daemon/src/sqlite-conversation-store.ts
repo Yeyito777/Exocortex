@@ -45,7 +45,7 @@ import {
   taskReply, type TaskReply,
   validatedActiveContextCompactionHistoryCount,
 } from "./messages";
-import type { ToolOutputInfo } from "./protocol";
+import type { ToolOutputInfo, UnwindConversationCommand } from "./protocol";
 import { buildDisplayData, toolOutputRef, type ToolSummarizerFn } from "./display";
 import type { DisplayEntry } from "./display";
 import type {
@@ -71,7 +71,7 @@ import {
 } from "./chat-writes";
 import { clonedConversationValue, type ConversationCloneTarget } from "./conversation-clone";
 import { COPYING_KEY, copyMadeApart, pieces, storePiece, wholeCopy, type ChatCopy, type CopySlice } from "./conversation-copy";
-import { pagedUserFingerprint, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
+import { pagedUserFingerprint, pagedUserFingerprintFromHash, pagedUserFingerprintMatches, storedMessageFingerprint as messageFingerprint } from "./message-fingerprint";
 import { adoptArchiveWindow, archiveWindow, assertCanonicalMessage, freezeArchiveCheckpoint, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 import { MAX_TITLE_CONTEXT_CHARS, setArchivedTitleContext, titleUserText } from "./conversation-title-context";
 import type { ConversationInstructionsRead, ConversationLoadResult } from "./conversation-load-protocol";
@@ -2584,6 +2584,26 @@ export class SqliteConversationStore implements ConversationRepository {
     }).immediate();
     if (generation !== null) this.remember(id, written);
     return generation;
+  }
+
+  /** Check a reviewed prompt left behind by compaction. The sealed envelope
+   * already binds its metadata and content hash, including any pasted images.
+   * Only a legacy v1 fingerprint needs the actual body. */
+  archivedPromptMatches(id: string, before: number, expected: NonNullable<UnwindConversationCommand["expectedLastUser"]>): boolean {
+    const row = this.db.query<MessageRow, [string, number]>(`
+      SELECT m.sequence,m.role,m.content_hash,m.metadata_json,m.provider_data_json,m.context_checkpoint_json,
+             m.has_provider_data,m.has_context_checkpoint,m.is_real_user,m.is_replay_history,i.envelope_hash
+      FROM messages m LEFT JOIN message_integrity i ON i.conversation_id=m.conversation_id AND i.sequence=m.sequence
+      WHERE m.conversation_id=? AND m.is_real_user=1 AND m.sequence<? ORDER BY m.sequence DESC LIMIT 1
+    `).get(id, before);
+    if (!row?.content_hash || this.envelopeHash(row) !== row.envelope_hash) return false;
+    const metadata = parseOptional<StoredMessage["metadata"]>(row.metadata_json);
+    const { startedAt, messageId, fingerprint } = expected;
+    if (startedAt !== undefined && startedAt !== metadata?.startedAt) return false;
+    if (messageId !== undefined && messageId !== metadata?.messageId) return false;
+    if (fingerprint === undefined || fingerprint === pagedUserFingerprintFromHash(row.content_hash)) return true;
+    return typeof fingerprint === "string" && fingerprint.startsWith("page-v1:") && pagedUserFingerprintMatches(fingerprint, id, expected.index,
+      this.verifiedMessages(id, [row.sequence]).get(row.sequence)!);
   }
 
   /** Search back from the archived boundary, stopping at the first exact call or result. */

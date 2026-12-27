@@ -179,6 +179,10 @@ export function updateConversationPresentation(id: string, fields: { title?: str
   return store().updateConversationPresentation(id, fields);
 }
 
+export function archivedPromptMatches(...args: Parameters<SqliteConversationStore["archivedPromptMatches"]>): boolean {
+  return store().archivedPromptMatches(...args);
+}
+
 /** Only SQLite can leave an archived prefix out of the loaded transcript. */
 export function latestArchivedToolBlock(id: string, before: number, toolId: string, name: string) {
   return store().latestArchivedToolBlock(id, before, toolId, name);
