@@ -8,8 +8,9 @@ import { registerAppConversation, removeAppConversationRecord } from "./app-regi
 import { resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./message-queue";
 import { chronoInternalsForTest, deferChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
 import { DaemonServer, type ConnectedClient } from "./server";
-import { purge, listSummaries, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
-import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
+import { purge, listSummaries, loadFromDisk, removeMany, appendMessages, consumeGoalContinuationAfterStream, create, deleteFolder, isUnread, mute, ensureTopLevelFolder, findTopLevelFolderByName, get, getQueuedMessageById, getQueuedMessages, getSummary, listQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage, remove, removeQueuedMessageById, setGoal, setSubagentPolicy, updateGoalStatus } from "./conversations";
+import { save } from "./persistence";
+import { createConversation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, defaultEffortForModelId, type UserMessageAutomation } from "./messages";
 import { appendToStreamingBlock, clearActiveJob, clearActiveSteerHandler, clearActiveToolBackgrounder, clearCurrentStreamingBlocks, initStreamingState, replaceCurrentStreamingBlocks, setActiveJob, setActiveSteerHandler, setActiveToolBackgrounder, setStreamingCommittedMessageCount } from "./streaming";
 import { acknowledgeSubagentNotification, beginPendingSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode, resetDaemonShutdownModeForTest } from "./daemon-lifecycle";
@@ -166,6 +167,15 @@ test("the bootstrap carries the warm update status ahead of the sidebar, only to
   }
 });
 
+// Seed the stored chats, then build the real sidebar index once. Calling
+// create/remove per row rewrites the whole JSON index at every step.
+function seedSidebar(prefix: string, count: number): string[] {
+  const ids = Array.from({ length: count }, (_, i) => `${prefix}-${i}`);
+  ids.forEach((id, i) => save(createConversation(id, "openai", "gpt-5.4", -i, `${prefix} ${i}`, "high")));
+  loadFromDisk();
+  return ids;
+}
+
 test("an incremental bootstrap leads with the view's first page and ends with the rest", async () => {
   const sent: Array<Record<string, any>> = [];
   const server = {
@@ -174,11 +184,12 @@ test("an incremental bootstrap leads with the view's first page and ends with th
     subscribe: mock(() => {}), unsubscribe: mock(() => {}), hasSubscribers: mock(() => false),
   };
   const handle = createHandler(server as never);
-  const created = Array.from({ length: 120 }, (_, i) => create(`incremental-${i}`, "openai", "gpt-5.4", `incremental ${i}`, "high"));
+  const created = seedSidebar("incremental", 120);
   try {
     sent.length = 0;
     await handle({ capabilities: new Set() } as never, { type: "list_conversations", reqId: "all" });
     const all = sent.find(event => event.type === "conversations_list")!.conversations.map((c: { id: string }) => c.id);
+    expect(all).toEqual(expect.arrayContaining(created));
     const focused = all.at(-1);
 
     const view = { folderView: "tree", currentFolderId: null, expandedFolderIds: [], scrollOffset: 0, rows: 20, conversationIds: [focused] };
@@ -228,7 +239,7 @@ test("an incremental bootstrap leads with the view's first page and ends with th
     expect(lists).toHaveLength(1);
     expect(lists[0]!.sidebarPartial).toBeUndefined();
   } finally {
-    for (const conversation of created) remove(conversation.id);
+    removeMany(created, false);
   }
 });
 
@@ -239,10 +250,11 @@ test("a long chat list goes out in slices, and what changes meanwhile follows it
   const socket = { destroyed: false, write: (data: string | Uint8Array) => { written.push(typeof data === "string" ? data : new TextDecoder().decode(data)); return false; } };
   const client = { id: "plain", capabilities: new Set(), subscriptions: new Set(), socket } as unknown as ConnectedClient;
   (server as any).clients.set("plain", client);
-  const created = Array.from({ length: 600 }, (_, i) => create(`sliced-${i}`, "openai", "gpt-5.4", `sliced ${i}`, "high"));
+  const created = seedSidebar("sliced", 600);
   const lines = () => written.join("").trim().split("\n").map(line => JSON.parse(line) as Record<string, any>);
   try {
     const expected = listSummaries().map(row => row.id);
+    expect(expected).toEqual(expect.arrayContaining(created));
     await handle(client, { type: "list_conversations", reqId: "all" });
     expect(written.length).toBe(1);
     const last = expected.filter(id => id.startsWith("sliced-")).slice(-2);
@@ -265,7 +277,7 @@ test("a long chat list goes out in slices, and what changes meanwhile follows it
     expect(lists.map(event => event.reqId)).toEqual(["one", "two"]);
     expect(lists[1]!.conversations).toEqual(lists[0]!.conversations);
   } finally {
-    for (const conversation of created) remove(conversation.id);
+    removeMany(created, false);
   }
 });
 
