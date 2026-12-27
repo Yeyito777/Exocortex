@@ -146,6 +146,23 @@ describe("prompt highlighting", () => {
     expect(line).toBe(`please ${theme.command}/queue Build the Thing${theme.reset} answer this`);
   });
 
+  test("highlighting /queue avoids sorting unrelated conversations or counting their folders", () => {
+    const state = createInitialState();
+    let reads = 0;
+    state.sidebar.conversations = Array.from({ length: 100 }, (_, i) => ({
+      ...conversation(String(i), "Other chat"),
+      get updatedAt() { reads++; return i; },
+      get folderId() { reads++; return "folder"; },
+    }));
+    state.sidebar.folders = [folder("folder", "Inbox")];
+    state.sidebar.conversations.push(conversation("target", "Build logs"));
+    const input = "/queue Build logs read these /fast on";
+    expect(highlightPromptInput(state, [input], input, [0])).toEqual([
+      `${theme.command}/queue Build logs${theme.reset} read these ${theme.command}/fast on${theme.reset}`,
+    ]);
+    expect(reads).toBe(0);
+  });
+
   test("highlights /queue folder targets selected with the folder icon", () => {
     const state = createInitialState();
     state.sidebar.folders = [folder("folder-work", "Work Projects")];

@@ -47,8 +47,13 @@ function conversationLocation(state: RenderState, folderId: string | null | unde
   return folderPath(state.sidebar, folderId) || "top-level";
 }
 
-function conversationCandidates(state: RenderState): QueueTargetCandidate[] {
-  return [...state.sidebar.conversations]
+type TargetFilter = (form: string) => boolean;
+
+function conversationCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
+  const conversations = keep
+    ? state.sidebar.conversations.filter(conv => keep(conversationTitle(conv)) || keep(conv.id.trim()))
+    : [...state.sidebar.conversations];
+  return conversations
     .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt || a.id.localeCompare(b.id))
     .map((conv) => {
       const title = conversationTitle(conv);
@@ -64,17 +69,19 @@ function conversationCandidates(state: RenderState): QueueTargetCandidate[] {
     });
 }
 
-function folderCandidates(state: RenderState): QueueTargetCandidate[] {
+function folderCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
   return [...state.sidebar.folders]
     .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
-    .map((folder) => {
+    .flatMap((folder) => {
       const label = folderLabel(state, folder);
+      const completionName = `${FOLDER_ICON} ${label}`;
+      if (keep && !keep(label) && !keep(completionName) && !keep(folder.name.trim()) && !keep(folder.id.trim())) return [];
       const childCount = folderDescendantConversations(state.sidebar, folder.id).length;
       return {
         type: "folder" as const,
         id: folder.id,
         label,
-        completionName: `${FOLDER_ICON} ${label}`,
+        completionName,
         aliases: uniqueStrings([label, folder.name, folder.id]),
         desc: `${childCount} conversation${childCount === 1 ? "" : "s"}`,
         waitTarget: { type: "folder" as const, folderId: folder.id, label },
@@ -82,11 +89,12 @@ function folderCandidates(state: RenderState): QueueTargetCandidate[] {
     });
 }
 
-export function queueTargetCandidates(state: RenderState): QueueTargetCandidate[] {
+/** Filter before sorting conversations, resolving locations and counting each folder's children. */
+export function queueTargetCandidates(state: RenderState, keep?: TargetFilter): QueueTargetCandidate[] {
   // Conversations intentionally come first, newest to oldest.  Duplicate titles
   // are common, so both autocomplete and name resolution prefer the freshest
   // matching conversation unless the user explicitly selects/types the folder icon.
-  return [...conversationCandidates(state), ...folderCandidates(state)];
+  return [...conversationCandidates(state, keep), ...folderCandidates(state, keep)];
 }
 
 export function queueTargetCompletionItems(state: RenderState): CompletionItem[] {
@@ -115,7 +123,7 @@ interface PrefixMatch {
 function bestQueueTargetPrefixMatch(state: RenderState, text: string): PrefixMatch | null {
   const lower = text.toLowerCase();
   const matches: PrefixMatch[] = [];
-  const candidates = queueTargetCandidates(state);
+  const candidates = queueTargetCandidates(state, form => lower.startsWith(form.toLowerCase()) && isBoundary(text, form.length));
   for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
     const candidate = candidates[candidateIndex];
     for (const form of candidateForms(candidate)) {

@@ -386,6 +386,9 @@ function normalizedCommandKey(text: string): string {
 function promptCommandShorthand(state: RenderState, text: string, first: WordPosition): SlashShorthand | null {
   const line = text.slice(first.start).trimEnd();
   if (line.includes("\n")) return null;
+  // Exact /queue arguments are always literal. Building the popup here
+  // would search the entire sidebar again just to discard the result.
+  if (first.word === "/queue" && line.length > first.word.length) return null;
   const [best] = commandCompletions(state, line);
   // A destructive argument is never guessed: unless typed out, the text goes as typed.
   if (!best || !typedOut(best, line)) return null;
