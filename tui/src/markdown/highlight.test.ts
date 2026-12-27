@@ -14,6 +14,8 @@ function corpus(): string[] {
   lines.push(
     "def f(x): return 0x1F + 0b101 + 0o17 + 1.5e-3j  # comment 'quoted'",
     'SELECT name, COUNT(*) FROM users WHERE id IN (1, 2) -- trailing',
+    'seLEcT NaMe, coUnT(*) FrOm teams wHeRe amount::deCiMaL > 10;',
+    '<!DoCtYpE html><p>&#x41; &#X41; &amp;</p>',
     "<!doctype html><div class=\"a\">&amp; text</div>",
     "--- a/file.ts", "+++ b/file.ts", "@@ -1,2 +1,3 @@ fn", "+added", "-removed", "diff --git a/x b/x",
     "## Heading", "  - item", "  12. item", "> quote", "***", "[table.sub]", "key = \"value\" # c",

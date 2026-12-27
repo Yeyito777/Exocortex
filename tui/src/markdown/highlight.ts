@@ -486,14 +486,14 @@ const scanners = new WeakMap<TokenRule[], Scanner | null>();
 
 /**
  * The joined scanner of a rule set, or null when joining could change what
- * matches: a rule with flags other than sticky/multiline, or a backreference
+ * matches: a rule with unsupported flags, or a backreference
  * (its group numbers would shift).
  */
 function scannerFor(rules: TokenRule[]): Scanner | null {
   let scanner = scanners.get(rules);
   if (scanner !== undefined) return scanner;
   scanner = null;
-  if (rules.every(rule => /^[my]*$/.test(rule.pattern.flags) && !/\\[1-9k]/.test(rule.pattern.source))) {
+  if (rules.every(rule => /^[imy]*$/.test(rule.pattern.flags) && !/\\[1-9k]/.test(rule.pattern.source))) {
     const groups: number[] = [];
     let group = 1;
     for (const rule of rules) {
@@ -502,9 +502,12 @@ function scannerFor(rules: TokenRule[]): Scanner | null {
       group += 1 + (new RegExp(`${rule.pattern.source}|`).exec("")!.length - 1);
     }
     try {
-      scanner = { regex: new RegExp(rules.map(rule => `(${rule.pattern.source})`).join("|"), "g"), groups };
+      // SQL keywords and HTML doctypes ignore case. Keep that flag local
+      // to each alternative so e.g. HTML entities keep their original rules.
+      const parts = rules.map(({ pattern }) => pattern.ignoreCase ? `((?i:${pattern.source}))` : `(${pattern.source})`);
+      scanner = { regex: new RegExp(parts.join("|"), "g"), groups };
     } catch {
-      scanner = null; // e.g. two rules naming the same group
+      scanner = null; // e.g. an engine without inline modifiers, or two rules naming the same group
     }
   }
   scanners.set(rules, scanner);
