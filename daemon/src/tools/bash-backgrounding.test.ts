@@ -570,6 +570,24 @@ describe("bash explicit backgrounding", () => {
     }
   });
 
+  test("a kill that cannot prepare its output directory cannot suppress the target's completion", async () => {
+    const task = recoveredTask();
+    const output = spyOn(shellRunner, "toolOutputPath").mockImplementationOnce(() => { throw new Error("EIO"); });
+    try {
+      const attempt = await executeBashBackgroundable({ command: "kill 2147483647" }, undefined, undefined, {
+        conversationId: "owner",
+      });
+      task.finish();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(task.completions).toHaveLength(1);
+      expect(attempt).toMatchObject({ isError: true, failureKind: "infrastructure" });
+      expect(attempt.output).toContain("EIO");
+    } finally {
+      output.mockRestore();
+      task.dispose();
+    }
+  });
+
   test("an adopted completion waits for an in-flight kill that fails", async () => {
     const task = recoveredTask();
     const attempt = mockRunner();

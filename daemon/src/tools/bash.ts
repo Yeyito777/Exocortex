@@ -416,11 +416,9 @@ async function executeBashImpl(
   const wait = !signal?.aborted && waitForShellStart();
   if (wait) await wait;
   if (signal?.aborted) return { output: formatToolAbortMessage(signal, "0.0"), isError: false };
-  const intentionalStops = markIntentionalBackgroundTaskStops(command, context?.conversationId);
 
   const startTime = Date.now();
   const executionId = randomUUID();
-  const capturePath = toolOutputPath("exocortex-bash", executionId);
   const inputEnv = input.env && typeof input.env === "object" && !Array.isArray(input.env)
     ? Object.fromEntries(Object.entries(input.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
     : {};
@@ -439,13 +437,14 @@ async function executeBashImpl(
   try {
     sandboxed = context?.sandbox ? sandboxedShell(context.sandbox, cwd, commandEnv) : undefined;
   } catch (err) {
-    settleBackgroundTaskStops(intentionalStops, false);
     return { output: `Error: ${err instanceof Error ? err.message : String(err)}`, isError: true };
   }
 
   return new Promise((resolve) => {
     let runner: ChildProcessWithoutNullStreams;
+    let capturePath: string;
     try {
+      capturePath = toolOutputPath("exocortex-bash", executionId);
       runner = spawnShellRunner({
         cwd,
         executionId,
@@ -453,12 +452,14 @@ async function executeBashImpl(
         env: sandboxed ? { ...commandEnv, ...sandboxed.env } : commandEnv,
       });
     } catch (err) {
-      settleBackgroundTaskStops(intentionalStops, false);
       const message = err instanceof Error ? err.message : String(err);
       resolve({ output: `Error starting isolated bash runner: ${message}`, isError: true, failureKind: "infrastructure" });
       return;
     }
 
+    // Only hold another task's completion once the launcher exists to
+    // report whether the kill ran, including startup errors and close.
+    const intentionalStops = markIntentionalBackgroundTaskStops(command, context?.conversationId);
     let commandPid: number | undefined;
     let settled = false;
     let finalReceived = false;
