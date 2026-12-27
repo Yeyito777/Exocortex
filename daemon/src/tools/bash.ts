@@ -266,11 +266,11 @@ function inlineOutputBudget(input: Record<string, unknown>): number {
 export function spillAndPreview(
   output: string,
   byteTruncated: boolean,
-  writer: (spillPath: string, contents: string) => void = writeFileSync,
+  writer: (spillPath: string, contents: string) => void = (path, text) => writeFileSync(path, text, { flag: "wx", mode: 0o600 }),
   maxOutputChars = DEFAULT_INLINE_OUTPUT_CHARS,
 ): string {
   const inlineBudget = clampInlineOutputBudget(maxOutputChars);
-  const spillPath = join(tmpdir(), `exocortex-bash-${Date.now()}.txt`);
+  const spillPath = join(tmpdir(), `exocortex-bash-${randomUUID()}.txt`);
   try {
     writer(spillPath, output);
     return buildSpillPreview(output, byteTruncated, inlineBudget, spillPath);

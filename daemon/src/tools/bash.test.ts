@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
@@ -166,6 +166,23 @@ describe("backgrounded bash output", () => {
 });
 
 describe("bash spill preview", () => {
+  test("two remote command results in the same millisecond keep separate captures", () => {
+    const now = spyOn(Date, "now").mockReturnValue(12345);
+    const files = new Map<string, string>();
+    try {
+      const capture = (path: string, contents: string) => { files.set(path, contents); };
+      const output = makeLargeOutput();
+      const first = spillAndPreview("first " + output, false, capture);
+      const second = spillAndPreview("second " + output, false, capture);
+      expect(files.size).toBe(2);
+      for (const [path, contents] of files) {
+        expect(contents.startsWith("first") ? first : second).toContain(path);
+      }
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   test("includes spill path instructions when temp write succeeds", () => {
     const written: Array<{ path: string; contents: string }> = [];
     const output = spillAndPreview(makeLargeOutput(), false, (path, contents) => {
