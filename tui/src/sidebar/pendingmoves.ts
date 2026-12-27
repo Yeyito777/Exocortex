@@ -2,6 +2,7 @@ import type { SidebarItemRef } from "../messages";
 import { editConversation, editFolder } from "./version";
 import type { SidebarItemOrderUpdate, SidebarStatePatchedEvent } from "../protocol";
 import { sidebarItemKey as itemKey } from "./items";
+import { selectedFolderSubtrees } from "./folders";
 import { folderById, type SidebarState } from "./state";
 
 /** How long an unanswered move keeps masking authoritative state. */
@@ -84,8 +85,15 @@ export function acknowledgePatchEcho(sidebar: SidebarState, patch: SidebarStateP
   prune(sidebar);
   if (sidebar.pendingMoves.length === 0) return false;
   if ((patch.removedConversationIds?.length ?? 0) > 0 || (patch.removedFolderIds?.length ?? 0) > 0) return false;
+  // A folder move can also patch chats whose inherited mute changed. Those
+  // rows didn't move, even when the daemon corrected the folder's sort order.
+  const chats = patch.conversations ?? [];
+  const movedFolders = chats.length && patch.folders?.length
+    ? selectedFolderSubtrees(sidebar, patch.folders.map(({ id }) => ({ type: "folder", id }))) : null;
+  const movedChats = movedFolders ? chats.filter(chat => !chat.folderId || !movedFolders.has(chat.folderId)) : chats;
+  const hasChildren = movedChats.length !== chats.length;
   const upserts: { key: string; parentId: string | null; pinned: boolean; sortOrder: number }[] = [
-    ...(patch.conversations ?? []).map(conv => ({ key: `conversation:${conv.id}`, parentId: conv.folderId ?? null, pinned: conv.pinned, sortOrder: conv.sortOrder })),
+    ...movedChats.map(conv => ({ key: `conversation:${conv.id}`, parentId: conv.folderId ?? null, pinned: conv.pinned, sortOrder: conv.sortOrder })),
     ...(patch.folders ?? []).map(folder => ({ key: `folder:${folder.id}`, parentId: folder.parentId ?? null, pinned: folder.pinned, sortOrder: folder.sortOrder })),
   ];
   if (upserts.length === 0) return false;
@@ -99,18 +107,26 @@ export function acknowledgePatchEcho(sidebar: SidebarState, patch: SidebarStateP
   if (exact) {
     // A move also changes the inherited instructions in the folder menu.
     // Keep the daemon's text only while it describes the current parent.
+    let superseded = false;
     for (const row of patch.folders ?? []) {
       const folder = folderById(sidebar, row.id);
-      if (folder && folder.parentId === row.parentId && folder.effectiveInstructions !== row.effectiveInstructions) {
+      if (!folder || folder.parentId !== row.parentId) {
+        superseded = true;
+      } else if (folder.effectiveInstructions !== row.effectiveInstructions) {
         editFolder(sidebar, folder, { effectiveInstructions: row.effectiveInstructions });
       }
     }
     exact.acknowledged = true;
     prune(sidebar);
-    return true;
+    // A newer move has already projected the children's current mutes.
+    // Reapplying an older patch would also restore the old parent.
+    return !hasChildren || superseded;
   }
   const answered = findUnacknowledged(sidebar, candidate =>
-    candidate.kind === "items" && upserts.every(upsert => candidate.expected.has(upsert.key)));
+    candidate.kind === "items" && upserts.every(upsert => {
+      const placement = candidate.expected.get(upsert.key);
+      return placement && (!hasChildren || placement.parentId === upsert.parentId);
+    }));
   if (!answered) return false;
   answered.acknowledged = true;
   for (const upsert of upserts) answered.expected.set(upsert.key, { sortOrder: upsert.sortOrder, parentId: upsert.parentId, pinned: upsert.pinned });
@@ -122,8 +138,6 @@ export function acknowledgePatchEcho(sidebar: SidebarState, patch: SidebarStateP
  * and reconnects answer with snapshots rather than deltas).
  */
 function acknowledgeObservedMoves(sidebar: SidebarState, source: "snapshot" | SidebarStatePatchedEvent): void {
-  // A folder move may also update its descendants' inherited mutes, so a
-  // patch can contain more than the placements handled by acknowledgePatchEcho.
   // Only count placements supplied by the daemon, never local projections.
   const supplied = source === "snapshot" ? null : new Set([
     ...(source.conversations ?? []).map(conv => `conversation:${conv.id}`),

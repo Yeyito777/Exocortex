@@ -292,29 +292,38 @@ for (const view of ["navigate", "tree"] as const) {
 }
 
 describe("optimistic sidebar moves", () => {
-  test.each(["once", "twice", "reverse"])("a moved folder keeps the correct instructions preview after its patch (%s)", order => {
+  test.each(["once", "twice", "reverse", "reverse with mute", "split block"])("a moved folder keeps the correct instructions preview after its patch (%s)", order => {
     const state = setup("tree");
     const { sidebar } = state;
-    const item = { type: "folder", id: "delta" } as const;
+    const item = { type: "folder", id: "beta" } as const;
+    const withChild = order === "reverse with mute" || order === "split block";
+    if (withChild) sidebar.folders[0]!.muted = true;
     const own = "# Context from AGENTS.md:\nFolder rules";
     const move = (id: string): Event => {
       const parent = sidebar.folders.find(folder => folder.id === id)!;
       parent.effectiveInstructions = `# Context from AGENTS.md:\nRules for ${id}`;
-      expect(applyPendingSidebarItemsMove(sidebar, [item], id, undefined, {})).not.toBeNull();
-      const moved = sidebar.folders.find(folder => folder.id === item.id)!;
-      return { type: "sidebar_state_patched", folders: [{ ...moved, effectiveInstructions: parent.effectiveInstructions + "\n\n" + own }] };
+      const items = order === "split block" && id === "alpha" ? [item, { type: "folder" as const, id: "delta" }] : [item];
+      expect(applyPendingSidebarItemsMove(sidebar, items, id, undefined, {})).not.toBeNull();
+      return {
+        type: "sidebar_state_patched",
+        folders: items.map(row => ({
+          ...sidebar.folders.find(folder => folder.id === row.id)!, effectiveInstructions: parent.effectiveInstructions + "\n\n" + own,
+        })),
+        conversations: withChild ? [{ ...sidebar.conversations.find(c => c.id === "b-child")! }] : [],
+      };
     };
     sidebar.folders.find(folder => folder.id === item.id)!.effectiveInstructions = own;
     const patches = [move("alpha")];
     if (order !== "once") patches.push(move("gamma"));
-    if (order === "reverse") patches.reverse();
+    if (order.startsWith("reverse") || order === "split block") patches.reverse();
     for (const patch of patches) handleEvent(patch, state, daemon);
     expect(sidebar.pendingMoves).toHaveLength(0);
     expect(sidebar.folders.find(folder => folder.id === item.id)?.parentId).toBe(order === "once" ? "alpha" : "gamma");
     expect(folderOwnInstructions(sidebar, item.id)).toBe("Folder rules");
+    if (withChild) expect(sidebar.conversations.find(c => c.id === "b-child")?.notificationsMuted).toBe(false);
   });
 
-  test("a folder move can also patch its newly muted children", () => {
+  test.each([false, true])("a move that also mutes children uses the daemon order (concurrent insert: %s)", insert => {
     const state = setup("tree");
     const sidebar = state.sidebar;
     sidebar.folders[0]!.muted = true;
@@ -323,12 +332,18 @@ describe("optimistic sidebar moves", () => {
     expect(applyPendingSidebarItemsMove(sidebar, [item], "alpha", undefined, {})).not.toBeNull();
     const moved = sidebar.folders.find(row => row.id === "beta")!;
     const child = sidebar.conversations.find(row => row.id === "b-child")!;
+    // A second client may already have taken the projected slot.
+    const sortOrder = insert ? moved.sortOrder - 1 : moved.sortOrder;
+    if (insert) handleEvent({
+      type: "sidebar_state_patched", conversations: [conversation("new", moved.sortOrder, { folderId: "alpha" })],
+    }, state, daemon);
     handleEvent({
       type: "sidebar_state_patched",
-      folders: [{ ...moved }],
+      folders: [{ ...moved, sortOrder }],
       conversations: [{ ...child, notificationsMuted: true, title: "updated" }],
     }, state, daemon);
     expect(sidebar.conversations.find(row => row.id === "b-child")?.title).toBe("updated");
+    expect(sidebar.folders.find(row => row.id === "beta")?.sortOrder).toBe(sortOrder);
     const pending = sidebar.pendingMoves.length;
     handleEvent({
       type: "sidebar_state_patched",
