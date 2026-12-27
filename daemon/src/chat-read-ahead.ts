@@ -385,8 +385,29 @@ export class ChatReadAhead {
       const end = Math.min(last, this.asked + step);
       this.open();
       for (const root of this.roots) this.pages!.ask(root, [id, this.asked], [id, end - 1]);
+      if (this.aliasesRoot && this.blobsRoot) this.copiedBodies(id, this.asked, end - 1);
       this.asked = end;
     }
+  }
+
+  /** The copy's own trees lack the overflow of shared images and tool
+   * results. Its aliases may still be in the WAL. Take at most one
+   * nearby batch of owner rows from this read's snapshot. */
+  private copiedBodies(id: string, first: number, last: number): void {
+    const aliases = this.db.query<{ sequence: number; owner: string; bytes: number }, [string, number, number, number]>(`
+      SELECT owner_message_sequence AS sequence, owner_conversation_id AS owner, payload_bytes AS bytes
+      FROM message_blob_aliases WHERE conversation_id=? AND message_sequence BETWEEN ? AND ? LIMIT ?
+    `).all(id, first, last, STEP_ROWS);
+    // Small results usually fit on the leaf. They don't warrant another walk.
+    const keys: Array<[string, number]> = [];
+    for (const row of aliases) {
+      if (row.bytes < 1024 || (keys.length && keys[0]![0] !== row.owner)) continue;
+      keys.push([row.owner, row.sequence]);
+    }
+    if (!keys.length) return;
+    keys.sort((a, b) => a[1] - b[1]);
+    const from = keys[0]!, to = keys.at(-1)!;
+    if (to[1] - from[1] < STEP_ROWS) this.pages!.ask(this.blobsRoot!, from, to, keys);
   }
 
   /** For nearby results, ask for just their payloads. A handful of

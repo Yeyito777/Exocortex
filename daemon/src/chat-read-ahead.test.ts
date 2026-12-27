@@ -178,6 +178,32 @@ test("asking for tool results leaves unrelated message overflow alone", () => wi
   }
 }));
 
+test("a new copy in the WAL reads ahead only the large bodies its rows point to", () => withDatabase((db, path) => {
+  db.run(`CREATE TABLE message_blob_aliases (
+    conversation_id TEXT, message_sequence INTEGER, owner_conversation_id TEXT,
+    owner_message_sequence INTEGER, payload_bytes INTEGER,
+    PRIMARY KEY (conversation_id, message_sequence)
+  ) WITHOUT ROWID`);
+  for (let i = 0; i < 8; i++) {
+    db.run("INSERT INTO message_blobs VALUES ('owner', ?, ?)", [i, (i === 3 || i === 6 ? "y" : "x").repeat(4_000)]);
+  }
+  db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const bytes = readFileSync(path);
+  const { file, pages } = recorded(bytes);
+  db.run(`INSERT INTO message_blob_aliases VALUES
+    ('copy', 0, 'owner', 6, 4000), ('copy', 1, 'owner', 3, 4000), ('copy', 2, 'owner', 7, 4000)`);
+  const ahead = new ChatReadAhead(db, path), ask = RowPages.prototype.ask;
+  RowPages.prototype.ask = (...args) => ask.call(new RowPages(file, SIZE), ...args);
+  try { ahead.messages("copy", 0, 2, 2); } finally { RowPages.prototype.ask = ask; }
+  const overflow = db.query<{ pageno: number }, []>(
+    "SELECT pageno FROM dbstat WHERE name='message_blobs' AND path LIKE '%+000000'",
+  ).all();
+  expect(overflow).toHaveLength(8);
+  for (const { pageno } of overflow) {
+    expect(pages.has(pageno)).toBe(bytes[(pageno - 1) * SIZE + 4] === "y".charCodeAt(0));
+  }
+}));
+
 test("pages that hold something else by now do no harm", () => {
   let seed = 1;
   const random = () => (seed = seed * 48_271 % 2_147_483_647);
