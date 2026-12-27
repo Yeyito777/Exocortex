@@ -72,10 +72,16 @@ async function removeExpiredDiagnostics(timestamp: number): Promise<void> {
   }
 }
 
-function appendDiagnostic(kind: DiagnosticKind, timestamp: number, record: Record<string, unknown>): void {
+type DiagnosticTarget = { kind: DiagnosticKind; file: string };
+
+/** Check today's cap before scanning histories or hashing tool inputs and outputs. */
+function diagnosticTarget(kind: DiagnosticKind, timestamp: number): DiagnosticTarget | undefined {
   void removeExpiredDiagnostics(timestamp);
   const file = diagnosticsFile(kind, timestamp);
-  if (fullDiagnosticsFiles.has(file)) return;
+  return fullDiagnosticsFiles.has(file) ? undefined : { kind, file };
+}
+
+function appendDiagnostic({ kind, file }: DiagnosticTarget, record: Record<string, unknown>): void {
   const failed = (err: unknown) => log("warn", `diagnostics: failed to append ${kind}: ${err instanceof Error ? err.message : err}`);
   try {
     appendFileSoon(file, `${JSON.stringify(record)}\n`, {
@@ -185,6 +191,8 @@ export function recordModelRequestDiagnostics(
   request: { serviceTier?: TokenPricingServiceTier } = {},
 ): void {
   const timestamp = Date.now();
+  const target = diagnosticTarget("model-requests", timestamp);
+  if (!target) return;
   const input = classifyInputTokenUsage(provider, result.inputTokens, result.cachedInputTokens, result.cacheMissInputTokens);
   const requestedServiceTier = request.serviceTier ?? "standard";
   const billingServiceTier = result.billingServiceTier ?? requestedServiceTier;
@@ -198,7 +206,7 @@ export function recordModelRequestDiagnostics(
   const newToolResults = summarizeToolResults(newMessages);
   const omittedToolResults = Math.max(0, newToolResults.length - TOOL_RESULTS_PER_REQUEST_MAX);
 
-  appendDiagnostic("model-requests", timestamp, {
+  appendDiagnostic(target, {
     version: DIAGNOSTICS_VERSION,
     type: "model_request",
     timestamp,
@@ -238,11 +246,14 @@ export function recordModelRequestDiagnostics(
 }
 
 export function recordToolCallDiagnostics(input: ToolCallDiagnosticsInput): void {
+  if (!input.results.length) return;
   const timestamp = Date.now();
+  const target = diagnosticTarget("tool-calls", timestamp);
+  if (!target) return;
   const callsById = new Map(input.calls.map((call) => [call.id, call]));
   for (const result of input.results) {
     const call = callsById.get(result.toolCallId);
-    appendDiagnostic("tool-calls", timestamp, {
+    appendDiagnostic(target, {
       version: DIAGNOSTICS_VERSION,
       type: "tool_call",
       timestamp,
@@ -274,7 +285,9 @@ export function resetDiagnosticsForTest(): void {
 
 export function recordModelLoopDiagnostics(record: Record<string, unknown>): void {
   const timestamp = Date.now();
-  appendDiagnostic("model-loop", timestamp, {
+  const target = diagnosticTarget("model-loop", timestamp);
+  if (!target) return;
+  appendDiagnostic(target, {
     version: DIAGNOSTICS_VERSION,
     type: "model_loop_round",
     timestamp,

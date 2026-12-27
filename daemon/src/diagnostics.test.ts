@@ -1,8 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
+import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, truncateSync, writeFileSync } from "fs";
 import { join } from "path";
-import { diagnosticsDir } from "@exocortex/shared/paths";
-import { flushDiskSync } from "./disk-queue";
+import { diagnosticsDir, worktreeName } from "@exocortex/shared/paths";
+import { diskSettled, flushDiskSync } from "./disk-queue";
 import { recordModelRequestDiagnostics, recordToolCallDiagnostics, resetDiagnosticsForTest } from "./diagnostics";
 
 function readDiagnostics(kind: "model-requests" | "tool-calls"): Array<Record<string, unknown>> {
@@ -114,6 +114,45 @@ describe("diagnostics", () => {
     const end = Date.now() + 5000;
     while (existsSync(expired) && Date.now() < end) await Bun.sleep(2);
     expect(existsSync(expired)).toBe(false);
+  });
+
+  test("stops inspecting histories and tool inputs at the daily cap and resumes tomorrow", async () => {
+    const file = (kind: string, day: number) => join(diagnosticsDir(), kind, `${worktreeName() ?? "main"}-2026-03-${day}.jsonl`);
+    const kinds = ["model-requests", "tool-calls"];
+    let reads = 0;
+    const input = { get command() { reads++; return "true"; } };
+    const record = () => {
+      recordModelRequestDiagnostics("openai", "gpt-5.4",
+        [{ role: "assistant", content: [{ type: "tool_use", id: "a", name: "bash", input }] }],
+        { text: "ok", thinking: "", stopReason: "stop", blocks: [], toolCalls: [] });
+      recordToolCallDiagnostics({
+        round: 1, calls: [{ id: "a", name: "bash", input }],
+        results: [{ toolCallId: "a", toolName: "bash", output: "ok", isError: false }],
+        batchDurationMs: 1,
+      });
+    };
+    try {
+      setSystemTime(new Date(2026, 2, 11, 12));
+      for (const kind of kinds) {
+        mkdirSync(join(diagnosticsDir(), kind), { recursive: true });
+        writeFileSync(file(kind, 11), "");
+        truncateSync(file(kind, 11), 32 * 1024 * 1024);
+      }
+      record();
+      await Promise.all(kinds.map(kind => diskSettled(file(kind, 11))));
+      const sizes = kinds.map(kind => statSync(file(kind, 11)).size);
+      reads = 0;
+      record();
+      expect(reads).toBe(0);
+      setSystemTime(new Date(2026, 2, 12, 12));
+      record();
+      await Promise.all(kinds.map(kind => diskSettled(file(kind, 12))));
+      expect(reads).toBeGreaterThan(0);
+      expect(kinds.map(kind => statSync(file(kind, 11)).size)).toEqual(sizes);
+      for (const kind of kinds) expect(statSync(file(kind, 12)).size).toBeGreaterThan(0);
+    } finally {
+      setSystemTime();
+    }
   });
 
   test("appends one tool-call diagnostics row per tool result", () => {
