@@ -394,7 +394,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     const taskWake = new AbortController();
     let finishedTask: CompletedConversationTask | undefined;
     const stopWatchingTasks = onBackgroundTaskEnded((ownerConversationId, task) => {
-      if (ownerConversationId !== convId || finishedTask) return;
+      if (ownerConversationId !== convId || finishedTask || task.endedAt < startedAt) return;
       finishedTask = task;
       taskWake.abort();
     });

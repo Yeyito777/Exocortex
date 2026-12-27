@@ -750,6 +750,16 @@ describe("Chrono tool", () => {
     expect(result.output).toMatch(/^Sleep ended after .* because background task bash:build finished \(exit code 2\): make build \(requested 4m\)\.$/);
   });
 
+  test("a delayed recovery scan cannot interrupt an inline sleep with an older completion", async () => {
+    const conversationId = makeConversation("sleep-old-task");
+    const pending = chrono.execute({ action: "sleep", duration: "60ms" }, { conversationId, toolCallId: "sleep-later" });
+    recordBackgroundTaskCompletion(conversationId, {
+      taskId: "exec:earlier", toolName: "exec_command", title: "earlier", startedAt: 1,
+      endedAt: Date.now() - 1_000, exitCode: 0, signal: null,
+    }, Date.now());
+    expect((await pending).output).toMatch(/^Sleep finished at /);
+  });
+
   test("another conversation's background task never ends a sleep", async () => {
     const conversationId = makeConversation("sleep-foreign-task");
     setBackgroundTaskActive("someone-else", "bash:other", true, { title: "other", startedAt: 1 });

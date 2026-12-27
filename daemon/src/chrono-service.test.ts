@@ -647,23 +647,24 @@ describe("Chrono scheduler", () => {
     expect(waitResult(owner).content).toContain("Sleep ended after 1m because background task exec:7 finished (exit code 7)");
   });
 
-  test.each(["sleep", "wait"] as const)("a recovered exec completion still ends a %s after hours offline", async mode => {
+  test.each(["sleep", "wait", "late scan"] as const)("a recovered exec completion wakes Chrono (%s)", async mode => {
     const { BackgroundTaskRecovery } = await import("./background-task-recovery");
     const { backgroundTaskRecordPath, writeBackgroundTaskRecord } = await import("./background-task-state");
     const owner = makeConversation("long-downtime");
-    const startedAt = Date.now() - 7_200_000;
+    const late = mode === "late scan";
+    const startedAt = Date.now() - (late ? 120_000 : 7_200_000);
     const endedAt = startedAt + 60_000;
     const taskId = "exec:build";
     const directory = join(dataDir(), owner);
     const toolCallId = "during-downtime";
-    if (mode === "sleep") sleepCall(owner, toolCallId);
+    if (mode !== "wait") sleepCall(owner, toolCallId);
     else waitCall(owner, toolCallId, taskId);
     deferChronoSleep({
       conversationId: owner, toolCallId, startedAt, durationMs: 600_000,
       ...(mode === "wait" && { wait: { taskId, maxWait: "10m", ownerConversationId: owner } }),
     });
     resetConversationActivityForTest();
-    writeBackgroundTaskRecord(backgroundTaskRecordPath(taskId, directory), {
+    const write = () => writeBackgroundTaskRecord(backgroundTaskRecordPath(taskId, directory), {
       version: 1, state: "completed", taskId, ownerConversationId: owner, toolName: "exec_command",
       title: "build", startedAt: startedAt - 2000, backgroundedAt: startedAt - 1000,
       originDaemonPid: process.pid + 1, runnerPid: 0, pid: 0, outputPath: join(directory, "output"), cwd: directory,
@@ -673,9 +674,13 @@ describe("Chrono scheduler", () => {
     let replays = 0;
     configureChronoService(null, () => { replays++; });
     try {
+      if (!late) write();
       recovery.start();
       await startChronoService({ deferWaitSubscriptions: true });
+      // A runner can publish its result after the first scan missed its record.
+      if (late) write();
       recovery.enableCompletionDelivery();
+      if (late) expect(listDeferredChronoSleeps(owner)[0]?.taskWake?.id).toBe(taskId);
       resumeDeferredChronoWaits();
       await waitUntil(() => replays > 0);
       expect(replays).toBe(1);

@@ -44,7 +44,7 @@ function rememberCompletedTask(task: CompletedConversationTask, observedAt = tas
 export function recordBackgroundTaskCompletion(ownerConversationId: string, completion: BackgroundTaskCompletion, recoveredAt?: number): void {
   // A runner may have finished hours before boot. Retain its evidence from
   // first recovery without moving the end time used for wait deadlines.
-  const observedAt = completedTasks.get(completion.taskId)?.observedAt ?? recoveredAt;
+  const previous = completedTasks.get(completion.taskId);
   rememberCompletedTask({
     id: completion.taskId, kind: "background", title: completion.title,
     startedAt: completion.startedAt, endedAt: completion.endedAt,
@@ -52,7 +52,12 @@ export function recordBackgroundTaskCompletion(ownerConversationId: string, comp
     signal: completion.signal,
     ...(completion.outputPath ? { outputPath: completion.outputPath } : {}),
     ...(completion.failure || completion.outputError ? { failure: completion.failure ?? completion.outputError } : {}),
-  }, observedAt);
+  }, previous?.observedAt ?? recoveredAt);
+  // A runner discovered already finished after startup has no Tasks row
+  // to remove. Send the same event once, even for a polling-only exec.
+  if (recoveredAt !== undefined && !previous && !backgroundTasksByConversation.get(ownerConversationId)?.has(completion.taskId)) {
+    notifyBackgroundTaskEnded(ownerConversationId, completion.taskId);
+  }
 }
 
 export function getCompletedConversationTask(taskId: string): CompletedConversationTask | undefined {
@@ -213,19 +218,21 @@ function setEntry(
       log("warn", `task ${taskId} end listener failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  if (kind === "background" && backgroundTaskEndedListeners.size > 0) {
-    const completed = getCompletedConversationTask(taskId);
-    if (completed) {
-      for (const listener of [...backgroundTaskEndedListeners]) {
-        try {
-          listener(ownerId, { ...completed });
-        } catch (err) {
-          log("warn", `background task ${taskId} end listener failed: ${err instanceof Error ? err.message : String(err)}`);
-        }
-      }
+  if (kind === "background") notifyBackgroundTaskEnded(ownerId, taskId);
+  return true;
+}
+
+function notifyBackgroundTaskEnded(ownerId: string, taskId: string): void {
+  if (!backgroundTaskEndedListeners.size) return;
+  const completed = getCompletedConversationTask(taskId);
+  if (!completed) return;
+  for (const listener of [...backgroundTaskEndedListeners]) {
+    try {
+      listener(ownerId, { ...completed });
+    } catch (err) {
+      log("warn", `background task ${taskId} end listener failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return true;
 }
 
 export function setSubagentActive(
