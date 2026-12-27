@@ -58,6 +58,9 @@ export interface MarkdownWrapOptions {
   trackPrefix?: boolean;
   /** Supply only when retaining the old rows for the same layout and theme. */
   previousPrefix?: MarkdownPrefix;
+  /** Independent source lines for the unfinished part of a streamed reply. */
+  previousLines?: readonly string[];
+  onStreamingLines?: (lines: string[]) => void;
   previousFence?: StreamingFence;
   onStreamingFence?: (fence: StreamingFence) => void;
   previousTable?: StreamingTable;
@@ -124,6 +127,18 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     ? options.previousPrefix : undefined;
   const reusedRows = prefix?.rows ?? 0;
   const inputLines = input.slice(prefix?.text.length ?? 0).split("\n");
+  if (options.onStreamingLines && inputLines.length > 1) {
+    // Bun can keep a split line as a slice of the entire input. Reusing
+    // paragraphs, code chunks or table cells from many frames then pins
+    // every intermediate reply. Join makes a separate backing string for
+    // each changed line (a simple concatenation can stay a rope).
+    for (let i = 0; i < inputLines.length; i++) {
+      const line = inputLines[i];
+      if (!line) continue;
+      const old = options.previousLines?.[i];
+      inputLines[i] = old === line ? old : ["\n", line].join("").slice(1);
+    }
+  }
   const result: string[] = [];
   const cont: boolean[] = [];
   const join: string[] = [];
@@ -285,6 +300,9 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     settle();
   }
 
+  if (options.onStreamingLines && inputLines.length > 1) {
+    options.onStreamingLines(stableEnd ? inputLines.slice(stableEnd) : inputLines);
+  }
   if (trackPrefix && stableEnd) {
     let offset = input.length;
     for (let line = inputLines.length - 1; line >= stableEnd; line--) {

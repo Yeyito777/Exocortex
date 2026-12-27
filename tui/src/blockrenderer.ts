@@ -30,6 +30,7 @@ import { RehydratedRenderCache } from "./rehydrated-render-cache";
 
 interface MarkdownStream {
   previous?: BlockCacheEntry;
+  sourceLines?: string[];
   paragraph?: StreamingParagraph;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
@@ -38,6 +39,7 @@ interface MarkdownStream {
 
 interface BlockCacheEntry {
   titles?: ChatTitles;
+  sourceLines?: string[];
   paragraph?: StreamingParagraph;
   prefix?: MarkdownPrefix;
   fence?: StreamingFence;
@@ -524,6 +526,7 @@ export function renderBlockCached(
     : undefined;
   const result = renderBlock(block, contentWidth, toolRegistry, externalToolStyles, showToolOutput, toolCallErrored, math, chronoView, oneRow, stream, titles);
   const entry: BlockCacheEntry = {
+    sourceLines: stream?.sourceLines,
     paragraph: stream?.paragraph,
     prefix: stream?.prefix,
     fence: stream?.fence,
@@ -616,6 +619,8 @@ function renderBlock(
         // markdownWordWrap handles code blocks, tables, HRs, inline
         // formatting, and word wrapping — output is fully formatted.
         const md = markdownWordWrap(text, contentWidth, theme.reset, {
+          previousLines: stream?.previous?.sourceLines,
+          onStreamingLines: stream ? lines => { stream.sourceLines = lines; } : undefined,
           previousParagraph: stream?.previous?.paragraph,
           onStreamingParagraph: stream ? paragraph => { stream.paragraph = paragraph; } : undefined,
           displayMath: math?.render,

@@ -102,6 +102,28 @@ describe("rehydrated block render caching", () => {
     expect(kept).toHaveLength(20);
   });
 
+  for (const [kind, head, append] of [
+    ["paragraph", "", (i: number) => `Paragraph ${i} ${"plain text ".repeat(10)}ends.\n\n`],
+    ["fence", "```js\n", (i: number) => `const value${i} = "${"abc".repeat(35)}";\n`],
+    ["table", "| Key | Value |\n|---|---|\n", (i: number) => `| ${i} | ${"value ".repeat(17)} |\n`],
+  ] as const) {
+    test(`streaming ${kind} rows release old copies of the growing block`, () => {
+      const bytes = () => { Bun.gc(true); return heapStats().extraMemorySize; };
+      const block: Block = { type: "text", text: head };
+      paint(block, 150);
+      const start = bytes();
+      for (let i = 0; i < 280; i++) {
+        block.text += append(i);
+        paint(block, 150);
+      }
+      // A slice into each intermediate source retains ~140 copies of
+      // the final text. Leave room for the actual output, cache and GC.
+      const retained = bytes() - start;
+      expect(retained).toBeLessThan(50 * block.text.length);
+      expect(paint(block, 150)).toEqual(renderBlockCached({ ...block }, 150, [], [], false));
+    });
+  }
+
   test("streaming reuses only completed paragraphs and preserves copy and link metadata", () => {
     const block: Block = { type: "text", text: "" };
     paint(block, 34);
