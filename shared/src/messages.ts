@@ -375,6 +375,8 @@ export function outstandingToolCallIds(...parts: (readonly Block[])[]): string[]
 export interface ToolCallState {
   open: Map<string, ToolCallBlock>;
   failed: Set<ToolCallBlock>;
+  /** The corresponding calls may be on the far side of a page or notice. */
+  unmatchedFailures?: Set<ToolResultBlock>;
 }
 
 /**
@@ -390,7 +392,10 @@ export function trackToolCalls(
     if (block.type === "tool_call") calls.open.set(block.toolCallId, block);
     else if (block.type === "tool_result") {
       const call = calls.open.get(block.toolCallId);
-      if (call && block.isError) calls.failed.add(call);
+      if (block.isError) {
+        if (call) calls.failed.add(call);
+        else (calls.unmatchedFailures ??= new Set()).add(block);
+      }
       calls.open.delete(block.toolCallId);
     }
   }

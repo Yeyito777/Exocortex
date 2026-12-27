@@ -237,7 +237,7 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
   const lastTool = blocks.findLastIndex(isReplyToolBoundary);
   const replyStart = hidden ? blocks.length : splitReplyTextStart(blocks, lastTool);
   // What it sent other agents (exo message): a chat only agents ran shows those (tui planAgentChat).
-  const { failed } = trackToolCalls(blocks);
+  const { open, failed, unmatchedFailures } = trackToolCalls(blocks);
   const compact: Block[] = [];
   let from = 0;
   let tool = false;
@@ -248,10 +248,18 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
   for (let i = 0; i < blocks.length; i++) {
     const block = blocks[i]!;
     if ((block.type === "text" && i >= replyStart)
-        || (block.type === "tool_result" && block.images?.length)
+        // A notice can separate a send from its result, even across pages.
+        // Keep the failure for the client's cross-fragment call matching.
+        || (block.type === "tool_result" && (block.images?.length || unmatchedFailures?.has(block)))
         || (block.type === "tool_call" && !failed.has(block) && exoMessageOf(block))) {
       flush(i);
       compact.push(block);
+      from = i + 1;
+    } else if (block.type === "tool_call" && open.get(block.toolCallId) === block) {
+      // Preserve the ID, not the input. A failure in the next fragment
+      // belongs to this call, even if an earlier send used the same ID.
+      flush(i);
+      compact.push(foldedWorkBlock(block, index, i));
       from = i + 1;
     } else if (block.type === "tool_call" || block.type === "tool_result") tool = true;
   }

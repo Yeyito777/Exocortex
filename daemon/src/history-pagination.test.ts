@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { DisplayEntry } from "./display";
-import { splitReplyReveal, type Block } from "./messages";
+import { splitReplyReveal, trackToolCalls, type Block } from "./messages";
 import { buildParts, unpackBlocks } from "./display-parts";
 import type { HistoryUpdatedEvent } from "./protocol";
 import {
@@ -666,6 +666,40 @@ describe("Chat ranges", () => {
     const shown = pageDisplayHistory([user("go"), entry], 5, undefined, options).entries[1]!;
     if (shown.type !== "ai") throw new Error("missing turn");
     expect(shown.blocks.filter(block => block.type === "tool_call")).toEqual([round(false)[0]]);
+  });
+
+  test("a reminder between a failed send and its result does not make the message look delivered", () => {
+    const call = { type: "tool_call" as const, toolCallId: "s", toolName: "exo", summary: "",
+      input: { message: { conversation: "parent", text: "never arrived" } } };
+    const entries: DisplayEntry[] = [
+      user("go"),
+      { type: "ai", metadata: null, blocks: [call] },
+      { type: "system", text: "reminder" },
+      { type: "ai", metadata: null, blocks: [{ type: "tool_result", toolCallId: "s", toolName: "exo", output: "", isError: true }] },
+    ];
+    const page = pageDisplayHistory(entries, 5, undefined, options);
+    const blocks = page.entries.flatMap(e => e.type === "ai" ? e.blocks : []);
+    const { failed } = trackToolCalls(blocks);
+    expect(blocks.filter(block => block.type === "tool_call" && !failed.has(block))).toEqual([]);
+  });
+
+  test("a split error from another tool cannot undo a delivered message with the same id", () => {
+    const sent = { type: "tool_call" as const, toolCallId: "s", toolName: "exo", summary: "",
+      input: { message: { conversation: "parent", text: "delivered" } } };
+    const entries: DisplayEntry[] = [
+      user("go"),
+      { type: "ai", metadata: null, blocks: [
+        sent, { type: "tool_result", toolCallId: "s", toolName: "exo", output: "", isError: false },
+        { type: "tool_call", toolCallId: "s", toolName: "bash", input: { command: "bulky command" }, summary: "ls" },
+      ] },
+      { type: "system", text: "reminder" },
+      { type: "ai", metadata: null, blocks: [{ type: "tool_result", toolCallId: "s", toolName: "", output: "", isError: true }] },
+    ];
+    const page = pageDisplayHistory(entries, 5, undefined, options);
+    const blocks = page.entries.flatMap(e => e.type === "ai" ? e.blocks : []);
+    const { failed } = trackToolCalls(blocks);
+    expect(blocks.filter(block => block.type === "tool_call" && block.toolName === "exo" && !failed.has(block))).toEqual([sent]);
+    expect(JSON.stringify(page)).not.toContain("bulky command");
   });
 
   test("an exo message the turn sent stays whole for the agent chat; a failed one and other calls fold", () => {
