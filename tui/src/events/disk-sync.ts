@@ -101,6 +101,7 @@ interface PendingSnapshot {
   blocks: Block[];
   blockOffset: number;
   startedAt: number | undefined;
+  streamTurnId: string | undefined;
 }
 
 /** Local blocks can extend a snapshot only within the same turn and history boundary. */
@@ -110,6 +111,7 @@ export function capturePendingBlocks(state: RenderState): PendingSnapshot | null
     blocks: state.pendingAI.blocks.map(block => ({ ...block })),
     blockOffset: state.pendingAIBlockOffset,
     startedAt: state.pendingAI.metadata?.startedAt,
+    streamTurnId: state.pendingAI.metadata?.streamTurnId,
   };
 }
 
@@ -152,6 +154,8 @@ export function preserveLocalAssistantExtensionAfterDiskSync(
   // A round may have moved from pendingAI into the page. The new live tail
   // can be empty, which would otherwise make every old block look newer.
   if (before.blockOffset !== state.pendingAIBlockOffset || before.startedAt !== state.pendingAI.metadata?.startedAt) return;
+  const turnId = state.pendingAI.metadata?.streamTurnId;
+  if (before.streamTurnId && turnId && before.streamTurnId !== turnId) return;
   const after = state.pendingAI.blocks;
   const merged = mergeLocalAssistantExtension(before.blocks, after);
   if (!merged) return;

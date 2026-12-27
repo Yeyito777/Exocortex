@@ -360,8 +360,10 @@ export function handleConversationLoaded(
   // response into the next turn or show it again below its final answer.
   const localStart = state.pendingAI?.metadata?.startedAt;
   const snapshotStart = event.pendingAI?.metadata?.startedAt;
+  const localId = state.pendingAI?.metadata?.streamTurnId;
+  const snapshotId = event.pendingAI?.metadata?.streamTurnId;
   const turnEnded = localStart != null && (snapshotStart != null
-    ? snapshotStart > localStart
+    ? snapshotStart > localStart || (snapshotStart === localStart && localId && snapshotId && localId !== snapshotId)
     : !event.pendingAI && event.entries.some(entry => entry.type === "ai"
       && entry.metadata?.startedAt === localStart && entry.metadata.endedAt != null));
   const sameTurn = sameConversation && !turnEnded;

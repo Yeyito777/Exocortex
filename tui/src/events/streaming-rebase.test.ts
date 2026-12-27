@@ -144,6 +144,76 @@ for (const conflict of ["detached", "changed"] as const) {
   });
 }
 
+for (const source of ["conversation_loaded", "history_updated"] as const) {
+  test(`${source} cannot carry a longer reply across same-millisecond turn ids`, () => {
+    const state = createInitialState();
+    state.convId = convId;
+    const send = (event: Event) => handleEvent(structuredClone(event), state, daemon);
+    send({ type: "streaming_started", ...turn, snapshotKind: "start", streamTurnId: "old" });
+    send({ type: "text_chunk", convId, text: "The old answer" });
+    const pendingAI = { metadata: { ...metadata, streamTurnId: "new" }, blocks: [{ type: "text" as const, text: "The" }] };
+    const page = { convId, entries: [], contextTokens: null, toolOutputsIncluded: false, pendingAI };
+    if (source === "history_updated") send({ ...page, type: source });
+    else send({ ...page, type: source, provider: turn.provider, model: turn.model, effort: "high", fastMode: false });
+    expect(state.pendingAI).toMatchObject(pendingAI);
+  });
+}
+
+for (const snapshotKind of ["start", "catchup", "heartbeat"] as const) {
+  test(`a ${snapshotKind} after a missed stop cannot reuse the prior turn’s terminal slot`, () => {
+    const state = createInitialState();
+    state.convId = convId;
+    const send = (event: Event) => handleEvent(structuredClone(event), state, daemon);
+    send({ type: "streaming_started", ...turn, snapshotKind: "start", streamTurnId: "first", streamSeq: 1 });
+    send({ type: "text_chunk", convId, text: "Old", streamSeq: 2 });
+    send({ type: "tokens_update", convId, tokens: 42, streamSeq: 3 });
+    send({ type: "system_message", convId, text: "✗ Interrupted", color: "error", streamSeq: 4 });
+    send({ type: "streaming_started", ...turn, streamTurnId: "second", snapshotKind, streamSeq: 1 });
+    send({ type: "text_chunk", convId, text: "Next", streamSeq: 2 });
+    send({ type: "streaming_stopped", convId, persistedBlocks: [{ type: "text", text: "New" }], streamSeq: 3 });
+    expect(state.messages).toMatchObject([
+      { role: "assistant", blocks: [{ type: "text", text: "Old" }], metadata: { streamTurnId: "first", tokens: 42 } },
+      { role: "system", text: "✗ Interrupted" },
+      { role: "assistant", blocks: [{ type: "text", text: "New" }], metadata: { streamTurnId: "second", tokens: 0 } },
+    ]);
+  });
+}
+
+test("a missed stop keeps the old partial reply separate and a delayed heartbeat cannot reopen it", () => {
+  const state = createInitialState();
+  state.convId = convId;
+  const send = (event: Event) => handleEvent(structuredClone(event), state, daemon);
+  send({ type: "streaming_started", ...turn, snapshotKind: "start", streamTurnId: "old" });
+  send({ type: "text_chunk", convId, text: "Old" });
+  send({ type: "streaming_started", ...turn, snapshotKind: "start", streamTurnId: "new", startedAt: 110 });
+  send({ type: "text_chunk", convId, text: "New" });
+  send({ type: "streaming_started", ...turn, snapshotKind: "heartbeat", streamTurnId: "old", tokens: 99,
+    blocks: [{ type: "text", text: "Newer-looking old answer" }] });
+  expect(state.messages).toMatchObject([
+    { role: "assistant", blocks: [{ type: "text", text: "Old" }], metadata: { streamTurnId: "old" } },
+  ]);
+  expect(state.pendingAI).toMatchObject({
+    blocks: [{ type: "text", text: "New" }], metadata: { streamTurnId: "new", tokens: 0 },
+  });
+});
+
+test("a repeated start for the same turn retains its split tool prefix", () => {
+  const state = createInitialState();
+  state.convId = convId;
+  const send = (event: Event) => handleEvent(structuredClone(event), state, daemon);
+  const start = { type: "streaming_started" as const, ...turn, snapshotKind: "start" as const, streamTurnId: "same" };
+  const call = { type: "tool_call" as const, toolCallId: "r", toolName: "read", input: {}, summary: "Read" };
+  const result = { type: "tool_result" as const, toolCallId: "r", toolName: "read", output: "yes", isError: false };
+  send(start);
+  send({ ...call, convId });
+  send({ ...result, convId });
+  send({ type: "stream_retry", convId, attempt: 1, maxAttempts: 3, delaySec: 1, errorMessage: "retry" });
+  send(start);
+  const blocks = [call, result, { type: "text" as const, text: "Answer" }];
+  send({ type: "message_complete", convId, blocks, endedAt: 300, tokens: 30 });
+  expect(state.messages.flatMap(m => m.role === "assistant" ? m.blocks : [])).toEqual(blocks);
+});
+
 test("a shorter snapshot at the same offset still keeps local progress", () => {
   const state = createInitialState();
   state.convId = convId;

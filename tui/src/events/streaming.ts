@@ -65,6 +65,15 @@ function logOrphanToolResult(event: Extract<Event, { type: "tool_result" }>, sta
 }
 
 export function handleStreamingStarted(event: Extract<Event, { type: "streaming_started" }>, state: RenderState): void {
+  const previous = state.pendingAI?.metadata;
+  const sameTurn = !!event.streamTurnId && previous?.streamTurnId === event.streamTurnId;
+  if (previous?.streamTurnId && event.streamTurnId && !sameTurn) {
+    // Ignore a late snapshot of an older turn. A new turn after a missed
+    // stop must not reuse the old live tail, token count or terminal slot.
+    if (event.snapshotKind !== "start" && event.startedAt < previous.startedAt) return;
+    finalizePendingTurn({ convId: event.convId }, state);
+    if (event.streamSeq !== undefined) state.lastStreamSeqByConv[event.convId] = event.streamSeq;
+  }
   if (event.compactionStartedAt !== undefined) {
     state.contextCompactionStartedAt = event.compactionStartedAt;
   }
@@ -93,7 +102,7 @@ export function handleStreamingStarted(event: Extract<Event, { type: "streaming_
   if (pending.metadata && (event.snapshotKind === "start" || event.generationThroughput !== undefined)) {
     pending.metadata.generationThroughput = event.generationThroughput;
   }
-  if (event.snapshotKind === "start") {
+  if (event.snapshotKind === "start" && !sameTurn) {
     state.pendingAIBlockOffset = event.blockOffset ?? 0;
     state.pendingAIPartialCommittedBlocks = [];
   }
@@ -246,6 +255,14 @@ export function handleMessageComplete(event: Extract<Event, { type: "message_com
 }
 
 export function handleStreamingStopped(event: Extract<Event, { type: "streaming_stopped" }>, state: RenderState): void {
+  finalizePendingTurn(event, state);
+  delete state.lastStreamSeqByConv[event.convId];
+}
+
+function finalizePendingTurn(
+  event: Pick<Extract<Event, { type: "streaming_stopped" }>, "convId" | "persistedBlocks">,
+  state: RenderState,
+): void {
   // On normal completion, message_complete already finalized pendingAI.
   // On abort/error, pendingAI is still live — finalize with persisted blocks.
   if (state.pendingAI) {
@@ -284,7 +301,6 @@ export function handleStreamingStopped(event: Extract<Event, { type: "streaming_
     }
   }
   clearPendingAI(state);
-  delete state.lastStreamSeqByConv[event.convId];
 
   // Flush user-invoked notices that were intentionally kept in the live tail.
   for (const msg of state.streamingTailMessages) {
