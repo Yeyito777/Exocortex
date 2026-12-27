@@ -85,8 +85,8 @@ test("a prompt is found behind ones stored with an earlier time: a clock set bac
   // The clock goes back nine minutes after prompt 20, for good.
   const back = chat(60, n => START + n * 1000 - (n > 20 ? 9 * 60_000 : 0)).store;
   expect(back.hasMessageMetadata("chat", { queueEntryId: "queue-20" }, { since: START + 20_000 })).toBe(true);
-  // The last ten were written a day before they could be sent.
-  const late = chat(30, n => START + n * HOUR - (n >= 20 ? 24 * HOUR : 0)).store;
+  // More than a page of prompts were written a day before they could be sent.
+  const late = chat(40, n => START + n * HOUR - (n >= 20 ? 24 * HOUR : 0)).store;
   expect(late.hasMessageMetadata("chat", { queueEntryId: "queue-19" }, { since: START + 19 * HOUR })).toBe(true);
 });
 
@@ -106,13 +106,26 @@ test("a system notice at the prompt's time is not the prompt", () => {
   expect(store.hasUserTask("chat", at, "task 5")).toBe(false);
 });
 
-test("a no reads the prompts since the time alone", () => {
+test("even an exhaustive miss reads no reply or tool metadata", () => {
   const { store } = chat(400);
-  // Damage every row the search has no business with: reading its metadata would throw.
-  store.db.query("UPDATE messages SET metadata_json='{' WHERE is_real_user=0 OR sequence<?").run(4 * 380);
+  store.db.query("UPDATE messages SET metadata_json='{' WHERE is_real_user=0").run();
   const since = START + 399 * HOUR;
   expect(store.hasMessageMetadata("chat", { queueEntryId: "none" }, { since })).toBe(false);
   expect(store.hasUserTask("chat", since + 1, "none")).toBe(false);
   expect(store.completedTaskText("chat", since + 1)).toBeNull();
+  expect(store.hasMessageMetadata("chat", { queueEntryId: "none" })).toBe(false);
+});
+
+test("a recent receipt avoids old prompts, but a clock hint cannot prove a miss through damaged history", () => {
+  const { store } = chat(400);
+  store.db.query("UPDATE messages SET metadata_json='{' WHERE is_real_user=1 AND sequence<?").run(4 * 380);
+  const since = START + 399 * HOUR;
+  expect(store.hasMessageMetadata("chat", { queueEntryId: "queue-399" }, { since })).toBe(true);
+  expect(store.hasUserTask("chat", since, "task 399")).toBe(true);
+  expect(store.completedTaskText("chat", since)).toEqual(["answer 399"]);
+  // An older row could be the receipt. Treating the miss as conclusive can send a second copy.
   expect(() => store.hasMessageMetadata("chat", { queueEntryId: "none" })).toThrow();
+  expect(() => store.hasMessageMetadata("chat", { queueEntryId: "none" }, { since })).toThrow();
+  expect(() => store.hasUserTask("chat", since + 1, "none")).toThrow();
+  expect(() => store.completedTaskText("chat", since + 1)).toThrow();
 });
