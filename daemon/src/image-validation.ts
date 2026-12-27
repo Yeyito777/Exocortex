@@ -1,33 +1,8 @@
-import { inflateSync } from "node:zlib";
+import { crc32, inflateSync } from "node:zlib";
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const JPEG_SOI = Buffer.from([0xff, 0xd8]);
 const JPEG_EOI = Buffer.from([0xff, 0xd9]);
-
-let crcTable: Uint32Array | null = null;
-
-function getCrcTable(): Uint32Array {
-  if (crcTable) return crcTable;
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n++) {
-    let c = n;
-    for (let k = 0; k < 8; k++) {
-      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-    }
-    table[n] = c >>> 0;
-  }
-  crcTable = table;
-  return table;
-}
-
-function crc32(bytes: Buffer, start: number, end: number): number {
-  const table = getCrcTable();
-  let c = 0xffffffff;
-  for (let i = start; i < end; i++) {
-    c = table[(c ^ bytes[i]) & 0xff]! ^ (c >>> 8);
-  }
-  return (c ^ 0xffffffff) >>> 0;
-}
 
 function isStrictBase64(value: string): boolean {
   return value.length > 0
@@ -61,7 +36,7 @@ function isValidPng(bytes: Buffer): boolean {
 
     const type = ascii(bytes, typeStart, dataStart);
     const expectedCrc = bytes.readUInt32BE(dataEnd);
-    if (crc32(bytes, typeStart, dataEnd) !== expectedCrc) return false;
+    if (crc32(bytes.subarray(typeStart, dataEnd)) !== expectedCrc) return false;
 
     if (!sawIHDR) {
       if (type !== "IHDR" || length !== 13 || offset !== PNG_SIGNATURE.length) return false;
@@ -93,7 +68,7 @@ function isValidPng(bytes: Buffer): boolean {
     // Concatenated IDAT chunks form one zlib stream. We do not need to unfilter
     // scanlines here; zlib integrity is enough to catch corrupt payloads that
     // have a valid PNG signature/header but cannot actually be decoded.
-    inflateSync(Buffer.concat(idatChunks));
+    inflateSync(idatChunks.length === 1 ? idatChunks[0]! : Buffer.concat(idatChunks));
     return true;
   } catch {
     return false;

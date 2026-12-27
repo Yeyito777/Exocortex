@@ -40,6 +40,16 @@ function corruptFirstPngIdatByte(base64: string): Buffer {
 }
 
 describe("read tool image validation", () => {
+  test("checks each PNG chunk and the combined image stream", () => {
+    // The same 1x1 image split across two IDATs, then a damaged zlib stream
+    // with correct PNG chunk checksums.
+    const split = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAA0lEQVR42mMMRGo9AAAACElEQVT8/x8AAwMCAAT/1ckAAAAASUVORK5CYII=";
+    const damaged = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMAAN2UxdkAAAAASUVORK5CYII=";
+    expect(isValidImagePayload("image/png", split)).toBe(true);
+    expect(isValidImagePayload("image/png", corruptFirstPngIdatByte(split).toString("base64"))).toBe(false);
+    expect(isValidImagePayload("image/png", damaged)).toBe(false);
+  });
+
   for (const ext of ["heic", "HEIC", "heif"]) {
     test(`converts .${ext} photos to a provider-safe JPEG`, async () => {
       const filePath = await tempFile(`photo.${ext}`, HEIC_BYTES);
