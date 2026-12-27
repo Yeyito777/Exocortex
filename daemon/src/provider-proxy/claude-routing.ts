@@ -22,7 +22,7 @@
 import { CLAUDE_RATE_LIMIT_HEADER, CLAUDE_ACCOUNT_HEADER, CLAUDE_FABLE_TURN_HEADER, applyUsageHeaders, rateLimitInfoFromHeaders } from "../providers/anthropic/usage";
 import { isFableModel } from "../providers/anthropic/models";
 import { isSubscriptionBlockedText } from "../providers/anthropic/stream";
-import { beginAccountTurn, beginApiCreditTurn, getConversationAccount, multipleClaudeAccounts, noteAccountAuthFailure, noteAccountSubscriptionBlock, routeClaudeTurn, touchConversationAccount, touchConversationCredit } from "../providers/anthropic/account-pool";
+import { beginAccountTurn, beginApiCreditTurn, getConversationAccount, multipleClaudeAccounts, noteAccountAuthFailure, noteAccountSubscriptionBlock, refreshConversationRoute, routeClaudeTurn, touchConversationAccount, touchConversationCredit } from "../providers/anthropic/account-pool";
 import type { RouteDecision } from "../providers/anthropic/routing";
 import { MAIN_ACCOUNT_ID } from "../providers/anthropic/accounts";
 import {
@@ -126,7 +126,7 @@ export function createProxiedClaudeRouter(deps: ProxiedClaudeRouterDeps = {}): P
           },
           release() {
             meter.flushAll();
-            if (key) touchConversationCredit(key, apiCredit.id);
+            if (key) refreshConversationRoute(key, { apiCredit: apiCredit.id });
             endCreditTurn();
           },
         };
@@ -167,7 +167,7 @@ export function createProxiedClaudeRouter(deps: ProxiedClaudeRouterDeps = {}): P
           noteAccountAuthFailure(account, reason);
         },
         release() {
-          if (key) touchConversationAccount(key, account);
+          if (key) refreshConversationRoute(key, { account });
           endTurn();
         },
       };

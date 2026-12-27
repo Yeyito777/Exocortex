@@ -6,7 +6,7 @@ import { PROVIDER_PROXY_ACCOUNT_MOVE_HEADER, PROVIDER_PROXY_API_CREDITS_HEADER, 
 import { writeExocortexConfig } from "@exocortex/shared/config";
 import { refreshApiCreditSecrets, setApiCreditSecretsForTests, usableApiCreditKey } from "../providers/anthropic/api-credits";
 import { addClaudeAccount, setClaudeAccountsFileForTests } from "../providers/anthropic/accounts";
-import { claudeAccountsInfo, getConversationAccount, setAssignmentsFileForTests } from "../providers/anthropic/account-pool";
+import { claudeAccountsInfo, conversationOnApiCredits, getConversationAccount, setAssignmentsFileForTests } from "../providers/anthropic/account-pool";
 import { setClaudeAuthProbeForTests } from "../providers/anthropic/auth-cache";
 import { applyUsageHeaders, CLAUDE_ACCOUNT_HEADER, CLAUDE_RATE_LIMIT_HEADER, clearUsage, getAccountLimitedUntil, getAccountUsage } from "../providers/anthropic/usage";
 import type { ClaudeAuthStatus } from "../providers/anthropic/types";
@@ -171,6 +171,47 @@ describe("proxied Claude requests are routed across the remote's pool", () => {
     expect(stayed.text).toBe("served by max2");
     expect(stayed.headers[PROVIDER_PROXY_ACCOUNT_MOVE_HEADER]).toBeUndefined();
     expect(upstream.calls).toHaveLength(3);
+  });
+
+  test("a stream ending after a concurrent request moved accounts cannot undo the move", async () => {
+    report("main", 10, 2 * H, 20, 30 * H);
+    report("max2", 10, 3 * H, 20, 96 * H);
+    const opened = Promise.withResolvers<ReadableStreamDefaultController<Uint8Array>>();
+    const { send } = await proxied({
+      calls: [],
+      answer(account, call) {
+        if (call === 1) return new Response(new ReadableStream({ start(controller) { opened.resolve(controller); } }));
+        if (account !== "main") return ok(account);
+        return new Response("limited", { status: 429, headers: limiterHeaders("rejected", 1, 0.5, {
+          "anthropic-ratelimit-unified-reset": String(Math.floor(Date.now() / 1000) + 2 * H),
+        }) });
+      },
+    });
+    const old = send("test/overlap");
+    const stream = await opened.promise;
+    try {
+      expect(await send("test/overlap")).toMatchObject({ status: 200, text: "served by max2" });
+      expect(getConversationAccount("proxy:test/overlap")?.account).toBe("max2");
+    } finally {
+      stream.close();
+      await old;
+    }
+    expect(getConversationAccount("proxy:test/overlap")?.account).toBe("max2");
+  });
+
+  test("a proxied conversation stays running until its last concurrent request ends", async () => {
+    const router = createProxiedClaudeRouter({ route: async () => ({ account: "main", reason: "new", detail: "test" }) });
+    const key = "proxy:test/parallel";
+    const first = await router.lease(key);
+    const second = await router.lease(key);
+    const current = () => claudeAccountsInfo().accounts.find(account => account.id === "main");
+    try {
+      first.release();
+      expect(current()).toMatchObject({ activeTurns: 1, conversations: [{ convId: key, running: true }] });
+    } finally {
+      second.release();
+    }
+    expect(current()).toMatchObject({ activeTurns: 0, conversations: [{ convId: key, running: false }] });
   });
 
   test("with every account limited the refusal goes back to the client instead of looping", async () => {
@@ -356,6 +397,26 @@ describe("proxied Claude requests on API credits", () => {
     expect(upstream.calls.map(call => call.init.headers["x-api-key"])).toEqual(["value-of-ANTHROPIC_API_KEY_MAIN_CREDITS", "value-of-ANTHROPIC_API_KEY_MAX2_CREDITS"]);
     expect((response.headers as unknown as Record<string, string>)[PROVIDER_PROXY_API_CREDITS_HEADER]).toBe("max2");
     expect(usableApiCreditKey()?.id).toBe(KEYS[1]);
+  });
+
+  test("a late credit stream cannot switch a conversation back from its subscription", async () => {
+    const apiCredit = usableApiCreditKey();
+    expect(apiCredit).toBeTruthy();
+    let credits = true;
+    const router = createProxiedClaudeRouter({
+      route: async () => ({ account: "main", reason: "new", detail: "test", apiCredit: credits ? apiCredit : null }),
+    });
+    const key = "proxy:test/credits";
+    const first = await router.lease(key, undefined, { apiCredits: true });
+    try {
+      expect(conversationOnApiCredits(key)).toBe(true);
+      credits = false;
+      (await router.lease(key, undefined, { apiCredits: true })).release();
+      expect(conversationOnApiCredits(key)).toBe(false);
+    } finally {
+      first.release();
+    }
+    expect(conversationOnApiCredits(key)).toBe(false);
   });
 
   test("a conversation that may not use API credits is never signed with a key, and the header stays here", async () => {

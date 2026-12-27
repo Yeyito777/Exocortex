@@ -100,8 +100,8 @@ let assignmentsFileOverride: string | null = null;
 let assignments: Map<string, Assignment> | null = null;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
 const activeTurns = new Map<string, number>();
-/** Conversations with a turn running now, and the account it runs on. */
-const runningConversations = new Map<string, string>();
+/** A proxied conversation can have several requests streaming on the same account. */
+const runningConversations = new Map<string, Map<string, number>>();
 /** Turns running on API credits now (api-credits.ts), by key. */
 const activeCreditTurns = new Map<string, number>();
 /** Each conversation's CreditState, for the switch notices; saved, so a restart is no switch. */
@@ -275,6 +275,16 @@ export function touchConversationAccount(convId: string, account: string, now = 
   scheduleSave();
 }
 
+/** Extend a streaming request's cache lifetime only while its route is still
+ * current. A later request may already have moved the conversation. */
+export function refreshConversationRoute(convId: string, route: { account: string } | { apiCredit: string }): void {
+  if ("apiCredit" in route) {
+    if (loadCredits().get(convId)?.key === route.apiCredit) touchConversationCredit(convId, route.apiCredit);
+  } else if (getConversationAccount(convId)?.account === route.account) {
+    touchConversationAccount(convId, route.account);
+  }
+}
+
 /** A turn starts on API credits; returns its end. It counts toward no subscription account. */
 export function beginApiCreditTurn(key: ApiCreditKey): () => void {
   const first = !activeCreditTurns.has(key.id);
@@ -295,18 +305,29 @@ export function beginApiCreditTurn(key: ApiCreditKey): () => void {
   };
 }
 
+function changeActiveTurns(counts: Map<string, number>, account: string, delta: 1 | -1): void {
+  const count = (counts.get(account) ?? 0) + delta;
+  if (count > 0) counts.set(account, count);
+  else counts.delete(account);
+}
+
 export function beginAccountTurn(account: string, convId?: string): () => void {
-  activeTurns.set(account, (activeTurns.get(account) ?? 0) + 1);
-  if (convId) runningConversations.set(convId, account);
+  changeActiveTurns(activeTurns, account, 1);
+  const counts = convId ? runningConversations.get(convId) ?? new Map<string, number>() : null;
+  if (convId && counts) {
+    changeActiveTurns(counts, account, 1);
+    runningConversations.set(convId, counts);
+  }
   emitClaudeAccountsChanged();
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    const left = (activeTurns.get(account) ?? 1) - 1;
-    if (left > 0) activeTurns.set(account, left);
-    else activeTurns.delete(account);
-    if (convId && runningConversations.get(convId) === account) runningConversations.delete(convId);
+    changeActiveTurns(activeTurns, account, -1);
+    if (convId && counts) {
+      changeActiveTurns(counts, account, -1);
+      if (!counts.size && runningConversations.get(convId) === counts) runningConversations.delete(convId);
+    }
     emitClaudeAccountsChanged();
   };
 }
@@ -837,7 +858,7 @@ export function claudeAccountsInfo(currentConvId: string | null = null, now = Da
   for (const [convId, entry] of loadAssignments()) {
     // Hidden app conversations are never shown (docs/app-api.md).
     if (isHiddenConversation(convId)) continue;
-    const running = runningConversations.get(convId) === entry.account;
+    const running = runningConversations.get(convId)?.has(entry.account) ?? false;
     const warm = entry.lastUsedAt >= warmSince;
     if (!running && !warm) continue;
     const list = byAccount.get(entry.account) ?? [];
