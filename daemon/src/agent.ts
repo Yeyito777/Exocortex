@@ -73,9 +73,10 @@ export interface AgentCallbacks {
    * user messages to inject into the conversation before the next API call.
    * A preemption without a tool boundary only takes explicit steers.
    * With `taken`, commits exactly those: queued input a provider running its
-   * own agent loop already took into its request.
+   * own agent loop already took into its request. Reserve those inputs
+   * immediately, then wait for any previous receipt to join the transcript.
    */
-  drainNextTurnMessages?(taken?: QueuedInput[], reason?: "preemption"): ApiMessage[] | Promise<ApiMessage[]>;
+  drainNextTurnMessages?(taken?: QueuedInput[], reason?: "preemption", previousReceipt?: Promise<void>): ApiMessage[] | Promise<ApiMessage[]>;
   /**
    * Take the text/thinking a provider attempt streamed before queued user input
    * preempted it, resetting the live partial state. The loop commits it as an
@@ -252,6 +253,7 @@ export async function runAgentLoop(
   let lastInputTokens = 0;
   let lastOutputTokens = 0;
   let contextCompacted = false;
+  let applyingInput: Promise<void> | undefined;
   // Diagnostics should describe this turn's delta, not duplicate every historic
   // tool result on every provider round. Object identity survives normal replay;
   // checkpoint replacements are intentionally treated as newly submitted once.
@@ -389,16 +391,25 @@ export async function runAgentLoop(
             callbacks.onGenerationRate?.(rate);
           },
           onQueuedInput: async (inputs) => {
-            const injected = await callbacks.drainNextTurnMessages?.(inputs) ?? [];
-            messages.push(...injected);
-            newMessages.push(...injected);
-            if (state) {
-              state.completedMessages = [...newMessages];
-              state.contextMessages = [...messages];
+            const previous = applyingInput;
+            const done = Promise.withResolvers<void>();
+            applyingInput = done.promise;
+            try {
+              const injected = await callbacks.drainNextTurnMessages?.(inputs, undefined, previous) ?? [];
+              if (!injected.length) return injected;
+              messages.push(...injected);
+              newMessages.push(...injected);
+              if (state) {
+                state.completedMessages = [...newMessages];
+                state.contextMessages = [...messages];
+              }
+              callbacks.onRecoveryStateUpdate?.();
+              log("info", `agent: round ${round}: provider took ${injected.length} next-turn queued message(s)`);
+              return injected;
+            } finally {
+              if (applyingInput === done.promise) applyingInput = undefined;
+              done.resolve();
             }
-            callbacks.onRecoveryStateUpdate?.();
-            log("info", `agent: round ${round}: provider took ${injected.length} next-turn queued message(s)`);
-            return injected;
           },
         }, {
           system: options.system,

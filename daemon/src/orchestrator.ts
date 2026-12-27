@@ -2305,7 +2305,10 @@ async function orchestrateAdmittedAssistantTurn(
       // potentially long mid-turn compaction or next provider request.
       persistCompletedTurnPrefix();
     },
-    drainNextTurnMessages: (taken, reason) => convStore.storeTakenMessages(taken, async () => {
+    drainNextTurnMessages: (taken, reason, previousReceipt) => convStore.storeTakenMessages(taken, async () => {
+      // A second receipt needs the first prompt in both the stored
+      // checkpoint prefix and the agent's in-memory transcript.
+      if (previousReceipt) await previousReceipt;
       // A steer can interrupt generation before any tool call. Other input
       // must stay queued until a real boundary, even when a steer arrives.
       const steerOnly = reason === "preemption" && !preemptedAtBoundary;

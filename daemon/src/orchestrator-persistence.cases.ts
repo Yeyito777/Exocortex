@@ -17,7 +17,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import { createOpenAIEventAccumulator } from "./providers/openai/stream";
 import { getStaleStreams } from "./streaming";
-import { pushGlobalIdleQueuedMessage, setMessageQueuePersistenceFailureForTest } from "./message-queue";
+import { pushGlobalIdleQueuedMessage, setMessageQueuePersistenceFailureForTest, storingTakenMessage } from "./message-queue";
 import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 import {
   beginPendingSubagentNotification,
@@ -905,6 +905,35 @@ describe("instant steering", () => {
     expect(persisted.filter(message => message.metadata?.queueEntryId === "burst-1")).toHaveLength(1);
     expect(events.filter(event => event.type === "user_message" && event.queueId === "burst-1")).toHaveLength(1);
     expect(getQueuedMessages(convId)).toEqual([]);
+  });
+
+  test("overlapping provider receipts reserve both messages and commit each checkpoint in order", async () => {
+    const convId = id("provider-input-overlap");
+    create(convId, "anthropic", "claude-opus-5-5");
+    const fakeStream = (async (_provider, _messages, _model, streamCallbacks, options) => {
+      const queued = options!.queuedInput!;
+      const unsubscribe = queued.subscribe(() => {});
+      try {
+        await pushQueuedMessage(convId, "first", "next-turn", undefined, undefined, undefined, "burst-a");
+        await pushQueuedMessage(convId, "second", "next-turn", undefined, undefined, undefined, "burst-b");
+        const [one, two] = queued.pending();
+        const first = streamCallbacks.onQueuedInput!([one!]);
+        const second = streamCallbacks.onQueuedInput!([two!]);
+        expect(storingTakenMessage("burst-a")).toBeDefined();
+        expect(storingTakenMessage("burst-b")).toBeDefined();
+        const receipts = await Promise.all([first, second]);
+        expect(receipts.map(messages => messages.map(m => m.content))).toEqual([[one!.text], [two!.text]]);
+        return finalAnswer("ok");
+      } finally {
+        unsubscribe();
+      }
+    }) as typeof streamMessage;
+    const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, "start", Date.now(), callbacks(fakeStream));
+    expect(outcome.error).toBeUndefined();
+    expect(getQueuedMessages(convId)).toEqual([]);
+    const prompts = loadPersisted(convId)!.messages.filter(message => message.metadata?.queueEntryId);
+    expect(prompts.map(m => m.metadata?.queueEntryId)).toEqual(["burst-a", "burst-b"]);
+    expect(prompts[1]!.contextCheckpoint!.transcriptHistoryCount).toBe(prompts[0]!.contextCheckpoint!.transcriptHistoryCount + 1);
   });
 
   test("a steer that arrives before the request is sent joins it without a wasted request", async () => {
