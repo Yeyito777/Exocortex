@@ -949,7 +949,7 @@ async function orchestrateAdmittedAssistantTurn(
   // compaction. A daemon crash before the first streamed block cannot lose it.
   // The transcript now durably records this queue identity. Removing the queue
   // only after that flush closes the message-loss window on daemon crashes.
-  if (options.queueEntryId) convStore.removeDeliveredMessages([options.queueEntryId]);
+  if (options.queueEntryId) convStore.removeDeliveredMessages([options.queueEntryId], acceptedUserMessage !== null);
   if (options.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
 
   if (blockedByKey && acceptedUserMessage) {

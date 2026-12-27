@@ -88,6 +88,16 @@ describe("durable daemon message queue", () => {
     } finally { setSystemTime(); }
   });
 
+  test("a command without a stored prompt remains queued on a refused removal", async () => {
+    const { id, createdAt } = await pushGlobalIdleQueuedMessage("conv-a", "/replay", undefined, { command: { name: "/replay" } });
+    setMessageQueuePersistenceFailureForTest(new Error("disk full"));
+    try {
+      expect(() => removeDeliveredMessages([id], false)).toThrow("disk full");
+      expect(getQueuedMessageById(id)?.command?.name).toBe("/replay");
+      expect(queuedMessageDelivered(id, createdAt)).not.toBe(true);
+    } finally { setMessageQueuePersistenceFailureForTest(null); }
+  });
+
   test("rolls back in-memory mutations when durable queue persistence fails", async () => {
     setMessageQueuePersistenceFailureForTest(new Error("queue disk unavailable"));
     await expect(pushQueuedMessage("conv-a", "not durable", "next-turn", undefined, undefined, undefined, "failed-id"))

@@ -2652,17 +2652,22 @@ describe("subagent completion is owned by the turn, not its starter", () => {
   });
 });
 
-describe("a failed queued successor never leaves the conversation streaming", () => {
-  test("a successor whose preflight throws settles the handoff and the predecessor's outcome", async () => {
-    const convId = id("successor-preflight-throws");
+describe("a queue write failure never leaves the conversation streaming", () => {
+  test.each(["prompt", "cleanup"])("a refused successor %s write settles the handoff and the predecessor's outcome", async failure => {
+    const convId = id("successor-write-failure"), key = crypto.randomUUID();
     create(convId, "openai", "gpt-5.6-sol");
+    const store = await import("./conversations");
+    const append = store.appendMessages;
+    const write = spyOn(store, "appendMessages").mockImplementation((id, messages, options) => {
+      if (failure === "prompt" && messages.some(message => message.metadata?.queueEntryId === key)) throw new Error("disk full");
+      return append(id, messages, options);
+    });
     let calls = 0;
     const fakeStream = (async () => {
       calls += 1;
       if (calls === 1) {
-        pushQueuedMessage(convId, "queued during the turn", "message-end", undefined, undefined, undefined, "successor-entry");
-        // The successor's queue removal fails (e.g. disk full).
-        setMessageQueuePersistenceFailureForTest(new Error("disk full"));
+        await pushQueuedMessage(convId, "queued during the turn", "message-end", undefined, undefined, undefined, key);
+        if (failure === "cleanup") setMessageQueuePersistenceFailureForTest(new Error("disk full"));
       }
       return { text: "done", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "done" }], toolCalls: [], inputTokens: 1, outputTokens: 1 };
     }) as typeof streamMessage;
@@ -2670,7 +2675,10 @@ describe("a failed queued successor never leaves the conversation streaming", ()
       const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, "first", Date.now(), callbacks(fakeStream));
       expect(outcome.ok).toBe(true);
       expect(isStreaming(convId)).toBe(false);
+      expect(calls).toBe(failure === "cleanup" ? 2 : 1);
+      expect(getQueuedMessages(convId).map(entry => entry.id)).toEqual(failure === "cleanup" ? [] : [key]);
     } finally {
+      write.mockRestore();
       setMessageQueuePersistenceFailureForTest(null);
     }
   });

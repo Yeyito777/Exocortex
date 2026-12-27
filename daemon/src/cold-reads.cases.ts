@@ -250,6 +250,31 @@ test("a report whose delivery failed after it was stored is not delivered again"
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
 
+test.each(["sync", "async"])("a refused %s cleanup write cannot restore a delivered prompt", async mode => {
+  const key = crypto.randomUUID();
+  const id = cold(prompt("sent once", LONG_AGO + 1, key));
+  convStore.setActiveJob(id, new AbortController(), Date.now());
+  await convStore.pushQueuedMessage(id, "sent once", "message-end", undefined, undefined, undefined, key, LONG_AGO);
+  await convStore.pushQueuedMessage(id, "waiting", "message-end");
+  const fault = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(() => {
+    const error = new Error("prompt stored, cleanup refused");
+    if (mode === "sync") throw error;
+    return Promise.reject(error);
+  });
+  try {
+    const checked = await convStore.dropDeliveredQueueEntries();
+    expect(convStore.getQueuedMessageById(key)).toBeUndefined();
+    await handle(client, { type: "unqueue_message", reqId: key, queueId: key, requirePresent: true });
+    expect(events.find(event => event.reqId === key)?.type).toBe("error");
+    expect(checked).toBe(1);
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(["waiting"]);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(["waiting"]);
+  } finally {
+    fault.mockRestore();
+    convStore.clearActiveJob(id);
+  }
+});
+
 test.each(["edit", "pullback", "legacy", "replay", "move", "waiting"])("a restored entry is verified before a late %s", async mode => {
   const key = crypto.randomUUID();
   const id = cold(prompt("sent once", LONG_AGO + 1, mode === "waiting" ? undefined : key));

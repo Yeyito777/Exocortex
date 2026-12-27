@@ -11,6 +11,7 @@ import { isFastMode, type FastMode } from "@exocortex/shared/messages";
  */
 
 import { randomUUID } from "node:crypto";
+import { log } from "./log";
 import type { ImageAttachment } from "./messages";
 import type { QueuedInputOffers } from "./providers/types";
 import type { QueueTiming, QueuedMessageInfo, QueueWaitTarget, UserMessageAutomation } from "./protocol";
@@ -442,19 +443,37 @@ export function removeQueuedMessageById(id: string): boolean {
   return true;
 }
 
-export function removeQueuedMessagesById(ids: Iterable<string>): number {
+function removeEntries(ids: Iterable<string>, promptStored: boolean): number {
   const remove = new Set(ids);
   if (remove.size === 0) return 0;
-  const before = messages.length;
-  const removed = before - messages.filter(entry => !remove.has(entry.id)).length;
-  if (removed > 0) mutateAndCommit(() => { messages = messages.filter(entry => !remove.has(entry.id)); });
+  const remaining = messages.filter(entry => !remove.has(entry.id));
+  const removed = messages.length - remaining.length;
+  if (removed === 0) return 0;
+  if (!promptStored) {
+    mutateAndCommit(() => { messages = remaining; });
+  } else {
+    // History already owns these prompts. Even if the cleanup write fails
+    // synchronously, restoring them would allow a second delivery or edit.
+    messages = remaining;
+    try { void saveQueue(); }
+    catch (error) {
+      pendingSnapshot = null;
+      log("warn", `message queue: delivered prompt cleanup will retry: ${error instanceof Error ? error.message : error}`);
+    }
+    changed();
+  }
   return removed;
 }
 
-/** These entries' prompts are stored in their conversations. */
-export function removeDeliveredMessages(ids: readonly string[]): number {
+export function removeQueuedMessagesById(ids: Iterable<string>): number {
+  return removeEntries(ids, false);
+}
+
+/** Only commands such as /compact can be consumed without storing a prompt. */
+export function removeDeliveredMessages(ids: readonly string[], promptStored = true): number {
+  const removed = removeEntries(ids, promptStored);
   for (const id of ids) settledIds.add(id);
-  return removeQueuedMessagesById(ids);
+  return removed;
 }
 
 /** Something made at this time, by a client's clock too, is no earlier daemon's. False for a missing or wrong time. */
