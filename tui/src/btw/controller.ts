@@ -6,7 +6,7 @@ import { appendStartingBtwFollowup, createStartingBtw } from "./state";
 export interface BtwDaemonActions {
   startBtw(convId: string, sessionId: string, query: string, startedAt: number): void;
   followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number): void;
-  closeBtw(convId: string, sessionId?: string): void;
+  closeBtw(convId: string, sessionId?: string, expectedTurnId?: string): void;
 }
 
 /** Start a panel, or append a follow-up when that conversation already owns one. */
@@ -44,5 +44,11 @@ export function closeBtwSession(state: RenderState, daemon: BtwDaemonActions): v
   if (!session) return;
   if (state.chatFocus === "btw") focusPrompt(state);
   state.btw = null;
-  daemon.closeBtw(session.sourceConvId, session.sessionId);
+  daemon.closeBtw(session.sourceConvId, session.sessionId, session.turns.at(-1)?.id ?? session.sessionId);
+}
+
+/** A refused aside may arrive after another question or a switch to a
+ * different chat. Keep the command intact for editing in its own chat. */
+export function keepRefusedBtw(state: RenderState, convId: string, query: string): void {
+  state.keptDrafts.set({ role: "user", text: `/btw ${query}`, metadata: null }, convId);
 }

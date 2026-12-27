@@ -195,6 +195,7 @@ export class DaemonClient {
    */
   private unresolvedSendCommands = new Map<string, { command: ReplayableSendCommand; sequence: number; writes: number; conflictingEcho?: true }>();
   private readonly btwMutationReplay = new BtwMutationReplay();
+  private refusedBtw?: (convId: string, query: string) => void;
   /** Original issuance order shared by connected-unresolved and offline commands. */
   private commandSequences = new WeakMap<Command, number>();
   private nextCommandSequence = 0;
@@ -623,6 +624,10 @@ export class DaemonClient {
     });
   }
 
+  onBtwQuestionRefused(handler: (convId: string, query: string) => void): void {
+    this.refusedBtw = handler;
+  }
+
   onConnectionLost(handler: (shutdownMode: DaemonShutdownMode | null) => void): void {
     this.onDisconnect = handler;
   }
@@ -813,15 +818,16 @@ export class DaemonClient {
   }
 
   startBtw(convId: string, sessionId: string, query: string, startedAt: number): void {
-    this.send({ type: "btw_query", reqId: btwRequestId("query", sessionId), convId, sessionId, query, startedAt });
+    this.send({ type: "btw_query", requireAbsent: true, reqId: btwRequestId("query", sessionId), convId, sessionId, query, startedAt });
   }
 
   followupBtw(convId: string, sessionId: string, turnId: string, query: string, startedAt: number): void {
     this.send({ type: "btw_followup", reqId: btwRequestId("followup", sessionId, turnId), convId, sessionId, turnId, query, startedAt });
   }
 
-  closeBtw(convId: string, sessionId?: string): void {
-    this.send({ type: "btw_close", reqId: btwRequestId("close", sessionId), convId, sessionId });
+  closeBtw(convId: string, sessionId?: string, expectedTurnId?: string): void {
+    this.send({ type: "btw_close", reqId: btwRequestId("close", sessionId, expectedTurnId), convId, sessionId,
+      ...(expectedTurnId ? { expectedTurnId } : {}) });
   }
 
   ping(): void {
@@ -2018,7 +2024,8 @@ export class DaemonClient {
         this.settleQueueCommands(event);
         this.settleUnwindCommand(event);
         if ((event.type === "ack" || event.type === "error") && event.reqId) this.unresolvedStops.delete(event.reqId);
-        this.btwMutationReplay.settle(event);
+        const refused = this.btwMutationReplay.settle(event);
+        if (refused) this.refusedBtw?.(refused.convId, refused.query);
         let handledByCallback = this.settleSendCommand(event);
 
         // Intercept request-scoped responses so they do not also surface as

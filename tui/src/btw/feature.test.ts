@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { DaemonClient } from "../client";
 import { getBtwPanelPreferredHeight, renderBtwPanel } from "./panel";
 import { tryCommand } from "../commands";
 import { handleEvent } from "../events";
@@ -10,7 +11,7 @@ import type { BtwPanelState } from "./state";
 import { termWidth } from "../textwidth";
 import { theme } from "../theme";
 import { hexToAnsi } from "../theme";
-import { closeBtwSession, startBtwSession } from "./controller";
+import { closeBtwSession, keepRefusedBtw, startBtwSession } from "./controller";
 
 function panelState(overrides: Partial<BtwPanelState> = {}): BtwPanelState {
   const state = Object.assign({
@@ -149,7 +150,7 @@ describe("BTW session controller", () => {
 
     closeBtwSession(state, daemon);
     expect(state.btw).toBeNull();
-    expect(calls.at(-1)).toEqual(["close", "conv-1", "stable-session"]);
+    expect(calls.at(-1)).toEqual(["close", "conv-1", "stable-session", "stable-session"]);
   });
 
   test("appends a follow-up to the existing optimistic panel", () => {
@@ -783,5 +784,62 @@ describe("BTW foreground panel", () => {
     expect(handleFocusedKey({ type: "ctrl-u" }, state)).toEqual({ type: "handled" });
     expect(state.btw.scrollOffset).toBe(0);
     expect(state.scrollOffset).toBeGreaterThan(0);
+  });
+});
+
+describe("aside requests racing a peer", () => {
+  function setup() {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire._connected = true;
+    const sent: Record<string, string>[] = [];
+    wire.socket = { write(line: string) { sent.push(JSON.parse(line)); } };
+    client.onBtwQuestionRefused((convId, query) => keepRefusedBtw(state, convId, query));
+    const receive = (event: object) => wire.onData(JSON.stringify({ convId: "conv-1", sessionId: "btw-1", ...event }) + "\n");
+    return { state, client, wire, sent, receive };
+  }
+
+  test("a new question requires an empty panel and a close targets the last reviewed turn", () => {
+    const { state, client, sent } = setup();
+    startBtwSession(state, client, "first", () => "btw-1");
+    expect(sent[0]).toMatchObject({ type: "btw_query", requireAbsent: true });
+    state.btw = panelState({ phase: "complete" });
+    startBtwSession(state, client, "follow-up", () => "second");
+    closeBtwSession(state, client);
+    expect(sent.at(-1)).toMatchObject({ type: "btw_close", sessionId: "btw-1", expectedTurnId: "second" });
+  });
+
+  test("a delayed close refusal cannot retire a newer close for the same session", () => {
+    const { state, client, sent, receive, wire } = setup();
+    state.btw = panelState();
+    closeBtwSession(state, client);
+    state.btw = panelState({ phase: "complete" });
+    startBtwSession(state, client, "follow-up", () => "second");
+    closeBtwSession(state, client);
+    receive({ type: "btw_mutation_settled", mutation: "close", reqId: sent[0]!.reqId, refusal: "older question" });
+    expect(wire.btwMutationReplay.size).toBe(1);
+    receive({ type: "btw_mutation_settled", mutation: "close", reqId: sent.at(-1)!.reqId });
+    expect(wire.btwMutationReplay.size).toBe(0);
+  });
+
+  for (const mutation of ["start", "followup"]) test(`a refused ${mutation} is kept once for its own chat`, () => {
+    const { state, client, sent, receive, wire } = setup();
+    const start = mutation === "start";
+    if (!start) state.btw = panelState({ phase: "complete" });
+    startBtwSession(state, client, "line 1\nline 2", () => start ? "btw-1" : "second");
+    const reqId = sent[0]!.reqId;
+    state.convId = "other";
+    state.inputBuffer = "newer";
+    const refusal = { type: "btw_mutation_settled", reqId, mutation, turnId: start ? undefined : "second", refusal: "not sent" };
+    receive({ ...refusal, reqId: "different" });
+    expect(state.keptDrafts.size).toBe(0);
+    expect(wire.btwMutationReplay.size).toBe(1);
+    receive(refusal);
+    receive({ type: "error", reqId, message: "not sent" });
+    expect(wire.btwMutationReplay.size).toBe(0);
+    expect([...state.keptDrafts].map(([m, id]) => [m.text, id])).toEqual([["/btw line 1\nline 2", "conv-1"]]);
+    expect(state.inputBuffer).toBe("newer");
   });
 });

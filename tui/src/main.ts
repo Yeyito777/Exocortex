@@ -137,7 +137,7 @@ import { FirstTextUX } from "./first-text";
 import type { SidebarViewHint } from "@exocortex/shared/sidebar-first-page";
 import { applyMachineResources, machineResourcesDisconnected, machineResourcesRouteSwitched, ResourcesShapes } from "./machine-resources";
 import { applyTuiStartingState, availableStartingConversationId, applyRouteViewState, captureRouteViewState, captureTuiStartingState, daemonRouteKey, loadTuiStartingState, RouteViewStates, saveTuiStartingState } from "./startingstate";
-import { closeBtwSession, startBtwSession } from "./btw/controller";
+import { closeBtwSession, keepRefusedBtw, startBtwSession } from "./btw/controller";
 import { conversationById, createSidebarState } from "./sidebar/state";
 import { DONE_FOLDER_NAME } from "./sidebar/doneaction";
 import { addOptimisticConversation, focusConversationById, rememberEnteredConversation, sidebarConversationsOnScreen } from "./sidebar";
@@ -3084,6 +3084,7 @@ async function main(): Promise<void> {
       scheduleRender();
     },
   });
+  daemon.onBtwQuestionRefused((convId, query) => keepRefusedBtw(state, convId, query));
   daemon.onConnectionLost(handleDaemonConnectionLost);
   prepareVoiceRecorder();
   voiceInput = createVoiceInputController(state, daemon, scheduleRender, {

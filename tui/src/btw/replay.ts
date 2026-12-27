@@ -34,13 +34,15 @@ export class BtwMutationReplay {
     return this.unresolved.values();
   }
 
-  settle(event: Event): void {
+  settle(event: Event): Exclude<ReplayableBtwCommand, { type: "btw_close" }> | undefined {
     if (event.type === "error" && event.reqId) {
       // The daemon answered this exact mutation with a failure. Replaying it on
       // every reconnect would repeat the failure (and a BTW query's LLM call).
       // Persistence failures are reported without a reqId and stay replayable.
       for (const [convId, pending] of this.unresolved) {
-        if (pending.command.reqId === event.reqId) this.unresolved.delete(convId);
+        if (pending.command.reqId !== event.reqId || (event.convId && event.convId !== convId)) continue;
+        this.unresolved.delete(convId);
+        return pending.command.type === "btw_close" ? undefined : pending.command;
       }
       return;
     }
@@ -52,12 +54,12 @@ export class BtwMutationReplay {
     const mutation = command.type === "btw_query"
       ? "start"
       : command.type === "btw_followup" ? "followup" : "close";
-    if (event.type === "btw_mutation_settled"
-        && event.mutation === mutation
-        && (!command.sessionId || event.sessionId === command.sessionId)
-        && (command.type !== "btw_followup" || event.turnId === command.turnId)) {
+    if (event.type === "btw_mutation_settled") {
+      if (event.mutation !== mutation || (event.reqId && event.reqId !== command.reqId)
+          || (command.sessionId && event.sessionId !== command.sessionId)
+          || (command.type === "btw_followup" && event.turnId !== command.turnId)) return;
       this.unresolved.delete(event.convId);
-      return;
+      return event.refusal && command.type !== "btw_close" ? command : undefined;
     }
 
     // Terminal/session events are compatible acknowledgements for accepted starts
