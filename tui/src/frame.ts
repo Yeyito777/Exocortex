@@ -26,6 +26,13 @@ export interface ScrollRegion {
   end: number;
 }
 
+/** Range of a left-aligned sidebar write within a row payload, and its text without the cursor move. */
+export interface PinnedSegment {
+  start: number;
+  end: number;
+  body: string;
+}
+
 export interface RenderFrame {
   /** A new conversation replaces the old viewport, even when their rows overlap. */
   convId?: string | null;
@@ -37,7 +44,7 @@ export interface RenderFrame {
    * no left/right margins), so rows whose other content moved intact get only
    * this segment repainted. Nothing else in the row may draw over its columns.
    */
-  pinned?: (string | undefined)[];
+  pinned?: (PinnedSegment | undefined)[];
   /** Cursor position/shape/visibility payload emitted after row updates. */
   cursor: string;
   /** Optional message-area region eligible for terminal scroll optimization. */
@@ -192,8 +199,7 @@ function contentKey(frame: RetainedFrame, index: number): string | undefined {
   if (index in keys) return keys[index];
   const row = frame.rows[index];
   const pinned = frame.pinned?.[index];
-  const at = row !== undefined && pinned ? row.indexOf(pinned) : -1;
-  const key = normalizeRowMoves(at < 0 ? row : row!.slice(0, at) + row!.slice(at + pinned!.length));
+  const key = normalizeRowMoves(row && pinned ? row.slice(0, pinned.start) + row.slice(pinned.end) : row);
   keys[index] = key;
   return key;
 }
@@ -218,7 +224,7 @@ function scrolledRowUpdate(
   const prevPinned = prevFrame.pinned?.[source];
   if (!nextPinned && !prevPinned) return null;
   if (!nextPinned || !prevPinned) return nextRow;
-  return sameRowContent(prevPinned, nextPinned) ? null : nextPinned;
+  return prevPinned.body === nextPinned.body ? null : nextRow.slice(nextPinned.start, nextPinned.end);
 }
 
 /**
@@ -297,7 +303,9 @@ function detectContentScroll(
   // Check the raw payloads first so those frames need no normalized keys.
   const candidates: number[] = [];
   for (let row = first; row <= last; row++) {
-    if (prevFrame.rows[row] === nextFrame.rows[row] && prevFrame.pinned?.[row] === nextFrame.pinned?.[row]) continue;
+    if (prevFrame.rows[row] === nextFrame.rows[row]
+      && prevFrame.pinned?.[row]?.start === nextFrame.pinned?.[row]?.start
+      && prevFrame.pinned?.[row]?.end === nextFrame.pinned?.[row]?.end) continue;
     if (!reflows(row, row)) candidates.push(row);
   }
   if (candidates.length < 3) return 0;

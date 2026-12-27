@@ -77,6 +77,7 @@ import {
   clearLine,
   createFrameRows,
   flushFrame,
+  type PinnedSegment,
   type ScrollRegion,
   moveTo,
   scrollRegionsEnabled,
@@ -205,7 +206,7 @@ interface RenderCtx {
   /** Per-screen-row ANSI payloads. Each payload fully redraws that row. */
   frameRows: string[];
   /** Per-screen-row sidebar segment within `frameRows` (see RenderFrame.pinned). */
-  pinnedRows: (string | undefined)[];
+  pinnedRows: (PinnedSegment | undefined)[];
   /** Whether the sidebar is currently open. */
   sidebarOpen: boolean;
   /** Pre-rendered sidebar rows (one per screen row). */
@@ -226,10 +227,14 @@ function appendPositionedPayload(ctx: RenderCtx, payload: string): void {
 
 /** Emit a sidebar column for the given screen row (if sidebar is open). */
 function emitSidebarCol(ctx: RenderCtx, screenRow: number): void {
-  if (ctx.sidebarOpen && ctx.sbRows[screenRow - 1]) {
-    appendRowWrite(ctx, screenRow, 1, ctx.sbRows[screenRow - 1]);
-    ctx.pinnedRows[screenRow - 1] = moveTo(screenRow, 1) + ctx.sbRows[screenRow - 1];
-  }
+  const index = screenRow - 1;
+  const body = ctx.sidebarOpen && ctx.sbRows[index];
+  if (!body) return;
+  // Record the range here so scrolling can compare the sidebar independently
+  // without searching for it or stripping cursor positions from every row.
+  const start = ctx.frameRows[index].length;
+  appendRowWrite(ctx, screenRow, 1, body);
+  ctx.pinnedRows[index] = { start, end: ctx.frameRows[index].length, body };
 }
 
 // ── Extracted sub-functions ──────────────────────────────────────────

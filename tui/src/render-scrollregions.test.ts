@@ -326,6 +326,38 @@ describe("message-area region scrolls", () => {
 });
 
 describe("flushFrame", () => {
+  test("the pinned segment moves back to its own column without resending the chat row", () => {
+    const owner = {};
+    const frame = (first: number) => {
+      const pinned = Array.from({ length: 12 }, (_, i) => {
+        const move = "\x1b[" + (i + 1) + ";1H";
+        const body = i === 9 || i === 10 ? "same" : "side " + i;
+        const start = (move + "\x1b[2K").length;
+        return { start, end: start + move.length + body.length, body };
+      });
+      const rows = pinned.map(({ body }, i) => {
+        const move = "\x1b[" + (i + 1) + ";";
+        return move + "1H\x1b[2K" + move + "1H" + body + move + "9Hchat " + (first + i);
+      });
+      return { rows, pinned, cursor: "", scrollRegion: { start: 2, end: 11 }, viewStart: first };
+    };
+    const write = process.stdout.write;
+    let out = "";
+    process.stdout.write = ((chunk: string) => { out += chunk; return true; }) as typeof process.stdout.write;
+    try {
+      flushFrame(owner, frame(0));
+      out = "";
+      flushFrame(owner, frame(1));
+    } finally {
+      process.stdout.write = write;
+    }
+    expect(out).toContain("\x1b[2;11r\x1b[1S\x1b[r");
+    expect(out).toContain("\x1b[9;1Hside 8");
+    expect(out).not.toContain("\x1b[10;1Hsame");
+    expect(out).not.toContain("\x1b[9;9H");
+    expect(out).toContain("\x1b[11;9Hchat 11");
+  });
+
   test("tells the graphics callback whether the region scrolled", () => {
     const owner = {};
     const rowsFor = (first: number) => Array.from({ length: 12 }, (_, i) => `\x1b[${i + 1};1H\x1b[2Kline ${first + i}`);
