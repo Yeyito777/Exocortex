@@ -824,6 +824,80 @@ describe("Claude Code processes outliving a turn", () => {
     expect(done.text).toEndWith("No luck.");
   });
 
+  test.each(["same frame", "same message id"])("prose beside a host call is not the missing answer (%s)", async shape => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const turn = session.run(state, "go", async () => [{ toolCallId: "t", toolName: "exo", output: "OK.", isError: false }], undefined);
+    const tool = toolCall("tool", "t", "mcp__exocortex__exo", {}).message.content[0];
+    const note = { type: "text", text: "Checking." };
+    runtime().emit(init, {
+      type: "assistant", uuid: "first", message: { id: "msg1", content: shape === "same frame" ? [tool, note] : [tool] },
+    });
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "t", name: "exo", input: {} }], host.signal);
+    if (shape === "same message id") runtime().emit({ type: "assistant", uuid: "note", message: { id: "msg1", content: [note] } });
+    runtime().emit({ ...result("p1"), result: "Finished." });
+    const done = await turn;
+    const messages = [...rounds.flatMap(round => round.messages), ...done.transcriptMessages!];
+    expect(messages).toMatchObject([
+      { role: "assistant", content: [{ ...tool, name: "exo" }, note] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "OK." }] },
+      { role: "assistant", content: [{ type: "text", text: "Finished." }] },
+    ]);
+    expect(done.assistantProviderData).toBeUndefined();
+    expect([...rounds.flatMap(round => round.blocks), ...done.blocks].map(block => block.type)).toEqual(["tool_call", "text", "tool_result", "text"]);
+  });
+
+  test.each(["message_start", "message id"])("parallel lost host echoes stay in their own round before the next call (%s)", async boundary => {
+    const { session, runtime, bind } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const turn = session.run(state, "go", async calls => calls.map(({ id }) => ({
+      toolCallId: id, toolName: "exo", output: "done " + id, isError: id === "t2",
+    })), undefined);
+    const frame = (id: string, msg: string) => {
+      const item = toolCall(id, id, "mcp__exocortex__exo", {});
+      return { ...item, message: { ...item.message, ...(boundary === "message id" ? { id: msg } : {}) } };
+    };
+    runtime().emit(init, frame("t1", "msg1"));
+    await runtime().flush();
+    const host = await bind();
+    await host.execute([{ id: "t1", name: "exo", input: {} }], host.signal);
+    // A sibling tool can start after the first executor already returned.
+    runtime().emit(frame("t2", "msg1"));
+    await runtime().flush();
+    await host.execute([{ id: "t2", name: "exo", input: {} }], host.signal);
+    expect(rounds).toHaveLength(0);
+    if (boundary === "message_start") runtime().emit(callStart);
+    runtime().emit(frame("t3", "msg2"));
+    await runtime().flush();
+    await host.execute([{ id: "t3", name: "exo", input: {} }], host.signal);
+    const answer = [{ type: "thinking", thinking: "Checked.", signature: "s" }, { type: "text", text: "Done." }];
+    if (boundary === "message_start") runtime().emit(callStart);
+    runtime().emit(
+      ...["D", "o"].map(text => ({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } })),
+      { type: "assistant", uuid: "answer", message: { id: "msg3", content: answer } },
+      { ...result("p1"), result: "Done." },
+    );
+    const done = await turn;
+    const messages = [...rounds.flatMap(round => round.messages), ...done.transcriptMessages!];
+    expect(messages).toMatchObject([
+      { role: "assistant", content: [{ id: "t1" }, { id: "t2" }] },
+      { role: "user", content: [{ tool_use_id: "t1", content: "done t1" }, { tool_use_id: "t2", content: "done t2", is_error: true }] },
+      { role: "assistant", content: [{ id: "t3" }] },
+      { role: "user", content: [{ tool_use_id: "t3", content: "done t3" }] },
+      { role: "assistant", content: answer },
+    ]);
+    expect(rounds).toHaveLength(2);
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe("answer");
+    expect([...rounds.flatMap(round => round.blocks), ...done.blocks].map(block => block.type)).toEqual([
+      "tool_call", "tool_call", "tool_result", "tool_result", "tool_call", "tool_result", "thinking", "text",
+    ]);
+    expect(messages.slice(0, -1).every(message => !message.providerData)).toBe(true);
+  });
+
   test.each(["cancelled", "different tool", "different call"])("a host reply cannot resolve an unmatched open call (%s)", async kind => {
     const { session, runtime, bind } = open();
     const rounds: ProviderRound[] = [];

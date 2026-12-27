@@ -150,6 +150,8 @@ export interface ClaudeStreamState {
   agentCalls: Map<string, string>;
   /** Tool calls of the current round still waiting for a result. */
   openToolUses: Set<string>;
+  /** API message id shared by the SDK's separate blocks of one tool round. */
+  toolMessageId?: string;
   /** Local replies until their SDK tool_result arrives or the turn is interrupted. */
   hostResults: Map<string, { output: string; isError: boolean; attachments?: ImageRef[] }>;
   /** Output tokens already reported with committed rounds. */
@@ -316,6 +318,7 @@ function handleStreamEvent(state: ClaudeStreamState, event: SdkRecord): void {
     case "message_start": {
       settleCallCost(state);
       const message = asRecord(event.message);
+      if (!state.toolMessageId || state.toolMessageId !== message?.id) commitFinishedHostRound(state);
       const usage = asRecord(message?.usage);
       if (usage) {
         const fresh = num(usage.input_tokens);
@@ -448,6 +451,20 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
     if (state.assistantUuids.has(uuid)) return;
     state.assistantUuids.add(uuid);
   }
+  const payload = asRecord(message.message);
+  const messageId = str(payload?.id);
+  if (state.hostResults.size && Array.isArray(payload?.content)) {
+    // Separate SDK frames can belong to one API message. Preserve all its
+    // prose and parallel uses together. Older frames omit the message id;
+    // there a standalone answer after the calls is the only boundary.
+    const next = state.toolMessageId && messageId
+      ? state.toolMessageId !== messageId
+      : payload.content.length > 0 && payload.content.every(block => {
+        const type = asRecord(block)?.type;
+        return type === "text" || type === "thinking";
+      });
+    if (next) commitFinishedHostRound(state);
+  }
   let missingDeltas = false;
   for (const block of newMessageBlocks(state, message)) {
     if (block.type === "text") {
@@ -467,6 +484,7 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
       state.blocks.push({ type: "thinking", text: thinking, signature });
       pushMessageContent(state, "assistant", { type: "thinking", thinking, signature });
     } else if (block.type === "tool_use") {
+      state.toolMessageId = messageId;
       const id = str(block.id) ?? "";
       const rawName = str(block.name) ?? "tool";
       const name = exocortexToolName(rawName, state.appToolCall !== undefined);
@@ -629,24 +647,18 @@ function recordMissingResult(state: ClaudeStreamState, id: string): void {
 /** Recover an executor reply whose SDK echo was lost, without inventing a chain entry. */
 function finishHostResults(state: ClaudeStreamState): void {
   if (!state.hostResults.size) return;
-  // The answer can already be in the last assistant message. Put the
-  // replies before that suffix in both the display and the saved transcript.
-  const afterTool = state.blocks.findLastIndex(block => block.type === "tool_call" || block.type === "tool_result") + 1;
-  const answer = state.blocks.splice(afterTool);
-  const last = state.messages.at(-1);
-  let content: ApiContentBlock[] = [];
-  if (answer.length && last?.role === "assistant" && Array.isArray(last.content)) {
-    content = last.content.splice(-answer.length);
-    if (!last.content.length) state.messages.pop();
-  } else {
-    state.lastChainUuid = null;
-  }
+  state.lastChainUuid = null;
   for (const id of state.hostResults.keys()) {
     state.openToolUses.delete(id);
     recordMissingResult(state, id);
   }
-  state.blocks.push(...answer);
-  if (content.length) state.messages.push({ role: "assistant", content });
+}
+
+/** A new main-thread call confirms that the SDK has consumed the replies. */
+function commitFinishedHostRound(state: ClaudeStreamState): void {
+  if (!state.hostResults.size || state.hostResults.size !== state.openToolUses.size) return;
+  finishHostResults(state);
+  commitRound(state, false);
 }
 
 /**
@@ -655,7 +667,6 @@ function finishHostResults(state: ClaudeStreamState): void {
  */
 export function commitInterruptedRound(state: ClaudeStreamState): void {
   if (state.openToolUses.size === 0) return;
-  if (state.hostResults.size === state.openToolUses.size) finishHostResults(state);
   for (const id of state.openToolUses) recordMissingResult(state, id);
   state.openToolUses.clear();
   commitRound(state, false);
