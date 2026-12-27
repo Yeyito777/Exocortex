@@ -255,7 +255,10 @@ let pendingVoiceQueuePrompt = false;
 let pendingNewConversationConvId: string | null = null;
 /** A message typed while its own chat's rewind is in flight. */
 type DeferredEditResend = { convId: string; message: UserMessage; startedAt: number };
-const pendingEdits = new Map<string, PendingEditMessageUnwind & { resend?: DeferredEditResend }>();
+// A dictated correction needs both its transcript and the edit receipt.
+type VoiceCorrection = { submission: SubmittedVoiceTranscription; settle: (failure: string | null) => void };
+const voiceReceipts = new WeakMap<SubmittedVoiceTranscription, Promise<string | null>>();
+const pendingEdits = new Map<string, PendingEditMessageUnwind & { resend?: DeferredEditResend; voice?: VoiceCorrection }>();
 const currentEdit = () => state.convId ? pendingEdits.get(state.convId) : undefined;
 // Ctrl-W puts the queue entry in the prompt immediately. An Enter typed
 // before the reply must not race the delivery it is trying to replace.
@@ -265,7 +268,8 @@ function promptSnapshot() {
 }
 type PromptSnapshot = ReturnType<typeof promptSnapshot>;
 function stillInPrompt(prompt: PromptSnapshot): boolean {
-  return state.inputBuffer === prompt.inputBuffer && state.replyTarget === prompt.replyTarget
+  return !state.voicePrompt && !state.voicePromptJobs.length
+    && state.inputBuffer === prompt.inputBuffer && state.replyTarget === prompt.replyTarget
     && state.pendingImages.length === prompt.pendingImages.length
     && state.pendingImages.every((image, i) => image === prompt.pendingImages[i]);
 }
@@ -275,6 +279,7 @@ interface Pullback {
   before: PromptSnapshot;
   recalled: PromptSnapshot;
   disconnected?: true;
+  voice?: VoiceCorrection;
   submit?: { generation: number; prompt: PromptSnapshot };
 }
 const pullbacks = new Map<string, Pullback>();
@@ -284,6 +289,8 @@ let instructionsPrefetchFor = "";
 // Local-only user-message echoes whose audio jobs are still transcribing. They
 // are intentionally withheld from the daemon until the TUI has final text.
 const pendingVoiceSubmissions = new Set<SubmittedVoiceTranscription>();
+const awaitingVoiceCorrection = (pending?: { voice?: VoiceCorrection }) =>
+  pending?.voice && pendingVoiceSubmissions.has(pending.voice.submission);
 const conversationPrewarmer = new ConversationPrewarmer(
   (convId, draft) => daemon.prewarmConversation(convId, draft), generateClientConversationId,
 );
@@ -850,6 +857,7 @@ function onDaemonEvent(event: Event): void {
     if (unwindEvent === "ignore") return;
     if (unwindEvent === "complete") {
       pendingEdits.delete(pending.convId);
+      pending.voice?.settle(null);
       if (pending.resend && state.convId !== pending.convId) {
         // A legacy conversation_loaded may be discarded below when the
         // owner has navigated away. Its receipt still releases this send.
@@ -869,7 +877,9 @@ function onDaemonEvent(event: Event): void {
       // back to a conversation the user left during abort cleanup.
     } else if (unwindEvent === "failed") {
       pendingEdits.delete(pending.convId);
-      restoreDeferredEditResend(pending.resend, event.type === "error" ? event.message : "Rewind failed");
+      const reason = event.type === "error" ? event.message : "Rewind failed";
+      pending.voice?.settle(reason);
+      restoreDeferredEditResend(pending.resend, reason);
       // The local transcript was only an optimistic projection. Restore the
       // daemon's untouched canonical history when validation or abort cleanup
       // made the durable unwind fail.
@@ -971,6 +981,8 @@ function onDaemonEvent(event: Event): void {
     if (recall) {
       pullbacks.delete(event.reqId);
       state.pendingQueueRemovalIds.delete(recall.queueId);
+      recall.voice?.settle(event.type === "error" ? event.message
+        : event.removedQueueId === recall.queueId ? null : "Queue removal unconfirmed.");
       if (state.convId === recall.convId) {
         if (event.type === "error") {
           // After a lost reply the original pull may have worked. Never
@@ -979,6 +991,8 @@ function onDaemonEvent(event: Event): void {
             replacePrompt(state, recall.before.inputBuffer);
             Object.assign(state, recall.before);
           }
+        } else if (awaitingVoiceCorrection(recall) && event.removedQueueId !== recall.queueId) {
+          pushSystemMessage(state, "Queue removal unconfirmed. The draft was not sent.", theme.warning);
         } else if (recall.submit && inputGeneration === recall.submit.generation && stillInPrompt(recall.submit.prompt)) {
           if (event.removedQueueId === recall.queueId) handleSubmit();
           else pushSystemMessage(state, "Queue removal unconfirmed. The draft was not sent.", theme.warning);
@@ -1441,6 +1455,11 @@ function handleSubmit(): void {
 
   const recall = currentPullback();
   if (recall) {
+    if (awaitingVoiceCorrection(recall)) {
+      pushSystemMessage(state, "Queue removal pending.", theme.warning);
+      scheduleRender();
+      return;
+    }
     recall.submit = { generation: inputGeneration, prompt: promptSnapshot() };
     return;
   }
@@ -1459,7 +1478,7 @@ function handleSubmit(): void {
   // The first message after an edit is shown at once and sent when the
   // daemon's durable unwind lands (see sendDirectly). A second one would race
   // the deferred send through the queue, so it waits; the prompt stays intact.
-  if (currentEdit()?.resend) {
+  if (currentEdit()?.resend || awaitingVoiceCorrection(currentEdit())) {
     pushSystemMessage(state, "Finishing conversation rewind; submit again in a moment.", theme.warning);
     scheduleRender();
     return;
@@ -1974,6 +1993,14 @@ function submitPendingVoiceTranscription(
     return null;
   }
 
+  const recall = currentPullback();
+  const edit = currentEdit();
+  if (edit?.resend || awaitingVoiceCorrection(edit) || awaitingVoiceCorrection(recall)) {
+    pushSystemMessage(state, recall ? "Queue removal pending." : "Finishing conversation rewind; submit again in a moment.", theme.warning);
+    scheduleRender();
+    return null;
+  }
+
   const startedAt = Date.now();
   const message: UserMessage = {
     role: "user",
@@ -2012,6 +2039,12 @@ function submitPendingVoiceTranscription(
     wasStreaming: isStreaming(state),
     fromChat,
   };
+  const correction = recall ?? edit;
+  if (correction) {
+    const { promise, resolve } = Promise.withResolvers<string | null>();
+    correction.voice = { submission, settle: resolve };
+    voiceReceipts.set(submission, promise);
+  }
   pendingVoiceSubmissions.add(submission);
   invalidateHistoryRenderCache(state);
   scheduleRender();
@@ -2019,6 +2052,32 @@ function submitPendingVoiceTranscription(
 }
 
 function completePendingVoiceTranscription(submission: SubmittedVoiceTranscription, finalText: string): void {
+  const receipt = voiceReceipts.get(submission);
+  if (!receipt) return sendVoiceTranscript(submission, finalText);
+  void receipt.then(failure => {
+    // Ctrl-W can recall the clip and a route change can retire it.
+    if (!pendingVoiceSubmissions.has(submission)) return;
+    if (failure === null) return sendVoiceTranscript(submission, finalText);
+    restoreVoiceTranscript(submission, finalText, failure);
+  });
+}
+
+function restoreVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string, failure: string): void {
+  pendingVoiceSubmissions.delete(submission);
+  removePendingVoiceEcho(submission);
+  if (submission.convId) {
+    restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
+      message: { ...submission.message, text: finalText } }, failure);
+  } else {
+    state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
+    state.cursorPos = state.inputBuffer.length;
+    state.pendingImages.push(...(submission.images ?? []));
+  }
+  invalidateHistoryRenderCache(state);
+  scheduleRender();
+}
+
+function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string): void {
   const visible = isPendingVoiceVisible(submission);
   const replyQuote = submission.message.metadata?.replyTo;
   const replyTo = replyQuote?.id;
@@ -2027,20 +2086,7 @@ function completePendingVoiceTranscription(submission: SubmittedVoiceTranscripti
     effort: submission.effort, fastMode: submission.fastMode, pendingAI: null,
   });
   if (inlineCommands.error) {
-    pendingVoiceSubmissions.delete(submission);
-    removePendingVoiceEcho(submission);
-    // Keep the rejected transcript as an editable draft rather than sending it
-    // under a different speed tier or losing it.
-    if (submission.convId) {
-      restoreRefusedPrompt(state, { convId: submission.convId, startedAt: submission.startedAt,
-        message: { ...submission.message, text: finalText } }, inlineCommands.error);
-    } else {
-      state.inputBuffer = state.inputBuffer ? `${state.inputBuffer}\n${finalText}` : finalText;
-      state.cursorPos = state.inputBuffer.length;
-      state.pendingImages.push(...(submission.images ?? []));
-    }
-    invalidateHistoryRenderCache(state);
-    scheduleRender();
+    restoreVoiceTranscript(submission, finalText, inlineCommands.error);
     return;
   }
   syncInlineCommandChanges(inlineCommands, submission.convId);
