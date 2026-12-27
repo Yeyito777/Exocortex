@@ -14,6 +14,7 @@ import { beginConversationLoad, beginOptimisticConversation } from "./events/con
 import { focusConversationById, handleSidebarAction, isOptimisticConversation } from "./sidebar";
 import type { Command, Event } from "./protocol";
 import { DaemonClient } from "./client";
+import { waitForSignIn } from "./pendingauth";
 import { createStartingBtw } from "./btw/state";
 import { createGenerationThroughput, generationTokensPerSecond } from "@exocortex/shared/generation-throughput";
 
@@ -1343,6 +1344,32 @@ describe("context compaction status events", () => {
       completedAt: 456,
     }, state, daemon);
     expect(state.messages.filter((message) => message.role === "system")).toHaveLength(1);
+  });
+
+  test("a message waiting for sign-in stays available to Ctrl-W after compaction", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    waitForSignIn(state, { role: "user", text: "still waiting", metadata: null });
+
+    handleEvent({ type: "context_compaction_status", convId: state.convId, active: false, completedAt: 456 }, state, daemon);
+    openEditMessageModal(state);
+    expect(state.editMessagePrompt?.items).toHaveLength(1);
+    expect(confirmEditMessage(state)).toEqual({ action: "edit_waiting" });
+    expect(state.inputBuffer).toBe("still waiting");
+    expect(state.pendingAuthQueue).toHaveLength(0);
+  });
+
+  test("a peer message with the transcription's clock still belongs to the checkpoint", () => {
+    const state = createInitialState();
+    state.convId = "conv-1";
+    const metadata = { startedAt: 100, endedAt: null, model: state.model, tokens: 0 };
+    const message = { role: "user" as const, text: "⠋ Transcribing…", metadata };
+    state.voiceMessage = { message, phase: "transcribing", frameIndex: 0 };
+    state.messages = [message, { role: "user", text: "peer", metadata: { ...metadata, endedAt: 100, messageId: "phone" } }];
+
+    handleEvent({ type: "context_compaction_status", convId: state.convId, active: false, completedAt: 456 }, state, daemon);
+    openEditMessageModal(state);
+    expect(state.editMessagePrompt?.items.map(item => item.text)).toEqual([message.text]);
   });
 
   test("immediately locks user messages represented by a completed compaction", () => {
