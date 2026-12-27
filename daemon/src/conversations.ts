@@ -3373,6 +3373,24 @@ function* folderAgentCandidates(folderId: string): Generator<FolderAgentCandidat
   }
 }
 
+/** For a sidebar patch, take the same live folder as summaryRows. A parent
+ * also changes its descendants' inherited instructions. Leave nested,
+ * unknown and broad selections to the full sidebar diff. */
+export function leafFolderConversationIds(folderIds: ReadonlySet<string>): string[] | null {
+  for (const id of folderIds) if (!folders.has(id)) return null;
+  for (const folder of folders.values()) {
+    if (folder.parentId && folderIds.has(folder.parentId)) return null;
+  }
+  const members: string[] = [];
+  for (const summary of summaries.values()) {
+    const folderId = (conversations.get(summary.id) ?? summary).folderId;
+    if (!folderId || !folderIds.has(folderId)) continue;
+    members.push(summary.id);
+    if (members.length * 2 > summaries.size) return null;
+  }
+  return members;
+}
+
 export function listFolderConversationIds(folderId: string): string[] {
   const folderIds = descendantFolderIdsIncluding(folderId);
   return [...summaries.values()]

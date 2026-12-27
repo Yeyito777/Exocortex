@@ -897,6 +897,8 @@ describe("handler sidebar patches", () => {
       expect(isUnread(first)).toBe(true);
       store.setFolderInstructions(folder.id, "context inherited by new folders");
       const child = store.createFolder("before", folder.id)!;
+      const member = mkId("member");
+      create(member, "openai", "gpt-5.4", member, undefined, false, child.id);
       const commands: import("./protocol").Command[] = [
         { type: "pin_conversation", convId: first, pinned: true },
         { type: "pin_folder", folderId: folder.id, pinned: true },
@@ -912,6 +914,10 @@ describe("handler sidebar patches", () => {
         { type: "create_folder", name: "empty", parentId: folder.id },
         { type: "create_folder", name: "grouped", parentId: folder.id,
           items: [second, "missing", second].map(id => ({ type: "conversation" as const, id })) },
+        { type: "move_sidebar_items", parentId: null, items: [{ type: "folder", id: child.id }] },
+        { type: "mute_folder", folderId: child.id, muted: true },
+        { type: "mute_folder", folderId: child.id, muted: false },
+        { type: "move_sidebar_items", parentId: folder.id, items: [{ type: "folder", id: child.id }] },
         { type: "rename_folder", folderId: child.id, name: "renamed" },
         { type: "rename_folder", folderId: child.id, name: " renamed " },
       ];
@@ -937,6 +943,7 @@ describe("handler sidebar patches", () => {
       expect(store.listFolders().find(row => row.id === child.id)?.name).toBe("before");
       await handle({} as never, { type: "redo_delete" });
       expect(store.listFolders().find(row => row.id === child.id)?.name).toBe("renamed");
+      expect(store.getSummary(member)?.notificationsMuted).toBe(true);
 
       // Moving a folder changes the mute status of unselected descendants.
       const nested = store.createFolder("nested", null, [{ type: "conversation", id: first }])!;
@@ -953,6 +960,12 @@ describe("handler sidebar patches", () => {
         expect(patch.mock.calls[0]![0]).toEqual(sidebarStateChanges(before, after));
         expect(!!store.getSummary(first)?.notificationsMuted).toBe(cmd.type !== "undo_delete");
       }
+      // The parent has child folders, so a patch must reach grandchildren too.
+      const before = store.listSidebarState();
+      patch.mockClear();
+      await handle({} as never, { type: "mute_folder", folderId: folder.id, muted: false });
+      expect(patch.mock.calls[0]![0]).toEqual(sidebarStateChanges(before, store.listSidebarState()));
+      expect(store.getSummary(member)?.notificationsMuted).toBeUndefined();
     } finally {
       await handle.stop();
       purge(hidden);

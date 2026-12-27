@@ -371,15 +371,19 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }
   };
 
-  // Moving a folder can change descendants' inherited instructions and mute
-  // state. For a new folder with only conversations, add its ID after creation.
-  const prepareSidebarPatch = (items: SidebarItemRef[] | "all"): ((createdFolderId?: string) => void) => {
-    if (items === "all") {
-      const before = convStore.listSidebarState();
-      return () => broadcastSidebarStatePatch(before);
-    }
+  // Moving or muting a folder can also affect the conversations inside it.
+  type PatchScope = "rows" | "contents";
+  const prepareSidebarPatch = (items: SidebarItemRef[], scope: PatchScope = "rows"): ((createdFolderId?: string) => void) => {
     const conversations = new Set<string>(), folders = new Set<string>();
     for (const item of items) (item.type === "conversation" ? conversations : folders).add(item.id);
+    if (scope === "contents" && folders.size) {
+      const members = convStore.leafFolderConversationIds(folders);
+      if (!members) {
+        const before = convStore.listSidebarState();
+        return () => broadcastSidebarStatePatch(before);
+      }
+      for (const id of members) conversations.add(id);
+    }
     const snapshot = (): SidebarState => ({
       conversations: conversations.size ? [...convStore.summaryRows(conversations)] : [],
       folders: folders.size ? convStore.listFolders(folders) : [],
@@ -391,8 +395,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     };
   };
 
-  const changeSidebar = (items: SidebarItemRef[] | "all", apply: () => boolean): boolean => {
-    const publish = prepareSidebarPatch(items);
+  const changeSidebar = (items: SidebarItemRef[], apply: () => boolean, scope: PatchScope = "rows"): boolean => {
+    const publish = prepareSidebarPatch(items, scope);
     if (!apply()) return false;
     publish();
     return true;
@@ -4176,7 +4180,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "create_folder": {
         const items = cmd.items ?? [];
-        const publish = prepareSidebarPatch(items.every(item => item.type === "conversation") ? items : "all");
+        const publish = prepareSidebarPatch(items, "contents");
         const folder = convStore.createFolder(cmd.name, cmd.parentId ?? null, items);
         if (folder) {
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
@@ -4206,10 +4210,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "mute_folder": {
-        const previousSidebarState = convStore.listSidebarState();
-        if (convStore.muteFolder(cmd.folderId, cmd.muted)) {
-          broadcastSidebarStatePatch(previousSidebarState);
-        }
+        changeSidebar([{ type: "folder", id: cmd.folderId }], () => convStore.muteFolder(cmd.folderId, cmd.muted), "contents");
         break;
       }
 
@@ -4231,10 +4232,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       }
 
       case "move_sidebar_items": {
-        const rows = cmd.items.every(item => item.type === "conversation") ? cmd.items : "all";
-        const moved = changeSidebar(rows, () => convStore.moveSidebarItems(cmd.items, cmd.parentId, cmd.before, {
+        const moved = changeSidebar(cmd.items, () => convStore.moveSidebarItems(cmd.items, cmd.parentId, cmd.before, {
           preservePinned: cmd.preservePinned, placement: cmd.placement,
-        }));
+        }), "contents");
         if (!moved) {
           // An optimistic TUI may already have projected this move. Return a
           // complete authoritative sidebar when stale/invalid input prevents the
