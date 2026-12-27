@@ -836,10 +836,10 @@ describe("Chrono scheduler", () => {
       afterSeconds: 0.05,
       repeat: { unit: "minute" },
       title: "Monitor",
-      command: "sleep 0.2; printf done > chrono-ran.txt",
+      command: process.platform === "win32" ? "'done' > chrono-ran.txt" : "printf done > chrono-ran.txt",
     }).schedule!;
 
-    await waitUntil(() => existsSync(marker) && getConversationTasks(owner)[0]?.title === "Monitor");
+    await waitUntil(() => hasContent(marker) && getConversationTasks(owner)[0]?.title === "Monitor");
     // Every published state lists the same rows in the same order: the run
     // never adds a sibling row that grows and then shrinks the panel.
     for (const tasks of snapshots.slice(2)) expect(tasks.map(task => task.id)).toEqual([monitor.id, later.id]);
@@ -852,41 +852,52 @@ describe("Chrono scheduler", () => {
   test("a fired one-shot command keeps its Tasks row until the command finishes", async () => {
     const owner = makeConversation("stable-oneshot-row");
     const marker = join(conversationWorkspaceDir(owner), "chrono-ran.txt");
-    const snapshots: string[][] = [];
-    configureChronoService(id => { if (id === owner) snapshots.push(getConversationTasks(owner).map(task => task.id)); });
+    const snapshots: ReturnType<typeof getConversationTasks>[] = [];
+    configureChronoService(id => { if (id === owner) snapshots.push(getConversationTasks(owner)); });
     await startChronoService();
     const once = createChronoSchedule({
       ownerConversationId: owner,
       afterSeconds: 0.05,
       title: "Once",
-      command: "sleep 0.2; printf done > chrono-ran.txt",
+      command: process.platform === "win32" ? "'done' > chrono-ran.txt" : "printf done > chrono-ran.txt",
     }).schedule!;
 
-    await waitUntil(() => existsSync(marker) && getConversationTasks(owner).length === 0);
+    await waitUntil(() => hasContent(marker) && getConversationTasks(owner).length === 0);
     // One row from creation until the run completes, then gone exactly once.
-    const firstEmpty = snapshots.findIndex(ids => ids.length === 0);
-    expect(snapshots.slice(0, firstEmpty).every(ids => ids.length === 1 && ids[0] === once.id)).toBe(true);
+    const firstEmpty = snapshots.findIndex(tasks => tasks.length === 0);
+    expect(snapshots.slice(0, firstEmpty).some(tasks => tasks[0]?.chronoRunning)).toBe(true);
+    expect(snapshots.slice(0, firstEmpty).every(tasks => tasks.length === 1 && tasks[0].id === once.id)).toBe(true);
     expect(snapshots.slice(firstEmpty)).toEqual([[]]);
   });
 
   test("cancel stops an already-running soft-wake before it can escalate", async () => {
     const owner = makeConversation("cancel-running");
     await startChronoService();
-    const created = createChronoSchedule({
-      ownerConversationId: owner,
-      afterSeconds: 0.02,
-      title: "Long probe",
-      command: "sleep 30; exit 7",
-      hardWake: { when: "failure", message: "should not wake" },
-    });
-    const scheduleId = created.schedule!.id;
-    await Bun.sleep(80);
-    const active = listChronoSchedules(owner).find(schedule => schedule.id === scheduleId);
-    expect(active).toBeDefined();
-    expect(["pending", "running"]).toContain(active!.status!);
-    expect(cancelChronoSchedule(scheduleId, owner).cancelled?.id).toBe(scheduleId);
-    await Bun.sleep(100);
-    expect(getQueuedMessages(owner)).toHaveLength(0);
+    const marker = join(conversationWorkspaceDir(owner), "chrono-running.txt");
+    const run = spyOn(bash, "executeBashBackgroundable");
+    try {
+      const created = createChronoSchedule({
+        ownerConversationId: owner,
+        afterSeconds: 0.02,
+        title: "Long probe",
+        command: process.platform === "win32"
+          ? "'running' > chrono-running.txt; Start-Sleep -Seconds 30; exit 7"
+          : "printf running > chrono-running.txt; sleep 30; exit 7",
+        hardWake: { when: "failure", message: "should not wake" },
+      });
+      const scheduleId = created.schedule!.id;
+      await waitUntil(() => hasContent(marker));
+      expect(listChronoSchedules(owner).find(schedule => schedule.id === scheduleId)?.status).toBe("running");
+      expect(cancelChronoSchedule(scheduleId, owner).cancelled?.id).toBe(scheduleId);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0][1]?.aborted).toBe(true);
+      await run.mock.results[0].value;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await chronoSaved();
+      expect(getQueuedMessages(owner)).toHaveLength(0);
+    } finally {
+      run.mockRestore();
+    }
   });
 
   test.each(["timeout", "delivery check"] as const)("cancel during %s cannot revive a hard wake", async phase => {

@@ -1,10 +1,10 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { create, getQueuedMessages, remove, setMessageQueuePersistenceFailureForTest } from "./conversations";
 import { DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID } from "./messages";
-import { setIsolatedBashRunnerPathForTest } from "./tools/bash";
+import * as bash from "./tools/bash";
 import {
   recordExternalNotificationReceipt,
   registerExternalNotificationSource,
@@ -48,14 +48,14 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
 }
 
 beforeEach(() => {
-  setIsolatedBashRunnerPathForTest(null);
+  bash.setIsolatedBashRunnerPathForTest(null);
   setMessageQueuePersistenceFailureForTest(null);
   resetExternalNotificationSoftWakesForTest();
   resetExternalNotificationsForTest();
 });
 
 afterEach(() => {
-  setIsolatedBashRunnerPathForTest(null);
+  bash.setIsolatedBashRunnerPathForTest(null);
   setMessageQueuePersistenceFailureForTest(null);
   stopExternalNotificationSoftWakeService();
   resetExternalNotificationSoftWakesForTest();
@@ -190,25 +190,33 @@ describe("external notification command soft wakes", () => {
       convId,
       delivery: "soft",
       softWake: {
-        command: platformCommand(`touch '${markerPath}'; sleep 2; exit 9`, `[IO.File]::WriteAllText('${markerPath}', ''); Start-Sleep -Seconds 2; exit 9`),
+        command: platformCommand(`touch '${markerPath}'; sleep 30; exit 9`, `[IO.File]::WriteAllText('${markerPath}', ''); Start-Sleep -Seconds 30; exit 9`),
         timeoutMs: 5_000,
         hardWake: { when: "failure", message: "Should be revoked.", includeOutput: true },
       },
     });
     await enqueueExternalNotificationSoftWake(subscription, { eventId: "disable-active", text: "message" });
-    startExternalNotificationSoftWakeService();
-    await waitUntil(() => existsSync(markerPath));
+    const run = spyOn(bash, "executeBashBackgroundable");
+    try {
+      startExternalNotificationSoftWakeService();
+      await waitUntil(() => existsSync(markerPath));
 
-    setExternalNotificationSoftWakePersistenceFailureForTest(new Error("soft-wake disk unavailable"));
-    updateExternalNotificationSubscription(subscription.id, { enabled: false });
-    await Bun.sleep(300);
-    expect(getQueuedMessages(convId)).toEqual([]);
-    expect(listPendingExternalNotificationSoftWakes()).toHaveLength(1);
+      setExternalNotificationSoftWakePersistenceFailureForTest(new Error("soft-wake disk unavailable"));
+      updateExternalNotificationSubscription(subscription.id, { enabled: false });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(run.mock.calls[0][1]?.aborted).toBe(true);
+      await run.mock.results[0].value;
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(getQueuedMessages(convId)).toEqual([]);
+      expect(listPendingExternalNotificationSoftWakes()).toHaveLength(1);
 
-    setExternalNotificationSoftWakePersistenceFailureForTest(null);
-    retryExternalNotificationSoftWakesNowForTest();
-    await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0);
-    rmSync(markerPath, { force: true });
+      setExternalNotificationSoftWakePersistenceFailureForTest(null);
+      retryExternalNotificationSoftWakesNowForTest();
+      await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0);
+    } finally {
+      run.mockRestore();
+      rmSync(markerPath, { force: true });
+    }
   });
 
   test("applies per-subscription backpressure before acknowledging an unbounded event flood", async () => {
@@ -322,13 +330,13 @@ describe("external notification command soft wakes", () => {
       softWake: { command: platformCommand("true", "exit 0"), timeoutMs: 2_000 },
     });
     await enqueueExternalNotificationSoftWake(subscription, { eventId: "runner-retry", text: "message" });
-    setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
+    bash.setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
     startExternalNotificationSoftWakeService();
 
     await waitUntil(() => Boolean(listPendingExternalNotificationSoftWakes()[0]?.retryAt));
     expect(listPendingExternalNotificationSoftWakes()[0].commandResult).toBeUndefined();
 
-    setIsolatedBashRunnerPathForTest(null);
+    bash.setIsolatedBashRunnerPathForTest(null);
     retryExternalNotificationSoftWakesNowForTest();
     await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0);
     expect(getQueuedMessages(convId)).toEqual([]);
@@ -383,7 +391,7 @@ describe("external notification command soft wakes", () => {
     });
     const first = await enqueueExternalNotificationSoftWake(subscription, { eventId: "stuck", text: "stuck message" });
     await enqueueExternalNotificationSoftWake(subscription, { eventId: "behind", text: "later message" });
-    setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
+    bash.setIsolatedBashRunnerPathForTest("/definitely/missing/exocortex-bash-runner.ts");
     startExternalNotificationSoftWakeService();
 
     for (let attempt = 0; attempt < 20 && listPendingExternalNotificationSoftWakes()[0]?.id === first.occurrenceId; attempt++) {
@@ -398,7 +406,7 @@ describe("external notification command soft wakes", () => {
 
     // The later event now runs (against the still-missing runner) instead of waiting.
     await waitUntil(() => Boolean(listPendingExternalNotificationSoftWakes()[0]?.retryAt));
-    setIsolatedBashRunnerPathForTest(null);
+    bash.setIsolatedBashRunnerPathForTest(null);
     retryExternalNotificationSoftWakesNowForTest();
     await waitUntil(() => listPendingExternalNotificationSoftWakes().length === 0);
     expect(getQueuedMessages(convId)).toHaveLength(1);
