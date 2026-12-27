@@ -106,7 +106,9 @@ function readOpenersConfig(): NormalizedOpenersConfig {
 const LOCAL_PATH_RE = /(?:file:\/\/(?:localhost)?\/|~\/|\.{1,2}\/|\/)[^\s<>"`]+/gi;
 
 function trimTrailingTargetPunctuation(target: string): string {
-  return target.replace(/[),.;:!?'\]}]+$/g, "");
+  let end = target.length;
+  while (end > 0 && "),.;:!?']}".includes(target[end - 1])) end--;
+  return target.slice(0, end);
 }
 
 function extensionOf(filePath: string): string | null {
@@ -151,10 +153,6 @@ function commandFromConfig(config: NormalizedOpenCommandConfig, target: string, 
   };
 }
 
-function overlapsAny(match: OpenableTargetMatch, matches: readonly OpenableTargetMatch[]): boolean {
-  return matches.some((existing) => match.start < existing.end && match.end > existing.start);
-}
-
 function collectUrlMatches(text: string): OpenableTargetMatch[] {
   const matches: OpenableTargetMatch[] = [];
   URL_RE.lastIndex = 0;
@@ -177,6 +175,7 @@ function collectFilePathMatches(
   if (rules.length === 0) return matches;
   const hasTextRule = rules.some(rule => rule.text);
   LOCAL_PATH_RE.lastIndex = 0;
+  let url = 0;
 
   for (const match of text.matchAll(LOCAL_PATH_RE)) {
     const raw = match[0];
@@ -188,7 +187,10 @@ function collectFilePathMatches(
     if (path === null || (!hasTextRule && !ruleForPath(path, rules))) continue;
 
     const candidate = { target, start, end: start + target.length };
-    if (overlapsAny(candidate, occupied)) continue;
+    // Both scans advance in source order. A URL ending before this
+    // candidate cannot overlap it or any subsequent path.
+    while (url < occupied.length && occupied[url].end <= start) url++;
+    if (url < occupied.length && occupied[url].start < candidate.end) continue;
     matches.push(candidate);
   }
   return matches;

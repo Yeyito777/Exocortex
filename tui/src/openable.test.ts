@@ -37,6 +37,15 @@ describe("openable target detection", () => {
       .toEqual(["/tmp/it's.py", "/tmp/notes.md"]);
   });
 
+  test("interleaved URL and file matches keep their offsets through long punctuation runs", () => {
+    const path = "/tmp/log" + ".".repeat(1600) + "notes.md";
+    const url = "https://example.com/part.png";
+    const input = [path, url, "/tmp/next.md", url, path].join("). ");
+    const matches = findOpenableTargetMatches(input);
+    expect(matches.map(item => item.target)).toEqual([path, url, "/tmp/next.md", url, path]);
+    for (const item of matches) expect(input.slice(item.start, item.end)).toBe(item.target);
+  });
+
   test("detects http and https links", () => {
     expect(findOpenableTargetMatches("See https://example.com/a?b=1 and http://localhost:3000.").map((m) => m.target)).toEqual([
       "https://example.com/a?b=1",
