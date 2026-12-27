@@ -469,7 +469,7 @@ export class ViewCache {
   private cancelled = new Set<string>();
   /** A load's answer waiting for its backfill page, by the backfill's reqId. */
   private awaitingBackfill = new Map<string, { loadReqId: string; view: CachedView; copySeq: number | undefined }>();
-  private peeks = new Map<string, { reqId: string; timer: ReturnType<typeof setTimeout>; onScreen: boolean }>();
+  private peeks = new Map<string, { reqId: string; timer: ReturnType<typeof setTimeout>; onScreen: boolean; folded: boolean }>();
   /** Copies fetched for rows on screen, by the revision then known: one too big to keep is not fetched again and again. */
   private onScreenFetched = new Map<string, string | undefined>();
   /** Copies the daemon keeps current on this connection, by the number of the stored copy. */
@@ -481,6 +481,7 @@ export class ViewCache {
   private timer: ReturnType<typeof setTimeout> | null = null;
   /** The conversation the sidebar selection rests on, while its copy is still to fetch. */
   private prefetchWanted: string | null = null;
+  private prefetchFolded?: boolean;
   private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
   /** The conversation whose prefetch is in flight (one at a time). */
   private prefetching: string | null = null;
@@ -554,9 +555,11 @@ export class ViewCache {
    * open shows an empty chat until its answer. One at a time; the newest
    * selection waits for the one in flight.
    */
-  selected(convId: string | null): void {
-    if (!this.ahead || convId === this.prefetchWanted) return;
+  selected(convId: string | null, folded?: boolean): void {
+    // Ctrl-I can invalidate the selected copy without moving the pointer.
+    if (!this.ahead || (convId === this.prefetchWanted && (!convId || folded === this.prefetchFolded))) return;
     this.prefetchWanted = convId;
+    this.prefetchFolded = folded;
     if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.prefetchTimer = null;
     this.schedule();
@@ -598,7 +601,7 @@ export class ViewCache {
       this.peekDone(convId, false);
     }, PEEK_TIMEOUT_MS);
     timer.unref?.();
-    this.peeks.set(convId, { reqId, timer, onScreen });
+    this.peeks.set(convId, { reqId, timer, onScreen, folded: command.viewport?.folded === true });
     send(command);
   }
 
@@ -953,13 +956,13 @@ export class ViewCache {
     const onScreen = peek?.onScreen === true;
     if (peek) clearTimeout(peek.timer);
     this.peeks.delete(convId);
-    if (notify && (onScreen || this.prefetching === convId) && this.store.has(convId)) this.context?.().prefetched?.(convId);
-    if (this.prefetching === convId) {
-      this.prefetching = null;
-      // Drain only a different selection waiting behind this one. An
-      // error or an oversized answer leaves no copy and would loop here.
-      if (this.prefetchWanted !== convId) this.prefetch();
-    }
+    const selectedPeek = this.prefetching === convId;
+    if (notify && (onScreen || selectedPeek) && this.store.has(convId)) this.context?.().prefetched?.(convId);
+    if (selectedPeek) this.prefetching = null;
+    // Drain a different row or fold waiting behind this peek. Retrying the
+    // same selection would loop on errors and oversized answers.
+    const foldChanged = this.prefetchFolded !== undefined && this.prefetchFolded !== peek?.folded;
+    if (this.prefetchWanted === convId ? foldChanged : selectedPeek) this.prefetch();
     this.schedule(onScreen ? Math.min(ON_SCREEN_DELAY_MS, this.refreshDelayMs) : this.refreshDelayMs);
   }
 

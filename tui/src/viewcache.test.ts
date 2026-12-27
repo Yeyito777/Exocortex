@@ -232,6 +232,63 @@ describe("view cache session", () => {
     }
   });
 
+  test.each(["ready", "loading", "on screen"])("changing folds without moving the sidebar selection prefetches the new view (%s)", phase => {
+    jest.useFakeTimers();
+    const { cache, sent, send, context } = session();
+    const loads = () => sent.filter(command => command.type === "load_conversation");
+    let folded = true;
+    context.request = () => ({ viewport: { rows: 40, cols: 100, folded }, backfillTurns: 0 });
+    try {
+      cache.connected(send);
+      cache.receive({ type: "history_revisions", revs: {} });
+      if (phase === "on screen") context.onScreen = () => ["target"];
+      cache.selected("target", folded);
+      jest.advanceTimersByTime(100);
+      const first = loaded("target", loads()[0]!.reqId!, "e.1");
+      if (phase === "ready") cache.receive(first);
+      folded = false;
+      cache.selected("target", folded);
+      jest.advanceTimersByTime(40);
+      cache.selected("target", folded);
+      expect(loads()).toHaveLength(1);
+      jest.advanceTimersByTime(25);
+      if (phase !== "ready") {
+        expect(loads()).toHaveLength(1);
+        cache.receive(first);
+      }
+      expect(loads().map(load => load.viewport?.folded)).toEqual([true, false]);
+      cache.receive(loaded("target", loads()[1]!.reqId!, "e.1"));
+      expect(cache.view("target", false)).not.toBeNull();
+      cache.selected("target", true);
+      cache.selected("target", folded);
+      jest.advanceTimersByTime(100);
+      expect(loads()).toHaveLength(2);
+    } finally {
+      cache.disconnected();
+      jest.useRealTimers();
+    }
+  });
+
+  test("returning to a pending fold does not retry the same failed peek", () => {
+    jest.useFakeTimers();
+    const { cache, sent, send } = session();
+    const loads = () => sent.filter(command => command.type === "load_conversation");
+    try {
+      cache.connected(send);
+      cache.receive({ type: "history_revisions", revs: {} });
+      cache.selected("target", true);
+      jest.advanceTimersByTime(100);
+      cache.selected("target", false);
+      cache.selected("target", true);
+      jest.advanceTimersByTime(100);
+      cache.receive({ type: "error", reqId: loads()[0]!.reqId!, message: "Too large" });
+      expect(loads()).toHaveLength(1);
+    } finally {
+      cache.disconnected();
+      jest.useRealTimers();
+    }
+  });
+
   test("reconnect resumes a settled sidebar selection whose prefetch was interrupted", async () => {
     const { cache, sent, send } = session({ prefetchDwellMs: 1 });
     const connect = () => {

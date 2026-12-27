@@ -125,6 +125,7 @@ import {
   olderHistoryPageTurns,
   openingBackfillTurns,
   needsOpeningBackfill,
+  openingFolded,
   openingHistoryTurns,
   openingViewport,
   olderHistoryDue,
@@ -537,7 +538,7 @@ function performRender(): number {
   noteSwitchPainted();
   // The conversation the sidebar selection rests on: its copy is fetched ahead of a click (viewcache.ts).
   const selected = state.sidebar.open && state.sidebar.selectedItem?.type === "conversation" ? state.sidebar.selectedItem.id : null;
-  daemon?.viewCache.selected(selected);
+  daemon?.viewCache.selected(selected, openingFolded(state));
   // Scrolling, streaming and overlays move what is under a still pointer.
   refreshMouseCursor(state);
   const startedAt = state.pendingAI?.metadata?.startedAt;

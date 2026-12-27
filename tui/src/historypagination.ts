@@ -31,6 +31,10 @@ const NON_HISTORY_ROWS = 6;
 const MAX_VIEWPORT_ROWS = 1000;
 const MAX_VIEWPORT_COLS = 4000;
 
+export function openingFolded(state: RenderState): boolean {
+  return !state.showTurnWork && !state.showToolOutput;
+}
+
 /**
  * History viewport sent with an open, so the daemon can size the opening
  * window to fill it (plus a screen of scrollback) in rendered rows. Uses the
@@ -44,7 +48,7 @@ export function openingViewport(state: RenderState): HistoryViewport {
   const cols = state.layout.chatWidth > 0 ? state.layout.chatWidth : state.cols;
   const clamp = (value: number, max: number) => Math.min(max, Math.max(1, Math.floor(Number.isFinite(value) ? value : 1)));
   // Folded turns are a few rows each, so the window needs more of them.
-  const folded = !state.showTurnWork && !state.showToolOutput;
+  const folded = openingFolded(state);
   // An owner chat shows as the chat (chatViewActive), which leaves quiet work out whole: more again.
   // The daemon knows which conversations are owner chats, also before the sidebar is in.
   const chat = folded && !state.showAllMessages;
