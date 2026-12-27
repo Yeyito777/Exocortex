@@ -13,6 +13,8 @@ import { beginDaemonShutdown, resetDaemonShutdownModeForTest } from "./daemon-li
 import * as orchestrator from "./orchestrator";
 import * as claude from "./providers/anthropic/session";
 import * as fs from "fs";
+import * as files from "node:fs/promises";
+import { diskSettled } from "./disk-queue";
 import { liveTurnsPath, readInterruptedTurns, takeLiveTurnsLeftByUncleanExit, writeInterruptedTurns } from "./restart-markers";
 import { setRestartRecoverableJobsListener } from "./streaming";
 import {
@@ -305,7 +307,12 @@ test("a crash while replay is loading preserves the original turn but not cancel
 
 test("Stop in cold replay closes only the matching adopted turn, before it binds", async () => {
   const id = crypto.randomUUID();
-  const server = { broadcast() {}, sendToSubscribers() {}, sendTo() {} } as never;
+  let journalAtAck: string[] | undefined;
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo(_client: unknown, event: { reqId?: string; type: string }) {
+    if (event.type === "ack" && event.reqId === "matching") {
+      journalAtAck = fs.existsSync(liveTurnsPath()) ? JSON.parse(fs.readFileSync(liveTurnsPath(), "utf-8")).convIds : [];
+    }
+  } } as never;
   const handle = createHandler(server);
   const session = spyOn(claude, "getClaudeCodeSession");
   const stopped = mock(() => {});
@@ -314,20 +321,54 @@ test("Stop in cold replay closes only the matching adopted turn, before it binds
     convStore.create(id, "openai", "gpt-5.5");
     writeInterruptedTurns(new Map([[id, { turnId: "next" }]]));
     session.mockReturnValue({ close: stopped } as unknown as claude.ClaudeCodeSession);
+    setRestartRecoverableJobsListener(journalLiveTurns);
     expect(recoverInterruptedStreams(server, [id])).toEqual([id]);
     const stale = handle({} as never, { type: "abort", convId: id, expectedTurnId: "old" });
     expect(stopped).not.toHaveBeenCalled();
-    const matching = handle({} as never, { type: "abort", convId: id, expectedTurnId: "next" });
+    const matching = handle({} as never, { type: "abort", convId: id, reqId: "matching", expectedTurnId: "next" });
     await Promise.all([stale, matching]);
     const outcome = await replay.mock.results[0].value as orchestrator.AssistantTurnOutcome;
     expect(outcome.error).toBe("Turn handoff cancelled.");
     expect(stopped).toHaveBeenCalledTimes(1);
+    expect(journalAtAck).toEqual([]);
   } finally {
+    setRestartRecoverableJobsListener(null);
     session.mockRestore();
     replay.mockRestore();
     await handle.stop();
     clearInterruptedStreamIds();
     convStore.clearStreamHandoff(id);
+    convStore.remove(id);
+  }
+});
+
+test("Stop signals immediately but reports a journal failure, and a retry can confirm it", async () => {
+  const id = crypto.randomUUID();
+  const replies: { type: string; message?: string }[] = [];
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo(_client: unknown, event: typeof replies[number]) { replies.push(event); } } as never;
+  const handle = createHandler(server);
+  const running = new AbortController();
+  try {
+    convStore.create(id, "openai", "gpt-5.5");
+    setRestartRecoverableJobsListener(journalLiveTurns);
+    convStore.setActiveJob(id, running, 1000);
+    await diskSettled(liveTurnsPath());
+    const stop = { type: "abort", convId: id, expectedTurnId: convStore.getStreamTurnId(id) } as const;
+    const fault = spyOn(files, "rm").mockRejectedValueOnce(new Error("removal refused"));
+    try {
+      const pending = handle({} as never, stop);
+      expect(running.signal.aborted).toBe(true);
+      await pending;
+    } finally { fault.mockRestore(); }
+    expect(replies.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining("removal refused") });
+    expect(fs.existsSync(liveTurnsPath())).toBe(true);
+    await handle({} as never, stop);
+    expect(replies.at(-1)?.type).toBe("ack");
+    expect(fs.existsSync(liveTurnsPath())).toBe(false);
+  } finally {
+    setRestartRecoverableJobsListener(null);
+    convStore.clearActiveJob(id);
+    await handle.stop();
     convStore.remove(id);
   }
 });

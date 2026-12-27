@@ -56,7 +56,8 @@ import { rememberSentImages, resolveImageForPreview } from "./image-requests";
 import { cachedImagePreview, renderImagePreview, validatePreviewRequest, isImageId } from "./attachments";
 import { VideoPlayback } from "./video-playback";
 import { DaemonServer, broadcastUsageUpdate, type ConnectedClient } from "./server";
-import { listStreamingConversationIds, setLiveChangeListener } from "./streaming";
+import { listStreamingConversationIds, refreshRestartRecoverableJobs, setLiveChangeListener } from "./streaming";
+import { diskSettled } from "./disk-queue";
 import { isSidebarDigest, sidebarListDelta } from "@exocortex/shared/sidebar-digest";
 import { isSidebarViewHint, sidebarFirstPageConversationIds, sidebarFolderConversationCounts } from "@exocortex/shared/sidebar-first-page";
 import { isQueueTiming } from "./protocol";
@@ -110,7 +111,7 @@ import {
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
 import { deliveryEpoch, directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
 import { acceptStreamStop, cancelDeferredTaskReplays, prepareCatchableShutdownForReplay } from "./restart-recovery";
-import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
+import { liveTurnsPath, PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
 import { configureChronoService, cancelDeferredChronoSleep, hasPendingDeferredChronoSleep, queuedWakeBeforeWithdrawal } from "./chrono-service";
 import { sleptLong } from "./work-timer";
@@ -3270,7 +3271,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         const ac = convStore.getActiveJob(cmd.convId);
         const activeStartedAt = convStore.getStreamingStartedAt(cmd.convId);
         const targetsActiveStream = acceptStreamStop(cmd);
-        if (targetsActiveStream && cmd.reason !== "daemon-restart") {
+        const userStop = targetsActiveStream && cmd.reason !== "daemon-restart";
+        if (userStop) {
           // Cancel admission immediately, even while a cold worker read is in
           // flight. Never wait for archive loading before acknowledging Stop.
           if (!ac) convStore.clearStreamHandoff(cmd.convId);
@@ -3289,6 +3291,19 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           log("info", `handler: abort requested for ${cmd.convId}${cmd.reason ? ` (${cmd.reason})` : ""}`);
         } else if (ac && !targetsActiveStream) {
           log("info", `handler: ignored stale abort for ${cmd.convId} (expected stream ${cmd.expectedStartedAt}, active stream ${activeStartedAt})`);
+        }
+        // The TUI stops retrying on ack. Signal immediately, but do not
+        // confirm Stop while a crash would still replay the cancelled turn.
+        if (userStop) {
+          try {
+            await diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs);
+          } catch (error) {
+            server.sendTo(client, {
+              type: "error", reqId: cmd.reqId, convId: cmd.convId,
+              message: `Stop requested, but could not save it for restart: ${error instanceof Error ? error.message : String(error)}`,
+            });
+            break;
+          }
         }
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, convId: cmd.convId });
         break;
