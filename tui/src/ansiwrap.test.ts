@@ -1,8 +1,21 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as textwidth from "./textwidth";
 import { stripAnsi } from "./historycursor";
 import { wrapAnsiLine } from "./ansiwrap";
 
 describe("ANSI viewport wrapping", () => {
+  test("short rows that must fit skip measuring individual glyphs", () => {
+    const glyph = spyOn(textwidth, "nextGrapheme");
+    try {
+      const line = "\x1b[31m测试 🧮\x1b[0m";
+      expect(wrapAnsiLine(line, line.length * 2)).toEqual({ lines: [line], joins: [""] });
+      expect(glyph).not.toHaveBeenCalled();
+      expect(wrapAnsiLine("测试", 3).lines).toEqual(["测", "试"]);
+    } finally {
+      glyph.mockRestore();
+    }
+  });
+
   test("an ASCII row edge keeps trailing accents and the exact whitespace that follows", () => {
     expect(wrapAnsiLine("abcd\u0301 next\tline\u2009here", 4)).toEqual({
       lines: ["abcd\u0301", "next", "line", "here"],

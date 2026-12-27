@@ -138,6 +138,11 @@ function takeAnsiRow(input: string, start: number, width: number, carriedSgr: st
 
 /** Word-wrap an ANSI-authored line without splitting escape sequences. */
 export function wrapAnsiLine(line: string, width: number): { lines: string[]; joins: string[] } {
+  // At most two columns per code unit, one for ASCII. When even the
+  // escapes fit there is no line break to carry their styling across.
+  if (line.length * 2 <= width || (line.length <= width && !/[^\x00-\x7f]/.test(line))) {
+    return { lines: [line], joins: [""] };
+  }
   const lines: string[] = [];
   const joins: string[] = [];
   let start = 0;
