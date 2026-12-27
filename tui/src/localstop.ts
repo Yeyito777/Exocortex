@@ -3,6 +3,7 @@
  * where it is, the interrupt notice appears and the sidebar's dot goes off.
  */
 
+import { trackToolCalls } from "./messages";
 import type { Event } from "./protocol";
 import { preserveViewportAcrossTurnEnd } from "./chatscroll";
 import { handleStreamingStopped } from "./events/streaming";
@@ -21,8 +22,8 @@ export function showStoppedLocally(state: RenderState, convId: string, startedAt
   state.pendingLocalInterrupt = { convId, startedAt, turnId: pending?.metadata?.streamTurnId };
   if (pending) {
     // As the daemon does: a tool call cut off before its result isn't kept.
-    const answered = new Set(pending.blocks.flatMap(block => block.type === "tool_result" ? [block.toolCallId] : []));
-    pending.blocks = pending.blocks.filter(block => block.type !== "tool_call" || answered.has(block.toolCallId));
+    const { open } = trackToolCalls(pending.blocks);
+    pending.blocks = pending.blocks.filter(block => block.type !== "tool_call" || open.get(block.toolCallId) !== block);
   }
   if (pendingAIHasVisibleContent(state)) {
     preserveViewportAcrossTurnEnd(state, () => handleStreamingStopped({ type: "streaming_stopped", convId }, state));
@@ -54,7 +55,16 @@ export function ignoreStoppedStream(state: RenderState, event: Event): boolean {
       }
       return false;
     case "streaming_started":
-      if (!stopped.turnId || !event.streamTurnId || event.streamTurnId === stopped.turnId) return true;
+      // Ctrl+Q can precede the first frame carrying a turn id. Match
+      // the same clock as the abort command until we learn that id.
+      if (stopped.turnId && event.streamTurnId) {
+        if (event.streamTurnId === stopped.turnId) return true;
+      } else if (stopped.startedAt === event.startedAt || (stopped.startedAt === null
+          && !(state.convId === event.convId && state.pendingAI?.metadata?.startedAt === event.startedAt))) {
+        stopped.startedAt = event.startedAt;
+        stopped.turnId ??= event.streamTurnId;
+        return true;
+      }
       state.pendingLocalInterrupt = null;
       releaseLocalStop(state, stopped.convId);
       return false;

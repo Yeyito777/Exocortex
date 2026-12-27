@@ -96,6 +96,44 @@ describe("a local Stop with no reply before reconnect", () => {
     expect(state.locallyStopped.has("c")).toBe(false);
   });
 
+  test.each([false, true])("a stop before the first frame does not hide the next turn (ids %s)", ids => {
+    const state = createInitialState();
+    state.convId = "c";
+    state.pendingAI = createPendingAI(RUN, MODEL);
+    showStoppedLocally(state, "c", RUN);
+    const start = { type: "streaming_started", snapshotKind: "start", convId: "c", provider: "openai", model: MODEL,
+      startedAt: RUN, streamTurnId: ids ? "first" : undefined } as const;
+    expect(ignoreStoppedStream(state, start)).toBe(true);
+    if (ids) expect(ignoreStoppedStream(state, { ...start, startedAt: RUN + 10 })).toBe(true);
+    // The old connection never delivered streaming_stopped.
+    const next = { ...start, startedAt: RUN + 20, streamTurnId: ids ? "second" : undefined };
+    expect(ignoreStoppedStream(state, next)).toBe(false);
+    expect(ignoreStoppedStream(state, { type: "text_chunk", convId: "c", text: "new" })).toBe(false);
+    expect(state.locallyStopped.has("c")).toBe(false);
+  });
+
+  test("a sidebar-only stop with no clock cannot hide the next local prompt", () => {
+    const state = createInitialState();
+    state.convId = "c";
+    state.sidebar.conversations = [summary(true)];
+    showStoppedLocally(state, "c", null);
+    state.pendingAI = createPendingAI(RUN, MODEL);
+    expect(ignoreStoppedStream(state, { type: "streaming_started", snapshotKind: "start", convId: "c",
+      provider: "openai", model: MODEL, startedAt: RUN, streamTurnId: "new" })).toBe(false);
+  });
+
+  test("a stop drops a second unfinished call with a reused tool id", () => {
+    const state = createInitialState();
+    state.convId = "c";
+    state.pendingAI = createPendingAI(RUN, MODEL);
+    const first = { type: "tool_call", toolCallId: "a", toolName: "bash", input: {}, summary: "first" } as const;
+    state.pendingAI.blocks.push(first, { type: "tool_result", toolCallId: "a", toolName: "bash", output: "done", isError: false },
+      { ...first, summary: "second" });
+    showStoppedLocally(state, "c", RUN);
+    const reply = state.messages.find(message => message.role === "assistant");
+    expect(reply?.blocks.filter(block => block.type === "tool_call")).toEqual([first]);
+  });
+
   test("an old confirmation cannot finalize a new optimistic send", () => {
     const state = stoppedTurn();
     state.pendingAI = createPendingAI(RUN + 1, MODEL);
