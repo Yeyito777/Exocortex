@@ -9,9 +9,9 @@ import { hasReadyConversationScrollRestore, latestAssistantFinalTextRows } from 
 import { SIDEBAR_WIDTH } from "./sidebar";
 import { conversationById } from "./sidebar/state";
 import type { Event } from "./protocol";
-import { buildMessageLines, keptIn, olderHistoryUnloaded, showOlderHistoryProgress, type BuildMessageLinesResult } from "./conversation";
+import { buildMessageLines, chatTurnSleepsInline, keptIn, olderHistoryUnloaded, showOlderHistoryProgress, tickChatWorkingRow, type BuildMessageLinesResult } from "./conversation";
 import { layoutUntil } from "./blockrenderer";
-import type { Message } from "./messages";
+import type { AIMessage, Message } from "./messages";
 import { theme } from "./theme";
 import { localDayKey } from "./metadata";
 import { durableSleepMetadataFrame } from "./durable-sleep-metadata";
@@ -24,6 +24,15 @@ interface HistoryRenderCacheEntry {
   convId: string | null;
   messagesRef: RenderState["messages"];
   messageCount: number;
+  pending: {
+    message: AIMessage;
+    blocks: AIMessage["blocks"];
+    count: number;
+    last: AIMessage["blocks"][number] | undefined;
+    startedAt?: number;
+    workTimerStartedAt?: number;
+    hasOlder: boolean;
+  } | null;
   queuedMessagesRef: RenderState["queuedMessages"];
   failedSendsRef: RenderState["failedSends"];
   queuedMessageCount: number;
@@ -75,6 +84,25 @@ function conversationLoadingFrame(state: RenderState): number | null {
   return Math.max(0, Math.floor((Date.now() - state.conversationLoading!.startedAt) / HISTORY_LOADING_FRAME_INTERVAL_MS));
 }
 
+/** Chat folds the live blocks away. Waits and compaction have their own changing rows. */
+function canKeepLiveChat(state: RenderState): boolean {
+  return chatViewActive(state) && state.connectionWaitStartedAt === null && state.contextCompactionStartedAt === null
+    && state.suppressPendingAIMetadataStartedAt === null && !chatTurnSleepsInline(state);
+}
+
+function samePendingChat(cached: HistoryRenderCacheEntry, state: RenderState): boolean {
+  const { pending } = cached;
+  const message = state.pendingAI;
+  if (!pending || !message) return pending === message;
+  return canKeepLiveChat(state) && pending.message === message
+    && pending.startedAt === message.metadata?.startedAt
+    && pending.workTimerStartedAt === message.metadata?.workTimerStartedAt
+    && pending.hasOlder === state.historyHasOlder
+    && pending.blocks === message.blocks && pending.count === message.blocks.length
+    && pending.last === message.blocks.at(-1)
+    && (!cached.result.partial || canUseDeferredHistoryRender(state, cached.width));
+}
+
 function canReuseHistoryRender(
   cached: HistoryRenderCacheEntry,
   state: RenderState,
@@ -85,6 +113,7 @@ function canReuseHistoryRender(
     && cached.convId === state.convId
     && cached.messagesRef === state.messages
     && cached.messageCount === state.messages.length
+    && samePendingChat(cached, state)
     && cached.queuedMessagesRef === state.queuedMessages
     && cached.queuedMessageCount === state.queuedMessages.length
     && cached.failedSendsRef === state.failedSends
@@ -274,13 +303,10 @@ function getHistoryRender(
   width: number,
   messageAreaHeight: number,
 ): BuildMessageLinesResult {
-  // A streaming frame is never reused whole, but a chat opened while it
-  // streams still starts with the suffix that fills the screen.
-  if (state.pendingAI) historyRenderCache.delete(state);
-
   const currentDurableSleepMetadataFrame = durableSleepMetadataFrame(state);
   const cached = historyRenderCache.get(state);
   if (cached && canReuseHistoryRender(cached, state, width, currentDurableSleepMetadataFrame)) {
+    if (cached.pending) cached.result = tickChatWorkingRow(state, cached.result);
     return cached.result;
   }
 
@@ -314,12 +340,21 @@ export function rememberHistoryRender(
   currentDurableSleepMetadataFrame = durableSleepMetadataFrame(state),
 ): BuildMessageLinesResult {
   if (!result.partial) markHistoryRenderComplete(state, width);
-  if (state.pendingAI) return result;
+  const message = state.pendingAI;
+  if (message && !canKeepLiveChat(state)) {
+    historyRenderCache.delete(state);
+    return result;
+  }
   historyRenderCache.set(state, {
     width,
     convId: state.convId,
     messagesRef: state.messages,
     messageCount: state.messages.length,
+    pending: message && {
+      message, blocks: message.blocks, count: message.blocks.length, last: message.blocks.at(-1),
+      startedAt: message.metadata?.startedAt, workTimerStartedAt: message.metadata?.workTimerStartedAt,
+      hasOlder: state.historyHasOlder,
+    },
     queuedMessagesRef: state.queuedMessages,
     queuedMessageCount: state.queuedMessages.length,
     failedSendsRef: state.failedSends,
@@ -382,6 +417,10 @@ export function completeHistoryForNavigation(state: RenderState): void {
 /** For a daemon event, call before applying it so the previous sidebar summary is still available. */
 export function invalidateHistoryRenderCache(state: RenderState, event?: Event): void {
   if (event?.type === "machine_resources") return;
+  // Only appends to an existing hidden text/thinking block survive the
+  // pending checks above. Structural changes still need a new plan.
+  if ((event?.type === "text_chunk" || event?.type === "thinking_chunk" || event?.type === "tokens_update")
+    && historyRenderCache.get(state)?.pending) return;
   if (event?.type === "conversation_updated" && event.summary && event.summary.id !== state.convId) {
     // Rows can name another conversation and fold messages from a child.
     // Its activity, unread count and other sidebar details do not change them.

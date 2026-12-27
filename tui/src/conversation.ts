@@ -305,8 +305,7 @@ function chatTurnMetadata(messages: Message[], before: number, metadata: Message
  * The chat view's working row for a reply on its way: `⠋ Working · 16s`
  * (since his message), `⠋ Working · retrying · 16s` while it waits to retry.
  */
-function chatWorkingRow(metadata: MessageMetadata | null, now = Date.now(), retrying = false): string {
-  const startedAt = metadata?.startedAt ?? now;
+function chatWorkingRow(startedAt: number, now: number, retrying: boolean): string {
   const frame = COMPACTION_SPINNER_FRAMES[Math.max(0, Math.floor((now - startedAt) / COMPACTION_SPINNER_INTERVAL_MS)) % COMPACTION_SPINNER_FRAMES.length];
   return `  ${theme.accent}${frame}${theme.reset} ${theme.muted}Working · ${retrying ? "retrying · " : ""}${formatDuration(Math.max(0, now - startedAt))}${theme.reset}`;
 }
@@ -326,7 +325,7 @@ function chatRetrying(state: RenderState): boolean {
  * sleeping inside the call). The chat view shows no row for it, as for a
  * turn suspended in one: the sidebar's sleeping marker covers both.
  */
-function chatTurnSleepsInline(state: RenderState): boolean {
+export function chatTurnSleepsInline(state: RenderState): boolean {
   const conversation = focusedConversation(state);
   return !!conversation && state.pendingAI !== null && inlineLongSleepStartedAt(conversation) !== null;
 }
@@ -712,6 +711,8 @@ const ASSISTANT_IMAGE_INDENT = 2;
 
 export interface BuildMessageLinesResult {
   referencedTitles?: ChatTitles;
+  /** While Chat hides a live reply, just its Working row can tick between chunks. */
+  working?: { row: number; startedAt?: number };
   lines: string[];
   messageBounds: MessageBound[];
   wrapContinuation: boolean[];
@@ -748,6 +749,17 @@ export interface BuildMessageLinesOptions {
 }
 
 let buildRevision = 0;
+
+/** A spinner tick changes the painted text, but no bounds, anchors or copy text. */
+export function tickChatWorkingRow(state: RenderState, result: BuildMessageLinesResult): BuildMessageLinesResult {
+  if (!result.working) return result;
+  const { row, startedAt } = result.working;
+  const now = Date.now();
+  const line = chatWorkingRow(startedAt ?? now, now, chatRetrying(state));
+  if (result.lines[row] === line) return result;
+  result.lines[row] = line;
+  return { ...result, revision: ++buildRevision };
+}
 
 // ── Committed history reuse ─────────────────────────────────────────
 
@@ -1913,15 +1925,21 @@ export function buildMessageLines(
   const pendingChat = waitsOnQueue ? "owner" : plan.pending?.chat;
   // Its clock runs from his oldest queued message, as it does from his message once taken.
   const queuedSince = waitsOnQueue ? Math.min(...queued.map(qm => qm.createdAt ?? Infinity)) : Infinity;
+  let working: BuildMessageLinesResult["working"];
   if (state.pendingAI && !(chatView && pendingChat === "quiet")) {
     const start = lines.length;
     const pendingPlan = plan.pending;
     const chatTyping = chatView && pendingChat === "owner";
     if (pendingPlan && isStreaming(state) && state.pendingAI.metadata?.startedAt !== state.suppressPendingAIMetadataStartedAt && !(chatTyping && chatTurnSleepsInline(state))) {
-      const chatMetadata = Number.isFinite(queuedSince) && state.pendingAI.metadata
-        ? { ...state.pendingAI.metadata, startedAt: queuedSince }
-        : chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata);
-      pushChromeLine(chatTyping ? chatWorkingRow(chatMetadata, now, chatRetrying(state)) : workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      if (chatTyping) {
+        const startedAt = Number.isFinite(queuedSince) && state.pendingAI.metadata
+          ? queuedSince
+          : chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata)?.startedAt;
+        pushChromeLine(chatWorkingRow(startedAt ?? now, now, chatRetrying(state)), state.pendingAI, "turn_working");
+        working = { row: lines.length - 1, startedAt };
+      } else {
+        pushChromeLine(workingRow(state.pendingAI.metadata, pendingPlan), state.pendingAI, "turn_working");
+      }
     }
     // The newest step, when already committed, sits under the working row.
     if (pendingPlan?.revealed) pushBlock(pendingPlan.revealed, "assistant_block", renderAssistantBlock(pendingPlan.revealed));
@@ -2038,6 +2056,7 @@ export function buildMessageLines(
     lineAnchors,
     ...(options.partial ? { partial: true, startMessageIndex } : {}),
     ...(referencedTitles && { referencedTitles }),
+    ...(working && { working }),
     revision: ++buildRevision,
   };
 }

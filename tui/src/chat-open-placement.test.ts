@@ -1,12 +1,12 @@
 import { formatDividerDate } from "./metadata";
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import * as conversation from "./conversation";
 import { advanceDeferredHistoryRender, invalidateHistoryRenderCache, layoutHistory } from "./historylayout";
 import { render } from "./render";
 import { beginOlderHistoryLoad, olderHistoryDue, olderHistoryDueAfterLayout } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { createInitialState, type RenderState } from "./state";
-import type { Message, MessageMetadata } from "./messages";
+import { createPendingAI, type Message, type MessageMetadata } from "./messages";
 import { handleEvent, type DaemonActions } from "./events";
 import type { DisplayEntry, Event } from "./protocol";
 
@@ -51,6 +51,80 @@ function chat(ownerChat = true): RenderState {
 const older = (): Message[] => Array.from({ length: 12 }, (_, i) => [user(`older question ${i}`), reply(`older answer ${i}`, true)]).flat();
 
 describe("scrolling through chat pages", () => {
+  test("streamed text in Chat updates just the Working row until the answer arrives", () => {
+    const state = chat();
+    const convId = state.convId!;
+    const start = Date.now();
+    state.messages = [...older(), user("new question", start)];
+    state.pendingAI = createPendingAI(start, state.model);
+    state.pendingAI.blocks.push({ type: "text", text: "" });
+    const paint = (event?: Event) => {
+      if (event) {
+        invalidateHistoryRenderCache(state, event);
+        handleEvent(event, state, daemon);
+      }
+      return layoutHistory(state, 100, 30);
+    };
+    setSystemTime(start);
+    const build = spyOn(conversation, "buildMessageLines");
+    try {
+      const before = paint();
+      expect(plain(before.lines.at(-1))).toContain("Working");
+      build.mockClear();
+      expect(paint({ type: "text_chunk", convId, text: "hidden" }).revision).toBe(before.revision);
+      setSystemTime(start + 2_000);
+      const tick = paint({ type: "tokens_update", convId, tokens: 42 });
+      expect(tick.revision).not.toBe(before.revision);
+      expect(plain(tick.lines.at(-1))).toContain("Working · 2s");
+      expect(tick.lines.join("")).not.toContain("hidden");
+      expect(build).not.toHaveBeenCalled();
+      const done = paint({ type: "message_complete", convId, tokens: 42, endedAt: start + 2_000,
+        ownerReply: true, blocks: [{ type: "text", text: "final reply" }] });
+      expect(done.lines.join("")).toContain("final reply");
+      expect(done.lines.join("")).not.toContain("Working");
+    } finally {
+      build.mockRestore();
+      setSystemTime();
+    }
+  });
+
+  test("a quiet stream stays hidden until an owner message waits on it", () => {
+    const state = chat();
+    const convId = state.convId!;
+    const start = Date.now();
+    state.messages = [...older(), { role: "user", text: "wake", metadata: meta(start, { automation: { kind: "chrono_wake" } }) }];
+    state.pendingAI = createPendingAI(start, state.model);
+    state.pendingAI.blocks.push({ type: "thinking", text: "" });
+    const before = layoutHistory(state, 100, 30);
+    const event: Event = { type: "thinking_chunk", convId, text: "private notes" };
+    invalidateHistoryRenderCache(state, event);
+    handleEvent(event, state, daemon);
+    const quiet = layoutHistory(state, 100, 30);
+    expect(quiet.revision).toBe(before.revision);
+    expect(quiet.lines.join("")).not.toMatch(/Working|private notes/);
+    state.queuedMessages.push({ convId, id: "q", text: "owner question", timing: "next-turn", createdAt: start });
+    const queued = layoutHistory(state, 100, 30);
+    expect(queued.lines.join("")).toContain("owner question");
+    expect(queued.lines.join("")).toContain("Working");
+  });
+
+  test("a live chat releases cached rows for waits, work and scrolling", () => {
+    const state = chat();
+    state.messages = [...older(), ...older(), ...older(), user("keep going")];
+    state.pendingAI = createPendingAI(Date.now(), state.model);
+    state.pendingAI.blocks.push({ type: "thinking", text: "private" });
+    const before = layoutHistory(state, 100, 10);
+    expect(before.partial).toBe(true);
+    state.scrollOffset = 20;
+    expect(layoutHistory(state, 100, 10).partial).toBeUndefined();
+    state.connectionWaitStartedAt = Date.now();
+    expect(layoutHistory(state, 100, 10).lines.join("")).toContain("Waiting for connection");
+    state.connectionWaitStartedAt = null;
+    state.showTurnWork = true;
+    state.pendingAI.blocks.push({ type: "text", text: "now visible" });
+    expect(layoutHistory(state, 100, 10).lines.join("")).toContain("now visible");
+  });
+
   test("background activity and resource samples keep the layout while referenced titles and parent changes refresh it", () => {
     const state = chat();
     const other = { ...state.sidebar.conversations[0]!, id: "1797300000000-000000", title: "Other" };
