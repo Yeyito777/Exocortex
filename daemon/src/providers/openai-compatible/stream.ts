@@ -223,6 +223,11 @@ export async function readOpenAICompatibleStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let endedWithCR = false;
+  let endedWithLF = false;
+  const consume = (ready: string) => {
+    for (const event of parseEventData(ready)) handleStreamEvent(state, event, cb, providerLabel);
+  };
 
   // Cancel settles the pending read. The underlying transport's cleanup
   // may take longer and must neither delay a retry nor replace its error.
@@ -237,12 +242,30 @@ export async function readOpenAICompatibleStream(
       const { done, value } = await reader.read();
       if (stalled) throw stalled;
       if (done) break;
-      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
-      const boundary = buffer.lastIndexOf("\n\n");
-      if (boundary === -1) continue;
-      const ready = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      for (const event of parseEventData(ready)) handleStreamEvent(state, event, cb, providerLabel);
+      // CR, LF and CRLF all end a line. A trailing CR ends it now, even
+      // when the matching LF arrives in the next network chunk.
+      let chunk = decoder.decode(value, { stream: true });
+      if (!chunk) continue;
+      if (endedWithCR && chunk.startsWith("\n")) chunk = chunk.slice(1);
+      endedWithCR = chunk.endsWith("\r");
+      if (!chunk) continue;
+      chunk = chunk.replace(/\r\n?/g, "\n");
+
+      // Only search new bytes. A large event split into small reads
+      // otherwise copies and scans its entire prefix for every read.
+      if (endedWithLF && chunk.startsWith("\n")) {
+        consume(buffer);
+        buffer = "";
+        chunk = chunk.slice(1);
+      }
+      const boundary = chunk.lastIndexOf("\n\n");
+      if (boundary !== -1) {
+        consume(buffer + chunk.slice(0, boundary));
+        buffer = "";
+        chunk = chunk.slice(boundary + 2);
+      }
+      buffer += chunk;
+      endedWithLF = chunk.endsWith("\n");
     }
   } catch (error) {
     if (!stalled) void reader.cancel(error).catch(() => {});
@@ -253,9 +276,7 @@ export async function readOpenAICompatibleStream(
   }
 
   buffer += decoder.decode();
-  if (buffer.trim()) {
-    for (const event of parseEventData(buffer.replace(/\r\n/g, "\n"))) handleStreamEvent(state, event, cb, providerLabel);
-  }
+  if (buffer.trim()) consume(buffer);
 
   return finalizeReadState(state, providerLabel);
 }
