@@ -108,6 +108,8 @@ export interface DeferredChronoSleep {
   state: "sleeping" | "resuming";
   resumedAt?: number;
   resumeReason?: "elapsed" | "user_message" | "user_stop";
+  /** Same retry ownership as an incoming message, but the user requested /replay. */
+  resumedByReplay?: true;
   retryAt?: number;
   /** A long wait shares the sleep suspension/replay lifecycle, but wakes on task completion too. */
   wait?: DeferredChronoWaitTarget & { output?: string; isError?: boolean; endedAt?: number };
@@ -705,7 +707,7 @@ function deferredSleepOutput(sleep: DeferredChronoSleep): string {
       return JSON.stringify({
         task_id: sleep.wait.taskId,
         status: sleep.resumeReason === "user_stop" ? "wait_cancelled" : "wait_interrupted",
-        reason: sleep.resumeReason,
+        reason: sleep.resumeReason === "user_message" && sleep.resumedByReplay === true ? "user_replay" : sleep.resumeReason,
         elapsed,
         max_wait: sleep.wait.maxWait,
       });
@@ -716,6 +718,9 @@ function deferredSleepOutput(sleep: DeferredChronoSleep): string {
   }
   if (sleep.resumeReason === "elapsed" && sleep.taskWake) return backgroundTaskWakeText(elapsed, requested, sleep.taskWake);
   if (sleep.resumeReason === "user_stop") return `Sleep cancelled after ${elapsed} because the user stopped the goal (requested ${requested}). Do not resume autonomous goal work.`;
+  if (sleep.resumeReason === "user_message" && sleep.resumedByReplay === true) {
+    return `Sleep interrupted after ${elapsed} because the user requested a replay (requested ${requested}).`;
+  }
   return sleep.resumeReason === "user_message"
     ? `Sleep interrupted after ${elapsed} because the user sent a message (requested ${requested}).`
     : `Sleep finished after ${elapsed} (requested ${requested}).`;
@@ -882,6 +887,7 @@ export function hasPendingDeferredChronoSleep(conversationId: string): boolean {
 export function interruptDeferredChronoSleep(
   conversationId: string,
   resumedAt = Date.now(),
+  by: "message" | "replay" = "message",
 ): DeferredChronoSleep | null {
   // A cancel recorded while the conversation was cold, its result still unattached.
   for (const stopped of listDeferredChronoSleeps(conversationId)) {
@@ -908,7 +914,7 @@ export function interruptDeferredChronoSleep(
   for (const sleep of [...deferredSleeps.values()]
     .filter((candidate) => candidate.conversationId === conversationId && candidate.state === "sleeping")
     .sort((a, b) => a.startedAt - b.startedAt)) {
-    const prepared = prepareDeferredSleepResume(sleep, "user_message", resumedAt);
+    const prepared = prepareDeferredSleepResume(by === "replay" ? { ...sleep, resumedByReplay: true } : sleep, "user_message", resumedAt);
     if (prepared) return prepared;
   }
   return null;

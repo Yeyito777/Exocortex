@@ -992,6 +992,18 @@ async function orchestrateAdmittedAssistantTurn(
     return buildErrorOutcome(blockedByKey);
   }
 
+  // An explicit /replay takes over a suspended turn. Wait until preflight
+  // and command removal succeed before ending its wait. Automatic recovery
+  // and Chrono's own replays have their own wake records.
+  if (replaying && !manualCompaction && (client || options.queueEntryId)
+      && !options.resumesInterruptedRun && !options.resumesChronoSleepId && hasPendingDeferredChronoSleep(convId)) {
+    try {
+      interruptedSleep = interruptDeferredChronoSleep(convId, startedAt, "replay");
+    } catch (error) {
+      return reportSendError(`Could not resume the pending Chrono sleep: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (interruptedSleep) broadcastConversationHistoryUpdated(server, convId);
+  }
   mark("turn admitted");
   if (!acceptedUserMessage) startJob();
   // The work timer counts the run: it starts at 0 when the conversation goes
