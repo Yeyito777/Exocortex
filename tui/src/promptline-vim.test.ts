@@ -214,6 +214,8 @@ describe("prompt normal-mode motions match Vim", () => {
     ["^ goes to the first non-blank", "   abc", 5, "^", 3],
     ["w stops at an empty line", "abc\n\ndef", 0, "w", 4],
     ["W stops at an empty line", "abc\n\ndef", 0, "W", 4],
+    ["W moves on from an empty line", "abc\n\ndef", 4, "W", 5],
+    ["counted W moves through consecutive empty lines", "abc\n\n\ndef", 0, "3W", 6],
     ["b stops at an empty line", "abc\n\ndef", 5, "b", 4],
     ["e skips empty lines", "abc\n\ndef", 2, "e", 7],
     // A bare t/T is the jump-to-conversation shortcut; with a count it's a motion.

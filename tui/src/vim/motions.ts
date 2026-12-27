@@ -41,7 +41,7 @@ function isEmptyLineAt(buffer: string, pos: number): boolean {
 export function wordForward(buffer: string, pos: number, big = false): number {
   if (pos >= buffer.length) return pos;
   let i = wordSpaceAt(buffer, pos)
-    ? (big ? pos : nextGraphemeEnd(buffer, pos))
+    ? nextGraphemeEnd(buffer, pos)
     : wordRunEnd(buffer, pos, big);
   while (i < buffer.length && wordSpaceAt(buffer, i) && !isEmptyLineAt(buffer, i)) i = nextGraphemeEnd(buffer, i);
   return i;
