@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   getViewportByWidth,
+  nextGrapheme,
   padRightToWidth,
   termWidth,
   truncateToWidth,
@@ -12,6 +13,17 @@ describe("textwidth", () => {
   test("measures terminal columns for wide unicode", () => {
     expect(termWidth("memes＆media")).toBe(12);
     expect(termWidth("【the🦋chat】")).toBe(13);
+  });
+
+  test("only the code point width repeats, never the extent of a previous cluster", () => {
+    for (let i = 0; i < 2; i++) {
+      expect(nextGrapheme("中x", 0)).toEqual([2, 1]);
+      expect(nextGrapheme("中\u0301x", 0)).toEqual([2, 2]);
+      expect(nextGrapheme("\u0301x", 0)).toEqual([0, 1]);
+      expect(nextGrapheme("🇵", 0)).toEqual([1, 2]);
+      expect(nextGrapheme("🇵🇦", 0)).toEqual([2, 4]);
+      expect(termWidth("→ cafe\u0301 中 🇵🇦")).toBe(12);
+    }
   });
 
   test("treats Unicode nonspacing marks outside common ranges as zero-width", () => {

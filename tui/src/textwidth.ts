@@ -160,6 +160,20 @@ function isZeroWidth(cp: number): boolean {
   return false;
 }
 
+// Width is constant per code point. Keep the basic multilingual plane in
+// 64 KiB (width + 1, so zero means unmeasured) instead of repeating the
+// Unicode property check and range search on every wrap of a long draft.
+const bmpWidths = new Uint8Array(0x10000);
+
+function codePointWidth(cp: number): number {
+  if (cp < 0x80) return 1;
+  const cached = bmpWidths[cp];
+  if (cached) return cached - 1;
+  const width = isZeroWidth(cp) ? 0 : inRanges(cp, WIDE_RANGES) ? 2 : 1;
+  if (cp < bmpWidths.length) bmpWidths[cp] = width + 1;
+  return width;
+}
+
 function isTagChar(cp: number): boolean {
   return cp >= 0xE0020 && cp <= 0xE007F;
 }
@@ -168,7 +182,8 @@ export function nextGrapheme(s: string, i: number): [width: number, end: number]
   const cp = s.codePointAt(i)!;
   const charLen = cp > 0xFFFF ? 2 : 1;
 
-  if (isZeroWidth(cp)) {
+  const charWidth = codePointWidth(cp);
+  if (charWidth === 0) {
     return [0, i + charLen];
   }
 
@@ -184,7 +199,6 @@ export function nextGrapheme(s: string, i: number): [width: number, end: number]
     return [1, end];
   }
 
-  const charWidth = inRanges(cp, WIDE_RANGES) ? 2 : 1;
   let end = i + charLen;
 
   if (charWidth === 2) {
@@ -198,7 +212,7 @@ export function nextGrapheme(s: string, i: number): [width: number, end: number]
 
   while (end < s.length) {
     const trail = s.codePointAt(end)!;
-    if (!isZeroWidth(trail)) break;
+    if (codePointWidth(trail) !== 0) break;
     end += trail > 0xFFFF ? 2 : 1;
   }
 
@@ -217,6 +231,13 @@ export function termWidth(s: string): number {
   let w = asciiWidth;
   let i = asciiWidth;
   while (i < s.length) {
+    // A single bullet or accent needn't send the rest of the row through
+    // the grapheme path. Trailing marks contribute zero on their own.
+    if (s.charCodeAt(i) < 0x80) {
+      w++;
+      i++;
+      continue;
+    }
     const [cw, end] = nextGrapheme(s, i);
     w += cw;
     i = end;
