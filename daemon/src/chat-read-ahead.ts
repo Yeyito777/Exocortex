@@ -507,10 +507,12 @@ export class ChatReadAhead {
     if (to[1] - from[1] < STEP_ROWS) this.pages!.ask(this.blobsRoot!, from, to, keys);
   }
 
-  /** For nearby results, ask for just their payloads. A handful of
-   * point reads costs less than walking the tree a second time. */
-  toolResults(id: string, rows: readonly { message_sequence: number }[]): void {
-    if (process.platform !== "linux" || rows.length < 16 || rows.length > STEP_ROWS) return;
+  /** A few point reads usually cost less than walking the tree again.
+   * But on a cold lookup even one result needs every sibling in the
+   * same message for verification. Leave scattered selections alone. */
+  toolResults(id: string, rows: readonly { message_sequence: number }[], cold = false): void {
+    if (process.platform !== "linux" || !rows.length || rows.length > STEP_ROWS) return;
+    if (rows.length < 16 && (!cold || rows.some(row => row.message_sequence !== rows[0]!.message_sequence))) return;
     const sequences = rows.map(row => row.message_sequence).sort((a, b) => a - b);
     if (sequences.at(-1)! - sequences[0]! >= STEP_ROWS) return;
     this.open();

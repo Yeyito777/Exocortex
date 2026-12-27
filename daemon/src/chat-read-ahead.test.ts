@@ -191,9 +191,20 @@ test("asking for tool results leaves unrelated message overflow alone", () => wi
   try {
     ahead.toolResults("chat", rows.slice(0, 2));
     ahead.toolResults("chat", [...rows, { message_sequence: 10_000 }]);
+    ahead.toolResults("chat", rows.slice(0, 2), true);
     expect(pages.size).toBe(0);
+    // Even a single selected result requires the whole verified message.
+    const one = rows.slice(0, 1);
+    ahead.toolResults("chat", one, true);
+    const selected = new Set(pages);
+    expect(selected.size).toBeGreaterThan(0);
+    pages.clear();
+    ahead.toolResults("copy", [...one, ...one], true);
+    expect(pages).toEqual(selected);
+    pages.clear();
     ahead.toolResults("chat", rows);
     const direct = new Set(pages);
+    expect(selected.size).toBeLessThan(direct.size);
     pages.clear();
     ahead.toolResults("copy", rows);
     expect(pages).toEqual(direct);

@@ -4059,6 +4059,7 @@ export class SqliteConversationStore implements ConversationRepository {
 
     // Stay below conservative SQLite variable limits while still avoiding any
     // payload parsing for the thousands of off-screen results in a long chat.
+    const started = this.ahead && requestedIds && requestedIds.length < 16 ? performance.now() : 0;
     const rows: ToolOutputRow[] = [];
     if (requestedIds) {
       for (let offset = 0; offset < requestedIds.length; offset += 400) {
@@ -4067,7 +4068,7 @@ export class SqliteConversationStore implements ConversationRepository {
     } else {
       rows.push(...this.toolOutputRows(id));
     }
-    this.ahead?.toolResults(id, rows);
+    this.ahead?.toolResults(id, rows, started > 0 && performance.now() - started >= 0.25);
     return this.verifiedToolOutputs(id, rows);
   }
 
