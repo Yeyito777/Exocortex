@@ -839,6 +839,39 @@ describe("copies kept current by pushes", () => {
     expect(cache.view("older", true)).toBeNull();
   });
 
+  test("after a restart, hovering twelve rows cannot displace opened chats from the watch set", async () => {
+    const dir = tempDir();
+    const first = new ViewCacheStore(dir);
+    first.put(view("read"), 1_000);
+    for (let i = 0; i < 12; i++) first.put(view("hover" + i), 2_000 + i, true);
+    await first.flush();
+    const store = new ViewCacheStore(dir);
+    expect(store.ids({ openedOnly: true })).toEqual(["read"]);
+    expect(store.get("hover3")?.convId).toBe("hover3");
+    store.touch("hover3");
+    await store.flush();
+    const restarted = new ViewCacheStore(dir);
+    expect(restarted.ids({ openedOnly: true })).toEqual(["hover3", "read"]);
+    expect(restarted.ids()).toHaveLength(13);
+    await restarted.warm(2);
+    rmSync(dir, { recursive: true });
+    expect(restarted.get("read")?.convId).toBe("read");
+    expect(restarted.get("hover3")?.convId).toBe("hover3");
+    expect(restarted.get("hover11")).toBeNull();
+  });
+
+  test("opening while a sidebar save is pending persists the opened status on exit", () => {
+    const dir = tempDir();
+    const store = new ViewCacheStore(dir);
+    store.put(view("held"), 2_000, true);
+    store.put(view("hover"), 3_000, true);
+    store.touch("held");
+    store.flushSync();
+    const next = new ViewCacheStore(dir);
+    expect(next.ids({ openedOnly: true })).toEqual(["held"]);
+    expect(next.get("hover")?.loaded.entries).toEqual([entry("a")]);
+  });
+
   test("read ahead skips a copy that does not fit and keeps the smaller one after it", async () => {
     const dir = tempDir();
     const first = new ViewCacheStore(dir);

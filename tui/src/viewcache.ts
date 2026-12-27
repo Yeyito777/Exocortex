@@ -72,7 +72,7 @@ interface StoredEntry {
   folded: boolean;
   bytes: number;
   usedAt: number;
-  /** Fetched for the sidebar in this TUI, never opened. */
+  /** Fetched for the sidebar, never opened. */
   prefetchedOnly?: boolean;
 }
 
@@ -81,15 +81,15 @@ export function viewCacheDir(alias: string): string {
   return join(runtimeDir(), "ssh-view-cache", encodeURIComponent(alias));
 }
 
-function fileName(convId: string, rev: string | null, folded: boolean): string {
-  return `${encodeURIComponent(convId)}@${encodeURIComponent(rev ?? "")}@${folded ? "f" : "u"}.json`;
+function fileName(convId: string, rev: string | null, folded: boolean, prefetchedOnly: boolean): string {
+  return `${encodeURIComponent(convId)}@${encodeURIComponent(rev ?? "")}@${folded ? "f" : "u"}${prefetchedOnly ? ".peek" : ""}.json`;
 }
 
-function parseFileName(name: string): { convId: string; rev: string | null; folded: boolean } | null {
-  const match = /^([^@]+)@([^@]*)@([fu])(?:\.exit)?\.json$/.exec(name);
+function parseFileName(name: string): { convId: string; rev: string | null; folded: boolean; prefetchedOnly: boolean } | null {
+  const match = /^([^@]+)@([^@]*)@([fu])(\.peek)?(?:\.exit)?\.json$/.exec(name);
   if (!match) return null;
   try {
-    return { convId: decodeURIComponent(match[1]!), rev: match[2] ? decodeURIComponent(match[2]) : null, folded: match[3] === "f" };
+    return { convId: decodeURIComponent(match[1]!), rev: match[2] ? decodeURIComponent(match[2]) : null, folded: match[3] === "f", prefetchedOnly: !!match[4] };
   } catch {
     return null;
   }
@@ -147,9 +147,10 @@ export class ViewCacheStore {
       }
       let info;
       try { info = statSync(join(dir!, name)); } catch { continue; }
-      const entry = { file: name, rev: parsed.rev, folded: parsed.folded, bytes: info.size, usedAt: info.mtimeMs };
+      const entry = { file: name, rev: parsed.rev, folded: parsed.folded, prefetchedOnly: parsed.prefetchedOnly, bytes: info.size, usedAt: info.mtimeMs };
       const existing = entries.get(parsed.convId);
-      if (existing && existing.usedAt >= entry.usedAt) {
+      if (existing && (existing.usedAt > entry.usedAt
+        || (existing.usedAt === entry.usedAt && (!existing.prefetchedOnly || entry.prefetchedOnly)))) {
         this.removeObsolete(parsed.convId, name);
         continue;
       }
@@ -200,9 +201,12 @@ export class ViewCacheStore {
     }
   }
 
-  /** Read the `count` most recently used views into memory, without blocking, so opening one needs no disk. */
+  /** Read recent views without blocking. Opened conversations get the space
+   * first, then any spare slots can still serve sidebar rows. */
   async warm(count: number): Promise<void> {
-    for (const convId of this.ids().slice(0, count)) {
+    const opened: string[] = [], prefetched: string[] = [];
+    for (const id of this.ids()) (this.entries!.get(id)?.prefetchedOnly ? prefetched : opened).push(id);
+    for (const convId of [...opened, ...prefetched].slice(0, count)) {
       const entry = this.scan().get(convId);
       if (!entry || this.views.has(convId)) continue;
       if (this.viewBytes + entry.bytes > this.memoryBytes) continue;
@@ -241,6 +245,16 @@ export class ViewCacheStore {
   touch(convId: string): void {
     const entry = this.scan().get(convId);
     if (!entry) return;
+    // Promote the copy just painted through the usual atomic write. The
+    // open's answer normally replaces it before this batch is written.
+    // A mismatched fold was not read: let the answer supply that copy.
+    if (entry.prefetchedOnly && this.dir !== null) {
+      const held = this.views.get(convId);
+      if (held) {
+        this.put(held);
+        return;
+      }
+    }
     entry.prefetchedOnly = false;
     entry.usedAt = Date.now();
     if (this.dir === null || this.unwritten.has(convId)) return;
@@ -262,10 +276,11 @@ export class ViewCacheStore {
       return false;
     }
     if (previous) this.bytes -= previous.bytes;
+    const prefetchedOnly = sidebarPrefetch && (!previous || previous.prefetchedOnly === true);
     const entry = {
-      file: fileName(view.convId, view.rev, view.folded), rev: view.rev, folded: view.folded, bytes,
+      file: fileName(view.convId, view.rev, view.folded, prefetchedOnly), rev: view.rev, folded: view.folded, bytes,
       usedAt: Math.max(usedAt, previous?.usedAt ?? 0),
-      prefetchedOnly: sidebarPrefetch && (!previous || previous.prefetchedOnly === true),
+      prefetchedOnly,
     };
     entries.set(view.convId, entry);
     this.bytes += bytes;
