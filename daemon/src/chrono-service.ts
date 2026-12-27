@@ -1276,7 +1276,7 @@ async function withdrawQueuedWake(queueId: string, conversationId: string, sched
     const entry = convStore.getQueuedMessageById(queueId);
     if (entry?.convId !== conversationId || entry.automation?.sourceId !== scheduleId
         || (entry.automation.kind !== "chrono_wake" && entry.automation.kind !== "chrono_hard_wake")) return false;
-    stored = convStore.pullBackQueuedMessage(queueId, () => undefined);
+    stored = convStore.pullBackQueuedMessage(queueId, () => undefined, confirmQueuedWakeReceipt);
     return !!stored;
   });
   await stored;
@@ -1312,7 +1312,8 @@ export async function cancelOwnedChronoSchedules(ids: string[], owner: string): 
       if (unconfirmedCancellations.get(id) === retry && !schedules.has(id) && convStore.hasConversation(owner)) {
         unconfirmedCancellations.set(id, { owner, cancelled: result.cancelled, scheduled, missed });
       }
-      return { error: `Could not confirm cancellation of ${id} on disk. It may run after restart. ${saveError}` };
+      const queued = missed.size ? " A queued wake may still arrive." : "";
+      return { error: `Could not confirm cancellation of ${id} on disk. It may run after restart.${queued} ${saveError}` };
     }
     if (retry && unconfirmedCancellations.get(id) === retry) unconfirmedCancellations.delete(id);
     const failure = receipts.find(receipt => receipt.status === "rejected");
@@ -1348,8 +1349,8 @@ function cancelSchedule(
     && entry.automation.sourceId === id
     && (!ownerConversationId || schedule || occurrences.length > 0 || entry.convId === ownerConversationId));
   if (!schedule && occurrences.length === 0 && queuedWakes.length === 0) return { error: `Chrono schedule not found: ${id}` };
-  if (queuedWakes.length > 0) withdraw(queuedWakes);
   if (!schedule && occurrences.length === 0) {
+    withdraw(queuedWakes);
     return { cancelled: { id, title: defaultChronoTitle({ message: queuedWakes[0]!.text.replace(/^\[chrono [^\n]*\n/, "") }) } };
   }
   if (schedule) schedules.delete(id);
@@ -1359,6 +1360,9 @@ function cancelSchedule(
   }
   persist();
   for (const occurrence of occurrences) protectQueuedWake(occurrence);
+  // Cancellation can race the startup receipt check. Gate the queue edit
+  // only once the matching outbox removal has a save to wait for.
+  if (queuedWakes.length > 0) withdraw(queuedWakes);
   publishSchedule(schedule?.ownerConversationId ?? occurrences[0].ownerConversationId, id);
   armTimer();
   return { cancelled: { id, title: schedule?.title ?? occurrences[0].title } };
@@ -1446,6 +1450,10 @@ export function queuedWakeBeforeWithdrawal(entry: QueuedMessage): Promise<void> 
       armTimer();
     }
   }
+  return confirmQueuedWakeReceipt(entry);
+}
+
+function confirmQueuedWakeReceipt(entry: QueuedMessage): Promise<void> | undefined {
   const receipt = unconfirmedWakes.get(entry.id);
   if (!receipt || !matchesWake(receipt, entry)) return;
   return chronoSaved({ retryFailed: true }).then(() => {

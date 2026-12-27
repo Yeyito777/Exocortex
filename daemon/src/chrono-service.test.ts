@@ -12,6 +12,7 @@ import {
   adoptChronoSchedule,
   chronoInternalsForTest,
   cancelChronoSchedule,
+  cancelOwnedChronoSchedules,
   cancelDeferredChronoSleep,
   chronoSaved,
   completeDeferredChronoSleepResume,
@@ -242,7 +243,7 @@ describe("Chrono scheduler", () => {
     expect(cancelChronoSchedule(once.schedule!.id, owner).error).toContain("not found");
   });
 
-  test.each(["strict", "legacy", "restart", "hard wake", "new recipient", "new schedule"])(
+  test.each(["strict", "legacy", "restart", "hard wake", "new recipient", "new schedule", "cancel schedule", "cancel restored"])(
     "a queued wake outlives a refused outbox update until withdrawal is safe (%s)", async mode => {
       const { createHandler } = await import("./handler");
       const owner = makeConversation("withdrawn"), other = makeConversation("peer");
@@ -254,7 +255,8 @@ describe("Chrono scheduler", () => {
       await startChronoService();
       const path = chronoInternalsForTest.statePath();
       const hard = mode === "hard wake";
-      const restarting = hard || mode === "restart";
+      const cancelling = mode.startsWith("cancel ");
+      const restarting = hard || mode === "restart" || mode === "cancel restored";
       const replacing = mode.startsWith("new ");
       const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "Ran once.", isError: false });
       const schedule = createChronoSchedule({
@@ -281,16 +283,26 @@ describe("Chrono scheduler", () => {
         await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
         await waitUntil(() => getQueuedMessages(owner).length === 1 && attempted);
         await expect(chronoSaved()).rejects.toThrow("wake receipt refused");
+        if (cancelling) {
+          const id = getQueuedMessages(owner)[0].id;
+          expect(conversations.updateQueuedMessage(id, "Edited reminder.", "next-turn")).toBe(true);
+          await conversations.queuedMessageSettled(id);
+        }
         const [entry] = getQueuedMessages(owner);
         const command = { type: "unqueue_message" as const, convId: owner, queueId: entry.id, reqId: "withdraw",
           ...(mode === "legacy" ? {} : { requirePresent: true as const }) };
-        const cancel = () => handle({} as never, command);
-        await expect(cancel()).rejects.toThrow("Cannot confirm");
+        const cancel = async () => {
+          if (!cancelling) return handle({} as never, command);
+          const [result] = await cancelOwnedChronoSchedules([schedule.id], owner);
+          if (result.error) throw new Error(result.error);
+          expect(result.warning).toBeUndefined();
+        };
+        if (mode !== "cancel restored") await expect(cancel()).rejects.toThrow(cancelling ? "A queued wake may still arrive" : "Cannot confirm");
         expect(getQueuedMessages(owner)).toEqual([entry]);
         if (restarting) {
           stopChronoService();
           await expect(chronoSaved()).rejects.toThrow();
-          await expect(cancel()).rejects.toThrow("after startup");
+          if (!cancelling) await expect(cancel()).rejects.toThrow("after startup");
           conversations.loadQueuedMessagesFromDisk();
           read.mockClear();
           read.mockImplementationOnce(() => checking.promise);
@@ -320,7 +332,7 @@ describe("Chrono scheduler", () => {
         expect(getQueuedMessages(owner)).toEqual([]);
         const state = JSON.parse(readFileSync(path, "utf8"));
         expect(state.pending).toEqual([]);
-        expect(state.schedules).toMatchObject([{ id: schedule.id, nextAt: schedule.nextAt + 60_000 }]);
+        expect(state.schedules).toMatchObject(cancelling ? [] : [{ id: schedule.id, nextAt: schedule.nextAt + 60_000 }]);
         stopChronoService();
         await chronoSaved();
         conversations.loadQueuedMessagesFromDisk();
