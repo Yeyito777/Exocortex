@@ -83,6 +83,7 @@ async function harness(streamMessageFn: typeof streamMessage) {
     settled: () => [...state.instructionsStore.entries.values()].every(entry => entry.saves.length === 0),
     close: async () => {
       client.disconnect();
+      await handler?.stop();
       await server.stop();
     },
   };

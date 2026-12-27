@@ -84,6 +84,7 @@ async function harness(streamMessageFn: typeof streamMessage) {
     close: async () => {
       setPendingModelAppliedListener(null);
       for (const client of tuis) client.disconnect();
+      await handler?.stop();
       await server.stop();
     },
   };

@@ -121,6 +121,7 @@ async function harness(streamMessageFn: typeof streamMessage): Promise<Harness> 
     },
     close: async () => {
       client.disconnect();
+      await handler?.stop();
       await server.stop();
     },
   });
