@@ -56,6 +56,8 @@ type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
 const editing = new Map<string, QueueEdit>();
 /** A provider took the entry, or the daemon is writing or verifying its prompt. */
 const taken = new Map<string, Promise<void>>();
+/** A failed startup must not release an unverified prompt to a waiting edit. */
+const unverified = new Set<string>();
 /** Outstanding provider sends, before the provider tells us what it took. */
 const offersByConversation = new Map<string, QueuedInputOffers>();
 // A retry of an enqueue cannot undo a successful pullback, just as it
@@ -263,7 +265,7 @@ export function tryChangeQueuedInput(id: string, change: () => boolean): boolean
   const prior = queuedMessageEdit(id) ?? taken.get(id);
   if (prior) return prior.catch(() => {}).then(() => tryChangeQueuedInput(id, change));
   const entry = messages.find(candidate => candidate.id === id);
-  if (!entry) return false;
+  if (!entry || unverified.has(id)) return false;
   const offers = offersByConversation.get(entry.convId);
   if (!offers?.has(id)) return change();
   return offers.withdraw?.(id, () =>
@@ -278,6 +280,7 @@ export function tryChangeQueuedInput(id: string, change: () => boolean): boolean
  */
 export function loadQueuedMessagesFromDisk(deliveredQueueIds: ReadonlySet<string> = new Set()): number {
   deliverySuspended.clear();
+  unverified.clear();
   const loaded = persistence.loadQueuedMessages();
   const unwindTombstones = persistence.loadUnwindQueueTombstones();
   const seen = new Set<string>();
@@ -469,6 +472,23 @@ export function removeQueuedMessagesById(ids: Iterable<string>): number {
   return removeEntries(ids, false);
 }
 
+/** Apply confirmed receipts even when another failed. Boot will fail, but
+ * clients may already be waiting to pull a draft out of this queue. */
+export function finishReceiptChecks(entries: readonly QueuedMessage[], checks: readonly PromiseSettledResult<boolean>[]): number {
+  unverified.clear();
+  const delivered: string[] = [];
+  let failure: PromiseRejectedResult | undefined;
+  for (const [index, check] of checks.entries()) {
+    if (check.status === "rejected") {
+      failure ??= check;
+      unverified.add(entries[index].id);
+    } else if (check.value) delivered.push(entries[index].id);
+  }
+  const removed = removeDeliveredMessages(delivered);
+  if (failure) throw failure.reason;
+  return removed;
+}
+
 /** Only commands such as /compact can be consumed without storing a prompt. */
 export function removeDeliveredMessages(ids: readonly string[], promptStored = true): number {
   const removed = removeEntries(ids, promptStored);
@@ -610,7 +630,8 @@ export function moveQueuedMessage(id: string, direction: "up" | "down"): boolean
   const pending = queuedMessageSettled(id) ?? (other && queuedMessageSettled(other.id));
   if (pending) return pending.then(() => moveQueuedMessage(id, direction));
   if (!other) return false;
-  if (admitting.has(id) || admitting.has(other.id) || taken.has(id) || taken.has(other.id)) {
+  if (unverified.has(id) || unverified.has(other.id) ||
+      admitting.has(id) || admitting.has(other.id) || taken.has(id) || taken.has(other.id)) {
     throw new Error("This message is being delivered.");
   }
   const storing = stageEdit({ before: entry, after: other, swap: true });
@@ -639,6 +660,7 @@ export function clearQueuedMessages(convId: string): void {
 /** Test/process cleanup helper. */
 export function clearAllQueuedMessages(): void {
   deliverySuspended.clear();
+  unverified.clear();
   if (messages.length === 0) return;
   mutateAndCommit(() => { messages = []; });
 }

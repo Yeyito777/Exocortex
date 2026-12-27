@@ -1059,8 +1059,8 @@ export async function dropDeliveredQueueEntries(): Promise<number> {
   const chats = new Set(entries.map(entry => entry.convId));
   for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
   try {
-    const delivered = await Promise.all(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
-    return messageQueue.removeDeliveredMessages(entries.filter((_, i) => delivered[i]).map(entry => entry.id));
+    const checks = await Promise.allSettled(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
+    return messageQueue.finishReceiptChecks(entries, checks);
   } finally {
     for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);
   }

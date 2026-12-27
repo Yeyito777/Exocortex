@@ -363,6 +363,44 @@ test("a report whose delivery failed after it was stored is not delivered again"
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
 });
 
+test.each(["same row", "another row"])("a failed boot receipt read for %s cannot return a delivered draft", async mode => {
+  const key = crypto.randomUUID(), neighbour = crypto.randomUUID();
+  const id = cold(prompt("sent", LONG_AGO + 1, key)), other = cold(prompt("other", LONG_AGO));
+  for (const chat of [id, other]) convStore.setActiveJob(chat, new AbortController(), Date.now());
+  const pause = Promise.withResolvers<void>(), entered = Promise.withResolvers<void>();
+  const read = spyOn(convStore, "askOffThread").mockImplementation((async (_question: string, chat: string) => {
+    if (chat === id) { entered.resolve(); await pause.promise; }
+    if (chat === (mode === "same row" ? id : other)) throw new Error("receipt unavailable");
+    return chat === id;
+  }) as never);
+  try {
+    await convStore.pushQueuedMessage(id, "sent", "next-turn", undefined, null, undefined, key, LONG_AGO);
+    await convStore.pushQueuedMessage(other, "waiting", "next-turn", undefined, null, undefined, neighbour, LONG_AGO);
+    const checked = expect(convStore.dropDeliveredQueueEntries()).rejects.toThrow("receipt unavailable");
+    await entered.promise;
+    const pullback = handle(client, { type: "unqueue_message", queueId: key, requirePresent: true, reqId: "draft" });
+    pause.resolve();
+    await Promise.all([pullback, checked]);
+    expect(events.find(event => event.reqId === "draft")?.type).toBe("error");
+    const failed = mode === "same row" ? key : neighbour;
+    await handle(client, { type: "update_queued_message", queueId: failed, text: "revision", timing: "next-turn", reqId: "edit" });
+    expect(events.find(event => event.reqId === "edit")?.type).toBe("error");
+    await convStore.queuedChangesStored();
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(mode === "same row" ? ["sent", "waiting"] : ["waiting"]);
+    // The next startup verifies the row normally and releases a legitimate edit.
+    read.mockRestore();
+    convStore.loadQueuedMessagesFromDisk();
+    await convStore.dropDeliveredQueueEntries();
+    expect(convStore.getQueuedMessageById(key)).toBeUndefined();
+    await handle(client, { type: "update_queued_message", queueId: neighbour, text: "revision", timing: "next-turn", reqId: "retry" });
+    expect(events.find(event => event.reqId === "retry")?.type).toBe("ack");
+  } finally {
+    pause.resolve();
+    read.mockRestore();
+    for (const chat of [id, other]) convStore.clearActiveJob(chat);
+  }
+});
+
 test.each(["sync", "async"])("a refused %s cleanup write cannot restore a delivered prompt", async mode => {
   const key = crypto.randomUUID();
   const id = cold(prompt("sent once", LONG_AGO + 1, key));
