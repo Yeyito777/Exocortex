@@ -106,9 +106,10 @@ export interface QueuePromptState {
 }
 
 export interface AuthQueuedMessage {
-  text: string;
-  images?: ImageAttachment[];
-  echoStartedAt: number;
+  convId: string | null;
+  echo: UserMessage;
+  /** A blank chat has no id yet. Its waiting messages share this destination. */
+  draft?: { provider: ProviderId; model: ModelId; effort: EffortLevel; fastMode: FastMode; folderId: string | null };
 }
 
 // ── Edit message modal types ──────────────────────────────────────

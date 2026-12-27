@@ -1424,7 +1424,7 @@ describe("sending while a turn runs", () => {
     state.messages.push(user("hi"), reply("hello", true));
     const typedAt = Date.now() - 30_000;
     const echo: UserMessage = { role: "user", text: "hello on opus", metadata: { ...meta(typedAt), endedAt: typedAt, tokens: 0 } };
-    state.pendingAuthQueue.push({ text: echo.text, echoStartedAt: typedAt });
+    state.pendingAuthQueue.push({ convId: state.convId, echo });
     state.messages.push(echo);
     const notice = loginRequiredNotice(state).split("\n");
     expect(notice.slice(0, 2)).toEqual(["anthropic isn't signed in.", "Sign in to send it:"]);

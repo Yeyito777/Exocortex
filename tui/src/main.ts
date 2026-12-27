@@ -70,7 +70,7 @@ import { cancelPendingHistoryNavigation, chatViewActive, createInitialState, isS
 import { workingRowVisible } from "./conversation";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type MessageQuote, type UserMessage } from "./messages";
 import { takeReplyTarget } from "./chatreply";
-import { showLoginRequired, takePendingAuthSend } from "./pendingauth";
+import { bindWaitingDraft, showLoginRequired, takePendingAuthSend, takeSignedInBackgroundDraft, waitForSignIn } from "./pendingauth";
 import { handleEvent } from "./events";
 import { ignoreStoppedStream, showStoppedLocally } from "./localstop";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
@@ -881,6 +881,7 @@ function onDaemonEvent(event: Event): void {
       }
       if (outcome.wasStale) prefetchBottomScreen(state, daemon);
       if (outcome.done) {
+        maybeFlushPendingAuthQueue();
         advanceFoldedWork();
         maybeRequestOlderHistory();
       }
@@ -1090,14 +1091,10 @@ function onDaemonEvent(event: Event): void {
 
 // ── Input handling ──────────────────────────────────────────────────
 
-function enqueuePendingAuthMessage(messageText: string, images?: ImageAttachment[], echoStartedAt = Date.now()): void {
-  state.pendingAuthQueue.push({ text: messageText, images, echoStartedAt });
-  state.messages.push({
-    role: "user",
-    text: messageText,
-    images,
-    metadata: createMessageMetadata(echoStartedAt, state.model),
-  });
+function enqueuePendingAuthMessage(messageText: string, images?: ImageAttachment[], replyTo = takeReplyTarget(state)): void {
+  const metadata = createMessageMetadata(Date.now(), state.model);
+  if (replyTo) metadata.replyTo = replyTo;
+  waitForSignIn(state, { role: "user", text: messageText, images, metadata });
 }
 
 function removeMessageByReference(message: UserMessage): void {
@@ -1147,9 +1144,21 @@ function selectedEditItemLooksLikePendingVoice(): boolean {
 
 function maybeFlushPendingAuthQueue(): boolean {
   const next = takePendingAuthSend(state, isStreaming(state));
-  if (!next) return false;
-  sendDirectly(next.text, next.images, next.echo ? { echoMessage: next.echo } : {});
-  return true;
+  if (next) {
+    const { echo } = next;
+    sendDirectly(echo.text, echo.images, { echoMessage: echo, replyTo: echo.metadata?.replyTo });
+    return true;
+  }
+  const left = takeSignedInBackgroundDraft(state);
+  if (left) {
+    const { draft, echo } = left;
+    const convId = generateClientConversationId();
+    bindWaitingDraft(state, convId, draft);
+    addOptimisticConversation(state.sidebar, { convId, ...draft, title: PENDING_TITLE });
+    daemon.createConversation(draft.provider, draft.model, PENDING_TITLE, draft.effort, draft.fastMode,
+      { text: echo.text, images: echo.images, startedAt: Date.now() }, draft.folderId, undefined, convId);
+  }
+  return false;
 }
 
 function canSendImages(images?: ImageAttachment[]): boolean {
@@ -1760,11 +1769,11 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
   }
   if (!state.authByProvider[state.provider]) {
     if (options.echoMessage && typeof options.startedAt === "number") {
-      state.pendingAuthQueue.push({ text: messageText, images, echoStartedAt: options.startedAt });
+      waitForSignIn(state, options.echoMessage);
       // A new metadata object repaints the bubble with its waiting label.
       if (options.echoMessage.metadata) options.echoMessage.metadata = { ...options.echoMessage.metadata };
     } else {
-      enqueuePendingAuthMessage(messageText, images);
+      enqueuePendingAuthMessage(messageText, images, options.replyTo);
     }
     showLoginRequired(state);
     scheduleRender();
@@ -1810,6 +1819,7 @@ function sendDirectly(messageText: string, images?: ImageAttachment[], options: 
     state.pendingSend.images = undefined;
     state.pendingGenerateTitleOnCreate = false;
     const selection = newConversationSelection(state);
+    bindWaitingDraft(state, convId);
     beginOptimisticConversation(state, {
       convId, provider: state.provider, model: state.model, effort: state.effort, fastMode: state.fastMode,
       folderId, title: PENDING_TITLE,
