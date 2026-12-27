@@ -760,9 +760,16 @@ test.each(["up", "down", "refused", "later snapshot", "same pair", "next pair", 
 test.each(["selected", "neighbour", "batch", "refused batch"])("a move during admission cannot be acknowledged and ignored (%s)", async mode => {
   const { id, client } = await opened();
   const batch = mode.endsWith("batch");
-  for (const key of ["a", "b", "c"]) {
-    await convStore.pushQueuedMessage(id, key, !batch || key === "a" ? "message-end" : "next-turn", undefined, null, undefined, key);
-  }
+  // An idle queue pump can take the first entry between setup writes.
+  // Give the whole queue to the scripted turn that owns the handoff.
+  answer = async round => {
+    if (round === 1) {
+      for (const key of ["a", "b", "c"]) {
+        await convStore.pushQueuedMessage(id, key, !batch || key === "a" ? "message-end" : "next-turn", undefined, null, undefined, key);
+      }
+    }
+    return reply("done");
+  };
   const allow = mode === "refused batch" ? refuseWrites(path, "INSERT ON queued_messages", "NEW.id='c' AND NEW.position=0") : undefined;
   let moved: Json | undefined;
   const real = loader.prepareArchiveHashes;
@@ -791,16 +798,17 @@ test.each(["selected", "neighbour", "batch", "refused batch"])("a move during ad
 
 test.each(["saved", "refused"])("a handoff waits for an earlier queue move (%s)", async mode => {
   const { id, client } = await opened();
-  for (const key of ["a", "b"]) await convStore.pushQueuedMessage(id, key, "message-end", undefined, null, undefined, key);
   const allow = mode === "refused" ? refuseWrites(path, "INSERT ON queued_messages", "NEW.id='b' AND NEW.position=0") : undefined;
   const gate = Promise.withResolvers<void>();
   const save = persistence.saveQueuedMessages;
-  const blocked = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
-    await gate.promise;
-    await save(entries);
-  });
+  const blocked = spyOn(persistence, "saveQueuedMessages");
   answer = async round => {
     if (round === 1) {
+      for (const key of ["a", "b"]) await convStore.pushQueuedMessage(id, key, "message-end", undefined, null, undefined, key);
+      blocked.mockImplementationOnce(async entries => {
+        await gate.promise;
+        await save(entries);
+      });
       client.send({ type: "move_queued_message", queueId: "b", reqId: "move", direction: "up" });
       await until(() => !!convStore.queuedMessageEdit("b"), "the blocked swap");
     }
@@ -920,6 +928,9 @@ test.each(["edit", "pullback", "refused edit", "refused pullback"])(
     const refused = mode.startsWith("refused");
     const edit = mode.endsWith("edit");
     const queueId = crypto.randomUUID();
+    // Admit it explicitly below. Keep the idle pump away during setup and
+    // after a refused prompt until the waiting change is settled.
+    convStore.suspendQueuedMessageDelivery(id);
     await convStore.pushQueuedMessage(id, "original", "next-turn", undefined, null, undefined, queueId);
     await convStore.allStored();
     const allow = refused ? refuseMessages(path, "original") : undefined;
@@ -950,19 +961,26 @@ test.each(["edit", "pullback", "refused edit", "refused pullback"])(
       await change;
       expect(replies.find(event => event.reqId === "change")?.type).toBe(refused ? "ack" : "error");
       expect(stored(id).filter(text => text === "original")).toHaveLength(refused ? 0 : 1);
-      expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(refused && edit ? ["correction"] : []);
+      expect(convStore.getQueuedMessageById(queueId)?.text).toBe(refused && edit ? "correction" : undefined);
     } finally {
       read.mockRestore();
       send.mockRestore();
       allow?.();
       convStore.clearQueuedMessages(id);
+      convStore.resumeQueuedMessageDelivery(id);
     }
   });
 
 test("input joining an ordinary queued successor holds its entry only through the prompt save", async () => {
   const { id } = await opened();
-  const first = await convStore.pushQueuedMessage(id, "first queued", "message-end");
-  const second = await convStore.pushQueuedMessage(id, "next queued", "next-turn");
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  answer = async round => {
+    if (round === 1) {
+      await convStore.pushQueuedMessage(id, "first queued", "message-end", undefined, null, undefined, first);
+      await convStore.pushQueuedMessage(id, "next queued", "next-turn", undefined, null, undefined, second);
+    }
+    return reply("done");
+  };
   const captured: string[] = [];
   const append = convStore.appendMessages;
   const record = spyOn(convStore, "appendMessages").mockImplementation((chat, messages, options) => {
@@ -974,9 +992,9 @@ test("input joining an ordinary queued successor holds its entry only through th
   });
   try {
     expect((await orchestrator.orchestrateSendMessage(server, null, undefined, id, "second", ++clock, callbacks)).ok).toBe(true);
-    expect(captured).toEqual([first.id, second.id]);
-    expect(convStore.storingTakenMessage(first.id)).toBeUndefined();
-    expect(convStore.storingTakenMessage(second.id)).toBeUndefined();
+    expect(captured).toEqual([first, second]);
+    expect(convStore.storingTakenMessage(first)).toBeUndefined();
+    expect(convStore.storingTakenMessage(second)).toBeUndefined();
     expect(requests).toHaveLength(2);
     expect(requests[1].slice(-2)).toEqual(["first queued", "next queued"]);
   } finally { record.mockRestore(); }
