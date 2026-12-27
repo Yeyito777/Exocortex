@@ -676,25 +676,38 @@ test.each(["edit", "pullback"])("a second %s during an edit waits only on that e
   }
 });
 
-test("a pullback cannot discard a peer edit made after the selector opened", async () => {
-  const { id, client, queue, finish } = await busy();
-  const queueId = id + ":draft";
-  try {
-    queue("draft");
-    await client.wait(e => e.reqId === "draft" && e.type === "ack", "the queue save");
-    const pull = { type: "unqueue_message", queueId, requirePresent: true, expectedContent: queueContentHash({ convId: id, text: "draft" }) };
-    client.send({ type: "update_queued_message", queueId, text: "peer edit", reqId: "edit", timing: "message-end" });
-    expect((await client.wait(e => e.reqId === "edit", "a peer edit")).type).toBe("ack");
-    client.send({ ...pull, reqId: "stale" });
-    expect((await client.wait(e => e.reqId === "stale", "the stale pull")).type).toBe("error");
-    expect([...queued()]).toEqual(["peer edit"]);
-    client.send({ ...pull, reqId: "current", expectedContent: queueContentHash({ convId: id, text: "peer edit" }) });
-    expect(await client.wait(e => e.reqId === "current", "the current version")).toMatchObject({ type: "ack", removedQueueId: queueId });
-    expect([...queued()]).toEqual([]);
-  } finally {
-    await finish();
-  }
-});
+for (const operation of ["edit", "pull"] as const) {
+  test.each(["text", "timing", "image"])(`a stale ${operation} leaves the peer's %s change queued`, async field => {
+    const { id, client, queue, finish } = await busy();
+    const queueId = id + ":draft";
+    try {
+      queue("draft");
+      await client.wait(e => e.reqId === "draft" && e.type === "ack", "the queue save");
+      const before = convStore.getQueuedMessageById(queueId)!;
+      const peer = {
+        text: field === "text" ? "peer edit" : "draft",
+        timing: field === "timing" ? "next-turn" : "message-end",
+        ...(field === "image" ? { images: [{ mediaType: "image/png", base64: "cGhvdG8=" }] } : {}),
+      };
+      client.send({ type: "update_queued_message", reqId: "peer", queueId, ...peer });
+      expect((await client.wait(e => e.reqId === "peer", "a peer edit")).type).toBe("ack");
+      const change = { queueId, ...(operation === "pull" ? { type: "unqueue_message", requirePresent: true }
+        : { type: "update_queued_message", text: "mine", timing: "message-end" }) };
+      client.send({ ...change, reqId: "stale", expectedContent: queueContentHash(before), expectedTiming: before.timing });
+      expect((await client.wait(e => e.reqId === "stale", "the stale request")).type).toBe("error");
+      const current = convStore.getQueuedMessageById(queueId)!;
+      expect(current).toMatchObject(peer);
+      expect(persistence.loadQueuedMessages().find(e => e.id === queueId)).toMatchObject(peer);
+      client.send({ ...change, reqId: "current", expectedContent: queueContentHash(current), expectedTiming: current.timing });
+      expect(await client.wait(e => e.reqId === "current", "the new request")).toMatchObject({
+        type: "ack", ...(operation === "pull" ? { removedQueueId: queueId } : {}),
+      });
+      expect([...queued()]).toEqual(operation === "pull" ? [] : ["mine"]);
+    } finally {
+      await finish();
+    }
+  });
+}
 
 test("only the client that removed an entry can pull it back into a draft", async () => {
   const { id, client, queue, finish } = await busy();

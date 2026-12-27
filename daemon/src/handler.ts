@@ -59,7 +59,7 @@ import { listStreamingConversationIds, setLiveChangeListener } from "./streaming
 import { isSidebarDigest, sidebarListDelta } from "@exocortex/shared/sidebar-digest";
 import { isSidebarViewHint, sidebarFirstPageConversationIds, sidebarFolderConversationCounts } from "@exocortex/shared/sidebar-first-page";
 import { isQueueTiming } from "./protocol";
-import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, ConversationLoadedEvent, Event, HistoryPushEvent, LiveBlocksBase, LoadConversationCommand, LoadConversationHistoryCommand, SidebarItemOrderUpdate } from "./protocol";
+import type { AIMessagePayload, Command, ConversationHistoryLoadedEvent, ConversationLoadedEvent, Event, HistoryPushEvent, LiveBlocksBase, LoadConversationCommand, LoadConversationHistoryCommand, QueuedMessageInfo, SidebarItemOrderUpdate } from "./protocol";
 import { clearAuth, ensureAuthenticated, getAuthByProvider, getAuthInfoByProvider, hasConfiguredCredentials, invalidateCredentialsCache } from "./auth";
 import { addAccount as addOpenAIAccount, listAccounts as listOpenAIAccounts, removeAccount as removeOpenAIAccount, switchAccount as switchOpenAIAccount } from "./providers/openai/auth";
 import { getProviderAdapter } from "./providers/catalog";
@@ -2302,6 +2302,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const taken = queueId && convStore.storingTakenMessage(queueId);
     if (taken) await taken;
   };
+  // Check before trying a provider withdrawal, and again in the callback:
+  // a peer can edit the queue while the command is waiting.
+  const queueChanged = (current: QueuedMessageInfo, cmd: Extract<Command, { type: "unqueue_message" | "update_queued_message" }>) =>
+    (cmd.expectedTiming !== undefined && cmd.expectedTiming !== current.timing)
+    || (cmd.expectedContent !== undefined && queueContentHash(current) !== cmd.expectedContent);
   // Commands for one conversation take effect in arrival order. An inline
   // `/model` arrives as set_model … send_message in one burst; without this the
   // warm-up let the turn be admitted first, under the old model. A command
@@ -4326,14 +4331,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         await queueEntryTaken(id);
         const entry = id ? convStore.getQueuedMessageById(id) : undefined;
         let saving: Promise<unknown> | undefined;
-        let changed = false;
+        let changed = !!entry && !!cmd.requirePresent && queueChanged(entry, cmd);
         const remove = () => {
-          // A provider withdrawal or a peer's save can yield between the
-          // initial lookup and this last point where removal can be refused.
           if (entry && cmd.requirePresent) {
             const current = convStore.getQueuedMessageById(entry.id);
             if (!current) return false;
-            if (cmd.expectedContent !== undefined && queueContentHash(current) !== cmd.expectedContent) {
+            if (queueChanged(current, cmd)) {
               changed = true;
               return false;
             }
@@ -4348,7 +4351,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           saving = Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);
           return ok;
         };
-        const ok = cmd.requirePresent ? entry && await convStore.tryChangeQueuedInput(entry.id, remove) : remove();
+        const ok = cmd.requirePresent ? entry && !changed && await convStore.tryChangeQueuedInput(entry.id, remove) : remove();
         if (!ok && cmd.requirePresent) {
           // A peer or a provider already took this entry. Settling its ID
           // would let the requester restore another copy into its draft.
@@ -4390,7 +4393,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           (existing.automation || convStore.getPolicyMetadata(existing.convId)?.provider !== "openai")
           ? "next-turn" : cmd.timing;
         let saving: Promise<void> | undefined;
-        const ok = existing && await convStore.tryChangeQueuedInput(cmd.queueId, () => {
+        let changed = !!existing && queueChanged(existing, cmd);
+        const ok = existing && !changed && await convStore.tryChangeQueuedInput(cmd.queueId, () => {
+          const current = convStore.getQueuedMessageById(cmd.queueId);
+          if (!current) return false;
+          if (queueChanged(current, cmd)) {
+            changed = true;
+            return false;
+          }
           if (!convStore.updateQueuedMessage(cmd.queueId, cmd.text, timing, cmd.images)) return false;
           saving = convStore.queuedMessageEdit(cmd.queueId);
           return true;
@@ -4400,8 +4410,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           rememberSentImages(existing.convId, cmd.images);
           if (timing === "steer" && existing.source === "daemon") convStore.steerActiveTurn(existing.convId);
           server.sendTo(client, { type: "ack", reqId: cmd.reqId });
-        } else server.sendTo(client, { type: "error", reqId: cmd.reqId,
-          message: convStore.getQueuedMessageById(cmd.queueId) ? "This message is being delivered." : `Queued message ${cmd.queueId} not found` });
+        } else {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId,
+            message: changed ? "This queued message changed."
+              : convStore.getQueuedMessageById(cmd.queueId) ? "This message is being delivered." : `Queued message ${cmd.queueId} not found` });
+          if (changed) server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
+        }
         break;
       }
 

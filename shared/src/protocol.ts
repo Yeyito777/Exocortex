@@ -1213,12 +1213,16 @@ export interface UnqueueMessageCommand {
   requirePresent?: true;
   /** For a pullback, the content the caller actually copied into its prompt. */
   expectedContent?: string;
+  expectedTiming?: QueueTiming;
   convId?: string;
   text?: string;
 }
 
 export interface UpdateQueuedMessageCommand {
   type: "update_queued_message";
+  /** If provided, only change the version the editor actually opened. */
+  expectedContent?: string;
+  expectedTiming?: QueueTiming;
   reqId?: string;
   queueId: string;
   text: string;
