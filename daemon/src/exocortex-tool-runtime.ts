@@ -367,6 +367,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     }
   };
 
+  // Reserve each recipient's place before any announcement can yield.
+  // A second move can change ownership immediately, but cannot tell a
+  // parent a child left before its earlier arrival was queued.
+  const announcing = new Map<string, Promise<void>>();
   const applyReparent = async (callerId: string, { toId, plans, newDepth, depthLimit }: ReturnType<typeof planReparent>) => {
     const instructions = convStore.getEffectiveSystemInstructions(toId) ?? "";
     const policies = new Map<string, Promise<void>>();
@@ -405,20 +409,32 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     // The tree has moved. A refused announcement must not make the caller
     // repeat the move or prevent the remaining recipients from hearing it.
     const missed: string[] = [];
-    const notify = async (id: string, text: string) => {
-      try {
-        await convStore.pushQueuedMessage(id, text, "next-turn", undefined, convStore.getPolicyMetadata(id)?.subagentMaxDepth ?? null,
-          undefined, undefined, undefined, { kind: "exo_send", sourceId: callerId });
-      } catch { missed.push(id); }
+    // Keep this move's queue writes sequential. Each snapshot includes
+    // earlier arrivals, so a refused insert could otherwise reject its peers.
+    let announcements = Promise.resolve();
+    const notify = (id: string, text: string) => {
+      const prior = announcing.get(id);
+      const queued: Promise<void> = announcements.then(async () => {
+        if (prior) await prior;
+        try {
+          const recipient = convStore.getPolicyMetadata(id);
+          if (!recipient) { missed.push(id); return; }
+          await convStore.pushQueuedMessage(id, text, "next-turn", undefined, recipient.subagentMaxDepth ?? null,
+            undefined, undefined, undefined, { kind: "exo_send", sourceId: callerId });
+        } catch { missed.push(id); }
+        finally { if (announcing.get(id) === queued) announcing.delete(id); }
+      });
+      announcing.set(id, queued);
+      announcements = queued;
     };
     for (const item of moved) {
       // One mid-turn hears now; an idle one is told at its next turn (turn notice and Delegation section).
       if (convStore.isStreaming(item.id)) {
-        await notify(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`);
+        notify(item.id, `[exo] ${by} moved you under another parent: your parent is now ${conversationLabel(toId)}, no longer exo:${item.from}. Report to it with exo message {conversation: \"parent\", text}.`);
       }
     }
     if (toId !== callerId) {
-      await notify(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`);
+      notify(toId, `[exo] ${by} moved these subagents under you. Their reports now come to you; follow up with exo message, and exo status shows where each stands.\n${list(moved, true)}`);
     }
     const byOldParent = new Map<string, typeof moved>();
     for (const item of moved) {
@@ -426,8 +442,9 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       byOldParent.set(item.from, [...(byOldParent.get(item.from) ?? []), item]);
     }
     for (const [oldParentId, items] of byOldParent) {
-      await notify(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`);
+      notify(oldParentId, `[exo] ${by} moved your subagents under ${conversationLabel(toId)}; they no longer report to you.\n${list(items, false)}`);
     }
+    await announcements;
     const writes = await stored;
     const unsaved = [...policies.keys()].filter((_, i) => writes[i].status === "rejected");
     const warnings: string[] = [];

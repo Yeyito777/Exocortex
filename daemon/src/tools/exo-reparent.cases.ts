@@ -1,7 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as conversations from "../conversations";
-import { sqliteConversationStorePath } from "../persistence";
+import * as persistence from "../persistence";
 import { refuseWrites } from "../slow-disk-test-helper";
 import { createExocortexToolRuntime } from "../exocortex-tool-runtime";
 
@@ -105,7 +105,7 @@ test.each(["policy", "child notice", "new parent notice"])("a refused %s after r
   conversations.flushAll();
   await Promise.all(ids.map(id => conversations.saved(id)));
   const refused = mode === "new parent notice" ? manager : first;
-  const path = sqliteConversationStorePath();
+  const path = persistence.sqliteConversationStorePath();
   const restore = mode === "policy"
     ? refuseWrites(path, "UPDATE ON conversations", `NEW.id='${refused}'`)
     : refuseWrites(path, "INSERT ON queued_messages", `NEW.conversation_id='${refused}'`);
@@ -140,6 +140,76 @@ test.each(["policy", "child notice", "new parent notice"])("a refused %s after r
     conversations.clearActiveJob(first);
     conversations.flushAll();
     await Promise.all(ids.map(id => conversations.saved(id)));
+    for (const id of ids) conversations.remove(id);
+  }
+});
+
+test.each(["normal", "announcement refused", "stop after commit", "recipient removed"])("overlapping move announcements stay in order (%s)", async mode => {
+  const ids = Array.from({ length: 6 }, () => conversations.generateId());
+  const [caller, manager, worker, returning, other, independent] = ids;
+  const returned = Promise.withResolvers<void>();
+  const runtime = createExocortexToolRuntime({
+    server: { broadcast() {}, sendToSubscribers() {}, hasSubscribers: () => false } as never,
+    runTurn: async () => { throw new Error("unexpected turn"); },
+    retargetNotifications(id, _from, to) {
+      if (id === returning && to === caller) returned.resolve();
+      return 0;
+    },
+  });
+  for (const id of ids) conversations.create(id, "openai", "gpt-6.3-astra");
+  for (const child of [worker, returning, independent]) conversations.setSubagentPolicy(child, {
+    parentConversationId: caller, allowEdits: true, parentSystemInstructions: "", depth: 1,
+  });
+  conversations.setActiveJob(worker, new AbortController(), Date.now());
+  const started = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
+  const save = persistence.saveQueuedMessages;
+  const slow = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+    await save(entries);
+    started.resolve();
+    await gate.promise;
+  });
+  const restore = mode === "announcement refused" ? refuseWrites(persistence.sqliteConversationStorePath(),
+    "INSERT ON queued_messages", `NEW.conversation_id='${manager}' AND instr(NEW.payload_json, 'moved these subagents')`) : undefined;
+  const controller = new AbortController();
+  const move = (children: string[], parent: string) =>
+    runtime.execute({ reparent: { conversations: children, parent } }, caller, controller.signal);
+  const first = move([worker, returning], manager);
+  try {
+    // The announcement to the worker is still saving when its sibling moves back.
+    await Promise.race([first, started.promise]);
+    expect(slow).toHaveBeenCalled();
+    const second = move([returning], caller);
+    await Promise.race([second, returned.promise]);
+    expect(conversations.getPolicyMetadata(returning)?.subagentPolicy?.parentConversationId).toBe(caller);
+    expect((await move([independent], other)).isError).toBe(false);
+    expect(conversations.countQueuedMessages(other)).toBe(1);
+    const early = conversations.countQueuedMessages(manager);
+    if (mode === "stop after commit") controller.abort();
+    if (mode === "recipient removed") expect(conversations.remove(manager)).toBe(true);
+    gate.resolve();
+    const reply = await first;
+    expect(reply.isError).toBe(false);
+    const later = await second;
+    expect(later.isError).toBe(false);
+    const notes = conversations.getQueuedMessages(manager);
+    expect(early).toBe(0);
+    if (mode === "recipient removed") {
+      expect(notes).toHaveLength(0);
+      for (const response of [reply, later]) expect(JSON.parse(response.output).warning).toContain(manager);
+      return;
+    }
+    if (restore) expect(JSON.parse(reply.output).warning).toContain(manager);
+    expect(notes).toHaveLength(restore ? 1 : 2);
+    if (!restore) expect(notes[0].text).toContain("moved these subagents under you");
+    const last = notes.at(-1)!.text;
+    expect(last).toContain("no longer report to you");
+    expect(last).toContain(returning);
+    expect(last).not.toContain(worker);
+  } finally {
+    gate.resolve();
+    slow.mockRestore();
+    restore?.();
+    conversations.clearActiveJob(worker);
     for (const id of ids) conversations.remove(id);
   }
 });
