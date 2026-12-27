@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { currentReplayHistoryPrefix, createConversation, createStoredUserContextCheckpoint, CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, type Conversation } from "./messages";
@@ -36,7 +36,7 @@ function talk(conv: Conversation, rounds: number): void {
   }
 }
 
-function source(store: SqliteConversationStore, compacted = false): Conversation {
+function source(store: SqliteConversationStore, compacted = false, recentRounds = 150): Conversation {
   const conv = createConversation("source", "openai", "gpt-6.1-sol", 0, "source");
   conv.messages.push({ role: "system_instructions", content: "Keep these instructions", metadata: null });
   talk(conv, compacted ? 5 : 150);
@@ -53,7 +53,7 @@ function source(store: SqliteConversationStore, compacted = false): Conversation
       role: "system", content: CONTEXT_COMPACTION_FINISHED_TEXT,
       metadata: { startedAt: 100, endedAt: 100, model: conv.model, tokens: 0, kind: CONTEXT_COMPACTION_FINISHED_KIND },
     });
-    talk(conv, 150);
+    talk(conv, recentRounds);
   }
   store.save(conv);
   return conv;
@@ -96,6 +96,18 @@ const nothingLeft = (store: SqliteConversationStore) => {
   expect(store.unfinishedCopies()).toEqual([]);
   expect(store.integrityCheck().ok).toBe(true);
 };
+
+test.skipIf(process.platform !== "linux")("repeated compacted copies share their read-ahead descriptor", async () => {
+  const store = database();
+  source(store, true, 2);
+  const descriptors = () => readdirSync("/proc/self/fd").filter(fd => {
+    try { return readlinkSync(`/proc/self/fd/${fd}`) === store.path; } catch { return false; }
+  }).length;
+  expect((await copy(store))?.id).toBe(target.id);
+  const first = descriptors();
+  expect((await copyInSlices(store.path, "source", { ...target, id: "second" }, write(store)))?.id).toBe("second");
+  expect(descriptors()).toBe(first);
+});
 
 for (const compacted of [false, true]) {
   test(`${compacted ? "a compacted" : "a whole"} conversation has the same rows as when it is copied at once`, async () => {

@@ -9,7 +9,9 @@ let rest: Iterator<CopySlice>, unsplit = false;
 globalThis.onmessage = ({ data }: MessageEvent<CopyRequest>) => {
   try {
     if (data.type === "start") {
-      const store = new SqliteConversationStore({ path: data.path, readonly: true, readAhead: true });
+      const store = new SqliteConversationStore({
+        path: data.path, readonly: true, readAhead: data.file !== undefined && { file: data.file },
+      });
       // All of it at once: a reader that stays keeps the log from starting over.
       const copy = store.readCopy(data.sourceId, data.target);
       store.close();

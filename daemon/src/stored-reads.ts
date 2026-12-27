@@ -5,7 +5,8 @@
  * main thread only passes its bytes on, a piece at a time, each asked for when
  * the client has taken the one before (DaemonServer.sendRead).
  */
-import { existsSync, open as openFile } from "node:fs";
+import { existsSync } from "node:fs";
+import { readAheadFile } from "./chat-read-ahead";
 import type { WholeDisplayHead } from "./sqlite-conversation-store";
 import { sqliteConversationStorePath } from "./sqlite-conversation-store";
 
@@ -84,22 +85,6 @@ function ask(request: Extract<StoredReadRequest, { type: "open" | "next" }>): Pr
     waiting.set(request.read, { resolve, reject, timer });
     target.postMessage(request);
   });
-}
-
-// Workers share process descriptors, but each replacement loses its JS map.
-// Keep one here: closing even a read-only descriptor drops SQLite's POSIX
-// locks, and opening another on every idle restart leaks them.
-const files = new Map<string, Promise<number | undefined>>();
-function readAheadFile(path: string): Promise<number | undefined> {
-  let file = files.get(path);
-  if (!file) {
-    file = new Promise(resolve => openFile(path, "r", (error, fd) => {
-      if (error) files.delete(path);
-      resolve(error ? undefined : fd);
-    }));
-    files.set(path, file);
-  }
-  return file;
 }
 
 async function openRead<Head>(what: "display" | "tools", id: string, path: string): Promise<StoredRead<Head> | null> {

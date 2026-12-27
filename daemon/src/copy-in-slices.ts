@@ -6,13 +6,14 @@
  * builds the rows, and the writer stores them in pieces (conversation-copy.ts).
  */
 import { existsSync } from "node:fs";
+import { readAheadFile } from "./chat-read-ahead";
 import type { ConversationCloneTarget } from "./conversation-clone";
 import type { CopySlice } from "./conversation-copy";
 import { log } from "./log";
 import type { PersistedConversationSummary } from "./messages";
 import type { SqliteConversationStore } from "./sqlite-conversation-store";
 
-export type CopyRequest = { type: "start"; path: string; sourceId: string; target: ConversationCloneTarget } | { type: "next" };
+export type CopyRequest = { type: "start"; path: string; sourceId: string; target: ConversationCloneTarget; file?: number } | { type: "next" };
 export type CopyEvent = { type: "piece"; piece: CopySlice } | { type: "end"; unsplit: boolean } | { type: "gone" } | { type: "failed"; error: string };
 
 type CopyWrites = Pick<SqliteConversationStore, "storeCopyPiece" | "finishCopy" | "discardCopy" | "uncheckpointedPages">;
@@ -45,6 +46,7 @@ async function letTheLogDrain(write: CopyWrite): Promise<boolean> {
 }
 
 async function copyOnce(path: string, sourceId: string, target: ConversationCloneTarget, write: CopyWrite, createWorker: () => Worker): Promise<PersistedConversationSummary | null> {
+  const file = process.platform === "linux" ? await readAheadFile(path) : undefined;
   const worker = createWorker();
   (worker as Worker & { unref?: () => void }).unref?.();
   let settle!: { resolve(event: CopyEvent): void; reject(error: Error): void };
@@ -58,7 +60,7 @@ async function copyOnce(path: string, sourceId: string, target: ConversationClon
   worker.onerror = event => settle.reject(new Error(event.message));
   worker.addEventListener("close", () => settle.reject(new Error("The copy's worker stopped")));
   try {
-    let event = await ask({ type: "start", path, sourceId, target });
+    let event = await ask({ type: "start", path, sourceId, target, file });
     let drains = true;
     for (let stored = 1; event.type === "piece"; stored++) {
       const next = ask({ type: "next" });

@@ -14,7 +14,7 @@
  */
 import type { Database } from "bun:sqlite";
 import { dlopen } from "bun:ffi";
-import { openSync, readSync } from "node:fs";
+import { open as openFile, openSync, readSync } from "node:fs";
 
 const POSIX_FADV_WILLNEED = 3;
 /** SQLite's page types (file format, "B-tree Pages") of an index, which a WITHOUT ROWID table is stored as. */
@@ -264,6 +264,21 @@ let advise: ((file: number, offset: number, length: number, advice: number) => u
  * process holds on it (POSIX), and another program could then delete the log in use.
  */
 const files = new Map<string, number>();
+
+// A worker and its replacements share process descriptors, but not their
+// JS maps. Open once in the parent for short-lived read and copy workers.
+const sharedFiles = new Map<string, Promise<number | undefined>>();
+export function readAheadFile(path: string): Promise<number | undefined> {
+  let file = sharedFiles.get(path);
+  if (!file) {
+    file = new Promise(resolve => openFile(path, "r", (error, fd) => {
+      if (error) sharedFiles.delete(path);
+      resolve(error ? undefined : fd);
+    }));
+    sharedFiles.set(path, file);
+  }
+  return file;
+}
 
 export function filePages(path: string, size: number, sharedFile?: number): FilePages {
   advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
