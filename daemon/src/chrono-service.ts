@@ -176,6 +176,7 @@ type DeferredSleepReady = (sleep: DeferredChronoSleep, stillPending: () => boole
 
 const schedules = new Map<string, ChronoSchedule>();
 const pending = new Map<string, PendingOccurrence>();
+const restoredCommands = new WeakSet<PendingOccurrence>();
 const deferredSleeps = new Map<string, DeferredChronoSleep>();
 const restoredSleepHandoffs = new Set<string>();
 const processing = new Set<string>();
@@ -311,7 +312,9 @@ function load(): void {
       if (validSchedule(schedule)) schedules.set(schedule.id, schedule);
     }
     for (const occurrence of parsed.pending ?? []) {
-      if (validPending(occurrence)) pending.set(occurrence.id, occurrence);
+      if (!validPending(occurrence)) continue;
+      pending.set(occurrence.id, occurrence);
+      if (occurrence.target.kind === "command" && !occurrence.commandResult) restoredCommands.add(occurrence);
     }
     const owners = new Set<string>();
     for (const sleep of parsed.sleeps ?? []) {
@@ -1320,10 +1323,23 @@ export function quiesceChronoCommandsForConversation(conversationId: string): nu
   return stopped;
 }
 
+/** Older versions could store an escalation before the command result that caused it. */
+async function hardWakeProvesCompletion(occurrence: PendingOccurrence, target: CommandHardWake): Promise<boolean> {
+  const queueEntryId = `${occurrence.id}:hard-wake`;
+  const queued = convStore.getQueuedMessageById(queueEntryId);
+  if (queued?.convId === target.conversationId && queued.automation?.kind === "chrono_hard_wake"
+      && queued.automation.sourceId === occurrence.scheduleId) return true;
+  return convStore.askOffThread("hasMessageMetadata", target.conversationId, {
+    queueEntryId, "automation.kind": "chrono_hard_wake", "automation.sourceId": occurrence.scheduleId,
+  }, { since: occurrence.dueAt });
+}
+
 async function enqueueWake(occurrence: PendingOccurrence, conversationId: string, text: string): Promise<void> {
   const hardWake = occurrence.target.kind === "command";
   const queueId = hardWake ? `${occurrence.id}:hard-wake` : occurrence.id;
   if (await convStore.queueEntryDelivered(conversationId, queueId, occurrence.dueAt)) return;
+  // A visible hard wake must never get ahead of the recorded command result.
+  if (hardWake) await chronoSaved();
   // Check and insert in one turn of the event loop. Cancellation either removes
   // the pending occurrence before this check or finds the wake in the queue.
   if (pending.get(occurrence.id) !== occurrence || !convStore.hasConversation(conversationId) || convStore.getQueuedMessageById(queueId)) return;
@@ -1387,6 +1403,15 @@ async function executeOccurrence(occurrence: PendingOccurrence): Promise<void> {
     } else {
       let { output, failed } = occurrence.commandResult ?? { output: "", failed: false };
       if (!occurrence.commandResult) {
+        if (occurrence.target.hardWake && restoredCommands.has(occurrence)) {
+          const completed = await hardWakeProvesCompletion(occurrence, occurrence.target.hardWake);
+          if (!started || pending.get(occurrence.id) !== occurrence) return;
+          if (completed) {
+            pending.delete(occurrence.id);
+            persist();
+            return;
+          }
+        }
         const safety = evaluateToolCallSafety("bash", { command: occurrence.target.command });
         if (!safety.allowed) {
           output = formatSafetyBlock(safety);

@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import * as fs from "node:fs/promises";
+import { createStoredUserMessage } from "./messages";
 import { conversationWorkspaceDir, dataDir, trashedConversationWorkspaceDir } from "@exocortex/shared/paths";
 import * as conversations from "./conversations";
 import * as bash from "./tools/bash";
@@ -963,6 +965,109 @@ describe("Chrono scheduler", () => {
     expect(wake.text).toContain("Investigate health.");
     expect(wake.text).toContain("unhealthy");
   });
+
+  test.each(["commit", "cancel", "refusal"] as const)("hard wake waits for the saved command result before queueing (%s)", async mode => {
+    const owner = makeConversation("slow-command-receipt");
+    const file = chronoInternalsForTest.statePath();
+    const command = Promise.withResolvers<ToolResult>();
+    const run = spyOn(bash, "executeBashBackgroundable").mockReturnValue(command.promise);
+    const blocked = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const rename = fs.rename;
+    await startChronoService();
+    const schedule = createChronoSchedule({
+      ownerConversationId: owner, afterSeconds: 60, command: "fake-probe", hardWake: { when: "always" },
+    }).schedule!;
+    await chronoInternalsForTest.processPendingAndDue(schedule.nextAt);
+    const stall = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (to === file) {
+        started.resolve();
+        await blocked.promise;
+        if (mode === "refusal") throw new Error("state file unavailable");
+      }
+      return rename(from, to);
+    });
+    try {
+      command.resolve({ output: "already ran", isError: false });
+      await started.promise;
+      await conversations.queuedChangesStored();
+      expect(JSON.parse(readFileSync(file, "utf8")).pending[0].commandResult).toBeUndefined();
+      expect(getQueuedMessages(owner)).toEqual([]);
+      if (mode === "cancel") expect(cancelChronoSchedule(schedule.id, owner).cancelled).toBeDefined();
+      stall.mockRestore();
+      blocked.resolve();
+      if (mode === "refusal") {
+        await waitUntil(() => !!JSON.parse(readFileSync(file, "utf8")).pending[0]?.retryAt);
+        expect(getQueuedMessages(owner)).toEqual([]);
+        await chronoInternalsForTest.processPendingAndDue(schedule.nextAt + 10_000);
+      }
+      await chronoSaved();
+      await waitUntil(() => !listChronoSchedules(owner).length);
+      expect(getQueuedMessages(owner)).toHaveLength(mode === "cancel" ? 0 : 1);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      blocked.resolve();
+      stall.mockRestore();
+      run.mockRestore();
+      await chronoSaved();
+    }
+  });
+
+  test.each(["queued", "delivered", "read failure", "cancel", "other source", "other kind", "other chat"] as const)(
+    "a restored command checks exact hard wake evidence before running (%s)", async mode => {
+      const owner = makeConversation("recover-command");
+      const run = spyOn(bash, "executeBashBackgroundable").mockResolvedValue({ output: "ran", isError: false });
+      const scheduleId = "chrono:synthetic";
+      const dueAt = Date.now() - 1_000;
+      const occurrence = {
+        id: `${scheduleId}:${dueAt}`, scheduleId, ownerConversationId: owner, dueAt, title: "synthetic",
+        target: {
+          kind: "command", command: "fake-probe", timeoutMs: 5_000,
+          hardWake: { conversationId: owner, when: "always", message: "notify", includeOutput: false },
+        },
+      };
+      const queueEntryId = `${occurrence.id}:hard-wake`;
+      const automation = {
+        kind: mode === "other kind" ? "chrono_wake" as const : "chrono_hard_wake" as const,
+        sourceId: mode === "other source" ? "other" : scheduleId,
+      };
+      if (mode === "queued") {
+        await conversations.pushQueuedMessage(owner, "wake", "next-turn", undefined, null, undefined, queueEntryId, Date.now(), automation);
+      } else {
+        appendMessages(mode === "other chat" ? makeConversation("peer") : owner, [
+          createStoredUserMessage("wake", "gpt-5.6-sol", Date.now(), undefined, { queueEntryId, automation }),
+        ]);
+      }
+      mkdirSync(dataDir(), { recursive: true });
+      writeFileSync(chronoInternalsForTest.statePath(), JSON.stringify({ version: 1, schedules: [], pending: [occurrence] }));
+      const read = spyOn(conversations, "askOffThread");
+      const response = Promise.withResolvers<boolean>();
+      if (mode === "cancel") read.mockReturnValueOnce(response.promise);
+      if (mode === "read failure") read.mockRejectedValueOnce(new Error("offline"));
+      try {
+        await startChronoService();
+        if (mode === "cancel") {
+          await waitUntil(() => read.mock.calls.length > 0);
+          expect(cancelChronoSchedule(scheduleId, owner).cancelled).toBeDefined();
+          response.resolve(false);
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+        if (mode === "read failure") {
+          await waitUntil(() => read.mock.calls.length > 0 || run.mock.calls.length > 0);
+          expect(run).not.toHaveBeenCalled();
+          expect(listChronoSchedules(owner)).toHaveLength(1);
+          await chronoInternalsForTest.processPendingAndDue(Date.now() + 6_000);
+        }
+        await waitUntil(() => !listChronoSchedules(owner).length);
+        expect(run).toHaveBeenCalledTimes(mode.startsWith("other") ? 1 : 0);
+        if (!mode.startsWith("other")) expect(getQueuedMessages(owner)).toHaveLength(mode === "queued" ? 1 : 0);
+      } finally {
+        response.resolve(false);
+        read.mockRestore();
+        run.mockRestore();
+      }
+    },
+  );
 
   test("runs an owned command soft-wake in its conversation workspace", async () => {
     const owner = makeConversation("softwake-cwd");
