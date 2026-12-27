@@ -12,7 +12,7 @@ import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummar
 import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReplyFromHistory, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
-import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent } from "./protocol";
+import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent, UnwindConversationCommand } from "./protocol";
 import { trimConversationInPlace, type TrimConversationResult } from "./conversation-trim";
 import { buildDisplayData, countDisplayEntries, collectToolOutputs, type ConversationDisplayData, type DisplayEntry } from "./display";
 import { summarizeTool } from "./tools/registry";
@@ -2029,6 +2029,34 @@ export function releaseHistoryUnwindLease(id: string, operationId: string): void
   streaming.clearHistoryUnwindPending(id, operationId);
 }
 
+type ReviewedPrompt = UnwindConversationCommand["expectedLastUser"];
+
+function requireReviewedTail(conv: Conversation, expected: ReviewedPrompt): void {
+  if (!expected) return;
+  const window = archiveWindow(conv.messages);
+  let index = archivedUserCount(conv.messages) - 1;
+  let historyCount = window?.sparse ? window.prefixHistoryCount : 0;
+  let last: StoredMessage | undefined;
+  let lastHistoryCount = 0;
+  for (const message of conv.messages) {
+    if (isReplayHistoryMessage(message)) historyCount++;
+    if (isRealUserMessage(message)) {
+      last = message;
+      lastHistoryCount = historyCount;
+      index++;
+    }
+  }
+  const { startedAt, messageId, fingerprint } = expected;
+  if (!last || index !== expected.index
+      || (startedAt !== undefined && last.metadata?.startedAt !== startedAt)
+      || (messageId !== undefined && last.metadata?.messageId !== messageId)
+      || (fingerprint !== undefined && !(displayPageStore.isPagedUserFingerprint(fingerprint)
+        ? displayPageStore.pagedUserFingerprintMatches(fingerprint, conv.id, index, last)
+        : historyPrefixHash(conv.messages, lastHistoryCount) === fingerprint))) {
+    throw new Error("The conversation changed. Review it before rewinding.");
+  }
+}
+
 export function unwindTo(
   id: string,
   userMessageIndex: number,
@@ -2037,6 +2065,7 @@ export function unwindTo(
   targetFingerprint?: string,
   deferLeaseRelease = false,
   onCommitted?: (result: ConversationUnwindResult) => void,
+  expectedLastUser?: ReviewedPrompt,
 ): Promise<ConversationUnwindResult | null> {
   const inFlight = inFlightUnwinds.get(id);
   if (inFlight) {
@@ -2052,6 +2081,7 @@ export function unwindTo(
     targetFingerprint,
     deferLeaseRelease,
     onCommitted,
+    expectedLastUser,
   );
   inFlightUnwinds.set(id, { operationId, promise });
   const clear = () => {
@@ -2075,6 +2105,7 @@ async function stopForUnwind(id: string, job: AbortController): Promise<boolean>
  */
 async function conversationReaching(
   conv: Conversation, userMessageIndex: number, operationId: string, expectedStartedAt: number | undefined,
+  expectedLastUser: ReviewedPrompt,
 ): Promise<{ conv: Conversation; stopped: boolean } | null> {
   const id = conv.id, before = archivedUserCount(conv.messages), why = "unwind to an older prompt";
   if (!isRecentPart(conv.messages) || userMessageIndex >= before
@@ -2088,6 +2119,12 @@ async function conversationReaching(
   }
   const job = streaming.getActiveJob(id);
   if (!job) return { conv: await getWholeAsync(conv, why), stopped: false };
+  // Reaching a prompt outside the recent window may itself stop a turn.
+  if (expectedLastUser?.fingerprint && !displayPageStore.isPagedUserFingerprint(expectedLastUser.fingerprint)) {
+    await prepareArchiveHashes(conv.messages);
+    if (streaming.getActiveJob(id) !== job || conversations.get(id) !== conv) return null;
+  }
+  requireReviewedTail(conv, expectedLastUser);
   if (!streaming.requestHistoryUnwind(id, operationId, job)) return null;
   messageQueue.suspendQueuedMessageDelivery(id);
   const continueGoal = streaming.consumeGoalContinuationAfterStream(id);
@@ -2115,6 +2152,7 @@ async function performUnwindTo(
   targetFingerprint: string | undefined,
   deferLeaseRelease: boolean,
   onCommitted: ((result: ConversationUnwindResult) => void) | undefined,
+  expectedLastUser: ReviewedPrompt,
 ): Promise<ConversationUnwindResult | null> {
   let loaded = conversations.get(id) ?? await getAsync(id);
   if (loaded && isRecentPart(loaded.messages)) {
@@ -2122,7 +2160,7 @@ async function performUnwindTo(
     await startingTurnSettled(id);
     loaded = conversations.get(id) ?? await getAsync(id);
   }
-  const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt);
+  const reaching = loaded && await conversationReaching(loaded, userMessageIndex, operationId, expectedStartedAt, expectedLastUser);
   if (!reaching) return null;
   const conv = reaching.conv;
   if (archiveWindow(conv.messages)) await prepareArchiveHashes(conv.messages);
@@ -2138,6 +2176,9 @@ async function performUnwindTo(
       summary: getSummary(id)!,
     };
   }
+
+  // An already-committed operation above is safe to replay even after later turns.
+  requireReviewedTail(conv, expectedLastUser);
 
   // Validate the index before doing anything destructive.
   // Only count real user messages — tool_result messages also have
@@ -2215,6 +2256,8 @@ async function performUnwindTo(
     if (ac) {
       if (!await stopForUnwind(id, ac)) return null;
       stoppedAbortedStream = true;
+      // A mid-turn delivery may have won the race with the interrupt.
+      requireReviewedTail(conv, expectedLastUser);
     }
 
     // A compaction or another destructive mutation can win the race with abort.

@@ -1254,6 +1254,8 @@ export interface UnwindConversationCommand {
   expectedStartedAt?: number;
   /** Daemon-authored hash of the transcript prefix through the selected message. */
   targetFingerprint?: string;
+  /** Last canonical prompt in the reviewed suffix. Refuse to remove newer prompts. */
+  expectedLastUser?: { index: number; startedAt?: number; messageId?: string; fingerprint?: string };
 }
 
 export interface SetSystemInstructionsCommand {

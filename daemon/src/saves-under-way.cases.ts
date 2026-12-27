@@ -16,7 +16,8 @@ import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { getSubagentNotificationRuntime, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
-import { isRealUserMessage } from "./messages";
+import { isRealUserMessage, userMessageUnwindFingerprints } from "./messages";
+import { pagedUserFingerprint } from "./message-fingerprint";
 import { LoadedChats, type PreparedChatWrite } from "./chat-writes";
 import { queueContentHash } from "@exocortex/shared/history-delta";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
@@ -258,6 +259,49 @@ test("deleting a conversation while a prompt is being saved ends its turn, and u
   await until(() => convStore.hasConversation(id), "the undo");
   await convStore.getAsync(id);
   expect(prompts(id)).toEqual(["first", "second"]);
+});
+
+test("rewinding from an older view cannot erase a peer's newer prompt", async () => {
+  const { id, client, say } = await opened();
+  const seen = clock;
+  const peer = await connect();
+  const sent = say("peer prompt");
+  await client.wait(event => event.type === "ack" && event.reqId === sent, "the peer's ack");
+  await idle(id);
+  peer.send({
+    type: "unwind_conversation", reqId: "stale", operationId: "stale", convId: id,
+    userMessageIndex: 0, expectedStartedAt: seen, expectedLastUser: { index: 0, startedAt: seen },
+  });
+  const result = await peer.wait(event => event.reqId === "stale", "the stale rewind");
+  expect([result.type, prompts(id), stored(id).slice(-2)]).toEqual(["error", ["first", "peer prompt"], ["peer prompt", "hello"]]);
+  expect(result.message).toContain("changed");
+});
+
+test("the last prompt must still match when a rewind removes several exchanges", async () => {
+  const { id, client, say } = await opened();
+  const seen = clock;
+  const sent = say("the last prompt");
+  await client.wait(event => event.type === "ack" && event.reqId === sent, "the last ack");
+  await idle(id);
+  const messages = convStore.get(id)!.messages;
+  const last = messages.filter(isRealUserMessage).at(-1)!;
+  const guard = { index: 1, startedAt: clock, messageId: last.metadata?.messageId, fingerprint: pagedUserFingerprint(id, 1, last) };
+  const rewind = async (operationId: string, expectedLastUser: object) => {
+    const reqId = crypto.randomUUID();
+    client.send({ type: "unwind_conversation", reqId, operationId, convId: id, userMessageIndex: 0,
+      expectedStartedAt: seen, expectedLastUser });
+    return client.wait(event => event.reqId === reqId, "the guarded rewind");
+  };
+  for (const stale of [
+    { startedAt: seen }, { messageId: "replaced" }, { fingerprint: pagedUserFingerprint(id, 1, messages.filter(isRealUserMessage)[0]) },
+    { fingerprint: userMessageUnwindFingerprints(messages).values().next().value },
+  ]) {
+    expect((await rewind(crypto.randomUUID(), { ...guard, ...stale })).type).toBe("error");
+    expect(prompts(id)).toEqual(["first", "the last prompt"]);
+  }
+  expect((await rewind("apply", guard)).status).toBe("applied");
+  expect(prompts(id)).toEqual([]);
+  expect((await rewind("apply", guard)).status).toBe("already_applied");
 });
 
 test("undoing a prompt while it is being saved takes it out, and the next one goes through", async () => {

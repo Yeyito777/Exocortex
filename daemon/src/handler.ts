@@ -4593,6 +4593,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             cmd.targetFingerprint,
             true,
             (committed) => deliverResult(committed, true, true),
+            cmd.expectedLastUser,
           );
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
