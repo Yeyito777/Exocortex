@@ -99,6 +99,42 @@ afterEach(() => {
 });
 
 describe("the remote's Claude pool over /proxy", () => {
+  test("an update in the same SSH read as the initial snapshot stays current", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_accounts"] });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("anthropic", "whale");
+    const { commands, process } = ssh.spawned[0];
+    const watch = () => commands.find(cmd => cmd.type === "provider_proxy_accounts" && cmd.watch);
+    await until(() => !!watch());
+    const initial = { type: "provider_proxy_accounts_result", reqId: watch()!.reqId, accounts: pool([account("main")]) };
+    const updated = { type: "provider_proxy_accounts_update", accounts: pool([account("main", { activeTurns: 1 })]) };
+    process.stdout.emit("data", Buffer.from(JSON.stringify(initial) + "\n" + JSON.stringify(updated) + "\n"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(manager.remoteAccounts()?.pool.accounts[0].activeTurns).toBe(1);
+  });
+
+  test("a late refusal from the old watch cannot stop a replacement on the same link", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_accounts"] });
+    const { manager } = makeManager(ssh.spawn);
+    await manager.set("openai", "whale");
+    await manager.set("anthropic", "whale");
+    const { commands, process } = ssh.spawned[0];
+    const watches = () => commands.filter(cmd => cmd.type === "provider_proxy_accounts" && cmd.watch);
+    await until(() => watches().length === 1);
+    manager.off("anthropic");
+    await manager.set("anthropic", "whale");
+    await until(() => watches().length === 2);
+    const [first, current] = watches();
+    const receive = (event: object) => process.stdout.emit("data", Buffer.from(JSON.stringify(event) + "\n"));
+    receive({ type: "provider_proxy_accounts_update", accounts: pool([account("old")]) });
+    expect(manager.remoteAccounts()).toBeNull();
+    receive({ type: "error", reqId: first.reqId, message: "account service busy" });
+    receive({ type: "provider_proxy_accounts_result", reqId: current.reqId, accounts: pool([account("main")]) });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    receive({ type: "provider_proxy_accounts_update", accounts: pool([account("main", { activeTurns: 2 })]) });
+    expect(manager.remoteAccounts()?.pool.accounts[0].activeTurns).toBe(2);
+  });
+
   test("is watched once Claude goes through the link: the bars combine it and follow its updates", async () => {
     const remote = fakeSource(pool([
       account("main", { usage: usage(88, 99) }),

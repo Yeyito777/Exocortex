@@ -185,8 +185,8 @@ export class ProviderProxyLink {
   private failedAttempts = 0;
   /** Whether the last failure may clear up by itself (see ProviderProxyUnavailableError). */
   private failureTransient = true;
-  /** The connection (generation) watching the remote's accounts, if any. */
-  private accountsWatchGeneration: number | null = null;
+  /** Request that started the current watch. A shared connection can stop and start watching again. */
+  private accountsWatchId: string | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private helloTimer: ReturnType<typeof setTimeout> | null = null;
   private attemptWaiters = new Set<{ resolve(): void; reject(error: Error): void }>();
@@ -496,23 +496,22 @@ export class ProviderProxyLink {
    */
   watchAccounts(watch = true): void {
     if (!this.isConnected()) return;
-    const generation = this.generation;
-    if (watch === (this.accountsWatchGeneration === generation)) return;
-    this.accountsWatchGeneration = watch ? generation : null;
+    if (watch === (this.accountsWatchId !== null)) return;
+    const reqId = randomUUID();
+    this.accountsWatchId = watch ? reqId : null;
     if (!watch) {
-      this.trySend({ type: "provider_proxy_accounts", reqId: randomUUID(), provider: "anthropic", watch: false });
+      this.trySend({ type: "provider_proxy_accounts", reqId, provider: "anthropic", watch: false });
       return;
     }
-    this.request({ type: "provider_proxy_accounts", reqId: randomUUID(), provider: "anthropic", watch: true }, "provider_proxy_accounts_result")
-      .then((event) => {
-        if (generation !== this.generation || this.accountsWatchGeneration !== generation) return;
-        this.setRemoteAccounts(event.accounts);
+    this.request({ type: "provider_proxy_accounts", reqId, provider: "anthropic", watch: true }, "provider_proxy_accounts_result")
+      .then(() => {
+        if (this.accountsWatchId !== reqId) return;
         // Have the remote check sign-ins and usage it has not looked at lately; the changes arrive as updates.
         if (this.remoteAccounts) void this.status("anthropic", true).catch(() => {});
       })
       .catch((error: unknown) => {
-        if (generation !== this.generation) return;
-        if (this.accountsWatchGeneration === generation) this.accountsWatchGeneration = null;
+        if (this.accountsWatchId !== reqId) return;
+        this.accountsWatchId = null;
         const message = error instanceof Error ? error.message : String(error);
         if (/^Unknown command: provider_proxy_accounts/.test(message)) {
           log("info", `provider-proxy: ${this.alias} does not share its Claude accounts (older Exocortex); showing its main account only`);
@@ -713,6 +712,7 @@ export class ProviderProxyLink {
     this.message = message;
     if (wasConnected) this.downSince = Date.now();
     this.failureTransient = options.transient ?? true;
+    this.accountsWatchId = null;
     this.blockedStreams.clear();
     for (const stream of [...this.streams.values()]) stream.onLinkLost(message);
     this.streams.clear();
@@ -796,7 +796,8 @@ export class ProviderProxyLink {
         this.clientExecutor.cancel(String(event.execId));
         return;
       case "provider_proxy_accounts_update":
-        if (this.accountsWatchGeneration === this.generation) this.setRemoteAccounts(event.accounts);
+        // Updates before the new snapshot belong to a previous watch.
+        if (this.accountsWatchId && !this.requests.has(this.accountsWatchId)) this.setRemoteAccounts(event.accounts);
         return;
       case "provider_proxy_hello_result":
       case "provider_proxy_status_result":
@@ -805,8 +806,14 @@ export class ProviderProxyLink {
       case "error": {
         const reqId = typeof event.reqId === "string" ? event.reqId : null;
         const handler = reqId ? this.requests.get(reqId) : undefined;
-        if (handler) handler(event as never);
-        else if (event.type === "error") log("warn", `provider-proxy: ${this.alias}: ${String(event.message)}`);
+        if (handler) {
+          handler(event as never);
+          // Apply in wire order. An update in the same read would otherwise
+          // be overwritten by the initial snapshot's Promise continuation.
+          if (event.type === "provider_proxy_accounts_result" && reqId === this.accountsWatchId) {
+            this.setRemoteAccounts(event.accounts);
+          }
+        } else if (event.type === "error") log("warn", `provider-proxy: ${this.alias}: ${String(event.message)}`);
         return;
       }
       default:
