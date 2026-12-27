@@ -2173,7 +2173,8 @@ function confirmSelectedEditMessage(): void {
     if (er.queuedMessage.id && before) {
       const queueId = er.queuedMessage.id;
       state.pendingQueueRemovalIds.add(queueId);
-      const reqId = daemon.unqueueMessage(queueId, queueContentHash(er.queuedMessage));
+      const reqId = daemon.unqueueMessage(queueId, queueContentHash(er.queuedMessage),
+        er.queuedMessage.optimistic ? undefined : er.queuedMessage.timing);
       pullbacks.set(reqId, { convId: state.convId, queueId, before, recalled: promptSnapshot() });
     }
   } else if (er.action === "edit_sent" && state.convId) {

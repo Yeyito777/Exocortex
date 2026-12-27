@@ -1259,10 +1259,10 @@ export class DaemonClient {
     });
   }
 
-  unqueueMessage(queueId: string, expectedContent?: string): string {
+  unqueueMessage(queueId: string, expectedContent?: string, expectedTiming?: QueueTiming): string {
     const reqId = unqueueRequestId(queueId);
     this.send({ type: "unqueue_message", reqId, queueId,
-      ...(expectedContent !== undefined ? { requirePresent: true, expectedContent } : {}) });
+      ...(expectedContent !== undefined ? { requirePresent: true, expectedContent, expectedTiming } : {}) });
     return reqId;
   }
 
@@ -1749,9 +1749,18 @@ export class DaemonClient {
     if ((event.type === "error" || event.type === "ack") && event.reqId) {
       // Only a direct reply settles a strict pullback. An earlier enqueue
       // can settle the same id after delivery, without a successful removal.
-      for (const [key, { command }] of this.unresolvedQueueCommands) {
-        if (command.reqId === event.reqId && (event.type === "error"
-            || (command.type === "unqueue_message" && command.requirePresent))) this.unresolvedQueueCommands.delete(key);
+      for (const [key, { command, sequence }] of this.unresolvedQueueCommands) {
+        if (command.reqId !== event.reqId) continue;
+        if (event.type === "error") this.unresolvedQueueCommands.delete(key);
+        else if (command.type === "unqueue_message" && command.requirePresent) {
+          this.unresolvedQueueCommands.delete(key);
+          // Do not resurrect the prompt on a disconnect between this ack
+          // and the targeted queue snapshot.
+          if (command.queueId && event.removedQueueId === command.queueId) {
+            const enqueue = `enqueue:${command.queueId}`;
+            if ((this.unresolvedQueueCommands.get(enqueue)?.sequence ?? Infinity) < sequence) this.unresolvedQueueCommands.delete(enqueue);
+          }
+        }
       }
       return;
     }

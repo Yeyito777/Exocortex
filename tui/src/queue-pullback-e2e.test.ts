@@ -35,6 +35,7 @@ test("a refused Ctrl-W pullback cannot send a duplicate or lose the correction t
   expect(sent()).toEqual([]);
   expect(prompt()).toContain("original edited");
   expect(command.requirePresent).toBe(true);
+  expect(command.expectedTiming).toBe(entry.timing);
 }, 15_000);
 
 test("a refused Ctrl-W pullback leaves an untouched draft as it was", async () => {

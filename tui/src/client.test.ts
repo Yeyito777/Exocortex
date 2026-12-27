@@ -469,6 +469,17 @@ describe("DaemonClient commands", () => {
     expect(replay()).toEqual([]);
   });
 
+  test("a confirmed pullback also retires the original enqueue if its ack was lost", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    wire.socket = { write: () => {} };
+    wire._connected = true;
+    client.queueMessage("chat", "one", "message-end", undefined, { queueId: "recall" });
+    const reqId = client.unqueueMessage("recall", "content");
+    wire.onData(Buffer.from(JSON.stringify({ type: "ack", reqId, removedQueueId: "recall" }) + "\n"));
+    expect(wire.flushPendingCommands()).toEqual([]);
+  });
+
   test("preserves queue and ordinary command issuance order while replaying", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;
