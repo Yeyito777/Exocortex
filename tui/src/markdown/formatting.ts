@@ -130,6 +130,9 @@ function emitText(src: string, start: number, end: number, owner: Int32Array | n
   }
 }
 
+/** True when every possible opener was consumed at full priority. A lone
+ * opener (including a longer run that fell back to a shorter match) can
+ * find its preferred closer in a later line. */
 function scanStyledTokens(
   src: string,
   start: number,
@@ -137,8 +140,9 @@ function scanStyledTokens(
   owner: Int32Array | null,
   style: InlineStyle,
   out: StyledToken[],
-): void {
+): boolean {
   let i = start;
+  let closed = true;
   // Between possible emphasis, code and link openers the style cannot change.
   const opener = /[*`\[<]|https?:\/\//gi;
   let linkEnds: Map<number, number> | undefined;
@@ -164,6 +168,7 @@ function scanStyledTokens(
         i = close + 3;
         continue;
       }
+      closed = false;
     }
 
     // Try bold: **...**
@@ -174,6 +179,7 @@ function scanStyledTokens(
         i = close + 2;
         continue;
       }
+      closed = false;
     }
 
     // Try italic: *...*
@@ -191,7 +197,10 @@ function scanStyledTokens(
     if (src[i] === '`') {
       const { from, ticks, close } = codeSpanAt(src, i, end);
       if (close >= 0) {
-        if (i < from - ticks) emitText(src, i, from - ticks, owner, style, out);
+        if (i < from - ticks) {
+          closed = false;
+          emitText(src, i, from - ticks, owner, style, out);
+        }
         emitText(src, from, close, owner, withStyle(style, { code: true }), out);
         i = close + ticks;
         continue;
@@ -199,11 +208,13 @@ function scanStyledTokens(
       searchFrom = from;
     }
 
+    if (src[i] === "[" || src[i] === "*" || src[i] === "`") closed = false;
     opener.lastIndex = searchFrom;
     const next = Math.min(end, opener.exec(src)?.index ?? end);
     emitText(src, i, next, owner, style, out);
     i = next;
   }
+  return closed;
 }
 
 function renderStyledTokens(tokens: StyledToken[], bgRestore: string): string {
@@ -274,9 +285,9 @@ export function formatMarkdownChunks(chunks: string[], joins: string[], bgRestor
 }
 
 export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[], bgRestore: string, titles?: ChatTitles) {
-  const { src, owner } = buildChunkSource(chunks, joins);
+  const { src, owner } = chunks.length === 1 ? { src: chunks[0], owner: null } : buildChunkSource(chunks, joins);
   const tokens: StyledToken[] = [];
-  scanStyledTokens(src, 0, src.length, owner, PLAIN_STYLE, tokens);
+  const closed = scanStyledTokens(src, 0, src.length, owner, PLAIN_STYLE, tokens);
 
   const byChunk: StyledToken[][] = chunks.map(() => []);
   for (const token of tokens) {
@@ -305,7 +316,10 @@ export function formatMarkdownChunksWithLinks(chunks: string[], joins: string[],
     }
     return spans;
   });
-  return { lines: byChunk.map(chunkTokens => renderStyledTokens(chunkTokens, bgRestore)), links, refs };
+  // An emphasis closer can be hidden later by a code span opening
+  // inside it. Keep mixed lines in the full cross-line scan.
+  const selfContained = chunks.length === 1 && closed && !(src.includes("*") && src.includes("`"));
+  return { lines: byChunk.map(chunkTokens => renderStyledTokens(chunkTokens, bgRestore)), links, refs, selfContained };
 }
 
 // Strip markdown markers to get visible text.  Reuses the same scanner

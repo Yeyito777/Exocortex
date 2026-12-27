@@ -3,6 +3,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import * as highlighting from "./markdown/highlight";
 import * as mathparse from "./markdown/mathparse";
 import * as formatting from "./markdown/formatting";
+import * as ansiwrap from "./ansiwrap";
 import * as textwidth from "./textwidth";
 import {
   renderAdaptiveUserMessageRows,
@@ -104,6 +105,7 @@ describe("rehydrated block render caching", () => {
 
   for (const [kind, head, append] of [
     ["paragraph", "", (i: number) => `Paragraph ${i} ${"plain text ".repeat(10)}ends.\n\n`],
+    ["linked list", "", (i: number) => `- [report ${i}](https://example.org/${i}) ${"plain text ".repeat(7)}\n`],
     ["fence", "```js\n", (i: number) => `const value${i} = "${"abc".repeat(35)}";\n`],
     ["single wrapped code line", "```txt\n", (i: number) => `value=${i} ${"abc".repeat(38)}; `],
     ["table", "| Key | Value |\n|---|---|\n", (i: number) => `| ${i} | ${"value ".repeat(17)} |\n`],
@@ -273,6 +275,38 @@ describe("rehydrated block render caching", () => {
     update(block.text + "\n- " + "長".repeat(42) + "  trailing\twords\n- " + "long".repeat(32));
     update(block.text + "\n- more");
     update(block.text + " [link](https://example.org)");
+  });
+
+  test("a streaming linked list reuses closed items and revisits unfinished markup", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block, 36);
+    const update = (text: string) => {
+      block.text = text;
+      const fresh = renderBlockCached({ ...block }, 36, [], [], false);
+      const wrap = spyOn(ansiwrap, "wrapAnsiLine");
+      try {
+        expect(paint(block, 36)).toEqual(fresh);
+        return wrap.mock.calls.length;
+      } finally {
+        wrap.mockRestore();
+      }
+    };
+    const list = Array.from({ length: 35 }, (_, i) =>
+      `- **API ${i}** measured 🔬. See [report ${i}](https://example.org/${i}) for details.\n`).join("");
+    update(list + "- The **last");
+    expect(update(list + "- The **last\nitem**")).toBeLessThan(4);
+    update(block.text.replace("- **API 2", "       - **API 2"));
+    update(block.text.replace("example.org/5", "example.org/other"));
+    for (const [opening, closing] of [
+      ["[cross", "line](https://example.org)"],
+      ["[cross](<https://example.org>", "\"title\")"],
+      ["***higher**", "priority***"],
+      ["**strong `inside**", "code` ends**"],
+      ["``longer`", "code``"],
+    ]) {
+      update(list + opening + "\nmore");
+      update(block.text + " " + closing);
+    }
   });
 
   test("a streaming list rechecks delimiters but lays out only new inline formulas", () => {

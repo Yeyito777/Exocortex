@@ -6,7 +6,7 @@ import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
 import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type StreamingInlineMath } from "./math";
 import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
-import { wrapLinkedParagraphs } from "./linkwrap";
+import { wrapLinkedParagraphs, type LinkedLine } from "./linkwrap";
 
 /** Settled rows are keyed on Markdown *after* display math extraction. */
 export interface MarkdownPrefix {
@@ -46,9 +46,10 @@ export interface MarkdownWrapResult {
   prefix?: MarkdownPrefix;
 }
 
-/** Reusable measurements for the last paragraph, before formatting across lines. */
+/** Reusable measurements for the last paragraph under the same layout and theme. */
 export interface StreamingParagraph {
   inlineMath?: ReadonlyMap<string, string>;
+  linked?: LinkedLine[];
   rows?: Array<{ source: string; width: number; ends: number[]; join: string[] }>;
 }
 
@@ -481,6 +482,7 @@ function wrapParagraphBlock(
   const inlineMath: StreamingInlineMath | undefined = stream ? { previous: previous?.inlineMath } : undefined;
   const math = bgRestore != null ? renderInlineMathLines(paragraphs, inlineMath) : null;
   let rows: StreamingParagraph["rows"];
+  let linked: StreamingParagraph["linked"];
   const shapedParagraphs = math?.lines ?? paragraphs;
   // A reply's headings, list items, quotes and indented lines wrap inside their shape.
   const shapes = bgRestore != null ? shapedParagraphs.map(lineShape) : shapedParagraphs.map(() => null);
@@ -492,7 +494,10 @@ function wrapParagraphBlock(
   const rowOpens: boolean[] = [];
 
   if (bgRestore != null && (titles || sourceParagraphs.some(paragraph => /\]\(|https?:\/\//i.test(paragraph)))) {
-    const wrapped = wrapLinkedParagraphs(sourceParagraphs.map(line => line.trim().replace(/\s+/g, " ")), widths, bgRestore, titles);
+    const inputs = sourceParagraphs.map(line => line.trim().replace(/\s+/g, " "));
+    if (stream && inputs.length > 1) linked = [];
+    const cache = linked ? { previous: previous?.linked, current: linked } : undefined;
+    const wrapped = wrapLinkedParagraphs(inputs, widths, bgRestore, titles, cache);
     let paragraph = -1;
     // Keep row counts out of the argument list. A single long reply can
     // exceed the stack limit when spread into push().
@@ -559,7 +564,7 @@ function wrapParagraphBlock(
     }
   }
 
-  if (rows || inlineMath?.current) stream?.onStreamingParagraph?.({ rows, inlineMath: inlineMath?.current });
+  if (rows || linked || inlineMath?.current) stream?.onStreamingParagraph?.({ rows, linked, inlineMath: inlineMath?.current });
   if (!shapes.some(Boolean)) return;
   for (let row = 0; row < rowParagraph.length; row++) {
     const shape = shapes[rowParagraph[row]!];
