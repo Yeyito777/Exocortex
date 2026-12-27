@@ -18,7 +18,9 @@ import { captureGlide, captureRender as capture, glides } from "./testhelpers/sm
 let now = 0;
 let screen: TerminalScreen;
 
-function conversationState(): RenderState {
+const HISTORY_SIZE = 40;
+
+function conversationState(historySize = HISTORY_SIZE): RenderState {
   const state = createInitialState();
   state.cols = 120;
   state.rows = 32;
@@ -29,7 +31,7 @@ function conversationState(): RenderState {
     createdAt: 1, updatedAt: 1, messageCount: 1, title: "Conversation", marked: false, pinned: false,
     streaming: false, unread: false, sortOrder: 0, tasks: [],
   }];
-  state.messages = Array.from({ length: 40 }, (_, i) => i % 2 === 0
+  state.messages = Array.from({ length: historySize }, (_, i) => HISTORY_SIZE - historySize + i).map(i => i % 2 === 0
     ? { role: "user" as const, text: `Question ${i}: ${"what about this ".repeat(4)}`, metadata: null }
     : {
       role: "assistant" as const,
@@ -359,8 +361,10 @@ describe("the bottom growing and shrinking while following it", () => {
         try {
           let random = seed * 7919;
           const next = (n: number) => {
-            random = (random * 1103515245 + 12345) % 2147483648;
-            return random % n;
+            // Use a 32-bit product and draw from the high bits.
+            // Floating-point multiplication lost the bits choosing scrolls.
+            random = (Math.imul(random, 1103515245) + 12345) & 0x7fffffff;
+            return Math.floor(random / 0x80000000 * n);
           };
           const state = conversationState();
           if (tasks) openTasks(state);
@@ -368,6 +372,7 @@ describe("the bottom growing and shrinking while following it", () => {
           let out = capture(state);
           screen.feed(out);
           let step = 1;
+          let scrolledBackToBottom = false;
           for (let op = 0; op < 24; op++) {
             const kind = next(4);
             if (kind <= 1) liveTurn(state, 1 + next(12), step++);
@@ -376,10 +381,12 @@ describe("the bottom growing and shrinking while following it", () => {
               state.scrollOffset = Math.max(0, state.scrollOffset + next(9) - 4);
             } else {
               markScrollIntent(state);
+              if (state.scrollOffset > 0) scrolledBackToBottom = true;
               state.scrollOffset = 0;
             }
             out += frames(state, 4 * next(30));
           }
+          expect(scrolledBackToBottom).toBe(true);
           markScrollIntent(state);
           state.scrollOffset = 0;
           out += frames(state, 600);
@@ -418,14 +425,18 @@ describe("the bottom growing and shrinking while following it", () => {
       test(`${key} ${into} ms into the bottom's slide shows the new view in place`, () => {
         setSystemTime(new Date("2026-10-29T00:00:00Z"));
         try {
-          const state = conversationState();
+          // Every sample starts and ends at the bottom. The last six turns
+          // fill the pane throughout the slide and the full repaint.
+          const state = conversationState(12);
           liveTurn(state, 1);
           settle(state, 0);
+          expect(state.layout.totalLines).toBeGreaterThan(state.layout.messageAreaHeight);
           liveTurn(state, 11, 1);
           expect(eases(frames(state, into)).length).toBe(1);
           if (key === "Ctrl+O") preserveViewportAcrossHistoryMutation(state, () => { state.showTurnWork = !state.showTurnWork; });
           else toggleToolOutputPreservingViewport(state);
           expect({ into, moves: motion(frames(state)) }).toEqual({ into, moves: [] });
+          expect(state.layout.totalLines).toBeGreaterThan(state.layout.messageAreaHeight);
           const settled = screen.plainRows();
           setSmoothScroller(state, null);
           const fresh = new TerminalScreen(state.rows, state.cols);
