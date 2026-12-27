@@ -146,15 +146,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
+function unknownOption(fields: Record<string, unknown>, properties: object, prefix = ""): { error: string } | undefined {
+  const key = Object.keys(fields).find(key => !Object.hasOwn(properties, key));
+  if (key !== undefined) return { error: `Unknown Chrono option: ${prefix}${key}` };
+}
+
 function wakeScheduleInput(fields: Record<string, unknown>, ownerConversationId: string): CreateScheduleInput | { error: string } {
   // A mistyped option must not silently turn a repeated wake into a one-shot
   // or drop a command's escalation. Check nested objects before narrowing.
   for (const field of WAKE_FIELDS) {
     const value = fields[field];
-    const type = WAKE_PROPERTIES[field].type;
-    if (value !== undefined && (type === "object" ? !isPlainObject(value) : typeof value !== type)) {
-      return { error: `${field} must be a ${type}.` };
-    }
+    if (value === undefined) continue;
+    const schema = WAKE_PROPERTIES[field];
+    if ("properties" in schema) {
+      if (!isPlainObject(value)) return { error: `${field} must be an object.` };
+      const unknown = unknownOption(value, schema.properties, `${field}.`);
+      if (unknown) return unknown;
+    } else if (typeof value !== schema.type) return { error: `${field} must be a ${schema.type}.` };
   }
   if (isPlainObject(fields.repeat)) {
     const { weekdays } = fields.repeat;
@@ -429,6 +437,11 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     }
   }
 
+  if (selected === "wake" || selected === "adopt") {
+    const unknown = unknownOption(input, chrono.inputSchema.properties as object);
+    if (unknown) return { output: unknown.error, isError: true };
+  }
+
   if (selected === "wake") {
     if (input.wakes === undefined) {
       const fields = wakeScheduleInput(input, convId);
@@ -439,7 +452,8 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
     }
     const wakes = batchWakes(input);
     if ("error" in wakes) return { output: wakes.error, isError: true };
-    const created = createChronoSchedules(wakes.map(fields => wakeScheduleInput(fields, convId)));
+    const created = createChronoSchedules(wakes.map(fields =>
+      unknownOption(fields, WAKE_PROPERTIES) ?? wakeScheduleInput(fields, convId)));
     if ("invalid" in created) {
       if (wakes.length === 1) return { output: created.invalid[0].error, isError: true };
       const lines = created.invalid.map(({ index, error }) => `wakes[${index}]: ${error}`);

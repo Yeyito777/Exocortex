@@ -453,6 +453,12 @@ describe("Chrono tool", () => {
       target: { kind: "command", command: "exit 1", timeoutMs: 30_000 },
       source: "legacy-cron",
     });
+    const typo = await chrono.execute({
+      action: "adopt", schedule_id: prefix + id, hard_wake: { includeOutput: false },
+    }, { conversationId: "pmv4-owner" });
+    expect(typo.isError).toBe(true);
+    expect(typo.output).toContain("hard_wake.includeOutput");
+
     const adopted = await chrono.execute({
       action: "adopt",
       schedule_id: prefix + id,
@@ -620,6 +626,24 @@ describe("Chrono tool", () => {
     ] }, { conversationId: "parent" });
     expect(result.isError).toBe(true);
     for (const index of [0, 1]) expect(result.output).toContain(`wakes[${index}]`);
+  });
+
+  test("misspelled wake options cannot silently include output, drop escalation or change cadence", async () => {
+    const context = { conversationId: "parent" };
+    const command = { after_seconds: 60, command: "true" };
+    const result = await chrono.execute({ action: "wake", wakes: [
+      { ...command, hard_wake: { includeOutput: false } },
+      { ...command, hardWake: { when: "always" } },
+      { ...command, repeat: { unit: "hour", every: 6 } },
+    ] }, context);
+    expect(result.isError).toBe(true);
+    for (const [index, key] of ["hard_wake.includeOutput", "hardWake", "repeat.every"].entries()) {
+      expect(result.output).toContain(`wakes[${index}]`);
+      expect(result.output).toContain(key);
+    }
+    const single = await chrono.execute({ action: "wake", ...command, hardWake: { when: "always" } }, context);
+    expect(single.isError).toBe(true);
+    expect(listChronoSchedules("parent")).toEqual([]);
   });
 
   test("creation and list report the configured interval and weekdays", async () => {
