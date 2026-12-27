@@ -1144,7 +1144,7 @@ export class ClaudeCodeSession {
     }
     if (message.type === "command_lifecycle") this.reportsLifecycle = true;
     const sessionId = str(message.session_id);
-    if (sessionId) this.sessionId = sessionId;
+    if (sessionId && !message.parent_tool_use_id) this.sessionId = sessionId;
     const uuid = str(message.uuid);
     if (uuid && !message.parent_tool_use_id) this.lastSeenUuid = uuid;
     if (message.type === "system" && message.subtype === "background_tasks_changed") this.updateTasks(message.tasks);

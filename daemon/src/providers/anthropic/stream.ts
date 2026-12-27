@@ -723,14 +723,14 @@ export function pushClaudeMessage(state: ClaudeStreamState, message: SdkRecord):
 }
 
 function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
-  const sessionId = str(message.session_id);
-  if (sessionId) state.sessionId = sessionId;
-
   // Subagent (Task tool) traffic: keep the watchdog alive, don't render it.
   if (message.parent_tool_use_id) {
     state.callbacks.onActivity?.();
     return;
   }
+
+  const sessionId = str(message.session_id);
+  if (sessionId) state.sessionId = sessionId;
 
   switch (message.type) {
     case "stream_event": {

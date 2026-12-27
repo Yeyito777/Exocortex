@@ -658,6 +658,22 @@ describe("Claude Code processes outliving a turn", () => {
     expect(runtime().prompts.map(prompt => String(prompt.uuid))).toEqual(["p1", "p2"]);
   });
 
+  test("a subagent's late messages cannot replace the main process or its resume session", async () => {
+    const { session, runtime } = open();
+    const state = createClaudeStreamState(callbacks(), "/work", "p1");
+    const turn = session.run(state, "first", undefined, undefined);
+    runtime().emit(init, text("a1", "Answer."), {
+      ...text("child", "Other."), session_id: "child-session", parent_tool_use_id: "agent",
+    });
+    await runtime().flush();
+    const held = session.heldSessionIds;
+    runtime().emit({ ...result("p1"), session_id: undefined });
+    const done = await turn;
+    expect(held).toEqual([SESSION]);
+    expect(done.text).toBe("Answer.");
+    expect(done.assistantProviderData?.anthropic).toMatchObject({ sessionId: SESSION, resumeAt: "a1" });
+  });
+
   test("a child result cannot end the drain of an interrupted turn", async () => {
     const { session, runtime } = open();
     const controller = new AbortController();
