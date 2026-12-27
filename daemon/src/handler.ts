@@ -3301,7 +3301,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // A retry can arrive after cleanup, when the same Stop looks stale.
         if (cmd.reason !== "daemon-restart") {
           try {
-            await Promise.all([diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs), pendingSubagentNotificationsStored()]);
+            await Promise.all([diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs), pendingSubagentNotificationsStored(cmd.convId)]);
           } catch (error) {
             server.sendTo(client, {
               type: "error", reqId: cmd.reqId, convId: cmd.convId,

@@ -306,7 +306,12 @@ export function rememberSubagentStop(childConvId: string): void {
   save();
 }
 
-export function pendingSubagentNotificationsStored(): Promise<void> {
+export function pendingSubagentNotificationsStored(childConvId?: string): Promise<void> {
+  // A retried Stop can arrive after the child's finalizer. Check both its
+  // running and settled notices, but never gate unrelated chats on this file.
+  if (childConvId !== undefined && ![...notifications.values()].some(record => record.childConvId === childConvId)) {
+    return Promise.resolve();
+  }
   return diskSettled(pendingSubagentNotificationsPath(), save);
 }
 

@@ -375,6 +375,30 @@ test("Stop signals immediately but reports a journal failure, and a retry can co
   }
 });
 
+test("an unrelated notification write failure cannot prevent Stop acknowledgment", async () => {
+  const peer = crypto.randomUUID(), child = crypto.randomUUID();
+  const replies: string[] = [];
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo(_client: unknown, event: { type: string }) { replies.push(event.type); } } as never;
+  const handle = createHandler(server);
+  const rename = files.rename;
+  const fault = spyOn(files, "rename").mockImplementation((from, to) =>
+    to === pendingSubagentNotificationsPath() ? Promise.reject(new Error("notice refused")) : rename(from, to));
+  try {
+    for (const id of [peer, child]) convStore.create(id, "openai", "gpt-5.5");
+    beginPendingSubagentNotification({ convId: peer }, child, "task", 1000, 1);
+    await expect(pendingSubagentNotificationsStored()).rejects.toThrow("notice refused");
+    convStore.setActiveJob(peer, new AbortController(), 2000);
+    await handle({} as never, { type: "abort", convId: peer, expectedTurnId: convStore.getStreamTurnId(peer) });
+    expect(replies.at(-1)).toBe("ack");
+  } finally {
+    fault.mockRestore();
+    convStore.clearActiveJob(peer);
+    resetPendingSubagentNotificationsForTest();
+    await handle.stop();
+    for (const id of [child, peer]) convStore.remove(id);
+  }
+});
+
 test.each(["loading", "running"])("Stop while a child is %s retires its durable prompt before acknowledgment", async phase => {
   const parent = crypto.randomUUID(), child = crypto.randomUUID();
   let stateAtAck: string | undefined;
