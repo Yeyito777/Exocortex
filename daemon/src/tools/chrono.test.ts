@@ -443,9 +443,10 @@ describe("Chrono tool", () => {
     expect(listed.output).toContain("Check inbox");
   });
 
-  test("adopts an ownerless daemon command schedule", async () => {
+  test.each(["chrono:", ""])("adopts and cancels a migrated schedule with prefix %j", async prefix => {
+    const id = "migrated:0123456789abcdef0123";
     installMigratedSchedule({
-      id: "chrono:migrated:tool-adopt",
+      id: `chrono:${id}`,
       title: "Recorder monitor",
       createdAt: Date.now(),
       nextAt: Date.now() + 60_000,
@@ -454,7 +455,7 @@ describe("Chrono tool", () => {
     });
     const adopted = await chrono.execute({
       action: "adopt",
-      schedule_id: "chrono:migrated:tool-adopt",
+      schedule_id: prefix + id,
       hard_wake: { message: "Investigate PMV4." },
     }, { conversationId: "pmv4-owner" });
     expect(adopted).toEqual(expect.objectContaining({ isError: false }));
@@ -462,6 +463,10 @@ describe("Chrono tool", () => {
 
     const listed = await chrono.execute({ action: "list" }, { conversationId: "pmv4-owner" });
     expect(listed.output).toContain("Recorder monitor");
+
+    const cancelled = await chrono.execute({ action: "cancel", schedule_id: prefix + id }, { conversationId: "pmv4-owner" });
+    expect(cancelled.isError).toBe(false);
+    expect(listChronoSchedules("pmv4-owner")).toEqual([]);
   });
 
   async function scheduleWake(conversationId: string, title: string): Promise<string> {

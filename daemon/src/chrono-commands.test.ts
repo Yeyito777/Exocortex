@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { chronoShortId } from "@exocortex/shared/chrono";
 import type { ChronoCommand } from "@exocortex/shared/protocol";
 import { create, getQueuedMessages, remove } from "./conversations";
 import { clearAllQueuedMessages, holdQueuedInputs, observeQueuedMessages, pushQueuedMessage, removeDeliveredMessages } from "./message-queue";
 import * as persistence from "./persistence";
 import { chrono } from "./tools/chrono";
 import { runChronoCommand } from "./chrono-commands";
-import { chronoInternalsForTest, chronoSaved, createChronoSchedule, listChronoSchedules, startChronoService } from "./chrono-service";
+import { chronoInternalsForTest, chronoSaved, createChronoSchedule, installMigratedSchedule, listChronoSchedules, startChronoService } from "./chrono-service";
 import { resetConversationActivityForTest } from "./conversation-activity";
 
 const ids: string[] = [];
@@ -93,6 +94,25 @@ describe("/chrono daemon command", () => {
     expect((await run(convId, { action: "cancel", scheduleId: "all" })).event?.cancelled?.map(item => item.title)).toEqual(["second"]);
     expect((await run(convId, { action: "cancel", scheduleId: "all" })).error).toBe("No Chrono schedules to cancel.");
     expect(listChronoSchedules(other).map(schedule => schedule.id)).toEqual([foreign.id]);
+  });
+
+  test("the displayed short id selects one of several migrated schedules", async () => {
+    const convId = makeConversation("cancel-migrated");
+    const ids = ["chrono:migrated:0123456789abcdef0123", "chrono:migrated:abcdef0123456789abcd"];
+    for (const id of ids) {
+      installMigratedSchedule({
+        id, title: id, ownerConversationId: convId, createdAt: Date.now(), nextAt: Date.now() + 60_000,
+        target: { kind: "command", command: "true", timeoutMs: 30_000 }, source: "legacy-cron",
+      });
+    }
+    const short = chronoShortId(ids[0]);
+    expect(short).toBe("migrated:01234567"); // Older daemons match the literal prefix after chrono:.
+    const result = await run(convId, { action: "cancel", scheduleId: short });
+    expect(result.event?.cancelled).toEqual([{ id: ids[0], title: ids[0] }]);
+    expect(listChronoSchedules(convId).map(schedule => schedule.id)).toEqual([ids[1]]);
+    // Older clients showed just "migrated". Keep accepting it when unambiguous.
+    const legacy = await run(convId, { action: "cancel", scheduleId: "migrated" });
+    expect(legacy.event?.cancelled).toEqual([{ id: ids[1], title: ids[1] }]);
   });
 
   test("cancels a one-shot that fired and still waits in a busy conversation's queue", async () => {

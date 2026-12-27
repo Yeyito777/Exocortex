@@ -121,13 +121,13 @@ function interruptibleByUser(context: NonNullable<Parameters<Tool["execute"]>[1]
 
 const MAX_CANCEL_SCHEDULE_IDS = 50;
 
-/** Exact ids from schedule_id and schedule_ids, merged and de-duplicated in order. */
-/** Every id starts with "chrono:"; a bare UUID copied without it names the same schedule. */
+/** Accept the complete suffix of a generated or migrated id, never a prefix. */
 function scheduleIdFrom(raw: string): string {
   const id = raw.trim();
-  return /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id) ? `chrono:${id.toLowerCase()}` : id;
+  return /^(?:[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|migrated:[0-9a-f]{20})$/i.test(id) ? `chrono:${id.toLowerCase()}` : id;
 }
 
+/** Exact ids from schedule_id and schedule_ids, merged and de-duplicated in order. */
 function cancelScheduleIds(input: Record<string, unknown>): string[] | { error: string } {
   const raw: unknown[] = [];
   if (input.schedule_id !== undefined) raw.push(input.schedule_id);

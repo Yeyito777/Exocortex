@@ -90,7 +90,9 @@ export function queuedInputEndsChronoSleep(
 
 /** The short form of a Chrono schedule id that `/chrono` shows and accepts. */
 export function chronoShortId(id: string): string {
-  return id.replace(/^chrono:/, "").slice(0, 8);
+  const suffix = id.replace(/^chrono:/, "");
+  // Keep a literal prefix older daemons accept, with eight distinguishing digits.
+  return suffix.slice(0, (suffix.startsWith("migrated:") ? "migrated:".length : 0) + 8);
 }
 
 /** Longest `what` a Chrono line shows; a longer one is cut with an ellipsis. */
