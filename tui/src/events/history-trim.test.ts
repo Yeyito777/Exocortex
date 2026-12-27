@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { buildMessageLines } from "../conversation";
+import { beginOlderHistoryLoad, olderHistoryDueAfterLayout } from "../historypagination";
 import type { Block, Message } from "../messages";
 import { createInitialState, type RenderState } from "../state";
+import { handleConversationHistoryLoaded } from "./conversations";
 import { planHistoryTrimAboveView, restoreHistoryAboveView, trimHistoryAboveView } from "./history-trim";
 
 /** A tool-heavy turn's blocks; `elidedAs` gives them a folded page's form (work left out). */
@@ -54,6 +56,32 @@ const windowOf = (state: RenderState) => ({
 });
 
 describe("trimming the history above the view and putting it back", () => {
+  test("gg during Ctrl+I resumes at the cut even when the folded page arrives late", () => {
+    const state = foldedHistory();
+    state.messages = state.messages.slice(2);
+    state.historyStartIndex = 2;
+    state.historyStartUserIndex = 1;
+    state.historyHasOlder = true;
+    state.pendingHistoryNavigation = "history_gg";
+    layOut(state);
+    expect(beginOlderHistoryLoad(state, 100)?.beforeEntryIndex).toBe(2);
+    state.historyLoadingRequestId = "folded";
+
+    trimHistoryAboveView(state);
+    state.showTurnWork = true;
+    layOut(state);
+    handleConversationHistoryLoaded({
+      type: "conversation_history_loaded", convId: state.convId!, reqId: "folded", entries: [],
+      historyStartIndex: 0, historyEndIndex: 2, historyStartUserIndex: 0, historyTotalEntries: 6, hasOlderHistory: false,
+    }, state);
+
+    expect(state.pendingHistoryNavigation).toBe("history_gg");
+    expect(olderHistoryDueAfterLayout(state)).toBe(true);
+    const next = beginOlderHistoryLoad(state, 100);
+    expect(next?.beforeEntryIndex).toBe(5);
+    expect(next?.beforeBlockIndex).toBeGreaterThan(0);
+  });
+
   test("folding again restores the very window the unfold cut, the turn it cut inside joined again", () => {
     const state = foldedHistory();
     const before = windowOf(state);

@@ -226,6 +226,16 @@ export function trimHistoryAboveView(state: RenderState): void {
   state.historyHasOlder = true;
   state.historyTrimmedAboveView = trimmed;
   state.deferredHistoryRender = null;
+  // A delayed unfold can finish while gg is paging through the folded
+  // window. Its next answer ends at the old cursor and would cancel the
+  // jump as stale. Retire that request and page from the cut after layout.
+  // Opening backfills still have to settle their saved scroll position.
+  if (state.historyLoadingOlder && !state.conversationScroll.pendingRestore?.waitForInitialBackfill) {
+    state.historyLoadingOlder = false;
+    state.historyLoadingStartedAt = null;
+    state.historyLoadingRequestId = null;
+    if (state.pendingHistoryNavigation) state.historyFillAwaitsLayout = true;
+  }
 }
 
 /** The trim the loaded window still starts at, if any. */
