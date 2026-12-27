@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync } from "node:fs";
+import * as fs from "node:fs/promises";
 import { dataDir } from "@exocortex/shared/paths";
 import { chrono, chronoCallPresentation, setGeminiInlineChronoMaxForTest } from "./chrono";
-import { chronoInternalsForTest, installMigratedSchedule } from "../chrono-service";
+import { chronoInternalsForTest, chronoSaved, installMigratedSchedule, listChronoSchedules, listDeferredChronoSleeps } from "../chrono-service";
 import {
   getConversationTasks, getWaitableConversationTask, resetConversationActivityForTest, setBackgroundTaskActive, setChronoTaskActive, setSubagentActive,
   recordBackgroundTaskCompletion,
@@ -378,6 +379,54 @@ describe("Chrono tool", () => {
       { conversationId: "owner", toolCallId: "aborted", canDeferToolResult: true },
       controller.signal,
     )).rejects.toThrow("Aborted");
+  });
+
+  test("a stopped batch cannot schedule or cancel wakes or reserve a long sleep", async () => {
+    const conversationId = makeConversation("stopped-batch");
+    const execute = buildExecutor({ conversationId });
+    const wake = { action: "wake", after_seconds: 600, message: "scheduled" };
+    await execute([{ id: "first", name: "chrono", input: wake }]);
+    const before = listChronoSchedules(conversationId);
+    expect(before).toHaveLength(1);
+    const signal = AbortSignal.abort();
+    await execute([
+      { id: "cancel", name: "chrono", input: { action: "cancel", schedule_id: before[0].id } },
+      { id: "create", name: "chrono", input: wake },
+    ], signal);
+    await execute([{ id: "sleep", name: "chrono", input: { action: "sleep", duration: "1h" } }], signal);
+    await chronoSaved();
+    expect(listChronoSchedules(conversationId)).toEqual(before);
+    expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
+  });
+
+  test.each(["sleep", "wait"] as const)("Stop during a deferred %s save drops the unaccepted reservation", async action => {
+    const conversationId = makeConversation("stopped-save");
+    const ctrl = new AbortController();
+    const gate = Promise.withResolvers<void>();
+    const path = chronoInternalsForTest.statePath();
+    const rename = fs.rename;
+    let blocked = false;
+    const write = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (to === path) { blocked = true; await gate.promise; }
+      return rename(from, to);
+    });
+    setBackgroundTaskActive(conversationId, "bash:task", true, { title: "job", startedAt: 1 });
+    const result = buildExecutor({ conversationId })([{
+      id: "pending", name: "chrono", input: { action, duration: "1h", max_wait: "1h", task_id: "bash:task" },
+    }], ctrl.signal);
+    try {
+      for (let i = 0; i < 200 && !blocked; i++) await Bun.sleep(5);
+      expect(blocked).toBe(true);
+      expect(listDeferredChronoSleeps(conversationId)).toHaveLength(1);
+      ctrl.abort();
+      expect((await result)[0].deferred).toBeUndefined();
+      expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
+    } finally {
+      gate.resolve();
+      await chronoSaved();
+      write.mockRestore();
+    }
+    expect((await Bun.file(path).json()).sleeps).toEqual([]);
   });
 
   test("creates and lists a durable hard wake", async () => {

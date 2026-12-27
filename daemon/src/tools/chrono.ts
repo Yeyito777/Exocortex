@@ -264,7 +264,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
           startedAt,
           durationMs: maxWaitMs,
           wait: { taskId, maxWait, ownerConversationId },
-        }));
+        }), signal);
         if (!deferred.sleep) return { output: deferred.error ?? "Could not defer Chrono wait.", isError: true };
         return {
           output: "",
@@ -364,7 +364,7 @@ async function execute(input: Record<string, unknown>, context: Parameters<Tool[
         toolCallId: context.toolCallId,
         startedAt,
         durationMs,
-      }));
+      }), signal);
       if (!deferred.sleep) return { output: deferred.error ?? "Could not defer Chrono sleep.", isError: true };
       return {
         output: "",

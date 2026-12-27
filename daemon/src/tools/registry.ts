@@ -29,7 +29,7 @@ import { sendUserMessage } from "./send-user-message";
 import { reactToMessage } from "./react-to-message";
 import { getClaudeCodeToolDisplayInfo, summarizeClaudeCodeTool } from "./claude-code";
 import { TOOL_BACKGROUND_SECONDS } from "../constants";
-import { formatToolAbortMessage, isToolTimeoutReason, raceAbort, toolTimeoutReason } from "../abort";
+import { createAbortError, formatToolAbortMessage, isToolTimeoutReason, raceAbort, toolTimeoutReason } from "../abort";
 import { evaluateToolCallSafety, formatSafetyBlock, evaluatePathSafety } from "../safety";
 import { appSandboxToolDenial } from "../app-sandbox";
 import { AbortableSemaphore } from "./semaphore";
@@ -411,6 +411,9 @@ async function executeSingleTool(
     const semaphore = resourceClass ? resourceSemaphores.get(resourceClass) : undefined;
     const release = semaphore ? await semaphore.acquire(deadline.signal) : undefined;
     try {
+      // Stop can arrive during a previous exclusive batch or a semaphore
+      // wait. Discarding a result cannot undo a tool's side effects.
+      if (deadline.signal.aborted) throw createAbortError();
       // Bash tool — use backgroundable executor so long-running commands are
       // detached after TOOL_BACKGROUND_SECONDS instead of blocking.
       if (call.name === "bash") {

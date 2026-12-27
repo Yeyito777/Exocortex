@@ -1108,16 +1108,26 @@ export function createChronoSchedule(input: CreateScheduleInput, now = Date.now(
 }
 
 /** A new long sleep once it is saved; one that could not be is dropped, so it never wakes the turn that was told of the failure. */
-export async function savedSleep(created: { sleep?: DeferredChronoSleep; error?: string }): Promise<{ sleep?: DeferredChronoSleep; error?: string }> {
-  if (!created.sleep) return created;
+export async function savedSleep(
+  created: { sleep?: DeferredChronoSleep; error?: string }, signal?: AbortSignal,
+): Promise<{ sleep?: DeferredChronoSleep; error?: string }> {
+  const receipt = created.sleep;
+  if (!receipt) return created;
+  // The executor discards the interrupted call immediately, even while a
+  // write is pending. Release only its own still-unaccepted reservation.
+  const abort = () => completeDeferredChronoSleepResume(receipt);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
   try {
     await chronoSaved();
-    const sleep = sleepReceipts.get(created.sleep);
+    const sleep = sleepReceipts.get(receipt);
     if (!sleep || deferredSleeps.get(sleep.id) !== sleep) return { error: "The Chrono sleep was cancelled or replaced before it was saved." };
     return created;
   } catch (err) {
-    completeDeferredChronoSleepResume(created.sleep);
+    abort();
     return { error: `Could not save the Chrono sleep: ${err instanceof Error ? err.message : String(err)}` };
+  } finally {
+    signal?.removeEventListener("abort", abort);
   }
 }
 
