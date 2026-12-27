@@ -170,7 +170,14 @@ export function updateConversationList(
   folders: FolderSummary[] = sidebar.folders,
   source: "snapshot" | SidebarStatePatchedEvent = "snapshot",
 ): void {
-  conversations = keepOptimisticConversations(sidebar, conversations);
+  if (source === "snapshot") {
+    conversations = keepOptimisticConversations(sidebar, conversations);
+  } else {
+    // A patch was merged into the local list, including provisional rows.
+    // Only ids actually sent by the daemon can settle their creation.
+    for (const summary of source.conversations ?? []) sidebar.optimisticConversations.delete(summary.id);
+    for (const id of source.removedConversationIds ?? []) sidebar.optimisticConversations.delete(id);
+  }
   sidebar.listLoaded = true;
   const previousSelectedItem = sidebar.selectedItem;
   const previousSelectedRow = selectedSidebarDisplayRow(sidebar);

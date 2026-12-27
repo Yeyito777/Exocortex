@@ -4,7 +4,7 @@ import { handleFocusedKey } from "./focus";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import type { Event } from "./protocol";
 import { buildDisplayRows } from "./sidebar";
-import { createSidebarState } from "./sidebar";
+import { addOptimisticConversation, createSidebarState } from "./sidebar";
 import { applyPendingSidebarItemsMove } from "./sidebar/optimisticmove";
 import { overlayPendingSidebarMoves } from "./sidebar/pendingmoves";
 import type { SidebarFolderView } from "./sidebar/tree";
@@ -68,6 +68,24 @@ const ECHOES = [
   reordered(["delta", "folder", 1], ["beta", "folder", 2]),
   reordered(["delta", "folder", 0], ["alpha", "folder", 1]),
 ];
+
+test("unrelated sidebar patches cannot acknowledge a new chat or lose its first prompt on refusal", () => {
+  const state = setup("tree");
+  const firstPrompt = { role: "user" as const, text: "remember me", metadata: null };
+  const draft = {
+    provider: "openai" as const, model: "gpt-5.4", effort: "high" as const, fastMode: false,
+    folderId: null, title: "pending", firstPrompt,
+  };
+  addOptimisticConversation(state.sidebar, { ...draft, convId: "new" });
+  addOptimisticConversation(state.sidebar, { ...draft, convId: "other" });
+  handleEvent({ type: "sidebar_state_patched", folders: [folder("gamma", 2, { name: "renamed" })] }, state, daemon);
+  handleEvent({ type: "sidebar_state_patched", conversations: [conversation("other", -1)] }, state, daemon);
+  expect(state.sidebar.optimisticConversations.has("other")).toBe(false);
+  handleEvent({ type: "error", convId: "new", message: "Creation refused" }, state, daemon);
+  expect(state.keptDrafts.get(firstPrompt)).toBeNull();
+  expect(rows(state)).not.toContain("new");
+  expect(rows(state)).toContain("other");
+});
 
 for (const view of ["navigate", "tree"] as const) {
   describe(`optimistic folder move (${view} view)`, () => {
