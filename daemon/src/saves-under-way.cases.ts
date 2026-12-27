@@ -99,7 +99,23 @@ async function connect(): Promise<Conn> {
   return {
     events,
     send: cmd => { socket.write(JSON.stringify(cmd) + "\n"); },
-    wait: async (match, label) => { await until(() => events.some(match), label); return events.find(match)!; },
+    wait: (match, label) => new Promise((resolve, reject) => {
+      // The parser above runs first on each chunk. Also check events that
+      // arrived with the previous reply, before this wait was registered.
+      const check = () => {
+        const event = events.find(match);
+        if (!event) return;
+        clearTimeout(timer);
+        socket.off("data", check);
+        resolve(event);
+      };
+      const timer = setTimeout(() => {
+        socket.off("data", check);
+        reject(new Error(`Timed out waiting for ${label}`));
+      }, 10_000);
+      socket.on("data", check);
+      check();
+    }),
   };
 }
 
@@ -119,6 +135,8 @@ async function opened(): Promise<{ id: string; client: Conn; say(text: string): 
   };
   const first = say("first");
   await client.wait(event => event.type === "ack" && event.reqId === first, "the first ack");
+  // Drain the warmup turn on the client before resetting its transcript.
+  await client.wait(event => event.type === "streaming_stopped" && event.convId === id, "the first turn to stop");
   await idle(id);
   requests = [];
   client.events.length = 0;
