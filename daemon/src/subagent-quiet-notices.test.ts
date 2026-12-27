@@ -1212,6 +1212,63 @@ describe("quiet subagent notices", () => {
     },
   );
 
+  for (const order of ["arrival first", "removal first"]) {
+    test.each(["stored", "arrival refused", "removal refused", "both refused"])(
+      "a queued notice still arriving at transfer (%s, " + order + ")", async mode => {
+        const { top, child, runtime, server: s } = family();
+        const manager = mkId("manager");
+        create(manager, "openai", "gpt-5.4", manager);
+        for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+        const arrival = Promise.withResolvers<void>(), removal = Promise.withResolvers<void>();
+        const save = persistence.saveQueuedMessages;
+        const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+          await arrival.promise;
+          if (mode === "arrival refused" || mode === "both refused") throw new Error("arrival refused");
+          await save(entries);
+        }).mockImplementationOnce(async entries => {
+          await removal.promise;
+          if (mode === "removal refused" || mode === "both refused") throw new Error("removal refused");
+          await save(entries);
+        });
+        try {
+          runtime.complete(child, text("Original."));
+          const [entry] = getQueuedMessages(top);
+          const store = await import("./conversations");
+          const adding = store.queuedMessageSettled(entry.id);
+          expect(adding).toBeDefined();
+          const transfer = getExocortexToolRuntime(s as never)!.execute({ reparent: { conversations: [child], parent: manager } }, top);
+          await until(() => !!queuedMessageEdit(entry.id));
+          if (order === "arrival first") {
+            arrival.resolve();
+            await adding;
+            removal.resolve();
+          } else {
+            removal.resolve();
+            // The old insert must not be overtaken by a removal that is ready first.
+            expect(write).toHaveBeenCalledTimes(1);
+            arrival.resolve();
+          }
+          const result = await transfer;
+          await adding;
+          runtime.deliverReady();
+          await queuedChangesStored();
+          const recipient = mode === "stored" ? manager : top;
+          expect(result.isError).toBe(mode !== "stored");
+          expect(getSummary(child)?.parentConversationId).toBe(recipient);
+          const all = [...getQueuedMessages(top), ...getQueuedMessages(manager)];
+          for (const entries of [all, persistence.loadQueuedMessages()]) {
+            const reports = entries.filter(item => item.subagentNotificationId === entry.subagentNotificationId);
+            expect(reports.map(item => item.convId)).toEqual([recipient]);
+          }
+        } finally {
+          arrival.resolve();
+          removal.resolve();
+          write.mockRestore();
+        }
+      },
+    );
+  }
+
   test("withdrawing a stale queue id leaves a notice requeued for the new parent alone", async () => {
     const { top, child, runtime, handle } = family();
     const manager = mkId("new-parent");

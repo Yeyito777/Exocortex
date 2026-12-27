@@ -627,10 +627,18 @@ export async function transferQueuedNotices<T>(ids: ReadonlySet<string>, validat
     gate.resolve();
   };
   let commit: () => Promise<T>;
-  let posted = false;
+  let proposed = false;
   try {
+    // The prior insert must settle before a later removal is allowed to
+    // transfer ownership. A refused insert withdraws its own queue row.
+    const arrivals = entries.map(entry => arriving.get(entry.id)).filter(Boolean);
+    if (arrivals.length) {
+      proposed = true; // A neighbour's snapshot can include this edit while we wait.
+      notifyObservers();
+      await Promise.all(arrivals);
+    }
     const saving = saveQueue();
-    posted = true;
+    proposed = true;
     if (saving) {
       notifyObservers();
       await saving;
@@ -640,7 +648,7 @@ export async function transferQueuedNotices<T>(ids: ReadonlySet<string>, validat
   } catch (error) {
     release();
     // Supersede any pending snapshots that included the proposed transfer.
-    if (posted) {
+    if (proposed) {
       changed();
       await saveQueue();
     }
