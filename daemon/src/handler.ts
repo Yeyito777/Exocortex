@@ -1172,6 +1172,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     // The turn's finalizer already did all of this; its starter resolves later,
     // after queued successors that may still be running or awaiting replay.
     if (outcome.notificationsSettled) return;
+    // A detached task can be acknowledged while its conversation is still
+    // loading. Its running notice is then the next daemon's only copy.
+    if (outcome.shutdownRefused && getDaemonShutdownMode() === "restart") return;
     const related = listPendingSubagentNotifications({ childConvId });
     // A daemon stop ends every turn on purpose and schedules nothing for later:
     // no "stopped" notices (a restart's aborts stay running for replay instead).

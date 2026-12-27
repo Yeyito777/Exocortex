@@ -336,3 +336,38 @@ test.each([false, true])("a second restart protects an admitted successor from t
     for (const conv of [id, parent]) convStore.remove(conv);
   }
 });
+
+test("an acknowledged detached task survives restart while its first turn is still loading", async () => {
+  const parent = crypto.randomUUID(), child = crypto.randomUUID();
+  const events: { type: string }[] = [];
+  const server = { broadcast() {}, sendToSubscribers() {}, sendTo(_client: unknown, event: { type: string }) { events.push(event); } } as never;
+  const handle = createHandler(server);
+  const send = spyOn(orchestrator, "orchestrateSendMessage");
+  try {
+    for (const id of [parent, child]) convStore.create(id, "openai", "gpt-5.5", "fixture");
+    const command = handle({} as never, {
+      type: "send_message", convId: child, text: "pending task", startedAt: 123, detached: true, notifyParent: { convId: parent },
+    });
+    expect(events.map(e => e.type)).toEqual(["ack"]);
+    expect(convStore.isStreamHandoffActive(child)).toBe(true);
+    beginDaemonShutdown("restart");
+    await command;
+    const refusal = await send.mock.results[0].value as orchestrator.AssistantTurnOutcome;
+    expect(refusal.shutdownRefused).toBe(true);
+    await prepareCatchableShutdownForReplay(0);
+    expect(reloadPendingSubagentNotifications().map(record => record.state)).toEqual(["running"]);
+    expect(convStore.get(child)!.messages).toHaveLength(0);
+    resetDaemonShutdownModeForTest();
+    send.mockResolvedValue({ ok: true, blocks: [], endedAt: 200, tokens: 0, durationMs: 0 });
+    expect(recoverInterruptedStreams(server)).toEqual([child]);
+    expect(send.mock.calls[1].slice(3, 6)).toEqual([child, "pending task", 123]);
+    await send.mock.results[1].value;
+  } finally {
+    send.mockRestore();
+    resetDaemonShutdownModeForTest();
+    resetPendingSubagentNotificationsForTest();
+    clearInterruptedStreamIds();
+    await handle.stop();
+    for (const id of [child, parent]) convStore.remove(id);
+  }
+});
