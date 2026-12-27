@@ -1,4 +1,4 @@
-import { sliceByWidth, termWidth } from "../textwidth";
+import { nextGrapheme, sliceByWidthFrom, termWidth } from "../textwidth";
 import { isRowEnvironment, type MathNode } from "./mathparse";
 import { ACCENT_NAMES, VULGAR_FRACTIONS, toSubscript, toSuperscript, type AtomClass } from "./mathsymbols";
 
@@ -665,46 +665,62 @@ function displayLines(nodes: MathNode[]): { lines: MathNode[][]; grid: MathNode 
 interface Piece {
   text: string;
   gap: number;
+  width: number;
+  /** Columns in the linear expression, omitting the leading gap and trailing spaces. */
+  start: number;
+  trimmedEnd: number;
   /** Preference for breaking before this piece: 4 after \quad, 3 relation, 2 binary operator, 1 after punctuation. */
   priority: number;
 }
 
 /** Break a linear expression before relations/operators to fit `width` columns. */
 function breakLinear(nodes: MathNode[], width: number): string[] {
+  width = Math.max(1, width);
   const items = renderList(nodes, LINEAR);
   const { boxes, gaps } = arrange(items, LINEAR);
-  const pieces: Piece[] = items.map((current, k) => ({
-    text: boxText(boxes[k]),
-    gap: gaps[k],
-    priority: current.cls === "space" ? 0
+  // Measure each piece once. Every candidate break compares the width
+  // between two of these positions, including any intervening spaces.
+  let column = 0, trimmedEnd = 0;
+  const pieces: Piece[] = items.map((current, k) => {
+    const text = boxText(boxes[k]);
+    const gap = gaps[k];
+    const start = column + gap;
+    const pieceWidth = termWidth(text);
+    column = start + pieceWidth;
+    const trimmed = text.trimEnd();
+    if (trimmed) trimmedEnd = trimmed === text ? column : start + termWidth(trimmed);
+    const priority = current.cls === "space" ? 0
       : items[k - 1]?.cls === "space" && termWidth(boxText(items[k - 1].box)) >= 2 ? 4
-      : current.cls === "rel" ? 3 : current.cls === "bin" ? 2 : items[k - 1]?.cls === "punct" ? 1 : 0,
-  }));
+      : current.cls === "rel" ? 3 : current.cls === "bin" ? 2 : items[k - 1]?.cls === "punct" ? 1 : 0;
+    return { text, gap, width: pieceWidth, start, trimmedEnd, priority };
+  });
   const indent = width >= 24 ? "  " : "";
-  const lineText = (list: Piece[], first: boolean) =>
-    (first ? "" : indent) + list.map((piece, k) => (k === 0 ? "" : " ".repeat(piece.gap)) + piece.text).join("").trimEnd();
-  if (termWidth(lineText(pieces, true)) <= width) return [lineText(pieces, true)];
+  const lineText = (list: Piece[]) =>
+    list.map((piece, k) => (k === 0 ? "" : " ".repeat(piece.gap)) + piece.text).join("").trimEnd();
+  if (trimmedEnd <= width) return [lineText(pieces)];
 
   const lines: string[] = [];
   const flush = (list: Piece[]) => {
-    let rest = lineText(list, lines.length === 0);
+    const text = lineText(list);
+    let start = 0;
     // A single piece wider than the terminal is cut as a last resort,
     // preferably at a space inside it.
-    while (termWidth(rest) > width) {
-      let [chunk, tail] = sliceByWidth(rest, width);
-      if (!chunk) {
-        chunk = rest.slice(0, 1);
-        tail = rest.slice(1);
+    while (start < text.length) {
+      const prefix = lines.length === 0 ? "" : indent;
+      const [fit] = sliceByWidthFrom(text, start, width - prefix.length);
+      if (fit === text.length) {
+        lines.push(prefix + text.slice(start));
+        break;
       }
+      const end = fit > start ? fit : nextGrapheme(text, start)[1];
+      let chunk = prefix + text.slice(start, end);
       const space = chunk.lastIndexOf(" ");
       if (space > Math.max(indent.length, chunk.length * 0.3)) {
-        tail = chunk.slice(space + 1) + tail;
+        start += space + 1 - prefix.length;
         chunk = chunk.slice(0, space);
-      }
+      } else start = end;
       lines.push(chunk.trimEnd());
-      rest = indent + tail;
     }
-    if (rest.trim()) lines.push(rest);
   };
 
   let current: Piece[] = [];
@@ -713,14 +729,14 @@ function breakLinear(nodes: MathNode[], width: number): string[] {
     if (current.length === 0 && lines.length > 0 && !piece.text.trim()) continue;
     // A piece too wide for any line stays with what precedes it ("= …") and
     // is cut when flushed, rather than leaving a lone operator behind.
-    const fitsAlone = termWidth(piece.text) <= width - indent.length;
+    const fitsAlone = piece.width <= width - indent.length;
     while (current.length > 0 && fitsAlone) {
       const available = width - (lines.length === 0 ? 0 : indent.length);
-      if (termWidth(lineText([...current, piece], true)) <= available) break;
+      if (piece.trimmedEnd - current[0].start <= available) break;
       // Prefer the strongest break point that keeps a reasonably full line.
       let best = -1;
       for (let k = current.length - 1; k > 0; k--) {
-        if (termWidth(lineText(current.slice(0, k), true)) < available * 0.3) break;
+        if (current[k - 1].trimmedEnd - current[0].start < available * 0.3) break;
         if (current[k].priority > 0 && (best < 0 || current[k].priority > current[best].priority)) best = k;
       }
       if (best > 0) {
@@ -747,6 +763,7 @@ export interface DisplayLayout {
 /** Display rows, at most `width` columns wide when a narrower layout exists. */
 export function layoutDisplay(nodes: MathNode[], width = Infinity): DisplayLayout {
   const { lines, grid } = displayLines(nodes);
+  let boxes: Box[] | undefined;
   const done = (rows: string[], lastBase: number): DisplayLayout => ({ rows: rows.map(row => row.trimEnd()), lastBase });
   if (grid) {
     const box = renderEnvironment(grid as Extract<MathNode, { type: "env" }>, STACKED).box;
@@ -757,12 +774,12 @@ export function layoutDisplay(nodes: MathNode[], width = Infinity): DisplayLayou
       return done(box.rows, box.rows.length - (lastRow.rows.length - lastRow.base));
     }
   } else {
-    const boxes = lines.map(current => joinItems(renderList(current, STACKED), STACKED));
+    boxes = lines.map(current => joinItems(renderList(current, STACKED), STACKED));
     if (boxes.every(box => box.width <= width)) {
       const rows: string[] = [];
       let lastBase = 0;
-      boxes.forEach((box, index) => {
-        if (index > 0 && (box.rows.length > 1 || boxes[index - 1].rows.length > 1)) rows.push("");
+      boxes.forEach((box, index, all) => {
+        if (index > 0 && (box.rows.length > 1 || all[index - 1].rows.length > 1)) rows.push("");
         lastBase = rows.length + box.base;
         rows.push(...box.rows);
       });
@@ -771,8 +788,8 @@ export function layoutDisplay(nodes: MathNode[], width = Infinity): DisplayLayou
   }
   const rows: string[] = [];
   let lastBase = 0;
-  for (const current of lines) {
-    const stacked = joinItems(renderList(current, STACKED), STACKED);
+  for (const [index, current] of lines.entries()) {
+    const stacked = boxes?.[index] ?? joinItems(renderList(current, STACKED), STACKED);
     if (stacked.width <= width) {
       lastBase = rows.length + stacked.base;
       rows.push(...stacked.rows);

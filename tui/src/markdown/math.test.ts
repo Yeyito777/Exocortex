@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import * as textwidth from "../textwidth";
 import { termWidth } from "../textwidth";
 import { joinLogicalLines } from "../historycursor";
 import corpus from "./fixtures/math-corpus.json";
@@ -217,6 +218,27 @@ describe("display TeX layout", () => {
     const fraction = renderDisplayMath(String.raw`u=\frac{q}{\max(1,L)}+\frac{u^{0.2547}}{u^{0.2547}+0.4237\max(1,a)^{0.3033}}`, 40);
     expect(fraction.lines.every(line => termWidth(line) <= 40)).toBe(true);
     expect(fraction.lines[0]).toStartWith("  u = q/max(1, L) +");
+  });
+
+  test("a wide display glyph stays intact even in a one-column pane", () => {
+    expect(renderDisplayMath(String.raw`\text{🦋🇵🇦中́b}`, 1).lines).toEqual(["🦋", "🇵🇦", "中́", "b"]);
+  });
+
+  test("breaking a long display does not repeatedly measure the unwrapped remainder or each candidate prefix", () => {
+    const inputs = [
+      { source: "\\text{" + "式".repeat(500) + "}", width: 3 },
+      { source: "x+2y+z".repeat(100), width: 80 },
+    ];
+    for (const { source, width } of inputs) {
+      const measure = spyOn(textwidth, "termWidth");
+      try {
+        const rendered = renderDisplayMath(source, width);
+        expect(rendered.lines.length).toBeGreaterThan(1);
+        expect(measure.mock.calls.reduce((total, [text]) => total + text.length, 0)).toBeLessThan(source.length * 30);
+      } finally {
+        measure.mockRestore();
+      }
+    }
   });
 });
 
