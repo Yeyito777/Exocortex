@@ -194,21 +194,24 @@ export function readOpenAICompatibleEventsForTest(
   return finalizeReadState(state, providerLabel);
 }
 
-function parseEventData(chunk: string): Record<string, unknown>[] {
-  const events: Record<string, unknown>[] = [];
+/** Return true at the provider's terminal marker, independently of HTTP EOF. */
+function consumeEventData(chunk: string, onEvent: (event: Record<string, unknown>) => void): boolean {
   for (const piece of chunk.split("\n\n")) {
     const lines = piece.split("\n").map((line) => line.trim()).filter(Boolean);
     const dataLines = lines.filter((line) => line.startsWith("data:"));
     if (dataLines.length === 0) continue;
     const data = dataLines.map((line) => line.replace(/^data:\s?/, "")).join("\n");
-    if (data === "[DONE]") continue;
+    if (data === "[DONE]") return true;
+    let event;
     try {
-      events.push(JSON.parse(data) as Record<string, unknown>);
+      event = asRecord(JSON.parse(data));
     } catch {
       // Ignore non-JSON keepalives and provider-specific terminal frames.
+      continue;
     }
+    if (event) onEvent(event);
   }
-  return events;
+  return false;
 }
 
 export async function readOpenAICompatibleStream(
@@ -225,9 +228,7 @@ export async function readOpenAICompatibleStream(
   let buffer = "";
   let endedWithCR = false;
   let endedWithLF = false;
-  const consume = (ready: string) => {
-    for (const event of parseEventData(ready)) handleStreamEvent(state, event, cb, providerLabel);
-  };
+  const onEvent = (event: Record<string, unknown>) => handleStreamEvent(state, event, cb, providerLabel);
 
   // Cancel settles the pending read. The underlying transport's cleanup
   // may take longer and must neither delay a retry nor replace its error.
@@ -241,7 +242,11 @@ export async function readOpenAICompatibleStream(
       timer.refresh();
       const { done, value } = await reader.read();
       if (stalled) throw stalled;
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim()) consumeEventData(buffer, onEvent);
+        break;
+      }
       // CR, LF and CRLF all end a line. A trailing CR ends it now, even
       // when the matching LF arrives in the next network chunk.
       let chunk = decoder.decode(value, { stream: true });
@@ -254,19 +259,22 @@ export async function readOpenAICompatibleStream(
       // Only search new bytes. A large event split into small reads
       // otherwise copies and scans its entire prefix for every read.
       if (endedWithLF && chunk.startsWith("\n")) {
-        consume(buffer);
+        if (consumeEventData(buffer, onEvent)) break;
         buffer = "";
         chunk = chunk.slice(1);
       }
       const boundary = chunk.lastIndexOf("\n\n");
       if (boundary !== -1) {
-        consume(buffer + chunk.slice(0, boundary));
+        if (consumeEventData(buffer + chunk.slice(0, boundary), onEvent)) break;
         buffer = "";
         chunk = chunk.slice(boundary + 2);
       }
       buffer += chunk;
       endedWithLF = chunk.endsWith("\n");
     }
+    // A server can leave the connection open after [DONE]. Cancel is a
+    // no-op on EOF, and cleanup must not hold up the completed response.
+    void reader.cancel().catch(() => {});
   } catch (error) {
     if (!stalled) void reader.cancel(error).catch(() => {});
     throw stalled ?? error;
@@ -274,9 +282,6 @@ export async function readOpenAICompatibleStream(
     clearTimeout(timer);
     reader.releaseLock();
   }
-
-  buffer += decoder.decode();
-  if (buffer.trim()) consume(buffer);
 
   return finalizeReadState(state, providerLabel);
 }

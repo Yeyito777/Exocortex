@@ -70,6 +70,26 @@ test("a terminal event cancels the open response without hiding the provider's e
   expect(response.body?.locked).toBe(false);
 });
 
+test.each(["", 'data: {"error":{"message":"late error"}}\n\n'])(
+  "[DONE] completes the answer even on an open connection (trailing data %j)", async trailing => {
+    let cancelled = 0;
+    const response = new Response(new ReadableStream({
+      start(controller) {
+        const answer = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: {"usage":{"completion_tokens":4}}\n\ndata: [DONE]\r\n';
+        if (trailing) controller.enqueue(Buffer.from(answer + "\r\n" + trailing));
+        else {
+          controller.enqueue(Buffer.from(answer));
+          controller.enqueue(Buffer.from("\r\n"));
+        }
+      },
+      cancel() { cancelled++; return new Promise<void>(() => {}); },
+    }));
+    const result = await readOpenAICompatibleStream(response, callbacks, 20, "Test");
+    expect(result).toMatchObject({ text: "ok", outputTokens: 4 });
+    expect(cancelled).toBe(1);
+    expect(response.body?.locked).toBe(false);
+  });
+
 test("a complete response releases the reader without cancellation", async () => {
   let cancelled = 0;
   const response = new Response(new ReadableStream({
