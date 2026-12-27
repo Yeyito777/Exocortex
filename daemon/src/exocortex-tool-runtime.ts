@@ -5,7 +5,7 @@ import { listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
-  canFinishSubagentAdmission, markSubagentNotificationsReported, runningSubagentNotification, runningSubagentNotificationId,
+  canFinishSubagentAdmission, markSubagentNotificationsReported, prepareSubagentReport, runningSubagentNotification, runningSubagentNotificationId,
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
@@ -478,10 +478,10 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
                 relation: toOwnParent ? "parent" : "reply",
                 ...(toOwnParent ? { wokenBy: reportWokenBy(parent, convId) } : {}),
               });
+            const reported = prepareSubagentReport(parentId, convId);
             const entry = await convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
-            // A report or an answer pays what this turn owes the receiver.
-            markSubagentNotificationsReported(parentId, convId);
+            reported();
             const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,

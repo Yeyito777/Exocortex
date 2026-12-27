@@ -12,6 +12,7 @@ import * as persistence from "./persistence";
 import { sqliteConversationStorePath } from "./persistence";
 import * as orchestrator from "./orchestrator";
 import { runDirectSendOnce } from "./direct-send";
+import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { getSubagentNotificationRuntime, removePendingSubagentNotificationsForConversation } from "./subagent-notifications";
 import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
@@ -761,5 +762,48 @@ test("a queue insert refused after provider receipt does not reject the prompt t
     expect(convStore.getQueuedMessages(id)).toEqual([]);
   } finally {
     allow();
+  }
+});
+
+test.each(["another task", "another question", "no change", "refused"])("a report being queued only answers its own request on success (%s)", async change => {
+  const { id } = await opened();
+  const child = convStore.generateId();
+  ids.push(child);
+  convStore.create(child, "openai", "gpt-6.1-sol", "child");
+  convStore.setSubagentPolicy(child, { parentConversationId: id, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+  await convStore.allStored();
+  const exo = getExocortexToolRuntime(server)!;
+  const runtime = getSubagentNotificationRuntime(server)!;
+  runtime.begin({ convId: id }, child, "first question", ++clock, 1, true, "your message", true);
+  const allow = change === "refused" ? refuseWrites(path, "INSERT ON queued_messages", "instr(NEW.payload_json, 'first answer')") : undefined;
+  for (const chat of [id, child]) convStore.setActiveJob(chat, new AbortController(), ++clock);
+  try {
+    const disk = await stopDisk(path);
+    const report = exo.execute({ message: { conversation: "parent", text: "first answer" } }, child);
+    try {
+      await until(() => convStore.getQueuedMessages(id).length === 1, "the report waiting for storage");
+      if (change === "another task") {
+        expect((await exo.execute({ abort: child }, id)).isError).toBe(false);
+        convStore.clearActiveJob(child);
+        runtime.begin({ convId: id }, child, "replacement", ++clock, 1);
+        convStore.setActiveJob(child, new AbortController(), ++clock);
+      } else if (change === "another question") {
+        runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: id }, "and the tests?", ++clock);
+      }
+    } finally {
+      disk.release();
+    }
+    expect((await report).isError).toBe(change === "refused");
+    convStore.clearActiveJob(child);
+    runtime.complete(child, { ok: true, blocks: [{ type: "text", text: "later answer" }] });
+    await convStore.queuedChangesStored();
+    const messages = convStore.getQueuedMessages(id);
+    expect(messages).toHaveLength(change === "no change" || change === "refused" ? 1 : 2);
+    if (change !== "refused") expect(messages[0].text).toEndWith("first answer");
+    if (change !== "no change") expect(messages.at(-1)?.text).toContain("later answer");
+  } finally {
+    allow?.();
+    for (const chat of [id, child]) convStore.clearActiveJob(chat);
+    removePendingSubagentNotificationsForConversation(child);
   }
 });

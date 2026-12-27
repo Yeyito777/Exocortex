@@ -496,22 +496,33 @@ export function settlePendingSubagentNotifications(
  * paid and dropped. Returns the dropped held records.
  */
 export function markSubagentNotificationsReported(childConvId: string, parentConvId: string): PendingSubagentNotification[] {
+  return prepareSubagentReport(childConvId, parentConvId)();
+}
+
+/** Capture the questions this message can answer before its queue write yields. */
+export function prepareSubagentReport(childConvId: string, parentConvId: string): () => PendingSubagentNotification[] {
   ensureLoaded();
-  const dropped: PendingSubagentNotification[] = [];
-  let changed = false;
-  for (const record of [...notifications.values()]) {
-    if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.contract !== 2) continue;
-    if (record.state === "running" && !record.reported) {
-      notifications.set(record.id, { ...record, reported: true, updatedAt: Date.now() });
-      changed = true;
-    } else if (record.state === "held") {
-      notifications.delete(record.id);
-      dropped.push({ ...record });
-      changed = true;
+  const targets = [...notifications.values()].filter(record =>
+    record.childConvId === childConvId && record.parentConvId === parentConvId && record.contract === 2);
+  return () => {
+    const dropped: PendingSubagentNotification[] = [];
+    let changed = false;
+    for (const target of targets) {
+      const record = notifications.get(target.id);
+      // A later question replaces the running record, even within the same turn.
+      if (record === target && record.state === "running" && !record.reported) {
+        notifications.set(record.id, { ...record, reported: true, updatedAt: Date.now() });
+        changed = true;
+      } else if (record?.state === "held" && record.parentConvId === parentConvId) {
+        // A turn can finish during delivery. A turn asked another question cannot be held.
+        notifications.delete(record.id);
+        dropped.push({ ...record });
+        changed = true;
+      }
     }
-  }
-  if (changed) save();
-  return dropped;
+    if (changed) save();
+    return dropped;
+  };
 }
 
 export function runningSubagentNotificationId(childConvId: string): string | undefined {
@@ -569,7 +580,7 @@ export function markSubagentNotificationsAsked(childConvId: string, parentConvId
   for (const record of notifications.values()) {
     if (record.childConvId !== childConvId || record.parentConvId !== parentConvId || record.state !== "running") continue;
     // A legacy record asked once is asked; under contract 2 each question resets the report.
-    if (record.asked && (record.contract !== 2 || !record.reported)) continue;
+    if (record.asked && record.contract !== 2) continue;
     // Only the original task can look like an unasked message from the
     // parent. A follow-up started by another input in the same queue drain
     // can share this timestamp, but the parent's question is a separate ask.
