@@ -651,7 +651,7 @@ export function recoverActiveGoals(server: DaemonServer, excludeConvIds: Iterabl
     if (summary.goal?.status !== "active") continue;
     if (convStore.getIndexedSummary(convId)?.goal?.status !== "active") continue;
     if (convStore.isStreaming(convId)) continue;
-    if (convStore.getQueuedMessages(convId).length > 0) continue;
+    if (convStore.getQueuedMessages(convId, { forDispatch: true }).length > 0) continue;
 
     scheduled.push(convId);
     log("info", `restart-recovery: resuming active goal ${convId}`);

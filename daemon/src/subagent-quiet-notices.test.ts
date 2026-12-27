@@ -40,10 +40,11 @@ const acceptTurn = async (...args: unknown[]) => {
   if (options?.subagentNotificationId) acknowledgeSubagentNotification(options.subagentNotificationId);
   return { ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() };
 };
+const runRealTurn = orchestrator.orchestrateSendMessage;
 const orchestrateSendMessage = mock(acceptTurn);
 const idleTurn = mock(async () => ({ ok: true, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() }));
 let restoreOrchestrator: () => void;
-const { createHandler: startHandler, setHeldNoticeTimingForTest } = await import("./handler");
+const { createHandler: startHandler, setHeldNoticeTimingForTest, setQueuePumpDelayForTest } = await import("./handler");
 const handlers = new Set<ReturnType<typeof startHandler>>();
 function createHandler(server: Parameters<typeof startHandler>[0]) {
   const handler = startHandler(server);
@@ -2203,6 +2204,109 @@ describe("quiet subagent notices", () => {
     await until(() => getQueuedMessages(top).length === 0);
     expect(noticesTo(top)).toHaveLength(1);
   });
+
+  test.each(["correct", "strict", "legacy", "hold write fails", "concurrent correction", "handoff"])(
+    "a refused edited child notice waits for correction or withdrawal (%s)", async mode => {
+      setQueuePumpDelayForTest(2);
+      using resetDelay = { [Symbol.dispose]() { setQueuePumpDelayForTest(null); } };
+      const { top, child, grandchild, runtime, server: s, handle } = family();
+      const { setModel } = await import("./conversations");
+      const { watchRejectedNotice, listQueuedMessages } = await import("./message-queue");
+      const { subagentAwaitsWake } = await import("./subagent-pending-work");
+      const { parentsAwaitingSubagentReports } = await import("./subagent-notifications");
+      const images = [{ mediaType: "image/png" as const, base64: "iVBORw0KGgo=", sizeBytes: 8 }];
+      const error = "Image inputs are not supported";
+      const warned = (part: string) => (s.broadcast.mock.calls as unknown[][]).some(([event]) => {
+        const notice = event as { type: string; message?: string };
+        return notice.type === "queue_notice" && notice.message?.includes(part);
+      });
+      setActiveJob(top, new AbortController(), Date.now());
+      runtime.complete(child, text("Private work log."));
+      await queuedChangesStored();
+      await pendingSubagentNotificationsStored();
+      const [entry] = getQueuedMessages(top);
+      const correct = () => handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Correction.", timing: "next-turn" });
+      await handle({} as never, { type: "update_queued_message", queueId: entry.id, text: "Edited.",
+        timing: mode === "handoff" ? "message-end" : "next-turn", images });
+      const [edited] = getQueuedMessages(top);
+      const write = spyOn(persistence, "saveQueuedMessages");
+      const sent = () => (orchestrateSendMessage.mock.calls as unknown[][]).filter(call => call[3] === top).map(call => call[4]);
+      try {
+        if (mode === "hold write fails") write.mockImplementationOnce(async () => { throw new Error("hold refused"); });
+        if (mode === "handoff") {
+          expect(setModel(top, "openai", "gpt-5.3-codex-spark", "medium", false)).toBe(true);
+          const answer = mock(async () => ({
+            text: "done", thinking: "", stopReason: "stop" as const, blocks: [{ type: "text" as const, text: "done" }],
+            toolCalls: [], inputTokens: 10, outputTokens: 2,
+          }));
+          clearActiveJob(top);
+          const turn = await runRealTurn(s as never, null, undefined, top, "Earlier prompt.", Date.now(), {
+            streamMessageFn: answer, onHeaders() {}, onComplete() {},
+          });
+          expect(turn.ok).toBe(true);
+          expect(answer).toHaveBeenCalledTimes(1);
+          expect(warned(error)).toBe(true);
+        } else {
+          orchestrateSendMessage.mockImplementationOnce(async () => {
+            const rejectedNoticeChanged = watchRejectedNotice(entry.id);
+            if (mode === "concurrent correction") await correct();
+            return { ok: false, error, queueRefused: "final", rejectedNoticeChanged, blocks: [], tokens: 0, durationMs: 0, endedAt: Date.now() };
+          });
+          clearActiveJob(top);
+          resumeQueuedMessageDelivery(top);
+          if (mode === "concurrent correction") {
+            await until(() => sent().length > 1);
+            expect(sent()).toEqual(["Edited.", "Correction."]);
+            expect(warned(error)).toBe(false);
+            return;
+          }
+          await until(() => warned(error));
+        }
+        if (mode === "hold write fails") {
+          await until(() => warned("may retry after restart"));
+          expect(getQueuedMessages(top, { forDelivery: true })).toEqual([]);
+        }
+        await queuedChangesStored();
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        await resolveUncertainNotifications();
+        runtime.deliverReady();
+        expect(getQueuedMessages(top)).toEqual([edited]);
+        expect(listQueuedMessages().find(item => item.id === entry.id)).not.toHaveProperty("rejectedNotice");
+        expect(getQueuedMessages(top, { forDelivery: true })).toEqual([]);
+        expect(subagentAwaitsWake(top)).toBe(false);
+        expect(parentsAwaitingSubagentReports(new Map()).has(top)).toBe(false);
+        const peer = await pushQueuedMessage(top, "Separate input.", "next-turn");
+        const idle = await pushGlobalIdleQueuedMessage(grandchild, "Idle turn.");
+        await until(() => !getQueuedMessageById(peer.id) && !getQueuedMessageById(idle.id));
+        const expected = mode === "handoff" ? ["Separate input."] : ["Edited.", "Separate input."];
+        expect(sent()).toEqual(expected);
+        if (mode === "strict" || mode === "legacy") {
+          await handle({} as never, { type: "unqueue_message", queueId: entry.id, ...(mode === "strict" ? { requirePresent: true } : {}) });
+        } else {
+          write.mockImplementationOnce(async () => { throw new Error("correction refused"); });
+          await expect(correct()).rejects.toThrow("correction refused");
+          expect(getQueuedMessages(top)).toEqual([edited]);
+          expect(getQueuedMessages(top, { forDispatch: true })).toEqual([]);
+          await correct();
+          await until(() => !getQueuedMessageById(entry.id));
+          expected.push("Correction.");
+        }
+        await queuedChangesStored();
+        await pendingSubagentNotificationsStored();
+        reloadPendingSubagentNotifications();
+        loadQueuedMessagesFromDisk();
+        await resolveUncertainNotifications();
+        runtime.deliverReady();
+        expect(listPendingSubagentNotifications({ childConvId: child })).toEqual([]);
+        expect(sent()).toEqual(expected);
+        expect(getQueuedMessages(top)).toEqual([]);
+      } finally {
+        write.mockRestore();
+        await handle.stop();
+      }
+    },
+  );
 
   test.each(["text", "images", "timing", "saving", "refused", "replaced", "restart", "offered", "unchanged"])(
     "reparent checks the old parent's queued notice before moving anyone (%s)", async mode => {

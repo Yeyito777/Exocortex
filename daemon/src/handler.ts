@@ -250,7 +250,7 @@ export function cliDelegationAutomation(
 }
 
 /** Why a turn could not start yet, as opposed to never: whoever asked for it keeps it and tries again. */
-function isRetryableRefusal({ error = "", retryableAdmission }: AssistantTurnOutcome): boolean {
+function isRetryableRefusal({ error = "", retryableAdmission }: Pick<AssistantTurnOutcome, "error" | "retryableAdmission">): boolean {
   return retryableAdmission === true
     || error.includes("Not authenticated")
     || error.includes("Already streaming")
@@ -1269,7 +1269,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
    * background task's).
    */
   const childAwaitsWake = (convId: string): boolean => subagentAwaitsWake(convId)
-    || listPendingSubagentNotifications({ state: "ready" }).some((record) => record.parentConvId === convId)
+    || listPendingSubagentNotifications({ state: "ready" }).some(record => record.parentConvId === convId && !convStore.isRejectedNotice(record.id))
     || [...pendingBackgroundNotifications.values()].some((pending) => pending.convId === convId);
 
   /**
@@ -1344,6 +1344,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     begin: beginPendingSubagentNotification,
     complete: completeParentNotification,
     deliverReady: deliverReadyParentNotifications,
+    noticeRefused(id: string, outcome: Pick<AssistantTurnOutcome, "error" | "retryableAdmission">) {
+      if (isRetryableRefusal(outcome) || convStore.queuedMessageEdit(id)) return;
+      const entry = convStore.getQueuedMessageById(id);
+      if (entry) holdEditedNotice(entry, outcome.error ?? "unknown error");
+    },
     relayFollowUp: relaySubagentFollowUp,
     trackOwnerTurn: trackOwnerSubagentTurn,
     releaseHeld: releaseHeldNotifications,
@@ -2009,7 +2014,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     const waitTarget = entry.waitTarget ?? { type: "global" as const };
     if (waitTarget.type === "delay") return Date.now() >= entry.createdAt + waitTarget.delayMs ? "ready" : "waiting";
     const hasStreamQueue = (convId: string) => convStore.isQueuedMessageDeliverySuspended(convId)
-      || convStore.getQueuedMessages(convId).length > 0;
+      || convStore.getQueuedMessages(convId, { forDispatch: true }).length > 0;
     // A Claude Code turn sleeping inside a long chrono call is as idle as a
     // suspended one, which no longer streams.
     const isWorking = (convId: string): boolean => {
@@ -2024,7 +2029,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // This runs every readiness poll. Check active turns and handoffs
       // directly, leaving out jobs outside the owner's sidebar.
       if (listStreamingConversationIds().some(convId => isListed(convId) && isWorking(convId))) return "waiting";
-      if (convStore.listInternalQueuedMessages().some(message => message.source === "daemon" && isListed(message.convId))) return "waiting";
+      if (convStore.listInternalQueuedMessages({ forDispatch: true }).some(message => message.source === "daemon" && isListed(message.convId))) return "waiting";
       return "ready";
     }
     if (waitTarget.type === "conversation") {
@@ -2135,6 +2140,26 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     }],
   ]);
 
+  const holdEditedNotice = (entry: DurableQueueEntry, error: string): boolean => {
+    const id = entry.subagentNotificationId;
+    if (!id) return false;
+    const original = listPendingSubagentNotifications({ state: "ready" }).find(record => record.id === id);
+    if (original && !original.textFromQueue && entry.text === original.text && !entry.images?.length && entry.timing === "next-turn") return false;
+    // Dropping the owner's edit would leave the original work log ready
+    // for redelivery. Keep this row visible but out of automatic delivery.
+    const notice = (message: string) => server.broadcast({
+      type: "queue_notice", queueId: entry.id, convId: entry.convId, message, level: "error",
+    });
+    void convStore.holdRejectedNotice(entry.id).catch(failure => {
+      log("error", `handler: could not save the hold on edited notice ${entry.id}: ${failure}`);
+      if (convStore.getQueuedMessageById(entry.id)?.rejectedNotice) {
+        notice("Could not save the hold on this edited report. It may retry after restart.");
+      }
+    });
+    notice(`Queued report held for correction. ${error}`);
+    return true;
+  };
+
   const dispatchQueuedMessage = async (entry: DurableQueueEntry): Promise<void> => {
     if (dispatchingQueueIds.has(entry.id) || dispatchingConversationIds.has(entry.convId) || convStore.queuedMessageEdit(entry.id)) return;
     if (convStore.isQueuedMessageDeliverySuspended(entry.convId)) return;
@@ -2204,13 +2229,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // Its Claude Code process would otherwise wait for this wake's turn forever.
           getClaudeCodeSession(entry.convId)?.close("its app working directory is gone");
           log("info", `handler: dropped queued ${entry.automation.kind} ${entry.id} for ${entry.convId}: its app working directory is gone`);
-        } else if (outcome.queueRefused === "unchecked" && !entry.command
-            && (current.text !== entry.text || current.timing !== entry.timing || !isDeepStrictEqual(current.images, entry.images))) {
+        } else if (outcome.rejectedNoticeChanged?.() || (outcome.queueRefused === "unchecked" && !entry.command
+            && (current.text !== entry.text || current.timing !== entry.timing || !isDeepStrictEqual(current.images, entry.images)))) {
           // The failure preceded even a read of the replacement. Let the pump
           // select it afresh. An unchanged failure or a Stop stays terminal.
           queueRetryAfter.delete(entry.id);
         } else {
           queueRetryAfter.delete(entry.id);
+          if (holdEditedNotice(current, error)) return;
           convStore.removeQueuedMessageById(entry.id);
           log("error", `handler: dropped queued ${entry.command?.name ?? entry.automation?.kind ?? "user message"} ${entry.id} for ${entry.convId}: ${error}`);
           server.broadcast({
@@ -2260,7 +2286,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   let preparedRestartTimer: ReturnType<typeof setTimeout> | null = null;
   const pumpQueuedMessages = (): void => {
     if (getDaemonShutdownMode() || !startup.recovered) return;
-    const queued = convStore.listInternalQueuedMessages();
+    const queued = convStore.listInternalQueuedMessages({ forDispatch: true });
     const queuedIds = new Set(queued.map(entry => entry.id));
     for (const id of queueRetryAfter.keys()) {
       if (!queuedIds.has(id)) queueRetryAfter.delete(id);

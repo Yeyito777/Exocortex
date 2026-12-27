@@ -23,6 +23,8 @@ export interface QueuedMessage extends QueuedMessageInfo {
   subagentMaxDepth?: number | null;
   /** Durable completion notification represented by this queue item. */
   subagentNotificationId?: string;
+  /** A rejected owner edit awaits correction or withdrawal. */
+  rejectedNotice?: true;
 }
 
 export interface GlobalIdleQueueOptions {
@@ -73,6 +75,7 @@ function publicEntry(entry: QueuedMessage): QueuedMessageInfo {
   const {
     subagentMaxDepth: _subagentMaxDepth,
     subagentNotificationId: _subagentNotificationId,
+    rejectedNotice: _rejectedNotice,
     ...info
   } = cloneEntry(entry);
   return info;
@@ -236,6 +239,36 @@ export function hasEditedSubagentNotice(convId: string, notificationId: string, 
   });
 }
 
+/** A notice awaiting owner correction cannot wake an idle recipient. */
+export function isRejectedNotice(notificationId: string): boolean {
+  return messages.some(entry => entry.rejectedNotice && entry.subagentNotificationId === notificationId);
+}
+
+/** A correction can finish after the failure but before the pump handles it. */
+export function watchRejectedNotice(id: string): () => boolean {
+  const rejected = messages.find(entry => entry.id === id);
+  return () => !!rejected && !messages.includes(rejected);
+}
+
+/** Keep the edited row as the only copy eligible for correction. Losing
+ * the save must not release it to a running provider or another pump. */
+export async function holdRejectedNotice(id: string): Promise<void> {
+  const index = messages.findIndex(entry => entry.id === id);
+  const entry = messages[index];
+  if (!entry?.subagentNotificationId || editing.has(id) || entry.rejectedNotice) return;
+  messages[index] = { ...entry, rejectedNotice: true };
+  let saving: Promise<void> | undefined;
+  try {
+    if (!isEphemeralConversation(entry.convId)) saving = saveQueue();
+  } catch (error) {
+    pendingSnapshot = null;
+    throw error;
+  } finally {
+    changed();
+  }
+  await saving;
+}
+
 /** The writer's receipt for an edit whose delivery is still gated. */
 export function queuedMessageEdit(id: string): Promise<void> | undefined { return editing.get(id)?.stored; }
 
@@ -320,8 +353,8 @@ export function listQueuedMessages(streamConvId?: string): QueuedMessageInfo[] {
 }
 
 /** Internal snapshot including delegation/notification metadata. */
-export function listInternalQueuedMessages(): QueuedMessage[] {
-  return messages.map(cloneEntry);
+export function listInternalQueuedMessages({ forDispatch = false } = {}): QueuedMessage[] {
+  return (forDispatch ? messages.filter(entry => !entry.rejectedNotice) : messages).map(cloneEntry);
 }
 
 /** A rewind supersedes follow-ups, including those hidden during the interrupt.
@@ -339,9 +372,11 @@ export function canDiscardReviewedQueue(convId: string, expected: NonNullable<Un
 }
 
 /** Pending work includes stream-relative entries temporarily hidden by an unwind. */
-export function countQueuedMessages(convId: string): number {
+export function countQueuedMessages(convId: string, { forDispatch = false } = {}): number {
   let count = 0;
-  for (const entry of messages) if (entry.convId === convId && entry.source === "daemon") count++;
+  for (const entry of messages) {
+    if (entry.convId === convId && entry.source === "daemon" && !(forDispatch && entry.rejectedNotice)) count++;
+  }
   return count;
 }
 
@@ -349,7 +384,7 @@ export function countQueuedMessages(convId: string): number {
  * Stream-relative entries in FIFO order. An entry being edited still counts
  * for status, deduplication and handoff, but cannot join a running turn yet.
  */
-export function getQueuedMessages(convId: string, { forDelivery = false } = {}): QueuedMessage[] {
+export function getQueuedMessages(convId: string, { forDelivery = false, forDispatch = false } = {}): QueuedMessage[] {
   if (deliverySuspended.has(convId)) return [];
   const result: QueuedMessage[] = [];
   let moving = false;
@@ -362,7 +397,10 @@ export function getQueuedMessages(convId: string, { forDelivery = false } = {}):
       // the wire visible, or a move would accidentally withdraw them.
       if (moving ? !offersByConversation.get(convId)?.has(entry.id) : !!edit) continue;
     }
-    result.push(cloneEntry(entry));
+    if (entry.rejectedNotice && (forDelivery || forDispatch)) continue;
+    const copy = cloneEntry(entry);
+    if (copy.rejectedNotice) delete copy.rejectedNotice; // Conversation snapshots go to clients.
+    result.push(copy);
   }
   return result;
 }
@@ -749,6 +787,7 @@ export function updateQueuedMessage(
   const before = messages.find(candidate => candidate.id === id);
   if (!before || editing.has(id)) return false;
   const after: QueuedMessage = { ...before, text, timing: before.source === "global-idle" ? "message-end" : timing };
+  delete after.rejectedNotice;
   if (images?.length) after.images = images;
   else delete after.images;
   stageEdit({ before, after });
@@ -785,7 +824,7 @@ export function moveQueuedMessage(
 
 /** Drain ordinary stream-relative entries, optionally by timing. */
 export function drainQueuedMessages(convId: string, timing?: QueueTiming): QueuedMessage[] {
-  const drained = messages.filter(entry => entry.source === "daemon" && !editing.has(entry.id)
+  const drained = messages.filter(entry => entry.source === "daemon" && !entry.rejectedNotice && !editing.has(entry.id)
     && entry.convId === convId
     && (timing === undefined || entry.timing === timing));
   if (drained.length === 0) return [];

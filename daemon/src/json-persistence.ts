@@ -1412,6 +1412,8 @@ export interface PersistedQueuedMessage extends QueuedMessageInfo {
   subagentMaxDepth?: number | null;
   /** Durable completion notification represented by this queue item. */
   subagentNotificationId?: string;
+  /** A rejected owner edit awaits correction or withdrawal. */
+  rejectedNotice?: true;
 }
 
 interface MessageQueueFile {
@@ -1469,7 +1471,10 @@ function normalizeQueuedMessage(raw: unknown): PersistedQueuedMessage | null {
   if (typeof entry.subagentMaxDepth === "number" || entry.subagentMaxDepth === null) {
     normalized.subagentMaxDepth = entry.subagentMaxDepth;
   }
-  if (typeof entry.subagentNotificationId === "string") normalized.subagentNotificationId = entry.subagentNotificationId;
+  if (typeof entry.subagentNotificationId === "string") {
+    normalized.subagentNotificationId = entry.subagentNotificationId;
+    if (entry.rejectedNotice === true) normalized.rejectedNotice = true;
+  }
   if (isUserMessageAutomation(entry.automation)) normalized.automation = { ...entry.automation };
   return normalized;
 }

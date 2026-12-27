@@ -122,6 +122,8 @@ export interface SubagentNotificationRuntime {
   ): PendingSubagentNotification;
   complete(childConvId: string, outcome: SubagentNotificationOutcome): void;
   deliverReady(childConvId?: string): void;
+  /** A successor can fail before its queue entry reaches the idle pump. */
+  noticeRefused?(queueId: string, outcome: { error?: string; retryableAdmission?: true }): void;
   /**
    * Automated input reached a subagent's turn (admitted it, or joined it at a
    * tool boundary): its parent's or a sibling's message, its own subagent's
@@ -507,6 +509,7 @@ function settleContract2(record: PendingSubagentNotification, outcome: SubagentN
 export function parentsAwaitingSubagentReports(completed: ReadonlyMap<string, SubagentNotificationOutcome>): Set<string> {
   const awaiting = new Set<string>();
   for (const record of listPendingSubagentNotifications()) {
+    if (record.state === "ready" && convStore.isRejectedNotice(record.id)) continue;
     if (record.state === "running") {
       const outcome = completed.get(record.childConvId);
       if (!outcome && !record.trackAsSubagent) continue;

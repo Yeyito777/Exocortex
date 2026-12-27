@@ -46,7 +46,7 @@ function pendingWork(convId: string) {
       .filter(schedule => !schedule.recurrence && (
         schedule.target.kind === "conversation" || schedule.target.hardWake !== undefined
       )),
-    queued: convStore.countQueuedMessages(convId),
+    queued: convStore.countQueuedMessages(convId, { forDispatch: true }),
   };
 }
 

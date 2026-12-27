@@ -242,6 +242,8 @@ export interface AssistantTurnOutcome {
   /** Failed before consumption. Only "unchecked" allows a changed prompt
    * to be considered afresh. Stop or already checking its contents is final. */
   queueRefused?: "unchecked" | "final";
+  /** A correction to a refused report must get its own admission attempt. */
+  rejectedNoticeChanged?: () => boolean;
   /** A queued turn was withdrawn before it could accept its input. */
   queueWithdrawn?: boolean;
   /** The turn ended at a deferred Chrono sleep and will continue by replay later. */
@@ -421,7 +423,7 @@ async function orchestrateGoalContinuation(
   };
   const initial = convStore.getCached(convId) ?? await convStore.getAsync(convId);
   if (handoffToken && convStore.getStreamHandoffToken(convId) !== handoffToken) {
-    if (!convStore.isStreaming(convId) && convStore.getQueuedMessages(convId).length > 0
+    if (!convStore.isStreaming(convId) && convStore.getQueuedMessages(convId, { forDispatch: true }).length > 0
         && !getDaemonShutdownMode()) {
       convStore.beginStreamHandoff(convId);
       return orchestrateGoalContinuation(server, convId, ext, policy);
@@ -432,7 +434,7 @@ async function orchestrateGoalContinuation(
     settleFailedHandoff();
     return buildOutcome(false, "Daemon is shutting down; continuation deferred.");
   }
-  const first = convStore.getQueuedMessages(convId)[0];
+  const first = convStore.getQueuedMessages(convId, { forDispatch: true })[0];
   if (!first && listDeferredChronoSleeps(convId).length > 0) {
     settleFailedHandoff();
     return buildOutcome(true);
@@ -478,7 +480,7 @@ async function orchestrateGoalContinuation(
     // but never take ownership away from a newer handoff or a history mutation.
     if (!getDaemonShutdownMode() && !convStore.isHistoryUnwindPending(convId)
         && (!convStore.isStreamHandoffActive(convId) || (!first && convStore.getStreamHandoffToken(convId) === handoffToken))
-        && convStore.getQueuedMessages(convId).length > 0) {
+        && convStore.getQueuedMessages(convId, { forDispatch: true }).length > 0) {
       if (!convStore.isStreamHandoffActive(convId)) convStore.beginStreamHandoff(convId);
       return orchestrateGoalContinuation(server, convId, ext, policy);
     }
@@ -520,7 +522,18 @@ async function orchestrateAssistantTurn(
       throw error;
     }
   };
-  if (options.streamChainHandoff === true) return await run(options);
+  if (options.streamChainHandoff === true) {
+    // A successor bypasses the idle pump. Hold a refused edit here too,
+    // before releasing the handoff can let the pump send the same row.
+    const id = options.subagentNotificationId && options.queueEntryId;
+    const changed = id ? convStore.watchRejectedNotice(id) : undefined;
+    const outcome = await run(options);
+    if (id && outcome.queueRefused && !outcome.queueWithdrawn
+        && !(outcome.queueRefused === "unchecked" ? changed : outcome.rejectedNoticeChanged)?.()) {
+      getSubagentNotificationRuntime(server)?.noticeRefused?.(id, outcome);
+    }
+    return outcome;
+  }
   const admissionToken = convStore.tryBeginStreamHandoff(convId, startedAt, options.replayTurnId);
   if (!admissionToken) {
     const message = "Already streaming";
@@ -616,6 +629,8 @@ async function orchestrateAdmittedAssistantTurn(
     endedAt: Date.now(),
     error: message,
     ...(queuePreflight ? { queueRefused: handoffLost() ? "final" : queuePreflight } : {}),
+    ...(options.queueEntryId && options.subagentNotificationId && !handoffLost()
+      ? { rejectedNoticeChanged: convStore.watchRejectedNotice(options.queueEntryId) } : {}),
   });
 
   const refuse = (message: string): AssistantTurnOutcome => {
@@ -819,7 +834,7 @@ async function orchestrateAdmittedAssistantTurn(
         || !convStore.isStreamHandoffActive(convId) || getDaemonShutdownMode()) {
       return buildErrorOutcome("Goal continuation cancelled.");
     }
-    if (convStore.getQueuedMessages(convId).length > 0) {
+    if (convStore.getQueuedMessages(convId, { forDispatch: true }).length > 0) {
       return orchestrateGoalContinuation(server, convId, ext);
     }
   }
@@ -2946,7 +2961,7 @@ async function orchestrateAdmittedAssistantTurn(
     }
     // A turn suspended in a long sleep or wait has not ended: all
     // message-end input waits for the turn that resumes it.
-    const queuedSuccessors = () => convStore.getQueuedMessages(convId)
+    const queuedSuccessors = () => convStore.getQueuedMessages(convId, { forDispatch: true })
       .filter(entry => !outcome?.suspended || !convStore.waitsForTurnEnd(entry));
     const allQueued = shutdownMode ? [] : queuedSuccessors();
     let shouldContinueGoal = false;
