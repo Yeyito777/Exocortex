@@ -13,10 +13,10 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { loadInstallId } from "./client-install-id";
 import { dataDir } from "./paths";
 import { ProcessGroup } from "./process-group";
 import type { ClientExecRequestEvent, ClientExecResultCommand, ClientHostInfo } from "./protocol";
@@ -35,19 +35,9 @@ export const EXEC_SILENCE_TIMEOUT_MS = 45_000;
 
 export type ClientExecOutcome = Omit<ClientExecResultCommand, "type" | "execId">;
 
-/** What an install ID looks like (ClientHostInfo.installId). */
-export const INSTALL_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
+export { INSTALL_ID_PATTERN } from "./client-install-id";
 
 let cachedInstallId: string | null | undefined;
-
-function readInstallId(path: string): string | null {
-  try {
-    const id = readFileSync(path, "utf8").trim();
-    return INSTALL_ID_PATTERN.test(id) ? id : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * This install's ID: random, made once and kept in its data directory
@@ -57,18 +47,8 @@ function readInstallId(path: string): string | null {
  */
 export function clientInstallId(): string | null {
   if (cachedInstallId !== undefined) return cachedInstallId;
-  const path = join(dataDir(), "client-install-id");
-  let id = readInstallId(path);
-  if (!id) {
-    try {
-      mkdirSync(dirname(path), { recursive: true });
-      // Exclusive create, so a TUI and daemon starting together keep one ID.
-      writeFileSync(path, `${randomBytes(8).toString("hex")}\n`, { flag: existsSync(path) ? "w" : "wx", mode: 0o600 });
-    } catch { /* made by another process just now, or not writable */ }
-    id = readInstallId(path);
-  }
-  cachedInstallId = id;
-  return id;
+  cachedInstallId = loadInstallId(join(dataDir(), "client-install-id"));
+  return cachedInstallId;
 }
 
 /** This machine, as client_bash and remote_bash describe it. */
