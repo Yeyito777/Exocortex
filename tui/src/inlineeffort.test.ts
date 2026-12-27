@@ -176,6 +176,28 @@ describe("inline /queue command", () => {
     expect(result).toEqual({ text: "first\nsecond", efforts: [], fastModes: [], queue: { type: "global" } });
   });
 
+  test("removing adjacent modifiers preserves pasted paragraph and whitespace boundaries", () => {
+    const state = stateWithEfforts();
+    for (const [input, stripped] of [
+      ["a   /queue\t /effort high   /fast on   b", "a b"],
+      ["a\n  /queue  \t /queue \n\nb", "a\n\nb"],
+      ["  /queue\t\n/queue\nend", "\nend"],
+      ["a\n /queue\n /queue\n", "a\n\n\n"],
+      ["a\n/queue\n/queue\nend", "a\nend"],
+      ["a\r\n /queue\r\n /queue\r\nb", "a\r\n\r\n\r\nb"],
+      ["a\u00a0/queue\u00a0 /queue b", "a\u00a0 \u00a0 b"],
+      ["a  /queue\n\n /queue \n b", "a\n\n b"],
+      ["/queue  /queue  \n \t/queue", "\n"],
+    ]) expect(previewInlineCommands(input, state).text).toBe(stripped);
+    const line = "First /effort medium /fast on part\n/queue 1h 20m\nsecond part.\n";
+    const preview = previewInlineCommands(line.repeat(500), state);
+    expect(preview.text).toBe("First part\nsecond part.\n".repeat(500));
+    expect(preview.efforts).toHaveLength(500);
+    expect(preview.fastModes).toHaveLength(500);
+    expect(preview.queue).toEqual({ type: "delay", delayMs: 4_800_000, label: "1h 20m" });
+    expect(state.messages).toEqual([]);
+  });
+
   test("uses the most recently updated matching conversation as the wait target", () => {
     const state = stateWithEfforts();
     state.sidebar.conversations = [

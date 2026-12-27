@@ -95,24 +95,33 @@ function wordsIn(text: string): WordPosition[] {
   return words;
 }
 
-function removeSpanPreservingBoundary(text: string, start: number, end: number): string {
-  let removeStart = start;
-  let removeEnd = end;
-
-  // Eat surrounding horizontal space so removing an inline command does not
-  // leave doubled spaces.  Newlines are kept as structural boundaries below.
-  while (removeStart > 0 && /[ \t]/.test(text[removeStart - 1])) removeStart--;
-  while (removeEnd < text.length && /[ \t]/.test(text[removeEnd])) removeEnd++;
-
-  const before = text.slice(0, removeStart);
-  const after = text.slice(removeEnd);
-  if (!/\S/.test(before) || !/\S/.test(after)) return before + after;
-
-  const beforeLast = before[before.length - 1];
-  const afterFirst = after[0];
-  if (beforeLast === "\n" && afterFirst === "\n") return before + after.slice(1);
-  if (beforeLast === "\n" || afterFirst === "\n") return before + after;
-  return `${before} ${after}`;
+/** Remove modifiers from right to left, joining the retained pieces once.
+ * Earlier commands still count as text when deciding whether two newlines
+ * surround an inline command, while later ones have already been removed. */
+function removeInlineSpans(text: string, spans: Array<{ start: number; end: number }>): string {
+  const firstWord = text.search(/\S/);
+  const pieces: string[] = [];
+  let next = text.length;
+  let hasWordAfter = false;
+  for (let i = spans.length - 1; i >= 0; i--) {
+    let { start, end } = spans[i];
+    // Adjacent modifiers share the same horizontal space.
+    while (start > 0 && /[ \t]/.test(text[start - 1])) start--;
+    while (i > 0 && spans[i - 1].end === start) {
+      start = spans[--i].start;
+      while (start > 0 && /[ \t]/.test(text[start - 1])) start--;
+    }
+    while (end < next && /[ \t]/.test(text[end])) end++;
+    const after = text.slice(end, next);
+    hasWordAfter ||= /\S/.test(after);
+    const betweenWords = firstWord < start && hasWordAfter;
+    const leftBreak = text[start - 1] === "\n", rightBreak = after[0] === "\n";
+    pieces.push(betweenWords && leftBreak && rightBreak ? after.slice(1) : after);
+    if (betweenWords && !leftBreak && !rightBreak) pieces.push(" ");
+    next = start;
+  }
+  pieces.push(text.slice(0, next));
+  return pieces.reverse().join("");
 }
 
 /**
@@ -215,14 +224,9 @@ function parseInlineCommands(prompt: string | SubmittedPrompt, state: RenderStat
     return { result: { text, efforts, fastModes }, actions };
   }
 
-  let stripped = text;
-  for (let i = spans.length - 1; i >= 0; i--) {
-    stripped = removeSpanPreservingBoundary(stripped, spans[i].start, spans[i].end);
-  }
-
   return {
     result: {
-      text: stripped, efforts, fastModes, ...(queue ? { queue } : {}),
+      text: removeInlineSpans(text, spans), efforts, fastModes, ...(queue ? { queue } : {}),
       ...(changedModel ? { modelSelection: {
         provider: simulated.provider, model: simulated.model,
         effort: simulated.effort, fastMode: simulated.fastMode,
