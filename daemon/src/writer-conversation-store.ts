@@ -23,6 +23,11 @@ import { SqliteConversationStore, type ChatColumns } from "./sqlite-conversation
 
 const LOG_BLOCKED_MS = 50;
 
+interface SaveLink {
+  promise: Promise<void>;
+  nextBase?: LoadedConversationState;
+}
+
 interface SaveUnderWay {
   conv: Conversation;
   /** What was stored before it. */
@@ -77,7 +82,7 @@ const RETRY_MS = 500, RETRY_MAX_MS = 60_000, FINISH_TRIES = 3;
 
 export class WriterConversationStore extends SqliteConversationStore {
   private readonly saves = new Map<number, SaveUnderWay>();
-  private readonly promises = new Map<string, Promise<void>>();
+  private readonly promises = new Map<string, SaveLink>();
   /** Raised when a save is refused: those made after it, on what it would have left, no longer count. */
   private readonly rounds = new WeakMap<Conversation, number>();
   private readonly bytes = new Map<string, number>();
@@ -104,7 +109,7 @@ export class WriterConversationStore extends SqliteConversationStore {
   saving(id: string): boolean { return this.writer.busy(id); }
 
   /** Resolves once the last write to this conversation is stored; rejects when that was a save and it was refused. */
-  saved(id: string): Promise<void> { return this.promises.get(id) ?? (this.saving(id) ? this.writer.settled() : Promise.resolve()); }
+  saved(id: string): Promise<void> { return this.promises.get(id)?.promise ?? (this.saving(id) ? this.writer.settled() : Promise.resolve()); }
 
   protected override storeChat(conv: Conversation, prepared: PreparedChatWrite): void {
     const before = this.loaded.get(conv);
@@ -115,7 +120,7 @@ export class WriterConversationStore extends SqliteConversationStore {
     this.sendChat(conv, before, "applyChatWrite", [write], value => {
       const result = value as ChatWriteResult;
       this.bytes.set(conv.id, result.contentBytes);
-      return result.generation;
+      return result;
     }, error => {
       refused = error;
       if (write.kind === "unwind") return;
@@ -134,20 +139,26 @@ export class WriterConversationStore extends SqliteConversationStore {
    * refused, memory's idea of what is stored goes back to `before`.
    */
   private sendChat(conv: Conversation, before: LoadedConversationState | undefined, method: string, args: unknown[],
-    stored: (value: unknown) => number | null, failed: (error: Error) => void): void {
+    stored: (value: unknown) => ChatBase | null, failed: (error: Error) => void): void {
     const round = this.rounds.get(conv) ?? 0, messageCount = before?.messages.length ?? 0;
     let settle!: { resolve(): void; reject(error: Error): void };
     const promise = new Promise<void>((resolve, reject) => { settle = { resolve, reject }; });
     promise.catch(() => {}); // told through events.failed even when nobody waits
+    const link: SaveLink = { promise };
     const n = this.writer.send(method, args, conv.id, {
       resolve: value => {
         this.saves.delete(n);
         // Undefined: found stored after the writer was lost.
-        const generation = value === undefined ? null : stored(value);
-        const state = this.loaded.get(conv);
-        if (this.promises.get(conv.id) === promise) {
-          this.promises.delete(conv.id);
-          if (state) state.generation ??= generation;
+        const result = value === undefined ? null : stored(value);
+        // Keep the actual revision even for idle chats. A replacement writer
+        // knows nothing about OUR_LAST_WRITE. If another save is already in
+        // flight, its rollback state is where this commit belongs.
+        const last = this.promises.get(conv.id) === link;
+        if (last) this.promises.delete(conv.id);
+        const state = last ? this.loaded.get(conv) : link.nextBase;
+        if (state && result) {
+          state.generation ??= result.generation;
+          if (result.revision) state.readRevision = result.revision;
         }
         settle.resolve();
         this.events.saved(conv.id);
@@ -164,7 +175,9 @@ export class WriterConversationStore extends SqliteConversationStore {
       },
     });
     this.saves.set(n, { conv, before, messageCount, round });
-    this.promises.set(conv.id, promise);
+    const previous = this.promises.get(conv.id);
+    if (previous) previous.nextBase = before;
+    this.promises.set(conv.id, link);
   }
 
   /** The caller has the same in memory, or puts it there. */
@@ -173,7 +186,7 @@ export class WriterConversationStore extends SqliteConversationStore {
     if (conv) {
       // A copy: the caller goes on to change this state (LoadedChats.wroteColumns).
       this.sendChat(conv, { ...this.loaded.get(conv)! }, "applyChatColumns", [id, fields, base],
-        value => value as number | null, error => { if (!this.events.failed(conv, error)) this.postColumns(id, fields); });
+        value => value as ChatBase | null, error => { if (!this.events.failed(conv, error)) this.postColumns(id, fields); });
       return true;
     }
     this.postColumns(id, fields);

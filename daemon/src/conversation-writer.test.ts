@@ -432,3 +432,38 @@ test("a process with nothing else to do stays until the writer has opened, store
   const [out, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect([out.trim(), err, code]).toEqual(["stopped", "", 0]);
 }, 12_000);
+
+test.each(["message", "rename", "refusal", "external change"])("a replacement writer still checks the revision of an idle chat (%s)", async mode => {
+  const { store, writer, path } = await open(true);
+  chat(store, "idle");
+  const other = chat(store, "other");
+  await writer.settled();
+  const allow = mode === "refusal" ? refuseMessages(path, "bad") : undefined;
+  const { result } = store.loadRuntimeWindow("idle", "test", true)!;
+  expect(store.adoptLoadedConversation(result)).toBe(true);
+  const idle = result.conversation;
+  say(store, idle, "first");
+  if (mode === "rename") store.updateConversationPresentation(idle.id, { title: "new" });
+  if (allow) {
+    say(store, idle, "bad");
+    await expect(store.saved(idle.id)).rejects.toThrow("disk is full");
+    idle.messages.pop();
+  } else await store.saved(idle.id);
+
+  if (mode === "external change") {
+    using db = new Database(path);
+    db.run("UPDATE messages SET content_json=? WHERE conversation_id='idle'", [JSON.stringify("external")]);
+  }
+  other.title = "die before";
+  say(store, other, "interrupted");
+  await expect(store.saved(other.id)).rejects.toThrow(/writer stopped/);
+  say(store, idle, "second");
+  if (mode === "external change") {
+    await expect(store.saved(idle.id)).rejects.toThrow("Stale conversation revision");
+    expect(storedTexts(path, idle.id)).toEqual(["external"]);
+  } else {
+    await store.saved(idle.id);
+    expect(storedTexts(path, idle.id)).toEqual(["first", "second"]);
+  }
+  allow?.();
+});

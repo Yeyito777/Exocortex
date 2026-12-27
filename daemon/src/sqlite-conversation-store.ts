@@ -2563,8 +2563,8 @@ export class SqliteConversationStore implements ConversationRepository {
     return this.applyChatColumns(id, fields, base) !== null;
   }
 
-  /** Returns the generation it leaves; null: no such conversation. */
-  applyChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): number | null {
+  /** Only a patch on a current base can attest to the new revision. */
+  applyChatColumns(id: string, fields: ChatColumns, base: ChatBase | null): ChatBase | null {
     const entries = Object.entries(fields);
     let written: WrittenChat | undefined;
     const generation = this.db.transaction(() => {
@@ -2582,8 +2582,9 @@ export class SqliteConversationStore implements ConversationRepository {
       if (base) written = { generation, revision: base.revision ? this.runtimeCacheToken(id)! : undefined, ours: current };
       return generation;
     }).immediate();
-    if (generation !== null) this.remember(id, written);
-    return generation;
+    if (generation === null) return null;
+    this.remember(id, written);
+    return { generation, revision: written?.ours ? written.revision : undefined };
   }
 
   /** Check a reviewed prompt left behind by compaction. The sealed envelope
@@ -3475,7 +3476,7 @@ export class SqliteConversationStore implements ConversationRepository {
       if (contentBytes !== existing?.content_bytes) this.db.query("UPDATE conversations SET content_bytes=? WHERE id=?").run(contentBytes, id);
       this.faultInjection?.(`${write.kind}.before-commit`);
       if (base?.revision) revision = this.runtimeCacheToken(id)!;
-      result = { generation, contentBytes };
+      result = { generation, revision, contentBytes };
     };
     if (write.kind === "save" || write.kind === "unwind") this.transactKeepingClonesCurrent([id], body);
     else this.db.transaction(body).immediate();

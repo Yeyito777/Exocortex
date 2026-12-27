@@ -68,7 +68,7 @@ export type ChatWrite = {
   | { kind: "unwind"; tokens: TokenWrite[]; receipt: PersistedUnwindReceipt; supersededQueueIds: string[] }
 );
 
-export interface ChatWriteResult { generation: number; contentBytes: number }
+export interface ChatWriteResult { generation: number; revision?: string; contentBytes: number }
 
 /** A write, and what the conversation's stored state is once it has happened. */
 export interface PreparedChatWrite {
