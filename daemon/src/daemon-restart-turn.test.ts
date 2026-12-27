@@ -36,6 +36,20 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 }).on("close", () => process.exit(0));
 `;
 
+/** Polling can see the newly created file before the first append, or
+ * a prefix of its last line. Still fail on malformed completed records. */
+function promptNotes(text: string): { pid: number; relay: number; prompt: string }[] {
+  return text.split("\n").slice(0, -1).map(line => JSON.parse(line));
+}
+
+test("only completed lines count while the prompt log is being appended", () => {
+  const first = { pid: 1, relay: 2, prompt: "first" };
+  const line = JSON.stringify(first) + "\n";
+  expect(promptNotes("")).toEqual([]);
+  expect(promptNotes(line + '{"pid":')).toEqual([first]);
+  expect(() => promptNotes(line + '{"pid":\n')).toThrow();
+});
+
 test("a prompt sent as the daemon starts again leaves the running Claude Code turn alone and comes after it, once", async () => {
   if (process.platform !== "linux") return;
   const dir = mkdtempSync(join(tmpdir(), "exo-restart-turn-"));
@@ -56,7 +70,7 @@ test("a prompt sent as the daemon starts again leaves the running Claude Code tu
   };
   const socket = Bun.spawnSync([process.execPath, "-e", 'import { socketPath } from "./shared/src/paths"; process.stdout.write(socketPath());'], { cwd: root, env }).stdout.toString();
   const start = () => Bun.spawn([process.execPath, "run", "daemon/src/main.ts"], { cwd: root, env, stdout: Bun.file(join(dir, "out")), stderr: Bun.file(join(dir, "err")) });
-  const notes = () => existsSync(notesFile) ? readFileSync(notesFile, "utf8").trim().split("\n").map(line => JSON.parse(line) as { pid: number; relay: number; prompt: string }) : [];
+  const notes = () => existsSync(notesFile) ? promptNotes(readFileSync(notesFile, "utf8")) : [];
   const prompts = (text: string) => notes().filter(note => note.prompt.includes(text));
   let child = start();
   let events: Event[] = [];
