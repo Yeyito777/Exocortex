@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { appendMessages, backgroundActiveTool, clearActiveToolBackgrounder, clearGoal, clearHistoryUnwindPending, clearStreamHandoff, create, get, getActiveJob, getQueuedMessages, getSummary, isStreaming, isUnread, pin, pushQueuedMessage, remove, requestHistoryUnwind, setActiveToolBackgrounder, setGoal, setSubagentPolicy, steerActiveTurn, updateGoalStatus, updateQueuedMessage, removeQueuedMessageById } from "./conversations";
+import * as loader from "./conversation-loader";
 import { load as loadPersisted } from "./persistence";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { orchestrateCompactConversation, orchestrateGoalCycle, orchestrateReplayConversation, orchestrateSendMessage, type OrchestrationCallbacks } from "./orchestrator";
@@ -828,6 +829,37 @@ describe("instant steering", () => {
     expect(persisted[3]).toMatchObject({ content: takenText, metadata: { queueEntryId: "steer-staging", messageId: takenText.slice(-6, -1) } });
     expect(getQueuedMessages(convId)).toEqual([]);
     expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-staging", text: "use the staging config" }));
+  });
+
+  test("a failed hash lookup releases the whole batch for another provider receipt", async () => {
+    const convId = id("provider-input-retry");
+    create(convId, "anthropic", "claude-opus-5-5");
+    const counts: Array<number | string> = [];
+    let calls = 0;
+    const fakeStream: typeof streamMessage = async (_provider, _messages, _model, stream, options) => {
+      if (++calls > 1) return finalAnswer("unexpected successor");
+      for (const prompt of ["first", "second"]) {
+        await pushQueuedMessage(convId, prompt, "next-turn", undefined, undefined, undefined, "retry-" + prompt);
+      }
+      const inputs = options!.queuedInput!.pending();
+      const receipt = () => stream.onQueuedInput!(inputs).then(rows => rows.length, error => error.message);
+      // First the live transcript, then the second prompt's rewind checkpoint.
+      for (const skip of [0, 2]) {
+        const prepare = spyOn(loader, "prepareArchiveHashes");
+        for (let i = 0; i < skip; i++) prepare.mockResolvedValueOnce(undefined);
+        prepare.mockRejectedValueOnce(new Error("lookup failed"));
+        try { counts.push(await receipt()); }
+        finally { prepare.mockRestore(); }
+      }
+      counts.push(await receipt(), await receipt());
+      return finalAnswer("read them");
+    };
+    const outcome = await orchestrateSendMessage(server() as never, null, undefined, convId, "start", Date.now(), callbacks(fakeStream));
+    expect(outcome.ok).toBe(true);
+    expect(counts).toEqual(["lookup failed", "lookup failed", 2, 0]);
+    expect(calls).toBe(1);
+    expect(loadPersisted(convId)!.messages.flatMap(message => message.metadata?.queueEntryId ?? [])).toEqual(["retry-first", "retry-second"]);
+    expect(getQueuedMessages(convId)).toEqual([]);
   });
 
   test("a queued message the provider takes in twice joins the turn once", async () => {

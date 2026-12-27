@@ -2169,7 +2169,14 @@ async function orchestrateAdmittedAssistantTurn(
         log("warn", `orchestrator: ${convId}: provider took ${taken.length - drained.length} queued message(s) already in the turn; not injecting again`);
       }
       if (drained.length === 0) return [];
-      const release = () => { for (const qm of drained) claimedQueueIds.delete(qm.id); };
+      // Only a durable prompt keeps its claim. An early exit (including a
+      // rejected hash lookup) must let the provider repeat the receipt.
+      using claim = {
+        stored: false,
+        [Symbol.dispose]() {
+          if (!this.stored) for (const qm of drained) claimedQueueIds.delete(qm.id);
+        },
+      };
 
       hadNextTurnInjections = true;
       const apiMsgs: import("./messages").ApiMessage[] = [];
@@ -2188,7 +2195,7 @@ async function orchestrateAdmittedAssistantTurn(
         : Math.max(liveConv.lastContextTokens ?? 0, estimateContextTokens(agentState.contextMessages, liveConv.provider));
       for (const qm of drained) {
         await prepareArchiveHashes(checkpointTranscript);
-        if (ac.signal.aborted) { release(); return []; }
+        if (ac.signal.aborted) return [];
         const injectedStartedAt = Date.now();
         const contextCheckpoint = createStoredUserContextCheckpoint(
           liveConv,
@@ -2222,7 +2229,6 @@ async function orchestrateAdmittedAssistantTurn(
       // Commit the accepted user prompts before removing their durable queue
       // copies or broadcasting them.
       if (ac.signal.aborted || (!taken && drained.some(qm => !isDeepStrictEqual(convStore.getQueuedMessageById(qm.id), qm)))) {
-        release();
         return [];
       }
       const latestHuman = injectedStored.findLast(message => !message.metadata?.automation);
@@ -2231,9 +2237,9 @@ async function orchestrateAdmittedAssistantTurn(
       catch (error) {
         // They are still queued, and go out again from there.
         persistedTurnMessageCount -= convStore.withdrawUnsaved(convId, injectedStored);
-        release();
         throw error;
       }
+      claim.stored = true;
       // The footer above a human prompt is final: abort metadata stamps only
       // what follows it. The work timer runs on; the prompt arrived mid-turn.
       if (latestHuman) {
