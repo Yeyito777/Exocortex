@@ -280,6 +280,43 @@ describe("quiet subagent notices", () => {
     }
   });
 
+  test.each(["idle", "owner stop", "active", "later question", "refused"])("a late report pays only its own held notice (%s)", async mode => {
+    const { top, child, grandchild, runtime, server: s, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });
+    if (mode === "owner stop") {
+      runtime.complete(child, text("Waiting."));
+      runtime.trackOwnerTurn!(child, 3);
+    }
+    setActiveJob(child, new AbortController(), 3);
+    const gate = Promise.withResolvers<void>();
+    const save = persistence.saveQueuedMessages;
+    const write = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+      await gate.promise;
+      if (mode === "refused") throw new Error("report refused");
+      await save(entries);
+    });
+    try {
+      const exo = getExocortexToolRuntime(s as never)!;
+      const report = exo.execute({ message: { conversation: "parent", text: "Status" } }, child);
+      await until(() => write.mock.calls.length > 0);
+      // The turn ends before the queued message is acknowledged.
+      clearActiveJob(child);
+      runtime.complete(child, mode === "owner stop" ? { ...text("Stopped."), ok: false, aborted: true } : text("Waiting."));
+      expect(held(child)).toHaveLength(1);
+      if (mode === "active") setActiveJob(child, new AbortController(), Date.now());
+      if (mode === "later question") runtime.begin({ convId: top }, child, "follow up", 3, 1, true, undefined, true);
+      gate.resolve();
+      expect(!!(await report).isError).toBe(mode === "refused");
+      expect(held(child)).toHaveLength(mode === "refused" ? 1 : 0);
+      expect(getConversationActivityCounts(top).subagentCount).toBe(mode === "idle" || mode === "owner stop" ? 0 : 1);
+    } finally {
+      gate.resolve();
+      write.mockRestore();
+      await handle.stop();
+    }
+  });
+
   test("a report pays a held debt: no notice follows when the child goes idle", async () => {
     const { top, child, grandchild, runtime } = family();
     setSubagentActive(child, grandchild, true, { title: "lane", startedAt: 2 });

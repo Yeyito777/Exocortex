@@ -1,7 +1,7 @@
 /** Native delegation only. Administration uses the daemon's JSON-lines IPC. */
 import { latestClaudeModel, latestSizeModel } from "./delegation-models";
 import { hasConfiguredCredentials } from "./auth";
-import { chronoSaved, listDeferredChronoSleeps } from "./chrono-service";
+import { chronoSaved, hasPendingDeferredChronoSleep, listDeferredChronoSleeps } from "./chrono-service";
 import { diskSettled } from "./disk-queue";
 import { liveTurnsPath } from "./restart-markers";
 import { refreshRestartRecoverableJobs } from "./streaming";
@@ -509,7 +509,13 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
             const reported = prepareSubagentReport(parentId, convId);
             const entry = await convStore.pushQueuedMessage(convId, `${header}\n\n${text}`, "next-turn", undefined, target.subagentMaxDepth ?? null,
               undefined, undefined, undefined, automation);
-            reported();
+            // The child can finish before this write. Paying a held notice
+            // removes the sweep's last chance to end its entry in Tasks.
+            const dropped = reported();
+            if (dropped.some(record => record.trackAsSubagent)
+              && canFinishSubagentAdmission(parentId, undefined) && !hasPendingDeferredChronoSleep(parentId)) {
+              track(convId, parentId, false);
+            }
             const whom = peer ? "it" : toOwnParent ? "your parent" : "it";
             return result({
               conversation_id: convId, status: "queued", queue_id: entry.id, target_status: targetStatus,
