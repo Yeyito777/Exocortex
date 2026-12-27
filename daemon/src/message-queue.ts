@@ -52,7 +52,7 @@ const arriving = new Map<string, Promise<void>>();
 /** Keep edits out of delivery until their replacement is actually stored. */
 type QueueEdit = { before: QueuedMessage; stored?: Promise<void> } & (
   | { after: QueuedMessage; swap?: true }
-  | { after: null; swap?: false }
+  | { after: null; swap?: false; transferring?: true }
 );
 const editing = new Map<string, QueueEdit>();
 /** A provider took the entry, or the daemon is writing or verifying its prompt. */
@@ -219,8 +219,11 @@ export function storingTakenMessage(id: string): Promise<void> | undefined { ret
 
 export function isSubagentNotificationInFlight(convId: string, notificationId: string): boolean {
   const offers = offersByConversation.get(convId);
-  return (taken.size > 0 || !!offers || editing.size > 0) && messages.some(entry => entry.convId === convId &&
-    entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id) || editing.get(entry.id)?.after === null));
+  return (taken.size > 0 || !!offers || editing.size > 0) && messages.some(entry => {
+    if (entry.convId !== convId || entry.subagentNotificationId !== notificationId) return false;
+    const edit = editing.get(entry.id);
+    return taken.has(entry.id) || !!offers?.has(entry.id) || (edit?.after === null && !edit.transferring);
+  });
 }
 
 /** Moving a notice rebuilds the original prompt, losing edits meant for this chat. */
@@ -606,6 +609,47 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
     notifyObservers();
   }
   return edit.stored;
+}
+
+/** Remove the old copies before any transferred report can reach a new
+ * parent. Otherwise a crash after delivery there can replay the old queue.
+ * The notices still belong to the old parent until the whole plan passes
+ * validation a second time, so even a crash right after this save is safe. */
+export async function transferQueuedNotices<T>(ids: ReadonlySet<string>, validate: () => () => Promise<T>): Promise<T> {
+  const entries = messages.filter(entry => ids.has(entry.id));
+  if (entries.length !== ids.size || entries.some(entry => editing.has(entry.id) || unverified.has(entry.id))) {
+    throw new Error("A queued notice is changing. Retry the move.");
+  }
+  const gate = Promise.withResolvers<void>();
+  for (const before of entries) editing.set(before.id, { before, after: null, transferring: true, stored: gate.promise });
+  const release = () => {
+    for (const entry of entries) editing.delete(entry.id);
+    gate.resolve();
+  };
+  let commit: () => Promise<T>;
+  let posted = false;
+  try {
+    const saving = saveQueue();
+    posted = true;
+    if (saving) {
+      notifyObservers();
+      await saving;
+    }
+    if (entries.some(entry => !messages.includes(entry))) throw new Error("A queued notice was removed. Retry the move.");
+    commit = validate();
+  } catch (error) {
+    release();
+    // Supersede any pending snapshots that included the proposed transfer.
+    if (posted) {
+      changed();
+      await saveQueue();
+    }
+    throw error;
+  }
+  messages = messages.filter(entry => !ids.has(entry.id));
+  release();
+  try { return commit(); }
+  finally { changed(); }
 }
 
 /** A failed pullback gives the client no draft. Keep the original queued for retry. */

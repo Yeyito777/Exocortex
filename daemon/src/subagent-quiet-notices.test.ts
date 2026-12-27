@@ -1115,6 +1115,103 @@ describe("quiet subagent notices", () => {
     }
   });
 
+  test.each(["sync", "async"])("a refused old-parent cleanup cannot replay a delivered report at startup (%s)", async mode => {
+    const { top, child, runtime, server: s } = family();
+    const manager = mkId("manager");
+    create(manager, "openai", "gpt-5.4", manager);
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Original."));
+    await queuedChangesStored();
+    const [entry] = getQueuedMessages(top);
+    const store = await import("./conversations");
+    const onSend = async (...args: unknown[]) => {
+      const options = args[8] as { subagentNotificationId: string };
+      appendMessages(manager, [createStoredUserMessage(String(args[4]), "gpt-5.4", Date.now(), undefined, {
+        subagentNotificationId: options.subagentNotificationId,
+      })]);
+      return acceptTurn(...args);
+    };
+    orchestrateSendMessage.mockImplementation(onSend);
+    let failed: boolean | undefined;
+    const write = spyOn(persistence, "saveQueuedMessages").mockImplementation(() => {
+      if (mode === "sync") throw new Error("transfer refused");
+      return Promise.reject(new Error("transfer refused"));
+    });
+    try {
+      const exo = getExocortexToolRuntime(s as never)!;
+      failed = (await exo.execute({ reparent: { conversations: [child], parent: manager } }, top)).isError;
+      runtime.deliverReady();
+      store.flushAll();
+      await diskSettled(pendingSubagentNotificationsPath());
+    } finally {
+      write.mockRestore();
+      orchestrateSendMessage.mockImplementation(acceptTurn);
+    }
+    reloadPendingSubagentNotifications();
+    loadQueuedMessagesFromDisk();
+    await store.dropDeliveredQueueEntries();
+    await readSubagentProgress();
+    runtime.deliverReady();
+    const queued = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId === entry.subagentNotificationId);
+    expect(queued.length + noticesTo(manager).length).toBe(1);
+    expect(queued.map(item => item.convId)).toEqual([top]);
+    expect(getSummary(child)?.parentConversationId).toBe(top);
+    expect(failed).toBe(true);
+  });
+
+  test.each(["stored", "cancel", "late notice", "second move", "refusal after peer save"])(
+    "queued report transfers recheck every target after the old queue save (%s)", async mode => {
+      const { top, child, grandchild, runtime, server: s } = family();
+      const manager = mkId("manager");
+      create(manager, "openai", "gpt-5.4", manager);
+      for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+      setSubagentPolicy(grandchild, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+      runtime.begin({ convId: top }, grandchild, "sibling", 2, 0);
+      runtime.complete(child, text("First."));
+      runtime.complete(grandchild, text("Second."));
+      await queuedChangesStored();
+      const before = getQueuedMessages(top);
+      const gate = Promise.withResolvers<void>();
+      const save = persistence.saveQueuedMessages;
+      const writes = spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async entries => {
+        await save(entries);
+        await gate.promise;
+        if (mode === "refusal after peer save") throw new Error("refused after a later save");
+      });
+      try {
+        const exo = getExocortexToolRuntime(s as never)!;
+        const request = { reparent: { conversations: [child, grandchild], parent: manager } };
+        const controller = new AbortController();
+        const move = exo.execute(request, top, controller.signal);
+        await until(() => before.every(entry => !!queuedMessageEdit(entry.id)));
+        expect(getQueuedMessages(top, { forDelivery: true })).toEqual([]);
+        expect(getQueuedMessages(manager)).toEqual([]);
+        expect(getSummary(child)?.parentConversationId).toBe(top);
+        if (mode === "cancel") controller.abort();
+        if (mode === "late notice") {
+          runtime.begin({ convId: top }, child, "follow-up", 3, 0);
+          runtime.complete(child, text("More."));
+        }
+        if (mode === "second move") expect((await exo.execute(request, top)).isError).toBe(true);
+        const owner = await pushQueuedMessage(top, "Owner draft.", "next-turn");
+        gate.resolve();
+        const refused = !["stored", "second move"].includes(mode);
+        if (mode === "cancel") await expect(move).rejects.toThrow("Aborted");
+        else expect((await move).isError).toBe(refused);
+        await queuedChangesStored();
+        const target = refused ? top : manager;
+        for (const id of [child, grandchild]) expect(getSummary(id)?.parentConversationId).toBe(target);
+        const reports = persistence.loadQueuedMessages().filter(entry => entry.subagentNotificationId);
+        expect(reports.map(entry => entry.convId)).toEqual(Array(mode === "late notice" ? 3 : 2).fill(target));
+        expect(reports.slice(0, 2).map(entry => entry.text)).toEqual(before.map(entry => entry.text));
+        expect(persistence.loadQueuedMessages().some(entry => entry.id === owner.id)).toBe(true);
+      } finally {
+        gate.resolve();
+        writes.mockRestore();
+      }
+    },
+  );
+
   test("withdrawing a stale queue id leaves a notice requeued for the new parent alone", async () => {
     const { top, child, runtime, handle } = family();
     const manager = mkId("new-parent");

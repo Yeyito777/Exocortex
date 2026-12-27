@@ -13,7 +13,7 @@ import {
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
-import { hasEditedSubagentNotice } from "./message-queue";
+import { hasEditedSubagentNotice, transferQueuedNotices } from "./message-queue";
 import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
@@ -280,6 +280,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     const depthLimit = maxSubagentDepth();
     const newDepth = subagentDepth(newParent) + 1;
     const notices = listPendingSubagentNotifications();
+    const transferFrom = new Map<string, string>();
     const receipts: string[] = [];
     let movedBefore = false;
     const plans: { id: string; from: string; below: string[][] }[] = [];
@@ -301,10 +302,12 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         // An in-flight notice stays with its recipient. Otherwise a
         // queued edit must neither be discarded nor forwarded.
         if (record.parentConvId !== from || record.state !== "ready") continue;
-        if ((record.textFromQueue || hasEditedSubagentNotice(from, record.id, record.text)) && !convStore.isSubagentNotificationInFlight(from, record.id)) {
+        if (convStore.isSubagentNotificationInFlight(from, record.id)) continue;
+        if (record.textFromQueue || hasEditedSubagentNotice(from, record.id, record.text)) {
           if (record.textFromQueue) throw new Error(`Cannot reparent ${id}. The original queued notice cannot be verified. Deliver or withdraw it in ${from} first.`);
           throw new Error(`Cannot reparent ${id}. Deliver or withdraw its edited queued notice in ${from} first.`);
         }
+        if (deps.retargetNotifications) transferFrom.set(record.id, from);
       }
       const below = levelsBelow(id);
       if (toId === id || below.some(level => level.includes(toId))) {
@@ -322,7 +325,11 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     }
 
     const required = [toId, ...plans.flatMap(({ id, below }) => [id, ...below.flat()])];
-    return { toId, plans, newDepth, depthLimit, required, receipts, movedBefore };
+    const transfers = new Set<string>();
+    if (transferFrom.size) for (const entry of convStore.listInternalQueuedMessages()) {
+      if (entry.subagentNotificationId && transferFrom.get(entry.subagentNotificationId) === entry.convId) transfers.add(entry.id);
+    }
+    return { toId, plans, newDepth, depthLimit, required, receipts, movedBefore, transfers };
   };
 
   const reparent = async (callerId: string, ids: string[], newParentId: string, signal?: AbortSignal) => {
@@ -332,6 +339,16 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     // before the first mutation and revalidate after yielding to other turns.
     const releases = plan.required.map(id => convStore.pinConversationCache(id));
     try {
+      const pinned = new Set(plan.required);
+      const revalidate = () => {
+        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        const next = planReparent(callerId, ids, newParentId);
+        if (next.plans.some((item, i) => item.from !== plan.plans[i]!.from) || next.receipts.length
+          || next.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
+          throw new Error("Subagent tree changed while loading. Retry the move.");
+        }
+        return next;
+      };
       const cold = plan.required.filter(convStore.needsAsyncLoad);
       if (cold.length || plan.receipts.length || plan.movedBefore) {
         await Promise.all([...cold.map(id => convStore.getAsync(id)), resolveUncertainNotifications(plan.receipts)]);
@@ -341,17 +358,15 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           try { await pendingSubagentNotificationsStored(); }
           catch { throw new Error("Cannot reparent until notices from the previous move are saved. Retry after storage recovers."); }
         }
-        // The turn may have stopped during the off-thread loads. Once
-        // applyReparent starts the tree and notifications must move together.
-        if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const pinned = new Set(plan.required);
-        const previous = plan.plans;
-        plan = planReparent(callerId, ids, newParentId);
-        if (plan.plans.some((item, i) => item.from !== previous[i]!.from) || plan.receipts.length
-          || plan.required.some(id => !pinned.has(id) || convStore.needsAsyncLoad(id))) {
-          throw new Error("Subagent tree changed while loading. Retry the move.");
-        }
+        plan = revalidate();
       }
+      if (plan.transfers.size) return await transferQueuedNotices(plan.transfers, () => {
+        const next = revalidate();
+        if (next.transfers.size !== plan.transfers.size || [...next.transfers].some(id => !plan.transfers.has(id))) {
+          throw new Error("Queued notices changed while saving. Retry the move.");
+        }
+        return () => applyReparent(callerId, next);
+      });
       return applyReparent(callerId, plan);
     } finally {
       for (const release of releases) release();
