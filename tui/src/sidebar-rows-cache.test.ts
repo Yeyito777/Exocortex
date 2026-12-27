@@ -52,6 +52,21 @@ describe("sidebar display rows cache", () => {
     expect(buildDisplayRows(sidebar)).toBe(rows);
   });
 
+  test("activity jumps share the complete tree without disturbing the visible layout", () => {
+    const sidebar = sidebarWith("tree");
+    const visible = buildDisplayRows(sidebar);
+    const full = buildDisplayRows(sidebar, "all-folders");
+    expect(full.map(row => row.convIdx)).toEqual([undefined, 2, 0, 1]);
+    expect(buildDisplayRows(sidebar)).toBe(visible);
+    sidebar.expandedFolderIds.add("box");
+    editConversation(sidebar, sidebar.conversations[2]!, { streaming: true });
+    expect(buildDisplayRows(sidebar, "all-folders")).toBe(full);
+    editFolder(sidebar, sidebar.folders[0]!, { sortOrder: 10 });
+    expect(buildDisplayRows(sidebar, "all-folders").map(row => row.convIdx)).toEqual([0, 1, undefined, 2]);
+    sidebar.search = { barOpen: false, barMode: "search", barInput: "", query: "c", highlightsVisible: true } as SidebarState["search"];
+    expect(buildDisplayRows(sidebar, "all-folders").map(row => row.convIdx)).toEqual([2]);
+  });
+
   test("a summary update keeps its layout until placement changes", () => {
     const sidebar = sidebarWith("tree");
     const rows = buildDisplayRows(sidebar);

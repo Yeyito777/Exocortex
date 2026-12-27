@@ -1,10 +1,8 @@
 import { conversationActivityState, unreadMessageCount, sidebarConversationActivityContext, type SidebarActivityInputs } from "./activityindicator";
-import { sidebarItemKey as itemKey, sameSidebarItem } from "./items";
+import { sameSidebarItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
 import { focusSidebarItem } from "./selection";
 import type { SidebarState } from "./state";
-import { isTreeFolderView } from "./tree";
-import { getActiveSidebarSearchQuery } from "../sidebarsearch";
 
 export function moveSelection(sidebar: SidebarState, delta: number): void {
   const rows = buildDisplayRows(sidebar);
@@ -32,34 +30,22 @@ function moveToEntry(
   delta: 1 | -1,
   matches: (row: DisplayRow) => boolean,
 ): void {
-  const entries = rows
-    .map((row, rowIndex) => ({ row, rowIndex }))
-    .filter(({ row }) => row.type === "entry" && row.item);
-  const selectedKey = itemKey(sidebar.selectedItem);
-  const selectedRowIndex = entries.find(({ row }) => itemKey(row.item ?? null) === selectedKey)?.rowIndex;
-  const targets = entries.filter(({ row, rowIndex }) => rowIndex !== selectedRowIndex && matches(row));
-  if (targets.length === 0) return;
-  const target = selectedRowIndex === undefined
-    ? (delta > 0 ? targets[0] : targets[targets.length - 1])
-    : delta > 0
-      ? targets.find(({ rowIndex }) => rowIndex > selectedRowIndex) ?? targets[0]
-      : targets.findLast(({ rowIndex }) => rowIndex < selectedRowIndex) ?? targets[targets.length - 1];
-  focusSidebarItem(sidebar, target.row.item ?? null);
+  const anchor = rows.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem));
+  // Only check activity (including inherited mutes) as far as the next match.
+  const count = anchor < 0 ? rows.length : rows.length - 1;
+  let index = anchor < 0 && delta < 0 ? rows.length : anchor;
+  for (let i = 0; i < count; i++) {
+    index = (index + delta + rows.length) % rows.length;
+    const row = rows[index]!;
+    if (row.type !== "entry" || !row.item || !matches(row)) continue;
+    focusSidebarItem(sidebar, row.item, row.convIdx);
+    return;
+  }
 }
 
 /** ] / [ in the sidebar: the next or previous visible folder row. */
 export function moveToFolder(sidebar: SidebarState, delta: 1 | -1): void {
   moveToEntry(sidebar, buildDisplayRows(sidebar), delta, row => row.item?.type === "folder");
-}
-
-/**
- * The tree as it would read with every folder expanded, so a jump can reach
- * rows inside collapsed folders. Other views (navigate, search results) keep
- * their visible rows.
- */
-function fullyExpandedRows(sidebar: SidebarState): readonly DisplayRow[] {
-  if (!isTreeFolderView(sidebar) || getActiveSidebarSearchQuery(sidebar)) return buildDisplayRows(sidebar);
-  return buildDisplayRows({ ...sidebar, expandedFolderIds: new Set(sidebar.folders.map(folder => folder.id)) });
 }
 
 /**
@@ -70,7 +56,7 @@ function fullyExpandedRows(sidebar: SidebarState): readonly DisplayRow[] {
  * rows and muted conversations (drawn without indicators) are skipped.
  */
 export function moveToActiveConversation(sidebar: SidebarState, delta: 1 | -1, inputs: SidebarActivityInputs): void {
-  moveToEntry(sidebar, fullyExpandedRows(sidebar), delta, row => {
+  moveToEntry(sidebar, buildDisplayRows(sidebar, "all-folders"), delta, row => {
     const item = row.item;
     if (item?.type !== "conversation") return false;
     const listed = sidebar.conversations[row.convIdx ?? -1];
@@ -99,10 +85,9 @@ export function finishedUnreadConversationFrom(
   inputs: SidebarActivityInputs,
   chatView = false,
 ): string | null {
-  const entries = buildDisplayRows(sidebar).filter(row => row.type === "entry" && row.item);
+  const entries = buildDisplayRows(sidebar);
   const count = entries.length;
-  const selectedKey = itemKey(sidebar.selectedItem);
-  let anchor = selectedKey === null ? -1 : entries.findIndex(row => itemKey(row.item ?? null) === selectedKey);
+  let anchor = sidebar.selectedItem ? entries.findIndex(row => sameSidebarItem(row.item ?? null, sidebar.selectedItem)) : -1;
   if (anchor === -1 && currentConvId) {
     anchor = entries.findIndex(row => row.item?.type === "conversation" && row.item.id === currentConvId);
   }

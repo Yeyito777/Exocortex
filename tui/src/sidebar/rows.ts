@@ -122,6 +122,9 @@ interface DisplayRowsCache {
   inputs: unknown[] | null;
 }
 const displayRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
+// Shift+H/L follows tree order through collapsed folders. Keep that layout
+// separately so a jump neither displaces the visible rows nor rebuilds both.
+const allFolderRowsCaches = new WeakMap<SidebarRowsState, DisplayRowsCache>();
 
 function expandedIds(sidebar: SidebarRowsState): string[] {
   return isTreeFolderView(sidebar) ? [...(sidebar.expandedFolderIds ?? [])] : [];
@@ -138,12 +141,14 @@ function collectAll(sidebar: SidebarRowsState): unknown[] {
  * Used by rendering, navigation, and mouse hit-testing so the layout is
  * defined in one place. The result is shared between calls: never mutate it.
  */
-export function buildDisplayRows(sidebar: SidebarRowsState): readonly DisplayRow[] {
+export function buildDisplayRows(sidebar: SidebarRowsState, scope: "visible" | "all-folders" = "visible"): readonly DisplayRow[] {
   const activeQuery = getActiveSidebarSearchQuery(sidebar);
   if (activeQuery) return buildUncachedDisplayRows(sidebar, activeQuery);
+  const allFolders = scope === "all-folders" && isTreeFolderView(sidebar) && sidebar.folders.length > 0;
+  const caches = allFolders ? allFolderRowsCaches : displayRowsCaches;
   const version = sidebarLayoutVersion(sidebar);
-  const expanded = expandedIds(sidebar);
-  const cached = displayRowsCaches.get(sidebar);
+  const expanded = allFolders ? [] : expandedIds(sidebar);
+  const cached = caches.get(sidebar);
   if (cached
     && cached.conversations === sidebar.conversations
     && cached.folders === sidebar.folders
@@ -151,16 +156,21 @@ export function buildDisplayRows(sidebar: SidebarRowsState): readonly DisplayRow
     && cached.folderView === sidebar.folderView
     && cached.currentFolderId === layoutFolder(sidebar)
     && sameInputs(cached.expanded, expanded)) {
-    if (cached.inputs) assertNoUnversionedEdit("rows", cached.inputs, collectAll(sidebar));
+    if (cached.inputs) assertNoUnversionedEdit("rows", cached.inputs, collectAll(allFolders ? expandAll(sidebar) : sidebar));
     return cached.rows;
   }
-  const rows = buildUncachedDisplayRows(sidebar, null);
-  displayRowsCaches.set(sidebar, {
+  const layout = allFolders ? expandAll(sidebar) : sidebar;
+  const rows = buildUncachedDisplayRows(layout, null);
+  caches.set(sidebar, {
     conversations: sidebar.conversations, folders: sidebar.folders, version,
     folderView: sidebar.folderView, currentFolderId: layoutFolder(sidebar), expanded, rows,
-    inputs: SIDEBAR_VERSION_CHECK ? collectAll(sidebar) : null,
+    inputs: SIDEBAR_VERSION_CHECK ? collectAll(layout) : null,
   });
   return rows;
+}
+
+function expandAll(sidebar: SidebarRowsState): SidebarRowsState {
+  return { ...sidebar, expandedFolderIds: new Set(sidebar.folders.map(folder => folder.id)) };
 }
 
 function buildUncachedDisplayRows(sidebar: SidebarRowsState, activeQuery: string | null): DisplayRow[] {

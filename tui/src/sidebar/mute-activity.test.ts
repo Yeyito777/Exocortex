@@ -117,6 +117,24 @@ describe("muting hides sidebar activity", () => {
     expect(row(rows, "live-runner")).toMatch(/◆ ◉ │$/);
   });
 
+  test("an activity jump stops checking conversations at the first match in either direction", () => {
+    const sidebar = createSidebarState("tree");
+    let reads = 0;
+    sidebar.conversations = [
+      conversation("top", 1, busy),
+      conversation("middle", 2, busy),
+      conversation("bottom", 3, busy),
+      { ...conversation("later", 4), get streaming() { reads++; return true; } },
+    ];
+    const inputs = { globalIdleConvIds: new Set<string>(), optimisticStreamingConvId: null };
+    focusSidebarItem(sidebar, { type: "conversation", id: "middle" });
+    moveToActiveConversation(sidebar, 1, inputs);
+    expect(sidebar.selectedId).toBe("bottom");
+    moveToActiveConversation(sidebar, -1, inputs);
+    expect(sidebar.selectedId).toBe("middle");
+    expect(reads).toBe(0);
+  });
+
   test("Shift+L skips muted conversations, which no longer show as active", () => {
     const sidebar = scene();
     focusSidebarItem(sidebar, { type: "conversation", id: "🔥 quiet" });
