@@ -224,6 +224,23 @@ describe("rehydrated block render caching", () => {
     update("\uE0F00\uE0F1\n\nliteral");
   });
 
+  test("punctuation moving off the final display leaves earlier formulas settled", () => {
+    const block: Block = { type: "text", text: "" };
+    paint(block);
+    const update = (text: string) => {
+      block.text = text;
+      const live = paint(block);
+      expect(live).toEqual(renderBlockCached({ ...block }, 80, [], [], false));
+      return live;
+    };
+    const first = update("\\[a\\], then \\[b\\],");
+    const more = update(block.text + " then \\[c\\],");
+    expect(first.copy?.[0]?.source).toBe("\\[a\\]");
+    expect(more.copy?.[0]).toBe(first.copy?.[0]);
+    update(block.text.replace("a", "x"));
+    update(block.text.replace("b", "y"));
+  });
+
   test("a streaming fence highlights only changed chunks and settles at its closing newline", () => {
     const block: Block = { type: "text", text: "\n" };
     paint(block, 36);

@@ -153,6 +153,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
 
   let stableEnd = 0;
   let stableRows = 0;
+  let stableDisplays = prefix?.blocks?.length ?? 0;
   let nextLine: string | undefined;
   let sawImageMathFence = false;
   let i = 0;
@@ -213,6 +214,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       pushDisplayMath(placeholder.block);
       i++;
       settle();
+      if (stableEnd === i) stableDisplays = placeholder.index + 1;
       continue;
     }
 
@@ -277,7 +279,10 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
     for (let line = inputLines.length - 1; line >= stableEnd; line--) {
       offset -= inputLines[line].length + (line === stableEnd ? 0 : 1);
     }
-    prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, nextLine, blocks: displayMath?.blocks };
+    // A final display can still lose its trailing punctuation when more
+    // prose arrives. Only compare formulas whose rows will be reused.
+    const blocks = displayMath?.blocks.slice(0, stableDisplays);
+    prefix = { text: input.slice(0, offset), rows: reusedRows + stableRows, nextLine, blocks };
   }
   return {
     lines: result, cont, join, copy, links,
@@ -286,11 +291,11 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   };
 }
 
-function displayMathBlock(line: string, extracted: ExtractedDisplayMath): { block: ExtractedDisplayMath["blocks"][number] } | null {
+function displayMathBlock(line: string, extracted: ExtractedDisplayMath): { index: number; block: ExtractedDisplayMath["blocks"][number] } | null {
   if (!line.includes("\uE0F0")) return null;
   const index = line.trimStart().replace(/^(?:>[ \t]?)*/, "").match(DISPLAY_PLACEHOLDER)?.[1];
   const block = index === undefined ? undefined : extracted.blocks[Number(index)];
-  return block ? { block } : null;
+  return block ? { index: Number(index), block } : null;
 }
 
 interface RawWrapResult {
