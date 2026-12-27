@@ -1,18 +1,26 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBundle, bundlePath } from "./bundle";
 
-const root = mkdtempSync(join(tmpdir(), "tui-bundle-"));
-afterAll(() => rmSync(root, { recursive: true, force: true }));
+let root: string;
 const source = (path: string, text: string) => { mkdirSync(join(root, path, ".."), { recursive: true }); writeFileSync(join(root, path), text); };
-source("bun.lock", "");
-source("shared/src/word.ts", `export const word = "one";`);
-source("tui/src/main.ts", `import { resolve } from "node:path"; import { word } from "../../shared/src/word"; console.log(word, resolve(import.meta.dir, "../.."), new URL("./x.ts", import.meta.url).pathname);`);
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "tui-bundle-"));
+  source("bun.lock", "");
+  source("shared/src/word.ts", `export const word = "one";`);
+  source("tui/src/main.ts", `import { resolve } from "node:path"; import { word } from "../../shared/src/word"; console.log(word, resolve(import.meta.dir, "../.."), new URL("./x.ts", import.meta.url).pathname);`);
+});
+afterEach(() => rmSync(root, { recursive: true, force: true }));
+
 /** As launch.ts does, printing "from source" where it would start from there. */
-const run = (path: string) => Bun.spawnSync([process.execPath, "-e", `import { loadBundle } from ${JSON.stringify(join(import.meta.dir, "bundle.ts"))};
-  if (!await loadBundle(${JSON.stringify(path)})) console.log("from source");`]).stdout.toString().trim();
+function run(path: string): string {
+  const child = Bun.spawnSync([process.execPath, "-e", `import { loadBundle } from ${JSON.stringify(join(import.meta.dir, "bundle.ts"))};
+    if (!await loadBundle(${JSON.stringify(path)})) console.log("from source");`], { timeout: 10_000 });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  return child.stdout.toString().trim();
+}
 
 test("the copy runs, finds the checkout and its files, and stops being used when a source changes", async () => {
   const first = bundlePath(root);
@@ -34,7 +42,7 @@ test("a damaged copy never keeps the TUI from starting", async () => {
   const path = bundlePath(root), jsc = `${path}.jsc`;
   await buildBundle(path, root);
   const [code, compiled] = [readFileSync(path), readFileSync(jsc)];
-  const good = `three ${root} ${root}/tui/src/x.ts`;
+  const good = `one ${root} ${root}/tui/src/x.ts`;
   // Bun notices a damaged compiled part and uses the code.
   const flipped = Buffer.from(compiled);
   flipped[flipped.length >> 1]! ^= 0xff;
