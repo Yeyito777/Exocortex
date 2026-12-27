@@ -247,6 +247,38 @@ describe("scrolling through chat pages", () => {
     renderSilently(state);
     expect(rowOf(state, "Loading...")).toBe(0);
   });
+
+  test("paging towards gg keeps the cursor on its line until the jump, even when interrupted", () => {
+    for (const showTurnWork of [false, true]) {
+      const state = bufferedChat();
+      state.showTurnWork = showTurnWork;
+      state.panelFocus = "chat";
+      state.chatFocus = "history";
+      renderSilently(state);
+      state.historyCursor = { row: state.historyLines.findLastIndex(line => line.includes("older answer 11")), col: 0 };
+      const cursorLine = () => state.historyLines[state.historyCursor.row];
+      const before = cursorLine();
+      expect(before).toContain("older answer 11");
+      state.pendingHistoryNavigation = "history_gg";
+      beginOlderHistoryLoad(state, 100);
+      state.historyLoadingRequestId = "page";
+      renderSilently(state);
+      expect(cursorLine()).toBe(before);
+      handleEvent({
+        type: "conversation_history_loaded", reqId: "page", convId: state.convId!, requestSource: "viewport",
+        entries: [{ type: "user", text: "middle" }],
+        historyStartIndex: 79, historyEndIndex: 80, historyStartUserIndex: 39, historyTotalEntries: 152, hasOlderHistory: true,
+      }, state, daemon);
+      expect(state.pendingHistoryNavigation).toBe("history_gg");
+      const remapped = state.historyLines;
+      beginOlderHistoryLoad(state, 100);
+      renderSilently(state);
+      state.pendingHistoryNavigation = null;
+      renderSilently(state);
+      expect(cursorLine()).toBe(before);
+      expect(state.historyLines === remapped).toBe(true);
+    }
+  });
 });
 
 describe("opening a chat", () => {

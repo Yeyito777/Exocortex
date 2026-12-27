@@ -568,8 +568,11 @@ function firstMovableHistoryRowInViewport(
  */
 export function preserveViewportAcrossHistoryPrepend(state: RenderState, mutate: () => void): void {
   const remapped = preserveViewportAcrossHistoryMutationFromRow(state, mutate, firstMovableHistoryRowInViewport, true);
-  // Scrolled up, the next paint needs this exact full layout. At the bottom it can start with a suffix.
-  if (remapped && state.scrollOffset > 0) rememberHistoryRender(state, remapped.width, remapped.result);
+  // Scrolling or navigating needs this exact full layout, including
+  // between pages of a gg jump that started from the bottom.
+  if (remapped && (state.scrollOffset > 0 || (state.panelFocus === "chat" && state.chatFocus === "history"))) {
+    rememberHistoryRender(state, remapped.width, remapped.result);
+  }
 }
 
 /**

@@ -82,12 +82,12 @@ export const CHAT_HISTORY_LOADING_DELAY_MS = 500;
 
 export function showOlderHistoryProgress(state: RenderState, now = Date.now()): boolean {
   if (!state.historyLoadingOlder) return false;
-  if (state.pendingHistoryNavigation !== null || !chatViewActive(state)) return true;
-  // Inserting an offscreen row looks like new output to scroll pinning.
-  // Wait until the reader reaches the edge, then keep the row until the
-  // page replaces it so scrolling back down doesn't shift the text either.
+  // An offscreen loading row looks like new output to scroll pinning and
+  // moves the history cursor one line per page of a jump. Wait for the
+  // edge, then keep the row until the page replaces it.
   if (state.historyLineAnchors[0]?.segment === "history_loading") return true;
-  if (state.layout.totalLines > state.layout.messageAreaHeight + state.scrollOffset) return false;
+  if (state.layout.messageAreaHeight > 0 && state.layout.totalLines > state.layout.messageAreaHeight + state.scrollOffset) return false;
+  if (state.pendingHistoryNavigation !== null || !chatViewActive(state)) return true;
   return state.scrollOffset > 0 || now - (state.historyLoadingStartedAt ?? now) >= CHAT_HISTORY_LOADING_DELAY_MS;
 }
 
