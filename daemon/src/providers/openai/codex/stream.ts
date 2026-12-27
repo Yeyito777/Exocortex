@@ -226,7 +226,13 @@ function openCommentary(state: CodexStreamState) {
 
 function streamText(state: CodexStreamState, itemId: string, text: string): void {
   if (!text) return;
-  if (state.pendingThinking || (state.textItem !== null && state.textItem !== itemId)) flushPending(state);
+  if (state.pendingThinking || (state.textItem !== null && state.textItem !== itemId)) {
+    // A missing completion can leave the previous item open when this
+    // one's first delta arrives. Its start already tells us the phase.
+    const start = state.textStart;
+    flushPending(state);
+    if (start?.id === itemId) state.textStart = start;
+  }
   if (!state.pendingText) {
     noteTextStart(state, itemId);
     state.callbacks.onBlockStart?.("text");
@@ -672,6 +678,12 @@ export function pushCodexNotification(state: CodexStreamState, method: string, p
  * a finished turn's (a command left running) with its output so far.
  */
 export function closeOpenTools(state: CodexStreamState, reason: "interrupted" | "ended"): void {
+  // A successful turn can omit both the final item's completion and the
+  // summary. Keep its streamed reply and usage out of the last tool round.
+  const start = state.textStart;
+  if (reason === "ended" && start?.phase === "final_answer" && start.id && start.id === state.textItem) {
+    state.answerBoundary ??= start;
+  }
   if (!state.answerBoundary) flushPending(state);
   // A host RPC can finish before its item arrives, or after a steer
   // backgrounded it. If Codex exits without item/completed, close the

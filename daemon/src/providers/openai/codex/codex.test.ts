@@ -725,6 +725,40 @@ describe("Codex turns on the app-server", () => {
     expect(result.accountedUsage).toMatchObject({ requests: 2, inputTokens: 220, outputTokens: 9 });
   });
 
+  test.each(["final", "missing reasoning end", "commentary", "abandoned"])("a turn without a summary ends with one tool still open (%s)", async shape => {
+    const tool = { type: "dynamicToolCall", id: "tool", tool: "probe", arguments: {} };
+    const answer = { type: "agentMessage", id: "answer", phase: shape === "commentary" ? "commentary" : "final_answer" };
+    const frames: Notifications = [
+      ["item/started", { item: tool }],
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 100, outputTokens: 7 } } }],
+    ];
+    if (shape === "missing reasoning end") frames.push(["item/reasoning/summaryTextDelta", { itemId: "r", delta: "Checked." }]);
+    frames.push(
+      ["item/started", { item: answer }],
+      ["item/agentMessage/delta", { itemId: answer.id, delta: "Done." }],
+    );
+    if (shape === "abandoned") frames.push(
+      ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
+      ["item/agentMessage/delta", { itemId: answer.id, delta: "Stale." }],
+    );
+    frames.push(
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 120, outputTokens: 2 } } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed" } }],
+    );
+    useScriptedServer(frames);
+    const rounds: ProviderRound[] = [];
+    const done = await runCodexTurn("conv-end", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    const final = shape === "final" || shape === "missing reasoning end";
+    expect(done.text).toBe(final ? "Done." : "");
+    expect(done.transcriptMessages?.[0].content).toEqual(final ? [{ type: "text", text: "Done." }] : []);
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].blocks.filter(block => block.type === "text")).toEqual(shape === "commentary" ? [{ type: "text", text: "Done." }] : []);
+    expect(rounds[0].blocks.filter(block => block.type === "thinking")).toEqual(shape === "missing reasoning end" ? [{ type: "thinking", text: "Checked.", signature: "" }] : []);
+    expect(rounds[0].outputTokens).toBe(final ? 7 : 9);
+    expect(done.accountedUsage).toMatchObject({ outputTokens: 9, requests: 2 });
+  });
+
   test("a failed turn summary cannot publish an answer", async () => {
     const answer = { type: "agentMessage", id: "answer", phase: "final_answer", text: "Stale." };
     useScriptedServer([
