@@ -144,6 +144,9 @@ function likelyProse(content: string): boolean {
 class Scanner {
   private readonly blankLines: number[] = [];
   private readonly fences: Array<[number, number]>;
+  private blankIndex = 0;
+  private fenceIndex = 0;
+  private environmentEnds?: Map<number, number | null>;
   private readonly searches = new Map<string, { from: number; found: number }>();
 
   constructor(private readonly text: string) {
@@ -153,24 +156,29 @@ class Scanner {
 
   /** End of the paragraph containing `index` (the next blank line or fence). */
   paragraphEnd(index: number): number {
-    let end = this.text.length;
-    for (const blank of this.blankLines) {
-      if (blank >= index) {
-        end = blank;
-        break;
-      }
-    }
-    return Math.min(end, this.nextFenceStart(index));
+    // scanMath queries only its current cursor, always moving forward.
+    while (this.blankIndex < this.blankLines.length && this.blankLines[this.blankIndex] < index) this.blankIndex++;
+    return Math.min(this.blankLines[this.blankIndex] ?? this.text.length, this.nextFenceStart(index));
+  }
+
+  /** The first fence which hasn't ended at the scan cursor. */
+  private currentFence(index: number): [number, number] | undefined {
+    while (this.fenceIndex < this.fences.length && this.fences[this.fenceIndex][1] <= index) this.fenceIndex++;
+    return this.fences[this.fenceIndex];
   }
 
   nextFenceStart(index: number): number {
-    for (const [start] of this.fences) if (start >= index) return start;
-    return this.text.length;
+    const fence = this.currentFence(index);
+    return fence && fence[0] >= index ? fence[0] : this.fences[this.fenceIndex + 1]?.[0] ?? this.text.length;
   }
 
   fenceAt(index: number): [number, number] | null {
-    for (const range of this.fences) if (index >= range[0] && index < range[1]) return range;
-    return null;
+    const fence = this.currentFence(index);
+    return fence && fence[0] <= index ? fence : null;
+  }
+
+  environmentEnd(index: number): number | null {
+    return readBareEnvironment(this.text, index, this.nextFenceStart(index), this.environmentEnds ??= new Map());
   }
 
   /** Next unescaped `token` at or after `from`, cached so repeated misses stay linear. */
@@ -264,7 +272,7 @@ function scanMath(text: string): MathScan {
         continue;
       }
       if (text.startsWith("\\begin{", i)) {
-        const environment = readBareEnvironment(text, i, scanner.nextFenceStart(i));
+        const environment = scanner.environmentEnd(i);
         if (environment) {
           push(i, i, environment, environment, "env", true);
           i = environment;
@@ -326,18 +334,29 @@ function scanMath(text: string): MathScan {
 }
 
 /** End offset of a bare `\begin{env}…\end{env}` math environment, or null. */
-function readBareEnvironment(text: string, start: number, limit: number): number | null {
+function readBareEnvironment(text: string, start: number, limit: number, ends: Map<number, number | null>): number | null {
   const opening = /^\\begin\{([A-Za-z]+\*?)\}/.exec(text.slice(start, start + 40));
   if (!opening || !BARE_MATH_ENVIRONMENTS.test(opening[1])) return null;
+  const cached = ends.get(start);
+  if (cached !== undefined) return cached;
   const boundaries = /\\(begin|end)\{([^}\n]+)\}/g;
   boundaries.lastIndex = start + opening[0].length;
-  let depth = 1;
+  // If the outer environment is incomplete, the scan visits its nested
+  // openers next. Save their matches and misses while looking for ours.
+  const stack = [{ start, name: opening[1] }];
   for (let match; (match = boundaries.exec(text));) {
-    if (match.index >= limit) return null;
+    if (match.index >= limit) break;
     if (isEscaped(text, match.index)) continue;
-    depth += match[1] === "begin" ? 1 : -1;
-    if (depth === 0) return match[2] === opening[1] ? boundaries.lastIndex : null;
+    if (match[1] === "begin") {
+      stack.push({ start: match.index, name: match[2] });
+    } else {
+      const open = stack.pop()!;
+      const end = match[2] === open.name ? boundaries.lastIndex : null;
+      if (!stack.length) return end;
+      ends.set(open.start, end);
+    }
   }
+  for (const open of stack) ends.set(open.start, null);
   return null;
 }
 

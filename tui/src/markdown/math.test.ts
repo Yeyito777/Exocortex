@@ -308,6 +308,24 @@ c &= d
     expect(findMathFragments("echo $$ is a pid.\n\nLater $$ again.")).toEqual([]);
   });
 
+  test("later paragraphs and fenced examples still bound inline and display math", () => {
+    const sample = [
+      "\\(x", "", "y\\) and \\(z\\)",
+      "\\[q", "  ```tex", "$$ x $$", "  ```", "s\\]",
+      "", "`$y$` $a$ and \\[b\\]", "",
+    ].join("\n");
+    const parts = findMathFragments(sample.repeat(200));
+    expect(parts.map(part => part.tex)).toEqual(Array(200).fill(["z", "a", "b"]).flat());
+  });
+
+  test("an unfinished math environment can still contain a complete expression", () => {
+    const opening = "\\begin{aligned}";
+    const complete = "\\begin{cases}a\\\\b\\end{cases}";
+    const broken = "\\begin{align}ignored\\end{array}";
+    const text = opening.repeat(300) + complete + broken + "\n```\n\\end{aligned}\n```\n" + complete;
+    expect(findMathFragments(text).map(part => part.tex)).toEqual([complete, complete]);
+  });
+
   test("stays linear on pathological unclosed delimiters", () => {
     const text = "\\(".repeat(50_000) + "$".repeat(50_000) + "\\[".repeat(50_000);
     const started = performance.now();
