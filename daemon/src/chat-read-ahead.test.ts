@@ -91,6 +91,7 @@ test("pages that hold something else by now do no harm", () => {
     rows.ask(1, ["chat", 0], ["chat", 2 ** 50]);
     for (let page = 0; page < 16; page++) bytes[page * SIZE] = random() % 2 ? 0x05 : 0x0d;
     rows.askFoldedParts(1, [0, 1, ...WIDE]);
+    rows.askRowidTable(1);
   }
 });
 

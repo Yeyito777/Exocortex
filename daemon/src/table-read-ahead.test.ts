@@ -29,6 +29,25 @@ test("asks for every page of the table and none of the others", () => {
   }
 });
 
+test("asks for overflow pages of long policies in both small and multi-level tables", () => {
+  const dir = mkdtempSync(join(tmpdir(), "exo-read-ahead-")), path = join(dir, "store.sqlite3");
+  try {
+    using db = new Database(path);
+    db.run("PRAGMA page_size=1024");
+    db.run("CREATE TABLE list (id TEXT PRIMARY KEY, body TEXT)");
+    const pages = db.query<{ n: number }, []>("SELECT count(*) AS n FROM dbstat WHERE name='list'");
+    const insert = db.prepare("INSERT INTO list VALUES (?, ?)");
+    for (const count of [1, 600]) {
+      db.transaction(() => {
+        for (let i = 0; i < count; i++) insert.run(`id-${count}-${i}`, "x".repeat(8000 + i));
+      })();
+      expect(readTableAhead(path, "list", "body")).toBe(pages.get()!.n - 1);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("reads long values from the opposite end to the startup table scan", () => {
   const dir = mkdtempSync(join(tmpdir(), "exo-read-ahead-")), path = join(dir, "store.sqlite3");
   const queries = spyOn(Database.prototype, "query");

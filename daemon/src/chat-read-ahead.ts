@@ -91,7 +91,7 @@ export class RowPages {
             const length = this.varint(), rowid = this.varint();
             while (start < to && ids[start]! < rowid) start++;
             if (start < to && ids[start] === rowid) {
-              this.askFoldedOverflow(length);
+              this.askTableOverflow(length, true);
               start++;
             }
           } else if (cell + 4 <= this.size) {
@@ -108,25 +108,68 @@ export class RowPages {
     }
   }
 
-  private askFoldedOverflow(length: number): void {
+  /** Ask for the entire startup table, including overflow of long policy rows. */
+  askRowidTable(root: number): number {
+    const { page } = this;
+    let level = [root], asked = 0;
+    // There is no selection of rowids to bound this walk. A stale branch
+    // must not send us round a cycle or multiply the same page.
+    const seen = new Set(level);
+    for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
+      const below: number[] = [];
+      const child = (at: number) => {
+        if (at + 4 > this.size) return;
+        const number = page.readUInt32BE(at);
+        if (!number || seen.has(number)) return;
+        seen.add(number);
+        this.file.ask(number, 1);
+        below.push(number);
+      };
+      for (const number of level) {
+        if (!this.file.read(number, page)) continue;
+        const cells = page.readUInt16BE(3);
+        if (page[0] === INTERIOR_TABLE_PAGE && 12 + cells * 2 <= this.size) {
+          for (let i = 0; i < cells; i++) child(page.readUInt16BE(12 + 2 * i));
+          child(8);
+        } else if (page[0] === LEAF_TABLE_PAGE && 8 + cells * 2 <= this.size) {
+          for (let i = 0; i < cells; i++) {
+            this.at = page.readUInt16BE(8 + 2 * i);
+            const length = this.varint();
+            this.varint(); // rowid
+            asked += this.askTableOverflow(length, false);
+          }
+        }
+      }
+      asked += below.length;
+      level = below;
+    }
+    return asked;
+  }
+
+  private askTableOverflow(length: number, folded: boolean): number {
     // Table leaves keep up to usable - 35 bytes, more than index pages.
     const most = this.usable - 35;
-    if (length <= most) return;
+    if (length <= most) return 0;
     const kept = this.least + (length - this.least) % (this.usable - 4);
     const local = kept <= most ? kept : this.least;
     const pointer = this.at + local;
-    if (pointer + 4 > this.size) return;
-    // The last column is full_json. Leave its bytes out: only the
-    // prefix through fold_json is needed. The record header supplies
-    // each column's serial type (text: 13 + twice its byte length).
-    const headerEnd = this.at + this.varint();
-    if (headerEnd > pointer) return;
-    let last = 0;
-    while (this.at < headerEnd) last = this.varint();
-    const full = (last - 13) / 2;
-    if (!Number.isInteger(full) || full < 0 || this.at !== headerEnd) return;
-    const count = Math.ceil((length - full - local) / (this.usable - 4));
-    if (count > 0) this.file.ask(this.page.readUInt32BE(pointer), Math.min(count, MAX_RUN));
+    if (pointer + 4 > this.size) return 0;
+    if (folded) {
+      // The last column is full_json. Leave its bytes out: only the
+      // prefix through fold_json is needed. The record header supplies
+      // each column's serial type (text: 13 + twice its byte length).
+      const headerEnd = this.at + this.varint();
+      if (headerEnd > pointer) return 0;
+      let last = 0;
+      while (this.at < headerEnd) last = this.varint();
+      const full = (last - 13) / 2;
+      if (!Number.isInteger(full) || full < 0 || this.at !== headerEnd) return 0;
+      length -= full;
+    }
+    const count = Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)));
+    if (count <= 0) return 0;
+    this.file.ask(this.page.readUInt32BE(pointer), count);
+    return count;
   }
 
   private visit(id: Buffer, from: Key, to: Key, below: number[], runs: Array<[number, number]>): void {
@@ -203,7 +246,7 @@ let advise: ((file: number, offset: number, length: number, advice: number) => u
  */
 const files = new Map<string, number>();
 
-function filePages(path: string, size: number): FilePages {
+export function filePages(path: string, size: number): FilePages {
   advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
   let file = files.get(path);
   if (file === undefined) files.set(path, file = openSync(path, "r"));
