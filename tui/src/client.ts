@@ -151,7 +151,8 @@ export class DaemonClient {
   private socket: ClientTransport | null = null;
   // Negotiate per transport. A send first written to an older daemon must
   // still match its timestamp-only record if replayed after an upgrade.
-  private readonly directSendPeers = new WeakSet<ClientTransport>();
+  /** Only IDs created on this connection can take its epoch. Retries keep the original command. */
+  private readonly directSendPeers = new WeakMap<ClientTransport, string | undefined>();
   private activeSshConnection: ActiveSshConnection | null = null;
   private buffer = "";
   /** Socket and SSH reads split UTF-8 characters at arbitrary byte offsets. */
@@ -805,7 +806,8 @@ export class DaemonClient {
 
   sendMessage(convId: string, text: string, startedAt: number, images?: ImageAttachment[], replyTo?: string): string | undefined {
     const directSendId = this.socket && this.directSendPeers.has(this.socket) ? crypto.randomUUID() : undefined;
-    this.send({ type: "send_message", ...(directSendId ? { directSendId } : {}), reqId: turnRequestId(startedAt, ++this.nextReqId, directSendId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
+    const deliveryEpoch = this.socket && directSendId && this.directSendPeers.get(this.socket);
+    this.send({ type: "send_message", ...(directSendId ? { directSendId } : {}), ...(deliveryEpoch ? { deliveryEpoch } : {}), reqId: turnRequestId(startedAt, ++this.nextReqId, directSendId), convId, text, startedAt, images: images?.length ? images : undefined, ...(replyTo ? { replyTo } : {}), acceptAck: true });
     return directSendId;
   }
 
@@ -1302,8 +1304,10 @@ export class DaemonClient {
       replyTo?: string;
     } = {},
   ): void {
+    const deliveryEpoch = this.socket && options.queueId && options.createdAt === undefined && this.directSendPeers.get(this.socket);
     this.send({
       type: "queue_message",
+      ...(deliveryEpoch ? { deliveryEpoch } : {}),
       // Stable across replays: a rejection settles exactly this optimistic entry.
       ...(options.queueId ? { reqId: queueRequestId(options.queueId) } : {}),
       convId, text, timing, ...(images?.length ? { images } : {}), createdAt: Date.now(), ...options,
@@ -1938,7 +1942,7 @@ export class DaemonClient {
           this.handleClientExec(parsed);
           continue;
         }
-        if (parsed.type === "pong" && parsed.directSendIds && this.socket) this.directSendPeers.add(this.socket);
+        if (parsed.type === "pong" && parsed.directSendIds && this.socket) this.directSendPeers.set(this.socket, parsed.deliveryEpoch);
         if (parsed.type === "pong" && parsed.reqId?.startsWith("update_")) {
           const status = parsed.updateStatus;
           this.updateRequests.get(parsed.reqId)?.(

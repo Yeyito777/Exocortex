@@ -104,7 +104,7 @@ import {
   type PendingSubagentNotification,
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
-import { directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
+import { deliveryEpoch, directSendStored, noteDirectSendStored, runDirectSendOnce } from "./direct-send";
 import { acceptStreamStop, cancelDeferredTaskReplays, prepareCatchableShutdownForReplay } from "./restart-recovery";
 import { PREPARE_RESTART_MAX_SETTLE_MS, writeActiveGoalRestartMarker } from "./restart-markers";
 import { buildBackgroundTaskNotificationText } from "./background-task-notifications";
@@ -2369,14 +2369,16 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   /** How to read whether this command's prompt is stored already; null when that needs no reading or doesn't matter. */
   const storedLookup = (cmd: Command, queueId: string): (() => Promise<boolean>) | null => {
     if (cmd.type === "queue_message") {
-      return queueId !== "" && !convStore.getQueuedMessageById(queueId) && convStore.queuedMessageDelivered(queueId, cmd.createdAt) === undefined
-        ? () => convStore.queueEntryDelivered(cmd.convId, queueId, cmd.createdAt) : null;
+      return queueId !== "" && cmd.deliveryEpoch !== deliveryEpoch
+          && !convStore.getQueuedMessageById(queueId) && !convStore.queuedMessageDelivered(queueId)
+        ? () => convStore.queueEntryDelivered(cmd.convId, queueId) : null;
     }
     if (cmd.type === "send_message") {
       const { convId, startedAt } = cmd;
       const directSendId = directId(cmd);
+      if (directSendId && cmd.deliveryEpoch === deliveryEpoch) return null;
       return (cmd.acceptAck === true || (cmd.awaitResult === true && isAppConversation(convId)))
-          && Number.isFinite(startedAt) && directSendStored(convId, startedAt, directSendId) === undefined
+          && Number.isFinite(startedAt) && !directSendStored(convId, startedAt, directSendId)
         ? () => convStore.askOffThread("hasMessageMetadata", convId, directSendId ? { startedAt, directSendId } : { startedAt }, { since: startedAt }) : null;
     }
     return null;
@@ -2555,7 +2557,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "pong", reqId: cmd.reqId, updateStatus: await getDaemonUpdateStatus() });
           break;
         }
-        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true, sidebarUndoAck: true });
+        server.sendTo(client, { type: "pong", reqId: cmd.reqId, directSendIds: true, deliveryEpoch, sidebarUndoAck: true });
         // A client that opens its chat ahead of this shows it first, and has it before the megabytes below.
         await Promise.all(pagesUnderWay.get(client) ?? []);
         // Read before taking the sidebar snapshot so no changes can interleave
@@ -3583,7 +3585,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         if (typeof cmd.startedAt !== "number" || !Number.isFinite(cmd.startedAt)) cmd.startedAt = Date.now();
         // An app client resending a prompt after a reconnect (same startedAt): wait for that turn, never run it twice.
         if (cmd.awaitResult === true && isAppConversation(cmd.convId)
-            && (directSendStored(cmd.convId, cmd.startedAt) ?? storedBefore)
+            && (directSendStored(cmd.convId, cmd.startedAt) || storedBefore)
             && !appTurnSentByAnother(cmd.convId, cmd.startedAt, client)) {
           const turnId = String(cmd.startedAt);
           const last = getAppRecord(cmd.convId)?.lastTurnResult;
@@ -3726,7 +3728,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         };
         const outcome = cmd.acceptAck === true && !awaited
           ? runDirectSendOnce(server, client, { reqId: cmd.reqId, convId: cmd.convId, startedAt, directSendId },
-              directSendStored(cmd.convId, startedAt, directSendId) ?? storedBefore, run)
+              directSendStored(cmd.convId, startedAt, directSendId) || storedBefore, run)
           : run();
         try {
           const settled = await outcome;
@@ -4253,7 +4255,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [queueId] });
           break;
         }
-        if (queueId && (convStore.queuedMessageDelivered(queueId, cmd.createdAt) ?? storedBefore)) {
+        if (queueId && (convStore.queuedMessageDelivered(queueId) || storedBefore)) {
           // The daemon may have accepted and removed this entry before the
           // caller observed its acknowledgement. Durable history deduplicates
           // that replay as well as queue-file crash recovery.

@@ -250,6 +250,8 @@ export interface SendMessageCommand {
   acceptAck?: boolean;
   /** With acceptAck, repeated sends keep this id. Only after a pong advertising directSendIds. */
   directSendId?: string;
+  /** Pong's epoch when a new directSendId was made. Keep unchanged on reconnect. */
+  deliveryEpoch?: string;
 }
 
 export interface ReplayConversationCommand {
@@ -1198,7 +1200,9 @@ export interface QueueMessageCommand {
   reqId?: string;
   /** Stable optimistic id. The daemon generates one when omitted by non-UI callers. */
   queueId?: string;
-  /** When the entry was first made, also when it is sent again: only messages from then on are searched for it. */
+  /** Pong's epoch when a new queueId was made. Keep unchanged on reconnect. */
+  deliveryEpoch?: string;
+  /** When the entry was first made, including on a retry. */
   createdAt?: number;
   convId: string;
   text: string;
@@ -1940,6 +1944,8 @@ export interface PongEvent {
   type: "pong";
   /** Supports distinguishing direct sends from clients with equal clocks. */
   directSendIds?: true;
+  /** Identifies IDs minted during this daemon process, independent of client clocks. */
+  deliveryEpoch?: string;
   /** Successful undo_delete and redo_delete requests receive an ack after their sidebar patch. */
   sidebarUndoAck?: true;
   reqId?: string;

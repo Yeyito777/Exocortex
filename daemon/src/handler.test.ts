@@ -114,7 +114,7 @@ test("status-only ping returns the host's runtime status without sidebar/usage b
   expect(server.broadcast).not.toHaveBeenCalled();
   sent.length = 0;
   await handle({} as never, { type: "ping", reqId: "bootstrap" });
-  expect(sent.find(event => event.type === "pong")).toMatchObject({ reqId: "bootstrap", sidebarUndoAck: true });
+  expect(sent.find(event => event.type === "pong")).toMatchObject({ reqId: "bootstrap", sidebarUndoAck: true, deliveryEpoch: expect.any(String) });
   expect(sent.find(event => event.type === "tools_available")?.macroEnvironment)
     .toEqual(localMacroEnvironment());
   expect(sent.find(event => event.type === "tools_available")?.conversationDefaults)

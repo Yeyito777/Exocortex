@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { BackgroundTaskRecovery } from "./background-task-recovery";
 import { backgroundTaskRecordPath, writeBackgroundTaskRecord } from "./background-task-state";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule, startChronoService } from "./chrono-service";
+import { deliveryEpoch } from "./direct-send";
 import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { createHandler, setQueuePumpDelayForTest } from "./handler";
 import * as convStore from "./conversations";
@@ -332,6 +333,36 @@ test.each(["direct", "queue", "report", "started", "finished", "same clock"])(
     for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
   },
 );
+
+test.each(["queue", "send"])("a fresh %s skips cold receipt reads only for its original daemon", async kind => {
+  const id = cold(prompt("old one", LONG_AGO - 1));
+  const prior = crypto.randomUUID();
+  const make = (epoch?: string) => {
+    const key = crypto.randomUUID();
+    return kind === "queue"
+      ? { type: "queue_message", reqId: key, queueId: key, convId: id, text: "new", timing: "message-end", deliveryEpoch: epoch } as const
+      : { type: "send_message", reqId: key, acceptAck: true, directSendId: key,
+        convId: id, text: "new", startedAt: LONG_AGO, deliveryEpoch: epoch } as const;
+  };
+  let reads = 0;
+  const onRead = () => { reads++; whileRead.set(id, onRead); };
+  whileRead.set(id, onRead);
+  convStore.beginStreamHandoff(id);
+  try {
+    const first = make(deliveryEpoch);
+    await handle(client, first);
+    expect(events.find(e => e.reqId === first.reqId)?.type).toBe(kind === "queue" ? "ack" : "error");
+    expect(reads).toBe(0);
+    await handle(client, make(prior));
+    expect(reads).toBe(1);
+    await handle(client, make());
+    expect(reads).toBe(2);
+  } finally {
+    whileRead.delete(id);
+    convStore.clearQueuedMessages(id);
+    convStore.clearStreamHandoff(id);
+  }
+});
 
 test("a replay after restart matches its direct send, never another client at the same time", async () => {
   const message = createStoredUserMessage("one", "gpt-6.1-sol", LONG_AGO, undefined, { directSendId: "first" });

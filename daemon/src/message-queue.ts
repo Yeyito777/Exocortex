@@ -65,7 +65,7 @@ const offersByConversation = new Map<string, QueuedInputOffers>();
 // as it cannot deliver a stored prompt again. Keep only the stable client ID.
 const settledIds = new Set<string>();
 const startedAt = Date.now();
-/** Clients stamp entries with their own clock. */
+/** Used for daemon-owned wakes only. Client clocks cannot exclude a previous delivery. */
 const CLOCK_MARGIN_MS = 10 * 60_000, AHEAD_MS = 60_000;
 let persistenceFailureForTest: Error | null = null;
 
@@ -537,8 +537,8 @@ export function removeDeliveredMessages(ids: readonly string[], promptStored = t
   return removed;
 }
 
-/** Something made at this time, by a client's clock too, is no earlier daemon's. False for a missing or wrong time. */
-export function madeSinceStart(at: number | undefined): boolean {
+/** An internal event with this timestamp is no earlier daemon's. False for a missing or wrong time. */
+function madeSinceStart(at: number | undefined): boolean {
   return typeof at === "number" && at > startedAt + CLOCK_MARGIN_MS && at < Date.now() + AHEAD_MS;
 }
 
@@ -547,7 +547,7 @@ export function madeSinceStart(at: number | undefined): boolean {
  * daemon's strict pullback or unwind. Undefined when the conversation needs checking
  * for delivery before startup. Only delivered prompts leave history there.
  */
-export function queuedMessageDelivered(id: string, createdAt: number | undefined): boolean | undefined {
+export function queuedMessageDelivered(id: string, createdAt?: number): boolean | undefined {
   if (settledIds.has(id)) return true;
   return madeSinceStart(createdAt) ? false : undefined;
 }

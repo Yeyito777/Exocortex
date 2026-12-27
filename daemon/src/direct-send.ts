@@ -11,10 +11,12 @@
  * An admitted send is acked once its user message is committed.
  */
 
-import * as convStore from "./conversations";
 import { getDaemonShutdownMode } from "./daemon-lifecycle";
 import type { AssistantTurnOutcome } from "./orchestrator";
 import type { ConnectedClient, DaemonServer } from "./server";
+
+/** A fresh ID created after this daemon's pong cannot be in an earlier daemon's transcript. */
+export const deliveryEpoch = crypto.randomUUID();
 
 interface DirectSend {
   reqId?: string;
@@ -41,10 +43,9 @@ export function noteDirectSendStored(convId: string, startedAt: number, directSe
   stored.add(admissionKey({ convId, startedAt, directSendId }));
 }
 
-/** Whether this send's prompt is in the transcript. Undefined: an earlier daemon may have stored it, only the transcript knows. */
-export function directSendStored(convId: string, startedAt: number, directSendId?: string): boolean | undefined {
-  if (stored.has(admissionKey({ convId, startedAt, directSendId }))) return true;
-  return convStore.madeSinceStart(startedAt) ? false : undefined;
+/** A receipt issued by this process. Clients can have arbitrary clocks. */
+export function directSendStored(convId: string, startedAt: number, directSendId?: string): boolean {
+  return stored.has(admissionKey({ convId, startedAt, directSendId }));
 }
 
 function ack(server: DaemonServer, client: ConnectedClient, send: DirectSend): void {

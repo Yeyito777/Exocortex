@@ -72,7 +72,7 @@ export {
   countQueuedMessages, getQueuedMessages, getQueuedMessageById, listQueuedMessages, listInternalQueuedMessages, hasQueuedUserSteer, hasQueuedNextTurn, waitsForTurnEnd,
   holdQueuedPosition, holdQueuedInputs, storeTakenMessages, storingTakenMessage, pushQueuedMessage, pushGlobalIdleQueuedMessage, queuedMessageSettled, queuedMessageEdit, queuedChangesStored, steerGlobalIdleQueuedMessage, drainQueuedMessages,
   clearQueuedMessages, clearAllQueuedMessages, removeQueuedMessage, removeQueuedMessageById, pullBackQueuedMessage,
-  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, madeSinceStart, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
+  removeQueuedMessagesById, removeDeliveredMessages, queuedMessageDelivered, updateQueuedMessage, moveQueuedMessage, tryChangeQueuedInput,
   persistQueuedMessagesSnapshot,
   suspendQueuedMessageDelivery, resumeQueuedMessageDelivery, isQueuedMessageDeliverySuspended,
   loadQueuedMessagesFromDisk, setQueuedMessagesChangedListener, observeQueuedMessages, setMessageQueuePersistenceFailureForTest,
@@ -1105,7 +1105,7 @@ export async function findStoredImage(id: string, imageId: string): Promise<stri
   return askStoreOffThread("findImage", [id, imageId]);
 }
 /** Whether a queue entry's prompt is in its chat, by this daemon or an earlier one. The caller waited: look again at what it relies on. */
-export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt: number | undefined): Promise<boolean> {
+export async function queueEntryDelivered(convId: string, queueEntryId: string, createdAt?: number): Promise<boolean> {
   const known = messageQueue.queuedMessageDelivered(queueEntryId, createdAt);
   return known ?? (await askOffThread("hasMessageMetadata", convId, { queueEntryId }, Number.isFinite(createdAt) ? { since: createdAt } : {})
     || messageQueue.queuedMessageDelivered(queueEntryId, createdAt) === true);
@@ -1119,7 +1119,7 @@ export async function dropDeliveredQueueEntries(): Promise<number> {
   const chats = new Set(entries.map(entry => entry.convId));
   for (const id of chats) messageQueue.suspendQueuedMessageDelivery(id);
   try {
-    const checks = await Promise.allSettled(entries.map(entry => queueEntryDelivered(entry.convId, entry.id, entry.createdAt)));
+    const checks = await Promise.allSettled(entries.map(entry => queueEntryDelivered(entry.convId, entry.id)));
     return messageQueue.finishReceiptChecks(entries, checks);
   } finally {
     for (const id of chats) messageQueue.resumeQueuedMessageDelivery(id);

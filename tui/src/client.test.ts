@@ -818,6 +818,32 @@ describe("DaemonClient commands", () => {
     });
   });
 
+  test("fresh send and queue IDs retain their first delivery epoch through a daemon restart", () => {
+    const client = new DaemonClient(() => {});
+    const wire = client as any;
+    const writes: any[] = [];
+    const connect = (epoch?: string) => {
+      wire.socket = { write: (line: string) => writes.push(JSON.parse(line)) };
+      wire._connected = true;
+      wire.onData(JSON.stringify({ type: "pong", directSendIds: true, deliveryEpoch: epoch }) + "\n");
+    };
+    const send = (key: string) => {
+      client.sendMessage("c", "direct", 42);
+      client.queueMessage("c", "later", "message-end", undefined, { queueId: key });
+    };
+    connect("first");
+    send("q1");
+    expect(writes.map(w => w.deliveryEpoch)).toEqual(["first", "first"]);
+    connect("next");
+    wire.flushPendingCommands();
+    expect(writes.slice(2)).toEqual(writes.slice(0, 2));
+    send("q2");
+    expect(writes.slice(-2).map(w => w.deliveryEpoch)).toEqual(["next", "next"]);
+    connect();
+    send("q3");
+    for (const command of writes.slice(-2)) expect(command).not.toHaveProperty("deliveryEpoch");
+  });
+
   test("a competing stream cannot settle a send with a negotiated identity", () => {
     const client = new DaemonClient(() => {});
     const internal = client as any;
