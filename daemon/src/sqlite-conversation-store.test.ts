@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CONTEXT_COMPACTION_FINISHED_KIND, LEGACY_CALL_STATUS_KIND, createConversation, historyPrefixHash, summarizeConversation, type MessageMetadata, type StoredMessage } from "./messages";
@@ -91,6 +91,27 @@ test.skipIf(process.platform !== "linux")("cold receipt hints follow the exact p
     ask.mockRestore();
     clock.mockRestore();
     store.close();
+  }
+});
+
+test.skipIf(process.platform !== "linux")("stored results remain readable if the hint file disappears", () => {
+  const path = pathFor("moved-reader").path;
+  const writer = openEmptyTestStore({ path });
+  const chat = createConversation("moved", "openai", "gpt-5.6-sol", 0);
+  chat.messages.push({ role: "user", metadata: null, content: Array.from({ length: 16 }, (_, i) =>
+    ({ type: "tool_result" as const, tool_use_id: String(i), content: `body ${i}` })) });
+  writer.save(chat);
+  writer.close();
+  const reader = new SqliteConversationStore({ path, readonly: true, readAhead: true });
+  try {
+    // The SQLite connection still has its file. A speculative open by path does not.
+    renameSync(path, path + ".old");
+    expect(reader.loadToolOutputs(chat.id)?.map(row => row.output)).toEqual(
+      Array.from({ length: 16 }, (_, i) => `body ${i}`));
+    expect([...reader.readAllToolOutputs(chat.id)]).toEqual([true, ...collectToolOutputs(chat.messages)]);
+  } finally {
+    renameSync(path + ".old", path);
+    reader.close();
   }
 });
 

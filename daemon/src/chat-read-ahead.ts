@@ -376,10 +376,20 @@ function readerFile(path: string, slot: Int32Array): number {
 }
 
 export function filePages(path: string, size: number, slot = readAheadSlot(path)): FilePages {
-  advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
-  const file = readerFile(path, slot);
+  let file: number;
+  try {
+    advise ??= dlopen("libc.so.6", { posix_fadvise: { args: ["i32", "i64", "i64", "i32"], returns: "i32" } }).symbols.posix_fadvise;
+    file = readerFile(path, slot);
+  } catch {
+    // The SQLite connection can still read its snapshot after a rename,
+    // or on a system without glibc. Only the extra hints are unavailable.
+    return { read: () => false, ask: () => {} };
+  }
   return {
-    read: (page, into) => page > 0 && readSync(file, into, 0, size, (page - 1) * size) === size,
+    read(page, into) {
+      try { return page > 0 && readSync(file, into, 0, size, (page - 1) * size) === size; }
+      catch { return false; } // SQLite decides whether it needs this page.
+    },
     ask: (page, count) => {
       const end = (page - 1 + count) * size;
       for (let at = (page - 1) * size; at < end; at += ASK_BYTES) advise!(file, at, Math.min(ASK_BYTES, end - at), POSIX_FADV_WILLNEED);
