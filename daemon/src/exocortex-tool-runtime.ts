@@ -5,7 +5,7 @@ import { listDeferredChronoSleeps } from "./chrono-service";
 import { cancelSuspendedTurn } from "./suspended-turns";
 import {
   acknowledgeSubagentNotification, cancelRunningSubagentNotifications, listPendingSubagentNotifications, markSubagentNotificationsAsked,
-  markSubagentNotificationsReported, runningSubagentNotification,
+  canFinishSubagentAdmission, markSubagentNotificationsReported, runningSubagentNotification, runningSubagentNotificationId,
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
@@ -520,12 +520,13 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
           if (!continuesSleepingTask) deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, maxDepth, ownChild,
             ownChild ? "your message" : undefined, true);
           else markSubagentNotificationsAsked(convId, parentId);
+          const notificationId = runningSubagentNotificationId(convId);
           const title = convStore.subagentTaskTitle(convId) || "Subagent task";
           if (ownChild) track(parentId, convId, true, { title, startedAt });
           let finished = false;
           const finish = (outcome: AssistantTurnOutcome) => {
             // Settled by the turn itself; a queued successor may still be running or awaiting replay.
-            if (outcome.suspended || outcome.notificationsSettled || finished) return;
+            if (outcome.suspended || outcome.notificationsSettled || finished || !canFinishSubagentAdmission(convId, notificationId)) return;
             finished = true;
             if (ownChild) track(parentId, convId, false);
             if (deps.completeParentNotification) deps.completeParentNotification(convId, outcome);
@@ -624,11 +625,12 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
         const startedAt = Date.now();
         const notify = args.detach !== true;
         if (notify) deps.beginParentNotification?.({ convId: parentId }, convId, prompt, startedAt, childBudget, true);
+        const notificationId = runningSubagentNotificationId(convId);
         track(parentId, convId, true, { title: taskLabel, startedAt });
         let finished = false;
         const finish = (outcome: AssistantTurnOutcome) => {
           // Settled by the turn itself; a queued successor may still be running or awaiting replay.
-          if (outcome.suspended || outcome.notificationsSettled || finished) return;
+          if (outcome.suspended || outcome.notificationsSettled || finished || !canFinishSubagentAdmission(convId, notificationId)) return;
           finished = true;
           track(parentId, convId, false);
           if (notify) {

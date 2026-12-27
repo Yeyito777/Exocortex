@@ -521,6 +521,23 @@ export function runningSubagentNotificationId(childConvId: string): string | und
   }
 }
 
+/**
+ * Only the starter handles a failed admission. It can return from loading the
+ * chat after Stop released its handoff and a successor took over. Even an idle
+ * child can have a new running record (e.g. asleep in Chrono). With no record
+ * left the starter can still clean up its parent's activity marker.
+ */
+export function canFinishSubagentAdmission(childConvId: string, notificationId: string | undefined): boolean {
+  if (convStore.isStreaming(childConvId)) return false;
+  const current = runningSubagentNotificationId(childConvId);
+  if (current !== undefined) return current === notificationId;
+  // A successor waiting for its own children keeps the activity marker too.
+  for (const record of notifications.values()) {
+    if (record.childConvId === childConvId && record.state === "held") return false;
+  }
+  return true;
+}
+
 /** The running record reporting `childConvId`'s turn to `parentConvId`, if any. */
 export function runningSubagentNotification(childConvId: string, parentConvId: string): PendingSubagentNotification | null {
   ensureLoaded();

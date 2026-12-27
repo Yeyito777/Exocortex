@@ -86,6 +86,8 @@ import {
   acknowledgeSubagentNotification,
   beginPendingSubagentNotification,
   cancelRunningSubagentNotifications,
+  canFinishSubagentAdmission,
+  runningSubagentNotificationId,
   followUpTrigger,
   mayHaveBeenDelivered,
   notificationDeliveryFailed,
@@ -403,6 +405,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       // clients before replaying so the resumed provider and TUI share history.
       broadcastConversationHistoryUpdated(server, sleep.conversationId);
       broadcastConversationUpdated(server, sleep.conversationId);
+      const notificationId = runningSubagentNotificationId(sleep.conversationId);
       const outcome = await startup.start(() => orchestrateReplayConversation(
         server,
         null,
@@ -425,7 +428,9 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       if (!outcome.ok && !outcome.notificationsSettled && isRetryableRefusal(outcome.error ?? "")) {
         throw new Error(`Deferred Chrono sleep replay for ${sleep.conversationId} lost turn admission: ${outcome.error}`);
       }
-      if (!outcome.suspended) notificationRuntime.complete(sleep.conversationId, outcome);
+      if (!outcome.suspended && canFinishSubagentAdmission(sleep.conversationId, notificationId)) {
+        notificationRuntime.complete(sleep.conversationId, outcome);
+      }
     },
     (convId) => { broadcastConversationHistoryUpdated(server, convId); },
   );
@@ -3525,6 +3530,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
             break;
           }
           const trackedParentId = cmd.notifyParent?.convId;
+          let notificationId: string | undefined;
           // Detached sends to ordinary existing conversations are not child
           // subagent tasks. Conversations explicitly created as subagents retain
           // that classification when another turn is sent to them.
@@ -3532,7 +3538,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           if (cmd.notifyParent) {
             try {
               // The sender asked to hear this turn's reply, so it reports even while the target still works.
-              notificationRuntime.begin(cmd.notifyParent, cmd.convId, cmd.text, cmd.startedAt, null, trackAsSubagent, undefined, true);
+              notificationId = notificationRuntime.begin(cmd.notifyParent, cmd.convId, cmd.text, cmd.startedAt, null, trackAsSubagent, undefined, true).id;
             } catch (err) {
               dropAwait();
               server.sendTo(client, {
@@ -3567,11 +3573,12 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           maybeStartAutoTitleGeneration(cmd.convId);
           void turn.then((outcome) => {
             dropAwait(outcome);
-            if (outcome.suspended || outcome.notificationsSettled) return;
+            if (outcome.suspended || outcome.notificationsSettled || !canFinishSubagentAdmission(cmd.convId, notificationId)) return;
             finishTrackedSubagent();
             if (cmd.notifyParent) notificationRuntime.complete(cmd.convId, outcome);
           }).catch((err) => {
             dropAwait();
+            if (!canFinishSubagentAdmission(cmd.convId, notificationId)) return;
             finishTrackedSubagent();
             const message = err instanceof Error ? err.message : String(err);
             log("error", `handler: detached send failed for ${cmd.convId}: ${message}`);

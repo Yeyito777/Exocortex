@@ -31,6 +31,7 @@ import { broadcastConversationUpdated } from "./conversation-events";
 import { setSubagentActive } from "./conversation-activity";
 import { subagentTaskLabel } from "./subagent-policy";
 import {
+  canFinishSubagentAdmission,
   clearPendingSubagentNotifications,
   completedSubagentOutcomeFromHistory,
   getSubagentNotificationRuntime,
@@ -466,7 +467,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       void trackReplay(convId, turn, adopted, pendingNotification.id).then((outcome) => {
         // The running record may still be the only copy of the task prompt.
         // Settling it as failed would leave an empty conversation to replay.
-        if (outcome.shutdownRefused) return;
+        if (outcome.shutdownRefused || !canFinishSubagentAdmission(convId, pendingNotification.id)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, outcome);
         if (outcome.ok) {
           log("info", `restart-recovery: subagent replay completed for ${convId}`);
@@ -476,6 +477,7 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       }).catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         log("error", `restart-recovery: subagent replay failed for ${convId}: ${message}`);
+        if (!canFinishSubagentAdmission(convId, pendingNotification.id)) return;
         getSubagentNotificationRuntime(server)?.complete(convId, {
           ok: false,
           blocks: [],

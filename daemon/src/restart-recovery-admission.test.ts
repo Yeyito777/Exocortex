@@ -1,4 +1,6 @@
 import { expect, mock, spyOn, test } from "bun:test";
+import * as auth from "./auth";
+import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { createHandler } from "./handler";
 import { getConversationActivityCounts, setSubagentActive } from "./conversation-activity";
 import * as convStore from "./conversations";
@@ -13,7 +15,7 @@ import {
   clearInterruptedStreamIds, journalLiveTurns, prepareCatchableShutdownForReplay, readInterruptedStreamIds, recoverInterruptedStreams,
 } from "./restart-recovery";
 import {
-  beginPendingSubagentNotification, completedSubagentOutcomeFromHistory, readSubagentProgress, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
+  beginPendingSubagentNotification, completedSubagentOutcomeFromHistory, listPendingSubagentNotifications, readSubagentProgress, registerSubagentNotificationRuntime, reloadPendingSubagentNotifications,
   resetPendingSubagentNotificationsForTest, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -485,6 +487,71 @@ for (const interrupted of [false, true]) {
       clearInterruptedStreamIds();
       resetPendingSubagentNotificationsForTest();
       for (const id of [child, parent]) convStore.remove(id);
+    }
+  });
+}
+
+for (const [origin, successor] of [
+  ["boot recovery", "sleeping task"], ["detached send", "owner turn"], ["parent message", "task"],
+  ["parent message", "held report"], ["parent message", "none"],
+] as const) {
+  test(`a cancelled ${origin} returning from cold admission respects its successor (${successor})`, async () => {
+    const parent = crypto.randomUUID(), child = crypto.randomUUID();
+    const server = { broadcast() {}, sendTo() {}, sendToSubscribers() {} } as never;
+    const handle = createHandler(server);
+    const exo = getExocortexToolRuntime(server)!;
+    const gate = Promise.withResolvers<void>();
+    const get = convStore.getAsync;
+    const load = spyOn(convStore, "getAsync").mockImplementation(async id => {
+      if (id === child) await gate.promise;
+      return get(id);
+    });
+    const credentials = spyOn(auth, "hasConfiguredCredentials").mockReturnValue(true);
+    const send = spyOn(orchestrator, "orchestrateSendMessage");
+    try {
+      for (const id of [parent, child]) convStore.create(id, "openai", "gpt-6-astra", "fixture");
+      convStore.setSubagentPolicy(child, { parentConversationId: parent, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+      convStore.setActiveJob(parent, new AbortController(), 100);
+      if (origin === "boot recovery") {
+        beginPendingSubagentNotification({ convId: parent }, child, "old", 101, 0);
+        expect(recoverInterruptedStreams(server)).toEqual([child]);
+      } else if (origin === "detached send") {
+        await handle({} as never, {
+          type: "send_message", convId: child, text: "old", startedAt: 101, detached: true, legacy: true, notifyParent: { convId: parent },
+        });
+      } else {
+        expect((await exo.execute({ message: { conversation: child, text: "old" } }, parent)).isError).toBe(false);
+      }
+      expect(convStore.isStreamHandoffActive(child)).toBe(true);
+      expect((await exo.execute({ abort: child }, parent)).isError).toBe(false);
+      expect(convStore.isStreaming(child)).toBe(false);
+      if (successor !== "owner turn" && successor !== "none") {
+        beginPendingSubagentNotification({ convId: parent }, child, "replacement", 102, 0);
+        if (successor === "held report") settlePendingSubagentNotifications(child, { ok: true, blocks: [], awaitsWake: true });
+      }
+      const next = listPendingSubagentNotifications({ childConvId: child });
+      if (successor !== "none") setSubagentActive(parent, child, true, { title: "replacement", startedAt: 102 });
+      if (successor === "owner turn" || successor === "task") convStore.setActiveJob(child, new AbortController(), 102);
+      gate.resolve();
+      expect((await send.mock.results[0].value as orchestrator.AssistantTurnOutcome).error).toBe("Turn handoff cancelled.");
+      expect(listPendingSubagentNotifications({ childConvId: child })).toEqual(next);
+      expect(getConversationActivityCounts(parent).subagentCount).toBe(successor === "none" ? 0 : 1);
+      expect(convStore.getQueuedMessages(parent)).toEqual([]);
+    } finally {
+      convStore.clearStreamHandoff(child);
+      gate.resolve();
+      send.mockRestore();
+      credentials.mockRestore();
+      load.mockRestore();
+      await handle.stop();
+      setSubagentActive(parent, child, false);
+      resetPendingSubagentNotificationsForTest();
+      clearInterruptedStreamIds();
+      for (const id of [child, parent]) {
+        convStore.clearActiveJob(id);
+        convStore.clearStreamHandoff(id);
+        convStore.remove(id);
+      }
     }
   });
 }
