@@ -232,12 +232,7 @@ export class ClientExecutor {
       settled = true;
       if (timer) clearTimeout(timer);
       running.group?.stopWatching();
-      this.running.delete(request.execId);
-      if (this.running.size === 0) {
-        process.off("exit", this.exitHandler);
-        if (this.aliveTimer) clearInterval(this.aliveTimer);
-        this.aliveTimer = null;
-      }
+      this.forget(request.execId, running);
       done({
         output: Buffer.concat(chunks).toString("utf8"),
         byteTruncated,
@@ -262,7 +257,22 @@ export class ClientExecutor {
   }
 
   cancelAll(): void {
-    for (const running of this.running.values()) killTree(running);
+    // A connection can be replaced before its children finish exiting.
+    // Stop reporting their ids and make them available to the new peer now.
+    for (const [execId, running] of this.running) {
+      this.forget(execId, running);
+      killTree(running);
+    }
+  }
+
+  private forget(execId: string, running: RunningCommand): void {
+    if (this.running.get(execId) !== running) return;
+    this.running.delete(execId);
+    if (this.running.size === 0) {
+      process.off("exit", this.exitHandler);
+      if (this.aliveTimer) clearInterval(this.aliveTimer);
+      this.aliveTimer = null;
+    }
   }
 
   /** Acknowledge a command just started, and keep reporting the running ones. */

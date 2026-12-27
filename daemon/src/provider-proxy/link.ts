@@ -783,12 +783,15 @@ export class ProviderProxyLink {
       case "provider_proxy_client_exec": {
         const execId = typeof event.execId === "string" ? event.execId : "";
         if (!execId) return;
+        const generation = this.generation;
         this.clientExecutor.run({
           execId,
           command: String(event.command ?? ""),
           cwd: typeof event.cwd === "string" ? event.cwd : undefined,
           timeoutMs: Math.max(1, Number(event.timeoutMs) || 0),
-        }, outcome => this.trySend({ type: "provider_proxy_client_exec_result", execId, ...outcome }));
+        }, outcome => {
+          if (generation === this.generation) this.trySend({ type: "provider_proxy_client_exec_result", execId, ...outcome });
+        });
         return;
       }
       case "provider_proxy_client_exec_cancel":

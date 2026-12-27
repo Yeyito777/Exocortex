@@ -67,6 +67,23 @@ describe.skipIf(process.platform === "win32")("ClientExecutor", () => {
     expect(executor.size).toBe(0);
   });
 
+  test("a replacement connection can reuse a command id while the old process exits", async () => {
+    const alive: string[][] = [];
+    const executor = new ClientExecutor(tempHome(), { onAlive: ids => alive.push(ids) });
+    const old = run(executor, "sleep 30", { execId: "a" });
+    executor.cancelAll();
+    const current = run(executor, "sleep 30", { execId: "a" });
+    try {
+      expect(alive).toEqual([["a"], ["a"]]);
+      await old;
+      expect(executor.size).toBe(1);
+      executor.cancel("a");
+      expect((await current).signal).toBe("SIGTERM");
+    } finally {
+      executor.cancelAll();
+    }
+  });
+
   for (const how of ["timeout", "cancel", "lost connection"] as const) {
     test(`${how} stops a background job whose shell has already exited`, async () => {
       const home = tempHome();

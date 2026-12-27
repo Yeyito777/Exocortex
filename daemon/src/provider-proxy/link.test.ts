@@ -539,6 +539,25 @@ describe("client_bash over the link (the remote runs commands on this machine)",
     expect(ssh.spawned[0].commands[0]).not.toHaveProperty("clientHost");
   });
 
+  test("a command still draining after disconnect never sends its output to the next link", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const link = makeLink(ssh.spawn);
+    await link.waitReady(2_000);
+    let finish!: Parameters<ClientExecutor["run"]>[1];
+    const run = spyOn(ClientExecutor.prototype, "run").mockImplementationOnce((_request, done) => { finish = done; });
+    try {
+      remoteSends(ssh, { type: "provider_proxy_client_exec", execId: "retired", command: "echo previous", timeoutMs: 5_000 });
+      expect(run).toHaveBeenCalledTimes(1);
+      ssh.spawned[0].kill();
+      await link.waitReady(2_000);
+      finish({ output: "previous", byteTruncated: false, exitCode: 0, signal: null, timedOut: false });
+      await link.status("openai"); // drain writes on the replacement
+      expect(ssh.spawned[1].commands.some(command => command.execId === "retired")).toBe(false);
+    } finally {
+      run.mockRestore();
+    }
+  });
+
   test("the remote can cancel a command, and a lost link stops the rest", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const link = makeLink(ssh.spawn);
