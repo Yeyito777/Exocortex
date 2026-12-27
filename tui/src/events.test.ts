@@ -1771,6 +1771,57 @@ describe("disk sync of the shown conversation", () => {
     expect(state.pendingAI.blocks).toEqual([result("live")]);
   });
 
+  test.each(["offset", "input", "tool", "position", "same"])("a catch-up does not join output across retry boundaries (%s)", change => {
+    const state = createInitialState();
+    state.convId = "chat";
+    function catchup(next: boolean) {
+      const toolName = next && change === "tool" ? "write" : "read";
+      const input = next && change === "input" ? { file: "new", count: 1 } : next ? { count: 1, file: "old" } : { file: "old", count: 1 };
+      handleEvent({
+        type: "streaming_started", convId: "chat", provider: "openai", model: "gpt-5.5", startedAt: 123,
+        streamTurnId: "turn", snapshotKind: "catchup", blockOffset: next && change === "offset" ? 2 : 0,
+        blocks: [
+          { type: "tool_call", toolName, toolCallId: "run", input, summary: next ? "new summary" : "read" },
+          { type: "tool_result", toolName, toolCallId: "run", isError: false, output: next ? "" : "previous body",
+            outputRef: next && change === "position" ? "~new" : "~old" },
+        ],
+      }, state, daemon);
+    }
+    catchup(false);
+    catchup(true);
+    expect(state.pendingAI!.blocks[1]).toMatchObject({ output: change === "same" ? "previous body" : "" });
+  });
+
+  test("a completed command with the same ID cannot consume the live round beyond its own offset", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    const blocks = (command: string) => [
+      { type: "tool_call" as const, toolName: "bash", toolCallId: "run", input: { command }, summary: command },
+      { type: "tool_result" as const, toolName: "bash", toolCallId: "run", output: command, isError: false },
+    ];
+    state.pendingAI = createPendingAI(123, "gpt-5.5");
+    state.pendingAIBlockOffset = 2;
+    state.pendingAI.blocks = [...blocks("current"), { type: "text", text: "continuing" }];
+    handleEvent({ type: "conversation_loaded", convId: "chat", provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false,
+      entries: [{ type: "ai", blocks: blocks("previous"), metadata: null }], contextTokens: null, toolOutputsIncluded: true,
+      pendingAI: { metadata: state.pendingAI.metadata, blockOffset: 2, blocks: [] },
+    }, state, daemon);
+    expect(state.pendingAI.blocks).toEqual([...blocks("current"), { type: "text", text: "continuing" }]);
+    expect(state.pendingAIBlockOffset).toBe(2);
+  });
+
+  test("an empty result arriving with a replacement live round stays empty", () => {
+    const state = createInitialState();
+    state.convId = "chat";
+    state.pendingAI = createPendingAI(123, "gpt-5.5");
+    state.pendingAI.blocks = [{ type: "tool_result", toolName: "bash", toolCallId: "run", isError: false, output: "old" }];
+    handleEvent({ type: "history_updated", convId: "chat", entries: [], contextTokens: null, toolOutputsIncluded: false,
+      pendingAI: { metadata: state.pendingAI.metadata, blockOffset: 2, blocks: [
+        { type: "tool_result", toolName: "bash", toolCallId: "run", isError: false, output: "" },
+      ] } }, state, daemon);
+    expect(state.pendingAI.blocks[0]).toMatchObject({ output: "" });
+  });
+
   test("a stored reply cannot fill a genuinely empty live result after the old page is hidden", () => {
     const state = createInitialState();
     state.pendingAI = createPendingAI(123, "gpt-5.5");

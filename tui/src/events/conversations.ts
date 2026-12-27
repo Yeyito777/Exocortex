@@ -383,12 +383,21 @@ export function handleConversationLoaded(
     && !(state.pendingAIPartialCommittedBlocks.length > 0 && event.pendingAI);
   const preservedPendingAICommittedBlocks = sameTurn ? structuredClone(state.pendingAIPartialCommittedBlocks) : [];
   const legacyRebasedBlockOffset = state.pendingAIBlockOffset + preservedPendingAICommittedBlocks.length;
-  const preservedPendingAIBlocks = preserveLivePendingAI
-    ? subtractLoadedAssistantPrefix(state.pendingAI!.blocks, event.entries, event.historyStartBlockIndex ?? 0)
-    : [];
+  // Only infer an overlap for legacy snapshots. With an explicit offset,
+  // an unchanged boundary cannot have consumed another provider round.
+  const preservedPendingAIBlocks = !preserveLivePendingAI ? []
+    : event.pendingAI?.blockOffset !== undefined ? state.pendingAI!.blocks
+    : subtractLoadedAssistantPrefix(state.pendingAI!.blocks, event.entries, event.historyStartBlockIndex ?? 0);
   const loadedPendingPrefixBlocks = preserveLivePendingAI
     ? state.pendingAI!.blocks.length - preservedPendingAIBlocks.length
     : 0;
+  if (loadedPendingPrefixBlocks && !event.toolOutputsIncluded && state.loadedHistoryRev === event.historyRev) {
+    // We matched these streamed results to a committed legacy prefix.
+    for (let i = 0; i < loadedPendingPrefixBlocks; i++) {
+      const block = state.pendingAI!.blocks[i];
+      if (block.type === "tool_result" && block.outputRef === undefined) preservedToolOutputs.push(block);
+    }
+  }
   const preservedPendingAIBlockOffset = state.pendingAIBlockOffset + loadedPendingPrefixBlocks;
   const preservedPendingAI = preserveLivePendingAI && preservedPendingAIBlocks.length > 0
     ? clonePendingAI({ blocks: preservedPendingAIBlocks, metadata: state.pendingAI!.metadata })

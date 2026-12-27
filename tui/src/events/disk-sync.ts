@@ -82,7 +82,11 @@ export function forEachToolResult(state: RenderState, visit: (block: ToolResultB
 
 export function collectDisplayedToolResultOutputs(state: RenderState): ToolResultBlock[] {
   const results: ToolResultBlock[] = [];
-  forEachToolResult(state, block => results.push(block));
+  forEachToolResult(state, (block, live) => {
+    // Untagged live results are inline. Their provider ID alone is not
+    // enough to transfer a body to the next round or a committed page.
+    if (!live || block.outputRef !== undefined) results.push(block);
+  });
   return results;
 }
 

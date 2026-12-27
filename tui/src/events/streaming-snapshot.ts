@@ -43,14 +43,19 @@ export function blockCanCover(candidate: Block, existing: Block): boolean {
     case "thinking":
       return candidate.type === existing.type && candidate.text.startsWith(existing.text);
     case "tool_call":
-      // Regenerated summaries and inputs can differ for the same tool call.
-      return candidate.type === "tool_call" && existing.toolCallId === candidate.toolCallId;
+      // Summaries can be regenerated. A different live invocation (even
+      // at the same offset on retry) cannot inherit this one's result.
+      return candidate.type === "tool_call" && existing.toolCallId === candidate.toolCallId
+        && existing.toolName === candidate.toolName
+        && (!!existing.elided || !!candidate.elided || Bun.deepEquals(existing.input, candidate.input));
     case "tool_result":
       // Compact snapshots can omit output. Both merge paths retain the fuller
       // output when one is a prefix of the other.
       return candidate.type === "tool_result"
         && existing.toolCallId === candidate.toolCallId
         && existing.isError === candidate.isError
+        && (!existing.toolName || !candidate.toolName || existing.toolName === candidate.toolName)
+        && (existing.outputRef === undefined || candidate.outputRef === undefined || existing.outputRef === candidate.outputRef)
         && (existing.output === "" || candidate.output === ""
           || textsCompatible(candidate.output, existing.output));
   }

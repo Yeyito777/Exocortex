@@ -119,7 +119,9 @@ export function handleStreamingStarted(event: Extract<Event, { type: "streaming_
   // blocks plus more (commonly a missed just-started tool_call), use it to
   // repair the live tail.
   if (event.blocks) {
-    const alignment = findSnapshotAlignment(pending.blocks, event.blocks);
+    const localOffset = state.pendingAIBlockOffset + state.pendingAIPartialCommittedBlocks.length;
+    const alignment = event.blockOffset === undefined || event.blockOffset === localOffset
+      ? findSnapshotAlignment(pending.blocks, event.blocks) : null;
     if (
       state.pendingAIHydratedFromSnapshot
       || pending.blocks.length === 0
