@@ -24,6 +24,7 @@ interface Snapshot {
   alias: string;
   rows: Map<string, string>;
   foldersJson: string;
+  digest: SidebarDigest;
   /** Rows parsed while the answer is on its way (prepare), for the list rebuilt from them. */
   parsed: Map<string, Row>;
 }
@@ -44,6 +45,8 @@ function splitLine(text: string): [string, string] {
 export class SidebarCache {
   private rows = new Map<string, string>();
   private foldersJson: string | null = null;
+  /** Shared by the disconnect save and the following probe until a row changes. */
+  private digest: SidebarDigest | null = null;
   /** SSH alias the rows came from; a digest is never sent to another endpoint. */
   private alias: string | null = null;
   /** The exact base a sent digest describes, until its answer arrives. */
@@ -59,6 +62,7 @@ export class SidebarCache {
   clear(): void {
     this.rows = new Map();
     this.foldersJson = null;
+    this.digest = null;
     this.alias = null;
     this.pinned = null;
     this.unsaved = false;
@@ -73,8 +77,13 @@ export class SidebarCache {
   beginSync(alias: string): SidebarDigest | null {
     this.pinned = null;
     if (!this.holds(alias)) return this.beginSavedSync(alias);
-    this.prepare({ alias, rows: new Map(this.rows), foldersJson: this.foldersJson!, parsed: new Map() });
-    return computeSidebarDigest(this.rows, this.foldersJson!);
+    const digest = this.currentDigest();
+    this.prepare({ alias, rows: new Map(this.rows), foldersJson: this.foldersJson!, digest, parsed: new Map() });
+    return digest;
+  }
+
+  private currentDigest(): SidebarDigest {
+    return this.digest ??= computeSidebarDigest(this.rows, this.foldersJson!);
   }
 
   /**
@@ -99,16 +108,28 @@ export class SidebarCache {
   private beginSavedSync(alias: string): SidebarDigest | null {
     if (!this.path) return null;
     try {
-      const text = readFileSync(this.path(alias), "utf8");
+      // A fast route switch can return to this host while its last save is
+      // still on the I/O thread. The file on disk is then missing or older.
+      const pending = this.files.get(alias)?.unsaved;
+      const text = pending === undefined ? readFileSync(this.path(alias), "utf8") : pending;
+      if (!text) return null;
       const [head, body] = splitLine(text);
       const { format, hash, digest } = JSON.parse(head) as { format: number; hash: string; digest: SidebarDigest };
       // The digest stands for these exact rows: a damaged file must not pass for the daemon's list.
       if (format !== FORMAT || hash !== String(Bun.hash(body))) return null;
-      const [foldersJson, rows] = splitLine(body);
-      this.prepare({ alias, foldersJson, parsed: new Map(), rows: new Map(rows.split("\n").map(line => {
-        const tab = line.indexOf("\t");
-        return [line.slice(0, tab), line.slice(tab + 1)];
-      })) });
+      const [foldersJson, lines] = splitLine(body);
+      // Build the map directly, without retaining a second list of all the
+      // row strings and pairs on the synchronous path to the SSH probe.
+      const rows = new Map<string, string>();
+      for (let start = 0; start < lines.length;) {
+        const tab = lines.indexOf("\t", start);
+        if (tab < 0) return null;
+        const end = lines.indexOf("\n", tab + 1);
+        rows.set(lines.slice(start, tab), lines.slice(tab + 1, end < 0 ? lines.length : end));
+        if (end < 0) break;
+        start = end + 1;
+      }
+      this.prepare({ alias, foldersJson, digest, parsed: new Map(), rows });
       return digest;
     } catch { return null; } // none yet
   }
@@ -119,8 +140,12 @@ export class SidebarCache {
     this.saveTimer = null;
     if (!this.path || !this.unsaved || this.alias === null || !this.holds(this.alias)) return;
     this.unsaved = false;
-    const body = `${this.foldersJson}\n${[...this.rows].map(([id, json]) => `${id}\t${json}`).join("\n")}`;
-    const head = JSON.stringify({ format: FORMAT, hash: String(Bun.hash(body)), digest: computeSidebarDigest(this.rows, this.foldersJson!) });
+    const lines = new Array<string>(this.rows.size + 1);
+    lines[0] = this.foldersJson!;
+    let index = 1;
+    for (const [id, json] of this.rows) lines[index++] = `${id}\t${json}`;
+    const body = lines.join("\n");
+    const head = JSON.stringify({ format: FORMAT, hash: String(Bun.hash(body)), digest: this.currentDigest() });
     let file = this.files.get(this.alias);
     if (!file) this.files.set(this.alias, file = new BackgroundFile(this.path(this.alias)));
     file.save(`${head}\n${body}`);
@@ -145,7 +170,6 @@ export class SidebarCache {
       this.alias = alias;
       this.pinned = pinned;
     }
-    if (event.type.startsWith("conversation") || event.type.startsWith("sidebar")) this.unsaved = true;
     switch (event.type) {
       case "conversations_list": {
         const base = this.pinned;
@@ -156,9 +180,20 @@ export class SidebarCache {
             this.saveTimer = setTimeout(() => this.save(), SAVE_DELAY_MS);
             this.saveTimer.unref?.();
           }
-          return event;
+          break;
         }
         if (!base) return null;
+        const { sidebarBuckets: buckets, ...rest } = event;
+        if (!buckets.length && !event.conversations.length && !event.folders) {
+          // Nothing changed. Keep the confirmed base, including its hash.
+          this.rows = base.rows;
+          this.foldersJson = base.foldersJson;
+          this.digest = base.digest;
+          const conversations = base.parsed.size === base.rows.size
+            ? [...base.parsed.values()]
+            : Array.from(base.rows, ([id, json]) => base.parsed.get(id) ?? JSON.parse(json) as Row);
+          return { ...rest, conversations, folders: JSON.parse(base.foldersJson) };
+        }
         const changed = new Set(event.sidebarBuckets);
         const rows = new Map<string, string>();
         const conversations: Row[] = [];
@@ -173,7 +208,8 @@ export class SidebarCache {
         }
         this.rows = rows;
         this.foldersJson = event.folders ? JSON.stringify(event.folders) : base.foldersJson;
-        const { sidebarBuckets: _buckets, ...rest } = event;
+        this.unsaved = true;
+        this.digest = null;
         return {
           ...rest,
           conversations,
@@ -182,21 +218,21 @@ export class SidebarCache {
       }
       case "conversation_moved":
         this.replace(event.conversations, event.folders ?? this.parsedFolders());
-        return event;
+        break;
       case "conversation_updated":
       case "conversation_restored":
       case "conversation_unwound":
         this.rows.set(event.summary.id, JSON.stringify(event.summary));
-        return event;
+        break;
       case "conversation_deleted":
         this.rows.delete(event.convId);
-        return event;
+        break;
       case "conversation_marked":
         this.patchRow(event.convId, { marked: event.marked });
-        return event;
+        break;
       case "conversation_pinned":
         this.patchRow(event.convId, { pinned: event.pinned });
-        return event;
+        break;
       case "sidebar_items_reordered": {
         const folderOrders = new Map<string, number>();
         for (const update of event.updates) {
@@ -205,7 +241,7 @@ export class SidebarCache {
         }
         if (folderOrders.size > 0) this.patchFolders(folders => folders.map(folder =>
           folderOrders.has(folder.id) ? { ...folder, sortOrder: folderOrders.get(folder.id) } : folder));
-        return event;
+        break;
       }
       case "sidebar_state_patched": {
         for (const conversation of event.conversations ?? []) this.rows.set(conversation.id, JSON.stringify(conversation));
@@ -219,11 +255,14 @@ export class SidebarCache {
             return next;
           });
         }
-        return event;
+        break;
       }
       default:
         return event;
     }
+    this.unsaved = true;
+    this.digest = null;
+    return event;
   }
 
   private replace(conversations: Array<{ id: string }>, folders: unknown[]): void {

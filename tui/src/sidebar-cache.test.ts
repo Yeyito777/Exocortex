@@ -88,6 +88,36 @@ describe("SidebarCache", () => {
       return { path, cache, now: base.map(c => c.id === "conv-3" ? summary(3, { title: "tab\t line\n 🐋" }) : c) };
     };
 
+    test("a return to the previous host uses its newest snapshot before the background save lands", () => {
+      const { cache, now } = saved();
+      const changed = now.slice(1);
+      cache.receive({ type: "conversation_deleted", convId: now[0]!.id }, "whale");
+      cache.receive(list(base.slice(0, 2)), "laptop");
+      // Probe right away, before the older file can have been replaced.
+      const answer = daemonAnswer(changed, folders, cache);
+      const rebuilt = cache.receive(answer, "whale");
+      cache.flushSync();
+      expect(answer.type === "conversations_list" && answer.sidebarBuckets).toEqual([]);
+      expect(sorted(rebuilt)).toEqual(sorted(list(changed)));
+    });
+
+    test("history reads and unchanged replies do not overwrite a newer saved list from another TUI", () => {
+      const { cache, path, now } = saved();
+      const answer = daemonAnswer(now, folders, cache);
+      cache.receive(answer, "whale");
+      cache.receive({
+        type: "conversation_loaded", convId: "conv-1", provider: "openai", model: "gpt-5.5", effort: "high",
+        fastMode: false, entries: [], toolOutputsIncluded: false, contextTokens: null,
+      }, "whale");
+      const peer = new SidebarCache(path);
+      const changed = now.slice(1);
+      peer.receive(list(changed), "whale");
+      peer.flushSync();
+      cache.flushSync();
+      const savedAnswer = daemonAnswer(changed, folders, new SidebarCache(path));
+      expect(savedAnswer.type === "conversations_list" && savedAnswer.sidebarBuckets).toEqual([]);
+    });
+
     test("a new process gets only what changed, whatever arrives before the answer", () => {
       const { path, now } = saved();
       expect(statSync(path("whale")).mode & 0o777).toBe(0o600);
