@@ -48,4 +48,10 @@ export function updateCheckpointTailHash(hash: ReplayHash, message: StoredMessag
   hash.update(JSON.stringify({ role: message.role, content: message.content, providerData: message.providerData ?? null }));
   hash.update("\n");
 }
-export function integritySha(value: string): string { return createHash("sha256").update(value).digest("hex"); }
+/** Hundreds of thousands of complete strings per large archive. Avoid
+ * allocating a streaming hash for each one. Keep the original treatment
+ * of non-string values from malformed rows. */
+export function integritySha(value: string): string {
+  if (typeof value === "string") return Bun.SHA256.hash(value, "hex");
+  return createHash("sha256").update(value).digest("hex");
+}

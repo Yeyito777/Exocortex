@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { checkpointTailHasher, updateCheckpointTailHash } from "./checkpoint-tail-integrity";
+import { createHash } from "node:crypto";
+import { checkpointTailHasher, integritySha, updateCheckpointTailHash } from "./checkpoint-tail-integrity";
 import {
   CONTEXT_COMPACTION_FINISHED_KIND,
   LEGACY_CALL_STATUS_KIND,
@@ -67,6 +68,12 @@ test("counting visible messages does not make a second array of them", () => {
   );
   expect(countConversationMessages(messages)).toBe(3);
   expect(copies).toBe(0);
+});
+
+test("archive checksums match existing UTF-8 payloads, including strings with unpaired surrogates", () => {
+  for (const text of ["", "café\0line\n", "待つ🚦".repeat(2048), "a\ud800z", "\udc00"]) {
+    expect(integritySha(text)).toBe(createHash("sha256").update(text).digest("hex"));
+  }
 });
 
 test("preserves persisted replay bytes across checkpoint and unwind boundaries", () => {
