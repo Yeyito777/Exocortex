@@ -3,7 +3,7 @@ import { theme } from "../theme";
 import { formatMarkdownChunks, independentText, stripMarkdown, termWidth, wrapLongWord, isHorizontalRule } from "./formatting";
 import { FENCE_OPEN_RE, isFenceClose, renderCodeBlockWrapped, stripFenceIndent, type StreamingFence } from "./codeblocks";
 import { isTableLine, renderTableBlock, type StreamingTable } from "./tables";
-import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type StreamingInlineMath } from "./math";
+import { DISPLAY_PLACEHOLDER, extractDisplayMath, mathFenceTex, renderDisplayMath, renderInlineMathLines, type ExtractedDisplayMath, type InlineMathCache } from "./math";
 import type { WrapCopyLine, WrapImage, WrapImageRow } from "../textwrap";
 import type { LinkSpan } from "../links";
 import { wrapLinkedParagraphs, type LinkedLine } from "./linkwrap";
@@ -120,6 +120,8 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
   // the middle of a paragraph (or list item, or blockquote) renders as a block.
   const displayMath = bgRestore != null ? extractDisplayMath(text, isTableLine) : null;
   const input = displayMath?.text ?? text;
+  // Reuse layouts across the reply, without retaining them after the wrap.
+  const formulas: InlineMathCache = {};
   // A closer can span blank lines and replace previously rendered text.
   // Compare *after* extraction so these replacements invalidate old rows.
   // Image indices and pending rasterizations require visiting every display.
@@ -250,7 +252,7 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       const tableLinks: LinkSpan[][] = [];
       const rendered = renderTableBlock(tableLines, width, bgRestore, tableLinks, options.previousTable, options.onStreamingTable);
       if (!rendered) {
-        wrapParagraphBlock(tableLines, width, result, cont, join, copy, bgRestore, links, options.titles);
+        wrapParagraphBlock(tableLines, width, result, cont, join, copy, formulas, bgRestore, links, options.titles);
         continue;
       }
       for (let row = 0; row < rendered.length; row++) links[result.length + row] = tableLinks[row] ?? [];
@@ -290,11 +292,11 @@ export function markdownWordWrap(text: string, width: number, bgRestore?: string
       // A hard newline can still continue this paragraph. Blank lines
       // and complete block separators already settle its rows.
       const stream = i + 1 >= inputLines.length && options.onStreamingParagraph ? options : undefined;
-      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, bgRestore, links, options.titles, stream);
+      wrapParagraphBlock(paragraphLines, width, result, cont, join, copy, formulas, bgRestore, links, options.titles, stream);
       continue;
     }
 
-    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, bgRestore, links, options.titles);
+    wrapParagraphBlock([inputLines[i]], width, result, cont, join, copy, formulas, bgRestore, links, options.titles);
     i++;
     settle();
   }
@@ -457,13 +459,15 @@ function wrapParagraphBlock(
   cont: boolean[],
   join: string[],
   copy: Array<WrapCopyLine | null>,
+  formulas: InlineMathCache,
   bgRestore?: string,
   links: LinkSpan[][] = [],
   titles?: ChatTitles,
   stream?: MarkdownWrapOptions,
 ): void {
   const previous = stream?.previousParagraph;
-  const inlineMath: StreamingInlineMath | undefined = stream ? { previous: previous?.inlineMath } : undefined;
+  // Only the unfinished paragraph survives to the next streaming frame.
+  const inlineMath: InlineMathCache = stream ? { previous: previous?.inlineMath } : formulas;
   const math = bgRestore != null ? renderInlineMathLines(paragraphs, inlineMath) : null;
   let rows: StreamingParagraph["rows"];
   let linked: StreamingParagraph["linked"];

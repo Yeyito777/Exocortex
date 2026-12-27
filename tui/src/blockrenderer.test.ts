@@ -329,6 +329,23 @@ describe("rehydrated block render caching", () => {
     }
   });
 
+  test("a cold reply lays out each inline formula once while keeping the original delimiters", () => {
+    const text = "- For $r^2$ compare $s$.\n- Check \\(r^2\\) and $s$.\n\nAt $s$ see `$r^2$` and $r^2$.";
+    const parse = spyOn(mathparse, "parseMath");
+    try {
+      const reply = paint({ type: "text", text });
+      expect(reply.copy?.map(row => row?.source)).toEqual([
+        "- For $r^2$ compare $s$.", "- Check \\(r^2\\) and $s$.", undefined, "At $s$ see $r^2$ and $r^2$.",
+      ]);
+      expect(reply.lines.map(stripAnsi)).toEqual([
+        "  - For r² compare s.", "  - Check r² and s.", "  ", "  At s see $r^2$ and r².",
+      ]);
+      expect(parse).toHaveBeenCalledTimes(2);
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
   test("a streaming list rechecks delimiters but lays out only new inline formulas", () => {
     const block: Block = { type: "text", text: "" };
     paint(block);

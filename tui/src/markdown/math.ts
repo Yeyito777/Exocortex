@@ -391,13 +391,13 @@ interface InlineRender {
 // so private-use symbols survive and the number of formulas is unbounded.
 const INLINE_PLACEHOLDER = /\uE100(?:\uE100|(\d+)\uE101)/g;
 
-/** Only the current paragraph survives to the next streaming frame. */
-export interface StreamingInlineMath {
+/** Per render, with optional reuse of the last streaming paragraph. */
+export interface InlineMathCache {
   previous?: ReadonlyMap<string, string>;
   current?: Map<string, string>;
 }
 
-function renderInline(text: string, nbsp: boolean, stream?: StreamingInlineMath): InlineRender {
+function renderInline(text: string, nbsp: boolean, cache?: InlineMathCache): InlineRender {
   const { fragments, escapedDollars } = scanMath(text);
   if (fragments.length === 0 && escapedDollars.length === 0) {
     const lines = text.split("\n");
@@ -441,8 +441,8 @@ function renderInline(text: string, nbsp: boolean, stream?: StreamingInlineMath)
     // Re-scan the delimiters and copy source on every edit. The Unicode
     // layout of an identical TeX expression is independent of its neighbors.
     const tex = fragment.tex;
-    const formula = stream?.current?.get(tex) ?? stream?.previous?.get(tex) ?? inlineMath(tex, nbsp);
-    if (stream) (stream.current ??= new Map()).set(tex, formula);
+    const formula = cache?.current?.get(tex) ?? cache?.previous?.get(tex) ?? inlineMath(tex, nbsp);
+    if (cache) (cache.current ??= new Map()).set(tex, formula);
     rendered[rendered.length - 1] += formula;
     raw[raw.length - 1] += placeholder;
     cursor = fragment.end;
@@ -477,9 +477,9 @@ export function renderInlineMathChunks(lines: string[]): string[] {
  * renderInlineMathChunks plus per-line copy sources with math as TeX. Math
  * uses no-break spaces so wrapping only splits it after relations/operators.
  */
-export function renderInlineMathLines(lines: string[], stream?: StreamingInlineMath): InlineRender {
+export function renderInlineMathLines(lines: string[], cache?: InlineMathCache): InlineRender {
   if (!lines.some(current => /[$\\]/.test(current))) return { lines, sources: lines.map(() => null) };
-  return renderInline(lines.join("\n"), true, stream);
+  return renderInline(lines.join("\n"), true, cache);
 }
 
 // ── Display blocks ─────────────────────────────────────────────────────
