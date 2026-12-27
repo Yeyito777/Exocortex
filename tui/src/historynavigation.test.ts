@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { buildMessageLines } from "./conversation";
 import { handleEvent, type DaemonActions } from "./events";
+import { closeSearchBar, openSearchBar } from "./search";
+import { layoutHistory } from "./historylayout";
 import { handleFocusedKey } from "./focus";
 import { applyHistoryAction, stripAnsi } from "./historycursor";
 import { beginOlderHistoryLoad, shouldLoadOlderHistory } from "./historypagination";
@@ -63,6 +65,33 @@ function cursorText(state: RenderState) {
 }
 
 describe("navigation beyond loaded history", () => {
+  test.each(["/", "?", "{", "n"])("%s from the prompt before the second frame searches the loaded window and keeps its rows", key => {
+    const state = setup();
+    state.chatFocus = "prompt";
+    const showWork = key === "?" || key === "n";
+    state.showTurnWork = showWork;
+    if (key === "n") {
+      openSearchBar(state, "forward");
+      state.search!.query = "needle";
+      closeSearchBar(state, false);
+    }
+    state.messages.unshift({ role: "user", text: "older needle", metadata: null });
+    const layout = () => layoutHistory(state, state.cols, state.layout.messageAreaHeight);
+    state.layout.totalLines = layout().lines.length;
+    expect(state.deferredHistoryRender?.complete).toBe(false);
+    expect(state.historyLines.join(" ")).not.toContain("needle");
+    handleFocusedKey({ type: "char", char: key }, state);
+    if (key === "{") handleFocusedKey({ type: "char", char: key }, state);
+    else if (key !== "n") {
+      handleFocusedKey({ type: "paste", text: "needle" }, state);
+      handleFocusedKey({ type: "enter" }, state);
+    }
+    expect(state.showTurnWork).toBe(showWork);
+    expect(cursorText(state)).toBe("older needle");
+    layout();
+    expect(cursorText(state)).toBe("older needle");
+  });
+
   test("prompt shortcut materializes a deferred suffix and focuses its target", () => {
     const state = setup();
     const full = buildMessageLines(state, 80);
@@ -81,7 +110,7 @@ describe("navigation beyond loaded history", () => {
     expect<RenderState["chatFocus"]>(state.chatFocus).toBe("history");
     expect(cursorText(state)).toBe("new prompt");
     expect(state.pendingHistoryNavigation).toBeNull();
-    expect(state.deferredHistoryRender).toBeNull();
+    expect(state.deferredHistoryRender?.complete).toBe(true);
   });
 
   test("{ requests history far from the viewport boundary and lands on the older prompt", () => {

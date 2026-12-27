@@ -17,6 +17,7 @@ import { theme } from "./theme";
 import { findAllCaseInsensitiveMatchStarts, findCaseInsensitiveMatches, findNextSortedMatch } from "./searchutil";
 import { getViewportByWidth, padRightToWidth } from "./textwidth";
 import { resetPending } from "./vim/types";
+import { completeHistoryForNavigation } from "./historylayout";
 import { activeHistorySurface } from "./historysurface";
 import { historyWithTurnWork, mapHistoryRow, preserveViewportAcrossViewChange } from "./chatscroll";
 import { saveTurnWorkPreference } from "./diagnostics";
@@ -203,6 +204,7 @@ function liveSearchToNearestMatch(state: RenderState): void {
 export function openSearchBar(state: RenderState, direction: SearchDirection): void {
   state.searchAfterElidedLoad = null;
   resetPending(state.vim);
+  if (state.chatFocus !== "btw") completeHistoryForNavigation(state);
   state.search = buildBarState(state, "search", direction);
 }
 
@@ -247,6 +249,7 @@ export function jumpToSearchMatch(state: RenderState, direction: SearchDirection
     return true;
   }
 
+  if (state.chatFocus !== "btw") completeHistoryForNavigation(state);
   let index = buildSearchIndex(state);
   if (!index.buffer.length) return false;
 

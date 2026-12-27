@@ -361,6 +361,22 @@ export function layoutHistory(state: RenderState, width: number, messageAreaHeig
   return result;
 }
 
+/** A prompt shortcut or search can arrive before the first frame's
+ * suffix has grown to include all loaded turns. Keep that full layout as
+ * the next frame's baseline as well as using it for this jump. */
+export function completeHistoryForNavigation(state: RenderState): void {
+  if (!hasDeferredHistoryRenderWork(state)) return;
+  const width = Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0));
+  const previous = state.historyLines.length;
+  invalidateHistoryRenderCache(state);
+  markHistoryRenderComplete(state, width);
+  const { lines } = layoutHistory(state, width, state.layout.messageAreaHeight);
+  const delta = lines.length - previous;
+  state.historyCursor = { ...state.historyCursor, row: state.historyCursor.row + delta };
+  state.historyVisualAnchor = { ...state.historyVisualAnchor, row: state.historyVisualAnchor.row + delta };
+  state.layout.totalLines = lines.length;
+}
+
 export function invalidateHistoryRenderCache(state: RenderState): void {
   historyRenderCache.delete(state);
 }

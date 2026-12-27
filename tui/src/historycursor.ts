@@ -11,10 +11,9 @@ import { copyRefs } from "./chatrefs";
 import type { KeyEvent } from "./input";
 import type { Action } from "./keybinds";
 import type { RenderState } from "./state";
-import { buildMessageLines } from "./conversation";
+import { completeHistoryForNavigation } from "./historylayout";
 import { notificationLabel } from "./turncollapse";
 import type { Message } from "./messages";
-import { SIDEBAR_WIDTH } from "./sidebar";
 import { getScrollOffsetForViewStart } from "./chatscroll";
 import { hasOlderHistoryCursor } from "./historypagination";
 import {
@@ -197,23 +196,7 @@ function moveHistoryShiftJk(surface: HistorySurface, dir: number): void {
  */
 export function applyHistoryAction(action: Action, state: RenderState): boolean {
   state.pendingHistoryNavigation = null;
-  // Prompt-focused jumps can run before the deferred suffix has been rendered.
-  // Materialize the loaded window first; suffix rows keep their bottom offsets.
-  if (activeHistorySurface(state).kind === "chat" && state.deferredHistoryRender
-      && !state.deferredHistoryRender.complete) {
-    const rendered = buildMessageLines(state, Math.max(1, state.cols - (state.sidebar.open ? SIDEBAR_WIDTH : 0)));
-    const delta = rendered.lines.length - state.historyLines.length;
-    state.historyCursor = { ...state.historyCursor, row: state.historyCursor.row + delta };
-    state.historyVisualAnchor = { ...state.historyVisualAnchor, row: state.historyVisualAnchor.row + delta };
-    state.historyLines = rendered.lines;
-    state.historyWrapContinuation = rendered.wrapContinuation;
-    state.historyWrapJoiners = rendered.wrapJoiners;
-    state.historyCopyLines = rendered.copyLines;
-    state.historyMessageBounds = rendered.messageBounds;
-    state.historyLineAnchors = rendered.lineAnchors;
-    state.layout.totalLines = rendered.lines.length;
-    state.deferredHistoryRender = null;
-  }
+  if (activeHistorySurface(state).kind === "chat") completeHistoryForNavigation(state);
   const surface = activeHistorySurface(state);
   const lines = surface.lines;
   const cur = surface.cursor;
