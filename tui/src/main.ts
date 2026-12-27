@@ -746,6 +746,7 @@ function maybeRequestOlderHistory(): void {
 /** A switch or exit drops the client's replay queue. Leave the owner's
  * pending prompts on their original route for manual recall only. */
 function keepPendingPrompts(questions: Iterable<{ convId: string; query: string }>): void {
+  const reserved = state.sidebar.optimisticConversations;
   // Enter on a correction can still be waiting for removal or rewind.
   // Its photos and reply belong with the caption on the original daemon.
   const held = currentPullback()?.submit ?? currentEdit()?.submit;
@@ -753,7 +754,7 @@ function keepPendingPrompts(questions: Iterable<{ convId: string; query: string 
     const quote = takeReplyTarget(state);
     const metadata = quote ? { ...createMessageMetadata(Date.now(), state.model), replyTo: quote } : null;
     const images = state.pendingImages.length ? state.pendingImages : undefined;
-    const convId = state.convId && state.sidebar.optimisticConversations.has(state.convId) ? null : state.convId;
+    const convId = state.convId && reserved.has(state.convId) ? null : state.convId;
     state.routeDrafts.set({ role: "user", text: state.inputBuffer, images, metadata }, convId);
     clearPrompt(state);
     state.pendingImages = [];
@@ -763,13 +764,13 @@ function keepPendingPrompts(questions: Iterable<{ convId: string; query: string 
   // Only the old route can recall them. No command goes to the new daemon.
   for (const submission of pendingVoiceSubmissions) {
     removePendingVoiceEcho(submission);
-    state.routeDrafts.set(submission.message, submission.convId);
+    const blank = !submission.convId || reserved.has(submission.convId) || voiceChatGone(submission);
+    state.routeDrafts.set(submission.message, blank ? null : submission.convId);
   }
   pendingVoiceSubmissions.clear();
   for (const { resend } of pendingEdits.values()) {
     if (resend) state.routeDrafts.set(resend.message, resend.convId);
   }
-  const reserved = state.sidebar.optimisticConversations;
   for (const first of reserved.values()) {
     if (first) state.routeDrafts.set(first, null);
   }
@@ -1269,6 +1270,12 @@ function enqueuePendingAuthMessage(messageText: string, images?: ImageAttachment
 function removeMessageByReference(message: UserMessage): void {
   const idx = state.messages.indexOf(message);
   if (idx !== -1) state.messages.splice(idx, 1);
+}
+
+// A pending creation survives unrelated sidebar updates. If its row vanished
+// while the clip was uploading, its id can no longer receive or recover a send.
+function voiceChatGone(submission: SubmittedVoiceTranscription): boolean {
+  return !!submission.wasOptimistic && !conversationById(state.sidebar, submission.convId);
 }
 
 function isPendingVoiceVisible(submission: SubmittedVoiceTranscription): boolean {
@@ -2115,6 +2122,7 @@ function submitPendingVoiceTranscription(
     fastMode: state.fastMode,
     folderId: state.convId ? state.sidebar.currentFolderId : state.draftFolderId,
     wasStreaming: isStreaming(state),
+    wasOptimistic: !!state.convId && state.sidebar.optimisticConversations.has(state.convId),
     fromChat,
   };
   const correction = recall ?? edit;
@@ -2169,6 +2177,10 @@ function sendDirectTranscript(convId: string, submission: SubmittedVoiceTranscri
 }
 
 function sendVoiceTranscript(submission: SubmittedVoiceTranscription, finalText: string): void {
+  if (voiceChatGone(submission)) {
+    failPendingVoiceTranscription(submission, "Conversation no longer available.", finalText);
+    return;
+  }
   const visible = isPendingVoiceVisible(submission);
   const replyQuote = submission.message.metadata?.replyTo;
   const replyTo = replyQuote?.id;
@@ -2311,7 +2323,9 @@ function failPendingVoiceTranscription(
   pendingVoiceSubmissions.delete(submission);
   removePendingVoiceEcho(submission);
   const message = { ...submission.message, text: recovery };
-  if (visible ? occupied : !submission.convId) {
+  if (voiceChatGone(submission)) {
+    state.keptDrafts.set(message, null);
+  } else if (visible ? occupied : !submission.convId) {
     // Never join a failed correction (including its images and reply) to
     // newer typing, even when transcription beat the original edit receipt.
     state.keptDrafts.set(message, submission.convId);

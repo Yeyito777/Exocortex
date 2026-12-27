@@ -63,6 +63,8 @@ export interface SubmittedVoiceTranscription {
   fastMode: FastMode;
   folderId: string | null;
   wasStreaming: boolean;
+  /** The destination was still a local reservation when the user pressed Enter. */
+  wasOptimistic?: boolean;
   fromChat?: boolean;
 }
 

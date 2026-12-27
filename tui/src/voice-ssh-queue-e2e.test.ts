@@ -276,6 +276,45 @@ describe("voice recall real TUI flow", () => {
     expect(restarted.screen.plainRows().join("\n")).not.toContain(text);
   }, 20_000);
 
+  test.each(["pending", "confirmed", "refused", "refused before transcript"])("a voice follow-up stays recallable (creation %s)", async creation => {
+    if (process.platform === "win32") return;
+    const { proc, screen, holdSpace, fakeDaemon, localDaemon, runtime } = await launchVoiceTui("ssh");
+    proc.stdin.write("first prompt\r");
+    const create = await waitFor(() => fakeDaemon.commands.find(c => c.type === "new_conversation"));
+    const convId = create.convId!;
+    proc.stdin.write("follow up");
+    await waitFor(() => screen.plainRows().some(row => row.includes("follow up")));
+    await holdSpace();
+    proc.stdin.write("\r");
+    const upload = await waitFor(() => localDaemon.commands.find(isTranscribeAudioCommand));
+    if (creation === "confirmed") {
+      fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5",
+        effort: "high", fastMode: false });
+      await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+    } else if (creation.startsWith("refused")) {
+      fakeDaemon.broadcast({ type: "error", reqId: create.reqId, convId, message: "Creation refused" });
+      await waitFor(() => screen.plainRows().some(row => row.includes("Creation refused")));
+    }
+    if (creation === "refused before transcript") {
+      localDaemon.broadcast({ type: "transcription_result", reqId: upload.reqId, text: "dictated words" });
+      const rows = () => screen.plainRows().join("\n");
+      await waitFor(() => rows().includes("Conversation no longer available") || fakeDaemon.commands.filter(isUserMessageDispatchCommand).length > 1);
+      proc.stdin.write("\x17");
+      await waitFor(() => rows().includes("Edit message:"));
+      expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([create]);
+      expect(rows()).toContain("follow up dictated words");
+      return;
+    }
+    proc.kill("SIGTERM");
+    await proc.exited;
+    const file = join(runtime, "prompt-drafts", "unconfirmed", proc.pid + ".json");
+    // Ctrl-W can only reach a never-created chat's drafts from the blank prompt.
+    expect(JSON.parse(readFileSync(file, "utf8")).drafts).toContainEqual({
+      route: "ssh:fixture", convId: creation === "confirmed" ? convId : null, text: "follow up [dictation failed]",
+    });
+    expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([create]);
+  }, 20_000);
+
   test.each(["switch", "exit"])("%s keeps submitted dictation on its original route for manual recall", async action => {
     if (process.platform === "win32") return;
     const { proc, screen, holdSpace, fakeDaemon, localDaemon, relaunch } = await launchVoiceTui("ssh");
