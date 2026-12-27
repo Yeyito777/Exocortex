@@ -38,6 +38,18 @@ describe("ANSI viewport wrapping", () => {
 });
 
 describe("ANSI viewport wrapping SGR carry", () => {
+  test("a long paragraph of links reopens the current colors without replaying every earlier change", () => {
+    const background = "\x1b[48;2;0;5;15m";
+    const link = "\x1b[38;2;35;120;180m";
+    const text = "\x1b[38;2;220;230;240m";
+    const input = background + "\x1b[1m" + (link + "abc" + text + " xyz ").repeat(256) + "end";
+    const { lines, joins } = wrapAnsiLine(input, 7);
+    expect(lines.map((row, i) => joins[i] + stripAnsi(row)).join("")).toBe(stripAnsi(input));
+    expect(lines.at(-1)!.startsWith(background + "\x1b[1m")).toBe(true);
+    expect(lines.at(-1)!.endsWith(text + "end")).toBe(true);
+    expect(lines.join("").length).toBeLessThan(input.length * 6);
+  });
+
   test("a zero truecolor component is not a reset", () => {
     const { lines } = wrapAnsiLine("\x1b[1m\x1b[48;2;0;5;15mhello world", 6);
 

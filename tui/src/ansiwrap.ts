@@ -46,6 +46,34 @@ function updateActiveSgr(active: string, sequence: string): string {
   return lastReset === params.length - 1 ? "" : sequence;
 }
 
+/**
+ * Reopen a long run of Markdown styles without replaying every color change
+ * since the last reset. Replaying each link's colors on every subsequent row
+ * made the wrapped text quadratic. Leave compound or unfamiliar codes intact.
+ */
+function compactSgr(active: string): string {
+  if (active.length < 96) return active;
+  const sequences = active.match(/\x1b\[[0-9;]*m/g)!;
+  const seen = new Set<string>();
+  for (let i = sequences.length - 1; i >= 0; i--) {
+    const sequence = sequences[i]!;
+    const color = /^\x1b\[(38|48|58);(5;\d+|2;\d+;\d+;\d+)m$/.exec(sequence);
+    let key: string;
+    if (color && color[2]!.split(";").every(n => Number(n) <= 255)) {
+      key = color[1]!;
+    } else if (/^\x1b\[(?:[1-9]|2[2-9]|[34][0-7]|39|49|9[0-7]|10[0-7])m$/.test(sequence)) {
+      // Drop only exact repeats. E.g. 22 clears faint as well as bold.
+      key = sequence;
+    } else {
+      seen.clear();
+      continue;
+    }
+    if (seen.has(key)) sequences[i] = "";
+    else seen.add(key);
+  }
+  return sequences.join("");
+}
+
 interface AnsiRowTake {
   /** End of this row's text in the input. */
   lineEnd: number;
@@ -124,7 +152,7 @@ export function wrapAnsiLine(line: string, width: number): { lines: string[]; jo
     lines.push(taken.restStart !== -1 && taken.activeSgr ? text + ANSI_RESET : text);
     joins.push(pendingJoin);
     if (taken.restStart === -1) break;
-    carriedSgr = taken.activeSgr;
+    carriedSgr = compactSgr(taken.activeSgr);
     start = taken.restStart;
     pendingJoin = taken.join;
   }
