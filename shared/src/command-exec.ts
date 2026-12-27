@@ -220,10 +220,12 @@ export class ClientExecutor {
     child.stdout?.on("data", capture);
     child.stderr?.on("data", capture);
 
+    // Older peers can send delays beyond setTimeout's signed 32-bit
+    // range. Bun and Node would then stop the command after one millisecond.
     const timer = request.timeoutMs > 0 ? setTimeout(() => {
       timedOut = true;
       killTree(running);
-    }, request.timeoutMs) : undefined;
+    }, Math.min(request.timeoutMs, 2_147_483_647)) : undefined;
     timer?.unref();
 
     let settled = false;

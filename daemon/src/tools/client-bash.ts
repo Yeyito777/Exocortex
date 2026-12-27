@@ -12,7 +12,7 @@
  */
 
 import type { Tool, ToolResult } from "./types";
-import { getNumber, getString, summarizeParams } from "./util";
+import { getNumber, getString, summarizeParams, timerDelayMs } from "./util";
 import { formatCommandOutput } from "./bash";
 import { describeClientHost, runOnClientHost } from "../client-hosts";
 import * as convStore from "../conversations";
@@ -67,7 +67,7 @@ export const clientBash: Tool = {
     }, {
       command,
       ...(cwd ? { cwd } : {}),
-      timeoutMs: Math.round(timeoutSeconds * 1000),
+      timeoutMs: timerDelayMs(Math.max(1, Math.round(timeoutSeconds * 1000))),
     }, signal);
     if ("failure" in outcome) return { output: `Error: ${outcome.failure}`, isError: true };
 

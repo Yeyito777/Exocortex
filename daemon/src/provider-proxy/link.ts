@@ -43,6 +43,7 @@ import type { ClientHostInfo } from "@exocortex/shared/protocol";
 import { ClientExecutor, ExecLiveness, execStallMessage, localHostInfo } from "@exocortex/shared/command-exec";
 import { createAbortError } from "../abort";
 import { log } from "../log";
+import { timerDelayMs } from "../tools/util";
 
 const HELLO_TIMEOUT_MS = 30_000;
 const RECONNECT_DELAYS_MS: readonly number[] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
@@ -558,10 +559,11 @@ export class ProviderProxyLink {
         finish({ failure: execStallMessage(`${describeRemoteHost(host, this.alias)} (/proxy link to ${this.alias})`, phase, afterMs) });
       }, this.options.execLiveness?.ackMs, this.options.execLiveness?.silenceMs) : null;
       if (liveness) this.execAlive.set(execId, () => liveness.heard());
+      const responseTimeout = timerDelayMs(request.timeoutMs + EXEC_RESPONSE_GRACE_MS);
       const deadline = setTimeout(() => {
         this.trySend({ type: "provider_proxy_exec_cancel", execId });
-        finish({ failure: `${describeRemoteHost(host, this.alias)} did not answer within ${Math.round((request.timeoutMs + EXEC_RESPONSE_GRACE_MS) / 1000)}s.` });
-      }, request.timeoutMs + EXEC_RESPONSE_GRACE_MS);
+        finish({ failure: `${describeRemoteHost(host, this.alias)} did not answer within ${Math.round(responseTimeout / 1000)}s.` });
+      }, responseTimeout);
       deadline.unref?.();
       const onAbort = () => {
         this.trySend({ type: "provider_proxy_exec_cancel", execId });

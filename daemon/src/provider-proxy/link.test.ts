@@ -656,6 +656,24 @@ describe("client_bash over the link (the remote runs commands on this machine)",
     expect(await commandOfType(ssh, "provider_proxy_client_exec_result", "x1")).toMatchObject({ output: "mac-42\n", exitCode: 0, timedOut: false });
   });
 
+  test("long timeouts in either direction never overflow to a 1 ms timer", async () => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() } });
+    const link = makeLink(ssh.spawn, ["openai"]);
+    await link.waitReady(2_000);
+    const request = { command: "echo ok", timeoutMs: 30 * 86_400_000 };
+    const timers = spyOn(globalThis, "setTimeout");
+    try {
+      const remote = link.exec(request);
+      remoteSends(ssh, { type: "provider_proxy_client_exec", execId: "long", ...request });
+      const client = await commandOfType(ssh, "provider_proxy_client_exec_result", "long");
+      expect(await remote).toMatchObject({ exitCode: 0, timedOut: false });
+      expect(client).toMatchObject({ exitCode: 0, timedOut: false });
+      expect(timers.mock.calls.some(([, ms]) => Number(ms) > 2_147_483_647)).toBe(false);
+    } finally {
+      timers.mockRestore();
+    }
+  });
+
   test("clientHost: null offers nothing", async () => {
     const ssh = fakeSsh({ deps: { auth: stubAuth() } });
     const link = makeLink(ssh.spawn, undefined, undefined, { clientHost: null });

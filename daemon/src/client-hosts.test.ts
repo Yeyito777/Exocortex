@@ -218,6 +218,13 @@ describe("client_bash tool", () => {
     expect((await run({ command: "false" }, { exitCode: 1 })).result).toMatchObject({ output: "\n(exit code 1)", isError: true });
   });
 
+  test("positive client timeouts stay within the client's timer range", async () => {
+    for (const [seconds, ms] of [[0.0001, 1], [30 * 86_400, 2_147_483_647]]) {
+      const { request } = await run({ command: "echo ok", timeout_seconds: seconds }, {});
+      expect(request).toMatchObject({ timeoutMs: ms });
+    }
+  });
+
   test("passes cwd and timeout, and reports a timeout on the client", async () => {
     const { result, request } = await run({ command: "sleep 9", cwd: "/tmp", timeout_seconds: 2 }, {
       output: "partial", timedOut: true, signal: "SIGTERM", exitCode: null,
