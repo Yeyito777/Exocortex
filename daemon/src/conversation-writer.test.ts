@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, jest, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -163,18 +163,30 @@ test("a write that blocks goes behind everything posted before it", async () => 
   expect(store.getSummary("a")!.title).toBe("new");
 });
 
+/** Only the retry clock is advanced. The real worker must answer each
+ * write before the next change to the database's refusal trigger. */
+function useRetryClock() {
+  jest.useFakeTimers({ now: Date.now() });
+  cleanups.push(() => { jest.useRealTimers(); });
+}
+
 test("a posted write that is refused is made again with its newest value, by itself", async () => {
   const { store, writer, path, failed } = await open();
   chat(store, "a");
   await writer.settled();
   const allow = refuseWrites(path, "INSERT ON store_metadata", "NEW.key LIKE '%unread%'");
+  useRetryClock();
   store.saveUnreadCounts({ a: 1 });
   await writer.settled();
   expect(store.loadUnreadCounts()).toEqual({});
   store.saveUnreadCounts({ a: 2 });
   await writer.settled();
   allow();
-  for (let i = 0; i < 400 && store.loadUnreadCounts().a !== 2; i++) await Bun.sleep(5);
+  jest.advanceTimersByTime(499);
+  await writer.settled();
+  expect(store.loadUnreadCounts()).toEqual({});
+  jest.advanceTimersByTime(1);
+  await writer.settled();
   expect([store.loadUnreadCounts(), failed]).toEqual([{ a: 2 }, []]);
 });
 
@@ -188,7 +200,7 @@ test("a rename under way holds up neither what does not read it nor who waits fo
   expect([store.saving("a"), store.hasMessageMetadata("a", { queueEntryId: "none" })]).toEqual([true, false]);
   let stored = false;
   const saved = store.saved("a").then(() => { stored = true; });
-  await Bun.sleep(20);
+  await new Promise<void>(resolve => setImmediate(resolve));
   expect(performance.now() - at).toBeLessThan(1_000);
   expect(stored).toBe(false);
   disk.release();
@@ -204,6 +216,7 @@ test("columns of a conversation that is not loaded, refused and made again, do n
   const set = (id: string, fields: Parameters<typeof store.updateChatColumns>[1]) => store.updateChatColumns(id, fields, null);
   const before = row("a");
   const allow = refuseWrites(path, "UPDATE ON conversations", "NEW.title='old name' OR NEW.sort_order=77");
+  useRetryClock();
   // One refused, the next stored, then the first is made again.
   for (const id of ["a", "b"]) {
     set(id, { title: "old name", marked: true });
@@ -220,14 +233,13 @@ test("columns of a conversation that is not loaded, refused and made again, do n
   expect([b.title, b.pinned, b.sortOrder, b.marked]).toEqual(["new name", true, 2, true]);
   b.title = "newest name";
   store.save(b);
-  for (let i = 0; i < 400 && !row("a").pinned; i++) await Bun.sleep(5);
+  jest.advanceTimersByTime(500);
   await writer.settled();
   expect([row("a"), row("b")]).toEqual(["new name", "newest name"].map(title => ({ title, pinned: true, sortOrder: 2, marked: true })));
 });
 
 test("which chats are in the trash is known without a read, and stays true when a write is refused", async () => {
   const { store, writer, path } = await open();
-  const until = async (done: () => boolean) => { for (let i = 0; i < 2_000 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
   for (const id of ["a", "b", "c", "old"]) chat(store, id);
   store.remove("trashConversations", [["old"], true], ["old"]);
   const inTrash = () => { using db = new Database(path, { readonly: true }); return db.query<{ id: string }, []>("SELECT id FROM conversations WHERE deleted_at IS NOT NULL ORDER BY id").all().map(row => row.id); };
@@ -253,6 +265,7 @@ test("which chats are in the trash is known without a read, and stays true when 
     expect([known(), inTrash()]).toEqual([["old"], ["old"]]);
 
     // Refused: it is made again, and nobody gets the id meanwhile, also not after the list was read again.
+    useRetryClock();
     let allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NOT NULL");
     store.remove("trashConversations", [["a"], true], ["a"]);
     await writer.settled();
@@ -260,7 +273,9 @@ test("which chats are in the trash is known without a read, and stays true when 
     store.loadConversationIndex();
     expect(known()).toEqual(["a", "old"]);
     allow();
-    await until(() => inTrash().includes("a"));
+    jest.advanceTimersByTime(500);
+    await writer.settled();
+    expect(inTrash()).toEqual(["a", "old"]);
     // It cannot be restored: it is still there.
     allow = refuseWrites(path, "UPDATE ON conversations", "NEW.deleted_at IS NULL");
     expect(() => store.restoreConversationSummariesFromTrash(["a"])).toThrow("the disk is full");
@@ -271,8 +286,12 @@ test("which chats are in the trash is known without a read, and stays true when 
     allow = refuseWrites(path, "DELETE ON conversations", "1");
     store.remove("purgeConversations", [["b"]], ["b"]);
     expect(known()).toEqual(["a", "b", "old"]);
+    await writer.settled();
+    expect(store.hasDeleted("b")).toBe(true);
     allow();
-    await until(() => !store.hasDeleted("b"));
+    jest.advanceTimersByTime(500);
+    await writer.settled();
+    expect(store.hasDeleted("b")).toBe(false);
     store.remove("purgeConversations", [["c"]], ["c"]);
     expect(store.hasDeleted("c")).toBe(false);
     using other = new Database(path);
@@ -283,7 +302,8 @@ test("which chats are in the trash is known without a read, and stays true when 
     store.loadConversationIndex();
     expect(known()).toEqual(["a"]);
     store.remove("purgeConversations", [["a"]], ["a"]);
-    await until(() => !store.hasDeleted("a"));
+    await writer.settled();
+    expect(store.hasDeleted("a")).toBe(false);
     expect(read).not.toHaveBeenCalled();
   } finally { read.mockRestore(); }
 });
@@ -303,12 +323,13 @@ test("the last write before a stop, refused, is made again before the writer clo
   chat(store, "a");
   await writer.settled();
   const allow = refuseWrites(path, "INSERT ON store_metadata", "NEW.key LIKE '%unread%'");
-  const allowed = setTimeout(allow, 150);
+  let retries = 0;
   store.saveUnreadCounts({ a: 3 });
   expect(store.updateChatColumns("a", { title: "last" }, null)).toBe(true);
-  await store.finish(() => {});
+  // Refuse the original and the first shutdown retry, however slowly the worker runs.
+  await store.finish(() => { if (++retries === 2) allow(); });
+  expect(retries).toBe(2);
   await writer.stop();
-  clearTimeout(allowed);
   expect([store.loadUnreadCounts(), store.getSummary("a")!.title]).toEqual([{ a: 3 }, "last"]);
 });
 
@@ -318,8 +339,11 @@ test("stopping stores what is still queued", async () => {
   await writer.settled();
   const disk = await stopDisk(path);
   for (let i = 0; i < 5; i++) say(store, a, `${i}`);
-  const stopped = writer.stop();
-  setTimeout(disk.release, 50);
+  let finished = false;
+  const stopped = writer.stop().then(() => { finished = true; });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(finished).toBe(false);
+  disk.release();
   await stopped;
   expect(storedTexts(path, "a")).toEqual(["0", "1", "2", "3", "4"]);
 });
