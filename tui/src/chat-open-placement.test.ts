@@ -3,6 +3,7 @@ import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import * as conversation from "./conversation";
 import { advanceDeferredHistoryRender, invalidateHistoryRenderCache, layoutHistory } from "./historylayout";
 import { render } from "./render";
+import { recallWaitingMessage, showLoginRequired, waitForSignIn } from "./pendingauth";
 import { beginOlderHistoryLoad, olderHistoryDue, olderHistoryDueAfterLayout } from "./historypagination";
 import { scrollBy, scrollToTop } from "./chat";
 import { applyHistoryAction } from "./historycursor";
@@ -108,6 +109,21 @@ describe("scrolling through chat pages", () => {
     const queued = layoutHistory(state, 100, 30);
     expect(queued.lines.join("")).toContain("owner question");
     expect(queued.lines.join("")).toContain("Working");
+  });
+
+  test("recalling a wait at the top refreshes a later replay's duration", () => {
+    const state = chat();
+    const waiting = { role: "user" as const, text: "waiting for sign-in", metadata: meta(1_000) };
+    waitForSignIn(state, waiting);
+    showLoginRequired(state);
+    state.messages.push(user("sent from another client", 12_000),
+      { role: "system", text: "✗ Interrupted", metadata: null }, reply("replayed", true, 20_000));
+    layoutHistory(state, 100, 30);
+
+    expect(recallWaitingMessage(state, waiting)).toBe(true);
+    const rows = layoutHistory(state, 100, 30).lines.map(plain);
+    expect(rows.at(-1)).toContain("| 10s |");
+    expect(rows).toEqual(conversation.buildMessageLines({ ...state }, 100).lines.map(plain));
   });
 
   test("a live chat releases cached rows for waits, work and scrolling", () => {

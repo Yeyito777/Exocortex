@@ -1527,9 +1527,10 @@ export function buildMessageLines(
       let suffixStart = messageCount;
       while (suffixStart > s && suffixStart - 1 - shift >= s && sameAsCached(suffixStart - 1, suffixStart - 1 - shift)) suffixStart--;
       let boundary = Math.max(suffixStart, s) + 1;
-      // Chat durations read back past intermediate prompts. Keep rebuilding
-      // until the owner wait scan cannot reach the newly loaded messages.
-      if (chatView && suffixStart > s) {
+      // Chat durations read back past intermediate prompts. A change can
+      // remove the entire prefix, leaving the suffix at the very top.
+      const checkDurations = chatView && !unchanged;
+      if (checkDurations) {
         while (boundary <= messageCount) {
           const msg = messages[boundary - 1]!;
           if (msg.role === "assistant" && msg.metadata?.ownerReply !== undefined) break;
@@ -1557,7 +1558,7 @@ export function buildMessageLines(
       // A terminal notice ends the assistant segment. In Chat, a later
       // send still reads back to the prompt for its duration, so when
       // earlier messages changed keep rebuilding through that prompt.
-      const independentAfter = chatView && suffixStart > s ? isRealUserMessage : isAssistantMetadataBoundary;
+      const independentAfter = checkDurations ? isRealUserMessage : isAssistantMetadataBoundary;
       while (boundary <= messageCount && (!independentAfter(messages[boundary - 1]) || (order !== null && !settled[boundary - 1]))) boundary++;
       const lastDirty = Math.max(-1, ...dirty.filter(index => index < messageCount));
       // A user message (or notification) right after the boundary shares the boundary's bottom margin, so it
