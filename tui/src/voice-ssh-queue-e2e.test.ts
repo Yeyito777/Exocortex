@@ -276,9 +276,9 @@ describe("voice recall real TUI flow", () => {
     expect(restarted.screen.plainRows().join("\n")).not.toContain(text);
   }, 20_000);
 
-  test("a daemon switch keeps submitted dictation on its original route for manual recall", async () => {
+  test.each(["switch", "exit"])("%s keeps submitted dictation on its original route for manual recall", async action => {
     if (process.platform === "win32") return;
-    const { proc, screen, holdSpace, fakeDaemon, localDaemon } = await launchVoiceTui("ssh");
+    const { proc, screen, holdSpace, fakeDaemon, localDaemon, relaunch } = await launchVoiceTui("ssh");
     const rows = () => screen.plainRows().join("\n");
     const paste = (text: string) => proc.stdin.write("\x1b[200~" + text + "\x1b[201~\r");
     proc.stdin.write("original draft");
@@ -291,6 +291,17 @@ describe("voice recall real TUI flow", () => {
     const upload = await waitFor(() => localDaemon.commands.filter(isTranscribeAudioCommand)[1]);
     localDaemon.broadcast({ type: "transcription_result", reqId: first.reqId, text: "working part" });
     await waitFor(() => rows().includes("working part") && rows().includes("Transcribing…"));
+    if (action === "exit") {
+      proc.kill("SIGTERM");
+      await proc.exited;
+      const next = await relaunch();
+      await waitFor(() => next.screen.plainRows().some(row => row.includes("Delivery unconfirmed")));
+      const restored = next.screen.plainRows().join("\n");
+      expect(restored).toContain("original draft working part [dictation failed]");
+      expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+      expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);
+      return;
+    }
     paste("/ssh cancel");
     await waitFor(() => rows().includes("Connected daemon: local"));
     localDaemon.broadcast({ type: "transcription_result", reqId: upload.reqId, text: "late request" });

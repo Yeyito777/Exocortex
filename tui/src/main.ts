@@ -746,6 +746,14 @@ function maybeRequestOlderHistory(): void {
 /** A switch or exit drops the client's replay queue. Leave the owner's
  * pending prompts on their original route for manual recall only. */
 function keepPendingPrompts(questions: Iterable<{ convId: string; query: string }>): void {
+  voiceInput?.cleanup((submission, text) => { submission.message.text = text; });
+  // Also cover completed transcripts still waiting for an edit receipt.
+  // Only the old route can recall them. No command goes to the new daemon.
+  for (const submission of pendingVoiceSubmissions) {
+    removePendingVoiceEcho(submission);
+    state.routeDrafts.set(submission.message, submission.convId);
+  }
+  pendingVoiceSubmissions.clear();
   for (const { resend } of pendingEdits.values()) {
     if (resend) state.routeDrafts.set(resend.message, resend.convId);
   }
@@ -777,14 +785,7 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   // Its scopes belonged to the old endpoint too.
   state.instructionsModal = null;
   instructionsRouteSwitched(state);
-  voiceInput?.cleanup((submission, text) => { submission.message.text = text; });
   const previousCount = state.routeDrafts.size;
-  // Also cover completed transcripts still waiting for an edit receipt.
-  // Only the old route can recall them. No command goes to the new daemon.
-  for (const submission of pendingVoiceSubmissions) {
-    removePendingVoiceEcho(submission);
-    state.routeDrafts.set(submission.message, submission.convId);
-  }
   clearStreamTick();
   resetPrewarmer();
   clearDeferredHistoryRenderTimer();
@@ -796,7 +797,6 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   reconnectNavigationTarget = null;
   pendingStartingState = null;
   startingConversationLoad = null;
-  pendingVoiceSubmissions.clear();
 
   const sidebarOpen = state.sidebar.open;
   const updateStatus = state.sidebar.updateStatus;
@@ -3359,7 +3359,6 @@ function cleanup(): void {
     clearInterval(eventLoopLagTimer);
     eventLoopLagTimer = null;
   }
-  voiceInput?.cleanup();
   terminalControlBuffer?.dispose();
   terminalControlBuffer = null;
   terminalClipboardClient?.dispose();
