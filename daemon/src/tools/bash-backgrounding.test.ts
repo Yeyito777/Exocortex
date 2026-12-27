@@ -574,6 +574,9 @@ describe("bash explicit backgrounding", () => {
       timers.mockRestore();
       const current = await mockTask("current");
       try {
+        // A prior runner's delayed SIGKILL can fire while the two mocks start.
+        // Count only signals from the synchronous timeout or failure below.
+        current.kill.mockClear();
         if (trigger === "timeout") {
           (timeout as () => void)();
           expect(old.requests).toContain("stop");
