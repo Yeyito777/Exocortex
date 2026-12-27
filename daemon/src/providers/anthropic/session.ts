@@ -608,8 +608,8 @@ interface Turn {
   /** The turn's queued next-turn messages, sent in once Claude Code has started the turn. */
   source: QueuedInputSource | null;
   input: TurnInput | null;
-  /** Frames that arrive while taken input is committed, in order. */
-  backlog: SdkRecord[] | null;
+  /** SDK frames and host replies received while taken input is committed, in order. */
+  backlog: (SdkRecord | (() => void))[] | null;
   /** One bounded wait for the first receipt of a sent-only command on adoption. */
   receiptTimer?: ReturnType<typeof setTimeout> | null;
   /** Runtime exit behind frames waiting for an input save. */
@@ -953,8 +953,16 @@ export class ClaudeCodeSession {
           // finished replies for matching open calls on this main turn.
           if (!hostSignal.aborted && !abort?.aborted && !state.done) {
             for (const { toolCallId: id, toolName, output, isError, attachments, deferred } of results) {
-              if (deferred || !state.openToolUses.has(id) || state.toolNames.get(id) !== toolName) continue;
-              if (calls.some(call => call.id === id && call.name === toolName)) state.hostResults.set(id, { output, isError, attachments });
+              if (deferred || !calls.some(call => call.id === id && call.name === toolName)) continue;
+              const remember = () => {
+                if (state.openToolUses.has(id) && state.toolNames.get(id) === toolName) {
+                  state.hostResults.set(id, { output, isError, attachments });
+                } else if (turn.backlog && !state.toolNames.has(id)) {
+                  // Its tool_use may itself be held behind an input save.
+                  turn.backlog.push(remember);
+                }
+              };
+              remember();
             }
           }
           return results;
@@ -1479,7 +1487,10 @@ export class ClaudeCodeSession {
   private drainBacklog(turn: Turn): void {
     const backlog = turn.backlog ?? [];
     turn.backlog = null;
-    for (const message of backlog) this.route(message);
+    for (const message of backlog) {
+      if (typeof message !== "function") this.route(message);
+      else if (this.turn === turn) message();
+    }
     // Another started frame can have opened a new backlog for the same turn.
     if (turn.exit && !turn.backlog) this.runtimeExited(turn.exit.error);
   }

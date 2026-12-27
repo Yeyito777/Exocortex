@@ -1051,6 +1051,38 @@ describe("Claude Code processes outliving a turn", () => {
     expect(current.signal?.aborted).toBe(true);
   });
 
+  test.each(["lost echo", "received echo", "two saves"])("EOF keeps a completed host reply behind a pending input save (%s)", async mode => {
+    const { session, runtime, bind } = open();
+    const queue = new FakeQueue();
+    queue.set({ id: "one", text: "run it" });
+    if (mode === "two saves") queue.set(...queue.pending(), { id: "two", text: "now" });
+    const save = Promise.withResolvers<ApiMessage[]>();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState({ ...callbacks(rounds), onQueuedInput: () => save.promise }, "/work", "p1");
+    const turn = session.run(state, "go", async () => [
+      { toolCallId: "local", toolName: "exo", output: "Sent.", isError: false },
+    ], undefined, [], queue);
+    const host = await bind();
+    runtime().emit(lifecycle("p1", "started"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const inputs = sentInput(runtime());
+    expect(inputs.length).toBe(queue.pending().length);
+    runtime().emit(...inputs.map(input => lifecycle(String(input.uuid), "started")),
+      toolCall("call", "local", "mcp__exocortex__exo", {}));
+    await runtime().flush();
+    await host.execute([{ id: "local", name: "exo", input: {} }], host.signal);
+    if (mode === "received echo") runtime().emit(output("reply", "local", "Echo."));
+    await runtime().flush();
+    runtime().close();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    save.resolve([{ role: "user", content: "run it" }]);
+    await expect(turn).rejects.toThrow("exited before finishing");
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages[1].content).toMatchObject([
+      { tool_use_id: "local", is_error: false, content: mode === "received echo" ? "Echo." : "Sent." },
+    ]);
+  });
+
   test("EOF stops host tools while a received answer waits for its input save", async () => {
     const { session, runtime, bind } = open();
     const save = Promise.withResolvers<ApiMessage[]>();
