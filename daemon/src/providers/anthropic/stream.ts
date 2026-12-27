@@ -167,6 +167,8 @@ export interface ClaudeStreamState {
   callStartedAt: number | null;
   /** The call hit an API retry; like the agent loop's retried requests, it is not timed. */
   callRetried: boolean;
+  /** The API message whose unconfirmed deltas are live across a retry. */
+  streamingMessage?: { id: string; retrying?: boolean };
   sessionId: string | null;
   lastChainUuid: string | null;
   /** Context size of the latest API call (prompt incl. cache reads/writes). */
@@ -322,6 +324,18 @@ function handleStreamEvent(state: ClaudeStreamState, event: SdkRecord): void {
     case "message_start": {
       settleCallCost(state);
       const message = asRecord(event.message);
+      const id = str(message?.id);
+      if (state.streamingMessage?.id !== id) {
+        // Keep the tail for EOF until a different main-thread request
+        // actually starts. Confirmed assistant blocks survive the retry.
+        if (id && state.streamingMessage?.retrying && (state.pendingText || state.pendingThinking)) {
+          state.pendingText = "";
+          state.pendingThinking = "";
+          state.thinkingStartPending = false;
+          syncLiveTail(state);
+        }
+        state.streamingMessage = id ? { id } : undefined;
+      }
       if (!state.toolMessageId || state.toolMessageId !== message?.id) {
         commitFinishedHostRound(state);
         // A real SDK reply can still arrive after the next message_start.
@@ -965,6 +979,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       }
       if (message.subtype === "api_retry") {
         state.callRetried = true;
+        if (state.streamingMessage && (state.pendingText || state.pendingThinking)) state.streamingMessage.retrying = true;
         // No HTTP status: the request never got a response (DNS, connection).
         if (message.error_status === null || message.error_status === undefined) state.callbacks.onNetworkTrouble?.();
       }

@@ -1103,6 +1103,34 @@ describe("Claude Code processes outliving a turn", () => {
     expect(rounds[0].messages[1].providerData).toBeUndefined();
   });
 
+  test.each(["text", "thinking", "child", "same id", "no id", "before replacement"])("EOF after an API retry salvages only the live attempt (%s)", async mode => {
+    const { session, runtime } = open();
+    let tail = "";
+    const state = createClaudeStreamState({
+      ...callbacks(),
+      onText: chunk => { tail += chunk; },
+      onThinking: chunk => { tail += chunk; },
+      onBlocksUpdate: blocks => { tail = blocks.map(b => b.type === "text" || b.type === "thinking" ? b.text : "").join(""); },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", undefined, undefined);
+    const start = (id: string) => ({ ...callStart, event: { type: "message_start", message: { id, usage: { input_tokens: 1 } } } });
+    const delta = (text: string) => ({ type: "stream_event", event: { type: "content_block_delta", delta: mode === "thinking"
+      ? { type: "thinking_delta", thinking: text } : { type: "text_delta", text } } });
+    runtime().emit(init, start("first"), text("confirmed", "Keep."), delta("Old."),
+      { type: "system", subtype: "api_retry", attempt: 1, error_status: 503, parent_tool_use_id: mode === "child" ? "child" : null });
+    const replaced = mode === "text" || mode === "thinking";
+    if (replaced) runtime().emit(start("second"), delta("New."));
+    if (mode === "child") runtime().emit(start("second"));
+    if (mode === "same id") runtime().emit(start("first"));
+    if (mode === "no id") runtime().emit(callStart);
+    await runtime().flush();
+    runtime().close();
+    await expect(turn).rejects.toThrow("exited before finishing");
+    expect(tail).toBe(replaced ? "Keep.New." : "Keep.Old.");
+    expect(state.pendingText + state.pendingThinking).toBe(replaced ? "New." : "Old.");
+    expect(state.blocks).toEqual([{ type: "text", text: "Keep." }]);
+  });
+
   test.each(["", "Fi", "Fished.", "Finished."])("EOF keeps the confirmed answer in the live salvage tail after %j", async delta => {
     const { session, runtime } = open();
     const rounds: ProviderRound[] = [];
