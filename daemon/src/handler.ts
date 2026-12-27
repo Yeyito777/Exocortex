@@ -4475,7 +4475,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               changed = true;
               return false;
             }
-            const pullback = convStore.pullBackQueuedMessage(entry.id, () => withdrawQueuedSubagentNotification(current.id, current.subagentNotificationId));
+            const pullback = convStore.pullBackQueuedMessage(entry.id, () => withdrawQueuedSubagentNotification(current.id, current));
             if (!pullback) return false;
             saving = pullback;
             return true;
@@ -4483,7 +4483,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
           // A queued child report also has a durable retry record. Cancel both
           // copies before acknowledging, or a restart can bring the report back.
-          saving = Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);
+          saving = Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry)]);
           return ok;
         };
         const ok = cmd.requirePresent ? entry && !changed && await convStore.tryChangeQueuedInput(entry.id, remove) : remove();

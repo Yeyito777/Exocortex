@@ -1630,6 +1630,92 @@ describe("quiet subagent notices", () => {
     await until(() => listPendingSubagentNotifications().length === 0);
   });
 
+  test.each(["strict", "legacy", "new question"])("withdrawing an explicit report waits for its receipt and can retry a refused write (%s)", async mode => {
+    const { top, child, grandchild, runtime, server: s, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    const path = pendingSubagentNotificationsPath();
+    await diskSettled(path);
+    const fs = await import("node:fs/promises");
+    const rename = fs.rename;
+    const gate = Promise.withResolvers<void>();
+    let preflight = true, saving = false, refused = true;
+    const stall = spyOn(fs, "rename").mockImplementation(async (from, to) => {
+      if (to === path) {
+        if (preflight) preflight = false;
+        else {
+          saving = true;
+          await gate.promise;
+          if (refused) throw new Error("report receipt refused");
+        }
+      }
+      return rename(from, to);
+    });
+    try {
+      const report = await getExocortexToolRuntime(s as never)!.execute({ message: { conversation: "parent", text: "Explicit answer." } }, child);
+      expect(report.isError, report.output).toBe(false);
+      await until(() => saving);
+      const [entry] = getQueuedMessages(top);
+      const strict = mode !== "legacy";
+      const cancel = () => handle({} as never, { type: "unqueue_message", queueId: entry.id, ...(strict ? { requirePresent: true } : {}) });
+      let done = false;
+      const result = cancel().then(() => "accepted", () => "refused").finally(() => { done = true; });
+      await until(() => done || !!queuedMessageEdit(entry.id) || !getQueuedMessageById(entry.id));
+      const note = await pushQueuedMessage(top, "Separate note.", "next-turn", undefined, undefined, undefined, undefined, undefined,
+        { kind: "exo_send", sourceId: grandchild });
+      await handle({} as never, { type: "unqueue_message", queueId: note.id, requirePresent: true });
+      expect(done).toBe(false);
+      if (mode === "new question") runtime.relayFollowUp!(child, { kind: "exo_send", sourceId: top }, "One more thing.", 8);
+      gate.resolve();
+      expect(await result).toBe("refused");
+      await expect(cancel()).rejects.toThrow("report receipt refused");
+      expect(getQueuedMessageById(entry.id)).toEqual(strict ? entry : undefined);
+      refused = false;
+      await cancel();
+      expect(getQueuedMessages(top)).toHaveLength(0);
+      reloadPendingSubagentNotifications();
+      await resolveUncertainNotifications();
+      runtime.complete(child, text("Private work log."));
+      await queuedChangesStored();
+      expect(getQueuedMessages(top).map(e => e.automation?.kind)).toEqual(mode === "new question" ? ["subagent_completion"] : []);
+    } finally {
+      refused = false;
+      gate.resolve();
+      stall.mockRestore();
+      await handle.stop();
+    }
+  });
+
+  test.each(["early", "legacy", "verified", "other parent", "other sender"])(
+    "an explicit pullback during startup pays only the exact report (%s)", async mode => {
+      const { top, child, grandchild, runtime, handle } = family();
+      const { prepareSubagentReport } = await import("./subagent-notifications");
+      for (const id of [top, grandchild]) setActiveJob(id, new AbortController(), Date.now());
+      using intent = prepareSubagentReport(child, top);
+      await intent.ready;
+      const entry = await pushQueuedMessage(mode === "other parent" ? grandchild : top, "Early answer.", "next-turn",
+        undefined, undefined, undefined, intent.queueId, undefined, { kind: "exo_send", sourceId: mode === "other sender" ? grandchild : child });
+      reloadPendingSubagentNotifications();
+      const cancel = () => handle({} as never, {
+        type: "unqueue_message", queueId: entry.id, ...(mode === "legacy" ? {} : { requirePresent: true }),
+      });
+      if (mode === "verified") {
+        const path = pendingSubagentNotificationsPath(), tmp = `${path}.${process.pid}.tmp`;
+        mkdirSync(tmp);
+        try {
+          await resolveUncertainNotifications();
+          await expect(diskSettled(path)).rejects.toThrow();
+          await expect(cancel()).rejects.toThrow();
+        } finally { rmSync(tmp, { recursive: true }); }
+      }
+      await cancel();
+      reloadPendingSubagentNotifications();
+      await resolveUncertainNotifications();
+      runtime.complete(child, text("Private work log."));
+      await queuedChangesStored();
+      expect(getQueuedMessages(top).map(e => e.automation?.kind)).toEqual(mode.startsWith("other") ? ["subagent_completion"] : []);
+    },
+  );
+
   test("explicitly withdrawing a queued child notice also cancels delivery after restart", async () => {
     const { top, child, runtime, handle } = family();
     setActiveJob(top, new AbortController(), Date.now());

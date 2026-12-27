@@ -25,6 +25,7 @@ import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
 import { MAX_EXO_SUBAGENT_DEPTH, type Block, type StoredMessage, type SubagentQuestion, type TaskReply, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
+import type { QueuedMessage } from "./message-queue";
 import { hasMessageMetadata } from "./persistence";
 import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
@@ -595,6 +596,15 @@ function reportOwner(target: PendingSubagentNotification, queueId?: string): Pen
   }
 }
 
+/** Until the receipt is durable, the queue entry can be the only evidence
+ * the child reported. A withdrawal must not leave a fallback to send on boot. */
+function protectReportReceipt(queueId: string): void {
+  withdrawing.add(queueId);
+  void diskSettled(pendingSubagentNotificationsPath()).then(() => { withdrawing.delete(queueId); }, () => {
+    // Keep this ID so a pullback can retry the save.
+  });
+}
+
 /** Pay the questions this message could answer when it was written. */
 function markReported(targets: PendingSubagentNotification[], queueId?: string): PendingSubagentNotification[] {
   const dropped: PendingSubagentNotification[] = [];
@@ -618,6 +628,7 @@ function markReported(targets: PendingSubagentNotification[], queueId?: string):
     }
   }
   if (changed) save();
+  if (queueId) protectReportReceipt(queueId);
   return dropped;
 }
 
@@ -877,15 +888,25 @@ export function pullingBackSubagentNotification(id: string): boolean {
 }
 
 /** Only an explicit withdrawal cancels the notice. Delete/undo can still restore a lost queue entry. */
-export function withdrawQueuedSubagentNotification(queueId: string, notificationId?: string): Promise<void> | undefined {
+export function withdrawQueuedSubagentNotification(queueId: string, entry?: QueuedMessage): Promise<void> | undefined {
+  const notificationId = entry?.subagentNotificationId;
+  if (entry?.automation?.kind === "exo_send" && entry.id === queueId) {
+    ensureLoaded();
+    // A pullback can precede startup's async transcript checks. The actual
+    // queue entry proves this precise answer, including after a reparent.
+    const targets = [...notifications.values()].filter(record => record.childConvId === entry.automation?.sourceId
+      && record.pendingReports?.some(report => report.queueId === queueId && report.parentConvId === entry.convId));
+    if (targets.length) {
+      for (const record of markReported(targets, queueId)) if (record.state === "held") heldReceiptListener?.(record);
+    }
+  }
   if (notificationId && convStore.getQueuedMessageById(queueId)?.subagentNotificationId === notificationId) {
     ensureLoaded();
     if (notifications.has(notificationId)) return pullBackNotice(notificationId);
   }
   if (notificationId && acknowledgeSubagentNotification(notificationId)) withdrawing.add(queueId);
-  else if (withdrawing.has(queueId)) save(); // Also retries a refused write.
-  else return;
-  return diskSettled(pendingSubagentNotificationsPath()).then(() => { withdrawing.delete(queueId); });
+  if (!withdrawing.has(queueId)) return;
+  return pendingSubagentNotificationsStored().then(() => { withdrawing.delete(queueId); });
 }
 
 /** Explicit daemon stop cancels all autonomous post-start delivery/recovery. */
@@ -1128,6 +1149,7 @@ export async function resolveUncertainNotifications(ids: Iterable<string> = unce
       }
       if (changed) save();
     }
+    if (checking && answered) for (const report of reports) protectReportReceipt(report.queueId);
     uncertain.delete(id);
   }));
   // One failed read cannot let recovery run ahead of another parent's receipt.
