@@ -1288,9 +1288,9 @@ export class SqliteConversationStore implements ConversationRepository {
       }
       for (let index = 0; index < read.length; index++) blocks[part.first_block + index] = read[index]!;
       next = part.first_block;
-      if (tail) bytes += Buffer.byteLength(end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)) : part.json);
       // One part past the budget: a window is cut at a round start, told by the block before it.
       if (full) break;
+      if (tail) bytes += Buffer.byteLength(end > endBlock ? JSON.stringify(read.slice(0, endBlock - part.first_block)) : part.json);
       full = tail !== undefined && bytes > tail.bytes;
     }
     if (blockCount > 0 && !full && next !== 0) throw broken("parts are missing");
@@ -1299,6 +1299,7 @@ export class SqliteConversationStore implements ConversationRepository {
     let first = 0, whole: Block[] = [], cursor = 0, hintedUntil = 0, previousBytes = 0;
     return {
       entry: { ...entry, blocks },
+      ...(full && next !== 0 ? { partialTail: true } : {}),
       ...(foldedParts ? { wholeBlock: (block: number, remainingBytes: number) => {
         if (block >= first && block < first + whole.length) return whole[block - first]!;
         const previous = cursor;

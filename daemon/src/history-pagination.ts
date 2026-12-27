@@ -287,6 +287,8 @@ export interface HistoryWindowCandidate {
   entry: DisplayEntry;
   /** Serialized size of the whole entry when the caller already knows it. */
   bytes?: number;
+  /** The stored tail alone already exceeds the page budget. Earlier blocks are absent. */
+  partialTail?: boolean;
   /**
    * Set when the entry was read folded, every hidden block already elided:
    * reads the few blocks a folded client shows whole, newest first.
@@ -609,7 +611,10 @@ export function selectHistoryWindow(
       ? sliceAIEntry(source, 0, endBlockIndex)
       : source;
     if (limits.chatRanges && entry.type === "ai") entry = chatEntry(entry, candidate.index, inProgress);
-    let bytes = entry !== candidate.entry || candidate.bytes === undefined ? serializedBytes(entry) : candidate.bytes;
+    // Never stringify a sparse tail as a whole entry. The unread prefix
+    // alone would cost one JSON null per block on every backfill.
+    let bytes = candidate.partialTail ? Infinity
+      : entry !== candidate.entry || candidate.bytes === undefined ? serializedBytes(entry) : candidate.bytes;
     if (candidate.withImages && entry.type === "user") {
       withImages.set(selected.length, {
         entry: candidate.withImages,
@@ -664,7 +669,7 @@ export function selectHistoryWindow(
         if (tailStart > 0) {
           const tail = sliceAIEntry(entry, tailStart);
           selected.push(tail);
-          usedBytes += serializedBytes(tail);
+          if (withImages.size) usedBytes += serializedBytes(tail);
           startIndex = candidate.index;
           startBlockIndex = tailStart;
           break;

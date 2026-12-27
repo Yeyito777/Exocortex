@@ -487,6 +487,21 @@ test("multibyte blocks fit the wire budget and resume at the next absolute block
   }
 });
 
+test("expanded backfill does not serialize the unread prefix of an oversized turn", () => {
+  const conv = createConversation("expanded-window", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 80, 4096, "界");
+  const entries = expected(conv);
+  const options = { beforeBlockIndex: 123, byteBudget: 64 * 1024 };
+  const expectedPage = pageDisplayHistory(entries, 5, 1, options);
+  const stringify = spyOn(JSON, "stringify");
+  try {
+    const page = store.loadDisplayPage(conv.id, 5, 1, options)!;
+    expect(page.startBlockIndex).toBeGreaterThan(0);
+    expect(page.entries).toEqual(expectedPage.entries);
+    expect(stringify.mock.calls.some(([entry]) => entry?.type === "ai" && !entry.blocks[0])).toBe(false);
+  } finally { stringify.mockRestore(); }
+});
+
 test("a folded backfill restores only the split reply rounds near its cursor", () => {
   const conv = createConversation("reveal-window", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 96, 8 * 1024);
