@@ -309,4 +309,14 @@ describe("inline /queue command", () => {
 
     expect(tryCommand("/queue hello", state)).toBeNull();
   });
+
+  test("distinguishes trailing whitespace from pasted text after leading modifiers", () => {
+    const body = "The latest results are available for review. ".repeat(2_000);
+    for (const command of ["/queue", "/effort high", "/model openai gpt-5.4"]) {
+      const state = stateWithEfforts();
+      expect(tryCommand(command + "\t \n " + body, state)).toBeNull();
+      expect(state.messages).toEqual([]);
+      expect(tryCommand(command + "\t \n ", state)).not.toBeNull();
+    }
+  });
 });

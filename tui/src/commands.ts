@@ -110,19 +110,11 @@ function allCommands(): SlashCommand[] {
   ];
 }
 
-function isStandaloneOptionalArgCommand(text: string, commandName: string): boolean {
-  const parts = text.trim().split(/\s+/).filter(Boolean);
-  return parts.length >= 1 && parts.length <= 2 && parts[0] === commandName;
-}
-
-function isStandaloneNoArgCommand(text: string, commandName: string): boolean {
-  const parts = text.trim().split(/\s+/).filter(Boolean);
-  return parts.length === 1 && parts[0] === commandName;
-}
-
 /** The command `text` invokes on its own, or null when it is a prompt modifier inside a message. */
 function standaloneCommand(text: string): SlashCommand | null {
-  const name = text.split(/\s+/)[0];
+  // The fourth word is enough to distinguish even /model from a
+  // modifier before a pasted message. Trailing whitespace yields "".
+  const [name, first, second, third] = text.split(/\s+/, 4);
   const cmd = allCommands().find((command) => command.name === name);
   if (!cmd) return null;
   // A speed command followed by prose is a prompt modifier, even for a
@@ -131,9 +123,9 @@ function standaloneCommand(text: string): SlashCommand | null {
     && !/^\/(?:fast|ultrafast)(?:\s+(?:on|off))?\s*$/i.test(text)) {
     return null;
   }
-  if (cmd === EFFORT_COMMAND && !isStandaloneOptionalArgCommand(text, cmd.name)) return null;
-  if (cmd === MODEL_COMMAND && text.trim().split(/\s+/).length > 3) return null;
-  if (cmd === QUEUE_COMMAND && !isStandaloneNoArgCommand(text, cmd.name)) return null;
+  if (cmd === EFFORT_COMMAND && second) return null;
+  if (cmd === MODEL_COMMAND && third) return null;
+  if (cmd === QUEUE_COMMAND && first) return null;
   return cmd;
 }
 
