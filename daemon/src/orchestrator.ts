@@ -2395,6 +2395,12 @@ async function orchestrateAdmittedAssistantTurn(
         },
       };
 
+      // A provider can already have acted on an offered prompt when Stop
+      // arrives. Record that receipt ahead of its results, so a successor
+      // cannot send it again. Leave fresh input and restart replay alone.
+      const confirmed = taken && drained.every(entry => offeredQueueEntries.has(entry.id));
+      const canStore = () => turnIsCurrent() && (!ac.signal.aborted
+        || (confirmed && ac.signal.reason !== "daemon-restart" && !getDaemonShutdownMode()));
       const apiMsgs: import("./messages").ApiMessage[] = [];
       const injectedStored: StoredMessage[] = [];
       // Multiple queued prompts can be accepted in one drain. Build each rewind
@@ -2411,7 +2417,7 @@ async function orchestrateAdmittedAssistantTurn(
         : Math.max(liveConv.lastContextTokens ?? 0, estimateContextTokens(agentState.contextMessages, liveConv.provider));
       for (const qm of drained) {
         await prepareArchiveHashes(checkpointTranscript);
-        if (ac.signal.aborted) return [];
+        if (!canStore()) return [];
         const injectedStartedAt = Date.now();
         const contextCheckpoint = createStoredUserContextCheckpoint(
           liveConv,
@@ -2449,7 +2455,7 @@ async function orchestrateAdmittedAssistantTurn(
 
       // Commit the accepted user prompts before removing their durable queue
       // copies or broadcasting them.
-      if (ac.signal.aborted) return [];
+      if (!canStore()) return [];
       if (!taken) {
         // A move while preparing checkpoints can leave every entry unchanged
         // but invalidate the batch. Leave it queued for the next boundary.

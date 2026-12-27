@@ -835,6 +835,56 @@ describe("instant steering", () => {
     expect(events).toContainEqual(expect.objectContaining({ type: "user_message", queueId: "steer-staging", text: "use the staging config" }));
   });
 
+  for (const timing of ["before receipt", "during receipt", "restart", "unwind"] as const) {
+    test(`a provider's confirmed input stays before its tool result across Stop (${timing})`, async () => {
+      const convId = id("stop-receipt");
+      create(convId, "anthropic", "claude-opus-5-5");
+      const events: Array<Record<string, unknown>> = [];
+      const requests: unknown[] = [];
+      const accepted = timing === "before receipt" || timing === "during receipt";
+      const later = timing === "before receipt";
+      const fakeStream: typeof streamMessage = async (_provider, messages, _model, stream, options) => {
+        requests.push(withoutChatId(messages.at(-1)?.content));
+        if (requests.length > 1) return finalAnswer("done");
+        const queued = options!.queuedInput!;
+        const unsubscribe = queued.subscribe(() => {});
+        try {
+          await pushQueuedMessage(convId, "send once", "next-turn", undefined, undefined, undefined, "taken");
+          // An offered command with no receipt still belongs to the next turn.
+          if (later) await pushQueuedMessage(convId, "later", "next-turn", undefined, undefined, undefined, "offered");
+          const [input] = queued.pending();
+          const job = getActiveJob(convId)!;
+          if (timing === "before receipt") job.abort();
+          const receipt = stream.onQueuedInput!([input!]);
+          if (timing === "restart") beginDaemonShutdown("restart");
+          if (timing === "unwind") requestHistoryUnwind(convId, "replacement", job);
+          if (!job.signal.aborted) job.abort(timing === "restart" ? "daemon-restart" : undefined);
+          await receipt;
+          if (timing === "unwind") removeQueuedMessageById("taken");
+          if (accepted) stream.onProviderRound!({
+            blocks: [], outputTokens: 1, messages: [
+              { role: "assistant", content: [{ type: "tool_use", id: "cmd", name: "example", input: {} }] },
+              { role: "user", content: [{ type: "tool_result", tool_use_id: "cmd", content: "Sent." }] },
+            ],
+          });
+          throw new DOMException("Stopped", "AbortError");
+        } finally { unsubscribe(); }
+      };
+      try {
+        const outcome = await orchestrateSendMessage(server(events) as never, null, undefined, convId, "start", Date.now(), callbacks(fakeStream));
+        expect(outcome.aborted).toBe(true);
+        expect(requests).toEqual(later ? ["start", "later"] : ["start"]);
+        const history = loadPersisted(convId)!.messages;
+        expect(history.flatMap(row => row.metadata?.queueEntryId ?? [])).toEqual(later ? ["taken", "offered"] : accepted ? ["taken"] : []);
+        expect(events.filter(event => event.type === "user_message" && event.queueId === "taken")).toHaveLength(accepted ? 1 : 0);
+        if (accepted) expect(history.slice(0, 5).map(row => row.role)).toEqual(["user", "user", "assistant", "user", "system"]);
+        if (timing === "restart") expect(getQueuedMessages(convId).map(m => m.id)).toEqual(["taken"]);
+      } finally {
+        if (timing === "restart") resetDaemonShutdownModeForTest();
+      }
+    });
+  }
+
   test("a failed hash lookup releases the whole batch for another provider receipt", async () => {
     const convId = id("provider-input-retry");
     create(convId, "anthropic", "claude-opus-5-5");
