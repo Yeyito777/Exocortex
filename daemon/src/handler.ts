@@ -23,7 +23,7 @@ import { setApiKeyUsageRecordedListener } from "./providers/openai/api-key-usage
 import { API_CREDIT_ACCOUNT_KEY_PREFIX } from "./providers/anthropic/api-credits";
 import { setCreditSyncListener } from "./providers/anthropic/credit-sync";
 import { emitClaudeAccountsChanged } from "./providers/anthropic/account-events";
-import { encodeHistoryDelta, type HistoryResponse } from "@exocortex/shared/history-delta";
+import { encodeHistoryDelta, queueContentHash, type HistoryResponse } from "@exocortex/shared/history-delta";
 import { compactLiveBlock, describeLiveBlocks, encodeLiveBlocks, isLiveBlocksBase } from "@exocortex/shared/live-delta";
 import { chatPreview } from "./chat-preview";
 import { encodePagePush, pageBase, type PageBase } from "@exocortex/shared/history-push";
@@ -4326,7 +4326,18 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         await queueEntryTaken(id);
         const entry = id ? convStore.getQueuedMessageById(id) : undefined;
         let saving: Promise<unknown> | undefined;
+        let changed = false;
         const remove = () => {
+          // A provider withdrawal or a peer's save can yield between the
+          // initial lookup and this last point where removal can be refused.
+          if (entry && cmd.requirePresent && cmd.expectedContent !== undefined) {
+            const current = convStore.getQueuedMessageById(entry.id);
+            if (!current) return false;
+            if (queueContentHash(current) !== cmd.expectedContent) {
+              changed = true;
+              return false;
+            }
+          }
           const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
           // A queued child report also has a durable retry record. Cancel both
           // copies before acknowledging, or a restart can bring the report back.
@@ -4339,12 +4350,14 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           // would let the requester restore another copy into its draft.
           await convStore.queuedChangesStored();
           server.sendTo(client, { type: "error", reqId: cmd.reqId,
-            message: id && convStore.getQueuedMessageById(id) ? "This message is being delivered." : "This message is no longer queued." });
+            message: changed ? "This queued message changed."
+              : id && convStore.getQueuedMessageById(id) ? "This message is being delivered." : "This message is no longer queued." });
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client) });
           break;
         }
         await saving;
-        server.sendTo(client, { type: "ack", reqId: cmd.reqId, ...(cmd.convId ? { convId: cmd.convId } : {}) });
+        server.sendTo(client, { type: "ack", reqId: cmd.reqId, ...(cmd.convId ? { convId: cmd.convId } : {}),
+          ...(cmd.requirePresent && id ? { removedQueueId: id } : {}) });
         if (cmd.queueId) {
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [cmd.queueId] });
         }

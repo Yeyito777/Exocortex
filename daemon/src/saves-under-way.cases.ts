@@ -18,6 +18,7 @@ import type { streamMessage } from "./api";
 import type { Command } from "./protocol";
 import { isRealUserMessage } from "./messages";
 import { LoadedChats, type PreparedChatWrite } from "./chat-writes";
+import { queueContentHash } from "@exocortex/shared/history-delta";
 import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { withoutChatId } from "./chat-id-test-helpers";
 import { refuseMessages, refuseWrites, slowDisk, stopDisk, storedTexts } from "./slow-disk-test-helper";
@@ -672,6 +673,26 @@ test.each(["edit", "pullback"])("a second %s during an edit waits only on that e
     disk.release();
     convStore.clearQueuedMessages(id);
     convStore.clearActiveJob(id);
+  }
+});
+
+test("a pullback cannot discard a peer edit made after the selector opened", async () => {
+  const { id, client, queue, finish } = await busy();
+  const queueId = id + ":draft";
+  try {
+    queue("draft");
+    await client.wait(e => e.reqId === "draft" && e.type === "ack", "the queue save");
+    const pull = { type: "unqueue_message", queueId, requirePresent: true, expectedContent: queueContentHash({ convId: id, text: "draft" }) };
+    client.send({ type: "update_queued_message", queueId, text: "peer edit", reqId: "edit", timing: "message-end" });
+    expect((await client.wait(e => e.reqId === "edit", "a peer edit")).type).toBe("ack");
+    client.send({ ...pull, reqId: "stale" });
+    expect((await client.wait(e => e.reqId === "stale", "the stale pull")).type).toBe("error");
+    expect([...queued()]).toEqual(["peer edit"]);
+    client.send({ ...pull, reqId: "current", expectedContent: queueContentHash({ convId: id, text: "peer edit" }) });
+    expect(await client.wait(e => e.reqId === "current", "the current version")).toMatchObject({ type: "ack", removedQueueId: queueId });
+    expect([...queued()]).toEqual([]);
+  } finally {
+    await finish();
   }
 });
 

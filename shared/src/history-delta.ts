@@ -1,11 +1,18 @@
 import { createHash } from "node:crypto";
-import type { ConversationLoadedEvent, ConversationHistoryLoadedEvent } from "./protocol";
+import type { ConversationLoadedEvent, ConversationHistoryLoadedEvent, QueuedMessageInfo } from "./protocol";
 
 export type HistoryResponse = ConversationLoadedEvent | ConversationHistoryLoadedEvent;
 export const MAX_CACHED_HISTORY_ENTRIES = 2048;
 
 export function historyEntryHash(serialized: string): string {
   return createHash("sha256").update(serialized).digest("hex");
+}
+
+/** What Ctrl-W copies. A different prompt or image under the same queue id
+ * must survive a stale removal. Do not retransmit attachment bytes to check. */
+export function queueContentHash(entry: Pick<QueuedMessageInfo, "convId" | "text" | "images" | "replyTo">): string {
+  const images = (entry.images ?? []).map(image => [image.mediaType, historyEntryHash(image.base64)]);
+  return historyEntryHash(JSON.stringify([entry.convId, entry.text, entry.replyTo, images]));
 }
 
 /** Stateless, content-checked reuse: edits, trims and shifted windows need no
