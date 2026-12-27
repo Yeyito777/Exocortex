@@ -59,6 +59,8 @@ describe("Shift+M in the sidebar", () => {
 
   test("in Chat, manually marking an inbox-only conversation adds a visible badge", () => {
     const state = sidebarState("starred");
+    state.showTurnWork = false;
+    state.showAllMessages = false;
     summaryOf(state, "open").ownerChat = true;
     Object.assign(summaryOf(state, "starred"), { unread: true, unreadCount: 0 });
     expect(handleFocusedKey({ type: "char", char: "M" }, state)).toEqual({ type: "set_conversation_unread", convId: "starred", unread: true });
