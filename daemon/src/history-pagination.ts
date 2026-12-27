@@ -3,7 +3,7 @@ import type { DisplayEntry } from "./display";
 import type { ConversationRenderSnapshot, StoredDisplayHistoryPage } from "./conversations";
 import type { HistoryUpdatedEvent, HistoryViewport } from "./protocol";
 export type { HistoryViewport } from "./protocol";
-import { exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isReplyToolBoundary, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, splitReplyTextStart, type Block, type ImageAttachment } from "./messages";
+import { trackToolCalls, exoMessageOf, isAutomatedUserPrompt, isLegacyAgentMessage, isInformationalNotice, isModelNotice, isOwnerPrompt, isReactionEntry, isReplyToolBoundary, isSentMessageEntry, ownerRelayedText, splitAgentMessageHeader, splitReplyReveal, splitReplyTextStart, type Block, type ImageAttachment } from "./messages";
 
 export const INITIAL_HISTORY_TURNS = 5;
 export const BUFFERED_HISTORY_TURNS = 15;
@@ -237,8 +237,7 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
   const lastTool = blocks.findLastIndex(isReplyToolBoundary);
   const replyStart = hidden ? blocks.length : splitReplyTextStart(blocks, lastTool);
   // What it sent other agents (exo message): a chat only agents ran shows those (tui planAgentChat).
-  const failed = new Set<string>();
-  for (const block of blocks) if (block.type === "tool_result" && block.isError) failed.add(block.toolCallId);
+  const { failed } = trackToolCalls(blocks);
   const compact: Block[] = [];
   let from = 0;
   let tool = false;
@@ -250,7 +249,7 @@ function chatEntry(entry: Extract<DisplayEntry, { type: "ai" }>, index: number, 
     const block = blocks[i]!;
     if ((block.type === "text" && i >= replyStart)
         || (block.type === "tool_result" && block.images?.length)
-        || (block.type === "tool_call" && !failed.has(block.toolCallId) && exoMessageOf(block))) {
+        || (block.type === "tool_call" && !failed.has(block) && exoMessageOf(block))) {
       flush(i);
       compact.push(block);
       from = i + 1;

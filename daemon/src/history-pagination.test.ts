@@ -656,6 +656,18 @@ describe("Chat ranges", () => {
     expect(page.entries[3]).toMatchObject({ blocks: [{ type: "thinking", elided: { entry: 3, block: 0, end: 4 } }] });
   });
 
+  test.each([true, false])("a failed send cannot hide an earlier or later message reusing its call ID (failed first: %s)", firstFailed => {
+    const round = (isError: boolean) => [
+      { type: "tool_call" as const, toolCallId: "call_0", toolName: "exo", summary: "",
+        input: { message: { conversation: "parent", text: isError ? "failed" : "delivered" } } },
+      { type: "tool_result" as const, toolCallId: "call_0", toolName: "exo", output: "", isError },
+    ];
+    const entry: DisplayEntry = { type: "ai", metadata: null, blocks: [...round(firstFailed), ...round(!firstFailed)] };
+    const shown = pageDisplayHistory([user("go"), entry], 5, undefined, options).entries[1]!;
+    if (shown.type !== "ai") throw new Error("missing turn");
+    expect(shown.blocks.filter(block => block.type === "tool_call")).toEqual([round(false)[0]]);
+  });
+
   test("an exo message the turn sent stays whole for the agent chat; a failed one and other calls fold", () => {
     const send = (id: string, text: string) => ({ type: "tool_call" as const, toolCallId: id, toolName: "exo", input: { message: { conversation: "parent", text } }, summary: "", sentAt: 5 });
     const entry: DisplayEntry = { type: "ai", metadata: { startedAt: 1, endedAt: 9, model: "gpt-6-astra", tokens: 1, ownerReply: false }, blocks: [
