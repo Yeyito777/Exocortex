@@ -13,7 +13,8 @@ afterEach(() => {
 });
 afterAll(() => { if (template) rmSync(template, { recursive: true, force: true }); });
 function git(root: string, ...args: string[]) {
-  const config = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"];
+  // The fixture is discarded after the test. Don't start maintenance after every commit.
+  const config = ["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false"];
   return execFileSync("git", [...config, ...args], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 }
 function repo() {
@@ -44,11 +45,10 @@ function seed(root: string) {
 function response(status: string, ahead_by = 0): UpdateRequest {
   return (async () => Response.json({ status, ahead_by })) as UpdateRequest;
 }
-/** A new commit on the current branch changing one file. */
+/** Commit one of the tracked fixture files directly on the current branch. */
 function commitFile(root: string, path: string, content: string, message = "change") {
   writeFileSync(join(root, path), content);
-  git(root, "add", "-A");
-  git(root, "commit", "-m", message);
+  git(root, "commit", "-m", message, "--", path);
 }
 /** A commit that exists locally (as after a fetch) without moving main. */
 function commitTree(root: string, parent = "HEAD") {
