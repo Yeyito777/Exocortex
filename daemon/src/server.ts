@@ -44,12 +44,14 @@ function drained(socket: Socket): Promise<void> {
   });
 }
 
+type HeldWrite = string | Uint8Array | { execId: string; payload: string };
+
 export interface ConnectedClient {
   id: string;
   socket: Socket;
   subscriptions: Set<string>;
   /** Lines waiting for the one sendRead is writing. */
-  held?: Array<string | Uint8Array>;
+  held?: HeldWrite[];
   /** Until that one is written. */
   sendingRead?: Promise<unknown>;
   /** Subscribed pages opened folded, so canonical refreshes can omit hidden work too. */
@@ -316,9 +318,21 @@ export class DaemonServer {
       if (event.type === "queue_updated" && client.capabilities.has("queue-image-reuse")) {
         event = queueSnapshot(client, event);
       }
+      // A stalled read can outlast a client_bash deadline. Withdraw a
+      // command still waiting here instead of starting it just to cancel it.
+      if (client.held && (event.type === "client_exec_cancel" || event.type === "provider_proxy_client_exec_cancel")) {
+        const { execId } = event;
+        const index = client.held.findIndex(line => typeof line !== "string" && "execId" in line && line.execId === execId);
+        if (index >= 0) {
+          client.held.splice(index, 1);
+          return 0;
+        }
+      }
       const payload = JSON.stringify(event) + "\n";
-      if (client.held) client.held.push(payload);
-      else client.socket.write(payload);
+      if (client.held) {
+        client.held.push(event.type === "client_exec_request" || event.type === "provider_proxy_client_exec"
+          ? { execId: event.execId, payload } : payload);
+      } else client.socket.write(payload);
       return measureBytes ? Buffer.byteLength(payload) : 0;
     } catch {
       // Socket dead — client will be cleaned up on close.
@@ -352,7 +366,7 @@ export class DaemonServer {
     const { socket } = client;
     if (!canWrite(socket) || (client.providerProxyLink && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type))) { read.close(); return 0; }
     if (event.type === "conversations_list") client.hasState = true;
-    const held: Array<string | Uint8Array> = client.held = [];
+    const held: HeldWrite[] = client.held = [];
     const { [field]: first, ...rest } = event;
     const items = JSON.stringify(first).slice(1, -1);
     let bytes = 0;
@@ -378,7 +392,9 @@ export class DaemonServer {
     } finally {
       read.close();
       client.held = undefined;
-      if (canWrite(socket)) for (const line of held) socket.write(line);
+      if (canWrite(socket)) for (const line of held) {
+        socket.write(typeof line !== "string" && "payload" in line ? line.payload : line);
+      }
     }
     return bytes;
   }

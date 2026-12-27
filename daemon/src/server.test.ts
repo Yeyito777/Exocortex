@@ -190,6 +190,29 @@ describe("daemon replies during disconnect", () => {
     expect(write).not.toHaveBeenCalled();
   });
 
+  test("a cancelled client command waiting behind a multipart reply is never started", async () => {
+    const server = new DaemonServer("unused", () => {});
+    const connection = client();
+    const writes: string[] = [];
+    connection.socket.write = chunk => { writes.push(String(chunk)); return true; };
+    const command = { type: "client_exec_request" as const, execId: "first", command: "true", timeoutMs: 10_000 };
+    server.sendTo(connection, command);
+    const read = server.sendRead(connection, event, "outputs", { head: true, next: async () => null, close() {} });
+    // A stop for a previously sent command still has to reach the client.
+    const stop = { type: "client_exec_cancel" as const, execId: "first" };
+    server.sendTo(connection, stop);
+    server.sendTo(connection, { ...command, execId: "withdrawn" });
+    server.sendWith(connection, { ...event, reqId: "second" }, "outputs", Buffer.from("1"));
+    const kept = { ...command, execId: "kept" };
+    server.sendTo(connection, kept);
+    server.sendTo(connection, { ...stop, execId: "withdrawn" });
+    await read;
+
+    expect(writes.join("").trim().split("\n").map(line => JSON.parse(line))).toEqual([
+      command, event, stop, { ...event, reqId: "second", outputs: [1] }, kept,
+    ]);
+  });
+
   test("close during backpressure releases both reads without fetching another piece or flushing held lines", async () => {
     const server = new DaemonServer("unused", () => {});
     const connection = client();
