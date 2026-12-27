@@ -374,6 +374,13 @@ export function saveConversationSidebarState(state: ConversationSidebarState): v
   else jsonPersistence.saveConversationSidebarState(state);
 }
 
+/** The startup index can have a normalized folder. Repair only the duplicate order. */
+export function repairColdSortOrder(id: string, sortOrder: number): void {
+  if (!store().updateChatColumns(id, { sort_order: sortOrder }, null)) {
+    throw new Error(`Conversation not found: ${id}`);
+  }
+}
+
 export function hasConversationSidebarState(id: string): boolean {
   return backend === "sqlite" ? store().hasConversationSidebarState(id) : jsonPersistence.hasConversationSidebarState(id);
 }

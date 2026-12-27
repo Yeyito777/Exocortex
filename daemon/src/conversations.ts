@@ -2592,10 +2592,14 @@ export function loadFromDisk(): LoadFromDiskStats {
     if (its !== section) { section = its; seen.clear(); }
     if (seen.has(summary.sortOrder)) {
       summary.sortOrder += 0.001 * ++fixed;
-      const conv = get(summary.id);
-      if (conv) {
-        conv.sortOrder = summary.sortOrder;
-        markDirty(conv.id);
+      if (!conversations.has(summary.id) && storedInSqlite(summary.id)) {
+        persistence.repairColdSortOrder(summary.id, summary.sortOrder);
+      } else {
+        const conv = get(summary.id);
+        if (conv) {
+          conv.sortOrder = summary.sortOrder;
+          markDirty(conv.id);
+        }
       }
     }
     seen.add(summary.sortOrder);

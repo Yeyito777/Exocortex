@@ -3,7 +3,7 @@ import * as convStore from "./conversations";
 import * as persistence from "./persistence";
 import { prepareArchiveHashes } from "./conversation-loader";
 import { archiveWindow, isArchivedMessage } from "./conversation-window";
-import { createStoredUserContextCheckpoint, currentReplayHistoryPrefix, historyPrefixHash, isRealUserMessage, type StoredMessage } from "./messages";
+import { createConversation, createStoredUserContextCheckpoint, currentReplayHistoryPrefix, historyPrefixHash, isRealUserMessage, type StoredMessage } from "./messages";
 import { buildConversationApiContext } from "./context-compaction";
 import { orchestrateCompactConversation } from "./orchestrator";
 import type { streamMessage } from "./api";
@@ -12,6 +12,29 @@ import { withoutChatId } from "./chat-id-test-helpers";
 
 convStore.requireAsyncConversationLoading();
 afterEach(cleanupAsyncLoadingCase);
+
+test("startup repairs duplicate sort orders without loading the conversations", () => {
+  const chats = ["a", "b", "pinned"].map(name => {
+    const chat = createConversation(`duplicate-${name}`, "openai", "gpt-6.1-sol", 42, name);
+    ids.push(chat.id);
+    chat.pinned = name === "pinned";
+    chat.messages.push({ role: "user", content: name, metadata: null });
+    persistence.save(chat);
+    return chat;
+  });
+  persistence.settleSaves();
+  expect(convStore.loadFromDisk().deduplicatedSortOrders).toBe(1);
+  persistence.settleSaves();
+  for (const [i, chat] of chats.entries()) {
+    expect(convStore.getCached(chat.id)).toBeUndefined();
+    const sortOrder = i === 1 ? 42.001 : 42;
+    expect(convStore.getIndexedSummary(chat.id)?.sortOrder).toBe(sortOrder);
+    expect(persistence.load(chat.id)).toMatchObject({
+      sortOrder, pinned: chat.pinned, updatedAt: chat.updatedAt, messages: chat.messages,
+    });
+  }
+  expect(convStore.loadFromDisk().deduplicatedSortOrders).toBe(0);
+});
 
 test("cold get coalesces and strict synchronous access cannot block IPC", async () => {
   const id = seed({ largeOutputs: true });
