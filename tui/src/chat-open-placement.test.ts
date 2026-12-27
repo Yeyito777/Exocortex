@@ -126,7 +126,10 @@ describe("scrolling through chat pages", () => {
       entries: Array.from({ length: 8 }, (_, i) => ({ type: "user" as const, text: `earlier ${i}` })),
       historyStartIndex: 71, historyEndIndex: 79, historyStartUserIndex: 32, historyTotalEntries: 152, hasOlderHistory: true,
     }, state, daemon);
+    // The prepend already laid out every row to remap the viewport.
+    const remapped = state.historyLines;
     renderSilently(state);
+    expect(state.historyLines === remapped).toBe(true);
     expect(visibleRows(state)).toEqual(before);
     expect(olderHistoryDue(state)).toBe(false);
   });

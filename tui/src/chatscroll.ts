@@ -3,9 +3,9 @@
  */
 
 import { markRelayout } from "./smoothscroll";
-import { buildMessageLines, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
+import { buildMessageLines, type BuildMessageLinesResult, type RenderLineAnchor, type RenderLineSegment } from "./conversation";
 import { computeBottomLayout } from "./chatlayout";
-import { invalidateHistoryRenderCache, layoutHistory } from "./historylayout";
+import { invalidateHistoryRenderCache, layoutHistory, rememberHistoryRender } from "./historylayout";
 import { SIDEBAR_WIDTH } from "./sidebar";
 import type { RenderState } from "./state";
 import { isVisuallyBlankLine } from "./terminaltext";
@@ -436,7 +436,7 @@ function preserveViewportAcrossHistoryMutationFromRow(
   selectViewportAnchorRow: HistoryMutationViewportAnchor,
   useRenderedHistory = false,
   sameObjects = false,
-): void {
+): { width: number; result: BuildMessageLinesResult } | undefined {
   const { messageAreaHeight } = state.layout;
   if (messageAreaHeight <= 0) {
     mutate();
@@ -509,6 +509,7 @@ function preserveViewportAcrossHistoryMutationFromRow(
   state.historyMessageBounds = newRender.messageBounds;
   state.historyLineAnchors = newRender.lineAnchors;
   state.layout.totalLines = newRender.lines.length;
+  return { width: chatW, result: newRender };
 }
 
 function firstMovableHistoryRowInViewport(
@@ -535,7 +536,9 @@ function firstMovableHistoryRowInViewport(
  * the newly loaded page appears above it instead of replacing the viewport.
  */
 export function preserveViewportAcrossHistoryPrepend(state: RenderState, mutate: () => void): void {
-  preserveViewportAcrossHistoryMutationFromRow(state, mutate, firstMovableHistoryRowInViewport, true);
+  const remapped = preserveViewportAcrossHistoryMutationFromRow(state, mutate, firstMovableHistoryRowInViewport, true);
+  // Scrolled up, the next paint needs this exact full layout. At the bottom it can start with a suffix.
+  if (remapped && state.scrollOffset > 0) rememberHistoryRender(state, remapped.width, remapped.result);
 }
 
 /**

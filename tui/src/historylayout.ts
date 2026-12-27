@@ -298,10 +298,20 @@ function getHistoryRender(
   } else if (canUseDeferredHistoryRender(state, width)) {
     result = buildDeferredHistorySuffix(state, width, messageAreaHeight);
   } else {
-    markHistoryRenderComplete(state, width);
     result = buildMessageLines(state, width, { reuseArrays: true });
   }
 
+  return rememberHistoryRender(state, width, result, currentDurableSleepMetadataFrame);
+}
+
+/** Keep a layout made for the viewport, including one already built to remap it across a prepend. */
+export function rememberHistoryRender(
+  state: RenderState,
+  width: number,
+  result: BuildMessageLinesResult,
+  currentDurableSleepMetadataFrame = durableSleepMetadataFrame(state),
+): BuildMessageLinesResult {
+  if (!result.partial) markHistoryRenderComplete(state, width);
   if (state.pendingAI) return result;
   historyRenderCache.set(state, {
     width,
