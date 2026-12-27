@@ -131,7 +131,8 @@ export class HistoryCache {
     return base;
   }
 
-  private release(reqId: string): void {
+  /** Release the delta base when a view is cancelled without an answer. */
+  release(reqId: string): void {
     const pending = this.pending.get(reqId);
     if (!pending) return;
     this.pending.delete(reqId);

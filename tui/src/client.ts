@@ -602,7 +602,7 @@ export class DaemonClient {
         this.writeCommand({ type: "client_capabilities", capabilities: CLIENT_CAPABILITIES, clientHost: this.clientHostInfo() });
         if (active.finished) return;
         this.connectedViewCache = this.viewCacheFor(alias);
-        this.connectedViewCache.connected(command => this.writeCommand(command));
+        this.connectedViewCache.connected(command => this.writeCommand(command), id => this.historyCache.release(id));
         const replayedCommands = this.flushPendingCommands();
         if (active.finished) return;
         active.connected = true;

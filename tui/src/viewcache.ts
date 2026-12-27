@@ -615,6 +615,7 @@ export class ViewCache {
   private nextReqId = 0;
   private context: (() => ViewCacheContext) | null = null;
   private send: ((command: Command) => void) | null = null;
+  private releaseHistory?: (reqId: string) => void;
 
   constructor(
     readonly store: ViewCacheStore,
@@ -635,9 +636,10 @@ export class ViewCache {
    * A new connection: revisions from the last one may be stale. Asks for the
    * cached ones', with none too: the answer says copies can be fetched ahead.
    */
-  connected(send: (command: Command) => void): void {
+  connected(send: (command: Command) => void, releaseHistory?: (reqId: string) => void): void {
     this.reset();
     this.send = send;
+    this.releaseHistory = releaseHistory;
     if (this.store.dir !== null) void this.store.warm(READ_AHEAD);
     const ids = this.store.ids();
     if (ids.length === 0 && !this.ahead) return;
@@ -671,6 +673,7 @@ export class ViewCache {
     this.onScreenFetched.clear();
     this.prefetching = null;
     this.send = null;
+    this.releaseHistory = undefined;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
   }
@@ -987,9 +990,11 @@ export class ViewCache {
   private cancelLoad(id: string, backfillId?: string | null): void {
     this.loads.delete(id);
     this.cancelled.add(id);
+    this.releaseHistory?.(id);
     if (backfillId) {
       this.awaitingBackfill.delete(backfillId);
       this.cancelled.add(backfillId);
+      this.releaseHistory?.(backfillId);
     }
     // Like loads, bound even when answers never arrive (two ids per load).
     while (this.cancelled.size > 128) this.cancelled.delete(this.cancelled.keys().next().value!);

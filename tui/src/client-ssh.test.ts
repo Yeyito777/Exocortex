@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { DaemonClient } from "./client";
@@ -692,6 +692,42 @@ describe("DaemonClient SSH routing", () => {
       }
     });
   }
+
+  test("stalled sidebar peeks release their history slots for the next real open", async () => {
+    const child = respondingProbe({ type: "history_revisions", revs: {} });
+    const client = new DaemonClient(() => {}, undefined, false, { spawnSshProcess: () => child });
+    client.setViewCacheContext(() => ({
+      openConvId: null,
+      request: () => ({ turns: 5, backfillTurns: 10 }),
+      summary: () => ({ streaming: false }),
+    }));
+    try {
+      const alias = "slow-" + crypto.randomUUID();
+      client.ssh("connect", alias);
+      await waitFor(() => client.remoteAlias === alias);
+      (await client.connect()).releaseBootstrapEvents?.();
+      const reqId = client.loadConversation("kept");
+      child.stdout.write(JSON.stringify({ type: "conversation_loaded", reqId, convId: "kept", entries: [
+        { type: "user", text: "x".repeat(500), metadata: null },
+      ] }) + "\n");
+      await waitFor(() => client.viewCache.store.has("kept"));
+
+      // Each unanswered peek reserves the load and its optional backfill.
+      jest.useFakeTimers();
+      for (let i = 0; i < 32; i++) {
+        client.viewCache.selected("slow" + i);
+        jest.advanceTimersByTime(31_000);
+      }
+      jest.useRealTimers();
+      client.loadConversation("kept");
+      const writes = child.input.trim().split("\n").map(line => JSON.parse(line));
+      expect(writes.filter(command => command.peek)).toHaveLength(32);
+      expect(writes.at(-1).cachedEntryHashes).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+      client.disconnect();
+    }
+  });
 
   test("reconstructs incremental history before delivery and isolates caches by route", async () => {
     const spawned: FakeProcess[] = [];
