@@ -43,7 +43,7 @@ import {
   type UserMessageRowText,
 } from "./blockrenderer";
 import { isVisuallyBlankLine, sanitizeUntrustedText } from "./terminaltext";
-import { automationLabel, liveTurnAwaitsOwner, modelNoticeProvenance, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitingSince, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
+import { automationLabel, liveTurnAwaitsOwner, modelNoticeProvenance, noOwnerWords, type AgentChatInput, notificationProvenance, ownerWaitReader, notificationSource, ownerRelay, ownerTyped, ownerWords, parentPromptLabel, planHistory, type HistoryPlan, type PendingPlan } from "./turncollapse";
 
 const COMPACTION_SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const COMPACTION_SPINNER_INTERVAL_MS = 80;
@@ -291,11 +291,11 @@ function ownPromptOf(messages: readonly Message[], before: number, metadata: Mes
  * of its own, so it counts from his message. A turn answering nothing of his
  * keeps its own start, or a replay its work timer.
  */
-function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null): MessageMetadata | null {
+function chatTurnMetadata(messages: Message[], before: number, metadata: MessageMetadata | null, waitingSince: ReturnType<typeof ownerWaitReader>): MessageMetadata | null {
   if (!metadata) return metadata;
   const ownPrompt = ownPromptOf(messages, before, metadata);
   const promptAt = ownPrompt && ownPrompt.role === "user" && isOwnerPrompt(ownPrompt.text, ownPrompt.metadata) ? ownerSentAt(ownPrompt) ?? metadata.startedAt : metadata.startedAt;
-  const since = ownerWaitingSince(messages, before, metadata.startedAt);
+  const since = waitingSince(before, metadata.startedAt);
   if (since !== null) return { ...metadata, startedAt: ownPrompt ? Math.max(since, promptAt) : since };
   if (ownPrompt || metadata.workTimerStartedAt === undefined || metadata.workTimerStartedAt >= metadata.startedAt) return metadata;
   return { ...metadata, startedAt: metadata.workTimerStartedAt };
@@ -518,19 +518,35 @@ function sentImages(msg: { metadata: MessageMetadata | null }): HistoryImage[] {
  * time when nothing of the agent's is in yet). Null when the history doesn't say.
  */
 export function sentWorkStartedAt(messages: readonly Message[], index: number): number | null {
+  return sentWorkReader(messages)(index);
+}
+
+/** Carry the earliest work across sends, only within this layout and
+ * up to the next prompt. A partial layout may start mid-turn. */
+function sentWorkReader(messages: readonly Message[]) {
+  let through = 0;
+  let prompt: Extract<Message, { role: "user" }> | undefined;
   let start: number | null = null;
-  for (let at = index - 1; at >= 0; at--) {
-    const msg = messages[at]!;
-    if (msg.role === "user") {
-      // His message that waited in the queue counts from when he sent it.
-      const queuedAt = isOwnerPrompt(msg.text, msg.metadata) ? msg.metadata?.queuedAt : undefined;
-      return queuedAt === undefined ? start ?? msg.metadata?.startedAt ?? null : Math.min(start ?? Infinity, queuedAt);
+  return (end: number): number | null => {
+    const floor = through <= end ? through : 0;
+    let from = end;
+    while (from > floor && messages[from - 1]!.role !== "user") from--;
+    if (from !== through) {
+      start = null;
+      const prior = messages[from - 1];
+      prompt = prior?.role === "user" ? prior : undefined;
     }
-    if (msg.role !== "assistant" || !msg.metadata) continue;
-    const from = msg.metadata.startedAt;
-    if (start === null || from < start) start = from;
-  }
-  return start;
+    for (let at = from; at < end; at++) {
+      const msg = messages[at]!;
+      if (msg.role !== "assistant" || !msg.metadata) continue;
+      const t = msg.metadata.startedAt;
+      if (start === null || t < start) start = t;
+    }
+    through = end;
+    // His message that waited in the queue counts from when he sent it.
+    const queuedAt = prompt && isOwnerPrompt(prompt.text, prompt.metadata) ? prompt.metadata?.queuedAt : undefined;
+    return queuedAt === undefined ? start ?? prompt?.metadata?.startedAt ?? null : Math.min(start ?? Infinity, queuedAt);
+  };
 }
 
 /** Older history exists that is not loaded: the loaded window's first message is not the transcript's. */
@@ -1529,7 +1545,7 @@ export function buildMessageLines(
       while (suffixStart > s && suffixStart - 1 - shift >= s && sameAsCached(suffixStart - 1, suffixStart - 1 - shift)) suffixStart--;
       let boundary = Math.max(suffixStart, s) + 1;
       // Chat durations read back past intermediate prompts. Keep rebuilding
-      // until ownerWaitingSince cannot reach the newly loaded messages.
+      // until the owner wait scan cannot reach the newly loaded messages.
       if (chatView && suffixStart > s) {
         while (boundary <= messageCount) {
           const msg = messages[boundary - 1]!;
@@ -1620,6 +1636,8 @@ export function buildMessageLines(
   }
 
   const segmentMetadata = segmentMetadataReader(stored);
+  const waitingSince = ownerWaitReader(stored);
+  const sentStart = sentWorkReader(stored);
   let segmentImages: HistoryImage[] = carriedImages;
   /** Whether the assistant segment being built has shown any row (a rebuild starts at a segment's start). */
   let segmentShown = false;
@@ -1757,7 +1775,7 @@ export function buildMessageLines(
       const metadataLines = !metadata
         ? []
         : chatView
-          ? renderChatMetadata(chatTurnMetadata(stored, storedIndex(messageIndex), metadata), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
+          ? renderChatMetadata(chatTurnMetadata(stored, storedIndex(messageIndex), metadata, waitingSince), { ...chatMetadataOptions, active: msg === durableSleepAssistant })
           : renderMetadata(metadata, { ...metadataOptions, active: msg === durableSleepAssistant });
       if (metadataLines.length > 0) trimTrailingBlankAssistantContent(contentStart);
       // Attached images close the visible message (the run of fragments), right before its metadata.
@@ -1784,8 +1802,8 @@ export function buildMessageLines(
     } else if (msg.role === "system" && isSentMessageEntry(msg)) {
       pushSentMessage(msg, () => {
         // From its turn's start, or his message when that came later (he joined the turn).
-        const start = sentWorkStartedAt(stored, storedIndex(messageIndex));
-        const since = ownerWaitingSince(stored, storedIndex(messageIndex));
+        const start = sentStart(storedIndex(messageIndex));
+        const since = waitingSince(storedIndex(messageIndex));
         return start === null ? since : since === null ? start : Math.max(start, since);
       }, { next: continuesGroup(messageIndex), repeatsQuote: repeatsQuote(messageIndex) });
     } else if (msg.role === "system" && isReactionEntry(msg)) {
@@ -1941,7 +1959,7 @@ export function buildMessageLines(
       if (chatTyping) {
         const startedAt = Number.isFinite(queuedSince) && state.pendingAI.metadata
           ? queuedSince
-          : chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata)?.startedAt;
+          : chatTurnMetadata(state.messages, state.messages.length, state.pendingAI.metadata, waitingSince)?.startedAt;
         pushChromeLine(chatWorkingRow(startedAt ?? now, now, chatRetrying(state)), state.pendingAI, "turn_working");
         working = { row: lines.length - 1, startedAt };
       } else {

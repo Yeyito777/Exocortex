@@ -2,6 +2,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { acceptChatPreview, currentChatPreview } from "./chatpreview";
 import { buildMessageLines, dayDivider, sentWorkStartedAt, workingRowVisible } from "./conversation";
 import { chatModelName, formatDividerDate, renderChatMetadata } from "./metadata";
+import { ownerWaitReader } from "./turncollapse";
 import { chatViewActive, createInitialState, focusHistory, resetDraftConversationState, type RenderState } from "./state";
 import { chatMessageId, createPendingAI, type Message, type MessageMetadata, type UserMessage } from "./messages";
 import { handleFocusedKey } from "./focus";
@@ -816,6 +817,40 @@ describe("the chat view", () => {
     ];
     expect(sentWorkStartedAt(messages, 3)).toBe(3_000);
     expect(sentWorkStartedAt([user("x"), sent("s")], 1)).toBe(500);
+  });
+
+  test("sent updates during a long turn do not reread every earlier work fragment", () => {
+    const state = chatState();
+    const count = 100;
+    let starts = 0;
+    let stamps = 0;
+    state.messages.push(user("watch this"));
+    for (let i = 0; i < count; i++) {
+      const time = 500 + i * 8 * 60_000;
+      const fragment = reply("", undefined, time);
+      fragment.metadata = {
+        ...fragment.metadata!,
+        get startedAt() { starts++; return time; },
+        get ownerReply() { stamps++; return undefined; },
+      };
+      state.messages.push(fragment, at(sent("update " + i), time + 5_000));
+    }
+    expect(shows(state, "update 99")).toBe(true);
+    expect(stamps).toBeLessThan(15 * count);
+    expect(starts).toBeLessThan(20 * count);
+  });
+
+  test("a new run, a stored start and a reply stamp change which prompts still wait", () => {
+    const waitingSince = ownerWaitReader([
+      at(user("earlier"), 1_000), at(user("later"), 2_000), sent("working"),
+      reply("partial", undefined, 2_000), sent("update"), reply("finished", true, 4_000),
+    ]);
+    expect(waitingSince(2)).toBe(1_000);
+    expect(waitingSince(3, 2_000)).toBe(2_000);
+    expect(waitingSince(4, 4_000)).toBe(2_000);
+    expect(waitingSince(5)).toBe(2_000);
+    expect(waitingSince(6)).toBeNull();
+    expect(waitingSince(1)).toBe(1_000);
   });
 
   test("a loaded page of nothing but quiet work pages older history in instead of waiting for rows", () => {

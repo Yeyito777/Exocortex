@@ -627,23 +627,38 @@ export function liveTurnAwaitsOwner(messages: readonly Message[], startsTranscri
  * Older turns may have no reply stamps. Follow the run's start across replays
  * back to its original prompt, keeping any messages that joined it along the way.
  */
-export function ownerWaitingSince(messages: readonly Message[], end: number, runStartedAt?: number): number | null {
-  let since: number | null = null;
-  for (let index = Math.min(end, messages.length) - 1; index >= 0; index--) {
-    const msg = messages[index]!;
-    const found = ownerReplyMark(msg);
-    if (found === "stamped") break;
-    if (!msg.metadata) continue;
-    if (msg.role === "assistant" || (msg.role === "system" && msg.text === "✗ Daemon restarted")) {
-      runStartedAt = msg.metadata.startedAt;
+export function ownerWaitReader(messages: readonly Message[]) {
+  let previous: { end: number; run?: number; anyRun: boolean; since: number | null } | undefined;
+  return (end: number, run?: number): number | null => {
+    let since: number | null = null;
+    let runStartedAt = run;
+    let anyRun = false;
+    for (let index = Math.min(end, messages.length) - 1; index >= 0; index--) {
+      // Repeated sends in one turn walk back to the same prompt. Until
+      // another owner prompt enters the scan, its answer still applies
+      // for the same run, or any run when the stored work set the start.
+      if (since === null && previous?.end === index + 1 && (previous.anyRun || previous.run === runStartedAt)) {
+        since = previous.since;
+        anyRun ||= previous.anyRun;
+        break;
+      }
+      const msg = messages[index]!;
+      const found = ownerReplyMark(msg);
+      if (found === "stamped") break;
+      if (!msg.metadata) continue;
+      if (msg.role === "assistant" || (msg.role === "system" && msg.text === "✗ Daemon restarted")) {
+        runStartedAt = msg.metadata.startedAt;
+        if (since === null) anyRun = true;
+      }
+      if (found === "owner") {
+        const sentAt = ownerSentAt(msg) ?? msg.metadata.startedAt;
+        since = since === null ? sentAt : Math.min(since, sentAt);
+      }
+      if (since !== null && msg.role === "user" && msg.metadata.startedAt === runStartedAt) break;
     }
-    if (found === "owner") {
-      const sentAt = ownerSentAt(msg) ?? msg.metadata.startedAt;
-      since = since === null ? sentAt : Math.min(since, sentAt);
-    }
-    if (since !== null && msg.role === "user" && msg.metadata.startedAt === runStartedAt) break;
-  }
-  return since;
+    previous = { end, run, anyRun: anyRun || since === null, since };
+    return since;
+  };
 }
 
 /** A message the chat keeps even inside quiet work: a sent message, an error. */
