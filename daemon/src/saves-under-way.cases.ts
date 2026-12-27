@@ -651,6 +651,70 @@ test.each(["saved", "refused", "later snapshot", "removed", "failed neighbour re
   }
 });
 
+test.each(["pullback", "edit", "move"])("writer retry cannot restore a refused %s after an error", async mode => {
+  const { id, client } = await opened();
+  convStore.setActiveJob(id, new AbortController(), ++clock);
+  const keys = ["draft", "next"];
+  for (const key of keys) await convStore.pushQueuedMessage(id, key, "next-turn", undefined, null, undefined, key);
+  let allow: (() => void) | undefined = refuseWrites(path, "INSERT ON queued_messages", "instr(NEW.payload_json, 'replacement') OR (NEW.id='next' AND NEW.position=0)");
+  try {
+    const change = mode === "pullback" ? { type: "unqueue_message", requirePresent: true }
+      : mode === "edit" ? { type: "update_queued_message", text: "replacement", timing: "message-end" }
+      : { type: "move_queued_message", direction: "down" };
+    client.send({ ...change, queueId: "draft", reqId: "refused" });
+    expect((await client.wait(event => event.reqId === "refused", "a refused write")).type).toBe("error");
+    allow();
+    allow = undefined;
+    // The writer retries refused snapshots before its next blocking write.
+    persistence.removeConversationUnwindReceipt(id);
+    await convStore.allStored();
+    expect(convStore.getQueuedMessages(id).map(entry => entry.text)).toEqual(keys);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(keys);
+  } finally {
+    allow?.();
+    convStore.clearQueuedMessages(id);
+    convStore.clearActiveJob(id);
+  }
+});
+
+test.each(["saved", "refused"])("retrying a refused draft removal respects another pending chat edit (%s)", async mode => {
+  const { id, client } = await opened();
+  const peer = convStore.generateId();
+  ids.push(peer);
+  convStore.create(peer, "openai", "gpt-6.1-sol", "peer");
+  for (const chat of [id, peer]) convStore.setActiveJob(chat, new AbortController(), ++clock);
+  await convStore.pushQueuedMessage(peer, "original", "next-turn", undefined, null, undefined, "peer");
+  for (const key of ["draft", "next"]) await convStore.pushQueuedMessage(id, key, "next-turn", undefined, null, undefined, key);
+  // The second snapshot includes both proposals. In one case changing
+  // the peer's row allows this snapshot through before the rollback.
+  const when = "NEW.id='next' AND NEW.position=1" + (mode === "saved"
+    ? " AND EXISTS (SELECT 1 FROM queued_messages WHERE id='peer' AND instr(payload_json, 'original'))" : "");
+  let allow: (() => void) | undefined = refuseWrites(path, "INSERT ON queued_messages", when);
+  const disk = await stopDisk(path);
+  try {
+    client.send({ type: "unqueue_message", requirePresent: true, queueId: "draft", reqId: "pull" });
+    await until(() => !!convStore.queuedMessageEdit("draft"), "the pending pullback");
+    client.send({ type: "update_queued_message", queueId: "peer", text: "revision", timing: "next-turn", reqId: "edit" });
+    await until(() => !!convStore.queuedMessageEdit("peer"), "the concurrent edit");
+    disk.release();
+    expect((await client.wait(event => event.reqId === "pull", "the refused pullback")).type).toBe("error");
+    expect((await client.wait(event => event.reqId === "edit", "the other edit")).type).toBe(mode === "saved" ? "ack" : "error");
+    allow();
+    allow = undefined;
+    persistence.removeConversationUnwindReceipt(id);
+    const expected = [mode === "saved" ? "revision" : "original", "draft", "next"];
+    expect(convStore.listQueuedMessages().map(entry => entry.text)).toEqual(expected);
+    expect(persistence.loadQueuedMessages().map(entry => entry.text)).toEqual(expected);
+  } finally {
+    disk.release();
+    allow?.();
+    for (const chat of [id, peer]) {
+      convStore.clearQueuedMessages(chat);
+      convStore.clearActiveJob(chat);
+    }
+  }
+});
+
 test.each(["edit", "pullback"])("a second %s during an edit waits only on that entry", async action => {
   const { id, client } = await opened();
   convStore.setActiveJob(id, new AbortController(), ++clock);

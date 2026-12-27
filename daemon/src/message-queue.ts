@@ -581,9 +581,10 @@ function stageEdit(edit: QueueEdit, afterSave?: () => Promise<void> | undefined)
   else {
     edit.stored = saving.then(() => finish(true), async error => {
       finish(false);
-      // A snapshot already following this one can still contain the refused
-      // edit. Restore just these entries while keeping other pending changes.
-      if (pendingSnapshot !== null && messages.includes(before)) await saveQueue();
+      // The writer retries even the last refused snapshot. Replace it
+      // before returning the error, also correcting any later snapshots
+      // that included this edit while keeping other pending changes.
+      if (messages.includes(before)) await saveQueue();
       throw error;
     });
     void edit.stored.catch(() => {});
