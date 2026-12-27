@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { confirmEditMessage, openEditMessageModal } from "./editmessage";
 import { DaemonClient } from "./client";
 import { handleEvent, type DaemonActions } from "./events";
 import { createMessageMetadata, createPendingAI, type ImageAttachment, type UserMessage } from "./messages";
 import type { DisplayEntry, Event } from "./protocol";
 import { cancelQueuePrompt, confirmQueueMessage, openQueuePrompt } from "./queue";
 import { turnRequestId } from "./request-ids";
-import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, restoreUnconfirmedSends, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
+import { UNCONFIRMED_SEND_TTL_MS, holdOfflineSend, flushOfflineSends, noteResentDirectSends, noteOwnerSend, restoreUnconfirmedSends, keepUnconfirmedSends, trackDirectSend } from "./sendecho";
 import { createInitialState, isStreaming, type RenderState } from "./state";
 
 const CONV = "conv-send";
@@ -293,6 +294,55 @@ describe("optimistic direct sends", () => {
     handleEvent({ type: "error", reqId: turnRequestId(1_000, 1), convId: CONV, message: "Already streaming" }, state, daemon);
     expect(daemon.queued.map(call => call.convId)).toEqual([CONV]);
   });
+
+  test.each(["new text", "new quote", "new photo", "timing", "other chat", "later send", "plain reply"])(
+    "a refused direct message keeps the right quote and photo separate from %s", mode => {
+      const state = openState();
+      const daemon = fakeDaemon();
+      const photo: ImageAttachment = { mediaType: "image/png", base64: "YQ==", sizeBytes: 1 };
+      const original = send(state, "first", 1000, [photo]);
+      const quote = { id: "original", author: "agent" as const, excerpt: "choose", at: 320 };
+      if (mode !== "plain reply") original.metadata!.replyTo = quote;
+      const away = mode === "other chat" || mode === "later send";
+      if (away) handleEvent({ ...conversationLoaded([]), convId: "different" } as Event, state, daemon);
+      const nextQuote = mode === "new quote" || mode === "plain reply"
+        ? { convId: CONV, quote: { ...quote, id: "newer" } } : null;
+      const images = mode === "new photo" ? [{ ...photo, base64: "Yg==" }] : [];
+      const text = mode === "new quote" || images.length ? "" : "follow-up";
+      state.inputBuffer = text;
+      state.replyTarget = nextQuote;
+      state.pendingImages = [...images];
+      if (mode === "timing") openQueuePrompt(state, text);
+      handleEvent({ type: "error", reqId: turnRequestId(1000, 2), convId: CONV, message: "Refused" }, state, daemon);
+      if (away) handleEvent(conversationLoaded([earlierAnswer]), state, daemon);
+      expect(state.inputBuffer).toBe(text);
+      expect(state.replyTarget).toEqual(nextQuote);
+      expect(state.pendingImages).toEqual(images);
+      if (!away) expect(state.messages.at(-1)).toMatchObject({
+        role: "system", text: expect.stringContaining("Message not sent. Kept"),
+      });
+      if (mode === "timing") {
+        expect(confirmQueueMessage(state)).toEqual({ action: "send_direct", text, images: undefined });
+        expect(state.inputBuffer).toBe("");
+      }
+      if (mode === "later send") noteOwnerSend(state, CONV);
+      state.inputBuffer = "";
+      state.pendingImages = [];
+      state.replyTarget = null;
+      openEditMessageModal(state);
+      expect(confirmEditMessage(state)).toEqual({ action: "edit_waiting" });
+      expect(state.inputBuffer).toBe("first");
+      expect(state.pendingImages).toEqual([photo]);
+      expect(state.replyTarget as RenderState["replyTarget"]).toEqual(mode === "plain reply" ? null : { convId: CONV, quote });
+      state.inputBuffer = "";
+      state.pendingImages = [];
+      state.replyTarget = null;
+      handleEvent(conversationLoaded([earlierAnswer]), state, daemon);
+      expect(state.inputBuffer).toBe("");
+      expect(state.keptDrafts.size).toBe(0);
+      expect(daemon.queued).toEqual([]);
+    },
+  );
 
   test("any other rejection returns the message to the prompt with a clear error", () => {
     const state = openState();

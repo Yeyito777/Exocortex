@@ -9,7 +9,7 @@
  * - a rejected send never stays on screen looking sent. A send that lost the
  *   race to a turn the daemon started meanwhile (a notification, a wake) is
  *   queued for the end of that turn, as the queue prompt would have offered;
- *   any other rejection puts the text back in the prompt.
+ *   any other rejection returns the text to the prompt or keeps it for recall.
  *
  * The daemon confirms an accepted send with an ack carrying its turn request
  * id, an echo carrying its direct send id (on older daemons, its startedAt),
@@ -292,7 +292,7 @@ export function settleRejectedDirectSend(
   reqId: string | undefined,
   message: string,
   convId?: string,
-): "queued" | "restored" | "chat" | null {
+): "queued" | "restored" | "kept" | "chat" | null {
   const send = takeRejectedDirectSend(state, reqId, convId);
   if (!send) return null;
   const { text, images } = send.message;
@@ -305,8 +305,13 @@ export function settleRejectedDirectSend(
     daemon.queueMessage(send.convId, text, "message-end", images, { queueId, ...(replyTo ? { replyTo } : {}) });
     return "queued";
   }
-  if (!restoreRefusedPrompt(state, send, message)) return "chat";
-  if (!chatViewActive(state)) return "restored";
+  // Combining two replies in the prompt would silently change at least
+  // one recipient. Leave any newer reply or timing selection untouched.
+  const separate = send.convId === state.convId && (state.replyTarget?.convId === send.convId
+    || (send.message.metadata?.replyTo && (state.inputBuffer || state.pendingImages.length || state.queuePrompt)));
+  if (separate) state.keptDrafts.set(send.message, send.convId);
+  else if (!restoreRefusedPrompt(state, send, message)) return "chat";
+  if (!chatViewActive(state)) return separate ? "kept" : "restored";
   // The chat keeps his bubble where he sent it, marked, as for a send while a turn runs.
   recordFailedSend(state, { convId: send.convId, text, images, reason: message, at: send.startedAt });
   return "chat";
@@ -363,7 +368,7 @@ function insertFailedSend(state: RenderState, failed: FailedSend): void {
 
 export function recordFailedSend(
   state: RenderState,
-  send: { convId: string; text: string; images?: ImageAttachment[]; reason: string; at: number },
+  send: { convId: string; text: string; images?: ImageAttachment[]; reason: string; at: number; restore?: UserMessage },
 ): FailedSend {
   const failed: FailedSend = {
     convId: send.convId,
@@ -378,6 +383,12 @@ export function recordFailedSend(
     },
   };
   if (send.convId === state.convId) insertFailedSend(state, failed);
+  else if (send.restore) {
+    // A new send retires the failed bubble, but must not discard a draft
+    // that never made it back to its own prompt.
+    failed.restore = send.restore;
+    state.keptDrafts.set(send.restore, send.convId);
+  }
   state.failedSends = [...state.failedSends, failed];
   return failed;
 }
@@ -386,7 +397,7 @@ export function recordFailedSend(
 export function restoreRefusedPrompt(state: RenderState, send: Pick<UnconfirmedSend, "convId" | "startedAt" | "message">, reason: string): boolean {
   if (send.convId !== state.convId) {
     const { text, images } = send.message;
-    recordFailedSend(state, { convId: send.convId, text, images, at: send.startedAt, reason }).restore = send.message;
+    recordFailedSend(state, { convId: send.convId, text, images, at: send.startedAt, reason, restore: send.message });
     return false;
   }
   const quote = send.message.metadata?.replyTo;
@@ -404,7 +415,10 @@ export function restoreFailedSends(state: RenderState, convId: string): void {
     if (!state.messages.includes(failed.message)) insertFailedSend(state, failed);
     if (failed.restore && state.convId === convId && !state.inputBuffer && !state.pendingImages.length
         && state.replyTarget?.convId !== convId && !state.queuePrompt) {
-      restoreRefusedPrompt(state, { convId, startedAt: failed.at, message: failed.restore }, failed.reason);
+      // Manual recall consumes the same entry even if the bubble remains.
+      if (state.keptDrafts.delete(failed.restore)) {
+        restoreRefusedPrompt(state, { convId, startedAt: failed.at, message: failed.restore }, failed.reason);
+      }
       delete failed.restore;
     }
   }

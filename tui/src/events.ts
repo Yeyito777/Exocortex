@@ -209,6 +209,10 @@ export function handleEvent(
       const rejectedSend = settleRejectedDirectSend(state, daemon, event.reqId, event.message, event.convId);
       // Sent from the chat: its bubble stays where he sent it, marked not delivered.
       if (rejectedSend === "queued" || rejectedSend === "chat") break;
+      if (rejectedSend === "kept") {
+        pushSystemMessage(state, `✗ Message not sent. Kept in this window. ${event.message}`, theme.error);
+        break;
+      }
       if (rejectedSend === "restored") {
         pushSystemMessage(state, `✗ Message not sent: ${event.message}. It is back in the prompt.`, theme.error);
         break;

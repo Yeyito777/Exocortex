@@ -1530,6 +1530,31 @@ describe("sending while a turn runs", () => {
     expect(shows(state, "book the Copa one")).toBe(false);
   });
 
+  test.each(["here", "offscreen queue"])("a later send keeps a refused Chat reply available for recall (%s)", mode => {
+    const state = chatState();
+    const convId = state.convId!;
+    const quote = { id: "prior", author: "agent" as const, excerpt: "a question", at: 123 };
+    const echo: UserMessage = { role: "user", text: "my answer", metadata: { ...meta(1000), replyTo: quote } };
+    state.inputBuffer = "something else";
+    if (mode === "here") {
+      trackDirectSend(state, convId, echo);
+      expect(settleRejectedDirectSend(state, {}, turnRequestId(1000, 1), "refused")).toBe("chat");
+    } else {
+      state.convId = "other";
+      state.queuedMessages.push({ id: "q1", convId, optimistic: true, fromChat: true, text: echo.text,
+        replyQuote: quote, replyTo: quote.id, timing: "message-end", source: "daemon" });
+      expect(settleRejectedQueueRequest(state, queueRequestId("q1"), "refused")).toBe("chat");
+      state.convId = convId;
+      restoreFailedSends(state, convId);
+    }
+    expect(state.inputBuffer).toBe("something else");
+    expect(rows(state).some(line => line.includes("not delivered"))).toBe(true);
+    noteOwnerSend(state, convId);
+    expect(state.failedSends).toEqual([]);
+    expect([...state.keptDrafts]).toEqual([[expect.objectContaining({ text: echo.text,
+      metadata: expect.objectContaining({ replyTo: quote }) }), convId]]);
+  });
+
   test("a refused send while idle is the same bubble, in place, not a red line under the reply", () => {
     const state = chatState();
     state.messages.push(user("hi"), reply("hello", true));

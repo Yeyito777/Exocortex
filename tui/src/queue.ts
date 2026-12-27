@@ -230,10 +230,9 @@ export function settleRejectedQueueRequest(state: RenderState, reqId: string | u
   }
   // The chat keeps the failed bubble where it was sent. Never overwrite
   // fresh text, photos or a new reply target to return a refused prompt.
-  const failed = recordFailedSend(state, { convId, text, images, reason, at });
-  if (state.convId !== convId) {
-    failed.restore = draft;
-  } else if (!state.inputBuffer && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
+  recordFailedSend(state, { convId, text, images, reason, at, restore: draft });
+  if (state.convId !== convId) return "chat";
+  if (!state.inputBuffer && !state.pendingImages.length && state.replyTarget?.convId !== convId && !state.queuePrompt) {
     replacePrompt(state, text);
     state.pendingImages = [...(images ?? [])];
     if (quote) state.replyTarget = { convId, quote };
