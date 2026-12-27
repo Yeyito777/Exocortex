@@ -58,12 +58,12 @@ function runnerVerified(record: PersistedBackgroundTask): boolean {
 /** Stop a recovered task's processes. Retry later on an inconclusive identity check. */
 function stopTaskProcesses(record: PersistedBackgroundTask): boolean | undefined {
   const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
-  if (commandAlive === undefined) return undefined;
   if (commandAlive) return killProcessGroup(record.pid);
-  // The shell has exited, so its group's id is no longer proof of anything
-  // here. The runner knows whether the group is still the command's.
+  // If the shell exited or its identity is unknown, only a verified
+  // runner can still know whether the group is the command's.
   const runnerAlive = processIdentityMatches(record.runnerPid, record.runnerStartTime);
-  if (!runnerAlive) return runnerAlive;
+  if (runnerAlive === undefined) return undefined;
+  if (!runnerAlive) return commandAlive;
   if (process.platform === "win32" || !runnerVerified(record)) return false;
   try { return process.kill(record.runnerPid, "SIGTERM"); } catch { return false; }
 }
@@ -191,11 +191,11 @@ export class BackgroundTaskRecovery {
           // its record. The foreground call already requested a stop.
           if (cancelledBeforeDetach && runnerAlive) continue;
           const commandAlive = processIdentityMatches(record.pid, record.processStartTime);
-          if (commandAlive === undefined) continue;
+          if (commandAlive === undefined && !runnerAlive) continue;
           // A runner outlives its shell while a job the shell left behind
           // holds the output, and records the completion itself after that.
           if (runnerAlive && (commandAlive || this.adopted.has(recordPath) || runnerVerified(record))) {
-            this.adopt(recordPath, record, commandAlive);
+            this.adopt(recordPath, record, commandAlive === true);
             continue;
           }
 

@@ -202,7 +202,9 @@ export function processIdentityMatches(pid: number, expectedStartTime?: string):
   if (process.platform === "linux") {
     const actual = linuxStartTime(pid);
     if (actual === null) return false;
-    if (actual === undefined) return undefined;
+    // Detaching can also race an unreadable stat file. While that PID
+    // exists, no recorded ticks means neither a match nor a proven exit.
+    if (actual === undefined || !expectedStartTime) return undefined;
     return actual === expectedStartTime;
   }
   try {

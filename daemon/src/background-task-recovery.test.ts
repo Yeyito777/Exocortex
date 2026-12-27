@@ -306,6 +306,41 @@ describe("background task restart recovery", () => {
     },
   );
 
+  test.skipIf(process.platform !== "linux").each(["runner", "command"])("missing %s start ticks do not establish that the runner exited", async target => {
+    const directory = mkdtempSync(join(tmpdir(), "exocortex-background-ticks-"));
+    const taskId = "bash:123:missing-ticks";
+    const path = backgroundTaskRecordPath(taskId, directory);
+    // One stat read failed on detach. The runner is still draining
+    // output before publishing the completion.
+    const record: PersistedBackgroundTask = {
+      version: 1, state: "running", taskId, ownerConversationId: "ticks-owner",
+      toolName: "bash", title: "build", startedAt: 100, backgroundedAt: 110,
+      originDaemonPid: process.pid + 1, runnerPid: process.pid,
+      runnerStartTime: target === "command" ? readProcessStartTime(process.pid) : undefined,
+      pid: target === "command" ? process.pid : 0,
+      outputPath: join(directory, "output"), cwd: directory,
+    };
+    writeBackgroundTaskRecord(path, record);
+    const completion = Promise.withResolvers<BackgroundTaskCompletion>();
+    const recovery = new BackgroundTaskRecovery({
+      onConversationChanged() {}, onComplete: (_id, result) => completion.resolve(result),
+    }, { directory, hasConversation: () => true, hasDeliveredCompletion: async () => false });
+    try {
+      const adopted = recovery.start();
+      expect(readBackgroundTaskRecord(path)?.state).toBe("running");
+      expect(adopted).toBe(target === "runner" ? 0 : 1);
+      writeBackgroundTaskRecord(path, {
+        ...record, state: "completed",
+        completion: { endedAt: 120, exitCode: 0, signal: null, byteTruncated: false },
+      });
+      recovery.enableCompletionDelivery();
+      expect(await completion.promise).toMatchObject({ taskId, exitCode: 0, outputPath: record.outputPath });
+    } finally {
+      recovery.stop();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   test("uses the exit recorded while recovery was checking a running task", async () => {
     const directory = mkdtempSync(join(tmpdir(), "exocortex-background-race-"));
     const taskId = "bash:123:exiting";
