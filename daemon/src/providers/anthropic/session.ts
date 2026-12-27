@@ -41,7 +41,7 @@ import { MAIN_ACCOUNT_ID } from "./accounts";
 import { ApiCreditUsageMeter, type ApiCreditKey } from "./api-credits";
 import { endsInterruptedTurn, REPLAYED_FIELD, resultPromptUuids, startsClaudeTurn, type RelayHistoryMark, type RelayResumePoint } from "./relay-protocol";
 import { claudeSessionDir, SessionReminders } from "./session-reminders";
-import { agentTitlesInHistory, commitInterruptedRound, finalizeClaudeStream, pushClaudeMessage, takeQueuedInput, type ClaudeStreamState } from "./stream";
+import { agentTitlesInHistory, answersPrompt, commitInterruptedRound, finalizeClaudeStream, pushClaudeMessage, takeQueuedInput, type ClaudeStreamState } from "./stream";
 import type { AnthropicAssistantProviderData } from "./types";
 
 type SdkRecord = Record<string, unknown>;
@@ -1125,6 +1125,12 @@ export class ClaudeCodeSession {
   }
 
   private dispatch(message: SdkRecord): void {
+    // A child result is only liveness. In particular it cannot end the
+    // interrupt drain or the wait for a receipt from the main thread.
+    if (message.type === "result" && message.parent_tool_use_id) {
+      this.turn?.state.callbacks.onActivity?.();
+      return;
+    }
     if (message.type === "command_lifecycle") this.reportsLifecycle = true;
     const sessionId = str(message.session_id);
     if (sessionId) this.sessionId = sessionId;
@@ -1142,6 +1148,7 @@ export class ClaudeCodeSession {
 
   private trackForegroundCalls(message: SdkRecord): void {
     if (message.type === "result") {
+      if (this.turn && !this.discard && !answersPrompt(this.turn.state, message)) return;
       this.foregroundCalls.clear();
       this.earlyTaskIds.clear();
     } else if (message.type === "assistant" && !message.parent_tool_use_id) {

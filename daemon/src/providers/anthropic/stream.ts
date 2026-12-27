@@ -131,9 +131,9 @@ export interface ClaudeStreamState {
   planLimited: boolean;
   /** The account's subscription was refused outright (ClaudeSubscriptionBlockedError), seen before the result. */
   subscriptionBlock?: { kind: string | null; text: string } | null;
-  /** uuid of the prompt Exocortex sent; only the result answering it ends the turn. Null ends on any result. */
+  /** UUID of the initial prompt, or null for a turn Claude Code started itself. */
   promptUuid: string | null;
-  /** uuids of queued input Claude Code took into the turn; a result answering one ends it too. */
+  /** UUIDs of queued inputs in the order Claude Code took them in. */
   inputUuids: string[];
   /** Blocks and messages not yet committed as a round. */
   blocks: ContentBlock[];
@@ -577,14 +577,16 @@ export function commitInterruptedRound(state: ClaudeStreamState): void {
  * Whether a result answers Exocortex's prompt. Claude Code also runs turns of
  * its own: for finished background tasks, and on resuming a session whose
  * process died with some running, a model-less report. A turn without a
- * prompt shows one of those and ends with its result.
+ * prompt ends with any result until it takes in queued input. After that,
+ * a tagged result must cover the latest started input, even on replay.
  */
-function answersPrompt(state: ClaudeStreamState, message: SdkRecord): boolean {
-  if (!state.promptUuid) return true;
+export function answersPrompt(state: ClaudeStreamState, message: SdkRecord): boolean {
+  const expected = state.inputUuids.at(-1) ?? state.promptUuid;
+  if (!expected) return true;
   const uuids = Array.isArray(message.user_message_uuids)
     ? message.user_message_uuids
     : typeof message.user_message_uuid === "string" ? [message.user_message_uuid] : [];
-  if (uuids.length > 0) return uuids.some(uuid => uuid === state.promptUuid || state.inputUuids.includes(uuid));
+  if (uuids.length > 0) return uuids.includes(expected);
   return asRecord(message.origin)?.kind !== "task-notification";
 }
 

@@ -658,6 +658,21 @@ describe("Claude Code processes outliving a turn", () => {
     expect(runtime().prompts.map(prompt => String(prompt.uuid))).toEqual(["p1", "p2"]);
   });
 
+  test("a child result cannot end the drain of an interrupted turn", async () => {
+    const { session, runtime } = open();
+    const controller = new AbortController();
+    const first = session.run(createClaudeStreamState(callbacks(), "/work", "p1"), "first", undefined, controller.signal);
+    controller.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    const next = session.run(createClaudeStreamState(callbacks(), "/work", "p2"), "next", undefined, undefined);
+    runtime().emit(
+      { ...result(null), parent_tool_use_id: "agent" },
+      text("a1", "Discard me."), result("p1"),
+      init, text("a2", "Only this."), result("p2"),
+    );
+    expect((await next).text).toBe("Only this.");
+  });
+
   test.each(["before", "after"])("an interrupt rejection can only close the process until its result arrives (%s)", async when => {
     const { session, runtime } = open();
     const interrupt = Promise.withResolvers<never>();
@@ -933,6 +948,18 @@ describe("moving a running tool call to the background", () => {
     expect(runtime().moved).toEqual(["main"]);
   });
 
+  test.each(["child", "previous", "task"])("an unrelated result leaves the foreground call movable (%s)", async kind => {
+    const { session, runtime } = open();
+    const unrelated = kind === "child" ? { ...result(null), parent_tool_use_id: "child" }
+      : kind === "previous" ? result("previous") : answering("task");
+    const { turn } = await runningTurn(session, runtime, call("a1", "t1", "build"), foregroundTask("b1", "t1"), unrelated);
+    const moving = session.backgroundForegroundCalls();
+    runtime().emit(output("u1", "t1", "moved"), text("a2", "done"), result("p1"));
+    await turn;
+    expect(moving).toBe(true);
+    expect(runtime().moved).toEqual(["t1"]);
+  });
+
   test("a refusal is reported, and the call can be asked for again", async () => {
     const { convId, session, runtime } = open();
     const { turn } = await runningTurn(session, runtime, call("a1", "t1", "sleep 60"), foregroundTask("b1", "t1"));
@@ -1032,6 +1059,25 @@ describe("queued next-turn messages", () => {
     expect(events).toEqual(["round:assistant", "input:and test it"]);
     // What came before the input is a round of its own, resumable after it.
     expect(rounds[0].messages[0]).toMatchObject({ role: "assistant", providerData: { anthropic: { sessionId: SESSION, resumeAt: "a1" } } });
+  });
+
+  test.each(["success", "error"])("a late %s for the previous prompt cannot end the answer to a started input", async kind => {
+    const { session, runtime } = open();
+    const queue = new FakeQueue();
+    queue.set({ id: "q", text: "test it" });
+    const events: string[] = [];
+    const turn = session.run(createClaudeStreamState(takingCallbacks(events), "/work", "p1"), "build", undefined, undefined, [], queue);
+    runtime().emit(lifecycle("p1", "started"));
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const uuid = String(sentInput(runtime())[0].uuid);
+    runtime().emit(
+      text("a1", "Built."), result("p1"), lifecycle(uuid, "started"),
+      { ...result("p1"), is_error: kind === "error", errors: ["stale"] },
+      init, text("a2", "Tested."), result(uuid),
+    );
+    expect((await turn).text).toBe("Tested.");
+    expect(events).toEqual(["round:assistant", "input:test it"]);
+    expect(wakes).toEqual([]);
   });
 
   test("one Claude Code took in is not sent again while it is being committed, whatever else is queued meanwhile", async () => {
@@ -1658,7 +1704,7 @@ describe("Claude Code processes outliving the daemon", () => {
     expect(session.isClosed).toBe(true);
   });
 
-  test.each(["both", "first", "neither"] as const)("EOF waits for both input saves and requires the final answer (answered=%s)", async answeredInputs => {
+  test.each(["both", "first", "neither", "stale first"] as const)("EOF waits for both input saves and requires the final answer (answered=%s)", async answeredInputs => {
     const { session, runtime, queue, uuid } = await detachWithQueue();
     queue.set({ id: "q1", text: "and test it" }, { id: "q2", text: "then publish" });
     const first = Promise.withResolvers<ApiMessage[]>();
@@ -1678,6 +1724,7 @@ describe("Claude Code processes outliving the daemon", () => {
     if (answeredInputs !== "neither") runtime().emit(text("a1", "Built."), answered("p1", uuid));
     runtime().emit(lifecycle(next, "started"));
     if (answeredInputs === "both") runtime().emit(init, text("a2", "Done."), result(next));
+    if (answeredInputs === "stale first") runtime().emit(answered("p1", uuid));
     await runtime().flush();
     runtime().close();
     await new Promise<void>(resolve => setImmediate(resolve));
