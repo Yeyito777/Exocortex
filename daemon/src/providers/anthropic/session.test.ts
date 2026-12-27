@@ -23,6 +23,7 @@ import type { RelayHello, RelayResumePoint } from "./relay-protocol";
 import type { HostToolBinding } from "./host-tools";
 import { claudeSessionDir } from "./session-reminders";
 import { createClaudeStreamState } from "./stream";
+import { buildClaudeUserContent, planClaudePrompt } from "./prompt";
 
 const SESSION = "22222222-2222-2222-2222-222222222222";
 const KEY = claudeSessionKey("claude-opus-5-5", "high", "/work");
@@ -835,6 +836,53 @@ describe("Claude Code processes outliving a turn", () => {
       { tool_use_id: "t2", content: "Interrupted before this tool call finished.", is_error: true },
     ]);
     expect(rounds[0].messages[1].providerData).toBeUndefined();
+  });
+
+  test.each(["", "Fi", "Fished.", "Finished."])("EOF keeps the confirmed answer in the live salvage tail after %j", async delta => {
+    const { session, runtime } = open();
+    const rounds: ProviderRound[] = [];
+    let tail = "";
+    let syncs = 0;
+    const state = createClaudeStreamState({
+      ...callbacks(rounds),
+      onText: chunk => { tail += chunk; },
+      onBlocksUpdate: blocks => {
+        syncs++;
+        tail = blocks.map(block => block.type === "text" ? block.text : "").join("");
+      },
+    }, "/work", "p1");
+    const turn = session.run(state, "go", undefined, undefined);
+    runtime().emit(init, call("a1", "t1", "build"), output("u1", "t1", "ok"));
+    if (delta) runtime().emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: delta } } });
+    runtime().emit(text("a2", "Finished."));
+    await runtime().flush();
+    runtime().close();
+    await expect(turn).rejects.toThrow("exited before finishing");
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].messages.at(-1)?.providerData?.anthropic?.resumeAt).toBe("u1");
+    expect(tail).toBe("Finished.");
+    expect(syncs).toBe(delta === "Finished." ? 0 : 1);
+  });
+
+  test.each(["missing", "partial", "confirmed"])("a successful result recovers a missing assistant payload without reusing the preceding tool checkpoint (%s)", async delivery => {
+    const { session, runtime } = open();
+    const rounds: ProviderRound[] = [];
+    const state = createClaudeStreamState(callbacks(rounds), "/work", "p1");
+    const turn = session.run(state, "go", undefined, undefined);
+    runtime().emit(init, call("a1", "t1", "build"), output("u1", "t1", "ok"));
+    if (delivery === "partial") runtime().emit({ type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "Fin" } } });
+    if (delivery === "confirmed") runtime().emit(text("a2", "Finished."));
+    runtime().emit({ ...result("other"), result: "Unrelated." }, { ...result("p1"), uuid: "result-id", result: "Finished." });
+    const done = await turn;
+    expect(done.text).toBe("Finished.");
+    expect(done.blocks).toEqual([{ type: "text", text: "Finished." }]);
+    expect(done.transcriptMessages).toMatchObject([{ role: "assistant", content: [{ type: "text", text: "Finished." }] }]);
+    const followup: ApiMessage = { role: "user", content: "Next." };
+    const saved = JSON.parse(JSON.stringify([...rounds[0].messages, ...done.transcriptMessages!, followup]));
+    const plan = planClaudePrompt(saved, "/work");
+    expect(plan.resume?.resumeAt).toBe(delivery === "confirmed" ? "a2" : "u1");
+    expect(JSON.stringify(buildClaudeUserContent(plan.pending)).match(/Finished\./g) ?? []).toHaveLength(delivery === "confirmed" ? 0 : 1);
+    expect(session.planInput(plan.pending)).toMatchObject({ kind: "prompt", messages: [followup] });
   });
 
   test("a failed turn ends the process and its tasks", async () => {

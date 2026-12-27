@@ -138,6 +138,8 @@ export interface ClaudeStreamState {
   /** Blocks and messages not yet committed as a round. */
   blocks: ContentBlock[];
   messages: ApiMessage[];
+  /** SDK assistant payloads already delivered, including committed rounds. */
+  assistantUuids: Set<string>;
   /** Deltas not yet confirmed by an SDK assistant payload. */
   pendingText: string;
   pendingThinking: string;
@@ -242,6 +244,7 @@ export function createClaudeStreamState(
     inputUuids: [],
     blocks: [],
     messages: [],
+    assistantUuids: new Set(),
     pendingText: "",
     pendingThinking: "",
     toolNames: new Map(),
@@ -424,17 +427,36 @@ function* newMessageBlocks(state: ClaudeStreamState, message: SdkRecord): Genera
   }
 }
 
+/** The live tail is also what the orchestrator can save on an unexpected EOF. */
+function syncLiveTail(state: ClaudeStreamState): void {
+  // A text sync would replace an open tool. Its round commits the canonical
+  // blocks directly and restores any subsequent deltas when it closes.
+  if (!state.callbacks.onBlocksUpdate || state.openToolUses.size) return;
+  const tail = state.blocks.filter(block => block.type === "text" || block.type === "thinking");
+  if (state.pendingThinking) tail.push({ type: "thinking", text: state.pendingThinking, signature: "" });
+  if (state.pendingText) tail.push({ type: "text", text: state.pendingText });
+  state.callbacks.onBlocksUpdate(tail);
+}
+
 function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): void {
+  const uuid = str(message.uuid);
+  if (uuid) {
+    if (state.assistantUuids.has(uuid)) return;
+    state.assistantUuids.add(uuid);
+  }
+  let missingDeltas = false;
   for (const block of newMessageBlocks(state, message)) {
     if (block.type === "text") {
-      state.pendingText = "";
       const text = str(block.text) ?? "";
+      if (text && text !== state.pendingText) missingDeltas = true;
+      state.pendingText = "";
       if (!text) continue;
       state.blocks.push({ type: "text", text });
       pushMessageContent(state, "assistant", { type: "text", text });
     } else if (block.type === "thinking") {
-      state.pendingThinking = "";
       const thinking = str(block.thinking) ?? "";
+      if (thinking && thinking !== state.pendingThinking) missingDeltas = true;
+      state.pendingThinking = "";
       const signature = str(block.signature) ?? "";
       if (signature) state.callbacks.onSignature?.(signature);
       if (!thinking) continue;
@@ -472,6 +494,22 @@ function handleAssistantMessage(state: ClaudeStreamState, message: SdkRecord): v
       state.callbacks.onToolCall?.({ type: "tool_call", toolCallId: id, toolName: name, input, summary: shown, ...named });
     }
   }
+  if (missingDeltas && !message.error && asRecord(message.message)?.model !== "<synthetic>") syncLiveTail(state);
+}
+
+/** The result repeats the reply, but its own UUID is not an assistant chain entry. */
+function recoverResultText(state: ClaudeStreamState, message: SdkRecord): void {
+  const text = str(message.result);
+  if (!text || message.is_error !== false || message.num_turns === 0
+    || (message.stop_reason !== "end_turn" && message.stop_reason !== "max_tokens")
+    || state.openToolUses.size || state.blocks.some(block => block.type === "text")) return;
+  // A cold follow-up must replay this answer after the previous real point.
+  state.lastChainUuid = null;
+  const missingDeltas = state.pendingText !== text;
+  state.pendingText = "";
+  state.blocks.push({ type: "text", text });
+  pushMessageContent(state, "assistant", { type: "text", text });
+  if (missingDeltas) syncLiveTail(state);
 }
 
 function resumePoint(state: ClaudeStreamState): AnthropicAssistantProviderData | undefined {
@@ -503,12 +541,7 @@ function commitRound(state: ClaudeStreamState, resumable = true): void {
   onProviderRound(round);
   // A tool can finish while the model is still streaming. Committing
   // clears the live tail, so restore any as-yet unconfirmed deltas.
-  if (state.pendingThinking || state.pendingText) {
-    const tail: ContentBlock[] = [];
-    if (state.pendingThinking) tail.push({ type: "thinking", text: state.pendingThinking, signature: "" });
-    if (state.pendingText) tail.push({ type: "text", text: state.pendingText });
-    state.callbacks.onBlocksUpdate?.(tail);
-  }
+  if (state.pendingThinking || state.pendingText) syncLiveTail(state);
 }
 
 /**
@@ -778,6 +811,7 @@ function pushMessage(state: ClaudeStreamState, message: SdkRecord): void {
       if (message.subtype !== "success" || message.is_error === true) {
         failTurn(state, resultError(message, state));
       }
+      recoverResultText(state, message);
       state.done = true;
       state.stopReason = str(message.stop_reason) ?? "end_turn";
       return;

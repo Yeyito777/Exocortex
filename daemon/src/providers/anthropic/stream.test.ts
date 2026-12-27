@@ -400,6 +400,39 @@ describe("Claude Code stream translation", () => {
     expect(rounds[0].messages[1].providerData?.anthropic?.resumeAt).toBe("u-2");
   });
 
+  test("replaying confirmed text or thinking cannot repeat a saved round or rewind the final answer", () => {
+    const rounds: ProviderRound[] = [];
+    const updates: unknown[] = [];
+    const state = createClaudeStreamState({
+      ...recorder().callbacks, onProviderRound: round => { rounds.push(round); },
+      onBlocksUpdate: blocks => { updates.push(blocks); },
+    }, "/work");
+    const first = { type: "assistant", uuid: "first", session_id: SESSION, message: { content: [
+      { type: "thinking", thinking: "Read.", signature: "sig" }, { type: "text", text: "Checking." },
+    ] } };
+    const answer = TOOL_TURN[16];
+    for (const frame of [first, TOOL_TURN[4], TOOL_TURN[6], answer, answer, first, TOOL_TURN.at(-1)!]) pushClaudeMessage(state, frame);
+    const done = finalizeClaudeStream(state);
+    expect(rounds[0].blocks.map(block => block.type)).toEqual(["thinking", "text", "tool_call", "tool_result"]);
+    expect(done.blocks).toEqual([{ type: "text", text: "It printed hi." }]);
+    expect(done.assistantProviderData?.anthropic?.resumeAt).toBe("a-3");
+    expect(updates).toEqual([
+      [{ type: "thinking", text: "Read.", signature: "sig" }, { type: "text", text: "Checking." }],
+      [{ type: "text", text: "It printed hi." }],
+    ]);
+  });
+
+  test("a model-less report or error echo cannot supply missing answer text", () => {
+    const updates: unknown[] = [];
+    const state = createClaudeStreamState({ ...recorder().callbacks, onBlocksUpdate: blocks => { updates.push(blocks); } }, "/work");
+    pushClaudeMessage(state, { type: "result", subtype: "success", is_error: false, num_turns: 0, stop_reason: "end_turn", result: "No model ran." });
+    expect(finalizeClaudeStream(state).text).toBe("");
+    const failed = createClaudeStreamState({ ...recorder().callbacks, onBlocksUpdate: blocks => { updates.push(blocks); } }, "/work");
+    pushClaudeMessage(failed, { type: "assistant", error: "server_error", message: { model: "<synthetic>", content: [{ type: "text", text: "Server failed." }] } });
+    expect(() => pushClaudeMessage(failed, { type: "result", subtype: "success", is_error: true, stop_reason: "end_turn", result: "Server failed." })).toThrow("Server failed.");
+    expect(updates).toEqual([]);
+  });
+
   test("late duplicate tool frames cannot reopen a committed call or move the final resume point backwards", () => {
     const { callbacks, events } = recorder();
     const rounds: ProviderRound[] = [];
