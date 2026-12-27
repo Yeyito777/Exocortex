@@ -22,7 +22,7 @@ import {
 } from "@exocortex/shared/chrono";
 import * as convStore from "./conversations";
 import type { QueuedMessage } from "./message-queue";
-import { archiveWindow, isArchivedMessage } from "./conversation-window";
+import { archiveWindow, isArchivedMessage, messageSequenceOffset, storedMessageCount } from "./conversation-window";
 import { latestArchivedToolBlock } from "./persistence";
 import {
   conversationTaskIdInUse, onBackgroundTaskEnded, recentBackgroundTaskCompletions, setChronoTaskActive,
@@ -113,6 +113,8 @@ export interface DeferredChronoSleep {
   dueAt: number;
   durationMs: number;
   state: "sleeping" | "resuming";
+  /** Older files lack this lower bound on the new call's result. */
+  firstResultSequence?: number;
   resumedAt?: number;
   resumeReason?: "elapsed" | "user_message" | "user_stop";
   /** Same retry ownership as an incoming message, but the user requested /replay. */
@@ -713,7 +715,7 @@ export function defaultChronoTitle(input: Pick<CreateScheduleInput, "message" | 
 }
 
 /** A provider may reuse a call id in the next round. An older result cannot close a newer call. */
-function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_result" | undefined {
+function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_result" | "previous_result" | undefined {
   const messages = (convStore.getCached(sleep.conversationId) ?? convStore.get(sleep.conversationId))?.messages;
   if (!messages) {
     if (convStore.hasConversation(sleep.conversationId)) throw new Error("Deferred Chrono transcript is unavailable.");
@@ -726,12 +728,18 @@ function latestChronoBlock(sleep: DeferredChronoSleep): "tool_use" | "tool_resul
     for (let j = blocks.length - 1; j >= 0; j--) {
       const block = blocks[j];
       if (block.type === "tool_use" && block.id === sleep.toolCallId && block.name === "chrono") return block.type;
-      if (block.type === "tool_result" && block.tool_use_id === sleep.toolCallId) return block.type;
+      if (block.type === "tool_result" && block.tool_use_id === sleep.toolCallId) {
+        if (sleep.firstResultSequence !== undefined && i + messageSequenceOffset(messages) < sleep.firstResultSequence) return "previous_result";
+        return block.type;
+      }
     }
   }
   // A manual compaction can put the still-pending call just behind the checkpoint.
   const before = archiveWindow(messages)?.prefixSequence;
-  if (before) return latestArchivedToolBlock(sleep.conversationId, before, sleep.toolCallId, "chrono");
+  if (before) {
+    const latest = latestArchivedToolBlock(sleep.conversationId, before, sleep.toolCallId, "chrono");
+    return latest === "tool_result" && before <= (sleep.firstResultSequence ?? 0) ? "previous_result" : latest;
+  }
 }
 
 function conversationHasSleepToolResult(sleep: DeferredChronoSleep, latest = latestChronoBlock(sleep)): boolean {
@@ -894,7 +902,11 @@ export function deferChronoSleep(input: DeferChronoSleepInput): { sleep?: Deferr
     sleep.conversationId === input.conversationId && sleep.state === "sleeping"
   );
   if (existing) return { error: `Conversation already has a deferred Chrono sleep/wait: ${existing.id}` };
+  // If we crash before committing tool_use, a completed earlier call
+  // with this provider id must not count as evidence of the new one.
+  const transcript = convStore.getCached(input.conversationId)?.messages;
   const sleep: DeferredChronoSleep = {
+    ...(transcript ? { firstResultSequence: storedMessageCount(transcript) } : {}),
     id: chronoCallTaskId(input.wait ? "wait" : "sleep", input.toolCallId),
     conversationId: input.conversationId,
     toolCallId: input.toolCallId,
@@ -925,7 +937,7 @@ function prepareDeferredSleepResume(
   resumedAt: number,
 ): DeferredChronoSleep | null {
   const latest = latestChronoBlock(sleep);
-  if (!convStore.hasConversation(sleep.conversationId)
+  if (latest === "previous_result" || !convStore.hasConversation(sleep.conversationId)
       || (latest !== "tool_use" && !convStore.hasToolBlock(sleep.conversationId, "tool_use", sleep.toolCallId, "chrono"))) {
     log("warn", `chrono: dropping orphaned deferred sleep ${sleep.id}; its tool call is not in conversation history`);
     removeDeferredSleep(sleep);

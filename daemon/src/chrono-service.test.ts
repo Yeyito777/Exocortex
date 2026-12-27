@@ -899,6 +899,39 @@ describe("Chrono scheduler", () => {
     expect(listDeferredChronoSleeps(conversationId)).toEqual([]);
   });
 
+  test.each(["uncommitted", "called", "answered", "legacy"])("a lone restored sleep with a reused provider id (%s)", async mode => {
+    const conversationId = makeConversation("reused-orphan"), toolCallId = "call_0";
+    const replays: string[] = [];
+    configureChronoService(null, sleep => { replays.push(sleep.id); });
+    await startChronoService();
+    const input = { conversationId, toolCallId, startedAt: Date.now(), durationMs: 600_000 };
+    sleepCall(conversationId, toolCallId);
+    deferChronoSleep(input);
+    completeDeferredChronoSleepResume(interruptDeferredChronoSleep(conversationId)!);
+    appendMessages(conversationId, [createStoredUserMessage("Next round", "gpt-5.6-sol", Date.now())]);
+
+    // The reservation reached disk first. The transcript may still lack the
+    // second call, or it may already include that call and its wake result.
+    const next = (await savedSleep(deferChronoSleep(input))).sleep!;
+    const file = chronoInternalsForTest.statePath();
+    const reserved = JSON.parse(readFileSync(file, "utf8"));
+    if (mode !== "uncommitted") sleepCall(conversationId, toolCallId);
+    if (mode === "answered" || mode === "legacy") interruptDeferredChronoSleep(conversationId);
+    stopChronoService();
+    await chronoSaved();
+    if (mode === "legacy") delete reserved.sleeps[0].firstResultSequence;
+    writeFileSync(file, JSON.stringify(reserved));
+    resetConversationActivityForTest();
+    conversations.flushAll();
+    await conversations.saved(conversationId);
+    conversations.conversationCacheInternalsForTest.evictClean();
+    await startChronoService();
+    await chronoInternalsForTest.processPendingAndDue(next.dueAt);
+    await waitUntil(() => !listDeferredChronoSleeps(conversationId).length);
+    expect(replays).toEqual(mode === "uncommitted" ? [] : [next.id]);
+    expect((await conversations.getAsync(conversationId))!.messages).toHaveLength(mode === "uncommitted" ? 3 : 5);
+  });
+
   for (const repeatedId of [false, true]) {
     test.each(["old due", "new due", "early", "stop", "orphan"] as const)(
       `a replay that suspends again (repeated id: ${repeatedId}) keeps only the committed wake on restart: %s`,
