@@ -4,7 +4,7 @@ import { handleFocusedKey } from "./focus";
 import { handleMouseEvent } from "./mouse";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import type { MouseEvent } from "./input";
-import { SIDEBAR_WIDTH, updateConversationList } from "./sidebar";
+import { SIDEBAR_WIDTH, updateConversation, updateConversationList } from "./sidebar";
 import { createInitialState, type RenderState } from "./state";
 import { openFolderInstructionsEditor, type InstructionsDaemon } from "./instructions/controller";
 
@@ -219,6 +219,31 @@ describe("sidebar conversation actions", () => {
     expect(state.sidebar.conversations.map(conv => conv.id)).toEqual(["conv-b"]);
   });
 
+  test("a rename during mouse confirmation cannot target the hidden row or the one replacing it", () => {
+    const state = sidebarState();
+    state.sidebar.listLoaded = true;
+    state.mouseCursor = "hand";
+    handleFocusedKey({ type: "char", char: "/" }, state);
+    handleFocusedKey({ type: "paste", text: "conv" }, state);
+    handleFocusedKey({ type: "enter" }, state);
+    state.panelFocus = "chat";
+    handleMouseEvent(mouseEvent(5, 3, 2, "press"), state);
+    const clickDelete = () => handleMouseEvent(mouseEvent(SIDEBAR_WIDTH + 3, 8, 0, "press"), state);
+    expect(clickDelete()).toEqual({ type: "handled" });
+    expect(state.sidebar.actionMenu).toMatchObject({ item: { id: "conv-a" }, deleteConfirmation: true });
+
+    updateConversation(state.sidebar, conversation("conv-a", 0, { title: "hidden" }));
+    expect(clickDelete()).toEqual({ type: "handled" });
+    expect(state.sidebar.conversations).toHaveLength(2);
+    expect(state.sidebar.pendingDeleteItem).toBeNull();
+    expect(state.sidebar.selectedId).toBe("conv-b");
+    for (const button of [0, 2]) {
+      expect(handleMouseEvent(mouseEvent(5, 4, button, "press"), state)).toEqual({ type: "handled" });
+      expect(state.sidebar.actionMenu).toBeNull();
+    }
+    expect(handleMouseEvent(mouseEvent(5, 3, 0, "press"), state)).toEqual({ type: "load_conversation", convId: "conv-b" });
+  });
+
   test("left click outside the menu closes it", () => {
     const state = sidebarState();
     state.mouseCursor = "pointer";
@@ -283,6 +308,19 @@ describe("sidebar folder actions", () => {
     expect(state.instructionsModal?.picker).toBeNull();
     expect(state.instructionsModal?.editor).toMatchObject({ scope: "folder", target: { folderId: "work", folderName: "work", convId: null } });
     expect(daemon.loads).toEqual([[null, "work"]]);
+  });
+
+  test("a snapshot hiding a folder closes its menu even with chat focus", () => {
+    const state = folderSidebarState();
+    handleFocusedKey({ type: "char", char: "/" }, state);
+    handleFocusedKey({ type: "paste", text: "work" }, state);
+    handleFocusedKey({ type: "enter" }, state);
+    handleFocusedKey({ type: "char", char: ";" }, state);
+    expect(state.sidebar.actionMenu?.item).toEqual({ type: "folder", id: "work" });
+    state.panelFocus = "chat";
+    updateConversationList(state.sidebar, state.sidebar.conversations, [folder("work", -1, { name: "Archived" })]);
+    expect(state.sidebar.actionMenu).toBeNull();
+    expect(handleFocusedKey({ type: "enter" }, state).type).not.toBe("open_folder_instructions");
   });
 
   test("right click on a folder opens its menu without entering it", () => {

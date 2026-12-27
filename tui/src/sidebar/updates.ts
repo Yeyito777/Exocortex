@@ -7,12 +7,13 @@ import { acknowledgePatchEcho, acknowledgeReorderEcho, overlayPendingSidebarMove
 import { focusTargetAfterRemovingSidebarItems } from "./removal";
 import { buildDisplayRows, nearestDisplayEntry } from "./rows";
 import {
+  conversationMatchesQuery,
+  folderMatchesQuery,
   getActiveSidebarSearchQuery,
-  getSearchableConversationTitle,
 } from "../sidebarsearch";
-import { focusSidebarItem } from "./selection";
+import { focusSidebarItem, isSidebarItemVisible } from "./selection";
 import { conversationById, insertConversation, replaceConversationAt, type SidebarState } from "./state";
-import { isSidebarItemVisibleInTree, isTreeFolderView, sidebarItemContainer, syncTreeFolderContext } from "./tree";
+import { isTreeFolderView, sidebarItemContainer, syncTreeFolderContext } from "./tree";
 
 function sidebarSort<T extends { pinned: boolean; sortOrder: number }>(items: T[]): T[] {
   return items.sort(compareSidebarOrder);
@@ -88,27 +89,14 @@ function activeLowerQuery(sidebar: SidebarState): string | null {
   return getActiveSidebarSearchQuery(sidebar)?.toLowerCase() ?? null;
 }
 
-function conversationMatchesQuery(conv: ConversationSummary, lowerQuery: string): boolean {
-  return getSearchableConversationTitle(conv).toLowerCase().includes(lowerQuery);
-}
-
-function isSidebarItemVisible(sidebar: SidebarState, item: SidebarSelectableItem): boolean {
-  if (isTreeFolderView(sidebar) && !activeLowerQuery(sidebar)) return isSidebarItemVisibleInTree(sidebar, item);
-  if (item.type === "up") return sidebar.currentFolderId !== null;
-
-  const lowerQuery = activeLowerQuery(sidebar);
-  if (item.type === "folder") {
-    const folder = sidebar.folders.find(f => f.id === item.id);
-    return Boolean(folder)
-      && (lowerQuery
-        ? folder!.name.toLowerCase().includes(lowerQuery)
-        : (folder!.parentId ?? null) === sidebar.currentFolderId);
+// A rename or move can remove a row from the current view without deleting
+// its id. Do not keep the menu or the first half of dd armed for its return.
+function clearHiddenActions(sidebar: SidebarState): void {
+  if (sidebar.actionMenu && !isSidebarItemVisible(sidebar, sidebar.actionMenu.item)) sidebar.actionMenu = null;
+  if (sidebar.pendingDeleteItem && !isSidebarItemVisible(sidebar, sidebar.pendingDeleteItem)) {
+    sidebar.pendingDeleteItem = null;
+    sidebar.pendingDeleteId = null;
   }
-
-  const conv = conversationById(sidebar, item.id);
-  if (!conv) return false;
-  if (!lowerQuery) return (conv.folderId ?? null) === sidebar.currentFolderId;
-  return conversationMatchesQuery(conv, lowerQuery);
 }
 
 /** The tree view reveals any existing row it focuses; other views need it on screen already. */
@@ -121,9 +109,9 @@ function firstVisibleSidebarItem(sidebar: SidebarState): SidebarSelectableItem |
   if (isTreeFolderView(sidebar) && !activeLowerQuery(sidebar)) {
     return buildDisplayRows(sidebar).find(row => row.type === "entry")?.item ?? null;
   }
-  if (sidebar.currentFolderId) return { type: "up" };
-
   const lowerQuery = activeLowerQuery(sidebar);
+  if (!lowerQuery && sidebar.currentFolderId) return { type: "up" };
+
   let bestPinned = false;
   let bestSortOrder = 0;
   let bestItem: SidebarSelectableItem | null = null;
@@ -137,7 +125,7 @@ function firstVisibleSidebarItem(sidebar: SidebarState): SidebarSelectableItem |
 
   for (const folder of sidebar.folders) {
     if (!lowerQuery && (folder.parentId ?? null) !== sidebar.currentFolderId) continue;
-    if (lowerQuery && !folder.name.toLowerCase().includes(lowerQuery)) continue;
+    if (lowerQuery && !folderMatchesQuery(folder, lowerQuery)) continue;
     consider(folder.pinned, folder.sortOrder, { type: "folder", id: folder.id });
   }
 
@@ -195,15 +183,10 @@ export function updateConversationList(
   sidebarSort(sidebar.conversations);
   sidebarSort(sidebar.folders);
   touchSidebar(sidebar);
-  const actionMenuItem = sidebar.actionMenu?.item;
-  if (actionMenuItem && !(actionMenuItem.type === "conversation"
-    ? sidebar.conversations.some(conv => conv.id === actionMenuItem.id)
-    : sidebar.folders.some(folder => folder.id === actionMenuItem.id))) {
-    sidebar.actionMenu = null;
-  }
   if (sidebar.currentFolderId && !sidebar.folders.some(f => f.id === sidebar.currentFolderId)) {
     sidebar.currentFolderId = null;
   }
+  clearHiddenActions(sidebar);
   const pendingFocusItem = sidebar.pendingFocusItem;
   if (pendingFocusItem) {
     sidebar.pendingFocusItem = null;
@@ -246,6 +229,7 @@ export function updateConversation(sidebar: SidebarState, summary: ConversationS
     insertConversation(sidebar, 0, summary);
   }
   overlayPendingSidebarMoves(sidebar);
+  clearHiddenActions(sidebar);
   const pendingFocusItem = sidebar.pendingFocusItem;
   if (pendingFocusItem?.type === "conversation" && pendingFocusItem.id === summary.id) {
     sortSidebarCollections(sidebar);

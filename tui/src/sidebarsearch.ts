@@ -101,7 +101,7 @@ export function getSearchableConversationTitle(conv: Pick<ConversationSummary, "
 // Reuse the normalized display text until a rename or summary replacement.
 const searchTitles = new WeakMap<ConversationSummary, { title: string; lower: string }>();
 
-function conversationMatchesQuery(conv: ConversationSummary, lowerQuery: string): boolean {
+export function conversationMatchesQuery(conv: ConversationSummary, lowerQuery: string): boolean {
   const cached = searchTitles.get(conv);
   if (cached && cached.title === conv.title) return cached.lower.includes(lowerQuery);
   const lower = getSearchableConversationTitle(conv).toLowerCase();
@@ -109,7 +109,7 @@ function conversationMatchesQuery(conv: ConversationSummary, lowerQuery: string)
   return lower.includes(lowerQuery);
 }
 
-function folderMatchesQuery(folder: FolderSummary, lowerQuery: string): boolean {
+export function folderMatchesQuery(folder: FolderSummary, lowerQuery: string): boolean {
   return (folder.name || "Folder").toLowerCase().includes(lowerQuery);
 }
 

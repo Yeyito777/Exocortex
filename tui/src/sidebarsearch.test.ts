@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { handleFocusedKey } from "./focus";
 import type { ConversationSummary, FolderSummary } from "./messages";
 import { createInitialState } from "./state";
-import { renderSidebar, SIDEBAR_WIDTH } from "./sidebar";
+import { renderSidebar, SIDEBAR_WIDTH, updateConversation } from "./sidebar";
 import {
   focusConversationById,
   getVisibleConversationIndicesForQuery,
@@ -52,6 +52,12 @@ function setupSidebarState() {
   return state;
 }
 
+function searchSidebar(state: ReturnType<typeof setupSidebarState>, query: string): void {
+  handleFocusedKey({ type: "char", char: "/" }, state);
+  if (query) handleFocusedKey({ type: "paste", text: query }, state);
+  handleFocusedKey({ type: "enter" }, state);
+}
+
 function stripAnsi(text: string): string {
   return text.replace(/\x1b\[[0-9;]*m/g, "");
 }
@@ -73,6 +79,97 @@ describe("sidebar conversation search", () => {
     expect(handleFocusedKey({ type: "escape" }, state)).toEqual({ type: "handled" });
     expect(state.sidebar.search?.barOpen).toBe(false);
     expect(state.sidebar.selectedId).toBe("conv-1");
+  });
+
+  test.each(["conversation", "folder"] as const)("zero matches cannot act on the previously selected %s", kind => {
+    const state = setupSidebarState();
+    state.sidebar.folders = [folder("work", "Work", 1)];
+    if (kind === "folder") {
+      state.sidebar.selectedId = null;
+      state.sidebar.selectedItem = { type: "folder", id: "work" };
+    } else state.sidebar.selectedItem = { type: "conversation", id: "conv-1" };
+    searchSidebar(state, "no-such-match");
+    const rendered = renderSidebar(state.sidebar, 12, true, null).map(stripAnsi).join("\n");
+    expect(rendered).not.toContain("Alpha plans");
+    expect(rendered).not.toContain("Work");
+    for (const char of ["d", "d", "x", ".", "1", "F", ";"]) {
+      expect(handleFocusedKey({ type: "char", char }, state)).toEqual({ type: "handled" });
+    }
+    expect(state.sidebar.pendingDeleteItem).toBeNull();
+    expect(state.sidebar.prompt).toBeNull();
+    expect(state.sidebar.actionMenu).toBeNull();
+    expect(handleFocusedKey({ type: "enter" }, state)).toEqual({ type: "handled" });
+    expect(state.sidebar.conversations).toHaveLength(4);
+  });
+
+  test("an empty query leaves ordinary sidebar actions available only when focused", () => {
+    const state = setupSidebarState();
+    state.sidebar.selectedItem = { type: "conversation", id: "conv-1" };
+    searchSidebar(state, "");
+    state.panelFocus = "chat";
+    for (const char of ["d", "d", ";"]) handleFocusedKey({ type: "char", char }, state);
+    expect(state.sidebar.pendingDeleteItem).toBeNull();
+    expect(state.sidebar.actionMenu).toBeNull();
+    expect(state.sidebar.conversations).toHaveLength(4);
+    state.panelFocus = "sidebar";
+    handleFocusedKey({ type: "char", char: "d" }, state);
+    expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "delete_conversation", convId: "conv-1" });
+  });
+
+  test("an async rename out of the search cancels the first delete key even if the row reappears", () => {
+    const state = setupSidebarState();
+    state.sidebar.listLoaded = true;
+    searchSidebar(state, "Alpha");
+    handleFocusedKey({ type: "char", char: "d" }, state);
+    expect(state.sidebar.pendingDeleteId).toBe("conv-1");
+    updateConversation(state.sidebar, conversation("conv-1", "Other", 1));
+    updateConversation(state.sidebar, conversation("conv-1", "Alpha again", 1));
+    expect(state.sidebar.selectedId).toBe("conv-1");
+    expect(handleFocusedKey({ type: "char", char: "d" }, state)).toEqual({ type: "handled" });
+  });
+
+  test.each([true, false])("move from a search result into a named folder when the source remains visible = %s", visible => {
+    const state = setupSidebarState();
+    state.sidebar.listLoaded = true;
+    state.sidebar.folders = [folder("work", "Work", 5)];
+    searchSidebar(state, "beta");
+    handleFocusedKey({ type: "char", char: "F" }, state);
+    expect(state.sidebar.prompt?.items).toEqual([{ type: "conversation", id: "conv-2" }]);
+    handleFocusedKey({ type: "paste", text: "Work" }, state);
+    updateConversation(state.sidebar, conversation("conv-2", visible ? "beta changes" : "hidden", 2));
+    const result = handleFocusedKey({ type: "enter" }, state);
+    if (visible) {
+      expect(result).toMatchObject({ type: "move_sidebar_items", parentId: "work", items: [{ type: "conversation", id: "conv-2" }] });
+    } else {
+      expect(result).toEqual({ type: "handled" });
+      expect(state.sidebar.conversations.find(c => c.id === "conv-2")?.folderId).toBeNull();
+    }
+  });
+
+  test("a search inside a folder never falls back to the hidden parent row on a rename", () => {
+    const state = setupSidebarState();
+    state.sidebar.listLoaded = true;
+    state.sidebar.folderView = "navigate";
+    state.sidebar.folders = [folder("work", "Work", 5)];
+    state.sidebar.currentFolderId = "work";
+    state.sidebar.selectedItem = { type: "up" };
+    state.sidebar.selectedId = null;
+    searchSidebar(state, "beta");
+    updateConversation(state.sidebar, conversation("conv-2", "Other", 2));
+    expect(handleFocusedKey({ type: "enter" }, state)).toEqual({ type: "load_conversation", convId: "conv-4" });
+  });
+
+  test("a folder match from a different directory can be opened in navigate mode", () => {
+    const state = setupSidebarState();
+    state.sidebar.folderView = "navigate";
+    state.sidebar.folders = [folder("work", "Work", 1), folder("nested", "Nested", 2, "work")];
+    state.sidebar.conversations.push(conversation("child", "Project notes", 1, "nested"));
+    searchSidebar(state, "nested");
+    expect(state.sidebar.selectedItem).toEqual({ type: "folder", id: "nested" });
+    handleFocusedKey({ type: "enter" }, state);
+    expect(state.sidebar.currentFolderId).toBe("nested");
+    expect(state.sidebar.search?.highlightsVisible).toBe(false);
+    expect(renderSidebar(state.sidebar, 8, true, null).map(stripAnsi).join("\n")).toContain("Project notes");
   });
 
   test("confirmed sidebar searches persist query and n/N navigate matches", () => {

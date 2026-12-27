@@ -4,6 +4,7 @@ import { currentFolderRef, topLevelCurrentFolderRef } from "./folderactions";
 import { cycleMovePromptAutocomplete, updateMovePromptAutocomplete } from "./moveautocomplete";
 import { applyPendingSidebarItemsMove } from "./optimisticmove";
 import { focusTargetAfterRemovingSidebarItems } from "./removal";
+import { isSidebarItemVisible } from "./selection";
 import type { SidebarState } from "./state";
 import { isFolderOpenInTree, isTreeFolderView } from "./tree";
 import type { SidebarKeyResult } from "./types";
@@ -24,6 +25,9 @@ export function handleSidebarPromptKey(sidebar: SidebarState, key: KeyEvent): Si
     const input = prompt.input.trim();
     sidebar.prompt = null;
     sidebar.visualAnchor = null;
+    // Keep accepting text in the prompt if a list update hides its source,
+    // but never apply it to a hidden row or a partial selection.
+    if (prompt.items.some(item => !isSidebarItemVisible(sidebar, item))) return { type: "handled" };
     if (prompt.purpose === "create_folder") {
       if (!input) return { type: "handled" };
       sidebar.pendingFocusFolder = { name: input, parentId: sidebar.currentFolderId };
@@ -47,6 +51,7 @@ export function handleSidebarPromptKey(sidebar: SidebarState, key: KeyEvent): Si
       return { type: "move_sidebar_items", items: prompt.items, parentId: destination, before, reqId };
     }
     if (prompt.purpose === "rename_folder" && prompt.folderId) {
+      if (!isSidebarItemVisible(sidebar, { type: "folder", id: prompt.folderId })) return { type: "handled" };
       return input ? { type: "rename_folder", folderId: prompt.folderId, name: input } : { type: "handled" };
     }
     return { type: "handled" };

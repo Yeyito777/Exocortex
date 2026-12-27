@@ -1,11 +1,12 @@
 import type { ConversationSummary, SidebarItemRef } from "../messages";
 import { isMovableSidebarItem, sameSidebarItem as sameItem, type SidebarSelectableItem } from "./items";
 import { buildDisplayRows, type DisplayRow } from "./rows";
-import type { SidebarState } from "./state";
+import { conversationById, folderById, type SidebarState } from "./state";
 import { isSidebarItemVisibleInTree, isTreeFolderView, revealFolderInTree, sidebarItemContainer, syncTreeFolderContext } from "./tree";
 import {
+  conversationMatchesQuery,
+  folderMatchesQuery,
   getActiveSidebarSearchQuery,
-  getVisibleConversationIndicesForQuery,
 } from "../sidebarsearch";
 
 export function focusSidebarItem(
@@ -86,29 +87,31 @@ export function selectedDisplayRow(displayRows: readonly DisplayRow[], sidebar: 
   return firstEntry === -1 ? 0 : firstEntry;
 }
 
+/** Search is flat across folders. A row remembered for :noh or Escape
+ * need not be part of the current results, so it cannot receive actions. */
+export function isSidebarItemVisible(sidebar: SidebarState, item: SidebarSelectableItem): boolean {
+  const query = getActiveSidebarSearchQuery(sidebar)?.toLowerCase();
+  if (!query && isTreeFolderView(sidebar)) return isSidebarItemVisibleInTree(sidebar, item);
+  if (item.type === "up") return !query && sidebar.currentFolderId !== null;
+  if (item.type === "conversation") {
+    const conv = conversationById(sidebar, item.id);
+    if (!conv) return false;
+    return query ? conversationMatchesQuery(conv, query) : (conv.folderId ?? null) === sidebar.currentFolderId;
+  }
+  const folder = folderById(sidebar, item.id);
+  if (!folder) return false;
+  return query ? folderMatchesQuery(folder, query) : (folder.parentId ?? null) === sidebar.currentFolderId;
+}
+
 export function getSelectedSidebarItem(sidebar: SidebarState): SidebarSelectableItem | null {
   const selected = sidebar.selectedItem;
-  if (!selected) return null;
-  if (isTreeFolderView(sidebar) && !getActiveSidebarSearchQuery(sidebar)) {
-    return isSidebarItemVisibleInTree(sidebar, selected) ? selected : null;
-  }
-  if (selected.type === "up") return selected;
-  if (selected.type === "conversation") {
-    const convIdx = sidebar.conversations.findIndex(c => c.id === selected.id);
-    const conv = sidebar.conversations[convIdx];
-    if (!conv) return null;
-    if ((conv.folderId ?? null) === sidebar.currentFolderId) return selected;
-    const activeQuery = getActiveSidebarSearchQuery(sidebar);
-    return activeQuery && getVisibleConversationIndicesForQuery(sidebar, activeQuery).includes(convIdx) ? selected : null;
-  }
-  const folder = sidebar.folders.find(f => f.id === selected.id);
-  return folder && (folder.parentId ?? null) === sidebar.currentFolderId ? selected : null;
+  return selected && isSidebarItemVisible(sidebar, selected) ? selected : null;
 }
 
 export function getSelectedVisibleConversation(sidebar: SidebarState): ConversationSummary | null {
   const item = getSelectedSidebarItem(sidebar);
   if (item?.type !== "conversation") return null;
-  return sidebar.conversations.find(c => c.id === item.id) ?? null;
+  return conversationById(sidebar, item.id) ?? null;
 }
 
 export function selectedVisualItems(sidebar: SidebarState): SidebarItemRef[] {
