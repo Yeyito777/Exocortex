@@ -742,6 +742,24 @@ function maybeRequestOlderHistory(): void {
 
 // ── Event handler (daemon → TUI) ───────────────────────────────────
 
+/** A switch or exit drops the client's replay queue. Leave the owner's
+ * pending prompts on their original route for manual recall only. */
+function keepPendingPrompts(): void {
+  for (const { resend } of pendingEdits.values()) {
+    if (resend) state.routeDrafts.set(resend.message, resend.convId);
+  }
+  const reserved = state.sidebar.optimisticConversations;
+  for (const first of reserved.values()) {
+    if (first) state.routeDrafts.set(first, null);
+  }
+  keepUnconfirmedSends(state);
+  for (const queued of state.queuedMessages) {
+    if (!queued.optimistic || !queued.id || queued.command || queued.automation) continue;
+    const blank = isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
+    state.routeDrafts.set(queueDraft(state, queued), blank ? null : queued.convId);
+  }
+}
+
 function resetForDaemonRouteSwitch(newRouteKey: string): void {
   // A video plays from the old endpoint.
   stopVideo();
@@ -770,10 +788,6 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   state.pendingLocalInterrupt = null;
   state.locallyStopped.clear();
   state.pendingReads.clear();
-  for (const { resend } of pendingEdits.values()) {
-    if (resend) state.routeDrafts.set(resend.message, resend.convId);
-  }
-  pendingEdits.clear();
   pullbacks.clear();
   reconnectNavigationTarget = null;
   pendingStartingState = null;
@@ -784,19 +798,12 @@ function resetForDaemonRouteSwitch(newRouteKey: string): void {
   const updateStatus = state.sidebar.updateStatus;
   // Folder ids belong to the old daemon; the folder view preference does not.
   const leaving = captureRouteViewState(state);
-  // No replay after an explicit switch. Preserve each message separately
-  // without adding anything to the next route's prompt or real queue.
+  keepPendingPrompts();
+  pendingEdits.clear();
   const reserved = state.sidebar.optimisticConversations;
-  for (const [id, first] of reserved) {
-    if (first) state.routeDrafts.set(first, null);
+  for (const id of reserved.keys()) {
     keepRefusedDraft(state, id);
     if (leaving.focusedConversationId === id) leaving.focusedConversationId = null;
-  }
-  keepUnconfirmedSends(state);
-  for (const queued of state.queuedMessages) {
-    if (!queued.optimistic || !queued.id || queued.command || queued.automation) continue;
-    const blank = isNewConversationQueuedMessage(queued) || reserved.has(queued.convId);
-    state.routeDrafts.set(queueDraft(state, queued), blank ? null : queued.convId);
   }
   for (const { convId, query } of leavingQuestions.splice(0)) {
     state.routeDrafts.set({ role: "user", text: `/btw ${query}`, metadata: null }, reserved.has(convId) ? null : convId);
@@ -3388,6 +3395,9 @@ function cleanup(): void {
   daemon?.flushViewCaches();
   state.scratchpads.flushSync();
   switchedDrafts.observePrompt(promptDrafts, state);
+  const previousCount = state.routeDrafts.size;
+  keepPendingPrompts();
+  if (state.routeDrafts.size !== previousCount) switchedDrafts.save();
   promptDrafts.flushSync();
   switchedDrafts.flushSync();
   resourcesShapes.flushSync();

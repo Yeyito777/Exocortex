@@ -1,8 +1,62 @@
 import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { PromptDraftStore } from "./promptdrafts";
+import { RouteDraftStore } from "./routedrafts";
 import { useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("direct sends during reconnect", () => {
   const launch = useVoiceTui();
+
+  test("closing while the reconnect pong is pending keeps each offline prompt for manual recall", async () => {
+    if (process.platform === "win32") return;
+    const { proc, screen, fakeDaemon, runtime } = await launch("local");
+    const convId = "held-send";
+    fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
+    await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+    const pings = () => fakeDaemon.commands.filter(c => c.type === "ping").length;
+    const before = pings();
+    fakeDaemon.holdPong();
+    fakeDaemon.dropConnections();
+    await waitFor(() => pings() > before);
+    proc.stdin.write("first offline\rsecond offline\rmid-edit");
+    await waitFor(() => screen.plainRows().some(row => row.includes("mid-edit")));
+    proc.kill("SIGTERM");
+    await proc.exited;
+    expect(fakeDaemon.commands.filter(c => c.type === "send_message")).toHaveLength(0);
+    expect(new PromptDraftStore(join(runtime, "prompt-drafts")).claim()?.text).toBe("mid-edit");
+    const saved = new RouteDraftStore(join(runtime, "prompt-drafts", "unconfirmed"));
+    expect([...saved.forRoute("local")].map(([message, id]) => [message.text, id]))
+      .toEqual([["first offline", convId], ["second offline", convId]]);
+  }, 15_000);
+
+  test.each(["first", "queued", "direct"])("an unconfirmed %s prompt survives a local restart without resending", async kind => {
+    if (process.platform === "win32") return;
+    const { proc, fakeDaemon, relaunch } = await launch("local");
+    const convId = "held-send";
+    if (kind !== "first") {
+      fakeDaemon.broadcast({ type: "conversation_created", convId, provider: "openai", model: "gpt-5.5", effort: "high", fastMode: false });
+      await waitFor(() => fakeDaemon.commands.some(c => c.type === "subscribe" && c.convId === convId));
+    }
+    const sent = () => fakeDaemon.commands.filter(c =>
+      c.type === "send_message" || c.type === "new_conversation" || c.type === "queue_message");
+    if (kind === "queued") {
+      proc.stdin.write("already accepted\r");
+      const direct = await waitFor(() => fakeDaemon.commands.find(c => c.type === "send_message"));
+      fakeDaemon.broadcast({ type: "ack", convId, reqId: direct.reqId });
+    }
+    const count = sent().length + 1;
+    proc.stdin.write("keep this" + (kind === "queued" ? " /queue 5m" : "") + "\r");
+    await waitFor(() => sent().length === count);
+    expect(sent().at(-1)?.type).toBe(kind === "first" ? "new_conversation" : kind === "queued" ? "queue_message" : "send_message");
+    proc.kill("SIGTERM");
+    await proc.exited;
+    const next = await relaunch();
+    const rows = () => next.screen.plainRows().join("\n");
+    await waitFor(() => rows().includes("Delivery unconfirmed"));
+    expect(rows().split("keep this")).toHaveLength(2);
+    expect(rows()).not.toContain("already accepted");
+    expect(sent()).toHaveLength(count);
+  }, 15_000);
 
   test.each([true, false])("a new send waits for the reconnect pong (direct ids %s)", async supported => {
     if (process.platform === "win32") return;
