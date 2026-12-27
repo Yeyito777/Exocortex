@@ -366,11 +366,10 @@ export function sectionAt(doc: ToolInstructionsDoc, cursor: number): ToolSection
 
 /** A source path shortened to its place in the checkout, for the rules. */
 export function shortSource(path: string): string {
-  for (const marker of ["/daemon/src/", "/external-tools/"]) {
-    const at = path.lastIndexOf(marker);
-    if (at !== -1) return path.slice(at + 1);
-  }
-  return path.split("/").slice(-2).join("/");
+  // Match the last checkout component. These are display patterns, not
+  // directories the TUI reads (directory literals pull in source tests).
+  const checkout = /^.*\/(daemon\/src\/.*)$/s.exec(path) ?? /^.*\/(external-tools\/.*)$/s.exec(path);
+  return checkout?.[1] ?? path.split("/").slice(-2).join("/");
 }
 
 /** What a tool's rule names: its file, or its files as one pattern (`daemon/src/tools/text/exo.*.md`). */

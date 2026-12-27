@@ -129,3 +129,23 @@ test("a test recreated as an untracked file at the old name still runs", () => {
   });
   expect(replacement.suites.shared).toEqual(["src/moved.test.ts", "src/wire.test.ts"]);
 });
+
+test("displaying a daemon source path does not make the TUI a reader of the daemon directory", () => {
+  const path = "daemon/src/row.ts";
+  const files: Record<string, string> = {
+    [path]: "export type Row = number;",
+    "tui/src/instructions/tools.ts": readFileSync(join(import.meta.dir, "../../tui/src/instructions/tools.ts"), "utf8"),
+    "tui/src/labels.test.ts": 'import "./instructions/tools";',
+    "tui/src/sources.test.ts": 'readdirSync("../../daemon/src");',
+  };
+  const tree: Tree = { files: Object.keys(files), read: file => files[file] ?? "" };
+  for (const edit of [
+    { status: "M", path, previous: "export type Row = string;" },
+    { status: "D", path: "daemon/src/old.test.ts" },
+  ]) {
+    const result = select([edit], tree);
+    expect(result.all).toBeUndefined();
+    expect(result.suites.tui).toEqual(["src/sources.test.ts"]);
+    expect(result.typecheck).toContain("daemon");
+  }
+});
