@@ -33,6 +33,7 @@ test("foreground loads use a free lane, while same-chat admission joins a prefet
   store.save(small);
   // Verify actual routing, not a race that requires cold loads to stay slower
   // than another worker's startup as the loader gets faster.
+  stopConversationLoader(); // The next load must construct our Worker.
   const NativeWorker = globalThis.Worker;
   const requests: Array<{ worker: Worker; request: { type: string; id?: string } }> = [];
   globalThis.Worker = class extends NativeWorker {
@@ -58,7 +59,7 @@ test("foreground loads use a free lane, while same-chat admission joins a prefet
     expect(joined!.loadDiagnostics).toMatchObject({ cacheHit: true, archiveRowsRead: 0, archivedBodiesRead: 0, archivedHeadersRead: 0 });
     expect(store.adoptLoadedConversation(joined!)).toBe(true);
     expect(currentReplayHistoryPrefix(joined!.conversation.messages)).toEqual(checkpointPrefix(conv));
-  } finally { globalThis.Worker = NativeWorker; }
+  } finally { globalThis.Worker = NativeWorker; stopConversationLoader(); }
 }, 20_000);
 
 test("a small chat never waits for large ones being read in both lanes", async () => {
@@ -279,6 +280,7 @@ test("instruction reads distinguish missing and empty chats and select the first
 
 test("a reader exiting without an error releases pending and paused reads and permits a fresh worker", async () => {
   const { store, conv } = fixture(32, 1);
+  stopConversationLoader(); // The next load must construct our Worker.
   const NativeWorker = globalThis.Worker;
   const exits: Promise<void>[] = [];
   const url = URL.createObjectURL(new Blob([`

@@ -1,29 +1,39 @@
 /** Fixtures shared by the conversation-loader*.cases.ts files. */
-import { expect } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterAll, expect } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteConversationStore } from "./sqlite-conversation-store";
-import { loadConversationOffThread, stopConversationLoader } from "./conversation-loader";
+import { conversationLoaderIdleForTest, loadConversationOffThread, stopConversationLoader } from "./conversation-loader";
 import { checkpointTailHasher, updateCheckpointTailHash } from "./checkpoint-tail-integrity";
 import { CONTEXT_COMPACTION_FINISHED_KIND, CONTEXT_COMPACTION_FINISHED_TEXT, createConversation, currentReplayHistoryPrefix, isReplayHistoryMessage, type Conversation } from "./messages";
 
 export const stores: SqliteConversationStore[] = [];
 export const roots: string[] = [];
 
-/** Run after each case: stops the loader workers and removes this case's stores. */
+afterAll(() => stopConversationLoader());
+
+/** Each case uses a fresh database path, also the loader's cache key. Keep idle
+ * workers until this file ends, except on Windows where open readers block removal. */
 export function cleanupLoaderFixtures(): void {
-  stopConversationLoader();
+  if (process.platform === "win32" || !conversationLoaderIdleForTest()) stopConversationLoader();
   for (const store of stores.splice(0)) store.close();
   if (process.platform === "win32") Bun.gc(true);
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
 }
 
+// Run the migrations once, then give every case a private copy of the empty
+// database. serialize() includes committed WAL pages.
+let schema: Buffer | undefined;
+
 export function fixture(size = 16_000, rounds = 8) {
   const root = mkdtempSync(join(tmpdir(), "exo-archive-worker-"));
   roots.push(root);
-  const store = new SqliteConversationStore({ path: join(root, "store.sqlite3") });
+  const path = join(root, "store.sqlite3");
+  if (schema) writeFileSync(path, schema);
+  const store = new SqliteConversationStore({ path });
   stores.push(store);
+  schema ??= store.db.serialize();
   const conv = createConversation("worker-fixture", "openai", "gpt-6.1-sol", 0, "fixture");
   conv.messages.push({ role: "system_instructions", content: "instructions", metadata: null });
   conv.messages.push({ role: "user", content: "original task for title", metadata: null });
