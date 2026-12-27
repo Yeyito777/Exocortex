@@ -50,7 +50,7 @@ export interface MarkdownWrapResult {
 export interface StreamingParagraph {
   inlineMath?: ReadonlyMap<string, string>;
   linked?: LinkedLine[];
-  rows?: Array<{ source: string; width: number; ends: number[]; join: string[] }>;
+  rows?: Array<{ source: string; width: number; wrapped: RawWrapResult }>;
 }
 
 export interface MarkdownWrapOptions {
@@ -329,6 +329,8 @@ function displayMathBlock(line: string, extracted: ExtractedDisplayMath): { inde
 interface RawWrapResult {
   lines: string[];
   join: string[];
+  /** Went through word measurement, including short non-ASCII lines. */
+  measured?: boolean;
 }
 
 /**
@@ -399,25 +401,7 @@ function wrapParagraphRaw(paragraph: string, width: number, bgRestore?: string):
     wrappedJoin.push(lineJoin);
   }
 
-  return { lines: wrapped, join: wrappedJoin };
-}
-
-/** Save offsets only. A wrapped word can be a substring of an old
- * frame, pinning a whole different copy of the reply per list item.
- * Skip lines whose whitespace was normalized during wrapping. */
-function wrapEnds(source: string, wrapped: RawWrapResult): number[] | undefined {
-  let offset = 0;
-  const ends: number[] = [];
-  for (let i = 0; i < wrapped.lines.length; i++) {
-    const join = wrapped.join[i];
-    if (!source.startsWith(join, offset)) return;
-    offset += join.length;
-    const line = wrapped.lines[i];
-    if (!source.startsWith(line, offset)) return;
-    offset += line.length;
-    ends.push(offset);
-  }
-  if (offset === source.length) return ends;
+  return { lines: wrapped, join: wrappedJoin, measured: true };
 }
 
 /**
@@ -531,13 +515,12 @@ function wrapParagraphBlock(
       const available = widths[p]!;
       const prior = previous?.rows?.[p];
       const same = prior?.source === source && prior.width === available;
-      const wrapped = same ? {
-        lines: prior.ends.map((end, i) => source.slice(i ? prior.ends[i - 1] + prior.join[i].length : 0, end)),
-        join: prior.join,
-      } : wrapParagraphRaw(source, available, bgRestore);
-      if (stream && sourceParagraphs.length > 1 && source.length > available) {
-        const ends = same ? prior.ends : wrapEnds(source, wrapped);
-        if (ends) (rows ??= [])[p] = { source, width: available, ends, join: wrapped.join };
+      const wrapped = same ? prior.wrapped : wrapParagraphRaw(source, available, bgRestore);
+      if (stream && sourceParagraphs.length > 1 && wrapped.measured) {
+        // Keep normalized spaces and tabs as rendered. A word sliced from
+        // a joined math paragraph could pin the entire old reply per row.
+        if (!same) wrapped.lines = wrapped.lines.map(independentText);
+        (rows ??= [])[p] = { source, width: available, wrapped };
       }
       const mathSource = math?.sources[p] ?? null;
       for (let i = 0; i < wrapped.lines.length; i++) {

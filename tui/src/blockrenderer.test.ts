@@ -103,9 +103,10 @@ describe("rehydrated block render caching", () => {
     expect(kept).toHaveLength(20);
   });
 
-  for (const [kind, head, append] of [
+  for (const [kind, head, append, count = 280] of [
     ["paragraph", "", (i: number) => `Paragraph ${i} ${"plain text ".repeat(10)}ends.\n\n`],
     ["linked list", "", (i: number) => `- [report ${i}](https://example.org/${i}) ${"plain text ".repeat(7)}\n`],
+    ["Unicode list", "", (i: number) => "- 🧮\\row" + i + "a".repeat(110) + "\n", 140],
     ["fence", "```js\n", (i: number) => `const value${i} = "${"abc".repeat(35)}";\n`],
     ["single wrapped code line", "```txt\n", (i: number) => `value=${i} ${"abc".repeat(38)}; `],
     ["table", "| Key | Value |\n|---|---|\n", (i: number) => `| ${i} | ${"value ".repeat(17)} |\n`],
@@ -115,12 +116,12 @@ describe("rehydrated block render caching", () => {
       const block: Block = { type: "text", text: head };
       paint(block, 150);
       const start = bytes();
-      for (let i = 0; i < 280; i++) {
+      for (let i = 0; i < count; i++) {
         block.text += append(i);
         paint(block, 150);
       }
-      // A slice into each intermediate source retains ~140 copies of
-      // the final text. Leave room for the actual output, cache and GC.
+      // A slice into each intermediate source retains roughly count / 2
+      // copies of the final text. Leave room for the actual output, cache and GC.
       const retained = bytes() - start;
       expect(retained).toBeLessThan(50 * block.text.length);
       expect(paint(block, 150)).toEqual(renderBlockCached({ ...block }, 150, [], [], false));
@@ -250,7 +251,7 @@ describe("rehydrated block render caching", () => {
     update("\uE0F00\uE0F1\n\nliteral");
   });
 
-  test("streaming wraps only changed long list items but still formats across hard newlines", () => {
+  test("streaming wraps only changed list items but still formats across hard newlines", () => {
     const block: Block = { type: "text", text: "" };
     paint(block, 40);
     const update = (text: string) => {
@@ -275,6 +276,16 @@ describe("rehydrated block render caching", () => {
     update(block.text + "\n- " + "長".repeat(42) + "  trailing\twords\n- " + "long".repeat(32));
     update(block.text + "\n- more");
     update(block.text + " [link](https://example.org)");
+
+    // Both bodies are shorter than 38 code units. The first fits on one
+    // row while the second still wraps because of full-width characters.
+    const measured = "- **測定中** 🔬\n- **長文** " + "長".repeat(23) + "\n";
+    update(measured + "- Started");
+    expect(update(measured + "- Started typing")).toBe(0);
+    update(measured.replace("測定中", "設定済") + "- Started typing");
+    const spaced = measured.replace(" 🔬", "   🔬").replace(" 長", "\t長");
+    update(spaced + "- Another");
+    expect(update(spaced + "- Another check")).toBe(0);
   });
 
   test("a streaming linked list reuses closed items and revisits unfinished markup", () => {
