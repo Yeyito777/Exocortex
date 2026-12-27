@@ -176,6 +176,11 @@ type DeferredSleepReady = (sleep: DeferredChronoSleep, stillPending: () => boole
 
 const schedules = new Map<string, ChronoSchedule>();
 const pending = new Map<string, PendingOccurrence>();
+// A refused state write leaves the old schedule on disk. Keep a receipt
+// for its owner to retry, without putting it back on a live timer.
+const unconfirmedCancellations = new Map<string, {
+  owner: string; cancelled: { id: string; title: string }; scheduled: boolean; missed: Set<string>;
+}>();
 const restoredCommands = new WeakSet<PendingOccurrence>();
 const deferredSleeps = new Map<string, DeferredChronoSleep>();
 const restoredSleepHandoffs = new Set<string>();
@@ -296,6 +301,7 @@ function validDeferredSleep(value: unknown): value is DeferredChronoSleep {
 function load(): void {
   const path = statePath();
   flushDiskSync(path);
+  unconfirmedCancellations.clear();
   schedules.clear();
   pending.clear();
   deferredSleeps.clear();
@@ -1134,6 +1140,7 @@ export function createChronoSchedules(
 
 export function installMigratedSchedule(schedule: ChronoSchedule): boolean {
   if (schedules.has(schedule.id)) return false;
+  unconfirmedCancellations.delete(schedule.id);
   schedules.set(schedule.id, schedule);
   persist();
   publishSchedule(schedule.ownerConversationId, schedule.id);
@@ -1205,11 +1212,15 @@ export function listChronoSchedules(ownerConversationId?: string): ChronoSchedul
     .map(schedule => structuredClone(schedule));
 }
 
-/** Schedules whose wake fired into this conversation's queue and still waits there; a one-shot's is no longer listed. */
-export function queuedChronoWakeScheduleIds(conversationId: string): string[] {
-  return convStore.listInternalQueuedMessages().flatMap(entry => entry.convId === conversationId
-    && (entry.automation?.kind === "chrono_wake" || entry.automation?.kind === "chrono_hard_wake")
-    && entry.automation.sourceId ? [entry.automation.sourceId] : []);
+/** Include one-shots waiting in the queue and cancellations the owner can retry. */
+export function cancellableChronoScheduleIds(conversationId: string): string[] {
+  const ids = new Set(listChronoSchedules(conversationId).map(schedule => schedule.id));
+  for (const entry of convStore.listInternalQueuedMessages()) {
+    if (entry.convId === conversationId && entry.automation?.sourceId
+        && (entry.automation.kind === "chrono_wake" || entry.automation.kind === "chrono_hard_wake")) ids.add(entry.automation.sourceId);
+  }
+  for (const [id, receipt] of unconfirmedCancellations) if (receipt.owner === conversationId) ids.add(id);
+  return [...ids];
 }
 
 /** A claimed prompt may already be at the provider, even while it still appears in the queue. */
@@ -1232,23 +1243,39 @@ type ChronoCancellation = { cancelled?: { id: string; title: string }; error?: s
 /** Stop future occurrences immediately, then confirm the schedule and each queued withdrawal independently. */
 export async function cancelOwnedChronoSchedules(ids: string[], owner: string): Promise<ChronoCancellation[]> {
   const attempts = ids.map(id => {
-    const scheduled = schedules.get(id)?.ownerConversationId === owner;
-    const withdrawals: Promise<boolean>[] = [];
-    const result = cancelSchedule(id, owner, entries => {
-      for (const entry of entries) withdrawals.push(withdrawQueuedWake(entry.id, entry.convId, id));
+    const failed = unconfirmedCancellations.get(id);
+    const retry = failed?.owner === owner ? failed : undefined;
+    const scheduled = retry?.scheduled ?? (schedules.get(id)?.ownerConversationId === owner);
+    const withdrawals = new Map<string, Promise<boolean>>();
+    const current = cancelSchedule(id, owner, entries => {
+      for (const entry of entries) withdrawals.set(entry.id, withdrawQueuedWake(entry.id, entry.convId, id));
     });
-    return { id, scheduled, result, stored: Promise.allSettled(withdrawals) };
+    const result = retry ? { cancelled: retry.cancelled } : current;
+    return { id, scheduled, result, retry, keys: [...withdrawals.keys()], stored: Promise.allSettled(withdrawals.values()) };
   });
-  const saveError = await chronoSaved().then(() => null, error => String(error));
-  return Promise.all(attempts.map(async ({ id, scheduled, result, stored }) => {
+  const retryFailed = attempts.some(attempt => attempt.retry);
+  const saveError = await chronoSaved({ retryFailed }).then(() => null, error => String(error));
+  return Promise.all(attempts.map(async ({ id, scheduled, result, stored, retry, keys }) => {
     const receipts = await stored;
     if (!result.cancelled) return result;
-    if (saveError) return { error: `Could not confirm cancellation of ${id} on disk. It may run after restart. ${saveError}` };
+    const missed = new Set(retry?.missed);
+    for (const [index, receipt] of receipts.entries()) {
+      if (receipt.status === "fulfilled" && receipt.value) missed.delete(keys[index]);
+      else missed.add(keys[index]);
+    }
+    if (saveError) {
+      if (unconfirmedCancellations.get(id) === retry && !schedules.has(id) && convStore.hasConversation(owner)) {
+        unconfirmedCancellations.set(id, { owner, cancelled: result.cancelled, scheduled, missed });
+      }
+      return { error: `Could not confirm cancellation of ${id} on disk. It may run after restart. ${saveError}` };
+    }
+    if (retry && unconfirmedCancellations.get(id) === retry) unconfirmedCancellations.delete(id);
     const failure = receipts.find(receipt => receipt.status === "rejected");
     const warning = failure
       ? `A queued wake for ${id} may still arrive because its removal failed. ${String(failure.reason)}`
       : receipts.some(receipt => receipt.status === "fulfilled" && !receipt.value)
-        ? `A wake for ${id} could not be recalled and may still arrive.` : undefined;
+        ? `A wake for ${id} could not be recalled and may still arrive.`
+        : missed.size ? `A wake for ${id} may already have arrived before the retry.` : undefined;
     if (!warning) return result;
     return scheduled ? { ...result, warning } : { error: warning };
   }));
@@ -1292,6 +1319,9 @@ function cancelSchedule(
 }
 
 export function cancelChronoSchedulesForConversation(conversationId: string): number {
+  for (const [id, receipt] of unconfirmedCancellations) {
+    if (receipt.owner === conversationId) unconfirmedCancellations.delete(id);
+  }
   const ids = new Set<string>();
   for (const schedule of schedules.values()) {
     if (schedule.ownerConversationId === conversationId
@@ -1711,6 +1741,7 @@ export const chronoInternalsForTest = {
   processPendingAndDue,
   reset() {
     stopChronoService();
+    unconfirmedCancellations.clear();
     schedules.clear();
     pending.clear();
     deferredSleeps.clear();

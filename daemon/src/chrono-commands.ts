@@ -9,7 +9,7 @@ import {
   cancelOwnedChronoSchedules,
   createChronoSchedule,
   listChronoSchedules,
-  queuedChronoWakeScheduleIds,
+  cancellableChronoScheduleIds,
   type ChronoSchedule,
   savedSchedule,
 } from "./chrono-service";
@@ -88,11 +88,7 @@ export async function runChronoCommand(cmd: ChronoCommand): Promise<{ event?: Ch
   }
 
   if (cmd.action === "cancel") {
-    const cancellable = new Set([
-      ...listChronoSchedules(cmd.convId).map(schedule => schedule.id),
-      ...queuedChronoWakeScheduleIds(cmd.convId),
-    ]);
-    const matched = matchScheduleIds(optionalString(cmd.scheduleId) ?? "", [...cancellable]);
+    const matched = matchScheduleIds(optionalString(cmd.scheduleId) ?? "", cancellableChronoScheduleIds(cmd.convId));
     if (!matched.ids) return { error: matched.error };
     const outcomes = await cancelOwnedChronoSchedules(matched.ids, cmd.convId);
     const cancelled = outcomes.flatMap(outcome => outcome.cancelled ?? []);

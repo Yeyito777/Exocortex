@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import type { ChronoCommand } from "@exocortex/shared/protocol";
 import { create, getQueuedMessages, remove } from "./conversations";
-import { clearAllQueuedMessages, holdQueuedInputs, observeQueuedMessages, pushQueuedMessage } from "./message-queue";
+import { clearAllQueuedMessages, holdQueuedInputs, observeQueuedMessages, pushQueuedMessage, removeDeliveredMessages } from "./message-queue";
 import * as persistence from "./persistence";
 import { chrono } from "./tools/chrono";
 import { runChronoCommand } from "./chrono-commands";
@@ -159,6 +159,48 @@ describe("/chrono daemon command", () => {
       }
     });
 
+    test.each(["future", "queued", "offered", "received", "queue refused"])(
+      `${surface} retries an unconfirmed cancellation without rearming it (%s)`, async mode => {
+        const owner = makeConversation("refused-retry"), peer = makeConversation("refused-peer");
+        const schedule = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 600, message: "later" }).schedule!;
+        const other = createChronoSchedule({ ownerConversationId: peer, afterSeconds: 900, message: "independent" }).schedule!;
+        await chronoSaved();
+        const entry = mode === "future" ? null : await enqueue(owner, schedule.id);
+        const block = mode === "offered" || mode === "received";
+        const claim = block ? holdQueuedInputs([entry!]) : undefined;
+        const refusal = mode === "queue refused"
+          ? spyOn(persistence, "saveQueuedMessages").mockImplementationOnce(async () => { throw new Error("queue removal refused"); }) : undefined;
+        const file = chronoInternalsForTest.statePath();
+        const durable = () => JSON.parse(readFileSync(file, "utf8")).schedules.map((item: { id: string }) => item.id);
+        const temp = `${file}.${process.pid}.tmp`;
+        mkdirSync(temp);
+        try {
+          const result = await cancel(owner, schedule.id);
+          expect(result.ok).toBe(false);
+          expect(result.message).toContain("may run after restart");
+          expect(listChronoSchedules(owner)).toHaveLength(0);
+          expect(durable()).toEqual([schedule.id, other.id]);
+          if (mode === "future") expect((await cancel(owner, schedule.id)).message).toContain("may run after restart");
+        } finally {
+          refusal?.mockRestore();
+          claim?.[Symbol.dispose]();
+          rmSync(temp, { recursive: true, force: true });
+        }
+        expect((await cancel(peer, schedule.id)).ok).toBe(false);
+        expect(durable()).toEqual([schedule.id, other.id]);
+        if (mode === "received") removeDeliveredMessages([entry!.id]);
+        using offered = mode === "offered" ? holdQueuedInputs([entry!]) : null;
+        const retry = await cancel(owner, schedule.id);
+        expect(retry.ok, retry.message).toBe(true);
+        expect(durable()).toEqual([other.id]);
+        expect(getQueuedMessages(owner)).toHaveLength(mode === "offered" ? 1 : 0);
+        if (mode === "offered") expect(retry.message).toContain("may still arrive");
+        if (mode === "received") expect(retry.message).toContain("already");
+        if (mode === "queue refused") expect(retry.message).not.toContain("may still");
+        if (mode !== "offered") expect((await cancel(owner, schedule.id)).ok).toBe(false);
+      },
+    );
+
     test(`${surface} refuses to confirm a schedule cancellation it could not save`, async () => {
       const owner = makeConversation("refused-schedule");
       const schedule = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 600, message: "later" }).schedule!;
@@ -238,6 +280,27 @@ describe("/chrono daemon command", () => {
       },
     );
   }
+
+  test.each(["all", "prefix"])("/chrono retries failed writes by %s without cancelling a peer", async mode => {
+    const owner = makeConversation("retry-owner"), peer = makeConversation("retry-peer");
+    const one = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 700, message: "later" }).schedule!;
+    const another = createChronoSchedule({ ownerConversationId: owner, afterSeconds: 900, message: "also" }).schedule!;
+    const other = createChronoSchedule({ ownerConversationId: peer, afterSeconds: 600, message: "independent" }).schedule!;
+    await chronoSaved();
+    const file = chronoInternalsForTest.statePath(), temp = `${file}.${process.pid}.tmp`;
+    mkdirSync(temp);
+    try {
+      expect((await run(owner, { action: "cancel", scheduleId: "all" })).error).toContain("may run after restart");
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+    const retry = await run(owner, { action: "cancel", scheduleId: mode === "all" ? "all" : one.id.slice(7, 23) });
+    expect(retry.event?.cancelled?.map(item => item.id)).toEqual(mode === "all" ? [one.id, another.id] : [one.id]);
+    expect(JSON.parse(readFileSync(file, "utf8")).schedules.map((item: { id: string }) => item.id)).toEqual([other.id]);
+    if (mode === "prefix") expect((await run(owner, { action: "cancel", scheduleId: another.id })).event?.cancelled)
+      .toEqual([{ id: another.id, title: "also" }]);
+    expect((await run(owner, { action: "cancel", scheduleId: "all" })).error).toBe("No Chrono schedules to cancel.");
+  });
 
   test("asks for more of an ambiguous id", async () => {
     const convId = makeConversation("ambiguous");
