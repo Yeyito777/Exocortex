@@ -576,6 +576,75 @@ describe("Codex turns on the app-server", () => {
     })).rejects.toThrow("ChatGPT usage limit reached: You've hit your usage limit.");
   });
 
+  test.each(["missing", "cut off", "gap", "complete", "replayed"] as const)("a successful turn summary restores the final answer exactly once (item %s)", async delivery => {
+    const answer = { type: "agentMessage", id: "answer", phase: "final_answer", text: "All done." };
+    const frames: Notifications = [
+      ["item/completed", { item: { type: "agentMessage", id: "intro", phase: "commentary", text: "Checking." } }],
+      ["item/agentMessage/delta", { itemId: "lost", delta: "Abandoned" }],
+      ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
+    ];
+    if (delivery !== "missing") frames.push(["item/agentMessage/delta", { itemId: answer.id, delta: "All" }]);
+    if (delivery === "gap") frames.push(["item/agentMessage/delta", { itemId: answer.id, delta: "ne." }]);
+    if (delivery === "complete" || delivery === "replayed") frames.push(["item/completed", { item: answer }]);
+    if (delivery === "replayed") frames.push(
+      ["item/started", { item: { ...answer, text: "" } }],
+      ["item/agentMessage/delta", { itemId: answer.id, delta: "All done." }],
+      ["item/completed", { item: answer }],
+    );
+    frames.push(
+      ["turn/completed", { turn: { id: "stale", status: "completed", items: [{ ...answer, text: "Stale" }] } }],
+      ["turn/completed", { turn: { id: "turn-1", status: "completed", itemsView: "summary", items: [answer] } }],
+    );
+    useScriptedServer(frames);
+    let live = "";
+    const result = await runCodexTurn("conv-summary", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks([], {
+      onText: text => { live += text; }, onRetry: () => { live = ""; },
+      onBlocksUpdate: blocks => { live = blocks.map(block => block.type === "text" ? block.text : "").join(""); },
+    }), { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(live).toBe("Checking.All done.");
+    expect(result.text).toBe("Checking.\n\nAll done.");
+    expect(result.transcriptMessages).toMatchObject([{ role: "assistant", content: [
+      { type: "text", text: "Checking." }, { type: "text", text: "All done." },
+    ], providerData: { codex: { completedTurnId: "turn-1" } } }]);
+  });
+
+  test.each(["open", "late"] as const)("a successful turn summary keeps a truncated reply after its tool round (%s)", async end => {
+    const answer = { type: "agentMessage", id: "answer", phase: "final_answer" };
+    const tool = { type: "commandExecution", source: "unifiedExecStartup", id: "build", command: "build" };
+    const frames: Notifications = [
+      ["item/started", { item: tool }],
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 100, outputTokens: 7 } } }],
+      ["item/started", { item: answer }],
+      ["item/agentMessage/delta", { itemId: answer.id, delta: "Built" }],
+      ["thread/tokenUsage/updated", { tokenUsage: { last: { inputTokens: 120, outputTokens: 2 } } }],
+    ];
+    if (end === "late") frames.push(["item/completed", { item: { ...tool, status: "completed", exitCode: 0, aggregatedOutput: "ok" } }]);
+    frames.push(["turn/completed", { turn: { id: "turn-1", status: "completed", itemsView: "summary", items: [{ ...answer, text: "Built." }] } }]);
+    useScriptedServer(frames);
+    const rounds: ProviderRound[] = [];
+    const result = await runCodexTurn("conv-summary", [{ role: "user", content: "go" }], "gpt-6.3-astra", turnCallbacks(rounds),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null });
+    expect(rounds).toHaveLength(1);
+    expect(rounds[0].blocks.map(block => block.type)).toEqual(["tool_call", "tool_result"]);
+    expect(rounds[0]).toMatchObject({ inputTokens: 100, outputTokens: 7 });
+    expect(result.transcriptMessages?.[0].content).toEqual([{ type: "text", text: "Built." }]);
+    expect(result.accountedUsage).toMatchObject({ requests: 2, inputTokens: 220, outputTokens: 9 });
+  });
+
+  test("a failed turn summary cannot publish an answer", async () => {
+    const answer = { type: "agentMessage", id: "answer", phase: "final_answer", text: "Stale." };
+    useScriptedServer([
+      ["turn/completed", { turn: { id: "turn-1", status: "failed", error: { message: "lost" }, items: [answer] } }],
+    ]);
+    const rounds: ProviderRound[] = [];
+    const live: string[] = [];
+    await expect(runCodexTurn("conv-summary", [{ role: "user", content: "go" }], "gpt-6.3-astra",
+      turnCallbacks(rounds, { onText: text => { live.push(text); } }),
+      { tools: toolDefs, workingDirectory: cwd }, { auth: { type: "apiKey", apiKey: "sk-test" }, accountKey: null })).rejects.toThrow("lost");
+    expect(live).toEqual([]);
+    expect(rounds).toEqual([]);
+  });
+
   test("a reply cut off by a dropped stream is not kept beside the one Codex samples again", async () => {
     useScriptedServer([
       ["turn/started", { turn: { id: "turn-1" } }],
@@ -605,6 +674,7 @@ describe("Codex turns on the app-server", () => {
       [delta, { itemId: "old", delta: "Drop" }],
       ["error", { willRetry: true, error: { message: "Reconnecting..." } }],
       [delta, { itemId: "current", delta: "Ret" }],
+      ["item/started", { item: { type, id: "old" } }],
       [delta, { itemId: "old", delta: " me" }],
       ["item/completed", complete("old", "Drop me")],
       ["item/completed", complete("current", "Retry.")],

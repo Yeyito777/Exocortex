@@ -399,6 +399,7 @@ async function runTurn(
         return;
       case "turn/completed": {
         const turn = (params.turn as Json | undefined) ?? {};
+        pushCodexNotification(state, method, params);
         settle({ status: String(turn.status ?? "completed"), error: (turn.error as Json | null | undefined) ?? lastError });
         return;
       }

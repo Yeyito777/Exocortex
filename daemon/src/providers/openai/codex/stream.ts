@@ -54,11 +54,15 @@ export interface CodexStreamState {
   pendingThinking: string;
   /** A complete final answer still in pendingText while earlier tools drain. */
   answerBoundary?: { outputTokens: number; contextTokens?: number };
+  /** If item/completed goes missing, the turn summary comes after the answer's usage. */
+  textStart?: { id: string; final: boolean; outputTokens: number; contextTokens?: number };
   /** Item the streaming text/thinking block belongs to. */
   textItem: string | null;
   thinkingItem: string | null;
   /** Text streamed so far, or null once the item finished or was abandoned. */
   streamed: Map<string, string | null>;
+  /** An explicit retry may restart the cut-off item, never a completed one. */
+  retryItem?: string;
   openToolUses: Set<string>;
   toolNames: Map<string, string>;
   /** Open or backgrounded calls that can outlive the request that started them. */
@@ -173,6 +177,7 @@ function flushPending(state: CodexStreamState): void {
   }
   state.textItem = null;
   state.answerBoundary = undefined;
+  state.textStart = undefined;
 }
 
 function retireTextItem(state: CodexStreamState, id: string): void {
@@ -191,19 +196,33 @@ export function discardUnfinishedText(state: CodexStreamState): ContentBlock[] {
   if (state.answerBoundary) {
     kept.push({ type: "text", text: state.pendingText });
   } else {
-    for (const itemId of [state.thinkingItem, state.textItem]) if (itemId !== null) retireTextItem(state, itemId);
+    for (const itemId of [state.thinkingItem, state.textItem]) {
+      if (itemId === null) continue;
+      state.retryItem = itemId;
+      retireTextItem(state, itemId);
+    }
     state.pendingThinking = "";
     state.pendingText = "";
     state.thinkingItem = null;
     state.textItem = null;
+    state.textStart = undefined;
   }
   return kept;
+}
+
+function noteTextStart(state: CodexStreamState, id: string, final = false): void {
+  if (state.textStart?.id !== id && (state.openToolUses.size || state.yieldableTools.size)) {
+    state.textStart = { id, final, outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens };
+  }
 }
 
 function streamText(state: CodexStreamState, itemId: string, text: string): void {
   if (!text) return;
   if (state.pendingThinking || (state.textItem !== null && state.textItem !== itemId)) flushPending(state);
-  if (!state.pendingText) state.callbacks.onBlockStart?.("text");
+  if (!state.pendingText) {
+    noteTextStart(state, itemId);
+    state.callbacks.onBlockStart?.("text");
+  }
   state.textItem = itemId;
   state.pendingText += text;
   state.streamed.set(itemId, (state.streamed.get(itemId) ?? "") + text);
@@ -241,8 +260,10 @@ export function commitRound(state: CodexStreamState): void {
   releaseHeldResults(state);
   if (!onProviderRound || state.messages.length === 0) return;
   state.messages[state.messages.length - 1].providerData = resumePoint(state);
-  const outputTokens = state.answerBoundary?.outputTokens ?? state.usage.outputTokens;
-  const inputTokens = state.answerBoundary ? state.answerBoundary.contextTokens : state.contextTokens;
+  // A late tool can end after the answer's usage but before its confirmation.
+  const boundary = state.answerBoundary ?? (state.textStart?.final ? state.textStart : undefined);
+  const outputTokens = boundary?.outputTokens ?? state.usage.outputTokens;
+  const inputTokens = boundary ? boundary.contextTokens : state.contextTokens;
   const round: ProviderRound = {
     blocks: state.blocks,
     messages: state.messages,
@@ -439,6 +460,8 @@ function closeTool(state: CodexStreamState, id: string, output: string, isError:
 // ── Notifications ───────────────────────────────────────────────────
 
 function noteRequestOutput(state: CodexStreamState): void {
+  // Once the replacement is underway a repeated start of the old id is stale.
+  state.retryItem = undefined;
   // The first output of a model request: it started once the previous request
   // ended and the tools that request ran had finished.
   if (state.requestStartedAt === null) state.requestStartedAt = Math.max(state.lastUsageAt, state.lastToolDoneAt);
@@ -447,8 +470,11 @@ function noteRequestOutput(state: CodexStreamState): void {
 function handleItemStarted(state: CodexStreamState, item: Json): void {
   const id = str(item.id) ?? "";
   if (item.type === "agentMessage" || item.type === "reasoning") {
-    // An explicit new start can reuse an id after a retry.
-    if (state.streamed.get(id) === null) state.streamed.delete(id);
+    if (state.streamed.get(id) === null) {
+      if (state.retryItem !== id) return;
+      state.streamed.delete(id);
+    }
+    if (item.type === "agentMessage") noteTextStart(state, id, item.phase === "final_answer");
     noteRequestOutput(state);
     state.callbacks.onActivity?.();
     return;
@@ -472,16 +498,28 @@ function handleItemCompleted(state: CodexStreamState, item: Json): void {
   const id = str(item.id) ?? "";
   if ((item.type === "agentMessage" || item.type === "reasoning") && state.streamed.get(id) === null) return;
   switch (item.type) {
-    case "agentMessage":
-      completeStreamed(state, id, str(item.text) ?? "", text => streamText(state, id, text));
+    case "agentMessage": {
+      state.retryItem = undefined;
+      const full = str(item.text) ?? "";
+      if (id && item.phase === "final_answer" && full && state.textItem === id
+        && state.streamed.get(id) === state.pendingText && !full.startsWith(state.pendingText)) {
+        // A gap between deltas cannot be repaired by appending a suffix.
+        // An open tool's commit will restore this tail once it closes.
+        state.pendingText = full;
+        if (!state.openToolUses.size) state.callbacks.onBlocksUpdate?.([...state.blocks, { type: "text", text: full }]);
+      }
+      completeStreamed(state, id, full, text => streamText(state, id, text));
       if (state.textItem !== id) return;
       if (item.phase === "final_answer" && (state.openToolUses.size || state.yieldableTools.size)) {
         // The answer's usage follows its completed item. A late command
         // result must commit neither the final text nor its tokens.
-        state.answerBoundary = { outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens };
+        state.answerBoundary = state.textStart?.id === id ? state.textStart
+          : { outputTokens: state.usage.outputTokens, contextTokens: state.contextTokens };
       } else flushPending(state);
       return;
+    }
     case "reasoning": {
+      state.retryItem = undefined;
       const summary = Array.isArray(item.summary) ? (item.summary as unknown[]).filter((part): part is string => typeof part === "string").join("\n\n") : "";
       completeStreamed(state, id, summary, text => streamThinking(state, id, text));
       if (state.thinkingItem === id) flushPending(state);
@@ -579,6 +617,17 @@ export function pushCodexNotification(state: CodexStreamState, method: string, p
     case "item/completed": {
       const item = asRecord(params.item);
       if (item) handleItemCompleted(state, item);
+      return;
+    }
+    case "turn/completed": {
+      // The app-server repeats its final answer in the turn summary. Only
+      // complete that item, never re-run tools or revive an abandoned reply.
+      const turn = asRecord(params.turn);
+      if (state.cancelling || turn?.status !== "completed" || !Array.isArray(turn.items)) return;
+      const answer = turn.items.map(asRecord).findLast(item => item?.type === "agentMessage" && item.phase === "final_answer");
+      if (answer && str(answer.id) && str(answer.text) && (!state.textItem || state.textItem === answer.id)) {
+        handleItemCompleted(state, answer);
+      }
       return;
     }
     case "thread/tokenUsage/updated":
