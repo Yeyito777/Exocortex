@@ -228,6 +228,6 @@ test("retained tool/image payloads and a mid-turn continuation survive source de
   const copy = store.load(target.id)!;
   const replay = (conv: Conversation) => buildConversationApiContext(conv).messages.map(({ contextCheckpoint, ...message }) => message);
   expect(replay(copy)).toEqual(replay(source));
-  expect(store.loadToolOutputs(target.id)).toEqual([{ toolCallId: "recent-tool", output: "retained output".repeat(10_000) }]);
+  expect(store.loadToolOutputs(target.id)).toEqual([{ toolCallId: "recent-tool", outputRef: "3", output: "retained output".repeat(10_000) }]);
   expect(store.integrityCheck().ok).toBe(true);
 });

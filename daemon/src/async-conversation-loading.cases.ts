@@ -142,7 +142,7 @@ test("cold paging, full compatibility snapshots, tool outputs and metadata dedup
   expect(convStore.getCached(id)).toBeUndefined();
   expect(convStore.getStoredDisplayPage(id, 10)).not.toBeNull();
   expect(convStore.getRenderSnapshot(id, false)?.entries.length).toBeGreaterThan(0);
-  expect(convStore.getToolOutputs(id, ["old-1"])).toEqual([{ toolCallId: "old-1", output: "x".repeat(16_384) }]);
+  expect(convStore.getToolOutputs(id, ["old-1"])).toEqual([{ toolCallId: "old-1", outputRef: "4", output: "x".repeat(16_384) }]);
   expect(convStore.hasToolBlock(id, "tool_use", "old-1", "exec_command")).toBe(true);
   expect(convStore.hasToolBlock(id, "tool_result", "old-1")).toBe(true);
   expect(convStore.getCached(id)).toBeUndefined();

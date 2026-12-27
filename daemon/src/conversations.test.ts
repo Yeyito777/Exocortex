@@ -2312,12 +2312,13 @@ describe("getDisplayData", () => {
     expect(compact.entries[0].blocks[1]).toEqual({
       type: "tool_result",
       toolCallId: "call-1",
+      outputRef: "1",
       toolName: "",
       output: "",
       isError: false,
     });
-    expect(getToolOutputs(id)).toEqual([{ toolCallId: "call-1", output: "tool output" }]);
-    expect(getToolOutputs(id, ["call-1"])).toEqual([{ toolCallId: "call-1", output: "tool output" }]);
+    expect(getToolOutputs(id)).toEqual([{ toolCallId: "call-1", outputRef: "1", output: "tool output" }]);
+    expect(getToolOutputs(id, ["call-1"])).toEqual([{ toolCallId: "call-1", outputRef: "1", output: "tool output" }]);
     expect(getToolOutputs(id, ["missing"])).toEqual([]);
   });
 });

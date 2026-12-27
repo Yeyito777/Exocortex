@@ -162,8 +162,8 @@ for (const backend of ["json", "sqlite", "writer"] as const) {
       expect(newest.hasOlder).toBe(true);
       const older = h.repository.loadDisplayPage(id, 1, newest.startIndex)!;
       expect(older.entries.length).toBeGreaterThan(0);
-      expect(h.repository.loadToolOutputs(id)).toEqual([{ toolCallId: "call-1", output: "large result" }]);
-      expect(h.repository.loadToolOutputs(id, ["call-1"])).toEqual([{ toolCallId: "call-1", output: "large result" }]);
+      expect(h.repository.loadToolOutputs(id)).toEqual([{ toolCallId: "call-1", outputRef: "4", output: "large result" }]);
+      expect(h.repository.loadToolOutputs(id, ["call-1"])).toEqual([{ toolCallId: "call-1", outputRef: "4", output: "large result" }]);
       expect(h.repository.loadToolOutputs(id, ["missing"])).toEqual([]);
     });
 
@@ -191,7 +191,7 @@ for (const backend of ["json", "sqlite", "writer"] as const) {
 
       const reopened = h.reopen();
       expect(reopened.load(id)?.messages.map((message) => message.content)).toEqual(conv.messages.map((message) => message.content));
-      expect(reopened.loadToolOutputs(id)).toEqual([{ toolCallId: "append-call", output: "APPEND_SECRET" }]);
+      expect(reopened.loadToolOutputs(id)).toEqual([{ toolCallId: "append-call", outputRef: "4", output: "APPEND_SECRET" }]);
       const page = reopened.loadDisplayPage(id, 1)!;
       expect(JSON.stringify(page.entries)).toContain("appended answer");
       expect(JSON.stringify(page.entries)).not.toContain("APPEND_SECRET");
