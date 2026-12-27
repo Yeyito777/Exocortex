@@ -9,7 +9,7 @@ import { performanceProfilingEnabled, wholeChatLoads } from "@exocortex/shared/c
  */
 
 import type { Conversation, ProviderId, ModelId, EffortLevel, ConversationSummary, ExternalIntegrationSummary, FolderSummary, SidebarItemRef, StoredMessage, Block, MessageMetadata, MetadataSearch, PersistedConversationSummary, PersistedFolderSummary, ConversationGoal, ConversationGoalStatus, SubagentPolicy, UserMessageAutomation, FolderAgentRef } from "./messages";
-import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReply, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
+import { CONTEXT_COMPACTION_FINISHED_KIND, SUBAGENTS_FOLDER_NAME, isQueuedObligation, DEFAULT_MODEL_BY_PROVIDER, DEFAULT_PROVIDER_ID, cachedValidatedHistoryPrefixHashBeforeMessage, createConversation, countConversationMessages, createMessageMetadata, createModelVisibleSystemNotice, createStoredUserContextCheckpoint, createStoredUserMessage, historyPrefixHash, isRealUserMessage, isReplayHistoryMessage, isToolResultMessage, isValidActiveContextCached, isTaskReplyCandidate, messageHasMetadata, taskReplyFromHistory, type TaskReply, rememberValidatedActiveContext, rewindActiveContextToHistoryCount, rewindValidatedActiveContextToHistoryCount, topUnpinnedOrder, bottomPinnedOrder, summarizeConversation, type StoredUserContextCheckpoint, validatedActiveContextCompactionHistoryCount } from "./messages";
 import type { ImageAttachment } from "@exocortex/shared/messages";
 import { applyGoalStatus } from "@exocortex/shared/goals";
 import type { MoveSidebarItemsOptions, SidebarItemOrderUpdate, TrimMode, ToolOutputInfo, TurnCatchupEvent } from "./protocol";
@@ -1005,9 +1005,7 @@ const inMemory = {
     const messages = conversations.get(id)?.messages;
     const index = messages?.findLastIndex(message => isTaskReplyCandidate(message, startedAt, notificationId)) ?? -1;
     if (!messages || index < 0 || isArchivedMessage(messages[index])) return undefined;
-    if (messages.slice(index + 1).some(message => message.role === "system"
-      && typeof message.content === "string" && message.content.startsWith("✗"))) return null;
-    return taskReply(messages[index].content, messages[index].metadata, messages.slice(index + 1).some(isRealUserMessage), notificationId);
+    return taskReplyFromHistory(messages, index, notificationId);
   },
 };
 

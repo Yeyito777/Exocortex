@@ -2507,13 +2507,15 @@ export class SqliteConversationStore implements ConversationRepository {
       AND json_extract(metadata_json, '$.endedAt') IS NOT NULL
       ORDER BY sequence DESC LIMIT 1
     `).get(id, prompt, startedAt, notificationId ?? null);
-    if (!row || this.db.query(`
-      SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND role='system'
+    if (!row) return null;
+    const next = this.db.query<{ sequence: number }, [string, number]>(`
+      SELECT sequence FROM messages WHERE conversation_id=? AND sequence>? AND is_real_user=1 ORDER BY sequence LIMIT 1
+    `).get(id, row.sequence);
+    if (this.db.query(`
+      SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND sequence<? AND role='system'
       AND json_type(content_json)='text' AND substr(json_extract(content_json, '$'), 1, 1)='✗' LIMIT 1
-    `).get(id, row.sequence)) return null;
-    const newerPrompt = this.db.query("SELECT 1 FROM messages WHERE conversation_id=? AND sequence>? AND is_real_user=1 LIMIT 1")
-      .get(id, row.sequence) !== null;
-    return taskReply(JSON.parse(row.content_json), JSON.parse(row.metadata_json), newerPrompt, notificationId);
+    `).get(id, row.sequence, next?.sequence ?? Number.MAX_SAFE_INTEGER)) return null;
+    return taskReply(JSON.parse(row.content_json), JSON.parse(row.metadata_json), next !== null, notificationId);
   }
 
   /** The prompt or sent message with this chat id among all stored: two kinds of rows that are few (findChatTarget). */

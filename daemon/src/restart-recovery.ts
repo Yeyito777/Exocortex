@@ -381,7 +381,9 @@ export function recoverInterruptedStreams(server: DaemonServer, alsoReplay: read
       settlePendingSubagentNotifications(id, { ...outcome, pendingWork, awaitsWake: waiting.has(id) || subagentAwaitsWake(id) });
     }
   }
-  convIds = convIds.filter(convId => !finishedTurns.has(convId));
+  // An adopted relay is independently showing a live turn, even if the
+  // previous delegated turn ended and no journal entry survived for this one.
+  convIds = convIds.filter(convId => !finishedTurns.has(convId) || alsoReplay.includes(convId));
   convIds = normalizeConvIds([...convIds, ...runningNotifications.map((record) => record.childConvId)])
     .filter((convId) => !sleepingChildren.has(convId));
   for (const record of runningNotifications) {

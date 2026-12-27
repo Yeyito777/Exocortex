@@ -981,6 +981,18 @@ export interface TaskReply {
   turnId?: string;
 }
 
+/** Only an interruption of this answer can make it incomplete. A later
+ * prompt may itself have stopped before the daemon restarted. */
+export function taskReplyFromHistory(messages: readonly StoredMessage[], index: number, notificationId?: string): TaskReply | null {
+  const answer = messages[index];
+  for (let i = index + 1; i < messages.length; i++) {
+    const next = messages[i];
+    if (isRealUserMessage(next)) return taskReply(answer.content, answer.metadata, true, notificationId);
+    if (next.role === "system" && typeof next.content === "string" && next.content.startsWith("✗")) return null;
+  }
+  return taskReply(answer.content, answer.metadata, false, notificationId);
+}
+
 export function taskReply(content: StoredMessage["content"], metadata: StoredMessage["metadata"], newerPrompt: boolean, notificationId?: string): TaskReply | null {
   // Old daemons stamped endedAt even on a tool call awaiting its next round.
   const result = metadata?.subagentTaskResult;
