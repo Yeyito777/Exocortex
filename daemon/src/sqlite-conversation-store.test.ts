@@ -1119,8 +1119,9 @@ describe("SQLite maintenance", () => {
     store.close();
   });
 
-  test("migrates every schema checkpoint through v16 transactionally", () => {
-    for (let version = 1; version <= 14; version++) {
+  // Give each independent database its own timeout on a busy disk.
+  for (let version = 1; version < 16; version++) {
+    test(`migrates schema checkpoint v${version} through v16 transactionally`, () => {
       const { path } = pathFor(`schema-v${version}`);
       let store = new SqliteConversationStore({ path, targetSchemaVersion: version });
       expect(store.db.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations").get()?.version).toBe(version);
@@ -1131,8 +1132,8 @@ describe("SQLite maintenance", () => {
       expect(store.diagnostics().schemaVersion).toBe(16);
       expect(store.integrityCheck().ok).toBe(true);
       store.close();
-    }
-  });
+    });
+  }
 
   test("keeps title FTS synchronized across rename, soft restore, and hard delete", () => {
     const { path } = pathFor("title-fts");
