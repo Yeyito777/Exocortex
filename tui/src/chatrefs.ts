@@ -81,9 +81,23 @@ export function chatOffset(refs: ChatRef[], pos: number, toSource = false): numb
   return pos + delta;
 }
 
+/** Projected references and formatted links are ordered and disjoint within a paragraph. */
+export function rowSpans<T extends { start: number; end: number }>(spans: T[], offset: number, length: number): T[] {
+  // Find the first span still open at this row, without rescanning earlier rows.
+  let first = 0, high = spans.length;
+  while (first < high) {
+    const middle = (first + high) >>> 1;
+    if (spans[middle]!.end <= offset) first = middle + 1;
+    else high = middle;
+  }
+  let end = first;
+  while (end < spans.length && spans[end]!.start < offset + length) end++;
+  return spans.slice(first, end);
+}
+
 /** Row-relative spans. A negative start or an end past the row indicates a soft wrap. */
 export function rowRefs(refs: ChatRef[], offset: number, length: number): ChatRef[] {
-  return refs.filter(ref => ref.start < offset + length && ref.end > offset)
+  return rowSpans(refs, offset, length)
     .map(ref => ({ ...ref, start: ref.start - offset, end: ref.end - offset }));
 }
 

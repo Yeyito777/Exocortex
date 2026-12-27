@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createInitialState, type RenderState } from "./state";
 import { computeBottomLayout } from "./chatlayout";
 import { layoutHistory } from "./historylayout";
+import { rowRefs } from "./chatrefs";
+import { wrapLinkedParagraphs } from "./markdown/linkwrap";
 import { getHistoryVisualSelection, joinLogicalLines, stripAnsi } from "./historycursor";
 import { handleFocusedKey } from "./focus";
 import { type ConversationSummary } from "./messages";
@@ -40,6 +42,31 @@ function history(state: RenderState, width: number) {
 describe("conversation references", () => {
   beforeEach(() => setTextClipboardSystemForTest({ platform: "linux", env: {}, commandExists: () => false }));
   afterEach(() => setTextClipboardSystemForTest(null));
+
+  test("a late row in a long paragraph finds its references without reading all earlier ones", () => {
+    let reads = 0;
+    const refs = Array.from({ length: 1024 }, (_, i) => ({
+      get start() { reads++; return 10 * i; },
+      get end() { reads++; return 10 * i + 8; },
+      id: String(i),
+    }));
+    expect(rowRefs(refs, 10225, 8)).toEqual([
+      { id: "1022", start: -5, end: 3 },
+      { id: "1023", start: 5, end: 13 },
+    ]);
+    expect(reads).toBeLessThan(40);
+  });
+
+  test("a wrapped link hits only its own label on each row around a reference", () => {
+    const paragraph = "[abcdefghijkl](https://example.com/a) " + id + " [uvwxyz](https://example.com/b)";
+    const wrapped = wrapLinkedParagraphs([paragraph], 5, "", new Map([[id, "desk"]]));
+    const labels = wrapped.links.flatMap((spans, row) => spans.map(span =>
+      [span.target, stripAnsi(wrapped.lines[row]!).slice(span.start, span.end)]));
+    expect(labels).toEqual([
+      ["https://example.com/a", "abcde"], ["https://example.com/a", "fghij"], ["https://example.com/a", "kl"],
+      ["https://example.com/b", "uvwxy"], ["https://example.com/b", "z"],
+    ]);
+  });
 
   test("paste, edit and yank in the prompt keep the original IDs", async () => {
     const state = setup();
