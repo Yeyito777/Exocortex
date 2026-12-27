@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { defaultExocortexConfig, writeExocortexConfig } from "@exocortex/shared/config";
 import { inlineLinkAt } from "./links";
+import { openableTargetAtHistoryPosition } from "./historyopenable";
 import { markdownWordWrap } from "./markdown";
 import { stripAnsi } from "./historymotions";
 import { visibleLength, termWidth } from "./textwidth";
@@ -33,6 +34,27 @@ function history(text: string, width = 44) {
 }
 
 describe("link parsing and rendering", () => {
+  test("hover joins hard-wrapped targets across skipped rows but stops at word boundaries", () => {
+    let reads = 0;
+    const lines = ["before", "https://exam", "gutter", "ple.org/a", "bc", "after"];
+    for (const index of [0, 5]) Object.defineProperty(lines, index, { get: () => { reads++; return "outside"; } });
+    const surface = {
+      lines, lineAnchors: [],
+      wrapContinuation: [false, true, true, true, true, true],
+      wrapJoiners: ["", " ", " ", "", "", " "],
+      copyLines: [null, null, { text: "", displayStart: 0, skip: true }, null, null, null],
+    };
+    const at = (row: number) => openableTargetAtHistoryPosition(surface, { row, col: 0 });
+    expect(at(1)).toBe("https://example.org/abc");
+    expect(at(2)).toBeNull();
+    expect(at(3)).toBe("https://example.org/abc");
+    expect(at(4)).toBe("https://example.org/abc");
+    expect(reads).toBe(0);
+    surface.wrapJoiners[4] = " ";
+    expect(at(3)).toBe("https://example.org/a");
+    expect(at(4)).toBeNull();
+  });
+
   test("local file and folder labels hide destinations and retain complete targets", () => {
     for (const target of [
       "NFC-Findings/", "NFC-Findings/README.md", "./notes.txt", "../notes.md",

@@ -1,6 +1,6 @@
 import { canOpenLinkTarget, findOpenableTargetMatches } from "./openable";
 import { activeHistorySurface } from "./historysurface";
-import { contentBounds, logicalLineRange, stripAnsi } from "./historymotions";
+import { contentBounds, stripAnsi } from "./historymotions";
 import { nextGraphemeEnd } from "./graphemes";
 import type { RenderState } from "./state";
 import type { HistorySurface } from "./historysurface";
@@ -26,8 +26,7 @@ export function imageAtHistoryPosition(
  * Return the configured-openable target currently under the history cursor.
  *
  * Rendered history may hard-wrap long paths/URLs across multiple visual rows,
- * so this reconstructs the current logical line before mapping the cursor
- * column back into that logical text.
+ * so this joins the rows through which a target could run.
  */
 export function openableTargetAtHistoryCursor(state: RenderState): string | null {
   const surface = activeHistorySurface(state);
@@ -45,13 +44,21 @@ export function openableTargetAtHistoryPosition(
   const link = surface.lineAnchors[row]?.links?.find(span => position.col >= span.start && position.col < span.end);
   if (link) return canOpenLinkTarget(link.target) ? link.target : null;
 
-  const range = surface.wrapContinuation.length > 0
-    ? logicalLineRange(row, surface.wrapContinuation)
-    : { first: row, last: row };
+  // Neither bare URLs nor paths can cross whitespace. A pasted paragraph
+  // can wrap to thousands of rows, and a still pointer checks every frame.
+  // A skipped row contributes neither its text nor its own joiner.
+  const connected = (r: number) => {
+    if (!surface.wrapContinuation[r]) return false;
+    const joiner = surface.wrapJoiners[r] ?? " ";
+    return joiner === "" || surface.copyLines[r]?.skip || /\S/.test(joiner);
+  };
+  let first = row, last = row;
+  while (first > 0 && connected(first)) first--;
+  while (last + 1 < lines.length && connected(last + 1)) last++;
 
   let logicalText = "";
   let cursorOffset: number | null = null;
-  for (let r = range.first; r <= range.last; r++) {
+  for (let r = first; r <= last; r++) {
     const projection = surface.copyLines[r];
     if (projection?.skip) continue;
     const plain = stripAnsi(lines[r] ?? "");
@@ -59,7 +66,7 @@ export function openableTargetAtHistoryPosition(
     // Source projections omit code-block gutters and preserve source whitespace.
     const displayStart = projection?.displayStart ?? bounds.start;
     const segment = projection?.text ?? plain.slice(bounds.start, nextGraphemeEnd(plain, bounds.end));
-    const joiner = r === range.first ? "" : (surface.wrapJoiners[r] ?? " ");
+    const joiner = r === first ? "" : (surface.wrapJoiners[r] ?? " ");
     logicalText += joiner;
     const segmentStart = logicalText.length;
     logicalText += segment;
@@ -70,7 +77,7 @@ export function openableTargetAtHistoryPosition(
     cursorOffset = segmentStart + col - displayStart;
   }
 
-  if (cursorOffset == null) return null;
+  if (cursorOffset == null || !logicalText.includes("/")) return null;
   for (const match of findOpenableTargetMatches(logicalText)) {
     if (cursorOffset >= match.start && cursorOffset < match.end) return match.target;
   }
