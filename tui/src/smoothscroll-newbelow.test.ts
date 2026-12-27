@@ -4,7 +4,7 @@ import { setScrollRegionsEnabled } from "./frame";
 import { SmoothScroller, markScrollIntent, setSmoothScroller } from "./smoothscroll";
 import { noteChatMessageBelow } from "./chatnewbelow";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
-import { captureRender as capture, glides } from "./testhelpers/smoothframes";
+import { captureGlide, captureRender as capture, glides } from "./testhelpers/smoothframes";
 
 // The chat's "↓ N new messages" row (chatnewbelow.ts) is drawn over the
 // history pane's last row. With st's app-driven smooth scrolling (mode 2032)
@@ -70,13 +70,8 @@ function feed(out: string): void {
 
 /** Renders like main.ts for a while (each row a glide crosses); returns everything sent. */
 function frames(state: RenderState, ms = 300): string {
-  let out = "";
-  for (let t = 0; t <= ms; t += 4) {
-    const next = capture(state);
-    feed(next);
-    out += next;
-    now += 4;
-  }
+  const out = captureGlide(state, ms, dt => { now += dt; }, feed);
+  now += 4;
   return out;
 }
 

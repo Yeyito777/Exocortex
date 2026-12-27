@@ -9,7 +9,7 @@ import {
 } from "./chatscroll";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
 import { render } from "./render";
-import { captureRender as capture, glides } from "./testhelpers/smoothframes";
+import { captureGlide, captureRender as capture, glides } from "./testhelpers/smoothframes";
 
 // Only scrolling glides. Every other reason the conversation pane's offset or
 // content moves (a re-layout that keeps the user's place, a jump to the
@@ -48,15 +48,7 @@ function conversationState(): RenderState {
 
 /** Renders like main.ts for a while (each row a glide crosses); returns everything sent. */
 function frames(state: RenderState, ms = 300): string {
-  let out = capture(state);
-  screen.feed(out);
-  for (let t = 0; t < ms; t += 4) {
-    now += 4;
-    const next = capture(state);
-    screen.feed(next);
-    out += next;
-  }
-  return out;
+  return captureGlide(state, ms, dt => { now += dt; }, next => screen.feed(next));
 }
 
 const topRow = (_state: RenderState) => screen.plainRows()[2]?.trim() ?? "";
@@ -322,9 +314,11 @@ describe("the bottom growing and shrinking while following it", () => {
     const state = conversationState();
     openTasks(state);
     liveTurn(state, 1);
+    const original = process.stdout.write;
     settle(state, 0);
+    expect(process.stdout.write).toBe(original);
     const writes: string[] = [];
-    const write = process.stdout.write.bind(process.stdout);
+    const write = process.stdout.write;
     process.stdout.write = ((chunk: string | Uint8Array) => {
       writes.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
       return true;
@@ -338,7 +332,7 @@ describe("the bottom growing and shrinking while following it", () => {
       expect(writes).toEqual([]);
       releaseFrames();
     } finally {
-      process.stdout.write = write as typeof process.stdout.write;
+      process.stdout.write = write;
     }
     expect(writes.length).toBe(1);
     expect(glides(writes[0]!).length).toBe(1);

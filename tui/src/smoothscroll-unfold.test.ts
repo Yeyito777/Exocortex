@@ -12,7 +12,7 @@ import { beginOlderHistoryLoad, olderHistoryDue } from "./historypagination";
 import type { DisplayEntry } from "./protocol";
 import { layOutFoldedWork } from "./testhelpers/foldedwork";
 import { TerminalScreen } from "./testhelpers/terminalscreen";
-import { captureRender, glides } from "./testhelpers/smoothframes";
+import { captureGlide, captureRender, glides } from "./testhelpers/smoothframes";
 
 // Showing folded work (Ctrl+I, Ctrl+Shift+I) drops the loaded history above the
 // view; folding it again must land where it was, at once: no history missing
@@ -24,14 +24,7 @@ let screen: TerminalScreen;
 
 /** Renders like main.ts for a while (each row a glide crosses); returns everything sent. */
 function frames(state: RenderState, ms = 300): string {
-  let out = "";
-  for (let t = 0; t <= ms; t += 4) {
-    if (t > 0) now += 4;
-    const next = captureRender(state);
-    screen.feed(next);
-    out += next;
-  }
-  return out;
+  return captureGlide(state, ms, dt => { now += dt; }, next => screen.feed(next));
 }
 
 /** The pane's rows (between the top bar and the prompt). */
