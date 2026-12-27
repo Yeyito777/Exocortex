@@ -717,9 +717,6 @@ async function orchestrateAdmittedAssistantTurn(
   if (userMessage?.images?.length && !supportsImageInputs(conv.provider, conv.model)) {
     return reportSendError(`Image inputs are not supported by ${conv.provider}/${conv.model}. Remove the attachment or switch to a vision-capable model.`);
   }
-  if (replaying && !goalContinuation && !hasReplayableHistory(conv.messages)) {
-    return reportSendError("No conversation history to replay.");
-  }
 
   if (goalContinuation && conv.goal?.status !== "active") {
     return buildErrorOutcome("No active goal to continue.");
@@ -730,6 +727,14 @@ async function orchestrateAdmittedAssistantTurn(
   // over a continuation selected before that await.
   if (acceptedHandoffToken && convStore.getStreamHandoffToken(convId) !== acceptedHandoffToken) {
     return buildErrorOutcome("Turn handoff cancelled.");
+  }
+  // Queued /replay and /compact have no prompt to commit. Like ordinary
+  // messages, they can be withdrawn while the conversation is loading.
+  if (replaying && options.queueEntryId && !convStore.getQueuedMessageById(options.queueEntryId)) {
+    return buildErrorOutcome("Queued command was withdrawn before its turn started.");
+  }
+  if (replaying && !goalContinuation && !hasReplayableHistory(conv.messages)) {
+    return reportSendError("No conversation history to replay.");
   }
   if (goalContinuation) {
     if (conv.goal?.status !== "active" || conv.goal !== options.goalAtAdmission

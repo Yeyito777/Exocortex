@@ -14,7 +14,7 @@ import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import { createOpenAIEventAccumulator } from "./providers/openai/stream";
 import { getStaleStreams } from "./streaming";
-import { setMessageQueuePersistenceFailureForTest } from "./message-queue";
+import { pushGlobalIdleQueuedMessage, setMessageQueuePersistenceFailureForTest } from "./message-queue";
 import { queuedInputEndsChronoSleep } from "@exocortex/shared/chrono";
 import {
   beginPendingSubagentNotification,
@@ -2664,6 +2664,26 @@ describe("queued turn admission reads the queue entry as it is at commit time", 
     expect(sent.join("\n")).toContain("edited");
     expect(loadPersisted(convId)!.messages.filter(message => message.role === "user").map(message => withoutChatId(message.content))).toEqual(["edited"]);
   });
+
+  for (const [name, start] of [
+    ["/compact", orchestrateCompactConversation],
+    ["/replay", orchestrateReplayConversation],
+  ] as const) {
+    test(`a queued ${name} withdrawn during admission does not run`, async () => {
+      const convId = id("withdraw-command");
+      create(convId, "openai", "gpt-5.6-sol");
+      appendMessages(convId, [createStoredUserMessage("earlier", "gpt-5.6-sol", 1_000)]);
+      const { id: queueEntryId } = await pushGlobalIdleQueuedMessage(convId, name, undefined, { command: { name } });
+      const events: Array<Record<string, unknown>> = [];
+      const turn = start(server(events) as never, null, undefined, convId, Date.now(),
+        callbacks((async () => reply) as typeof streamMessage), { queueEntryId });
+      expect(removeQueuedMessageById(queueEntryId)).toBe(true);
+      expect(await turn).toMatchObject({ ok: false, error: expect.stringContaining("withdrawn") });
+      expect(events.some(event => event.type === "streaming_started")).toBe(false);
+      expect(get(convId)!.messages).toHaveLength(1);
+      expect(isStreaming(convId)).toBe(false);
+    });
+  }
 
   test("an entry withdrawn during admission is not sent", async () => {
     const convId = id("admission-unqueue");
