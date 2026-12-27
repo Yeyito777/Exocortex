@@ -3294,7 +3294,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         // The TUI stops retrying on ack. Signal immediately, but do not
         // confirm Stop while a crash would still replay the cancelled turn.
-        if (userStop) {
+        // A retry can arrive after cleanup, when the same Stop looks stale.
+        if (cmd.reason !== "daemon-restart") {
           try {
             await diskSettled(liveTurnsPath(), refreshRestartRecoverableJobs);
           } catch (error) {

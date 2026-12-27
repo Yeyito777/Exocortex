@@ -362,6 +362,8 @@ test("Stop signals immediately but reports a journal failure, and a retry can co
     } finally { fault.mockRestore(); }
     expect(replies.at(-1)).toMatchObject({ type: "error", message: expect.stringContaining("removal refused") });
     expect(fs.existsSync(liveTurnsPath())).toBe(true);
+    // The provider finished unwinding before the client could retry.
+    convStore.clearActiveJob(id);
     await handle({} as never, stop);
     expect(replies.at(-1)?.type).toBe("ack");
     expect(fs.existsSync(liveTurnsPath())).toBe(false);
