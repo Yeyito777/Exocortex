@@ -2057,8 +2057,14 @@ function requireReviewedTail(conv: Conversation, review: UnwindReview): void {
   if (review.expectedQueue && !messageQueue.canDiscardReviewedQueue(conv.id, review.expectedQueue)) {
     throw new Error("The queue changed. Review it before rewinding.");
   }
-  const expected = review.expectedLastUser;
-  if (!expected) return;
+  if (review.expectedLastUser && !reviewedPromptMatches(conv, review.expectedLastUser)) {
+    throw new Error("The conversation changed. Review it before rewinding.");
+  }
+}
+
+export const STALE_REVIEWED_PROMPT = "The conversation changed. Review the last prompt before trying again.";
+
+export function reviewedPromptMatches(conv: Conversation, expected: NonNullable<UnwindReview["expectedLastUser"]>): boolean {
   const window = archiveWindow(conv.messages);
   let index = archivedUserCount(conv.messages) - 1;
   let historyCount = window?.sparse ? window.prefixHistoryCount : 0;
@@ -2073,14 +2079,12 @@ function requireReviewedTail(conv: Conversation, review: UnwindReview): void {
     }
   }
   const { startedAt, messageId, fingerprint } = expected;
-  if (!last || index !== expected.index
-      || (startedAt !== undefined && last.metadata?.startedAt !== startedAt)
-      || (messageId !== undefined && last.metadata?.messageId !== messageId)
-      || (fingerprint !== undefined && !(displayPageStore.isPagedUserFingerprint(fingerprint)
-        ? displayPageStore.pagedUserFingerprintMatches(fingerprint, conv.id, index, last)
-        : historyPrefixHash(conv.messages, lastHistoryCount) === fingerprint))) {
-    throw new Error("The conversation changed. Review it before rewinding.");
-  }
+  return !!last && index === expected.index
+    && (startedAt === undefined || last.metadata?.startedAt === startedAt)
+    && (messageId === undefined || last.metadata?.messageId === messageId)
+    && (fingerprint === undefined || (displayPageStore.isPagedUserFingerprint(fingerprint)
+      ? displayPageStore.pagedUserFingerprintMatches(fingerprint, conv.id, index, last)
+      : historyPrefixHash(conv.messages, lastHistoryCount) === fingerprint));
 }
 
 export function unwindTo(

@@ -2013,7 +2013,8 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   // ordinary preflight cleanup (including an owner's unreported task) unless
   // another turn took over, the command was withdrawn, or the queue will retry.
   const finishReplay = (convId: string, pending: PendingSubagentNotification | undefined, outcome: AssistantTurnOutcome) => {
-    if (outcome.notificationsSettled || outcome.queueWithdrawn || outcome.error === "Already streaming") return;
+    if (outcome.notificationsSettled || outcome.queueWithdrawn || outcome.error === "Already streaming"
+        || outcome.error === convStore.STALE_REVIEWED_PROMPT) return;
     const running = listPendingSubagentNotifications({ childConvId: convId, state: "running" })[0];
     if (running?.id === pending?.id && !convStore.isStreaming(convId)) notificationRuntime.complete(convId, outcome);
   };
@@ -3756,6 +3757,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               buildOrchestrationCallbacks(cmd.convId),
               undefined,
               {
+                expectedLastUser: cmd.expectedLastUser,
                 subagentMaxDepth: pending.subagentMaxDepth,
                 automation: { kind: "exo_send", sourceId: pending.parentConvId },
               },
@@ -3767,7 +3769,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
               cmd.convId,
               cmd.startedAt,
               buildOrchestrationCallbacks(cmd.convId),
-              { subagentMaxDepth: pending?.subagentMaxDepth ?? null },
+              { subagentMaxDepth: pending?.subagentMaxDepth ?? null, expectedLastUser: cmd.expectedLastUser },
             );
         finishReplay(cmd.convId, pending, outcome);
         break;
@@ -3784,6 +3786,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           cmd.convId,
           cmd.startedAt,
           buildOrchestrationCallbacks(cmd.convId),
+          { expectedLastUser: cmd.expectedLastUser },
         );
         break;
       }
@@ -3875,6 +3878,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         }
         if (convStore.isStreaming(cmd.convId)) {
           server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: "Cannot trim the conversation while it is streaming." });
+          break;
+        }
+        if (cmd.expectedLastUser && !convStore.reviewedPromptMatches(conv, cmd.expectedLastUser)) {
+          server.sendTo(client, { type: "error", reqId: cmd.reqId, convId: cmd.convId, message: convStore.STALE_REVIEWED_PROMPT });
           break;
         }
         const result = convStore.trimConversation(cmd.convId, cmd.mode, cmd.count);

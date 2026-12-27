@@ -45,7 +45,7 @@ import { conversationWorkspaceDir } from "@exocortex/shared/paths";
 import { LONG_CHRONO_SLEEP_THRESHOLD_MS } from "@exocortex/shared/chrono";
 import { isDetachedTurnError } from "./abort";
 import { createProviderTurnSession, streamMessage } from "./api";
-import type { StreamingStopReason } from "./protocol";
+import type { StreamingStopReason, UnwindConversationCommand } from "./protocol";
 import {
   assertBoundedContextReplay,
   buildConversationApiContext,
@@ -279,6 +279,8 @@ interface AssistantTurnOptions {
   resumedRunChargesGap?: boolean;
   /** The suspended Chrono sleep/wait this replay resumes: the turn's end retires its record. */
   resumesChronoSleepId?: string;
+  /** The immediate replay or compaction targets the reviewed conversation. */
+  expectedLastUser?: UnwindConversationCommand["expectedLastUser"];
   /** Force one context compaction without requesting an assistant response. */
   manualCompaction?: boolean;
   /** This turn is the daemon-owned successor in an already-active stream chain. */
@@ -293,7 +295,7 @@ interface AssistantTurnOptions {
   onUserMessageCommitted?: () => void;
 }
 
-export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
+export type SubagentTurnPolicy = Pick<AssistantTurnOptions, "expectedLastUser" | "subagentMaxDepth" | "subagentNotificationId" | "directSendId" | "queueEntryId" | "automation" | "replyAwaited" | "replayTurnId" | "resumesInterruptedRun" | "resumedRunChargesGap" | "resumesChronoSleepId" | "onUserMessageCommitted">;
 
 export async function orchestrateSendMessage(
   server: DaemonServer,
@@ -595,6 +597,12 @@ async function orchestrateAdmittedAssistantTurn(
       await prepareArchiveHashes(conv.messages);
     } catch (error) { return couldNotLoad(error); }
     if (handoffLost()) return refuse("Turn handoff cancelled.");
+  }
+  // Admission owns the handoff, and even an archived prefix now has the
+  // hashes needed to check the client's last prompt. Do this before adding
+  // a replay prompt, changing the task depth or calling the provider.
+  if (options.expectedLastUser && !convStore.reviewedPromptMatches(conv, options.expectedLastUser)) {
+    return refuse(convStore.STALE_REVIEWED_PROMPT);
   }
   const liveConv = conv;
 

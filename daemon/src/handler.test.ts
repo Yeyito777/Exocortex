@@ -3873,7 +3873,9 @@ describe("handler compact_conversation", () => {
     const handle = createHandler(server as never);
     const client = {} as never;
 
+    const expectedLastUser = { index: 2, startedAt: 123 };
     await handle(client, {
+      expectedLastUser,
       type: "compact_conversation",
       reqId: "req-compact",
       convId: "conv-1",
@@ -3891,6 +3893,7 @@ describe("handler compact_conversation", () => {
         onHeaders: expect.any(Function),
         onComplete: expect.any(Function),
       }),
+      { expectedLastUser },
     );
   });
 });

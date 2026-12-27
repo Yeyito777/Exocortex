@@ -17,6 +17,7 @@ import {
 } from "./external-notification-soft-wakes";
 import { registerExternalNotificationSource, resetExternalNotificationsForTest, subscribeExternalNotification } from "./external-notifications";
 import { LineSplitter } from "./line-splitter";
+import { pagedUserFingerprint } from "./message-fingerprint";
 import { createStoredUserMessage, type StoredMessage } from "./messages";
 import * as persistence from "./persistence";
 import type { Command } from "./protocol";
@@ -124,6 +125,78 @@ test("at the start, how far the subagents had come is read in the workers", asyn
   for (const read of onMainThread) expect(read).not.toHaveBeenCalled();
   convStore.clearStreamHandoff(working);
 });
+
+const scripted: orchestrator.OrchestrationCallbacks = {
+  onHeaders() {}, onComplete() {},
+  streamMessageFn: async () => ({
+    text: "ok", thinking: "", stopReason: "stop", blocks: [{ type: "text", text: "ok" }],
+    toolCalls: [], inputTokens: 1, outputTokens: 1,
+  }),
+};
+
+test("a manual replay refuses a replaced last prompt without finishing an unadmitted task", async () => {
+  const convId = cold(prompt("earlier owner", LONG_AGO));
+  const parent = cold(prompt("delegate", LONG_AGO));
+  beginPendingSubagentNotification({ convId: parent }, convId, "unadmitted", LONG_AGO + 2, 0);
+  const pending = () => listPendingSubagentNotifications({ childConvId: convId, state: "running" });
+  const [original] = pending();
+  const send = orchestrator.orchestrateSendMessage;
+  const turn = spyOn(orchestrator, "orchestrateSendMessage").mockImplementation(async (...args) => {
+    args[6] = scripted;
+    return send(...args);
+  });
+  try {
+    await handle(client, {
+      type: "replay_conversation", convId, startedAt: Date.now(), reqId: "stale-task", expectedLastUser: { index: 1 },
+    });
+    expect(turn).toHaveBeenCalledTimes(1);
+    expect(events.find(e => e.reqId === "stale-task")).toMatchObject({ type: "error", message: expect.stringContaining("changed") });
+    expect(convStore.get(convId)?.messages).toHaveLength(1);
+    expect(pending().map(n => n.id)).toEqual([original.id]);
+  } finally {
+    turn.mockRestore();
+  }
+});
+
+test.each(["replay_conversation", "compact_conversation", "trim_conversation"] as const)(
+  "%s refuses a replaced last prompt without acting on it", async type => {
+    const original = prompt("reviewed", LONG_AGO);
+    const newer = prompt("replaced", LONG_AGO);
+    const convId = cold(newer);
+    const identity = (message: StoredMessage) => ({
+      index: 0, startedAt: LONG_AGO, fingerprint: pagedUserFingerprint(convId, 0, message),
+    });
+    const issue = (expectedLastUser: ReturnType<typeof identity>, reqId: string) => handle(client, {
+      type, reqId, convId, expectedLastUser, startedAt: Date.now(), mode: "messages", count: 1,
+    } as Command);
+    const outcomes: orchestrator.AssistantTurnOutcome[] = [];
+    const method = type === "replay_conversation" ? "orchestrateReplayConversation" : "orchestrateCompactConversation";
+    const originalTurn = orchestrator[method];
+    const turn = spyOn(orchestrator, method).mockImplementation(async (...args) => {
+      args[5] = scripted;
+      const result = await originalTurn(...args);
+      outcomes.push(result);
+      return result;
+    });
+    try {
+      await issue(identity(original), "stale");
+      expect(events.find(e => e.reqId === "stale")).toMatchObject({ type: "error", message: expect.stringContaining("changed") });
+      expect(convStore.get(convId)?.messages).toHaveLength(1);
+      expect(convStore.isStreaming(convId)).toBe(false);
+      await issue({ ...identity(newer), index: 1 }, "offset");
+      expect(events.find(e => e.reqId === "offset")?.type).toBe("error");
+      await issue(identity(newer), "fresh");
+      if (type === "trim_conversation") {
+        expect(events.find(e => e.reqId === "fresh")?.type).toBe("ack");
+        expect(convStore.get(convId)?.messages).toHaveLength(0);
+      } else {
+        expect(outcomes.map(result => result.ok)).toEqual([false, false, true]);
+      }
+    } finally {
+      turn.mockRestore();
+    }
+  },
+);
 
 test.each(["manual", "queued", "manual replacement", "queued replacement", "queued read failure", "queued reparent"])(
   "a %s replay checks whose task it read after a cold lookup", async mode => {
