@@ -77,8 +77,8 @@ import {
   clearLine,
   createFrameRows,
   flushFrame,
-  type CardSegment,
   type PinnedSegment,
+  type RowTail,
   type ScrollRegion,
   moveTo,
   scrollRegionsEnabled,
@@ -208,6 +208,8 @@ interface RenderCtx {
   frameRows: string[];
   /** Per-screen-row sidebar segment within `frameRows` (see RenderFrame.pinned). */
   pinnedRows: (PinnedSegment | undefined)[];
+  /** Writes that fully cover the rest of the row, through its right edge. */
+  tails: RowTail[];
   /** Whether the sidebar is currently open. */
   sidebarOpen: boolean;
   /** Pre-rendered sidebar rows (one per screen row). */
@@ -218,8 +220,13 @@ interface RenderCtx {
   bgLine: (line: string) => string;
 }
 
-function appendRowWrite(ctx: RenderCtx, row: number, col: number, text: string): void {
+/** Supply rightEdge only when the write fills every cell from col through it. */
+function appendRowWrite(ctx: RenderCtx, row: number, col: number, text: string, rightEdge?: number): void {
+  const start = rightEdge === undefined ? undefined : ctx.frameRows[row - 1]?.length;
   appendFrameRowWrite(ctx.frameRows, row, col, text);
+  if (start !== undefined && rightEdge !== undefined) {
+    ctx.tails[row - 1] = { start, end: ctx.frameRows[row - 1].length, left: col, right: rightEdge };
+  }
 }
 
 function appendPositionedPayload(ctx: RenderCtx, payload: string): void {
@@ -1388,7 +1395,9 @@ function renderInputArea(
     }
 
     emitSidebarCol(ctx, row);
-    appendRowWrite(ctx, row, chatCol, bgLine(prompt + lineContent));
+    // With an app background bgLine erases through the last column, so
+    // even a shorter prompt can be painted without clearing the sidebar.
+    appendRowWrite(ctx, row, chatCol, bgLine(prompt + lineContent), ctx.sidebarOpen && theme.appBg ? state.cols : undefined);
   }
 }
 
@@ -1543,6 +1552,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const ctx: RenderCtx = {
     frameRows: createFrameRows(rows, cl),
     pinnedRows: [],
+    tails: [],
     sidebarOpen,
     sbRows,
     chatCol,
@@ -1854,18 +1864,12 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
   const hoverLines = new Map((taskPanel?.links ?? []).filter(link => link.convId === hovered).map(link => [link.line, link.hoverLine]));
   const hoveredHeader = placedCards.find(placed => hovered === cardHeaderHoverTarget(placed.card));
   state.taskPanelHover = hoverLines.size > 0 || hoveredHeader ? hovered : null;
-  const cards: CardSegment[] = [];
   for (const placed of placedCards) {
     for (let i = 0; i < placed.lines.length; i++) {
       const line = i === 0 && placed === hoveredHeader ? highlightPanelRow(placed.lines[0])
         : placed.card === "tasks" ? hoverLines.get(i)?.() ?? placed.lines[i]
         : placed.lines[i];
-      const row = placed.top + i;
-      const start = ctx.frameRows[row - 1]?.length;
-      appendRowWrite(ctx, row, placed.col, line);
-      if (placed.card === "tasks" && start !== undefined) {
-        cards[row - 1] = { start, end: ctx.frameRows[row - 1].length, left: placed.col, right: cols };
-      }
+      appendRowWrite(ctx, placed.top + i, placed.col, line, placed.card === "tasks" ? cols : undefined);
     }
   }
 
@@ -2082,7 +2086,7 @@ export function render(state: RenderState, frameOwner: object = state): boolean 
     afterScroll: smooth ? (regionShift, intact) => smooth.afterFlush(regionShift, smoothRects, intact, imageClips) : undefined,
     rows: ctx.frameRows,
     pinned: ctx.pinnedRows,
-    cards,
+    tails: ctx.tails,
     cursor: instructionsOverlay ? instructionsCursorPayload(instructionsOverlay) : buildCursorPayload(
       state,
       promptFocused,

@@ -194,6 +194,34 @@ describe("message-area region scrolls", () => {
     }
   });
 
+  test("typing into a shorter prompt clears old text without repainting the sidebar", () => {
+    const state = historyState({ sidebar: true, cols: 110, rows: 24 });
+    state.vim.mode = "insert";
+    state.inputBuffer = "old text with a longer ending";
+    state.cursorPos = state.inputBuffer.length;
+    const screen = new TerminalScreen(state.rows, state.cols);
+    screen.feed(capture(state));
+    state.inputBuffer = "new text";
+    state.cursorPos = state.inputBuffer.length;
+    const typed = capture(state);
+    expect(typed).toContain("new text");
+    expect(typed).not.toContain("Conversation ");
+    screen.feed(typed);
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+
+    // A moved sidebar and a visual selection must both show up.
+    state.sidebar.selectedId = "c28";
+    state.sidebar.selectedItem = { type: "conversation", id: "c28" };
+    state.sidebar.selectedIndex = 28;
+    state.vim.mode = "visual";
+    state.vim.visualAnchor = 0;
+    state.cursorPos = 2;
+    const changed = capture(state);
+    expect(changed).toContain("Conversation ");
+    screen.feed(changed);
+    expect(screen.plainRows()).toEqual(fullRepaint(state).plainRows());
+  });
+
   test("scrolling a task card leaves stationary history and sidebar columns untouched", () => {
     const state = historyState({ sidebar: true, cols: 140, rows: 30 });
     state.sidebar.conversations[0].tasks = Array.from({ length: 60 }, (_, i) => ({
@@ -382,7 +410,7 @@ describe("flushFrame", () => {
       const row = prefix + `\x1b[1;${left}H${title}`;
       return {
         rows: [row + overlay], convId, cursor: "", scrollRegion: null, viewStart: 0,
-        cards: [{ start: prefix.length, end: row.length, left, right: left + title.length - 1 }],
+        tails: [{ start: prefix.length, end: row.length, left, right: left + title.length - 1 }],
       };
     };
     const write = process.stdout.write;
