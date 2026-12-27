@@ -47,12 +47,20 @@ export function isLiveBlocksBase(value: unknown): value is LiveBlocksBase {
 /**
  * `blocks` against `base`: the base's blocks that are unchanged, the last one
  * extended when it is text still growing, then the rest. Null when nothing of
- * the base can be kept (send `blocks` whole).
+ * the base can be kept (send `blocks` whole). A watcher can remember the
+ * new base without hashing the retained blocks a second time.
  */
-export function encodeLiveBlocks(blocks: Block[], base: LiveBlocksBase | undefined): { delta: LiveBlocksDelta; blocks: Block[] } | null {
-  if (!base || base.hashes.length === 0) return null;
+export function encodeLiveBlocks(
+  blocks: Block[], base: LiveBlocksBase | undefined, remember?: (next: LiveBlocksBase) => void,
+): { delta: LiveBlocksDelta; blocks: Block[] } | null {
+  if (!base || base.hashes.length === 0) {
+    remember?.(describeLiveBlocks(blocks));
+    return null;
+  }
+  const next = remember ? describeLiveBlocks(blocks) : undefined;
   let keep = 0;
-  while (keep < blocks.length && keep < base.hashes.length && liveBlockHash(blocks[keep]!) === base.hashes[keep]) keep++;
+  while (keep < blocks.length && keep < base.hashes.length
+      && (next ? next.hashes[keep] : liveBlockHash(blocks[keep]!)) === base.hashes[keep]) keep++;
   let extend: string | undefined;
   // The base's last block, still streaming when the base was taken.
   const block = blocks[keep];
@@ -61,6 +69,7 @@ export function encodeLiveBlocks(blocks: Block[], base: LiveBlocksBase | undefin
       && shortHash(`${block.type}\n${block.text.slice(0, base.tailChars)}`) === base.hashes[keep]) {
     extend = block.text.slice(base.tailChars);
   }
+  if (next) remember!(next);
   if (keep === 0 && extend === undefined) return null;
   return {
     delta: { keep, ...(extend !== undefined ? { extend } : {}) },

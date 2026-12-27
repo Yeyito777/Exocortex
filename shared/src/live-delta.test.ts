@@ -16,6 +16,24 @@ function roundTrip(base: Block[], next: Block[]) {
 }
 
 describe("live block deltas", () => {
+  test("remember the new base while checking each retained block once", () => {
+    let reads = 0;
+    const kept: Block = { type: "text", get text() { reads++; return "introduction"; } };
+    const before = [text("introduction"), thinking("part")];
+    const next = [kept, thinking("partial"), call("a")];
+    const saved: ReturnType<typeof describeLiveBlocks>[] = [];
+    const encoded = encodeLiveBlocks(next, describeLiveBlocks(before), base => saved.push(base));
+    expect(reads).toBe(1);
+    expect(saved).toEqual([describeLiveBlocks(next)]);
+    expect(encoded).toEqual({ delta: { keep: 1, extend: "ial" }, blocks: [call("a")] });
+    // Even a whole replacement becomes the next base.
+    for (const base of [undefined, { hashes: [] }, describeLiveBlocks([text("old")])]) {
+      saved.length = 0;
+      expect(encodeLiveBlocks(next, base, now => saved.push(now))).toBeNull();
+      expect(saved).toEqual([describeLiveBlocks(next)]);
+    }
+  });
+
   test("send only what is newer: grown text, new blocks", () => {
     expect(roundTrip([thinking("let me")], [thinking("let me think about it")])).toEqual({ delta: { keep: 0, extend: " think about it" }, blocks: [] });
     expect(roundTrip([thinking("ok"), text("Here")], [thinking("ok"), text("Here it is"), call("a")]))

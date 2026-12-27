@@ -1401,6 +1401,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
     throughUserIndex?: number;
     /** The client's copy of the live blocks: pendingAI goes against it. */
     liveBase?: LiveBlocksBase;
+    rememberLive?: (next: LiveBlocksBase) => void;
     copySeq?: number;
     build?: boolean;
     /** The daemon's record of the client's copy (baseCopy): the page goes against it instead of cachedEntryHashes. */
@@ -1485,15 +1486,15 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
   };
 
   /** Live blocks against a client's copy of them. */
-  const liveAgainst = (payload: AIMessagePayload, base: LiveBlocksBase | null | undefined): AIMessagePayload => {
-    const encoded = base ? encodeLiveBlocks(payload.blocks, base) : null;
+  const liveAgainst = (payload: AIMessagePayload, base: LiveBlocksBase | null | undefined, remember?: PageEmit["rememberLive"]): AIMessagePayload => {
+    const encoded = encodeLiveBlocks(payload.blocks, base ?? undefined, remember);
     return encoded ? { ...payload, blocks: encoded.blocks, blocksBase: encoded.delta } : payload;
   };
 
   const emitPage = (target: ConnectedClient, event: HistoryResponse, cachedEntryHashes: string[] | undefined, measure: boolean, emit: PageEmit): number => {
     if (emit.build) return 0;
     const wire = event.type === "conversation_loaded" && event.pendingAI && emit.liveBase
-      ? { ...event, pendingAI: liveAgainst(event.pendingAI, emit.liveBase) }
+      ? { ...event, pendingAI: liveAgainst(event.pendingAI, emit.liveBase, emit.rememberLive) }
       : event;
     return server.sendTo(target, emit.fromCopy
       ? { ...encodePagePush(wire, emit.fromCopy.page, emit.fromCopy.remember), baseCopy: emit.fromCopy.seq }
@@ -1833,10 +1834,11 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
       const pending = convStore.getPendingStreamSnapshot(convId);
       live = pending ? livePayload(client, convId, { blocks: pending.blocks, blockOffset: pending.blockOffset, metadata: pending.metadata }) : null;
     }
-    const described = live ? describeLiveBlocks(live.blocks) : null;
+    let described: LiveBlocksBase | null = null;
+    const encoded = live ? liveAgainst(live, record.live, next => { described = next; }) : null;
     const liveKey = liveKeyOf(live, described);
     if (liveKey !== record.liveKey) {
-      push.live = live ? liveAgainst(live, record.live) : null;
+      push.live = encoded;
       record.live = described;
       record.liveKey = liveKey;
     }
@@ -4837,9 +4839,10 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
           loaded = sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, undefined, metrics, undefined, undefined, undefined, { whole: read });
           if (!loaded) read.close();
         }
-        let nextPage: PageBase | undefined, nextBackfill: PageBase | undefined;
+        let nextPage: PageBase | undefined, nextBackfill: PageBase | undefined, nextLive: LiveBlocksBase | undefined;
         loaded ??= sendCompactConversationLoaded(client, cmd.convId, cmd.reqId, cmd.turns, metrics, cmd.cachedEntryHashes, cmd.viewport, backfill?.reqId, {
           read, liveBase, copySeq, chatPreview: cmd.chatPreview === true && !cmd.peek && !backfill,
+          rememberLive: watch ? next => { nextLive = next; } : undefined,
           fromCopy: fromCopy && { seq: fromCopy.seq, page: fromCopy.page, remember: watch ? next => { nextPage = next; } : undefined },
         });
         if (!loaded) {
@@ -4904,7 +4907,7 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
         // Live text blocks grow in place while the worker reads the older
         // page. Remember the text the client received before yielding.
         const live = loaded.full.pendingAI ?? null;
-        const described = copySeq !== undefined && live ? describeLiveBlocks(live.blocks) : null;
+        const described = copySeq !== undefined && live ? nextLive ?? describeLiveBlocks(live.blocks) : null;
         // Last, so nothing the first paint needs waits behind it on the wire.
         // Of the same snapshot as the loaded page, so it ends where that begins.
         let backfillPage: ConversationHistoryLoadedEvent | null = null;
