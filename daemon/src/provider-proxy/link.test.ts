@@ -87,6 +87,34 @@ describe("provider proxy link + remote endpoint", () => {
     expect(link.message).not.toContain("Bad configuration");
   });
 
+  test.each(["event", "callback", "throw"])("a broken SSH write (%s) fails pending work even when ssh never closes", async how => {
+    const ssh = fakeSsh({ deps: { auth: stubAuth() }, ignoredCommands: ["provider_proxy_open"] });
+    const link = makeLink(ssh.spawn, ["openai"], [60_000]);
+    await link.waitReady(2_000);
+    const input = ssh.spawned[0]!.process.stdin;
+    const pipe = new Error("EPIPE: broken pipe");
+    const write = spyOn(input, "write");
+    if (how === "throw") write.mockImplementationOnce(() => { throw pipe; });
+    if (how === "callback") {
+      write.mockImplementationOnce(((_chunk: Buffer, done: (error: Error) => void) => {
+        done(pipe);
+        return false;
+      }) as typeof input.write);
+    }
+    try {
+      const response = link.openHttp({ provider: "openai", method: "POST", target: "/test", headers: {} }).catch(error => error);
+      if (how === "event") input.emit("error", pipe);
+      expect(link.state).toBe("disconnected");
+      expect(await response).toBeInstanceOf(ProviderProxyUnavailableError);
+      expect(link.message).toContain("EPIPE");
+      expect(link.activeStreams).toBe(0);
+      await link.waitReady(2_000);
+      input.emit("error", pipe); // the other half of the same failure may arrive late
+      expect(link.state).toBe("connected");
+      expect(await link.status("openai")).toEqual(loggedIn);
+    } finally { write.mockRestore(); }
+  });
+
   test("tells failures that may clear up from ones that will not", async () => {
     const failing = (stderr: string, code = 255) => () => {
       const emitter = new EventEmitter();

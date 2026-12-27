@@ -638,7 +638,7 @@ export class ProviderProxyLink {
         : `Could not reach the Exocortex daemon on ${this.alias} over SSH (${result})${sshStderrSuffix(stderr)}.`;
       this.teardown(generation, message, { transient: isTransientSshFailure(message) });
     });
-    process.stdin.on("error", () => { /* the close handler reports it */ });
+    process.stdin.on("error", error => this.writeFailed(generation, error));
 
     const reqId = randomUUID();
     this.helloTimer = setTimeout(() => this.teardown(generation, `Timed out after ${Math.round(this.helloTimeoutMs / 1000)}s waiting for the Exocortex daemon on ${this.alias}${sshStderrSuffix(stderr)}.`), this.helloTimeoutMs);
@@ -864,14 +864,26 @@ export class ProviderProxyLink {
     if (slice === head) this.outbox.shift();
     else this.outbox[0] = head.subarray(WRITE_SLICE_BYTES);
     this.writing = true;
-    process.stdin.write(slice, (error) => {
-      if (generation !== this.generation) return;
-      this.writing = false;
-      // A broken pipe: the close handler reports it.
-      if (error) return;
-      this.bytesSent += slice.length;
-      this.pump(generation);
-    });
+    try {
+      process.stdin.write(slice, (error) => {
+        if (generation !== this.generation) return;
+        this.writing = false;
+        if (error) return this.writeFailed(generation, error);
+        this.bytesSent += slice.length;
+        this.pump(generation);
+      });
+    } catch (error) {
+      this.writeFailed(generation, error);
+    }
+  }
+
+  private writeFailed(generation: number, error: unknown): void {
+    // During the hello, let close report SSH's stderr (bad host, login,
+    // version), bounded by the hello timeout. On an established connection
+    // the process may stay alive with a broken input and a partial frame.
+    if (generation !== this.generation || this.state !== "connected") return;
+    const detail = error instanceof Error ? error.message : String(error);
+    this.teardown(generation, `Could not write to the SSH connection to ${this.alias}: ${detail}`);
   }
 
   private mark(): ProgressMark {
