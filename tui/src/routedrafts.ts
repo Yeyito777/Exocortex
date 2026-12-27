@@ -41,24 +41,48 @@ export function unconfirmedNotice(route: string, count: number): string {
 /** Unconfirmed messages left on a route and any recalled prompt still bound to one. */
 export class RouteDraftStore {
   private readonly disk: DraftFile;
+  private canClaim = true;
+  private readonly files = new Map<string, DraftFile>();
+  private readonly owner = new WeakMap<UserMessage | SavedDraft, DraftFile>();
   private readonly writeDelayMs: number;
   private pendingSave?: ReturnType<typeof setTimeout>;
   private readonly routes = new Map<string, Drafts>();
   private recall?: SavedDraft;
 
-  constructor(dir: string, options: PromptDraftStoreOptions = {}) {
+  constructor(private readonly dir: string, private readonly options: PromptDraftStoreOptions = {}) {
     this.disk = new DraftFile(dir, options);
     this.writeDelayMs = options.writeDelayMs ?? PROMPT_DRAFT_WRITE_DELAY_MS;
-    for (const { route, convId, text, images, replyTo } of this.disk.claim(readDrafts) ?? []) {
-      this.forRoute(route).set({ role: "user", text, images,
-        metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null }, convId);
-    }
   }
 
-  forRoute(route: string): Drafts {
+  private entries(route: string): Drafts {
     let drafts = this.routes.get(route);
     if (!drafts) this.routes.set(route, drafts = new Map());
     return drafts;
+  }
+
+  forRoute(route: string): Drafts {
+    const known = this.routes.get(route);
+    if (known) return known;
+    if (!this.canClaim) return this.entries(route);
+    // Take the newest file for the daemon being opened. Leave unrelated
+    // windows' drafts available to their own TUIs. If we later switch to a
+    // second orphan, keep both files independent even through another crash.
+    const disk = this.files.size ? new DraftFile(this.dir, this.options) : this.disk;
+    const drafts = disk.claim(raw => {
+      const saved = readDrafts(raw);
+      return !saved || saved.some(row => row.route === route) ? saved : undefined;
+    }, this.files);
+    this.canClaim = disk.otherOrphans;
+    if (drafts) {
+      this.files.set(disk.file.path, disk);
+      for (const { route: target, convId, text, images, replyTo } of drafts) {
+        const message: UserMessage = { role: "user", text, images,
+          metadata: replyTo ? { startedAt: 0, endedAt: 0, model: "", tokens: 0, replyTo } : null };
+        this.owner.set(message, disk);
+        this.entries(target).set(message, convId);
+      }
+    }
+    return this.entries(route);
   }
 
   /** Ctrl-W moves this entry into the prompt. Keep its saved copy bound
@@ -67,6 +91,7 @@ export class RouteDraftStore {
   recalled(route: string, convId: string | null, message: UserMessage): void {
     const { text, images, metadata } = message;
     this.recall = { route, convId, text, images, replyTo: metadata?.replyTo };
+    this.owner.set(this.recall, this.owner.get(message) ?? this.disk);
   }
 
   /** A send can clear the buffer and a new paste fill it before we paint. */
@@ -99,17 +124,24 @@ export class RouteDraftStore {
   save(): void {
     if (this.pendingSave) clearTimeout(this.pendingSave);
     this.pendingSave = undefined;
-    const drafts: SavedDraft[] = this.recall ? [this.recall] : [];
+    this.files.set(this.disk.file.path, this.disk);
+    const byFile = new Map<DraftFile, SavedDraft[]>();
+    for (const file of this.files.values()) byFile.set(file, []);
+    const group = (row: UserMessage | SavedDraft) => byFile.get(this.owner.get(row) ?? this.disk)!;
+    if (this.recall) group(this.recall).push(this.recall);
     for (const [route, entries] of this.routes) {
-      for (const [{ text, images, metadata }, convId] of entries) {
-        drafts.push({ route, convId, text, images, replyTo: metadata?.replyTo });
+      for (const [message, convId] of entries) {
+        const { text, images, metadata } = message;
+        group(message).push({ route, convId, text, images, replyTo: metadata?.replyTo });
       }
     }
-    this.disk.file.save(drafts.length ? JSON.stringify({ format: 1, drafts }) : null);
+    for (const [disk, drafts] of byFile) {
+      disk.file.save(drafts.length ? JSON.stringify({ format: 1, drafts }) : null);
+    }
   }
 
   flushSync(): void {
     if (this.pendingSave) this.save();
-    this.disk.file.flushSync();
+    for (const disk of this.files.values()) disk.file.flushSync();
   }
 }

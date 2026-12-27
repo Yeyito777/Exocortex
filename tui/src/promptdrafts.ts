@@ -73,6 +73,8 @@ export class DraftFile {
   private readonly isAlive: (pid: number) => boolean;
   readonly now: () => number;
   file: BackgroundFile;
+  /** A different daemon may still have an unclaimed draft on this machine. */
+  otherOrphans = false;
   constructor(private readonly dir: string, options: PromptDraftStoreOptions = {}) {
     this.pid = options.pid ?? process.pid;
     this.isAlive = options.isAlive ?? processAlive;
@@ -89,11 +91,14 @@ export class DraftFile {
   }
 
   /**
-   * Take this process's draft after an exec, otherwise the newest orphan.
+   * Take this process's draft after an exec, otherwise the newest matching orphan.
    * It becomes this TUI's draft file, so a crash before the next edit
    * still keeps it.
    */
-  claim<T>(parse: (raw: string) => T | null | undefined): T | null {
+  claim<T>(parse: (raw: string) => T | null | undefined, inUse?: ReadonlyMap<string, DraftFile>): T | null {
+    // A TUI can already own another daemon’s unconfirmed messages. Its
+    // slot may still be waiting for its first asynchronous write.
+    if (inUse?.has(this.file.path)) this.leaveInPlace(this.file.path);
     let names: string[];
     try {
       names = readdirSync(this.dir);
@@ -115,6 +120,7 @@ export class DraftFile {
         }
         continue;
       }
+      if (inUse?.has(path)) continue;
       const pid = Number(match[1]);
       if (pid !== this.pid && this.isAlive(pid)) continue;
       try {
@@ -132,6 +138,7 @@ export class DraftFile {
       this.removeOrphan(orphan.path);
       return false;
     });
+    this.otherOrphans = kept.length > 1;
     for (const orphan of kept) {
       // Only a successful read of a known, damaged format permits removal.
       let draft: T | null | undefined;
@@ -139,6 +146,7 @@ export class DraftFile {
         draft = parse(readFileSync(orphan.path, "utf8"));
       } catch { /* unreadable or gone meanwhile */ }
       if (draft === undefined) {
+        this.otherOrphans = true;
         this.leaveInPlace(orphan.path);
         continue;
       }

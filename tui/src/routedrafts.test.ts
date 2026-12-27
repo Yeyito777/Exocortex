@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { confirmEditMessage, openEditMessageModal } from "./editmessage";
@@ -64,6 +64,71 @@ test("the same ID on two daemons, a blank chat and normal typing survive togethe
   expect([...next.forRoute("ssh:away").values()]).toEqual([null, "other"]);
   expect([...next.forRoute("local").keys()][0]?.text).toBe("local text");
   expect(readFileSync(join(root, "789.json"), "utf8")).not.toContain("YQ==");
+});
+
+test.each(["ssh:away", "local"])("two restarts can each reclaim their own daemon’s messages (%s first)", route => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const other = route === "local" ? "ssh:away" : "local";
+  const save = (pid: number, target: string) => {
+    const store = new RouteDraftStore(dir, { pid, isAlive: () => true });
+    store.forRoute(target).set({ role: "user", text: "for " + target, metadata: null }, "same");
+    store.save();
+    store.flushSync();
+  };
+  save(100, route);
+  save(101, other);
+  utimesSync(join(dir, "100.json"), new Date(), new Date(Date.now() - 5_000));
+  const first = new RouteDraftStore(dir, { pid: 200, isAlive: pid => pid === 201 });
+  const second = new RouteDraftStore(dir, { pid: 201, isAlive: pid => pid === 200 });
+  expect([...first.forRoute(route).keys()].map(m => m.text)).toEqual(["for " + route]);
+  expect([...second.forRoute(other).keys()].map(m => m.text)).toEqual(["for " + other]);
+  expect(first.forRoute(other).size).toBe(0);
+  expect(second.forRoute(route).size).toBe(0);
+});
+
+test("a TUI started on a different daemon leaves a remote draft available for the remote TUI", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  const first = new RouteDraftStore(dir, { pid: 100, isAlive: dead });
+  first.forRoute("ssh:away").set({ role: "user", text: "away", metadata: null }, null);
+  first.save();
+  first.flushSync();
+  const local = new RouteDraftStore(dir, { pid: 200, isAlive: pid => pid === 201 });
+  expect(local.forRoute("local").size).toBe(0);
+  const remote = new RouteDraftStore(dir, { pid: 201, isAlive: pid => pid === 200 });
+  expect([...remote.forRoute("ssh:away").keys()].map(m => m.text)).toEqual(["away"]);
+  expect(local.forRoute("ssh:away").size).toBe(0);
+});
+
+test("switching to a second orphan keeps each file independently recoverable", () => {
+  dir = mkdtempSync(join(tmpdir(), "route-drafts-"));
+  for (const [pid, route] of [[100, "local"], [101, "ssh:away"]] as const) {
+    const store = new RouteDraftStore(dir, { pid, isAlive: () => true });
+    store.forRoute(route).set({ role: "user", text: "for " + route, metadata: null }, "same");
+    store.save();
+    store.flushSync();
+  }
+  const first = new RouteDraftStore(dir, { pid: 200, isAlive: dead });
+  const local = first.forRoute("local");
+  const remote = first.forRoute("ssh:away");
+  expect([...local.keys()].map(m => m.text)).toEqual(["for local"]);
+  expect([...remote.keys()].map(m => m.text)).toEqual(["for ssh:away"]);
+  const message = [...remote.keys()][0]!;
+  remote.delete(message);
+  first.recalled("ssh:away", "same", message);
+  const state = createInitialState();
+  state.inputBuffer = "edited";
+  first.observePrompt(new PromptDraftStore(join(dir, "plain"), { pid: 200, isAlive: dead }), state);
+  first.flushSync();
+
+  const afterExec = new RouteDraftStore(dir, { pid: 200, isAlive: dead });
+  expect([...afterExec.forRoute("ssh:away").keys()].map(m => m.text)).toEqual(["edited"]);
+  expect([...afterExec.forRoute("local").keys()].map(m => m.text)).toEqual(["for local"]);
+  afterExec.forRoute("ssh:away").clear();
+  afterExec.save();
+  afterExec.flushSync();
+  const next = new RouteDraftStore(dir, { pid: 300, isAlive: dead });
+  expect(next.forRoute("ssh:away").size).toBe(0);
+  expect([...next.forRoute("local").keys()].map(m => m.text)).toEqual(["for local"]);
 });
 
 test("the switch notice survives a fresh layout and clears independently of the history", () => {

@@ -154,6 +154,12 @@ describe("voice recall real TUI flow", () => {
       proc.kill(signal);
       await proc.exited;
 
+      // A local window that starts first must leave the SSH copy available.
+      if (signal === "SIGTERM") {
+        const local = await relaunch("local");
+        expect(local.screen.plainRows().join("\n")).not.toContain(text);
+        expect(existsSync(path(proc.pid))).toBe(true);
+      }
       const next = await relaunch();
       const rows = () => next.screen.plainRows().join("\n");
       await waitFor(() => rows().includes("Delivery unconfirmed"));

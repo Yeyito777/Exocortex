@@ -197,10 +197,11 @@ if (savedStartingState) applyTuiStartingState(state, savedStartingState, routeVi
 const promptDrafts = new PromptDraftStore(join(runtimeDir(), "prompt-drafts"));
 const switchedDrafts = new RouteDraftStore(join(runtimeDir(), "prompt-drafts", "unconfirmed"));
 const leavingQuestions: { convId: string; query: string }[] = [];
-state.routeDrafts = switchedDrafts.forRoute(activeRouteKey);
-if (!launchOptions.sshAlias && state.routeDrafts.size) {
-  state.routeNotices = [unconfirmedNotice(activeRouteKey, state.routeDrafts.size)];
+function restoreLocalDrafts(): void {
+  state.routeDrafts = switchedDrafts.forRoute(activeRouteKey);
+  if (state.routeDrafts.size) state.routeNotices = [unconfirmedNotice(activeRouteKey, state.routeDrafts.size)];
 }
+if (!launchOptions.sshAlias) restoreLocalDrafts();
 const restoredPromptDraft = promptDrafts.claim();
 if (restoredPromptDraft) {
   replacePrompt(state, restoredPromptDraft.text);
@@ -3078,6 +3079,7 @@ let deferredLocalResources: MachineResources | null = null;
 
 function requestLocalBootstrap(): void {
   if (localBootstrapDeferred) {
+    restoreLocalDrafts();
     state.machineResourcesShape = resourcesShapes.forRoute(activeRouteKey);
     if (deferredLocalResources) applyMachineResources(state, deferredLocalResources);
   }
