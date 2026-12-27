@@ -777,6 +777,8 @@ interface CommittedHistoryCache {
   lineStarts: number[];
   /** Chat view: the local day of the last shown message after each message (null before any). */
   dayStates: Array<string | null>;
+  /** Whether the first visible day divider was suppressed pending an older page. */
+  dayStartUnknown: boolean;
   /** Rows after the last committed message. */
   committedLines: number;
   erroredToolCallIds: Set<string>;
@@ -1417,8 +1419,6 @@ export function buildMessageLines(
   const repeatsQuote = (index: number) => groups?.repeatsQuote[index - startMessageIndex] === true;
   const cacheKey: unknown[] = [
     ...viewKey(state, contentWidth), userMessageNeedsTopMargin(messages, startMessageIndex),
-    // The oldest loaded message's day row waits for the page before it.
-    olderHistoryUnloaded(state),
   ];
   const widthCaches = committedHistoryCaches.get(state) ?? [];
   const cached = cacheable
@@ -1471,6 +1471,8 @@ export function buildMessageLines(
 
     // Other inputs that dirty one message, by index in the current messages.
     const dirty: number[] = [];
+    // Reaching the first page affects only the first visible day, even if the page was empty.
+    if (chatView && cached.dayStartUnknown !== dayStartUnknown) dirty.push(s);
     if (lastContinuesIntoPending !== cached.lastContinuesIntoPending) dirty.push(lastStoredSlot);
     // An active durable sleep's metadata ticks with the clock.
     if (durableSleepIndex >= s) dirty.push(durableSleepIndex);
@@ -1599,7 +1601,9 @@ export function buildMessageLines(
       // page brought the same day in above), their first day row is wrong, so they are built too.
       if (!reusedSuffix || !chatView) break;
       const before = reusedSuffix.oldStart - startMessageIndex - 1;
-      if ((before >= 0 ? reusedSuffix.cached.dayStates[before] : null) === shownDay) break;
+      // When the rebuilt front is all quiet work, the first divider still lies in the kept rows.
+      if ((before >= 0 ? reusedSuffix.cached.dayStates[before] : null) === shownDay
+        && (shownDay !== null || reusedSuffix.cached.dayStartUnknown === dayStartUnknown)) break;
       reusedSuffix = null;
       rebuildTo = messageCount;
       if (messageIndex >= rebuildTo) break;
@@ -1863,6 +1867,7 @@ export function buildMessageLines(
       sourceRefEnds,
       lineStarts,
       dayStates,
+      dayStartUnknown,
       committedLines: lines.length,
       erroredToolCallIds,
       liveChronoTexts,

@@ -378,6 +378,42 @@ describe("day rows while older pages are still to come", () => {
   startOfToday.setHours(0, 0, 0, 0);
   const morning = startOfToday.getTime() - 12 * 3_600_000;
   const isTodayDivider = (row: string) => row.includes("─") && row.includes(formatDividerDate(morning));
+  test("the final page adds its day row without laying out the whole transcript again", () => {
+    const state = chat();
+    for (let i = 0; i < 12; i++) {
+      state.messages.push(user("check " + i, morning + i * 60_000), reply("OK", true, morning + i * 60_000 + 1_000));
+    }
+    state.historyHasOlder = true;
+    state.historyStartIndex = 2;
+    const before = conversation.buildMessageLines(state, 100);
+    expect(before.lines.some(isTodayDivider)).toBe(false);
+
+    state.messages.unshift(user("start", morning - 60_000), reply("Ready", true, morning - 59_000));
+    state.historyHasOlder = false;
+    state.historyStartIndex = 0;
+    const after = conversation.buildMessageLines(state, 100);
+    expect(after.lines.filter(isTodayDivider)).toHaveLength(1);
+    expect(after.lineAnchors.at(-1) === before.lineAnchors.at(-1)).toBe(true);
+    conversation.invalidateCommittedHistoryCache(state);
+    const cold = conversation.buildMessageLines(state, 100);
+    expect(after.lines).toEqual(cold.lines);
+    expect(after.messageBounds).toEqual(cold.messageBounds);
+    expect(after.lineAnchors).toEqual(cold.lineAnchors);
+  });
+
+  test("finishing on a quiet first prompt adds the day row to the first visible reply", () => {
+    const state = chat();
+    const wake = user("quiet", morning);
+    wake.metadata!.automation = { kind: "chrono_hard_wake" };
+    state.messages = [wake, reply("A result", true, morning + 1_000), user("ok", morning + 4_000)];
+    state.historyHasOlder = true;
+    state.historyStartIndex = 1;
+    expect(conversation.buildMessageLines(state, 100).lines.some(isTodayDivider)).toBe(false);
+    state.historyHasOlder = false;
+    state.historyStartIndex = 0;
+    expect(conversation.buildMessageLines(state, 100).lines.filter(isTodayDivider)).toHaveLength(1);
+  });
+
   test("the oldest loaded message gets no day row until the page before it shows where its day starts", () => {
     const state = chat();
     state.messages = [user("what's the balance?", morning), reply("About $2,319.", true, morning + 1_000)];
