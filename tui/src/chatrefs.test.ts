@@ -13,7 +13,7 @@ import { pasteFromClipboard, setTextClipboardSystemForTest } from "./vim/clipboa
 const id = "1798159615080-g8259x";
 const other = "1798337234682-1f52aq";
 const title = "Mac setup 🐳";
-const label = `⟦${title}⟧`;
+const label = `[${title}]`;
 
 function setup() {
   const state = createInitialState();
@@ -102,7 +102,7 @@ describe("conversation references", () => {
     state.sidebar.conversations = [{ id, title } as ConversationSummary];
     expect(shown()).toEqual([label, label]);
     replaceConversationAt(state.sidebar, 0, { ...state.sidebar.conversations[0], title: "**new**\x1b[2J\nhidden" });
-    expect(shown()).toEqual(["⟦**new**␛[2J⟧", "⟦**new**␛[2J⟧"]);
+    expect(shown()).toEqual(["[**new**␛[2J]", "[**new**␛[2J]"]);
     state.sidebar.conversations = [];
     expect(shown()).toEqual([id, id]);
   });
@@ -129,12 +129,12 @@ describe("conversation references", () => {
       keys(state, "yim");
       expect(await pasteFromClipboard()).toBe(source);
       const narrow = history(state, 16);
-      const start = narrow.findIndex(line => line.includes("⟦"));
-      const end = narrow.findIndex(line => line.includes("⟧"));
+      const start = narrow.findIndex(line => line.includes("["));
+      const end = narrow.findIndex(line => line.includes("]"));
       expect(end).toBeGreaterThan(start);
       state.vim.mode = "visual";
-      state.historyVisualAnchor = { row: start, col: narrow[start].indexOf("⟦") };
-      state.historyCursor = { row: end, col: narrow[end].indexOf("⟧") };
+      state.historyVisualAnchor = { row: start, col: narrow[start].indexOf("[") };
+      state.historyCursor = { row: end, col: narrow[end].indexOf("]") };
       expect(getHistoryVisualSelection(state)).toBe(id);
       state.historyVisualAnchor = state.historyCursor;
       expect(getHistoryVisualSelection(state)).toBe(id);

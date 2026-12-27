@@ -61,7 +61,7 @@ export function projectChats(
     if (!title || reveal?.(match.index, match.index + id.length)) continue;
     display += text.slice(from, match.index);
     const start = display.length;
-    display += "⟦" + title + "⟧";
+    display += "[" + title + "]";
     refs.push({ start, end: display.length, id });
     from = match.index + id.length;
   }

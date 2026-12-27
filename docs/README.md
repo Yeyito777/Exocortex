@@ -85,7 +85,7 @@ selects another daemon without moving client-side UI operations to that host.
 ## Conversation references
 
 Paste a conversation ID into the prompt to see its title in accent-coloured
-brackets, like `⟦Mac setup⟧`. Chat messages use the same display. Moving inside
+brackets, like `[Mac setup]`. Chat messages use the same display. Moving inside
 the ID in the prompt reveals the original text for editing. Sending a message
 or yanking a reference with `yiw` uses the ID, even when two chats share a
 title. IDs without a known title stay visible.
