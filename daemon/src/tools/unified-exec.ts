@@ -171,10 +171,15 @@ async function detach(session: Session, signal?: AbortSignal): Promise<void> {
  * bytes decoded, which the text can't tell: a byte that is not UTF-8 becomes
  * U+FFFD, three bytes long.
  */
-function decodeOutput(bytes: Buffer): { text: string; length: number } {
-  const text = new TextDecoder().decode(bytes, { stream: true });
+function decodeOutput(bytes: Buffer, cursor: number, final: boolean): { text: string; length: number } {
+  // Only a BOM at the very start of the capture is a signature. Once the
+  // command has exited there is no next poll to complete a partial character.
+  const decoder = () => new TextDecoder("utf-8", { ignoreBOM: cursor !== 0 });
+  const text = decoder().decode(bytes, { stream: !final });
   let length = bytes.length;
-  while (length > bytes.length - 3 && new TextDecoder().decode(bytes.subarray(0, length)) !== text) length--;
+  if (!final) {
+    while (length > Math.max(0, bytes.length - 3) && decoder().decode(bytes.subarray(0, length)) !== text) length--;
+  }
   return { text, length };
 }
 
@@ -184,29 +189,40 @@ async function result(session: Session, startedAt: number, tokens: number): Prom
   let output = "";
   let originalBytes = 0;
   let clipped = false;
+  let readError: string | undefined;
   try {
     const file = await open(session.outputPath, "r");
     try {
       const size = (await file.stat()).size;
-      originalBytes = Math.max(0, size - cursor);
+      if (size < cursor) throw new Error("Output capture shrank between polls.");
+      originalBytes = size - cursor;
       // Approximate token budgets deliberately have a hard byte ceiling too.
       const bytes = Buffer.alloc(Math.min(originalBytes, tokens * 4 + 4));
-      const { bytesRead } = await file.read(bytes, 0, bytes.length, cursor);
-      const decoded = decodeOutput(bytes.subarray(0, bytesRead));
+      // A short read is not a budget limit. Never skip to the end of the
+      // snapshot until all the bytes we meant to return have been read.
+      for (let offset = 0; offset < bytes.length;) {
+        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, cursor + offset);
+        if (!bytesRead) throw new Error("Output capture ended during read.");
+        offset += bytesRead;
+      }
+      const decoded = decodeOutput(bytes, cursor, closed && bytes.length === originalBytes);
       output = safeSlice(decoded.text, tokens * 4);
-      clipped = originalBytes > bytesRead || output.length < decoded.text.length;
+      clipped = originalBytes > bytes.length || output.length < decoded.text.length;
       // Keep an incomplete UTF-8 tail for the next poll. Budget-clipped output
       // remains available in the output artifact instead of being replayed.
       cursor = clipped ? size : cursor + decoded.length;
     } finally { await file.close(); }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") session.error = String(error);
+    // The runner creates the file before reporting started. A missing file
+    // is an error too, but a later poll may be able to read it again.
+    readError = `Could not read command output: ${String(error)}`;
   }
   // A runner may flush its last bytes and exit during stat/read/close. Only
   // return an exit code with a final snapshot. Retry once from the same cursor.
   if (!closed && session.closed) return result(session, startedAt, tokens);
   session.cursor = cursor;
   const truncated = session.truncated || clipped;
+  const error = session.error ?? readError;
   return {
     output: JSON.stringify({
       wall_time_seconds: (Date.now() - startedAt) / 1000,
@@ -214,9 +230,9 @@ async function result(session: Session, startedAt: number, tokens: number): Prom
       output,
       ...(truncated ? { original_token_count: Math.ceil(originalBytes / 4), truncated: true } : {}),
       output_path: session.outputPath,
-      ...(session.error ? { error: session.error } : {}),
+      ...(error ? { error } : {}),
     }),
-    isError: Boolean(session.error) || (session.closed && session.code !== 0),
+    isError: Boolean(error) || (session.closed && session.code !== 0),
     ...(session.closed ? { exitCode: session.code } : {}),
   };
 }

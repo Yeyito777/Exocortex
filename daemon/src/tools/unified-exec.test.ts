@@ -344,23 +344,32 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
     }
   });
 
-  test("an interrupted poll cannot consume unread output while the capture is being read", async () => {
+  async function completedPoll(check: (session_id: number, path: string) => Promise<void>, code = 0) {
     const dir = await mkdtemp(join(tmpdir(), "exec-poll-"));
     const outputPath = join(dir, "capture");
     let id = 2 ** 31 - 1;
     while (internals.sessions.has(id)) id--;
     const done = Promise.resolve();
     const noop = () => {};
-    const controller = new AbortController();
-    const input = { session_id: id };
     try {
       await Bun.write(outputPath, "seen-final output");
       internals.sessions.set(id, {
         id, owner: context.conversationId!, pid: 0, outputPath, cursor: 5, startedAt: Date.now(),
-        taskId: "exec:interrupted-poll", cwd: dir, title: "test", backgrounded: true, busy: false,
-        closed: true, code: 7, signal: null, truncated: false,
+        taskId: "exec:poll", cwd: dir, title: "test", backgrounded: true, busy: false,
+        closed: true, code, signal: null, truncated: false,
         done, finish: noop, ready: done, started: noop, detached: done, didDetach: noop,
       });
+      await check(id, outputPath);
+    } finally {
+      internals.sessions.delete(id);
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("an interrupted poll cannot consume unread output while the capture is being read", async () => {
+    await completedPoll(async session_id => {
+      const controller = new AbortController();
+      const input = { session_id };
       // Clearing the wait control precedes the async capture read. Abort after
       // the read has started, so the registry discards the in-flight response.
       const interrupted = writeStdin.execute({ ...input, max_output_tokens: 1 }, {
@@ -372,10 +381,69 @@ describe.skipIf(process.platform === "win32")("Codex unified exec", () => {
       const retry = JSON.parse((await writeStdin.execute(input, context)).output);
       expect(retry).toMatchObject({ output: "final output", exit_code: 7 });
       expect(JSON.parse((await writeStdin.execute(input, context)).output).output).toBe("");
-    } finally {
-      internals.sessions.delete(id);
-      await rm(dir, { recursive: true, force: true });
-    }
+    }, 7);
+  });
+
+  test("a short capture read does not skip bytes within the poll budget", async () => {
+    await completedPoll(async (session_id, path) => {
+      const file = await fs.open(path, "r");
+      const open = spyOn(fs, "open").mockResolvedValueOnce(file);
+      const read = file.read.bind(file);
+      file.read = ((buf: Buffer, offset: number, length: number, position: number) =>
+        read(buf, offset, Math.min(3, length), position)) as typeof file.read;
+      try {
+        const poll = await writeStdin.execute({ session_id }, context);
+        expect(JSON.parse(poll.output).output).toBe("final output");
+        expect(JSON.parse(poll.output).truncated).toBeUndefined();
+      } finally {
+        open.mockRestore();
+        await file.close();
+      }
+    });
+  });
+
+  test("early EOF keeps the entire snapshot available to retry", async () => {
+    await completedPoll(async (session_id, path) => {
+      const file = await fs.open(path, "r");
+      const open = spyOn(fs, "open").mockResolvedValueOnce(file);
+      const stat = await file.stat();
+      // Simulate an EOF after returning real bytes but short of the promised size.
+      stat.size += 2;
+      file.stat = (async () => stat) as typeof file.stat;
+      try {
+        const poll = await writeStdin.execute({ session_id }, context);
+        expect(poll.isError).toBe(true);
+        expect(JSON.parse(poll.output).output).toBe("");
+      } finally {
+        open.mockRestore();
+        await file.close();
+      }
+      const retry = await writeStdin.execute({ session_id }, context);
+      expect(JSON.parse(retry.output).output).toBe("final output");
+    });
+  });
+
+  test.each(["ENOENT", "EIO"])("capture error %s is reported but a later poll can still succeed", async code => {
+    await completedPoll(async session_id => {
+      const open = spyOn(fs, "open").mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+      try {
+        const poll = await writeStdin.execute({ session_id }, context);
+        expect(poll.isError).toBe(true);
+        expect(JSON.parse(poll.output).error).toContain(code);
+      } finally { open.mockRestore(); }
+      const retry = await writeStdin.execute({ session_id }, context);
+      expect(retry.isError).toBe(false);
+      expect(JSON.parse(retry.output)).toMatchObject({ output: "final output", exit_code: 0 });
+    });
+  });
+
+  test("the last poll preserves a mid-stream BOM and flushes an incomplete UTF-8 tail once", async () => {
+    await completedPoll(async (session_id, path) => {
+      await fs.writeFile(path, Buffer.concat([Buffer.from("seen-\uFEFFline"), Buffer.from([0xe2, 0x82])]));
+      const poll = () => writeStdin.execute({ session_id }, context);
+      expect(JSON.parse((await poll()).output).output).toBe("\uFEFFline\uFFFD");
+      expect(JSON.parse((await poll()).output).output).toBe("");
+    });
   });
 
   test("output budget spills without discarding the full captured output", async () => {
