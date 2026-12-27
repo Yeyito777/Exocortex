@@ -12,6 +12,7 @@
  */
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { diskSettled } from "./disk-queue";
+import * as persistence from "./persistence";
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as orchestrator from "./orchestrator";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
@@ -19,7 +20,10 @@ import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, 
 import { getConversationActivityCounts, resetConversationActivityForTest, setBackgroundTaskActive, setSubagentActive } from "./conversation-activity";
 import { createStoredUserMessage } from "./messages";
 import { clearActiveJob, setActiveJob } from "./streaming";
-import { getQueuedMessageById, pushGlobalIdleQueuedMessage, pushQueuedMessage, resumeQueuedMessageDelivery, suspendQueuedMessageDelivery } from "./message-queue";
+import {
+  getQueuedMessageById, loadQueuedMessagesFromDisk, observeQueuedMessages, pushGlobalIdleQueuedMessage, pushQueuedMessage,
+  queuedChangesStored, queuedMessageEdit, resumeQueuedMessageDelivery, suspendQueuedMessageDelivery,
+} from "./message-queue";
 import { getExocortexToolRuntime } from "./exocortex-tool-runtime";
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
@@ -684,6 +688,66 @@ describe("quiet subagent notices", () => {
     await until(() => getQueuedMessages(top).length === 0);
     expect(noticesTo(top)).toHaveLength(1);
   });
+
+  test.each(["text", "images", "timing", "saving", "refused", "replaced", "restart", "offered", "unchanged"])(
+    "reparent checks the old parent's queued notice before moving anyone (%s)", async mode => {
+      const { top, child, runtime, server: s, handle } = family();
+      const manager = mkId("new-parent"), other = mkId("sibling");
+      for (const id of [manager, other]) create(id, "openai", "gpt-5.4", id);
+      setSubagentPolicy(other, { parentConversationId: top, allowEdits: true, parentSystemInstructions: "", depth: 1 });
+      for (const chat of [top, manager]) setActiveJob(chat, new AbortController(), Date.now());
+      runtime.complete(child, text("Report."));
+      const [entry] = getQueuedMessages(top);
+      const timing = mode === "timing" ? "message-end" : "next-turn";
+      const images = mode === "images" ? [{ mediaType: "image/png" as const, base64: "iVBORw0KGgo=", sizeBytes: 8 }] : undefined;
+      const edited = ["unchanged", "timing", "images"].includes(mode) ? entry.text : "Revised.";
+      const gate = Promise.withResolvers<void>();
+      const save = persistence.saveQueuedMessages;
+      const write = spyOn(persistence, "saveQueuedMessages");
+      let unsubscribe: (() => void) | undefined;
+      try {
+        await queuedChangesStored();
+        if (mode === "refused") write.mockImplementationOnce(async () => { throw new Error("edit refused"); });
+        if (mode === "saving") write.mockImplementationOnce(async entries => { await gate.promise; await save(entries); });
+        const edit = handle({} as never, { type: "update_queued_message", queueId: entry.id, text: edited, timing, images });
+        if (mode === "saving") await until(() => !!queuedMessageEdit(entry.id));
+        else if (mode === "refused") await expect(edit).rejects.toThrow("edit refused");
+        else await edit;
+        if (mode === "replaced") {
+          removeQueuedMessageById(entry.id);
+          await pushQueuedMessage(top, edited, timing, undefined, null, entry.subagentNotificationId, undefined, undefined, entry.automation);
+        }
+        if (mode === "offered") unsubscribe = observeQueuedMessages(() => {}, top, { has: key => key === entry.id });
+        if (mode === "restart") {
+          await diskSettled(pendingSubagentNotificationsPath());
+          reloadPendingSubagentNotifications();
+          loadQueuedMessagesFromDisk();
+          await resolveUncertainNotifications();
+        }
+        const exo = getExocortexToolRuntime(s as never)!;
+        const move = await exo.execute({ reparent: { conversations: [other, child], parent: manager } }, top);
+        gate.resolve();
+        if (mode === "saving") await edit;
+        const transferable = mode === "refused" || mode === "unchanged";
+        const refused = !transferable && mode !== "offered";
+        expect(move.isError).toBe(refused);
+        if (refused) expect(JSON.parse(move.output).error).toContain("queued notice");
+        for (const id of [other, child]) expect(getSummary(id)?.parentConversationId).toBe(refused ? top : manager);
+        runtime.deliverReady(child);
+        await queuedChangesStored();
+        const parentConvId = transferable ? manager : top;
+        const notices = [...getQueuedMessages(top), ...getQueuedMessages(manager)].filter(item => item.subagentNotificationId);
+        expect(notices).toMatchObject([{ convId: parentConvId, text: transferable ? entry.text : edited, timing }]);
+        expect(notices[0].images).toEqual(images);
+        expect(listPendingSubagentNotifications({ childConvId: child })).toMatchObject([{ id: entry.subagentNotificationId, parentConvId }]);
+      } finally {
+        gate.resolve();
+        write.mockRestore();
+        unsubscribe?.();
+        await handle.stop();
+      }
+    },
+  );
 
   test("a reparented child's held and ready notices go to its new parent", async () => {
     const { top, child, grandchild, runtime } = family();

@@ -12,6 +12,7 @@ import {
 } from "./subagent-notifications";
 import { agentMessageHeader } from "@exocortex/shared/messages";
 import { isRealUserMessage } from "./messages";
+import { hasEditedSubagentNotice } from "./message-queue";
 import { describeSubagentPendingWork } from "./subagent-pending-work";
 import { sharesProjectFolder } from "./folder-agents";
 import * as convStore from "./conversations";
@@ -277,6 +278,7 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
     for (let id = parentOf(callerId); id && !callerAncestors.has(id); id = parentOf(id)) callerAncestors.add(id);
     const depthLimit = maxSubagentDepth();
     const newDepth = subagentDepth(newParent) + 1;
+    const ready = listPendingSubagentNotifications({ state: "ready" });
     const plans: { id: string; from: string; below: string[][] }[] = [];
     for (const id of targets) {
       const target = convStore.getPolicyMetadata(id);
@@ -287,6 +289,13 @@ export function createExocortexToolRuntime(deps: ExocortexToolRuntimeDependencie
       if (!from) throw new Error(`${id} is not a subagent; only subagents can be reparented.`);
       if (caller.subagentPolicy && from !== callerId) throw new Error("Subagents can only reparent their own direct children.");
       if (from === toId) throw new Error(`${id} is already a child of ${toId}.`);
+      // A notice already in delivery stays with the old parent. For any
+      // other edited notice, neither discard the edit nor forward it.
+      if (ready.some(record => record.childConvId === id && record.parentConvId === from
+          && hasEditedSubagentNotice(from, record.id, record.text)
+          && !convStore.isSubagentNotificationInFlight(from, record.id))) {
+        throw new Error(`Cannot reparent ${id}. Deliver or withdraw its edited queued notice in ${from} first.`);
+      }
       const below = levelsBelow(id);
       if (toId === id || below.some(level => level.includes(toId))) {
         throw new Error(`Cannot move ${id} under ${toId}: ${toId === id ? "that is the same conversation" : `${toId} is one of its own subagents`}.`);

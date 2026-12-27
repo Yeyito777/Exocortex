@@ -219,6 +219,16 @@ export function isSubagentNotificationInFlight(convId: string, notificationId: s
     entry.subagentNotificationId === notificationId && (taken.has(entry.id) || offers?.has(entry.id) || editing.get(entry.id)?.after === null));
 }
 
+/** Moving a notice rebuilds the original prompt, losing edits meant for this chat. */
+export function hasEditedSubagentNotice(convId: string, notificationId: string, text: string | undefined): boolean {
+  const changed = (entry: QueuedMessage) => entry.text !== text || entry.timing !== "next-turn" || !!entry.images?.length;
+  return messages.some(entry => {
+    if (entry.convId !== convId || entry.subagentNotificationId !== notificationId) return false;
+    const edit = editing.get(entry.id);
+    return changed(entry) || (!!edit?.after && !edit.swap && changed(edit.after));
+  });
+}
+
 /** The writer's receipt for an edit whose delivery is still gated. */
 export function queuedMessageEdit(id: string): Promise<void> | undefined { return editing.get(id)?.stored; }
 

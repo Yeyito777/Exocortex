@@ -173,9 +173,11 @@ whole daemon at any depth. Finished subagents stop counting.
   `chrono wait` on it keeps waiting), and its unsent notices follow: a turn
   in flight and a held notice report to the new parent, and a ready notice
   waiting in the old parent's queue moves to the new one (one already being
-  delivered stays). A child mid-turn gets an `exo_send` note from the caller
-  at its next tool boundary; every moved child's next turn sees the new
-  parent in its Delegation section and a model-only `subagent_parent` turn
+  delivered stays). If moving a queued notice would discard an edit to its
+  text, images or timing, the daemon refuses the whole move. Deliver or
+  withdraw that notice first. A child mid-turn gets an `exo_send` note from
+  the caller at its next tool boundary. Each moved child's next turn sees its
+  new parent in the Delegation section and a model-only `subagent_parent` turn
   notice. The new parent, unless it is the caller, gets a note listing what
   it adopted and where each stands; an old parent that is not the caller is
   told its subagents moved.
