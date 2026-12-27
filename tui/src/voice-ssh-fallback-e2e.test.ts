@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { delay, isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("voice recall real TUI flow", () => {
   const launchVoiceTui = useVoiceTui();
@@ -28,7 +28,9 @@ describe("voice recall real TUI flow", () => {
     expect(recovered).toEqual(original);
     await waitFor(() => fakeDaemon.commands.some(command =>
       command.type === "load_conversation" && command.convId === "remote-voice"));
-    await delay(100);
+    // Wait for a row that only arrives with the canonical history, so
+    // the old screen cannot satisfy the pending-transcription check.
+    await waitFor(() => screen.plainRows().some(row => row.includes("Reloaded voice history")));
     expect(screen.plainRows().some(row => row.includes("Transcribing…"))).toBe(true);
     fakeDaemon.broadcast({ type: "transcription_result", reqId: original.reqId, text: "recovered remote voice" });
     const sent = await waitFor(() => fakeDaemon.commands.find(command => command.type === "send_message"));
@@ -37,7 +39,8 @@ describe("voice recall real TUI flow", () => {
     });
     fakeDaemon.broadcast({ type: "transcription_result", reqId: original.reqId, text: "duplicate remote voice" });
     fakeDaemon.broadcast({ type: "error", reqId: original.reqId, message: "late duplicate fixture error" });
-    await delay(250);
+    fakeDaemon.broadcast({ type: "system_message", convId: "remote-voice", text: "After late replies" });
+    await waitFor(() => screen.plainRows().some(row => row.includes("After late replies")));
     expect(fakeDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([sent]);
     expect(fakeDaemon.commands.filter(isTranscribeAudioCommand)).toHaveLength(2);
     expect(localDaemon.commands.filter(isUserMessageDispatchCommand)).toEqual([]);

@@ -12,7 +12,7 @@ import { TerminalScreen } from "./terminalscreen";
 import type { Command, Event, ProviderAuthInfo, TranscribeAudioCommand } from "../protocol";
 import type { ConversationSummary } from "../messages";
 
-export function delay(ms: number): Promise<void> {
+function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
@@ -146,6 +146,7 @@ interface FakeDaemon {
 async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
   const commands: Command[] = [];
   let holdPong = false;
+  let disconnected = false;
   const conversations = new Map<string, ConversationSummary>();
   const sockets = new Set<Socket>();
   const writeEvent = (socket: Socket, event: Event) => {
@@ -181,7 +182,9 @@ async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
           if (conversation) writeEvent(socket, {
             type: "conversation_loaded", reqId: command.reqId, convId: conversation.id,
             provider: conversation.provider, model: conversation.model, effort: conversation.effort,
-            fastMode: conversation.fastMode, entries: [], contextTokens: 0, toolOutputsIncluded: true,
+            fastMode: conversation.fastMode,
+            entries: disconnected ? [{ type: "system", text: "Reloaded voice history" }] : [],
+            contextTokens: 0, toolOutputsIncluded: true,
           });
         }
       }
@@ -211,6 +214,7 @@ async function startFakeDaemon(socketPath: string): Promise<FakeDaemon> {
       for (const socket of sockets) writeEvent(socket, event);
     },
     dropConnections(): void {
+      disconnected = true;
       for (const socket of sockets) socket.destroy();
     },
     async close(): Promise<void> {
@@ -265,7 +269,7 @@ socket.on("close", () => process.exit(0));
       chmodSync(fakeSsh, 0o755);
     }
 
-    const proc = Bun.spawn(["bun", "run", "tui/src/main.ts", ...(route === "ssh" ? ["--ssh", "fixture"] : [])], {
+    const proc = Bun.spawn(["bun", "--preload", "./tui/src/testhelpers/voice-clock.ts", "tui/src/main.ts", ...(route === "ssh" ? ["--ssh", "fixture"] : [])], {
       cwd: repoRoot,
       env: {
         ...process.env,
@@ -303,16 +307,14 @@ socket.on("close", () => process.exit(0));
 
     const recordingsPath = join(fakeBin, "recordings");
     const recordings = () => existsSync(recordingsPath) ? readFileSync(recordingsPath, "utf8").split("\n").length - 1 : 0;
-    /**
-     * Escape to normal mode and hold Space until the fake recorder has run for
-     * longer than the minimum clip. The hold is timed from the recorder's own
-     * start, so a slow TUI or a slow recorder spawn can't shorten it.
-     */
+    // Count one clip on the voice controller clock only after the real
+    // TUI has started recording and the fake recorder has written its WAV.
     async function holdSpace(): Promise<void> {
       const before = recordings();
       proc.stdin.write("\x1b\x1b[32;1:1u");
       await waitFor(() => recordings() > before);
-      await delay(650);
+      await waitFor(() => screen.plainRows().some(row => row.includes("Listening…")));
+      writeFileSync(join(configDir, "clip-clock"), ".", { flag: "a" });
     }
     return { proc, screen, stdoutText, stderrText, fakeDaemon, localDaemon, holdSpace };
   }

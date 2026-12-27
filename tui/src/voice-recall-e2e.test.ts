@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { delay, isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("voice recall real TUI flow", () => {
   const launchVoiceTui = useVoiceTui();
@@ -38,7 +38,7 @@ describe("voice recall real TUI flow", () => {
       proc.stdin.write("\x1b[32;1:3u");
       const transcriptionCommand = await waitFor(() => localDaemon.commands.find(isTranscribeAudioCommand));
       proc.stdin.write("\r");
-      await delay(120);
+      await waitFor(() => screen.plainRows().slice(0, 17).some(row => row.includes("Transcribing…")));
 
       // Reproduce the user's recall path: open Ctrl-W, then press Enter. Real
       // kitty-keyboard terminals send both a press and a release event; the release
@@ -46,9 +46,15 @@ describe("voice recall real TUI flow", () => {
       proc.stdin.write("\x17");
       await waitFor(() => screen.plainRows().some(row => row.includes("Edit message:")));
       proc.stdin.write("\x1b[13;1:1u");
-      await delay(20);
-      proc.stdin.write("\x1b[13;1:3u");
-      await delay(120);
+      const prompt = () => screen.plainRows().slice(17).join("");
+      await waitFor(() => prompt().includes("Transcribing…"));
+      // A character on the same input pipe proves the release was processed
+      // before we supply the transcript on a separate socket.
+      proc.stdin.write("\x1b[13;1:3u~");
+      await waitFor(() => prompt().includes("~"));
+      expect(prompt()).toContain("Transcribing…");
+      proc.stdin.write("\x7f");
+      await waitFor(() => !prompt().includes("~"));
 
       const sendsBeforeCompletion = fakeDaemon.commands.filter(isUserMessageDispatchCommand);
       expect(sendsBeforeCompletion).toEqual([]);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { delay, isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
+import { isTranscribeAudioCommand, isUserMessageDispatchCommand, useVoiceTui, waitFor } from "./testhelpers/voicee2e";
 
 describe("voice recall real TUI flow", () => {
   const launchVoiceTui = useVoiceTui();
@@ -50,7 +50,9 @@ describe("voice recall real TUI flow", () => {
     fakeDaemon.dropConnections();
     await waitFor(() => fakeDaemon.commands.filter(command => command.type === "client_capabilities").length > connectionsBefore);
     await waitFor(() => fakeDaemon.commands.some(command => command.type === "load_conversation" && command.convId === "remote-voice"));
-    await delay(100); // canonical reload must reattach the pending voice echo
+    // Wait for a row that only arrives with the canonical history, so
+    // the old screen cannot satisfy the pending-transcription check.
+    await waitFor(() => screen.plainRows().some(row => row.includes("Reloaded voice history")));
     expect(screen.plainRows().some(row => row.includes("Transcribing…"))).toBe(true);
 
     localDaemon.broadcast({ type: "transcription_result", reqId: transcriptionCommand.reqId, text: "voice after reconnect" });
