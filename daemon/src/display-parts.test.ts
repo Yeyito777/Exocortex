@@ -359,6 +359,34 @@ test.skipIf(process.platform !== "linux")("the workers hint folded and whole tur
   }
 });
 
+test.skipIf(process.platform !== "linux")("block reads hint batches only as a long range consumes parts", () => {
+  const conv = createConversation("block-hints", "anthropic", "claude-opus-5-5");
+  saveSplitReply(conv, 160, 8192);
+  store.db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+  const reader = new SqliteConversationStore({ path: store.path, readonly: true, readAhead: true });
+  const hint = spyOn(RowPages.prototype, "askDisplayParts");
+  try {
+    const read = (end: number, folded: boolean, maxBytes: number) => {
+      const request = { ranges: [{ entry: 1, start: 0, end }], folded, maxBytes };
+      const answer = reader.readDisplayBlocks(conv.id, request)!;
+      expect(answer.ranges).toEqual(store.readDisplayBlocks(conv.id, request)!.ranges);
+      return answer.truncated;
+    };
+    expect(read(1, true, 256 * 1024)).toBeFalse();
+    expect(read(1_000, false, 32 * 1024)).toBeTrue();
+    expect(hint).not.toHaveBeenCalled();
+    expect(read(1_000, true, 256 * 1024)).toBeFalse();
+    expect(hint.mock.calls.length).toBeGreaterThan(1);
+    expect(hint.mock.calls.every(([, ids, folded]) => folded && ids.length <= 32)).toBeTrue();
+    const ids = hint.mock.calls.flatMap(([, ids]) => ids);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.length).toBeLessThan(parts());
+  } finally {
+    hint.mockRestore();
+    reader.close();
+  }
+});
+
 test("a folded backfill restores only the split reply rounds near its cursor", () => {
   const conv = createConversation("reveal-window", "anthropic", "claude-opus-5-5");
   saveSplitReply(conv, 96, 8 * 1024);

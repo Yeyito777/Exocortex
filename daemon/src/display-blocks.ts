@@ -20,7 +20,7 @@ export interface DisplayBlocksAnswer {
   truncated: boolean;
 }
 /** Blocks of an entry from `from` on, as many as can be had at once (at least one); null past its last one, or if it has none. */
-export type BlocksFrom = (entry: number, from: number) => Block[] | null;
+export type BlocksFrom = (entry: number, from: number, end: number, remainingBytes: number) => Block[] | null;
 
 /**
  * An answer goes this much past its limit rather than leave out blocks that are
@@ -38,7 +38,7 @@ export function answerDisplayBlocks({ ranges, folded, maxBytes }: DisplayBlocksR
     let full = false;
     while (start + blocks.length < end) {
       if (bytes >= maxBytes) { full = true; break; }
-      const at = start + blocks.length, read = blocksFrom(entry, at);
+      const at = start + blocks.length, read = blocksFrom(entry, at, end, maxBytes - bytes);
       if (!read) break;
       const json = read.slice(0, end - at).map((block, i) => JSON.stringify(folded ? foldedWorkBlock(block, entry, at + i) : block));
       const size = json.reduce((sum, block) => sum + block.length, 0);

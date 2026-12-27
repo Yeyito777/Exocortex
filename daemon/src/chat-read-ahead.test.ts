@@ -200,4 +200,13 @@ test("folded turns fetch the table pages and folded overflow, skipping unrelated
   const get = reader.query("SELECT fold_json FROM display_parts WHERE rowid=?");
   const rows = db.query<{ rowid: number; fold_json: string }, []>("SELECT rowid, fold_json FROM display_parts WHERE conversation_id='chat'").all();
   for (const { rowid, fold_json } of rows) expect(get.get(rowid)).toEqual({ fold_json });
+
+  // If a requested range ends early, its speculation is bounded across
+  // the whole batch, even if every part has more overflow than the cap.
+  const ids = rows.map(row => row.rowid).sort((a, b) => a - b).slice(0, 32);
+  const root = db.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name='display_parts'").get()!.rootpage;
+  const limited = recorded(bytes), tree = recorded(bytes);
+  new RowPages(limited.file, SIZE).askDisplayParts(root, ids, false, 5);
+  new RowPages(tree.file, SIZE).askDisplayParts(root, ids, false, 0);
+  expect(limited.pages.size - tree.pages.size).toBe(5);
 }));

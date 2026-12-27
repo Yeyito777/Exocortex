@@ -3980,12 +3980,12 @@ export class SqliteConversationStore implements ConversationRepository {
       return found;
     };
     let index = -1, count = 0, whole: Block[] | null = null;
-    let part = -1, first = 0, read: Block[] = [];
-    return (entry, from) => {
+    let part = -1, first = 0, read: Block[] = [], partBytes = 0, hintedUntil = 0;
+    return (entry, from, until, remainingBytes) => {
       if (entry !== index) {
         const row = entries.get(id, entry);
         const head = row && this.verifiedDisplay(row) as DisplayEntry & { parts?: number };
-        index = entry; part = -1; read = [];
+        index = entry; part = -1; read = []; hintedUntil = 0;
         whole = head?.type === "ai" && head.parts === undefined ? head.blocks : null;
         count = head?.type === "ai" ? head.parts ?? head.blocks.length : 0;
       }
@@ -3995,10 +3995,20 @@ export class SqliteConversationStore implements ConversationRepository {
       if (part < 0 || from < first || from >= end) {
         const next = part >= 0 && from === end;
         const number = next ? part + 1 : locate(entry, from);
+        if (this.ahead && next && number >= hintedUntil) {
+          // Only after consuming a part. Estimate from its size how many
+          // more fit both the requested range and this answer's budget.
+          const batch = Math.min(32, Math.ceil((Math.min(until, count) - from) / read.length), Math.ceil(remainingBytes / partBytes));
+          if (batch >= 4) {
+            this.ahead.displayParts(id, 0, entry, folded, { from: number, count: batch });
+            hintedUntil = number + batch;
+          }
+        }
         const found = number < 0 ? null : byPart.get(id, entry, number);
         const broken = (what: string) => new ConversationIntegrityError(`Archive display chunk failed at entry ${entry}: ${what}`);
         if (!found) throw broken("parts are missing");
         read = this.verifiedPart<Block[]>(entry, found);
+        partBytes = found.json.length;
         if (!folded) unpackBlocks(read);
         ({ part, first_block: first } = found);
         if ((next && first !== end) || from < first || from >= first + read.length || first + read.length > count) throw broken("parts are not contiguous");

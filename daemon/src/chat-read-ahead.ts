@@ -79,7 +79,7 @@ export class RowPages {
    * but doesn't contain their content. Ask for the branches leading
    * to those rowids together, then the overflow the reader needs.
    */
-  askDisplayParts(root: number, ids: readonly number[], folded: boolean): void {
+  askDisplayParts(root: number, ids: readonly number[], folded: boolean, overflow = Infinity): void {
     const { page } = this;
     let level = [{ number: root, from: 0, to: ids.length }];
     for (let depth = 0; level.length && depth < MAX_DEPTH; depth++) {
@@ -98,7 +98,7 @@ export class RowPages {
             const length = this.varint(), rowid = this.varint();
             while (start < to && ids[start]! < rowid) start++;
             if (start < to && ids[start] === rowid) {
-              this.askTableOverflow(length, folded);
+              if (overflow > 0) overflow -= this.askTableOverflow(length, folded, overflow);
               start++;
             }
           } else if (cell + 4 <= this.size) {
@@ -153,7 +153,7 @@ export class RowPages {
     return asked;
   }
 
-  private askTableOverflow(length: number, folded: boolean): number {
+  private askTableOverflow(length: number, folded: boolean, limit = Infinity): number {
     // Table leaves keep up to usable - 35 bytes, more than index pages.
     const most = this.usable - 35;
     if (length <= most) return 0;
@@ -173,7 +173,7 @@ export class RowPages {
       if (!Number.isInteger(full) || full < 0 || this.at !== headerEnd) return 0;
       length -= full;
     }
-    const count = Math.min(MAX_RUN, Math.ceil((length - local) / (this.usable - 4)));
+    const count = Math.min(limit, MAX_RUN, Math.ceil((length - local) / (this.usable - 4)));
     if (count <= 0) return 0;
     this.file.ask(this.page.readUInt32BE(pointer), count);
     return count;
@@ -340,15 +340,17 @@ export class ChatReadAhead {
     if (index < total && index % STEP_ROWS === 0) this.askDisplayEntries(id, index, Math.min(index + STEP_ROWS, total));
   }
 
-  /** The reader will use every part of this one assistant entry. */
-  displayParts(id: string, pinned: number, index: number, folded: boolean): void {
+  /** The reader will use every part of this entry or a batch of a long block range. */
+  displayParts(id: string, pinned: number, index: number, folded: boolean, batch?: { from: number; count: number }): void {
     if (process.platform !== "linux") return;
     this.open();
     if (!this.partsRoot) return;
-    const ids = this.db.query<{ rowid: number }, [string, number, number]>(
-      "SELECT rowid FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=?",
-    ).all(id, pinned, index);
-    if (ids.length > 1) this.pages!.askDisplayParts(this.partsRoot, ids.map(row => row.rowid).sort((a, b) => a - b), folded);
+    const ids = this.db.query<{ rowid: number }, [string, number, number, number, number]>(
+      "SELECT rowid FROM display_parts WHERE conversation_id=? AND pinned=? AND entry_index=? AND part>=? ORDER BY part LIMIT ?",
+    ).all(id, pinned, index, batch?.from ?? 0, batch?.count ?? -1);
+    // A range can end early (the next part might be enormous). Limit all
+    // its speculative overflow to what we'd ask for a single long row.
+    if (ids.length > 1) this.pages!.askDisplayParts(this.partsRoot, ids.map(row => row.rowid).sort((a, b) => a - b), folded, batch ? MAX_RUN : Infinity);
   }
 
   private askEntries(): void {
