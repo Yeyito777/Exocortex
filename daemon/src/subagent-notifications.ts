@@ -25,7 +25,7 @@ import { dataDir } from "@exocortex/shared/paths";
 import type { ParentNotificationTarget } from "./protocol";
 import { MAX_EXO_SUBAGENT_DEPTH, type Block, type UserMessageAutomation } from "./messages";
 import * as convStore from "./conversations";
-import { flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
+import { diskSettled, flushDiskSync, removeFileSoon, writeFileSoon } from "./disk-queue";
 import { log } from "./log";
 
 const FILE_VERSION = 1;
@@ -133,6 +133,8 @@ let loaded = false;
  * prompt was stored.
  */
 const uncertain = new Set<string>();
+/** A cancellation repeated after queue removal must still finish writing the notice file. */
+const withdrawing = new Set<string>();
 
 export function pendingSubagentNotificationsPath(): string {
   return join(dataDir(), "subagent-notifications.json");
@@ -186,6 +188,7 @@ export function reloadPendingSubagentNotifications(): PendingSubagentNotificatio
   flushDiskSync(path);
   notifications.clear();
   uncertain.clear();
+  withdrawing.clear();
   loaded = true;
   if (!existsSync(path)) return [];
   try {
@@ -603,6 +606,14 @@ export function acknowledgeSubagentNotification(notificationId: string): boolean
   return true;
 }
 
+/** Only an explicit withdrawal cancels the notice. Delete/undo can still restore a lost queue entry. */
+export function withdrawQueuedSubagentNotification(queueId: string, notificationId?: string): Promise<void> | undefined {
+  if (notificationId && acknowledgeSubagentNotification(notificationId)) withdrawing.add(queueId);
+  else if (withdrawing.has(queueId)) save(); // Also retries a refused write.
+  else return;
+  return diskSettled(pendingSubagentNotificationsPath()).then(() => { withdrawing.delete(queueId); });
+}
+
 /** Explicit daemon stop cancels all autonomous post-start delivery/recovery. */
 export function clearPendingSubagentNotifications(): number {
   ensureLoaded();
@@ -698,6 +709,7 @@ export function getSubagentNotificationRuntime(server: object): SubagentNotifica
 export function resetPendingSubagentNotificationsForTest(): void {
   notifications.clear();
   uncertain.clear();
+  withdrawing.clear();
   loaded = true;
   removeFileSoon(pendingSubagentNotificationsPath());
   flushDiskSync();

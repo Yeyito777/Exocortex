@@ -10,6 +10,8 @@
  * once, also when what it waited on ends without waking it, and across a
  * daemon restart.
  */
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { diskSettled } from "./disk-queue";
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { cancelChronoSchedule, chronoInternalsForTest, createChronoSchedule } from "./chrono-service";
 import { appendMessages, create, createFolder, deleteFolder, getQueuedMessages, getSummary, moveConversationToFolder, remove, removeQueuedMessageById, setSubagentPolicy } from "./conversations";
@@ -20,7 +22,7 @@ import { getQueuedMessageById, pushGlobalIdleQueuedMessage } from "./message-que
 import { invalidateCredentialsCache } from "./auth";
 import { clearProviderAuth, saveProviderAuth } from "./store";
 import {
-  acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications,
+  acknowledgeSubagentNotification, getSubagentNotificationRuntime, listPendingSubagentNotifications, pendingSubagentNotificationsPath,
   markSubagentNotificationsReported, reloadPendingSubagentNotifications, resetPendingSubagentNotificationsForTest, resolveUncertainNotifications, settlePendingSubagentNotifications,
 } from "./subagent-notifications";
 
@@ -516,6 +518,70 @@ describe("quiet subagent notices", () => {
       accepted.resolve();
     }
     await until(() => listPendingSubagentNotifications().length === 0);
+  });
+
+  test("explicitly withdrawing a queued child notice also cancels delivery after restart", async () => {
+    const { top, child, runtime, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Withdraw this result."));
+    const [{ id: queueId }] = getQueuedMessages(top);
+    const path = pendingSubagentNotificationsPath();
+    await diskSettled(path);
+    expect(existsSync(path)).toBe(true);
+    try {
+      await Promise.all(["cancel", "retry"].map(reqId => handle({} as never, { type: "unqueue_message", queueId, reqId })));
+      expect(getQueuedMessages(top)).toEqual([]);
+      const remains = existsSync(path);
+      reloadPendingSubagentNotifications();
+      await resolveUncertainNotifications();
+      runtime.deliverReady();
+      expect(getQueuedMessages(top).map(message => message.text)).toEqual([]);
+      expect(remains).toBe(false);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("a repeated withdrawal retries a failed notice write without dropping another edited entry", async () => {
+    const { top, child, grandchild, runtime, handle } = family();
+    setActiveJob(top, new AbortController(), Date.now());
+    runtime.complete(child, text("Take this one back."));
+    const kept = runtime.begin({ convId: top }, grandchild, "separate task", 2, 0);
+    runtime.complete(grandchild, text("Keep this one."));
+    const [first, second] = getQueuedMessages(top);
+    const cancel = () => handle({} as never, { type: "unqueue_message", queueId: first.id });
+    await handle({} as never, { type: "update_queued_message", queueId: second.id, text: "Edited.", timing: "next-turn" });
+    await diskSettled(pendingSubagentNotificationsPath());
+    const tmp = `${pendingSubagentNotificationsPath()}.${process.pid}.tmp`;
+    mkdirSync(tmp);
+    try {
+      await expect(cancel()).rejects.toThrow();
+      await expect(cancel()).rejects.toThrow();
+    } finally {
+      rmSync(tmp, { recursive: true });
+    }
+    await cancel();
+    expect(reloadPendingSubagentNotifications().map(item => item.id)).toEqual([kept.id]);
+    await resolveUncertainNotifications();
+    runtime.deliverReady();
+    expect(getQueuedMessages(top)).toMatchObject([{ id: second.id, text: "Edited.", subagentNotificationId: kept.id }]);
+    await handle.stop();
+  });
+
+  test("withdrawing a stale queue id leaves a notice requeued for the new parent alone", async () => {
+    const { top, child, runtime, handle } = family();
+    const manager = mkId("new-parent");
+    create(manager, "openai", "gpt-5.4", manager);
+    for (const id of [top, manager]) setActiveJob(id, new AbortController(), Date.now());
+    runtime.complete(child, text("Report."));
+    const [old] = getQueuedMessages(top);
+    expect(runtime.retarget!(child, top, manager, 1)).toBe(1);
+    const [current] = getQueuedMessages(manager);
+    expect(current.id).not.toBe(old.id);
+    await handle({} as never, { type: "unqueue_message", queueId: old.id });
+    expect(reloadPendingSubagentNotifications()).toMatchObject([{ id: current.subagentNotificationId, parentConvId: manager }]);
+    expect(getQueuedMessages(manager)).toEqual([current]);
+    await handle.stop();
   });
 
   test("a notice waiting in its idle parent's queue is not sent a second time directly", async () => {

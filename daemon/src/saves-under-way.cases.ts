@@ -602,8 +602,8 @@ test("a move immediately following queue admission waits for the new entry", asy
   }
 });
 
-test("reparenting a child while the old parent stores its queued notice cannot deliver that notice twice", async () => {
-  const { id } = await opened();
+test.each(["reparent", "withdraw"])("%s while a parent is storing its queued notice leaves exactly one delivery", async action => {
+  const { id, client } = await opened();
   const child = convStore.generateId(), manager = convStore.generateId();
   ids.push(child, manager);
   for (const chat of [child, manager]) convStore.create(chat, "openai", "gpt-6.1-sol", "saves");
@@ -620,13 +620,21 @@ test("reparenting a child while the old parent stores its queued notice cannot d
     { queueEntryId: entry.id, subagentNotificationId: notice.id, automation: entry.automation });
   try {
     await until(() => prompts(id).includes(entry.text) && convStore.saving(id), "the notice to enter the old parent's transcript");
-    expect(runtime.retarget!(child, id, manager, 1)).toBe(0);
+    if (action === "reparent") expect(runtime.retarget!(child, id, manager, 1)).toBe(0);
+    else {
+      client.send({ type: "unqueue_message", reqId: "withdraw", queueId: entry.id });
+      client.send({ type: "get_history_revisions", reqId: "barrier", convIds: [] });
+      await client.wait(event => event.reqId === "barrier", "the unrelated answer");
+      expect(client.events.some(event => event.reqId === "withdraw")).toBe(false);
+      expect(convStore.getQueuedMessageById(entry.id)).toBeDefined();
+    }
   } finally {
     disk.release();
     await turn;
     convStore.clearActiveJob(manager);
     removePendingSubagentNotificationsForConversation(child);
   }
+  if (action === "withdraw") await client.wait(event => event.reqId === "withdraw" && event.type === "ack", "the late cancellation");
   expect(stored(id).filter(value => value === entry.text)).toHaveLength(1);
   expect(convStore.getQueuedMessages(manager)).toEqual([]);
 });

@@ -96,6 +96,7 @@ import {
   releaseHeldSubagentNotifications,
   retargetSubagentNotifications,
   settlePendingSubagentNotifications,
+  withdrawQueuedSubagentNotification,
   type PendingSubagentNotification,
 } from "./subagent-notifications";
 import { beginDaemonShutdown, getDaemonShutdownMode } from "./daemon-lifecycle";
@@ -4292,10 +4293,13 @@ export function createHandler(server: DaemonServer, options: HandlerOptions = {}
 
       case "unqueue_message": {
         await queueEntryTaken(cmd.queueId);
-        const ok = cmd.queueId
-          ? convStore.removeQueuedMessageById(cmd.queueId)
-          : (cmd.convId && cmd.text ? convStore.removeQueuedMessage(cmd.convId, cmd.text) : false);
-        await convStore.queuedChangesStored();
+        const entry = cmd.queueId ? convStore.getQueuedMessageById(cmd.queueId)
+          : cmd.convId && cmd.text ? queuedEntriesFor(cmd.convId).find(message => message.text === cmd.text) : undefined;
+        const ok = !!entry && convStore.removeQueuedMessageById(entry.id);
+        const id = entry?.id ?? cmd.queueId;
+        // A queued child report also has a durable retry record. Cancel both
+        // copies before acknowledging, or a restart can bring the report back.
+        await Promise.all([convStore.queuedChangesStored(), id && withdrawQueuedSubagentNotification(id, entry?.subagentNotificationId)]);
         server.sendTo(client, { type: "ack", reqId: cmd.reqId, ...(cmd.convId ? { convId: cmd.convId } : {}) });
         if (cmd.queueId) {
           server.sendTo(client, { type: "queue_updated", messages: queuedMessagesFor(client), settledQueueIds: [cmd.queueId] });
