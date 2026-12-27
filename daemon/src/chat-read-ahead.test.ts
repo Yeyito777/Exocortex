@@ -141,6 +141,9 @@ test("a short load asks only for the index ranges counted before its prompt", ()
 test("asking for tool results leaves unrelated message overflow alone", () => withDatabase((db, path) => {
   const insert = db.prepare("INSERT INTO message_blobs VALUES ('chat', ?, ?)");
   for (let i = 0; i < 32; i++) insert.run(i, (i % 2 ? "x" : "y").repeat(4_000));
+  db.run(`CREATE TABLE message_blob_aliases AS
+    SELECT 'copy' AS conversation_id, sequence AS message_sequence, 'tool_result' AS kind,
+           id AS owner_conversation_id, sequence AS owner_message_sequence FROM message_blobs`);
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   const bytes = readFileSync(path);
   const { file, pages } = recorded(bytes);
@@ -151,6 +154,18 @@ test("asking for tool results leaves unrelated message overflow alone", () => wi
     ahead.toolResults("chat", rows.slice(0, 2));
     ahead.toolResults("chat", [...rows, { message_sequence: 10_000 }]);
     expect(pages.size).toBe(0);
+    ahead.toolResults("chat", rows);
+    const direct = new Set(pages);
+    pages.clear();
+    ahead.toolResults("copy", rows);
+    expect(pages).toEqual(direct);
+    // The alias changed in the WAL. We cannot use the same range of
+    // the owner anymore, even if all the other sequences still line up.
+    db.run("UPDATE message_blob_aliases SET owner_message_sequence=3 WHERE message_sequence=2");
+    pages.clear();
+    ahead.toolResults("copy", rows);
+    expect(pages.size).toBeLessThan(direct.size);
+    pages.clear();
     ahead.toolResults("chat", rows);
   } finally { RowPages.prototype.ask = ask; }
   const overflow = db.query<{ pageno: number }, []>(

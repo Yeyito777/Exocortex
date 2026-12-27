@@ -345,6 +345,7 @@ export class ChatReadAhead {
   private displayRoots: number[] = [];
   private partsRoot?: number;
   private blobsRoot?: number;
+  private aliasesRoot?: number;
   /** Display entries from this one on have been asked for, and how many come next. */
   private entries = { id: "", from: 0, step: 0 };
   private id = "";
@@ -392,11 +393,31 @@ export class ChatReadAhead {
    * point reads costs less than walking the tree a second time. */
   toolResults(id: string, rows: readonly { message_sequence: number }[]): void {
     if (process.platform !== "linux" || rows.length < 16 || rows.length > STEP_ROWS) return;
-    const keys = rows.map(row => [id, row.message_sequence] as const).sort((a, b) => a[1] - b[1]);
-    const first = keys[0]!, last = keys.at(-1)!;
-    if (last[1] - first[1] >= STEP_ROWS) return;
+    const sequences = rows.map(row => row.message_sequence).sort((a, b) => a - b);
+    if (sequences.at(-1)! - sequences[0]! >= STEP_ROWS) return;
     this.open();
-    if (this.blobsRoot) this.pages!.ask(this.blobsRoot, first, last, keys);
+    if (!this.blobsRoot) return;
+    const owner = this.toolResultOwner(id, sequences);
+    const keys = sequences.map(sequence => [owner, sequence] as const);
+    this.pages!.ask(this.blobsRoot, keys[0]!, keys.at(-1)!, keys);
+  }
+
+  /** A copy normally points to the same rows in one other chat. Keep
+   * the hint to a single tree walk and exactly the requested sequences. */
+  private toolResultOwner(id: string, sequences: number[]): string {
+    if (!this.aliasesRoot) return id;
+    const aliases = this.db.query<{ sequence: number; owner: string }, [string, number, number, number]>(`
+      SELECT message_sequence AS sequence, owner_conversation_id AS owner
+      FROM message_blob_aliases
+      WHERE conversation_id=? AND kind='tool_result' AND message_sequence BETWEEN ? AND ?
+        AND owner_message_sequence=message_sequence
+      LIMIT ?
+    `).all(id, sequences[0]!, sequences.at(-1)!, STEP_ROWS);
+    const owner = aliases[0]?.owner;
+    if (!owner) return id;
+    const seen = new Set<number>();
+    for (const alias of aliases) if (alias.owner === owner) seen.add(alias.sequence);
+    return sequences.every(sequence => seen.has(sequence)) ? owner : id;
   }
 
   /** The reader starts at the display entry `last` and goes back, as far as its page reaches. */
@@ -451,7 +472,8 @@ export class ChatReadAhead {
     this.roots = rootsOf(["messages", "message_integrity"]);
     this.blobsRoot = rootsOf(["message_blobs"])[0];
     if (this.blobsRoot) this.roots.push(this.blobsRoot);
-    this.roots.push(...rootsOf(["message_blob_aliases"]));
+    this.aliasesRoot = rootsOf(["message_blob_aliases"])[0];
+    if (this.aliasesRoot) this.roots.push(this.aliasesRoot);
     this.partsRoot = rootsOf(["display_parts"])[0];
     this.displayRoots = rootsOf(["display_entries", "display_integrity", "sqlite_autoindex_display_parts_1"]);
   }
