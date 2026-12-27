@@ -310,13 +310,25 @@ export class DaemonServer {
     return job("send to client", () => this.write(client, event, measureBytes));
   }
 
-  private write(client: ConnectedClient, event: Event, measureBytes: boolean): number {
+  private readonly sendOne = (client: ConnectedClient, event: Event) => this.sendTo(client, event);
+
+  /** Reuse a line only within this synchronous fan-out. An event may be
+   * mutated before the next send, and several wire formats can coexist. */
+  private multicast() {
+    if (this.clients.size < 2) return this.sendOne;
+    const lines = new Map<Event, string>();
+    return (client: ConnectedClient, event: Event) => job("send to client", () => this.write(client, event, false, lines));
+  }
+
+  private write(client: ConnectedClient, event: Event, measureBytes: boolean, lines?: Map<Event, string>): number {
     if (!canWrite(client.socket)) return 0;
     if (event.type === "conversations_list") client.hasState = true;
     if (client.providerProxyLink && event.type !== "error" && !PROVIDER_PROXY_LINK_EVENT_TYPES.has(event.type)) return 0;
     try {
       if (event.type === "queue_updated" && client.capabilities.has("queue-image-reuse")) {
-        event = queueSnapshot(client, event);
+        const snapshot = queueSnapshot(client, event);
+        if (snapshot !== event) lines = undefined; // Reused images depend on this particular connection.
+        event = snapshot;
       }
       // A stalled read can outlast a client_bash deadline. Withdraw a
       // command still waiting here instead of starting it just to cancel it.
@@ -328,7 +340,11 @@ export class DaemonServer {
           return 0;
         }
       }
-      const payload = JSON.stringify(event) + "\n";
+      let payload = lines?.get(event);
+      if (payload === undefined) {
+        payload = JSON.stringify(event) + "\n";
+        lines?.set(event, payload);
+      }
       if (client.held) {
         client.held.push(event.type === "client_exec_request" || event.type === "provider_proxy_client_exec"
           ? { execId: event.execId, payload } : payload);
@@ -411,8 +427,9 @@ export class DaemonServer {
   private broadcastToClients(event: Event, except?: ConnectedClient): void {
     const convId = eventConversationId(event);
     const hidden = convId !== undefined && this.isHiddenConversation(convId);
+    const send = this.multicast();
     for (const client of this.clients.values()) {
-      if (client !== except && this.receivesBroadcast(client, event, convId, hidden)) this.sendTo(client, event);
+      if (client !== except && this.receivesBroadcast(client, event, convId, hidden)) send(client, event);
       // Hidden deletions need the subscription for delivery. Afterwards even
       // a requester answered separately has left the deleted conversation.
       if (event.type === "conversation_deleted") this.unsubscribe(client, event.convId);
@@ -421,15 +438,19 @@ export class DaemonServer {
 
   /** Only connections that asked for pushes; older clients poll with ping updateStatusOnly. */
   broadcastUpdateStatus(status: UpdateStatus): void {
+    const send = this.multicast();
+    const event = { type: "update_status" as const, status };
     for (const client of this.clients.values()) {
-      if (client.capabilities.has("update-status-push")) this.sendTo(client, { type: "update_status", status });
+      if (client.capabilities.has("update-status-push")) send(client, event);
     }
   }
 
   /** Changed history revisions, to TUIs that keep opened pages (never app clients). */
   broadcastHistoryRevisions(revs: Record<string, string>): void {
+    const send = this.multicast();
+    const event = { type: "history_revisions" as const, revs };
     for (const client of this.clients.values()) {
-      if (client.capabilities.has("history-revisions") && !client.app) this.sendTo(client, { type: "history_revisions", revs });
+      if (client.capabilities.has("history-revisions") && !client.app) send(client, event);
     }
   }
 
@@ -442,13 +463,14 @@ export class DaemonServer {
     legacyEvent: () => Extract<Event, { type: "conversation_moved" }>,
   ): void {
     let legacy: Extract<Event, { type: "conversation_moved" }> | undefined;
+    const send = this.multicast();
     for (const client of this.clients.values()) {
       if (client.app) continue;
       if (client.capabilities.has("sidebar-reorder-delta")) {
-        this.sendTo(client, event);
+        send(client, event);
       } else if (client.hasState) {
         legacy ??= legacyEvent();
-        this.sendTo(client, legacy);
+        send(client, legacy);
       }
     }
   }
@@ -462,13 +484,14 @@ export class DaemonServer {
     legacyEvent: () => Extract<Event, { type: "conversation_moved" }>,
   ): void {
     let legacy: Extract<Event, { type: "conversation_moved" }> | undefined;
+    const send = this.multicast();
     for (const client of this.clients.values()) {
       if (client.app) continue;
       if (client.capabilities.has("sidebar-state-patch")) {
-        this.sendTo(client, event);
+        send(client, event);
       } else if (client.hasState) {
         legacy ??= legacyEvent();
-        this.sendTo(client, legacy);
+        send(client, legacy);
       }
     }
   }
@@ -480,21 +503,24 @@ export class DaemonServer {
    */
   broadcastLegacyTokenStats(snapshot: () => TokenStatsSnapshot): void {
     let event: Extract<Event, { type: "token_stats" }> | undefined;
+    const send = this.multicast();
     for (const client of this.clients.values()) {
       if (client.capabilities.has("token-stats-on-demand") || client.providerProxyLink || client.app || !client.hasState) continue;
-      this.sendTo(client, event ??= { type: "token_stats", stats: snapshot() });
+      send(client, event ??= { type: "token_stats", stats: snapshot() });
     }
   }
 
   sendToSubscribers(convId: string, event: Event): void {
+    const send = this.multicast();
     for (const client of this.clients.values()) {
-      if (client.subscriptions.has(convId)) this.sendTo(client, event);
+      if (client.subscriptions.has(convId)) send(client, event);
     }
   }
 
   sendToSubscribersExcept(convId: string, event: Event, except: ConnectedClient): void {
+    const send = this.multicast();
     for (const client of this.clients.values()) {
-      if (client !== except && client.subscriptions.has(convId)) this.sendTo(client, event);
+      if (client !== except && client.subscriptions.has(convId)) send(client, event);
     }
   }
 
@@ -507,20 +533,21 @@ export class DaemonServer {
     let budgetedEvent: Extract<Event, { type: "history_updated" }> | undefined;
     let foldedEvent: typeof paginatedEvent | undefined;
     let chatEvent: typeof paginatedEvent | undefined;
+    const send = this.multicast();
     for (const client of this.clients.values()) {
       if (!client.subscriptions.has(convId)) continue;
       if (client.capabilities.has("history-block-pagination") && client.capabilities.has("history-pagination")) {
         if (client.foldedSubscriptions?.has(convId) && client.capabilities.has("history-folded-elision")) {
           if (client.chatSubscriptions?.has(convId)) {
-            this.sendTo(client, chatEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true, true));
-          } else this.sendTo(client, foldedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true));
+            send(client, chatEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true, true));
+          } else send(client, foldedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent, undefined, true));
         } else {
-          this.sendTo(client, budgetedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent));
+          send(client, budgetedEvent ??= budgetHistoryUpdatedEvent(paginatedEvent));
         }
         continue;
       }
       const event = client.capabilities.has("history-pagination") ? paginatedEvent : legacyEvent;
-      if (event) this.sendTo(client, event); // Whole histories may already be streaming.
+      if (event) send(client, event); // Whole histories may already be streaming.
     }
   }
 

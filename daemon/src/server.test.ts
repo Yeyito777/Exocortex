@@ -77,6 +77,66 @@ describe("subscription lifetime", () => {
   });
 });
 
+describe("shared event encoding", () => {
+  function viewers() {
+    const server = new DaemonServer("unused", () => {});
+    const deliveries: string[][] = [];
+    const clients = Array.from({ length: 4 }, (_, i) => {
+      const peer = client();
+      peer.hasState = true;
+      peer.id = String(i);
+      const rows: string[] = [];
+      deliveries.push(rows);
+      peer.socket.write = chunk => { rows.push(String(chunk)); return true; };
+      (server as any).clients.set(peer.id, peer);
+      server.subscribe(peer, "one");
+      return peer;
+    });
+    return { server, clients, deliveries };
+  }
+
+  test("one encoding per send, with fresh bytes on the next broadcast", () => {
+    const { server, clients, deliveries } = viewers();
+    let reads = 0, text = "first";
+    const event = { type: "system_message" as const, convId: "one", get text() { reads++; return text; } };
+    server.sendToSubscribers("other", event);
+    expect(reads).toBe(0);
+    server.sendToSubscribers("one", event);
+    expect(reads).toBe(1);
+    text = "second";
+    server.broadcastExcept(event, clients[0]);
+    expect(reads).toBe(2);
+    expect(deliveries.map(rows => rows.map(line => JSON.parse(line).text))).toEqual([
+      ["first"], ["first", "second"], ["first", "second"], ["first", "second"],
+    ]);
+  });
+
+  test("one encoding for each sidebar format", () => {
+    const { server, clients, deliveries } = viewers();
+    for (const peer of clients.slice(0, 2)) peer.capabilities.add("sidebar-state-patch");
+    let old = 0, modern = 0;
+    server.broadcastSidebarStatePatched({ type: "sidebar_state_patched", get folders() { modern++; return []; } },
+      () => ({ type: "conversation_moved", conversations: [], get folders() { old++; return []; } }));
+    expect([old, modern]).toEqual([1, 1]);
+    expect(deliveries.map(rows => JSON.parse(rows[0]).type)).toEqual([
+      "sidebar_state_patched", "sidebar_state_patched", "conversation_moved", "conversation_moved",
+    ]);
+  });
+
+  test("one peer's cached queue images never replace bytes for a new peer", () => {
+    const { server, clients, deliveries } = viewers();
+    for (const peer of clients.slice(0, 3)) peer.capabilities.add("queue-image-reuse");
+    const image = { base64: "A".repeat(64 * 1024), mediaType: "image/png" as const, sizeBytes: 49152 };
+    const event = { type: "queue_updated" as const, messages: [
+      { id: "q", convId: "one", timing: "next-turn" as const, source: "daemon" as const, text: "my photo", createdAt: 1, images: [image] },
+    ] };
+    server.sendTo(clients[0], event);
+    server.sendTo(clients[2], event);
+    server.broadcast(event);
+    expect(deliveries.map(rows => JSON.parse(rows.at(-1)!).messages[0].images[0].base64.length)).toEqual([0, 65536, 0, 65536]);
+  });
+});
+
 test("refresh elision follows the subscription on each client, including a same-chat reload", () => {
   const server = new DaemonServer("unused", () => {});
   const event: HistoryUpdatedEvent = {
